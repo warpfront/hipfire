@@ -372,8 +372,13 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
         }
         seen.push(format!("{}…", sha.get(..8).unwrap_or(&sha)));
     }
-    let detail = if seen.is_empty() {
+    let detail = if candidates.is_empty() {
         "no local Qwen4 (arch 16) model".to_owned()
+    } else if seen.is_empty() {
+        format!(
+            "{} installed Qwen4 (arch 16) model(s), none has a supported NPU trunk geometry",
+            candidates.len()
+        )
     } else {
         format!(
             "{} local Qwen4 model(s), none matches a calibration (trunk index sha256 {})",
@@ -1034,6 +1039,21 @@ mod tests {
             check.detail
         );
         assert!(outcome.model.is_none());
+
+        probe.models[0].1 = None;
+        let outcome = run(&probe);
+        let geometry_check = outcome
+            .checks
+            .iter()
+            .find(|check| check.id == "model")
+            .unwrap();
+        assert!(
+            geometry_check
+                .detail
+                .contains("supported NPU trunk geometry"),
+            "{}",
+            geometry_check.detail
+        );
 
         probe.models.clear();
         let outcome = run(&probe);

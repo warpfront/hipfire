@@ -331,9 +331,16 @@ fn gdn_precision_owner_accounting_native_mtp_reserve_covers_the_owners() {
         let live = live_set(&config, gdn);
         for (index, &r) in RINGS.iter().enumerate() {
             let capture = Qwen4State::row_capture_bytes(&config, gdn, r).unwrap();
-            let request =
-                native_mtp_request_bytes(&config, max_seq, chunk, max_k, Some((gdn, r)), false)
-                    .unwrap() as usize;
+            let request = native_mtp_request_bytes(
+                &config,
+                true,
+                max_seq,
+                chunk,
+                max_k,
+                Some((gdn, r)),
+                false,
+            )
+            .unwrap() as usize;
             // The ring is the request's capture term: nothing is dropped.
             assert!(request >= capture, "{gdn:?} R={r}");
             // The reserve charges live + mirror (state census) AND the full
@@ -354,8 +361,16 @@ fn gdn_precision_owner_accounting_native_mtp_reserve_covers_the_owners() {
         let reserve = |gdn| {
             let format = format_of(QsaKvFormat::Q8, gdn);
             Qwen4State::device_bytes(&config, format, &context).unwrap() as u64
-                + native_mtp_request_bytes(&config, max_seq, chunk, max_k, Some((gdn, r)), false)
-                    .unwrap()
+                + native_mtp_request_bytes(
+                    &config,
+                    true,
+                    max_seq,
+                    chunk,
+                    max_k,
+                    Some((gdn, r)),
+                    false,
+                )
+                .unwrap()
         };
         assert_eq!(
             reserve(GdnStateFormat::F32) - reserve(GdnStateFormat::Q8),
@@ -370,8 +385,8 @@ fn gdn_precision_owner_accounting_native_mtp_reserve_covers_the_owners() {
     // A ring narrower than the window never shrinks the charge.
     for gdn in FORMATS {
         assert_eq!(
-            native_mtp_request_bytes(&config, max_seq, chunk, max_k, Some((gdn, 2)), false),
-            native_mtp_request_bytes(&config, max_seq, chunk, max_k, Some((gdn, 4)), false)
+            native_mtp_request_bytes(&config, true, max_seq, chunk, max_k, Some((gdn, 2)), false),
+            native_mtp_request_bytes(&config, true, max_seq, chunk, max_k, Some((gdn, 4)), false)
         );
     }
 }
@@ -568,7 +583,7 @@ fn gdn_precision_owner_accounting_checked_overflow() {
                 None
             );
             assert_eq!(
-                native_mtp_request_bytes(&config, 4096, 1536, 3, Some((gdn, rows)), false),
+                native_mtp_request_bytes(&config, true, 4096, 1536, 3, Some((gdn, rows)), false),
                 None
             );
         }

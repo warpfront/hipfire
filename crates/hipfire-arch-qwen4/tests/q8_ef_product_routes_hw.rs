@@ -1373,6 +1373,7 @@ fn load(model: &Path, max_seq: usize, cache_budget: Option<u64>) -> Result<Loade
         );
         let mtp = hipfire_arch_qwen4::mtp_spec::native_mtp_device_bytes(
             &receipt.config,
+            hipfire_arch_qwen4::npu_trunk::arch_admits_auto(&gpu.arch),
             &context,
             chunk,
             MTP_K,

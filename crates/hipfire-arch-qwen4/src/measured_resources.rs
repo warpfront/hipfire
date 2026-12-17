@@ -715,6 +715,7 @@ pub fn preload_component_union(
         .ok_or_else(|| format!("{HERE}: native MTP head allocation sizes overflow"))?;
         let request = crate::mtp_spec::native_mtp_request_allocation_sizes(
             args.config,
+            crate::npu_trunk::arch_admits_auto(&args.gpu.arch),
             census_context.max_seq,
             args.chunk_rows,
             drafts,

@@ -356,6 +356,21 @@ mod tests {
         let pin_bytes = npu_trunk::trunk_pin_bytes_for(&QWEN4_35B_GEOM);
         let flash_pin_bytes = npu_trunk::trunk_pin_bytes_for(&FLASH_NEXT_GEOM);
         assert!(pin_bytes < flash_pin_bytes);
+        const FLASH_NEXT_INDEX: &str =
+            "098bd75fd3a6a5174d06033f2b3ec7febeb7777e7eba4696b64cecca5e3418b6";
+        assert!(records.contains(&(FLASH_NEXT_INDEX.to_owned(), "builtin")));
+        for route in ["stock", "overlay:gfx1151-zab-v1"] {
+            let (calibration, source) = load_calibration_for(
+                &FLASH_NEXT_GEOM,
+                "/nonexistent/npu-trunk-calibration.json",
+                route,
+            )
+            .unwrap();
+            assert_eq!(source, "builtin");
+            assert_eq!(calibration.key.model_trunk_index_sha256, FLASH_NEXT_INDEX);
+            assert_eq!(calibration.key.trunk_route, route);
+        }
+
         assert!(records.contains(&(MODEL_INDEX.to_owned(), "builtin")));
 
         let calibration_path = scratch("builtin-35b").join("calibration.json");
@@ -391,7 +406,7 @@ mod tests {
         let unmatched_index = "f".repeat(64);
         assert!(!records.iter().any(|(index, _)| index == &unmatched_index));
         probe.models = vec![(model_file, Some(unmatched_index))];
-        probe.memlock = (Some(flash_pin_bytes), Some(flash_pin_bytes));
+        probe.memlock = (Some(pin_bytes), Some(pin_bytes));
         let outcome = checks::run(&probe);
         let model_check = outcome
             .checks
@@ -401,6 +416,13 @@ mod tests {
         assert_eq!(model_check.status, CheckStatus::Fail);
         assert!(model_check.detail.contains("none matches a calibration"));
         assert!(outcome.model.is_none());
+        assert_eq!(outcome.host.memlock.required, flash_pin_bytes);
+        let memlock_check = outcome
+            .checks
+            .iter()
+            .find(|check| check.id == "memlock")
+            .unwrap();
+        assert_eq!(memlock_check.status, CheckStatus::Fail);
     }
 
     #[test]

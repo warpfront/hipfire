@@ -2129,6 +2129,7 @@ mod tests {
             let placement = placement(&[9, 8, 8, 8, 8, 7]);
             let gdn = crate::GdnStateFormat::Q8;
             let mtp = NativeMtpCensusInputs {
+                npu_trunk_auto_allowed: true,
                 max_k: 3,
                 row_capture: Some((gdn, 4)),
                 batched_fill: false,

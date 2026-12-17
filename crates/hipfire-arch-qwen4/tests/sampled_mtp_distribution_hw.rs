@@ -1217,6 +1217,7 @@ fn load_with_max_seq(model: &Path, max_seq: usize) -> Result<Loaded, String> {
         );
         let mtp = hipfire_arch_qwen4::mtp_spec::native_mtp_device_bytes(
             &receipt.config,
+            hipfire_arch_qwen4::npu_trunk::arch_admits_auto(&gpu.arch),
             &context,
             chunk,
             MTP_K,

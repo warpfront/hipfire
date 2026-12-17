@@ -11527,6 +11527,7 @@ fn load_qwen4_pp_bundle(
             config.profile.mtp_measured_ar_floor(&daemon.arch),
         )?;
         let native_mtp_inputs = native_mtp.then(|| q4::expert_residency::NativeMtpCensusInputs {
+            npu_trunk_auto_allowed: q4::npu_trunk::arch_admits_auto(&daemon.arch),
             max_k: shared.max_k,
             row_capture: q4::mtp_spec::native_mtp_capture(
                 daemon,

@@ -1200,9 +1200,10 @@ impl NpuForward {
                 return planned_segment_rows(plan, self.request_origin, position, end, boundaries);
             }
         }
-        let natural =
-            enabled && self.calibration.is_none() && pair_rows(end - position, chunk).is_some();
-        qwen4_prefill_segment_rows(position, end, chunk, boundaries, natural)
+        if enabled && self.calibration.is_none() {
+            return natural_segment_rows(position, end, chunk, boundaries);
+        }
+        qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
     }
 
     pub(super) fn note_pair(&mut self, rows: [usize; 2], position: usize) {
@@ -2875,11 +2876,18 @@ fn planned_segment_rows(
 }
 
 /// The natural pair: 8192 + B (B in 512..=8192); bank B may be partial.
-pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
-    if remaining < chunk + 512 {
-        return None;
-    }
-    let rows = qwen4_prefill_segment_rows(0, remaining, chunk, SessionBoundaries::default(), true);
+fn natural_segment_rows(
+    position: usize,
+    end: usize,
+    chunk: usize,
+    boundaries: SessionBoundaries,
+) -> usize {
+    let pair = end - position >= chunk + 512;
+    qwen4_prefill_segment_rows(position, end, chunk, boundaries, pair)
+}
+
+fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
+    let rows = natural_segment_rows(0, remaining, chunk, SessionBoundaries::default());
     (rows > chunk).then_some(rows)
 }
 
@@ -3505,19 +3513,24 @@ mod tests {
     fn budgeted_prefill_caps_a_cached_tail_and_a_session_cut() {
         let chunk = coproc::CHUNK;
         let position = 3 * chunk;
-        let tail = qwen4_prefill_segment_rows(
-            position,
-            26_000,
-            chunk,
-            SessionBoundaries::default(),
-            false,
-        );
+        let next = |remaining| {
+            let rows = natural_segment_rows(
+                position,
+                position + remaining,
+                chunk,
+                SessionBoundaries::default(),
+            );
+            budget_prompt_rows(rows, chunk, 512)
+        };
+        assert_eq!(next(chunk + 511), 512);
+        assert_eq!(next(chunk + 512), chunk + 512);
+        let tail = natural_segment_rows(position, 26_000, chunk, SessionBoundaries::default());
         assert_eq!(budget_prompt_rows(tail, chunk, 512), 512);
         let cuts = SessionBoundaries {
             next: Some(4096),
             after: Some(8192),
         };
-        let rows = qwen4_prefill_segment_rows(0, 2 * chunk, chunk, cuts, true);
+        let rows = natural_segment_rows(0, 2 * chunk, chunk, cuts);
         assert_eq!(budget_prompt_rows(rows, chunk, 512), 512);
     }
 

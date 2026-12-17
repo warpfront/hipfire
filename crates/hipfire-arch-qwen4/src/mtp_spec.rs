@@ -12122,6 +12122,7 @@ pub fn native_mtp_fill_scratch_charged(gpu: &Gpu) -> bool {
 /// the GDN capture ring is the caller's `row_capture` (the trunk's, on its own config).
 pub fn native_mtp_device_bytes(
     config: &crate::Qwen4Config,
+    npu_trunk_auto_allowed: bool,
     context: &crate::Qwen4ContextCommit,
     chunk_rows: usize,
     max_k: usize,
@@ -12132,6 +12133,7 @@ pub fn native_mtp_device_bytes(
     native_mtp_device_bytes_ring(
         config,
         config.mtp_geometry(),
+        npu_trunk_auto_allowed,
         context,
         chunk_rows,
         max_k,
@@ -12149,6 +12151,7 @@ pub fn native_mtp_device_bytes(
 pub fn native_mtp_device_bytes_ring(
     config: &crate::Qwen4Config,
     ring_config: &crate::Qwen4Config,
+    npu_trunk_auto_allowed: bool,
     context: &crate::Qwen4ContextCommit,
     chunk_rows: usize,
     max_k: usize,
@@ -12160,6 +12163,7 @@ pub fn native_mtp_device_bytes_ring(
     let request = native_mtp_request_bytes_ring(
         config,
         ring_config,
+        npu_trunk_auto_allowed,
         context.max_seq,
         chunk_rows,
         max_k,
@@ -12185,13 +12189,14 @@ pub(crate) fn native_mtp_window_rows(max_k: usize) -> usize {
 /// Device bytes the native-MTP census reserves for the first speculative
 /// request of a load with `max_seq` tokens: verify hidden rows (`max_k + 1`
 /// rows or one `chunk_rows` forward chunk, whichever is larger). A candidate
-/// for NPU pairs reserves two chunks because `auto` may arm after the census.
+/// for NPU pairs reserves two chunks when `auto` is admitted on this GPU.
 /// The runtime allocates only one chunk when `auto` is refused.
 /// The reserve also includes the pending, row, and retained-pending hidden
 /// carries; the GDN capture ring when `row_capture` is set; and the prompt-fill
 /// scratch and one chunk of prompt ids when `batched_fill` is true.
 pub fn native_mtp_request_bytes(
     config: &crate::Qwen4Config,
+    npu_trunk_auto_allowed: bool,
     max_seq: usize,
     chunk_rows: usize,
     max_k: usize,
@@ -12201,6 +12206,7 @@ pub fn native_mtp_request_bytes(
     native_mtp_request_bytes_ring(
         config,
         config,
+        npu_trunk_auto_allowed,
         max_seq,
         chunk_rows,
         max_k,
@@ -12214,6 +12220,7 @@ pub fn native_mtp_request_bytes(
 pub fn native_mtp_request_bytes_ring(
     config: &crate::Qwen4Config,
     ring_config: &crate::Qwen4Config,
+    npu_trunk_auto_allowed: bool,
     max_seq: usize,
     chunk_rows: usize,
     max_k: usize,
@@ -12228,7 +12235,9 @@ pub fn native_mtp_request_bytes_ring(
         max_k,
         row_capture,
         batched_fill,
-        None,
+        MtpPipeline::Census {
+            auto_allowed: npu_trunk_auto_allowed,
+        },
     )
 }
 
@@ -12251,8 +12260,13 @@ pub fn native_mtp_request_bytes_for_pipeline(
         max_k,
         row_capture,
         batched_fill,
-        Some(npu_trunk_pipelined),
+        MtpPipeline::Attached(npu_trunk_pipelined),
     )
+}
+
+enum MtpPipeline {
+    Census { auto_allowed: bool },
+    Attached(bool),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12264,7 +12278,7 @@ fn native_mtp_request_bytes_ring_with_pipeline(
     max_k: usize,
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
-    npu_trunk_pipelined: Option<bool>,
+    pipeline: MtpPipeline,
 ) -> Option<u64> {
     native_mtp_request_allocation_sizes_ring(
         config,
@@ -12274,7 +12288,7 @@ fn native_mtp_request_bytes_ring_with_pipeline(
         max_k,
         row_capture,
         batched_fill,
-        npu_trunk_pipelined,
+        pipeline,
     )?
     .into_iter()
     .try_fold(0u64, |total, bytes| total.checked_add(bytes))
@@ -12289,6 +12303,7 @@ fn native_mtp_request_bytes_ring_with_pipeline(
 /// `None` on overflow.
 pub(crate) fn native_mtp_request_allocation_sizes(
     config: &crate::Qwen4Config,
+    npu_trunk_auto_allowed: bool,
     max_seq: usize,
     chunk_rows: usize,
     max_k: usize,
@@ -12303,7 +12318,9 @@ pub(crate) fn native_mtp_request_allocation_sizes(
         max_k,
         row_capture,
         batched_fill,
-        None,
+        MtpPipeline::Census {
+            auto_allowed: npu_trunk_auto_allowed,
+        },
     )
 }
 
@@ -12312,7 +12329,7 @@ pub(crate) fn native_mtp_request_allocation_sizes(
 /// `ring_config` is `config` everywhere but an EP trunk-shard census, where the ring is the
 /// rank-local (half the value heads) one.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn native_mtp_request_allocation_sizes_ring(
+fn native_mtp_request_allocation_sizes_ring(
     config: &crate::Qwen4Config,
     ring_config: &crate::Qwen4Config,
     max_seq: usize,
@@ -12320,7 +12337,7 @@ pub(crate) fn native_mtp_request_allocation_sizes_ring(
     max_k: usize,
     row_capture: Option<(crate::GdnStateFormat, usize)>,
     batched_fill: bool,
-    npu_trunk_pipelined: Option<bool>,
+    pipeline: MtpPipeline,
 ) -> Option<Vec<u64>> {
     use hipfire_runtime::coproc::Mode;
     let rows = native_mtp_window_rows(max_k);
@@ -12329,13 +12346,13 @@ pub(crate) fn native_mtp_request_allocation_sizes_ring(
         .checked_mul(config.hidden_size)?
         .checked_mul(std::mem::size_of::<f32>())?;
     let hidden_rows = rows.max(max_seq.min(chunk_rows));
-    let verify_rows = match npu_trunk_pipelined {
-        Some(pipelined) => {
+    let verify_rows = match pipeline {
+        MtpPipeline::Attached(pipelined) => {
             crate::bundle::spec_hidden_capacity_rows(hidden_rows, chunk_rows, pipelined)?
         }
-        None => {
+        MtpPipeline::Census { auto_allowed } => {
             let mode = Mode::from_config(crate::npu_trunk::SWITCH, Mode::Auto).ok()?;
-            native_mtp_hidden_rows(config, hidden_rows, chunk_rows, mode)?
+            native_mtp_hidden_rows(config, hidden_rows, chunk_rows, mode, auto_allowed)?
         }
     };
     let mut sizes = vec![
@@ -12371,7 +12388,9 @@ fn native_mtp_hidden_rows(
     rows: usize,
     chunk: usize,
     mode: hipfire_runtime::coproc::Mode,
+    npu_trunk_auto_allowed: bool,
 ) -> Option<usize> {
+    let mode = mode.resolve(npu_trunk_auto_allowed);
     // At census time the device and calibration checks can still refuse a pair.
     let pairable = chunk == 8192
         && (config.profile.is_flash_next() || config.profile.is_moe_35b())
@@ -12410,27 +12429,52 @@ mod tests {
         sizes.iter().sum()
     }
 
-    /// NPU auto reserves both hidden banks for a supported 8K chunk. The
-    /// final bundle can report one bank when the paired pipeline was refused.
+    /// NPU auto reserves both hidden banks on gfx1151, but not on gfx1100.
     #[test]
-    fn native_mtp_auto_reserve_covers_armed_and_refused_pipeline() {
-        let config = crate::Qwen4Config::from_nested_json(include_str!(
-            "../tests/fixtures/qwen4_35b_a3b_config.json"
-        ))
-        .expect("35B config");
+    fn native_mtp_auto_reserve_is_arch_aware_for_supported_profiles() {
+        let configs = [
+            crate::Qwen4Config::from_nested_json(include_str!(
+                "../tests/fixtures/qwen4_35b_a3b_config.json"
+            ))
+            .expect("35B config"),
+            crate::Qwen4Config::from_nested_json(include_str!(
+                "../tests/fixtures/qwen4_vision_config.json"
+            ))
+            .expect("Flash-Next vision config"),
+        ];
         use hipfire_runtime::coproc::Mode;
-        let reserve = |chunk, mode| native_mtp_hidden_rows(&config, chunk, chunk, mode).unwrap();
-        let allocation =
-            |armed| crate::bundle::spec_hidden_capacity_rows(8192, 8192, armed).unwrap();
-        assert_eq!(reserve(8192, Mode::Auto), allocation(true));
-        assert_eq!(reserve(8192, Mode::On), allocation(true));
-        assert_eq!(reserve(8192, Mode::Emulate), allocation(true));
-        assert_eq!(reserve(8192, Mode::Off), allocation(false));
-        assert_eq!(reserve(4096, Mode::Auto), 4096);
-        assert_eq!(
-            (allocation(true) - allocation(false)) * config.hc_count * config.hidden_size * 4,
-            256 << 20
-        );
+        for config in configs {
+            let reserve = |chunk, mode, arch| {
+                native_mtp_hidden_rows(
+                    &config,
+                    chunk,
+                    chunk,
+                    mode,
+                    crate::npu_trunk::arch_admits_auto(arch),
+                )
+                .unwrap()
+            };
+            let allocation =
+                |armed| crate::bundle::spec_hidden_capacity_rows(8192, 8192, armed).unwrap();
+            assert_eq!(
+                reserve(8192, Mode::Auto, "gfx1100"),
+                reserve(8192, Mode::Off, "gfx1100")
+            );
+            assert_eq!(reserve(8192, Mode::Auto, "gfx1151"), allocation(true));
+            assert_eq!(reserve(8192, Mode::On, "gfx1100"), allocation(true));
+            assert_eq!(reserve(8192, Mode::Emulate, "gfx1100"), allocation(true));
+            assert_eq!(reserve(8192, Mode::Off, "gfx1151"), allocation(false));
+            assert_eq!(reserve(4096, Mode::Auto, "gfx1151"), 4096);
+            if config.profile.is_moe_35b() {
+                assert_eq!(
+                    (allocation(true) - allocation(false))
+                        * config.hc_count
+                        * config.hidden_size
+                        * 4,
+                    256 << 20
+                );
+            }
+        }
     }
 
     /// The per-allocation request inventory is the byte query's own plan:
@@ -12451,13 +12495,13 @@ mod tests {
                 ] {
                     for fill in [false, true] {
                         let sizes = native_mtp_request_allocation_sizes(
-                            &config, 4096, chunk_rows, drafts, capture, fill,
+                            &config, true, 4096, chunk_rows, drafts, capture, fill,
                         )
                         .expect("request inventory");
                         assert_eq!(
                             Some(sum(&sizes)),
                             native_mtp_request_bytes(
-                                &config, 4096, chunk_rows, drafts, capture, fill
+                                &config, true, 4096, chunk_rows, drafts, capture, fill
                             ),
                             "{chunk_rows} {drafts} {capture:?} {fill}"
                         );
@@ -12492,13 +12536,14 @@ mod tests {
             }
         }
         assert_eq!(
-            native_mtp_request_allocation_sizes(&config, 4096, usize::MAX, 3, None, true),
+            native_mtp_request_allocation_sizes(&config, true, 4096, usize::MAX, 3, None, true),
             None
         );
         for rows in [usize::MAX, usize::MAX / 2, 1usize << 62] {
             assert_eq!(
                 native_mtp_request_allocation_sizes(
                     &config,
+                    true,
                     4096,
                     1536,
                     3,
@@ -12529,6 +12574,7 @@ mod tests {
          -> Option<Vec<u64>> {
             let request = native_mtp_request_allocation_sizes(
                 &config,
+                true,
                 context.max_seq,
                 chunk_rows,
                 drafts,
@@ -12555,7 +12601,8 @@ mod tests {
                                 let sizes =
                                     composed(&context, chunk_rows, drafts, head, capture, fill);
                                 let bytes = native_mtp_device_bytes(
-                                    &config, &context, chunk_rows, drafts, head, capture, fill,
+                                    &config, true, &context, chunk_rows, drafts, head, capture,
+                                    fill,
                                 );
                                 assert_eq!(
                                     sizes.as_deref().map(sum),
@@ -12574,7 +12621,7 @@ mod tests {
         let huge = crate::Qwen4ContextCommit::legacy(usize::MAX);
         assert_eq!(composed(&huge, 1536, 3, DType::BF16, None, false), None);
         assert_eq!(
-            native_mtp_device_bytes(&config, &huge, 1536, 3, DType::BF16, None, false),
+            native_mtp_device_bytes(&config, true, &huge, 1536, 3, DType::BF16, None, false),
             None
         );
     }
