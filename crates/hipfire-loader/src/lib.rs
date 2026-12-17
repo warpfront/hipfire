@@ -6401,7 +6401,7 @@ fn resolve_dense_tp_route(
 
 #[cfg(test)]
 mod dense_tp_route_tests {
-    use super::{parse_dense_tp_route, DenseTpRoute};
+    use super::{parse_dense_tp_route, qwen35, resolve_dense_tp_route, DenseTpRoute};
 
     #[test]
     fn route_knob_selects_mesh_and_refuses_unknown_values() {
@@ -6417,6 +6417,72 @@ mod dense_tp_route_tests {
                 "{error}"
             );
         }
+    }
+
+    fn dense_route_config() -> qwen35::Qwen35Config {
+        // Avoid the metadata parser, which reads process-wide REAP settings.
+        qwen35::Qwen35Config {
+            dim: 5120,
+            n_layers: 64,
+            vocab_size: 248320,
+            norm_eps: 1e-6,
+            eos_token: 248044,
+            n_heads: 48,
+            n_kv_heads: 8,
+            head_dim: 128,
+            rope_theta: 1_000_000.0,
+            partial_rotary_factor: 0.25,
+            is_vl_text: false,
+            mrope_interleaved: false,
+            mrope_section: [0; 3],
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 48,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            conv_kernel_dim: 4,
+            hidden_dim: 17408,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            moe_intermediate_size: 0,
+            shared_expert_intermediate_size: 0,
+            has_shared_expert: false,
+            norm_topk_prob: false,
+            layer_types: vec![qwen35::LayerType::LinearAttention; 64],
+            paged_experts: false,
+            vram_budget_bytes: u64::MAX,
+            reap_keep: None,
+        }
+    }
+
+    #[test]
+    fn dense_tp_route_resolution_covers_layout_mtp_and_force() {
+        let config = dense_route_config();
+        let even_layouts = qwen35::mesh_tp::tp_rank_layouts(&config, 4).unwrap();
+        assert!(qwen35::mesh_tp::tp_layouts_are_even(&config, &even_layouts));
+        assert_eq!(
+            resolve_dense_tp_route(DenseTpRoute::Auto, &config, 4, false),
+            DenseTpRoute::Mesh
+        );
+
+        for tp in [3, 5] {
+            let layouts = qwen35::mesh_tp::tp_rank_layouts(&config, tp).unwrap();
+            assert!(!qwen35::mesh_tp::tp_layouts_are_even(&config, &layouts));
+            assert_eq!(
+                resolve_dense_tp_route(DenseTpRoute::Auto, &config, tp, false),
+                DenseTpRoute::Hand,
+                "auto route for uneven TP{tp}"
+            );
+            assert_eq!(
+                resolve_dense_tp_route(DenseTpRoute::Mesh, &config, tp, false),
+                DenseTpRoute::Mesh,
+                "forced mesh route for TP{tp}"
+            );
+        }
+
+        assert_eq!(
+            resolve_dense_tp_route(DenseTpRoute::Auto, &config, 4, true),
+            DenseTpRoute::Hand
+        );
     }
 }
 

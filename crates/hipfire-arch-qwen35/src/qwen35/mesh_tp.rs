@@ -591,7 +591,7 @@ pub struct Qwen35TpRank {
     pbs: PrefillBatchScratch,
     /// F32 `[pbs.max_batch, dim]`: a prefill epoch's mixer and FFN partial.
     partial: rdna_compute::GpuTensor,
-    /// Tokens committed so far.
+    /// Forwarded tokens, including all tentative verify rows.
     position: usize,
     /// Decode epochs by graph mode.
     graph_steps: GraphSteps,
@@ -691,6 +691,7 @@ impl Qwen35TpRank {
     }
 
     /// The rank's logits (last row of a prefill epoch, or the decode token).
+    /// A verify epoch leaves these logits stale.
     pub fn logits(&self) -> &rdna_compute::GpuTensor {
         &self.scratch.logits
     }
