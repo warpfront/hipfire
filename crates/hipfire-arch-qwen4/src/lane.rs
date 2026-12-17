@@ -95,6 +95,28 @@ use groups::GroupPlanner;
 /// Most lanes one store holds (gfx942 stock-FP8 serves 64: 259 MiB/lane [MEAS], ~16.6 GB).
 pub const MAX_LANES: usize = 64;
 
+/// The narrow, lab-only Qwen4-35B-A3B gfx1100 qualification.
+pub const GFX1100_AR_LANE_MAX: usize = 4;
+
+/// The lab cell's admission facts that can be checked before allocating
+/// anything. Staging also checks topology, proposer and actual expert residency.
+pub fn gfx1100_ar_lane_candidate(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    config: &crate::Qwen4Config,
+    format: Qwen4StateFormat,
+    backend: Qwen4KvBackend,
+    lanes: usize,
+) -> bool {
+    caps.is_gfx1100()
+        && config.profile.is_moe_35b()
+        && (1..=GFX1100_AR_LANE_MAX).contains(&lanes)
+        && crate::state::gfx1100_ar_lanes_lab_enabled()
+        && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Greedy
+        && backend == Qwen4KvBackend::Vmm
+        && format.gdn == crate::GdnStateFormat::Q8
+        && format.qsa == rdna_compute::tensor_ops::QsaKvFormat::Q8
+}
+
 /// Topology of THIS rank's bundle. Expert parallelism is read from the
 /// rank's own weights (peers hold no root `bundle.ep`); a band that is not the
 /// whole model, or that carries pipeline metadata, is pipeline parallel.
@@ -2428,6 +2450,8 @@ pub struct Qwen4LaneStore {
     spec: Option<SpecStore>,
     /// `serve.batch_sampled`: lanes may carry a [`LaneSampling`].
     sampled: bool,
+    /// This lab route only qualifies greedy requests.
+    greedy_only_lab: bool,
     /// Sampled requests may be promoted mid-turn (host naive draws continue
     /// the singleton's stream); `false` where lanes draw on the device.
     promote_sampled: bool,
@@ -2477,12 +2501,30 @@ impl Qwen4LaneStore {
         copy: Option<LaneCopyConfig>,
         external_rows: usize,
     ) -> Result<Self, String> {
-        crate::gpu_forward_lanes::admit_lane_profile(
-            &bundle.config.profile,
-            &gpu.arch,
-            lane_topology(bundle),
-        )
-        .map_err(|error| format!("lane store: {error}"))?;
+        let topology = lane_topology(bundle);
+        let format = bundle.state_format();
+        let greedy_only_lab = topology == LaneTopology::Single
+            && spec.is_none()
+            && copy.is_none()
+            && external_rows == 0
+            && gfx1100_ar_lane_candidate(
+                &gpu.arch_caps,
+                &bundle.config,
+                format,
+                bundle.state.qsa_backend(),
+                max_lanes,
+            )
+            && lane_expert_route(bundle) == LaneExpertRoute::ResidentPacked;
+        if greedy_only_lab {
+            eprintln!("  qwen4 lanes: lab-only gfx1100 35B greedy AR qualification");
+        } else {
+            crate::gpu_forward_lanes::admit_lane_profile(
+                &bundle.config.profile,
+                &gpu.arch,
+                topology,
+            )
+            .map_err(|error| format!("lane store: {error}"))?;
+        }
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"
@@ -2698,6 +2740,7 @@ impl Qwen4LaneStore {
             },
             spec: spec_store,
             sampled: false,
+            greedy_only_lab,
             promote_sampled: true,
             sample_host: SampleScratch::new(),
             sample_arena: None,
@@ -3316,6 +3359,7 @@ impl Qwen4LaneStore {
     /// row or `k + 1` verify rows, once; turning it off clears every lane's
     /// sampler. Staging-time call: no step may be in flight.
     pub(crate) fn set_sampled(&mut self, on: bool, vocab: usize) {
+        let on = on && !self.greedy_only_lab;
         self.sampled = on;
         if on {
             if self.logits.is_some() {

@@ -1149,6 +1149,11 @@ pub(crate) enum StateMirror {
     Absent,
 }
 
+/// Qualification of exact AR lanes is separate from production admission.
+pub(crate) fn gfx1100_ar_lanes_lab_enabled() -> bool {
+    cfg!(feature = "lab") && hipfire_config::developer_bool("HIPFIRE_QWEN4_GFX1100_AR_LANES", false)
+}
+
 /// Reusable model-owned GPU snapshot storage.  The append-only QSA full K/V
 /// arenas are deliberately absent: a ticket records their active marks and
 /// restore only rewinds those marks.  Only state that a forward may overwrite

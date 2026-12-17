@@ -34,6 +34,10 @@
 //! position), run at every `--control-ks` (default 2; a wide k such as 16 or 64
 //! puts the swaps and the wrong position on the all-rows segment of a >8-row
 //! step). `--bench N`: lane step vs singleton step wall time.
+//! On the gfx1100 35B lab AR route, `--wy16-seal-control` skips the final
+//! prompt seal and `--wy16-early-seal-control` seals at every tile. Run the
+//! latter with `HIPFIRE_PREFILL_CHUNK_ROWS=768` and `--contexts 1025` so a
+//! non-final tile actually hits the fault. Both require a k=1 state mismatch.
 //!
 //! gfx942 all-rows L1 (PLAN-beat-sglang §3.L): with
 //! `HIPFIRE_QWEN4_LANE_{HC_ALLROWS,ALLROWS,ALLROWS_MOE}=1` and
@@ -156,7 +160,7 @@ use hipfire_arch_qwen4::gpu_forward_lanes::{LaneStagePolicy, StageName, StageSha
 use hipfire_arch_qwen4::lane::{
     LabHeadFacts, LabRoutes, LaneCopyConfig, LaneSpecConfig, LaneSpecStats,
 };
-use hipfire_arch_qwen4::lane_exec::{LaneDraft, LaneRoute};
+use hipfire_arch_qwen4::lane_exec::{LabLanePrefillSealFault, LaneDraft, LaneRoute};
 use hipfire_arch_qwen4::mesh_lane_protocol::HeadState;
 use hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter;
 use hipfire_arch_qwen4::state::Qwen4State;
@@ -236,6 +240,8 @@ struct Args {
     /// `--control-ks`: lane counts the negative controls run at (default 2: the plan-level swaps
     /// and the wrong position need only two lanes; a wide k puts them on the all-rows segment).
     control_ks: Vec<usize>,
+    wy16_seal_control: bool,
+    wy16_early_seal_control: bool,
     /// `--g0-probe-ks`: lane counts of the `--g0` per-stage probes (default 2 and 8).
     probe_ks: Vec<usize>,
 }
@@ -259,7 +265,7 @@ fn parse_args() -> R<Args> {
 fn parse_args_from(raw: &[String]) -> R<Args> {
     let usage = "usage: fn_lane_oracle MODEL.mq4 TEXT.txt OUT_DIR [--ks 1,2,4,8] [--contexts 512,2048,8192] \
                  [--steps 64] [--max-seq 16384] [--policy production|per-lane|bound|<spec>] [--g0] [--controls] [--bench N] \
-                 [--control-ks 2] [--g0-probe-ks 2,8] \
+                 [--control-ks 2] [--g0-probe-ks 2,8] [--wy16-seal-control] [--wy16-early-seal-control] \
                  [--spec ar|mtp] [--k K] [--routes floor|cycle|batched] [--promote P] [--lane-capacity N] \
                  [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--joint] [--decode-rows N]";
     let mut pos = Vec::new();
@@ -288,6 +294,8 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
         repeat: None,
         lag_rows: 8,
         control_ks: vec![2],
+        wy16_seal_control: false,
+        wy16_early_seal_control: false,
         probe_ks: vec![2, 8],
     };
     let mut i = 0;
@@ -323,6 +331,8 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
             }
             "--g0" => a.g0 = true,
             "--controls" => a.controls = true,
+            "--wy16-seal-control" => a.wy16_seal_control = true,
+            "--wy16-early-seal-control" => a.wy16_early_seal_control = true,
             "--control-ks" => {
                 a.control_ks = parse_list(&value(&mut i, "--control-ks")?, "--control-ks")?
             }
@@ -371,6 +381,16 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
     }
     if a.spec_mtp && a.g0 {
         return Err("--g0 probes the AR lane stages; use it with --spec ar".into());
+    }
+    if (a.wy16_seal_control || a.wy16_early_seal_control)
+        && (a.spec_mtp || a.promote.is_some() || a.wave_prefill || !a.ks.contains(&1))
+    {
+        return Err("WY16 seal controls need a serial k=1 AR prefill".into());
+    }
+    if a.wy16_early_seal_control && a.contexts[0] < 1025 {
+        return Err(
+            "--wy16-early-seal-control needs a first context of at least 1025 tokens".into(),
+        );
     }
     if a.wave_prefill && (a.promote.is_some() || a.copy) {
         return Err("--wave-prefill drives AR lanes or MTP lanes (--spec mtp): it does not combine with --promote or --copy".into());
@@ -3984,6 +4004,17 @@ fn real_main() -> R<bool> {
         copy_cfg,
         attach_mtp,
     )?;
+    if (args.wy16_seal_control || args.wy16_early_seal_control)
+        && !hipfire_arch_qwen4::lane::gfx1100_ar_lane_candidate(
+            &w.gpu.arch_caps,
+            &w.bundle.config,
+            w.bundle.state_format(),
+            w.bundle.state.qsa_backend(),
+            lane_capacity,
+        )
+    {
+        return Err("WY16 seal controls require the gfx1100 35B lab AR route".into());
+    }
     log.say(format!("gpu arch: {}", w.gpu.arch));
     log.say(format!(
         "model: {} ({file_size} bytes)",
@@ -4040,6 +4071,16 @@ fn real_main() -> R<bool> {
             "warning: TEXT has {} tokens, fewer than the longest context {max_ctx}; prompts wrap",
             toks.len()
         ));
+    }
+    if args.wy16_early_seal_control {
+        let prompt = prompt_for(&toks, 0, args.contexts[0], args.repeat);
+        let tile = w.bundle.lane_prefill_tile_len(&prompt, 0);
+        if tile != 768 {
+            return Err(format!(
+                "--wy16-early-seal-control requires a 768-row first tile (set HIPFIRE_PREFILL_CHUNK_ROWS=768); got {tile}"
+            ));
+        }
+        log.say(format!("WY16 early-seal control: first tile {tile} rows"));
     }
     if args.spec_mtp {
         return spec_main(
@@ -4216,6 +4257,52 @@ fn real_main() -> R<bool> {
 
     // ── negative controls ──────────────────────────────────────────
     let mut controls_json = Vec::new();
+    for (enabled, name, fault) in [
+        (
+            args.wy16_seal_control,
+            "wy16_final_seal",
+            LabLanePrefillSealFault::SkipFinal,
+        ),
+        (
+            args.wy16_early_seal_control,
+            "wy16_early_seal",
+            LabLanePrefillSealFault::SealEveryTile,
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        app.w.bundle.lab_set_lane_prefill_seal_fault(Some(fault));
+        let r = app.run_lanes(1, args.steps, primary, &args.policy, Control::None, &full);
+        let changed = app.w.bundle.lab_set_lane_prefill_seal_fault(None);
+        let fired = match fault {
+            LabLanePrefillSealFault::SkipFinal => changed == 1,
+            LabLanePrefillSealFault::SealEveryTile => changed > 0,
+        };
+        let detected = fired
+            && r.run.pre_checked == 1
+            && r.run
+                .diff
+                .shown
+                .iter()
+                .any(|line| line.contains("prefill state gdn_recurrent["))
+            && r.run.error.is_none()
+            && r.run.refused.is_none()
+            && r.run.release_errors.is_empty();
+        all_pass &= detected;
+        app.log.say(format!(
+            "control {name} k=1: {} ({changed} seal decisions changed; {})",
+            if detected { "detected" } else { "MISSED" },
+            r.first.as_deref().unwrap_or("no prefill difference"),
+        ));
+        controls_json.push(json!({
+            "control": name,
+            "k": 1,
+            "changed_seal_decisions": changed,
+            "detected": detected,
+            "run": r.json,
+        }));
+    }
     if args.controls {
         if short_steps < 4 {
             return Err("--controls needs --steps >= 4".into());
