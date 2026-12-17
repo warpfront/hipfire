@@ -3124,10 +3124,9 @@ impl VisionTowerJob {
         )?;
         gpu.free_tensor(x)?;
 
-        // CPU and VCN patch extraction both emit merge blocks in row-major
-        // order, with each block's patches consecutive and in row-major order.
-        // The GPU buffer holds [n, h] for LayerNorm and the same bytes form
-        // [n_merged, merge_dim] for the first merger GEMM.
+        // LayerNorm preserves row order. The merger views each consecutive
+        // group of merge_size² rows as one GEMM input row. The former host
+        // copy read and wrote every group at the same offset.
         let merged_dump = if dump_dir.is_some() {
             Some(gpu.download_f32(&merged_gpu)?)
         } else {
