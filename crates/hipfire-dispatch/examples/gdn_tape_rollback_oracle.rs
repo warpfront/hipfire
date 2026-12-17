@@ -124,9 +124,40 @@ fn alloc_bytes(gpu: &mut Gpu, bytes: usize) -> GpuTensor {
         .expect("allocate F32 storage")
 }
 
-fn upload(gpu: &Gpu, bytes: &[u8]) -> GpuTensor {
-    gpu.upload_raw(bytes, &[bytes.len()])
-        .expect("upload test data")
+fn alloc_raw_bytes(gpu: &mut Gpu, bytes: usize) -> GpuTensor {
+    gpu.alloc_tensor(&[bytes], DType::Raw)
+        .expect("allocate raw storage")
+}
+
+fn upload(gpu: &mut Gpu, bytes: &[u8], dtype: DType) -> GpuTensor {
+    let element_size = dtype.size();
+    assert_eq!(bytes.len() % element_size, 0);
+    let tensor = gpu
+        .alloc_tensor(&[bytes.len() / element_size], dtype)
+        .expect("allocate test data");
+    gpu.hip
+        .memcpy_htod(&tensor.buf, bytes)
+        .expect("upload test data");
+    tensor
+}
+
+fn borrowed_tensor_view(
+    owner: &GpuTensor,
+    byte_offset: usize,
+    byte_len: usize,
+    dtype: DType,
+) -> GpuTensor {
+    assert!(byte_offset
+        .checked_add(byte_len)
+        .is_some_and(|end| end <= owner.buf.size()));
+    // SAFETY: the checked byte range stays within a valid owner allocation.
+    let ptr = unsafe { (owner.buf.as_ptr() as *mut u8).add(byte_offset).cast() };
+    GpuTensor {
+        // SAFETY: this probe view stays within the live owner and is never freed.
+        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(ptr, byte_len) },
+        shape: vec![byte_len / dtype.size()],
+        dtype,
+    }
 }
 
 fn make_state_bytes(rng: &mut Rng, layers: usize, ef: bool) -> StateBytes {
@@ -161,12 +192,24 @@ fn make_state_bytes(rng: &mut Rng, layers: usize, ef: bool) -> StateBytes {
     }
 }
 
-fn upload_state(gpu: &Gpu, seed: &StateBytes) -> GpuState {
+fn upload_state(gpu: &mut Gpu, seed: &StateBytes) -> GpuState {
     GpuState {
-        conv: seed.conv.iter().map(|b| upload(gpu, b)).collect(),
-        s_q8: seed.s_q8.iter().map(|b| upload(gpu, b)).collect(),
-        scales: seed.scales.iter().map(|b| upload(gpu, b)).collect(),
-        ef: seed.ef.iter().map(|b| upload(gpu, b)).collect(),
+        conv: seed
+            .conv
+            .iter()
+            .map(|b| upload(gpu, b, DType::F32))
+            .collect(),
+        s_q8: seed
+            .s_q8
+            .iter()
+            .map(|b| upload(gpu, b, DType::Raw))
+            .collect(),
+        scales: seed
+            .scales
+            .iter()
+            .map(|b| upload(gpu, b, DType::F32))
+            .collect(),
+        ef: seed.ef.iter().map(|b| upload(gpu, b, DType::F16)).collect(),
     }
 }
 
@@ -271,7 +314,11 @@ impl Fixture {
         assert!(!rows.is_empty() && scratch_keep > 0);
         let mut conv_weights = Vec::with_capacity(layers);
         for _ in 0..layers {
-            conv_weights.push(upload(gpu, &rng.f32_bytes(QKV_DIM * 4, -0.1, 0.1)));
+            conv_weights.push(upload(
+                gpu,
+                &rng.f32_bytes(QKV_DIM * 4, -0.1, 0.1),
+                DType::F32,
+            ));
         }
         let mut lanes = Vec::with_capacity(rows.len());
         for &n_rows in rows {
@@ -279,14 +326,20 @@ impl Fixture {
             let mut alpha = Vec::with_capacity(layers);
             let mut beta = Vec::with_capacity(layers);
             for _ in 0..layers {
-                qkv.push(upload(gpu, &rng.f32_bytes(n_rows * QKV_DIM, -1.0, 1.0)));
+                qkv.push(upload(
+                    gpu,
+                    &rng.f32_bytes(n_rows * QKV_DIM, -1.0, 1.0),
+                    DType::F32,
+                ));
                 alpha.push(upload(
                     gpu,
                     &rng.f32_bytes(n_rows * VALUE_HEADS, -2.0, -0.01),
+                    DType::F32,
                 ));
                 beta.push(upload(
                     gpu,
                     &rng.f32_bytes(n_rows * VALUE_HEADS, 0.02, 0.98),
+                    DType::F32,
                 ));
             }
             let snapshot_seed = make_state_bytes(rng, layers, ef);
@@ -308,11 +361,11 @@ impl Fixture {
         let region_bytes = rows_count * scratch_keep * VALUE_DIM * size_of::<f32>();
         // Keep one extra word for full-size alignment probes.
         let scratch = alloc_bytes(gpu, region_bytes * 4 + size_of::<f32>());
-        let pre_table = alloc_bytes(
+        let pre_table = alloc_raw_bytes(
             gpu,
             rows_count * size_of::<DflashReplayPreTapeLaneFrom>() + size_of::<f32>(),
         );
-        let gdn_table = alloc_bytes(
+        let gdn_table = alloc_raw_bytes(
             gpu,
             rows_count * size_of::<GdnLayerTapeLaneFrom>() + size_of::<f32>(),
         );
@@ -385,8 +438,9 @@ impl Fixture {
                         .map_or(0, |t| t.buf.as_ptr() as u64),
                 });
             }
-            let pre_table = alloc_bytes(gpu, self.layers * size_of::<DflashReplayPreLayerFrom>());
-            let gdn_table = alloc_bytes(gpu, self.layers * size_of::<GdnLayerTableFrom>());
+            let pre_table =
+                alloc_raw_bytes(gpu, self.layers * size_of::<DflashReplayPreLayerFrom>());
+            let gdn_table = alloc_raw_bytes(gpu, self.layers * size_of::<GdnLayerTableFrom>());
             gpu.hip
                 .memcpy_htod(&pre_table.buf, table_bytes(&pre))
                 .expect("upload singleton pre table");
@@ -880,7 +934,7 @@ fn expect_rejected_without_mutation(
 fn run_safety_probes(gpu: &mut Gpu, rng: &mut Rng, report: &mut Report) {
     let rows = [4, 4];
     let keeps = [3, 4];
-    let mut fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
+    let fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
     let scratch_marker = vec![0xC3; fixture.scratch.buf.size()];
     gpu.hip
         .memcpy_htod(&fixture.scratch.buf, &scratch_marker)
@@ -896,18 +950,18 @@ fn run_safety_probes(gpu: &mut Gpu, rng: &mut Rng, report: &mut Report) {
     .expect("seed safety-probe tables");
 
     let lanes = fixture.lane_ops(World::C, &keeps);
-    let pre_row_elems = size_of::<DflashReplayPreTapeLaneFrom>() / size_of::<f32>();
-    let gdn_row_elems = size_of::<GdnLayerTapeLaneFrom>() / size_of::<f32>();
+    let pre_row_bytes = size_of::<DflashReplayPreTapeLaneFrom>();
+    let gdn_row_bytes = size_of::<GdnLayerTapeLaneFrom>();
     let short_pre = fixture
         .pre_table
-        .try_sub_offset(0, pre_row_elems)
+        .try_sub_offset(0, pre_row_bytes)
         .expect("one-row pre table view");
     let op = fixture.op_with_buffers(&lanes, &fixture.scratch, &short_pre, &fixture.gdn_table);
     expect_rejected_without_mutation(gpu, &fixture, &op, "short pre table", report);
 
     let short_gdn = fixture
         .gdn_table
-        .try_sub_offset(0, gdn_row_elems)
+        .try_sub_offset(0, gdn_row_bytes)
         .expect("one-row GDN table view");
     let op = fixture.op_with_buffers(&lanes, &fixture.scratch, &fixture.pre_table, &short_gdn);
     expect_rejected_without_mutation(gpu, &fixture, &op, "short GDN table", report);
@@ -967,11 +1021,92 @@ fn run_safety_probes(gpu: &mut Gpu, rng: &mut Rng, report: &mut Report) {
         &fixture.gdn_table,
     );
     expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned scratch", report);
+
+    let wrong_dtype = |tensors: &[GpuTensor]| {
+        let mut views: Vec<_> = tensors.iter().map(GpuTensor::shallow_clone).collect();
+        views[0] = borrowed_tensor_view(&tensors[0], 0, tensors[0].buf.size(), DType::F16);
+        views
+    };
+    let lane = &fixture.lanes[0];
+    let qkv = wrong_dtype(&lane.qkv);
+    let scales = wrong_dtype(&lane.snapshot.scales);
+    let state = wrong_dtype(&lane.live_c.s_q8);
+    let mut bad = fixture.lane_ops(World::C, &keeps);
+    bad[0].tape.qkv_bufs = &qkv;
+    expect_rejected_without_mutation(gpu, &fixture, &fixture.op(&bad), "wrong QKV dtype", report);
+    bad[0].tape.qkv_bufs = &lane.qkv;
+    bad[0].snapshot.s_scales = &scales;
+    expect_rejected_without_mutation(
+        gpu,
+        &fixture,
+        &fixture.op(&bad),
+        "wrong snapshot scale dtype",
+        report,
+    );
+    bad[0].snapshot.s_scales = &lane.snapshot.scales;
+    bad[0].live.s_q8 = &state;
+    expect_rejected_without_mutation(
+        gpu,
+        &fixture,
+        &fixture.op(&bad),
+        "wrong live Q8 state dtype",
+        report,
+    );
+
+    let qkv_bytes = fixture.lanes[0].rows * QKV_DIM * size_of::<f32>();
+    let misaligned_qkv_owner = gpu
+        .alloc_tensor(&[qkv_bytes / size_of::<f32>() + 1], DType::F32)
+        .expect("allocate misaligned QKV probe owner");
+    {
+        let misaligned_qkv = borrowed_tensor_view(&misaligned_qkv_owner, 1, qkv_bytes, DType::F32);
+        assert_ne!(
+            misaligned_qkv.buf.as_ptr() as usize % align_of::<f32>(),
+            0,
+            "QKV probe must be misaligned to F32",
+        );
+        let mut misaligned_qkv_views: Vec<_> = fixture.lanes[0]
+            .qkv
+            .iter()
+            .map(|tensor| tensor.shallow_clone())
+            .collect();
+        misaligned_qkv_views[0] = misaligned_qkv;
+        let mut misaligned_qkv_lanes = fixture.lane_ops(World::C, &keeps);
+        misaligned_qkv_lanes[0].tape.qkv_bufs = &misaligned_qkv_views;
+        let op = fixture.op(&misaligned_qkv_lanes);
+        expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned QKV input", report);
+    }
+    free_tensor(gpu, misaligned_qkv_owner);
+
+    let scale_bytes = VALUE_DIM * size_of::<f32>();
+    let misaligned_scale_owner = gpu
+        .alloc_tensor(&[VALUE_DIM + 1], DType::F32)
+        .expect("allocate misaligned scale probe owner");
+    {
+        let misaligned_scale =
+            borrowed_tensor_view(&misaligned_scale_owner, 1, scale_bytes, DType::F32);
+        assert_ne!(
+            misaligned_scale.buf.as_ptr() as usize % align_of::<f32>(),
+            0,
+            "scale probe must be misaligned to F32",
+        );
+        let mut misaligned_scales: Vec<_> = fixture.lanes[0]
+            .snapshot
+            .scales
+            .iter()
+            .map(|tensor| tensor.shallow_clone())
+            .collect();
+        misaligned_scales[0] = misaligned_scale;
+        let mut misaligned_state_lanes = fixture.lane_ops(World::C, &keeps);
+        misaligned_state_lanes[0].snapshot.s_scales = &misaligned_scales;
+        let op = fixture.op(&misaligned_state_lanes);
+        expect_rejected_without_mutation(gpu, &fixture, &op, "misaligned snapshot scales", report);
+    }
+    free_tensor(gpu, misaligned_scale_owner);
     fixture.free(gpu);
 
     let rows = [17];
     let keeps = [17];
-    let mut fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
+    let fixture = Fixture::new(gpu, rng, 3, &rows, true, false);
     let pre_marker = vec![0xA5; fixture.pre_table.buf.size()];
     let gdn_marker = vec![0x5A; fixture.gdn_table.buf.size()];
     let scratch_marker = vec![0xC3; fixture.scratch.buf.size()];

@@ -1687,6 +1687,16 @@ fn admission_probes(
         l[1].step.row_states = l[0].step.row_states;
         check(gpu, "refuse_duplicate_ring", &l, false);
     }
+    if mode == StateMode::F32 {
+        // Half a slot separates the starts: disjoint at Q8 width, overlapping at F32 width.
+        let mut l = lanes_at(&[0, 7]);
+        let shifted = set.arm.lanes[0].ring.view(
+            set.plan[0].base * F32_SLOT_ELEMENTS + F32_SLOT_ELEMENTS / 2,
+            rows[0] * F32_SLOT_ELEMENTS,
+        );
+        l[1].step.row_states = Some(&shifted);
+        check(gpu, "refuse_partial_f32_ring_overlap", &l, false);
+    }
     {
         let mut l = lanes_of(3);
         l[1].conv.history = &views[0].hist;
