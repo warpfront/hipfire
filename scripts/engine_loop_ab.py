@@ -1208,6 +1208,7 @@ def self_test():
         assert ok(off), ack
     assert not ok(arm(), perf={"median": {"g_perf": False}})
     assert ok(arm(), perf={"median": {"g_perf": True}})
+    assert ok(arm(), perf={"median": {"g_perf": "intended"}})
     run_perf_self_test()
     assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
     part = arm(iso="ax")
