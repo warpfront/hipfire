@@ -23,15 +23,8 @@
 //! A lane is never a conversation record: decoded rows are not reused
 //! (`bundle.rs`), so a finished lane is freed.
 //!
-//! On a load with the EAGLE drafter the lanes run speculative windows: each
-//! lane holds a fork of the drafter (shared weights, its own conditioning
-//! hidden). Interim until the runtime drives windows (HIPF-939): a window
-//! epoch drafts each lane's block on its swapped-in caches, then verifies
-//! every lane's block in one forward over the arenas (row `r` belongs to the
-//! lane its block came from), and each lane commits its greedy prefix as the
-//! singleton does ([`Gemma4Bundle::shared_windows`]). Under
-//! `serve.batch_exact` and on loads without batched rows each lane runs the
-//! singleton's own `mtp_step`.
+//! The runtime owns the window forks and the epoch. Only the draft and
+//! singleton recipes swap a lane's caches into the resident target.
 
 use super::mesh_family::device;
 use super::{q8_row_bytes, Gemma4Bundle};
@@ -40,16 +33,17 @@ use crate::forward;
 use crate::gemma4::{Gemma4State, Gemma4Weights};
 use crate::mtp::Gemma4Drafter;
 use hipfire_config::LaneRowExact;
-use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
+use hipfire_runtime::lane_store::{
+    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
+};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots, LaneTransferError,
-    LaneWindow,
 };
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::{MtpDrafter, Speculator};
-use rdna_compute::{DType, Gpu, GpuTensor};
+use hipfire_runtime::spec::{SpecTarget, Speculator};
+use rdna_compute::{Gpu, GpuTensor};
 
 /// One lane's views of the arenas; never freed.
 struct LaneKv {
@@ -57,25 +51,9 @@ struct LaneKv {
     kv_full: KvCache,
 }
 
-/// Views of the store's arenas and each lane's drafter fork.
+/// Views of the store's arenas.
 pub(super) struct Gemma4Lanes {
     lanes: Vec<LaneKv>,
-    /// Window lanes: each lane's drafter fork; empty on AR lanes.
-    drafters: Vec<Gemma4Drafter>,
-    /// Window lanes: the post-norm hidden rows of a shared verify,
-    /// `[lanes * (K + 1), dim]`.
-    verify_hidden: Option<GpuTensor>,
-}
-
-impl Gemma4Lanes {
-    pub(super) fn free_gpu(self, gpu: &mut Gpu) {
-        for drafter in self.drafters {
-            drafter.free_gpu(gpu);
-        }
-        if let Some(hidden) = self.verify_hidden {
-            let _ = gpu.free_tensor(hidden);
-        }
-    }
 }
 
 /// A lane-major arena for `n` KV sets shaped like `kv` (Q8 caches only).
@@ -122,20 +100,6 @@ fn copy_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result
             .map_err(|e| format!("gemma4 lane KV copy: {e:?}"))?;
     }
     Ok(())
-}
-
-/// Fewest window lanes whose blocks share one verify forward; fewer run the
-/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700 r4,
-/// `bench_lane_rows_gemma4`): one window 7.45 ms drafts + about 38.8 ms
-/// 4-row verify; a shared verify of 2 lanes x 4 rows 56.75 ms, of 4 lanes
-/// 84.34 ms. 2 lanes: 2 x 46.3 = 92.5 ms singleton vs 71.7 ms shared.
-const SHARED_VERIFY_MIN_LANES: usize = 2;
-
-/// Whether a window epoch of `lanes` lanes, `block_rows` verify rows in all,
-/// verifies in one forward ([`Gemma4Bundle::shared_windows`]); else each lane
-/// runs the singleton's window. The forward takes at most 64 rows.
-fn shares_verify(shared: bool, exact: LaneRowExact, lanes: usize, block_rows: usize) -> bool {
-    shared && exact == LaneRowExact::Off && lanes >= SHARED_VERIFY_MIN_LANES && block_rows <= 64
 }
 
 /// Bind the lane epoch's forward and capture: one shared
@@ -267,25 +231,14 @@ impl LaneStateFamily for Gemma4Bundle {
         })
     }
 
-    /// Lanes shaped like the resident caches in lane-major arenas, with a
-    /// fork of the load's EAGLE `drafter` each. Q8 caches only (a park
-    /// copies Q8 rows).
+    /// Q8 views have the same shape as the resident caches.
     fn alloc_lane_state(
         &mut self,
         gpu: &mut Gpu,
         n: usize,
         slots: &LaneSlots,
         _exact: LaneRowExact,
-        drafter: Option<&mut dyn Speculator>,
     ) -> Result<LaneAlloc> {
-        let drafter = match drafter {
-            None => None,
-            Some(spec) => Some(
-                spec.drafter_any_mut()
-                    .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
-                    .ok_or("gemma4 window lanes take the Gemma 4 EAGLE drafter")?,
-            ),
-        };
         let (sliding, full) = (&self.state.kv_sliding, &self.state.kv_full);
         let [arena_sliding, arena_full] = slots.arenas.as_slice() else {
             return Err("gemma4 requires sliding and full KV arenas".into());
@@ -296,53 +249,22 @@ impl LaneStateFamily for Gemma4Bundle {
             gpu.attention_q8_0_kv_independent_max_lane_capacity(head_dim) >= sliding.max_seq;
         // halo 26B-A4B: 2 rows 36.6 ms vs 2 x 20.1 ms one-row (HIPF-545).
         let shared = self.prefill_rows > 1 && (2..=64).contains(&n) && lds_ok;
-        let verify_hidden = match drafter.as_deref() {
-            Some(drafter) if shared => {
-                let rows = n * (drafter.k() + 1);
-                Some(
-                    gpu.zeros(&[rows * self.config.dim], DType::F32)
-                        .map_err(|error| format!("gemma4 lane verify hidden: {error:?}"))?,
-                )
-            }
-            _ => None,
-        };
-        let mut staged = Gemma4Lanes {
-            lanes: Vec::with_capacity(n),
-            drafters: Vec::new(),
-            verify_hidden,
-        };
+        let mut lanes = Vec::with_capacity(n);
         for i in 0..n {
-            let lane = lane_view(gpu, arena_sliding, sliding, i).and_then(|kv_sliding| {
-                let lane = LaneKv {
-                    kv_sliding,
-                    kv_full: lane_view(gpu, arena_full, full, i)?,
-                };
-                let fork = drafter.as_deref().map(|d| d.fork(gpu)).transpose()?;
-                Ok((lane, fork))
+            lanes.push(LaneKv {
+                kv_sliding: lane_view(gpu, arena_sliding, sliding, i)?,
+                kv_full: lane_view(gpu, arena_full, full, i)?,
             });
-            match lane {
-                Ok((lane, fork)) => {
-                    staged.lanes.push(lane);
-                    staged.drafters.extend(fork);
-                }
-                Err(error) => {
-                    staged.free_gpu(gpu);
-                    return Err(error);
-                }
-            }
         }
-        self.lanes = Some(staged);
+        self.lanes = Some(Gemma4Lanes { lanes });
         Ok(LaneAlloc {
             policy: LaneBackingPolicy::ArenaCopy,
             shared,
-            windows: drafter.is_some(),
         })
     }
 
-    fn free_lane_state(&mut self, gpu: &mut Gpu) {
-        if let Some(staged) = self.lanes.take() {
-            staged.free_gpu(gpu);
-        }
+    fn free_lane_state(&mut self, _gpu: &mut Gpu) {
+        self.lanes = None;
     }
 
     fn lane_store(&self) -> Option<&LaneStore> {
@@ -353,41 +275,18 @@ impl LaneStateFamily for Gemma4Bundle {
         &mut self.lane_store
     }
 
-    /// The first `position` KV rows (and a window lane's cached seed row)
-    /// are copied, and a window lane's drafter fork adopts `drafter`'s
-    /// window state. The prompt's pool snapshots publish now (as on a client
-    /// cancel), and the resident state resets.
+    /// Publish the prompt snapshots before the resident state resets.
     fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
         lane: usize,
-        position: usize,
-        drafter: Option<&mut dyn Speculator>,
+        rows: usize,
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
         let staged = self.lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;
-        let from = match drafter {
-            None => None,
-            Some(spec) => Some(
-                spec.drafter_any_mut()
-                    .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
-                    .ok_or("a gemma4 window lane takes the Gemma 4 EAGLE drafter")?,
-            ),
-        };
-        let rows = position
-            + from
-                .as_deref()
-                .map_or(0, |d| usize::from(d.seed_row_cached()));
         let kv = &staged.lanes[lane];
         copy_rows(gpu, &kv.kv_sliding, &self.state.kv_sliding, rows)?;
         copy_rows(gpu, &kv.kv_full, &self.state.kv_full, rows)?;
-        if let Some(from) = from {
-            staged
-                .drafters
-                .get_mut(lane)
-                .ok_or("these gemma4 lanes run no speculative windows")?
-                .adopt_window(gpu, from)?;
-        }
         if let Some(session) = self.session.as_mut() {
             session.publish_captures();
             session.forget_live();
@@ -396,175 +295,45 @@ impl LaneStateFamily for Gemma4Bundle {
         Ok(())
     }
 
-    fn step_lane_windows(
-        &mut self,
-        gpus: &mut Gpus,
-        rows: &[(u64, usize)],
-    ) -> Result<Vec<LaneWindow>> {
-        let gpu = device(gpus)?;
-        let mut staged = self.lanes.take().ok_or("no gemma4 engine lanes staged")?;
-        let mut store = match self.lane_store.take() {
-            Some(store) => store,
-            None => {
-                self.lanes = Some(staged);
-                return Err("no gemma4 engine lanes staged".into());
-            }
-        };
-        let windows = self.lane_windows(gpu, &mut staged, &mut store, rows);
-        self.lanes = Some(staged);
-        self.lane_store = Some(store);
-        windows
-    }
-}
-
-impl Gemma4Bundle {
-    /// [`LaneStateFamily::step_lane_windows`] with the lanes taken out of the
-    /// bundle, which each window borrows as its target.
-    fn lane_windows(
-        &mut self,
+    fn fork_drafter(
+        &self,
         gpu: &mut Gpu,
-        staged: &mut Gemma4Lanes,
-        store: &mut LaneStore,
-        rows: &[(u64, usize)],
-    ) -> Result<Vec<LaneWindow>> {
-        // Every fork drafts the load's K; the shared forward takes 64 rows.
-        let fork_k = staged.drafters.first().map_or(0, |d| d.k());
-        let block_rows: usize = rows.iter().map(|&(_, drafts)| drafts.min(fork_k) + 1).sum();
-        if shares_verify(store.shared(), store.exact(), rows.len(), block_rows) {
-            return self.shared_windows(gpu, staged, store, rows);
-        }
-        let resident = self.state.n_tokens;
-        let eos = self.eos_tok;
-        let mut windows = Vec::with_capacity(rows.len());
-        for &(tag, drafts) in rows {
-            let index = store.lane_of(tag)?;
-            let (lane, drafter) = lane_and_fork(staged, index)?;
-            // The singleton's draft count: `MtpSpeculator::step` clamps it
-            // to the drafter's K the same way.
-            let k = drafts.min(drafter.k());
-            let at = store.position(index);
-            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
-            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
-            self.state.n_tokens = at;
-            let window = drafter.mtp_step(gpu, self, at, store.seed(index), &[], k, eos, None);
-            let advanced = self.state.n_tokens;
-            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
-            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
-            self.state.n_tokens = resident;
-            let window = window?;
-            let seed = *window
-                .committed
-                .last()
-                .ok_or("a gemma4 lane window committed no token")?;
-            store.advance(index, advanced - at, seed);
-            windows.push(LaneWindow {
-                committed: window.committed,
-                ar: false,
-                accepted: window.accepted,
-            });
-        }
-        Ok(windows)
+        spec: &mut dyn Speculator,
+    ) -> Result<Box<dyn LaneDrafter>> {
+        let drafter = spec
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
+            .ok_or("gemma4 window lanes require EAGLE or n-gram")?;
+        Ok(Box::new(drafter.fork(gpu)?))
     }
 
-    /// One window epoch whose lanes share one verify forward: each lane
-    /// drafts its block `[seed, drafts..]` on its swapped-in caches, one
-    /// forward over the arenas verifies every block (its rows map to its
-    /// lane), and each lane commits its greedy prefix from its block's rows
-    /// as the singleton's window does. A row is not bit-identical to the
-    /// singleton's verify (accepted lane-row drift, `serve.batch_exact`).
-    fn shared_windows(
+    fn swap_window_lane(&mut self, lane: usize, position: usize) -> &mut dyn SpecTarget {
+        let kv = &mut self.lanes.as_mut().expect("staged window lanes").lanes[lane];
+        std::mem::swap(&mut self.state.kv_sliding, &mut kv.kv_sliding);
+        std::mem::swap(&mut self.state.kv_full, &mut kv.kv_full);
+        self.state.n_tokens = position;
+        self
+    }
+
+    fn verify_lanes(
         &mut self,
         gpu: &mut Gpu,
-        staged: &mut Gemma4Lanes,
-        store: &mut LaneStore,
-        rows: &[(u64, usize)],
-    ) -> Result<Vec<LaneWindow>> {
-        let resident = self.state.n_tokens;
-        let mut blocks = Vec::with_capacity(rows.len());
-        for &(tag, drafts) in rows {
-            let index = store.lane_of(tag)?;
-            let (lane, drafter) = lane_and_fork(staged, index)?;
-            let k = drafts.min(drafter.k());
-            let at = store.position(index);
-            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
-            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
-            self.state.n_tokens = at;
-            let block = drafter.draft_block(gpu, self, at, store.seed(index), k);
-            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
-            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
-            self.state.n_tokens = resident;
-            blocks.push((index, block?));
-        }
-        let (mut tokens, mut positions, mut row_lanes) = (Vec::new(), Vec::new(), Vec::new());
-        for (index, block) in &blocks {
-            let at = store.position(*index);
-            tokens.extend_from_slice(block);
-            positions.extend(at..at + block.len());
-            row_lanes.extend(std::iter::repeat_n(*index, block.len()));
-        }
-        let n = tokens.len();
-        let dim = self.config.dim;
-        let hidden = staged
-            .verify_hidden
-            .as_ref()
-            .ok_or("gemma4 window lanes have no shared verify rows")?
-            .try_sub_offset(0, n * dim)?;
-        let mut picks = Vec::with_capacity(n);
+        tokens: &[u32],
+        rows: &LaneRows<'_>,
+        picks: &mut Vec<u32>,
+    ) -> Result<()> {
+        let staged = self.lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;
         run_lane_epoch(
             &self.config,
             &self.weights,
             &mut self.state,
             staged,
             gpu,
-            &tokens,
-            &LaneRows {
-                recipe: EpochRecipe::LaneRows,
-                slots: store.slots(),
-                capture: LaneCapture::Hidden(&hidden),
-                positions: &positions,
-                active_mask: u64::MAX >> (64 - n),
-                row_slot: Some(&row_lanes),
-            },
-            Some(&mut picks),
-        )?;
-        let eos = self.eos_tok;
-        let mut windows = Vec::with_capacity(blocks.len());
-        let mut row = 0;
-        for (index, block) in blocks {
-            let drafter = staged
-                .drafters
-                .get_mut(index)
-                .ok_or("these gemma4 lanes run no speculative windows")?;
-            let rows = row..row + block.len();
-            let block_hidden = hidden.sub_offset(row * dim, block.len() * dim);
-            let window =
-                drafter.commit_greedy(gpu, &block, &picks[rows], &block_hidden, dim, eos)?;
-            row += block.len();
-            let seed = *window
-                .committed
-                .last()
-                .ok_or("a gemma4 lane window committed no token")?;
-            store.advance(index, window.committed.len(), seed);
-            windows.push(LaneWindow {
-                committed: window.committed,
-                ar: false,
-                accepted: window.accepted,
-            });
-        }
-        Ok(windows)
+            tokens,
+            rows,
+            matches!(rows.capture, LaneCapture::Hidden(_)).then_some(picks),
+        )
     }
-}
-
-/// Lane `index`'s caches and drafter fork.
-fn lane_and_fork(
-    staged: &mut Gemma4Lanes,
-    index: usize,
-) -> Result<(&mut LaneKv, &mut Gemma4Drafter)> {
-    let drafter = staged
-        .drafters
-        .get_mut(index)
-        .ok_or("these gemma4 lanes run no speculative windows")?;
-    Ok((&mut staged.lanes[index], drafter))
 }
 
 #[cfg(feature = "lab")]
@@ -602,10 +371,10 @@ fn lab_kv_rows(gpu: &mut Gpu, caches: &[&KvCache], rows: usize) -> Result<Vec<u8
 
 #[cfg(test)]
 mod tests {
-    use super::shares_verify;
     use hipfire_config::LaneRowExact::{self, Greedy, GreedySeeded, Off};
     use hipfire_runtime::batch_exact::ExactAck;
     use hipfire_runtime::lane_store::lane_rows_exact;
+    use hipfire_runtime::lane_store::shares_verify;
 
     const MODES: [LaneRowExact; 3] = [Off, Greedy, GreedySeeded];
 

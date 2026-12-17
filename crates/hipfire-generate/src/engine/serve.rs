@@ -744,6 +744,15 @@ impl Driver {
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
+        let logprobs = req
+            .original_msg
+            .get("logprobs")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || req
+                .original_msg
+                .get("top_logprobs")
+                .is_some_and(|value| !value.is_null());
         let spec = speculative(
             m,
             request_route,
@@ -753,6 +762,7 @@ impl Driver {
             prompt.len(),
             budget,
             stops,
+            logprobs,
             &self.gpu_arch,
             drafter,
         );
@@ -1055,6 +1065,7 @@ fn speculative(
     prompt_len: usize,
     budget: usize,
     stops: bool,
+    logprobs: bool,
     gpu_arch: &str,
     drafter: Option<&dyn Speculator>,
 ) -> Result<SpecRequest, Option<String>> {
@@ -1063,10 +1074,12 @@ fn speculative(
     if route == GenerationRoute::Gemma4Ar {
         // The Gemma 4 load sizes its state to `max_seq` (`load_gemma4_bundle`).
         let cache_cap = m.max_seq;
-        if let Some(reason) = crate::dense::gemma4_eagle_declines(
+        if let Some(reason) = crate::dense::gemma4_spec_declines(
             Some(drafter),
             false,
             sampler.temperature,
+            hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
+            logprobs,
             prompt_len,
             budget,
             cache_cap,
@@ -1075,7 +1088,7 @@ fn speculative(
         }
         return Ok(SpecRequest {
             config: crate::dense::gemma4_spec_config(sampler, seed, false),
-            stamp: crate::dense::gemma4_eagle_engine_done,
+            stamp: crate::dense::gemma4_spec_engine_done,
         });
     }
     match route {

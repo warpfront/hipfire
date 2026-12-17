@@ -297,8 +297,8 @@ pub fn build_speculator(
     // Spec-capable arches with a `SpecTarget` impl: dense LLaMA family
     // (0 = LLaMA/Mistral, 1 = plain Qwen3), qwen35 DeltaNet (5/6), Qwen2
     // (7 = VibeThinker, own `Qwen2State` KV), dots-ocr (8, VL decode-phase),
-    // minimax (10), lfm2moe (11, conv-state rollback), cohere2moe (12).
-    if ngram_enabled && matches!(arch_id, 0 | 1 | 5 | 6 | 7 | 8 | 10 | 11 | 12) {
+    // minimax (10), lfm2moe (11), cohere2moe (12), and Gemma 4 (13).
+    if ngram_enabled && matches!(arch_id, 0 | 1 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13) {
         // Default K=12: the batched (weight-BW-bound) verify makes wider draft
         // windows nearly free, and an n-gram K-sweep (vibethinker-3b, 2026-06-23)
         // showed acceptance saturates at K≈12 (tau ~0.38) — K=12 peaks decode
@@ -329,7 +329,7 @@ pub fn build_speculator(
     }
     // Nothing armed: record the input that left the n-gram route off (the
     // daemon records the DFlash draft decision, the loader the MTP head's).
-    if matches!(arch_id, 0 | 1 | 5 | 6 | 7 | 8 | 10 | 11 | 12) {
+    if matches!(arch_id, 0 | 1 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13) {
         hipfire_config::load_summary::note(
             hipfire_config::load_summary::Facet::SpecOff,
             "ngram off: speculation.ngram=off",

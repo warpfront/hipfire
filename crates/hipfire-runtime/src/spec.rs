@@ -288,6 +288,20 @@ pub trait SpecTarget {
         block_size: usize,
     ) -> Result<Box<dyn SpecScratch>, String>;
 
+    /// A target that owns session restore needs the full prompt, not just
+    /// the suffix after the planned hit.
+    fn ngram_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        _prompt: &[u32],
+        suffix: &[u32],
+        start: usize,
+        reset: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<SpecAdvance, String> {
+        self.spec_advance(gpu, suffix, start, reset, abort, None)
+    }
+
     /// Advance the target over `tokens` from absolute `start_pos` (chunked,
     /// abortable), returning the greedy argmax at the LAST position. `reset`
     /// zeroes recurrent + KV state first (cache-miss prefill); `false` continues
