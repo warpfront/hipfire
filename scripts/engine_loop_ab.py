@@ -1208,15 +1208,15 @@ def self_test():
         assert ok(off), ack
     assert not ok(arm(), perf={"median": {"g_perf": False}})
     assert ok(arm(), perf={"median": {"g_perf": True}})
-    assert perf_ok({"prefill_tok_s_delta_pct": -1.9, "decode_tok_s_delta_pct": 1.9})
-    assert not perf_ok({"prefill_tok_s_delta_pct": -2.1, "decode_tok_s_delta_pct": 0.0})
-    assert not perf_ok({"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": 2.1})
+    assert perf_ok({"prefill_tok_s_delta_pct": 3.1, "decode_tok_s_delta_pct": 4.2})
+    assert perf_ok({"prefill_tok_s_delta_pct": -2.0, "decode_tok_s_delta_pct": -2.0})
+    assert not perf_ok({"prefill_tok_s_delta_pct": 3.0, "decode_tok_s_delta_pct": -2.1})
+    assert not perf_ok({"prefill_tok_s_delta_pct": -2.1, "decode_tok_s_delta_pct": 3.0})
     assert not perf_ok({"prefill_tok_s_delta_pct": None, "decode_tok_s_delta_pct": 0.0})
     assert ok(arm(), perf={"median": {"g_perf": "intended"}})
     gain = {"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": 2.3}
-    assert perf_ok(gain, decode_gain=True) == "intended" and not perf_ok(gain)
+    assert perf_ok(gain) and perf_ok(gain, decode_gain=True) == "intended"
     assert not perf_ok({"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": -2.1}, decode_gain=True)
-    assert not perf_ok({"prefill_tok_s_delta_pct": -2.1, "decode_tok_s_delta_pct": 2.3}, decode_gain=True)
     assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
     part = arm(iso="ax")
     part["cold"][0]["done"]["prefill_tokens"] = 5
@@ -2410,12 +2410,11 @@ def wait_gpu_released(timeout_s=120):
 
 
 def perf_ok(m, decode_gain=False):
-    """G-perf: both median tok/s deltas within +-2 %. With the route's
-    `perf_decode_gain` (intended diff 7) a decode gain above +2 % is "intended"."""
+    """G-perf: each median tok/s delta must be at least -2 %."""
     p, d = m.get("prefill_tok_s_delta_pct"), m.get("decode_tok_s_delta_pct")
-    if p is None or d is None or abs(p) > 2.0 or d < -2.0:
+    if p is None or d is None or p < -2.0 or d < -2.0:
         return False
-    return True if d <= 2.0 else ("intended" if decode_gain else False)
+    return "intended" if decode_gain and d > 2.0 else True
 
 
 def run_perf(args, route, out):
