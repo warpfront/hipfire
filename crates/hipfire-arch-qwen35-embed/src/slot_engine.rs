@@ -184,15 +184,34 @@ impl EmbedSlotEngine {
             })
             .map_err(|e| format!("spawn embed engine thread: {e}"))?;
 
+        let engine = Self {
+            tx: Some(tx),
+            stats,
+            handle: Some(handle),
+        };
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                tx: Some(tx),
-                stats,
-                handle: Some(handle),
-            }),
+            Ok(Ok(())) => Ok(engine),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("embed engine thread died during startup".to_string()),
         }
+    }
+
+    fn stop_and_join(&mut self) -> Result<(), String> {
+        self.tx = None;
+        match self.handle.take() {
+            Some(h) => h
+                .join()
+                .map_err(|_| "qwen35-embed: engine thread panicked".to_string())?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for EmbedSlotEngine {
+    fn drop(&mut self) {
+        // EOF and failed startup can bypass explicit shutdown. The worker
+        // releases the tower and its staging resources before HIP teardown.
+        let _ = self.stop_and_join();
     }
 }
 
@@ -242,13 +261,7 @@ impl SlotEngineHandle for EmbedSlotEngine {
     }
 
     fn shutdown(mut self: Box<Self>) -> Result<(), String> {
-        self.tx = None;
-        match self.handle.take() {
-            Some(h) => h
-                .join()
-                .map_err(|_| "qwen35-embed: engine thread panicked".to_string())?,
-            None => Ok(()),
-        }
+        self.stop_and_join()
     }
 }
 
@@ -566,6 +579,33 @@ fn finish(cmds: Vec<Cmd>, out: Vec<Vec<Result<EmbedResponse, String>>>) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn drop_waits_for_worker_cleanup_and_shutdown_propagates_errors() {
+        for explicit in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (done, finished) = sync_channel(1);
+            let handle = std::thread::spawn(move || {
+                assert!(matches!(
+                    rx.recv_timeout(Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+                done.send(()).unwrap();
+                Err("injected cleanup error".into())
+            });
+            let engine = Box::new(EmbedSlotEngine {
+                tx: Some(tx),
+                stats: Arc::new(Mutex::new(EngineStats::default())),
+                handle: Some(handle),
+            });
+            if explicit {
+                assert_eq!(engine.shutdown().unwrap_err(), "injected cleanup error");
+            } else {
+                drop(engine);
+            }
+            assert_eq!(finished.try_recv(), Ok(()));
+        }
+    }
 
     fn config() -> SlotEngineConfig {
         SlotEngineConfig {
