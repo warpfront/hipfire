@@ -7,7 +7,7 @@
       "-o"
     ],
     "code_object": "g4_probe.gfx1201.co",
-    "code_object_sha256": "936162d43876359123f3c864aa3217c1beac00683d7c23b8398b78ab32251c26",
+    "code_object_sha256": "e3968b3af3cad1f7aa665ef8b934b56d51c86498f6d72fdff8eb535a9f896bf0",
     "hipcc": "/opt/rocm/bin/hipcc",
     "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
     "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
@@ -19,7 +19,7 @@
     16777216
   ],
   "identity": {
-    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
     "arch": "gfx1201",
     "bus": "0000:03:00.0",
     "compute_units": 64,
@@ -33,13 +33,13 @@
       "allocations": [
         {
           "address_range": {
-            "base": "0x7fb96e200000",
+            "base": "0x735461a00000",
             "bytes": 16777216
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
-          "base": "0x7fb96e200000",
+          "base": "0x735461a00000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -58,13 +58,13 @@
         },
         {
           "address_range": {
-            "base": "0x7fbb81e12000",
+            "base": "0x735675c12000",
             "bytes": 707200
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
-          "base": "0x7fbb81e12000",
+          "base": "0x735675c12000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -96,10 +96,19 @@
         "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
       ]
     },
-    "git_commit": "ae64d41291",
-    "kernel": "7.0.0-43-generic",
+    "git_commit": "76cc88f158",
+    "kernel": "7.0.0-48-generic",
     "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
     "plan": [
+      {
+        "row": "pre_writer_after_barrier",
+        "rungs": [
+          "none",
+          "wait",
+          "wait_inter_node",
+          "wait_system"
+        ]
+      },
       {
         "row": "war_pre_writer",
         "rungs": [
@@ -111,21 +120,12 @@
           "wait_global",
           "wait_system"
         ]
-      },
-      {
-        "row": "pre_writer_after_barrier",
-        "rungs": [
-          "none",
-          "wait",
-          "wait_inter_node",
-          "wait_system"
-        ]
       }
     ],
     "rocm_version": "10.1.0",
     "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
     "stack": {
-      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
       "amdgpu_params": {
         "cwsr_enable": "1",
         "hws_max_conc_proc": "-1",
@@ -145,7 +145,7 @@
         "pfp": "0x00000bea",
         "rlc": "0x00be7da0"
       },
-      "kernel": "7.0.0-43-generic",
+      "kernel": "7.0.0-48-generic",
       "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
       "pci_device": "0x7551",
       "pci_revision": "0xc0",
@@ -161,7 +161,7 @@
     "stack_checks": {
       "complete": true,
       "inapplicable": [
-        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+        "firmware.mec2: absent (/sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this arch's driver)"
       ]
     },
     "stack_extra": {
@@ -222,22 +222,22 @@
       "pci_vendor": "0x1002",
       "power_dpm_force_performance_level": "auto"
     },
-    "started_at": "2026-12-01T11:19:52Z",
+    "started_at": "2026-12-17T19:26:43Z",
     "transport": {
       "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
       "buffers": [
         {
-          "base": "0x7fbb81e00000",
+          "base": "0x735675c00000",
           "bytes": 65536,
           "name": "aux"
         },
         {
-          "base": "0x7fbb81e10000",
+          "base": "0x735675c10000",
           "bytes": 4096,
           "name": "result"
         },
         {
-          "base": "0x7fbb81e11000",
+          "base": "0x735675c11000",
           "bytes": 1536,
           "name": "keys"
         }
@@ -296,7 +296,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 6.137490076,
+            "seconds": 6.025792176,
             "stale_trials": 131072,
             "trials": 131072,
             "words": {
@@ -304,7 +304,7 @@
               "canary_checked": 0,
               "checked": 137438953472,
               "first_writer": 0,
-              "future": 29728974112,
+              "future": 29872093424,
               "old": 0,
               "other": 0
             }
@@ -316,7 +316,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 0.631202186,
+            "seconds": 0.635538556,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -324,7 +324,7 @@
               "canary_checked": 0,
               "checked": 17179869184,
               "first_writer": 0,
-              "future": 3815656264,
+              "future": 3835334312,
               "old": 0,
               "other": 0
             }
@@ -340,7 +340,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 1.117978979,
+            "seconds": 1.111308699,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -348,7 +348,7 @@
               "canary_checked": 0,
               "checked": 137438953472,
               "first_writer": 0,
-              "future": 62411142272,
+              "future": 62417052736,
               "old": 0,
               "other": 0
             }
@@ -360,7 +360,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 0.972650556,
+            "seconds": 0.969482928,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -368,7 +368,7 @@
               "canary_checked": 0,
               "checked": 137438953472,
               "first_writer": 0,
-              "future": 62835837728,
+              "future": 62872603072,
               "old": 0,
               "other": 0
             }
@@ -380,17 +380,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 31744,
-              "producer_consumer_same_wgp": 1024,
+              "producer_consumer_cross_wgp": 31616,
+              "producer_consumer_same_wgp": 1152,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 0,
               "reader_consumer_same_wgp": 32768,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 31744,
-              "reader_producer_same_wgp": 1024
+              "reader_producer_cross_wgp": 31616,
+              "reader_producer_same_wgp": 1152
             },
             "reader_cover_dwords": 2048,
-            "seconds": 0.533578274,
+            "seconds": 0.543250382,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -398,7 +398,7 @@
               "canary_checked": 0,
               "checked": 8589934592,
               "first_writer": 0,
-              "future": 1649340736,
+              "future": 1672996704,
               "old": 0,
               "other": 0
             }
@@ -410,7 +410,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 0.455170553,
+            "seconds": 0.460021846,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -418,7 +418,7 @@
               "canary_checked": 0,
               "checked": 8589934592,
               "first_writer": 0,
-              "future": 1651274912,
+              "future": 1661791128,
               "old": 0,
               "other": 0
             }
@@ -430,17 +430,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 31744,
-              "producer_consumer_same_wgp": 1024,
+              "producer_consumer_cross_wgp": 32000,
+              "producer_consumer_same_wgp": 768,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 0,
               "reader_consumer_same_wgp": 32768,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 31744,
-              "reader_producer_same_wgp": 1024
+              "reader_producer_cross_wgp": 32000,
+              "reader_producer_same_wgp": 768
             },
             "reader_cover_dwords": 32768,
-            "seconds": 0.889974802,
+            "seconds": 0.888173745,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -448,7 +448,7 @@
               "canary_checked": 0,
               "checked": 137438953472,
               "first_writer": 0,
-              "future": 43260425072,
+              "future": 42794047088,
               "old": 0,
               "other": 0
             }
@@ -460,7 +460,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 0.919580458,
+            "seconds": 0.914684464,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -468,7 +468,7 @@
               "canary_checked": 0,
               "checked": 137438953472,
               "first_writer": 0,
-              "future": 49164543896,
+              "future": 49225476136,
               "old": 0,
               "other": 0
             }
@@ -478,7 +478,7 @@
         "emits": "no packet",
         "emits_dwords": [],
         "rung": "none",
-        "seconds": 11.657625884,
+        "seconds": 11.548252796000002,
         "stale": true,
         "stale_trials": 245760,
         "trials": 245760,
@@ -487,7 +487,7 @@
           "canary_checked": 0,
           "checked": 721554505728,
           "first_writer": 0,
-          "future": 254517194992,
+          "future": 254351394600,
           "old": 0,
           "other": 0
         }
@@ -505,7 +505,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 5.71040906,
+            "seconds": 5.694951541,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -525,7 +525,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 4.774392527,
+            "seconds": 4.753680973,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -549,7 +549,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.458061938,
+            "seconds": 7.510231582,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -569,879 +569,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.40593458,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 254464,
-              "producer_consumer_same_wgp": 7680,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 254464,
-              "reader_producer_same_wgp": 7680
-            },
-            "reader_cover_dwords": 2048,
-            "seconds": 3.939010653,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 2048,
-            "seconds": 3.443789554,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253696,
-              "producer_consumer_same_wgp": 8448,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253696,
-              "reader_producer_same_wgp": 8448
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.7670876490000005,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 9.005550887,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          }
-        ],
-        "dword_count": 2,
-        "emits": "CS_PARTIAL_FLUSH",
-        "emits_dwords": [
-          "c0004600",
-          "00000407"
-        ],
-        "rung": "wait",
-        "seconds": 48.504236848,
-        "stale": false,
-        "stale_trials": 0,
-        "trials": 1048576,
-        "words": {
-          "canary_bad": 0,
-          "canary_checked": 0,
-          "checked": 4810363371520,
-          "first_writer": 0,
-          "future": 0,
-          "old": 0,
-          "other": 0
-        }
-      },
-      {
-        "cells": [
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 4096,
-            "seconds": 5.778119189,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 4096,
-            "seconds": 4.79821952,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.616728768,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 6.353651855,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253696,
-              "producer_consumer_same_wgp": 8448,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253696,
-              "reader_producer_same_wgp": 8448
-            },
-            "reader_cover_dwords": 2048,
-            "seconds": 4.011427389,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 2048,
-            "seconds": 3.463511391,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 252928,
-              "producer_consumer_same_wgp": 9216,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 252928,
-              "reader_producer_same_wgp": 9216
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.786321086,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 8.980339716,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          }
-        ],
-        "dword_count": 10,
-        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (HipLlvmVmemL1: GLV|GL1)",
-        "emits_dwords": [
-          "c0004600",
-          "00000407",
-          "c0065800",
-          "00000000",
-          "ffffffff",
-          "00ffffff",
-          "00000000",
-          "00000000",
-          "0000000a",
-          "00000300"
-        ],
-        "rung": "wait_vmem",
-        "seconds": 48.788318914,
-        "stale": false,
-        "stale_trials": 0,
-        "trials": 1048576,
-        "words": {
-          "canary_bad": 0,
-          "canary_checked": 0,
-          "checked": 4810363371520,
-          "first_writer": 0,
-          "future": 0,
-          "old": 0,
-          "other": 0
-        }
-      },
-      {
-        "cells": [
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 4096,
-            "seconds": 5.7409804300000005,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 4096,
-            "seconds": 4.780689436,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.570099126,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 6.350739879,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253312,
-              "producer_consumer_same_wgp": 8832,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253312,
-              "reader_producer_same_wgp": 8832
-            },
-            "reader_cover_dwords": 2048,
-            "seconds": 3.955350091,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 2048,
-            "seconds": 3.458843112,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 251648,
-              "producer_consumer_same_wgp": 10496,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 251648,
-              "reader_producer_same_wgp": 10496
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.769926335,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 8.975261565,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          }
-        ],
-        "dword_count": 10,
-        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x10180 (acquire_inter_node_gfx12: GLK|GLV|SEQ)",
-        "emits_dwords": [
-          "c0004600",
-          "00000407",
-          "c0065800",
-          "00000000",
-          "ffffffff",
-          "00ffffff",
-          "00000000",
-          "00000000",
-          "0000000a",
-          "00010180"
-        ],
-        "rung": "wait_inter_node",
-        "seconds": 48.601889974,
-        "stale": false,
-        "stale_trials": 0,
-        "trials": 1048576,
-        "words": {
-          "canary_bad": 0,
-          "canary_checked": 0,
-          "checked": 4810363371520,
-          "first_writer": 0,
-          "future": 0,
-          "old": 0,
-          "other": 0
-        }
-      },
-      {
-        "cells": [
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 4096,
-            "seconds": 5.709162249,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 4096,
-            "seconds": 4.793335893,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.503211124,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 6.354805434,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253952,
-              "producer_consumer_same_wgp": 8192,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253952,
-              "reader_producer_same_wgp": 8192
-            },
-            "reader_cover_dwords": 2048,
-            "seconds": 3.953446123,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 1048576,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 2048,
-            "seconds": 3.45754934,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 68719476736,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253824,
-              "producer_consumer_same_wgp": 8320,
-              "producer_distinct_wgps_max": 32,
-              "reader_consumer_cross_wgp": 0,
-              "reader_consumer_same_wgp": 262144,
-              "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253824,
-              "reader_producer_same_wgp": 8320
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.770810215,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16777216,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 8.975140952,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          }
-        ],
-        "dword_count": 10,
-        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (SameAgentParallelL1: GLK|GLV|GL1)",
-        "emits_dwords": [
-          "c0004600",
-          "00000407",
-          "c0065800",
-          "00000000",
-          "ffffffff",
-          "00ffffff",
-          "00000000",
-          "00000000",
-          "0000000a",
-          "00000380"
-        ],
-        "rung": "wait_l1",
-        "seconds": 48.51746133,
-        "stale": false,
-        "stale_trials": 0,
-        "trials": 1048576,
-        "words": {
-          "canary_bad": 0,
-          "canary_checked": 0,
-          "checked": 4810363371520,
-          "first_writer": 0,
-          "future": 0,
-          "old": 0,
-          "other": 0
-        }
-      },
-      {
-        "cells": [
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 4096,
-            "seconds": 5.71986565,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 16384,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 4096,
-            "seconds": 4.789698418,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 137438953472,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "contig",
-            "placement": {
-              "consumer_distinct_wgps_max": 32,
-              "producer_distinct_wgps_max": 32,
-              "reader_distinct_wgps_max": 32
-            },
-            "reader_cover_dwords": 32768,
-            "seconds": 7.539923537,
-            "stale_trials": 0,
-            "trials": 131072,
-            "words": {
-              "canary_bad": 0,
-              "canary_checked": 0,
-              "checked": 1099511627776,
-              "first_writer": 0,
-              "future": 0,
-              "old": 0,
-              "other": 0
-            }
-          },
-          {
-            "first_stale_trial": null,
-            "footprint_bytes": 131072,
-            "ibs": 2048,
-            "layout": "il32",
-            "placement": {},
-            "reader_cover_dwords": 32768,
-            "seconds": 6.34636902,
+            "seconds": 6.325056137,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1471,7 +599,7 @@
               "reader_producer_same_wgp": 8064
             },
             "reader_cover_dwords": 2048,
-            "seconds": 3.95535625,
+            "seconds": 3.936280403,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1491,7 +619,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.461136129,
+            "seconds": 3.441089143,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1521,7 +649,7 @@
               "reader_producer_same_wgp": 8192
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.772726651,
+            "seconds": 7.772164071,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1541,7 +669,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 8.997820224,
+            "seconds": 8.924836447,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1555,22 +683,14 @@
             }
           }
         ],
-        "dword_count": 10,
-        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0xc380 (RadvGlobal: +GL2 INV|WB)",
+        "dword_count": 2,
+        "emits": "CS_PARTIAL_FLUSH",
         "emits_dwords": [
           "c0004600",
-          "00000407",
-          "c0065800",
-          "00000000",
-          "ffffffff",
-          "00ffffff",
-          "00000000",
-          "00000000",
-          "0000000a",
-          "0000c380"
+          "00000407"
         ],
-        "rung": "wait_global",
-        "seconds": 48.582895879000006,
+        "rung": "wait",
+        "seconds": 48.358290296999996,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,
@@ -1597,7 +717,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 5.751081828,
+            "seconds": 5.711495875,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1617,7 +737,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 4.802178062,
+            "seconds": 4.765580432,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1641,7 +761,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.560352256,
+            "seconds": 7.620647041,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1661,7 +781,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.377530676,
+            "seconds": 6.334760685,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1691,7 +811,7 @@
               "reader_producer_same_wgp": 8320
             },
             "reader_cover_dwords": 2048,
-            "seconds": 3.9745137120000003,
+            "seconds": 3.949672965,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1711,7 +831,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.543143049,
+            "seconds": 3.4532260519999998,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1741,7 +861,7 @@
               "reader_producer_same_wgp": 6912
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.800996471,
+            "seconds": 7.784083409,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1761,7 +881,887 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 9.007157463,
+            "seconds": 8.935057238,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          }
+        ],
+        "dword_count": 10,
+        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (HipLlvmVmemL1: GLV|GL1)",
+        "emits_dwords": [
+          "c0004600",
+          "00000407",
+          "c0065800",
+          "00000000",
+          "ffffffff",
+          "00ffffff",
+          "00000000",
+          "00000000",
+          "0000000a",
+          "00000300"
+        ],
+        "rung": "wait_vmem",
+        "seconds": 48.554523697,
+        "stale": false,
+        "stale_trials": 0,
+        "trials": 1048576,
+        "words": {
+          "canary_bad": 0,
+          "canary_checked": 0,
+          "checked": 4810363371520,
+          "first_writer": 0,
+          "future": 0,
+          "old": 0,
+          "other": 0
+        }
+      },
+      {
+        "cells": [
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 4096,
+            "seconds": 5.725927313,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 4096,
+            "seconds": 4.767789452,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.455033391,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 6.33968201,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 254080,
+              "producer_consumer_same_wgp": 8064,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 254080,
+              "reader_producer_same_wgp": 8064
+            },
+            "reader_cover_dwords": 2048,
+            "seconds": 3.9505927610000002,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 2048,
+            "seconds": 3.4546578439999998,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 255232,
+              "producer_consumer_same_wgp": 6912,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 255232,
+              "reader_producer_same_wgp": 6912
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.786693006,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 8.941156439,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          }
+        ],
+        "dword_count": 10,
+        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x10180 (acquire_inter_node_gfx12: GLK|GLV|SEQ)",
+        "emits_dwords": [
+          "c0004600",
+          "00000407",
+          "c0065800",
+          "00000000",
+          "ffffffff",
+          "00ffffff",
+          "00000000",
+          "00000000",
+          "0000000a",
+          "00010180"
+        ],
+        "rung": "wait_inter_node",
+        "seconds": 48.421532216,
+        "stale": false,
+        "stale_trials": 0,
+        "trials": 1048576,
+        "words": {
+          "canary_bad": 0,
+          "canary_checked": 0,
+          "checked": 4810363371520,
+          "first_writer": 0,
+          "future": 0,
+          "old": 0,
+          "other": 0
+        }
+      },
+      {
+        "cells": [
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 4096,
+            "seconds": 5.698621328,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 4096,
+            "seconds": 4.760398993,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.57345976,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 6.35132536,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 255104,
+              "producer_consumer_same_wgp": 7040,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 255104,
+              "reader_producer_same_wgp": 7040
+            },
+            "reader_cover_dwords": 2048,
+            "seconds": 3.951022071,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 2048,
+            "seconds": 3.453236297,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 253440,
+              "producer_consumer_same_wgp": 8704,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 253440,
+              "reader_producer_same_wgp": 8704
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.783280931,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 8.933618846,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          }
+        ],
+        "dword_count": 10,
+        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (SameAgentParallelL1: GLK|GLV|GL1)",
+        "emits_dwords": [
+          "c0004600",
+          "00000407",
+          "c0065800",
+          "00000000",
+          "ffffffff",
+          "00ffffff",
+          "00000000",
+          "00000000",
+          "0000000a",
+          "00000380"
+        ],
+        "rung": "wait_l1",
+        "seconds": 48.504963586,
+        "stale": false,
+        "stale_trials": 0,
+        "trials": 1048576,
+        "words": {
+          "canary_bad": 0,
+          "canary_checked": 0,
+          "checked": 4810363371520,
+          "first_writer": 0,
+          "future": 0,
+          "old": 0,
+          "other": 0
+        }
+      },
+      {
+        "cells": [
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 4096,
+            "seconds": 5.710499855,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 4096,
+            "seconds": 4.7727941430000005,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.608023524,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 6.336624943,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 253568,
+              "producer_consumer_same_wgp": 8576,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 253568,
+              "reader_producer_same_wgp": 8576
+            },
+            "reader_cover_dwords": 2048,
+            "seconds": 3.942244968,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 2048,
+            "seconds": 3.4491004849999998,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 254336,
+              "producer_consumer_same_wgp": 7808,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 254336,
+              "reader_producer_same_wgp": 7808
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.779333184,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 8.933041392,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          }
+        ],
+        "dword_count": 10,
+        "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0xc380 (RadvGlobal: +GL2 INV|WB)",
+        "emits_dwords": [
+          "c0004600",
+          "00000407",
+          "c0065800",
+          "00000000",
+          "ffffffff",
+          "00ffffff",
+          "00000000",
+          "00000000",
+          "0000000a",
+          "0000c380"
+        ],
+        "rung": "wait_global",
+        "seconds": 48.531662494,
+        "stale": false,
+        "stale_trials": 0,
+        "trials": 1048576,
+        "words": {
+          "canary_bad": 0,
+          "canary_checked": 0,
+          "checked": 4810363371520,
+          "first_writer": 0,
+          "future": 0,
+          "old": 0,
+          "other": 0
+        }
+      },
+      {
+        "cells": [
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 4096,
+            "seconds": 5.714714947,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16384,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 4096,
+            "seconds": 4.779145676,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 137438953472,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_distinct_wgps_max": 32,
+              "reader_distinct_wgps_max": 32
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.885805123,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 131072,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 6.391947893,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 254336,
+              "producer_consumer_same_wgp": 7808,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 254336,
+              "reader_producer_same_wgp": 7808
+            },
+            "reader_cover_dwords": 2048,
+            "seconds": 3.9661479120000003,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 1048576,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 2048,
+            "seconds": 3.4681428260000002,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 68719476736,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "contig",
+            "placement": {
+              "consumer_distinct_wgps_max": 32,
+              "producer_consumer_cross_wgp": 253184,
+              "producer_consumer_same_wgp": 8960,
+              "producer_distinct_wgps_max": 32,
+              "reader_consumer_cross_wgp": 0,
+              "reader_consumer_same_wgp": 262144,
+              "reader_distinct_wgps_max": 32,
+              "reader_producer_cross_wgp": 253184,
+              "reader_producer_same_wgp": 8960
+            },
+            "reader_cover_dwords": 32768,
+            "seconds": 7.785473929,
+            "stale_trials": 0,
+            "trials": 131072,
+            "words": {
+              "canary_bad": 0,
+              "canary_checked": 0,
+              "checked": 1099511627776,
+              "first_writer": 0,
+              "future": 0,
+              "old": 0,
+              "other": 0
+            }
+          },
+          {
+            "first_stale_trial": null,
+            "footprint_bytes": 16777216,
+            "ibs": 2048,
+            "layout": "il32",
+            "placement": {},
+            "reader_cover_dwords": 32768,
+            "seconds": 8.970326562,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1790,7 +1790,7 @@
           "0000c3b1"
         ],
         "rung": "wait_system",
-        "seconds": 48.816953516999995,
+        "seconds": 48.961704868,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,

@@ -1,7 +1,7 @@
 {
   "schema": "railgun.g4.cache_table.v1",
   "identity": {
-    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
     "arch": "gfx1201",
     "bus": "0000:03:00.0",
     "compute_units": 64,
@@ -15,13 +15,13 @@
       "allocations": [
         {
           "address_range": {
-            "base": "0x7ab9dd400000",
+            "base": "0x7db8c3000000",
             "bytes": 16777216
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
-          "base": "0x7ab9dd400000",
+          "base": "0x7db8c3000000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -40,13 +40,13 @@
         },
         {
           "address_range": {
-            "base": "0x7abbf1412000",
+            "base": "0x7dbadd412000",
             "bytes": 707200
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
-          "base": "0x7abbf1412000",
+          "base": "0x7dbadd412000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -78,8 +78,8 @@
         "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
       ]
     },
-    "git_commit": "ae64d41291",
-    "kernel": "7.0.0-43-generic",
+    "git_commit": "76cc88f158",
+    "kernel": "7.0.0-48-generic",
     "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
     "plan": [
       {
@@ -114,7 +114,7 @@
     "rocm_version": "10.1.0",
     "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
     "stack": {
-      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
       "amdgpu_params": {
         "cwsr_enable": "1",
         "hws_max_conc_proc": "-1",
@@ -134,7 +134,7 @@
         "pfp": "0x00000bea",
         "rlc": "0x00be7da0"
       },
-      "kernel": "7.0.0-43-generic",
+      "kernel": "7.0.0-48-generic",
       "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
       "pci_device": "0x7551",
       "pci_revision": "0xc0",
@@ -150,7 +150,7 @@
     "stack_checks": {
       "complete": true,
       "inapplicable": [
-        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+        "firmware.mec2: absent (/sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this arch's driver)"
       ]
     },
     "stack_extra": {
@@ -211,22 +211,22 @@
       "pci_vendor": "0x1002",
       "power_dpm_force_performance_level": "auto"
     },
-    "started_at": "2026-12-01T11:11:25Z",
+    "started_at": "2026-12-17T19:10:16Z",
     "transport": {
       "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
       "buffers": [
         {
-          "base": "0x7abbf1400000",
+          "base": "0x7dbadd400000",
           "bytes": 65536,
           "name": "aux"
         },
         {
-          "base": "0x7abbf1410000",
+          "base": "0x7dbadd410000",
           "bytes": 4096,
           "name": "result"
         },
         {
-          "base": "0x7abbf1411000",
+          "base": "0x7dbadd411000",
           "bytes": 1536,
           "name": "keys"
         }
@@ -273,83 +273,11 @@
       "-o"
     ],
     "code_object": "g4_probe.gfx1201.co",
-    "code_object_sha256": "c5f7b33d6407537616a27c6cfb1c4b6255787eaeaaabc5d4f6b2e1aabddcec36",
+    "code_object_sha256": "448c5e111199cb0469a13ee7a5385111de9204c2c341cf57463871c392acfb97",
     "hipcc": "/opt/rocm/bin/hipcc",
     "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
     "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
   },
-  "merged_from": [
-    {
-      "row": "pre_writer_after_barrier",
-      "receipt": "invocations/hip-pw.pre_writer_after_barrier.json",
-      "sha256": "a11dfec10e80d623f7d3a27e4d917f7cafcc2148ef5c031ee2e0e34694ca5dfd"
-    },
-    {
-      "row": "pw_motif",
-      "receipt": "invocations/hip-motif.pw_motif.json",
-      "sha256": "ad5b90bba2743681c9ed3ab807e5ec578dbc1d92f247a5ae4bdae2f0c6c18b2e"
-    },
-    {
-      "row": "pw_motif_plant_epoch",
-      "receipt": "invocations/hip-motif.pw_motif_plant_epoch.json",
-      "sha256": "06113ea47ec84def0292a86b711709c89a5c81e05ae1438adc4ae03d4c60d8cb"
-    },
-    {
-      "row": "pw_motif_plant_raw",
-      "receipt": "invocations/hip-motif.pw_motif_plant_raw.json",
-      "sha256": "6769243b62bc523c65324d85ea988c7feb6180cd4c3a27e9258dc0defa305169"
-    },
-    {
-      "row": "raw_smem",
-      "receipt": "invocations/hip-backing.raw_smem.json",
-      "sha256": "ba1aa6264a956f57b94ecd2aa2f135be9a897351aefe21c8131d10587d05f7b1"
-    },
-    {
-      "row": "raw_smem",
-      "receipt": "invocations/hip-ref.raw_smem.json",
-      "sha256": "635b8238718649e7e1b9c44e8a3831eb36a7af8c53f266a4c5bdef96cdde7e99"
-    },
-    {
-      "row": "raw_vmem",
-      "receipt": "invocations/hip-backing.raw_vmem.json",
-      "sha256": "029bc784ae14b9c3f77fcb03db9ab50a7331cebcab654cf8426aa2db68e49ea0"
-    },
-    {
-      "row": "raw_vmem",
-      "receipt": "invocations/hip-ref.raw_vmem.json",
-      "sha256": "18b54d3e3a3299c56513a0a886ff171f0f9b5dfeab9f32532179710c3cac3619"
-    },
-    {
-      "row": "raw_vmem_plant_epoch",
-      "receipt": "invocations/hip-motif.raw_vmem_plant_epoch.json",
-      "sha256": "764989fef9be7531818d1d6852762685fa65b0a9288cddcdce6f0cf6accfb4c8"
-    },
-    {
-      "row": "war",
-      "receipt": "invocations/hip-backing.war.json",
-      "sha256": "eeafe834251c01e735d1927e510ca69b3a498a554be18e1878fb689b626c1327"
-    },
-    {
-      "row": "war",
-      "receipt": "invocations/hip-ref.war.json",
-      "sha256": "ab0d186f292a7b522f7daf40a4de8ac41c987b5ce603a09666360c53da4f2742"
-    },
-    {
-      "row": "war_pre_writer",
-      "receipt": "invocations/hip-pw.war_pre_writer.json",
-      "sha256": "747deaf4de2dc6a0138dc30d48eb12705fb6742583f07ed8b4cfa743c302f65e"
-    },
-    {
-      "row": "waw",
-      "receipt": "invocations/hip-backing.waw.json",
-      "sha256": "d8f4e2c4bc450d4689288526ffe610a3180939c76e2d7ef41a197a8f2071c847"
-    },
-    {
-      "row": "waw",
-      "receipt": "invocations/hip-ref.waw.json",
-      "sha256": "86fddf62f8e3d9b4841a39937d4a409ef6c103ddd2fc4a84aed498c4c60d1f9a"
-    }
-  ],
   "ladder": [
     {
       "rung": "none",
@@ -450,7 +378,7 @@
         {
           "rung": "wait_inter_node",
           "trials": 16512,
-          "stale_trials": 11852
+          "stale_trials": 11818
         }
       ]
     },
@@ -484,7 +412,7 @@
         {
           "rung": "wait",
           "trials": 245760,
-          "stale_trials": 180346
+          "stale_trials": 180343
         },
         {
           "rung": "wait_inter_node",
@@ -595,6 +523,78 @@
           "stale_trials": 0
         }
       ]
+    }
+  ],
+  "merged_from": [
+    {
+      "row": "pre_writer_after_barrier",
+      "receipt": "invocations/hip-pw.pre_writer_after_barrier.json",
+      "sha256": "7e2e1b1fabe0e3c89ad2ed7ae68f26c8831c95dc0153a5cefba086070958ad04"
+    },
+    {
+      "row": "pw_motif",
+      "receipt": "invocations/hip-motif.pw_motif.json",
+      "sha256": "ec1b69799c914aa297797ec1925d283c93b6aa79191ea9c5b85c1af3085d3734"
+    },
+    {
+      "row": "pw_motif_plant_epoch",
+      "receipt": "invocations/hip-motif.pw_motif_plant_epoch.json",
+      "sha256": "f531d1c77babcdb0c81004f47119cf35562fab2f01dba40cc5a85d5ed1606a8e"
+    },
+    {
+      "row": "pw_motif_plant_raw",
+      "receipt": "invocations/hip-motif.pw_motif_plant_raw.json",
+      "sha256": "ef593b022150b1898b95be12ef0d005ca47eced5f548994fd6b3b291934cd487"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/hip-backing.raw_smem.json",
+      "sha256": "7dae7c133e0d4915ae41cb6235072e911c277ee2468f2d07a04f43a64b58cdf3"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "invocations/hip-ref.raw_smem.json",
+      "sha256": "102df006df228d62a689bcde25e3642f5b7bbacd700cd358637274fc34ffdb0d"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "invocations/hip-backing.raw_vmem.json",
+      "sha256": "b1527c20d0b6812b6dc970afedfee71bd5b4799d5370edc67bdb40576175ab0e"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "invocations/hip-ref.raw_vmem.json",
+      "sha256": "fad2371fceb881ddb31d7b804ba101a2d8808b36410675c89d24b97e166de132"
+    },
+    {
+      "row": "raw_vmem_plant_epoch",
+      "receipt": "invocations/hip-motif.raw_vmem_plant_epoch.json",
+      "sha256": "35e578ab87fa3c43a3adb750eae0260bfc7d3a4fbf25f358766c797b9a826adc"
+    },
+    {
+      "row": "war",
+      "receipt": "invocations/hip-backing.war.json",
+      "sha256": "4c463ba830d7c6584ebbf38350c8e03b1451b6bdcb55321865a657c7cf9498a3"
+    },
+    {
+      "row": "war",
+      "receipt": "invocations/hip-ref.war.json",
+      "sha256": "e7d1909d4e2a8eacaf518d8253ebea791a553300e7b17a4e5f832b364151a887"
+    },
+    {
+      "row": "war_pre_writer",
+      "receipt": "invocations/hip-pw.war_pre_writer.json",
+      "sha256": "eb8a034fa737b2d0a33695ccf864953814df276648f7858195b0ae75b2ec3197"
+    },
+    {
+      "row": "waw",
+      "receipt": "invocations/hip-backing.waw.json",
+      "sha256": "d98f735ad9ba53d4ec1c69e8ac14e8bf232265eaeacd36229cc0efa6fbd0b26c"
+    },
+    {
+      "row": "waw",
+      "receipt": "invocations/hip-ref.waw.json",
+      "sha256": "19449064d17b3e2b986ed5aa07616af19ea062088068a05b3c4a028f531e91f7"
     }
   ],
   "verdict": {

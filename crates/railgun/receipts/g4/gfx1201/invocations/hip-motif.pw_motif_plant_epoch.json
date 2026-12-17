@@ -7,7 +7,7 @@
       "-o"
     ],
     "code_object": "g4_probe.gfx1201.co",
-    "code_object_sha256": "84a2d5384332c37108e33d602b0cdcd0cc2a67bd2ce186572172617c27fe2799",
+    "code_object_sha256": "6b2ae386dd69ec534683b4e7f335abf1fdb70745057d561ba34ef9d0a6d346f7",
     "hipcc": "/opt/rocm/bin/hipcc",
     "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
     "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
@@ -18,7 +18,7 @@
     696496
   ],
   "identity": {
-    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
     "arch": "gfx1201",
     "bus": "0000:03:00.0",
     "compute_units": 64,
@@ -32,13 +32,13 @@
       "allocations": [
         {
           "address_range": {
-            "base": "0x713879a00000",
+            "base": "0x71181a800000",
             "bytes": 16777216
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
-          "base": "0x713879a00000",
+          "base": "0x71181a800000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -52,18 +52,18 @@
           "suballocated_in_existing_bo": false,
           "sysfs_delta_bytes": {
             "gtt_used": 0,
-            "vram_used": 16781312
+            "vram_used": 16777216
           }
         },
         {
           "address_range": {
-            "base": "0x713a8de12000",
+            "base": "0x711a34e12000",
             "bytes": 707200
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
-          "base": "0x713a8de12000",
+          "base": "0x711a34e12000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -95,8 +95,8 @@
         "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
       ]
     },
-    "git_commit": "ae64d41291",
-    "kernel": "7.0.0-43-generic",
+    "git_commit": "76cc88f158",
+    "kernel": "7.0.0-48-generic",
     "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
     "plan": [
       {
@@ -129,7 +129,7 @@
     "rocm_version": "10.1.0",
     "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
     "stack": {
-      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
       "amdgpu_params": {
         "cwsr_enable": "1",
         "hws_max_conc_proc": "-1",
@@ -149,7 +149,7 @@
         "pfp": "0x00000bea",
         "rlc": "0x00be7da0"
       },
-      "kernel": "7.0.0-43-generic",
+      "kernel": "7.0.0-48-generic",
       "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
       "pci_device": "0x7551",
       "pci_revision": "0xc0",
@@ -165,7 +165,7 @@
     "stack_checks": {
       "complete": true,
       "inapplicable": [
-        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+        "firmware.mec2: absent (/sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this arch's driver)"
       ]
     },
     "stack_extra": {
@@ -226,22 +226,22 @@
       "pci_vendor": "0x1002",
       "power_dpm_force_performance_level": "auto"
     },
-    "started_at": "2026-12-01T11:28:19Z",
+    "started_at": "2026-12-17T19:35:34Z",
     "transport": {
       "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
       "buffers": [
         {
-          "base": "0x713a8de00000",
+          "base": "0x711a34e00000",
           "bytes": 65536,
           "name": "aux"
         },
         {
-          "base": "0x713a8de10000",
+          "base": "0x711a34e10000",
           "bytes": 4096,
           "name": "result"
         },
         {
-          "base": "0x713a8de11000",
+          "base": "0x711a34e11000",
           "bytes": 1536,
           "name": "keys"
         }
@@ -313,7 +313,7 @@
               "reader_producer_shared_wgps_max": 32
             },
             "reader_cover_dwords": 2764,
-            "seconds": 0.295336683,
+            "seconds": 0.292041747,
             "stale_trials": 5504,
             "trials": 5504,
             "words": {
@@ -350,7 +350,7 @@
               "reader_producer_shared_wgps_max": 32
             },
             "reader_cover_dwords": 21804,
-            "seconds": 0.528258358,
+            "seconds": 0.524936514,
             "stale_trials": 5504,
             "trials": 5504,
             "words": {
@@ -387,7 +387,7 @@
               "reader_producer_shared_wgps_max": 32
             },
             "reader_cover_dwords": 1364,
-            "seconds": 0.227243543,
+            "seconds": 0.225700756,
             "stale_trials": 5504,
             "trials": 5504,
             "words": {
@@ -416,7 +416,7 @@
           "00010180"
         ],
         "rung": "wait_inter_node",
-        "seconds": 1.0508385839999999,
+        "seconds": 1.042679017,
         "stale": true,
         "stale_trials": 16512,
         "trials": 16512,

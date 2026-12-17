@@ -69,7 +69,7 @@ pub const G4_GFX1100_SHA256: &str =
     "da2cf3b480fed8cdc280f2719ceb62c7a565b48768a3b8723e48cc0a5a58ba1a";
 /// SHA-256 of the pinned gfx1201 G4 table (the `hip_malloc` class).
 pub const G4_GFX1201_SHA256: &str =
-    "d16ab04eabb61fbafca7072008131a134c89ca5aa3e40fb4405d9713c16a5f6f";
+    "354c02a2ce6eb221a98130ba85238ad363b179e0e96e5ac4e242a83adce14c41";
 /// Trials a probe row needs at the table rung to back a row.
 pub const G4_MIN_TRIALS: u64 = 1 << 20;
 
@@ -5005,7 +5005,7 @@ mod tests {
     fn exact_origin_is_untouched_by_the_parity_authority() {
         // The v1 pins and tables.
         assert!(G4_GFX1100_SHA256.starts_with("da2cf3b4"));
-        assert!(G4_GFX1201_SHA256.starts_with("d16ab04e"));
+        assert!(G4_GFX1201_SHA256.starts_with("354c02a2"));
         assert_eq!(GFX1100.sha256, G4_GFX1100_SHA256);
         assert_eq!(GFX1201.sha256, G4_GFX1201_SHA256);
         // An origin attach reports ExactOrigin and the railgun-g4 signer, with no parity record.

@@ -7,7 +7,7 @@
       "-o"
     ],
     "code_object": "g4_probe.gfx1201.co",
-    "code_object_sha256": "c5f7b33d6407537616a27c6cfb1c4b6255787eaeaaabc5d4f6b2e1aabddcec36",
+    "code_object_sha256": "448c5e111199cb0469a13ee7a5385111de9204c2c341cf57463871c392acfb97",
     "hipcc": "/opt/rocm/bin/hipcc",
     "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
     "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
@@ -19,7 +19,7 @@
     16777216
   ],
   "identity": {
-    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
     "arch": "gfx1201",
     "bus": "0000:03:00.0",
     "compute_units": 64,
@@ -33,13 +33,13 @@
       "allocations": [
         {
           "address_range": {
-            "base": "0x7ab9dd400000",
+            "base": "0x7db8c3000000",
             "bytes": 16777216
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
-          "base": "0x7ab9dd400000",
+          "base": "0x7db8c3000000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -58,13 +58,13 @@
         },
         {
           "address_range": {
-            "base": "0x7abbf1412000",
+            "base": "0x7dbadd412000",
             "bytes": 707200
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
-          "base": "0x7abbf1412000",
+          "base": "0x7dbadd412000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -96,8 +96,8 @@
         "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
       ]
     },
-    "git_commit": "ae64d41291",
-    "kernel": "7.0.0-43-generic",
+    "git_commit": "76cc88f158",
+    "kernel": "7.0.0-48-generic",
     "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
     "plan": [
       {
@@ -132,7 +132,7 @@
     "rocm_version": "10.1.0",
     "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
     "stack": {
-      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
       "amdgpu_params": {
         "cwsr_enable": "1",
         "hws_max_conc_proc": "-1",
@@ -152,7 +152,7 @@
         "pfp": "0x00000bea",
         "rlc": "0x00be7da0"
       },
-      "kernel": "7.0.0-43-generic",
+      "kernel": "7.0.0-48-generic",
       "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
       "pci_device": "0x7551",
       "pci_revision": "0xc0",
@@ -168,7 +168,7 @@
     "stack_checks": {
       "complete": true,
       "inapplicable": [
-        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+        "firmware.mec2: absent (/sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this arch's driver)"
       ]
     },
     "stack_extra": {
@@ -229,22 +229,22 @@
       "pci_vendor": "0x1002",
       "power_dpm_force_performance_level": "auto"
     },
-    "started_at": "2026-12-01T11:11:25Z",
+    "started_at": "2026-12-17T19:10:16Z",
     "transport": {
       "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
       "buffers": [
         {
-          "base": "0x7abbf1400000",
+          "base": "0x7dbadd400000",
           "bytes": 65536,
           "name": "aux"
         },
         {
-          "base": "0x7abbf1410000",
+          "base": "0x7dbadd410000",
           "bytes": 4096,
           "name": "result"
         },
         {
-          "base": "0x7abbf1411000",
+          "base": "0x7dbadd411000",
           "bytes": 1536,
           "name": "keys"
         }
@@ -303,7 +303,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 5.609029297,
+            "seconds": 5.71180179,
             "stale_trials": 131072,
             "trials": 131072,
             "words": {
@@ -312,7 +312,7 @@
               "checked": 68719476736,
               "first_writer": 0,
               "future": 0,
-              "old": 67645524352,
+              "old": 67645536992,
               "other": 0
             }
           },
@@ -323,7 +323,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 0.567891998,
+            "seconds": 0.569358817,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -332,12 +332,12 @@
               "checked": 8589934592,
               "first_writer": 0,
               "future": 0,
-              "old": 8048091392,
+              "old": 8048208096,
               "other": 0
             }
           },
           {
-            "first_stale_trial": 94,
+            "first_stale_trial": 127,
             "footprint_bytes": 131072,
             "ibs": 256,
             "layout": "contig",
@@ -347,8 +347,8 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 0.772955035,
-            "stale_trials": 61,
+            "seconds": 0.81000322,
+            "stale_trials": 63,
             "trials": 16384,
             "words": {
               "canary_bad": 0,
@@ -356,19 +356,19 @@
               "checked": 68719476736,
               "first_writer": 0,
               "future": 0,
-              "old": 71392,
+              "old": 90848,
               "other": 0
             }
           },
           {
-            "first_stale_trial": 38,
+            "first_stale_trial": 18,
             "footprint_bytes": 131072,
             "ibs": 256,
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 0.651307527,
-            "stale_trials": 61,
+            "seconds": 0.657193471,
+            "stale_trials": 56,
             "trials": 16384,
             "words": {
               "canary_bad": 0,
@@ -376,7 +376,7 @@
               "checked": 68719476736,
               "first_writer": 0,
               "future": 0,
-              "old": 29664,
+              "old": 27520,
               "other": 0
             }
           },
@@ -397,7 +397,7 @@
               "reader_producer_same_wgp": 1024
             },
             "reader_cover_dwords": 2048,
-            "seconds": 0.473897799,
+            "seconds": 0.472432519,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -406,7 +406,7 @@
               "checked": 4294967296,
               "first_writer": 0,
               "future": 0,
-              "old": 3696784160,
+              "old": 3696833152,
               "other": 0
             }
           },
@@ -417,7 +417,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 0.409679979,
+            "seconds": 0.410202756,
             "stale_trials": 16384,
             "trials": 16384,
             "words": {
@@ -426,7 +426,7 @@
               "checked": 4294967296,
               "first_writer": 0,
               "future": 0,
-              "old": 2264967776,
+              "old": 2264268256,
               "other": 0
             }
           },
@@ -447,7 +447,7 @@
               "reader_producer_same_wgp": 1024
             },
             "reader_cover_dwords": 32768,
-            "seconds": 0.89380847,
+            "seconds": 0.896870889,
             "stale_trials": 0,
             "trials": 16384,
             "words": {
@@ -467,7 +467,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 1.028635782,
+            "seconds": 1.031328472,
             "stale_trials": 0,
             "trials": 16384,
             "words": {
@@ -488,9 +488,9 @@
           "00000407"
         ],
         "rung": "wait",
-        "seconds": 10.407205887,
+        "seconds": 10.559191934000003,
         "stale": true,
-        "stale_trials": 180346,
+        "stale_trials": 180343,
         "trials": 245760,
         "words": {
           "canary_bad": 0,
@@ -498,7 +498,7 @@
           "checked": 360777252864,
           "first_writer": 0,
           "future": 0,
-          "old": 81655468736,
+          "old": 81654964864,
           "other": 0
         }
       },
@@ -515,7 +515,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 5.446245226,
+            "seconds": 5.44324165,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -535,7 +535,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 4.526325895,
+            "seconds": 4.5320837,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -559,7 +559,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 6.262829704,
+            "seconds": 6.236256544,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -579,7 +579,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 5.149973002,
+            "seconds": 5.145197959,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -609,7 +609,7 @@
               "reader_producer_same_wgp": 7680
             },
             "reader_cover_dwords": 2048,
-            "seconds": 3.773702248,
+            "seconds": 3.836429474,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -629,7 +629,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.266595616,
+            "seconds": 3.326207941,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -659,7 +659,7 @@
               "reader_producer_same_wgp": 8448
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.072684839,
+            "seconds": 7.203589466,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -679,7 +679,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 8.186287352,
+            "seconds": 8.241259453,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -708,7 +708,7 @@
           "00010180"
         ],
         "rung": "wait_inter_node",
-        "seconds": 43.684643881999996,
+        "seconds": 43.96426618699999,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,

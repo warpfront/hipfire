@@ -7,7 +7,7 @@
       "-o"
     ],
     "code_object": "g4_probe.gfx1201.co",
-    "code_object_sha256": "936162d43876359123f3c864aa3217c1beac00683d7c23b8398b78ab32251c26",
+    "code_object_sha256": "e3968b3af3cad1f7aa665ef8b934b56d51c86498f6d72fdff8eb535a9f896bf0",
     "hipcc": "/opt/rocm/bin/hipcc",
     "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
     "source_sha256": "d04abcf925192576359b77a3a800e481be333bd68e72bfc65aab691daed40b83"
@@ -19,7 +19,7 @@
     16777216
   ],
   "identity": {
-    "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+    "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
     "arch": "gfx1201",
     "bus": "0000:03:00.0",
     "compute_units": 64,
@@ -33,13 +33,13 @@
       "allocations": [
         {
           "address_range": {
-            "base": "0x7fb96e200000",
+            "base": "0x735461a00000",
             "bytes": 16777216
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
-          "base": "0x7fb96e200000",
+          "base": "0x735461a00000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -58,13 +58,13 @@
         },
         {
           "address_range": {
-            "base": "0x7fbb81e12000",
+            "base": "0x735675c12000",
             "bytes": 707200
           },
           "align_mod_128": 0,
           "align_mod_4096": 0,
           "allocator_path": "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
-          "base": "0x7fbb81e12000",
+          "base": "0x735675c12000",
           "pointer_attributes": {
             "allocation_flags": 0,
             "device": 0,
@@ -96,10 +96,19 @@
         "crates/hip-bridge/src/ffi.rs HipRuntime::malloc"
       ]
     },
-    "git_commit": "ae64d41291",
-    "kernel": "7.0.0-43-generic",
+    "git_commit": "76cc88f158",
+    "kernel": "7.0.0-48-generic",
     "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
     "plan": [
+      {
+        "row": "pre_writer_after_barrier",
+        "rungs": [
+          "none",
+          "wait",
+          "wait_inter_node",
+          "wait_system"
+        ]
+      },
       {
         "row": "war_pre_writer",
         "rungs": [
@@ -111,21 +120,12 @@
           "wait_global",
           "wait_system"
         ]
-      },
-      {
-        "row": "pre_writer_after_barrier",
-        "rungs": [
-          "none",
-          "wait",
-          "wait_inter_node",
-          "wait_system"
-        ]
       }
     ],
     "rocm_version": "10.1.0",
     "rocr_visible_devices": "GPU-9eb7aeda51c88ffd",
     "stack": {
-      "amdgpu_module_version": "srcversion:DDB33AF6FA14152D93F2400",
+      "amdgpu_module_version": "srcversion:2D617CF7524C5869599930A",
       "amdgpu_params": {
         "cwsr_enable": "1",
         "hws_max_conc_proc": "-1",
@@ -145,7 +145,7 @@
         "pfp": "0x00000bea",
         "rlc": "0x00be7da0"
       },
-      "kernel": "7.0.0-43-generic",
+      "kernel": "7.0.0-48-generic",
       "kfd_unique_id": "GPU-9eb7aeda51c88ffd",
       "pci_device": "0x7551",
       "pci_revision": "0xc0",
@@ -161,7 +161,7 @@
     "stack_checks": {
       "complete": true,
       "inapplicable": [
-        "firmware.mec2: /sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this kernel"
+        "firmware.mec2: absent (/sys/bus/pci/devices/0000:03:00.0/fw_version/mec2_fw_version does not exist on this arch's driver)"
       ]
     },
     "stack_extra": {
@@ -222,22 +222,22 @@
       "pci_vendor": "0x1002",
       "power_dpm_force_performance_level": "auto"
     },
-    "started_at": "2026-12-01T11:19:52Z",
+    "started_at": "2026-12-17T19:26:43Z",
     "transport": {
       "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
       "buffers": [
         {
-          "base": "0x7fbb81e00000",
+          "base": "0x735675c00000",
           "bytes": 65536,
           "name": "aux"
         },
         {
-          "base": "0x7fbb81e10000",
+          "base": "0x735675c10000",
           "bytes": 4096,
           "name": "result"
         },
         {
-          "base": "0x7fbb81e11000",
+          "base": "0x735675c11000",
           "bytes": 1536,
           "name": "keys"
         }
@@ -296,7 +296,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 5.74783859,
+            "seconds": 5.934520462,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -316,7 +316,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 4.808698591,
+            "seconds": 4.77756623,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -340,7 +340,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.293502872,
+            "seconds": 7.353447473,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -360,7 +360,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.343709548,
+            "seconds": 6.332095884,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -380,17 +380,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 254080,
-              "producer_consumer_same_wgp": 8064,
+              "producer_consumer_cross_wgp": 256896,
+              "producer_consumer_same_wgp": 5248,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253696,
-              "reader_producer_same_wgp": 8448
+              "reader_producer_cross_wgp": 253568,
+              "reader_producer_same_wgp": 8576
             },
             "reader_cover_dwords": 2048,
-            "seconds": 3.991056678,
+            "seconds": 3.987033791,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -410,7 +410,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.506839046,
+            "seconds": 3.496085208,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -430,17 +430,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 255232,
-              "producer_consumer_same_wgp": 6912,
+              "producer_consumer_cross_wgp": 254720,
+              "producer_consumer_same_wgp": 7424,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 254976,
-              "reader_producer_same_wgp": 7168
+              "reader_producer_cross_wgp": 253952,
+              "reader_producer_same_wgp": 8192
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.803745619,
+            "seconds": 7.804063233,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -460,7 +460,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 8.986007821,
+            "seconds": 8.981180175,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -478,7 +478,7 @@
         "emits": "no packet",
         "emits_dwords": [],
         "rung": "none",
-        "seconds": 48.481398765,
+        "seconds": 48.665992456,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,
@@ -505,7 +505,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 6.029721111,
+            "seconds": 6.031533954,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -525,7 +525,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 5.117402085,
+            "seconds": 5.070653774,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -549,7 +549,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.55887155,
+            "seconds": 7.531864002,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -569,7 +569,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.604669911,
+            "seconds": 6.630076478,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -589,17 +589,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 255104,
-              "producer_consumer_same_wgp": 7040,
+              "producer_consumer_cross_wgp": 254848,
+              "producer_consumer_same_wgp": 7296,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253440,
-              "reader_producer_same_wgp": 8704
+              "reader_producer_cross_wgp": 254208,
+              "reader_producer_same_wgp": 7936
             },
             "reader_cover_dwords": 2048,
-            "seconds": 4.319368496,
+            "seconds": 4.270090491,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -619,7 +619,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.774655386,
+            "seconds": 3.766210072,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -639,17 +639,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253440,
-              "producer_consumer_same_wgp": 8704,
+              "producer_consumer_cross_wgp": 254208,
+              "producer_consumer_same_wgp": 7936,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 253184,
-              "reader_producer_same_wgp": 8960
+              "reader_producer_cross_wgp": 254976,
+              "reader_producer_same_wgp": 7168
             },
             "reader_cover_dwords": 32768,
-            "seconds": 8.096724427,
+            "seconds": 8.074803231,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -669,7 +669,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 9.263713497,
+            "seconds": 9.24518023,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -690,7 +690,7 @@
           "00000407"
         ],
         "rung": "wait",
-        "seconds": 50.765126462999994,
+        "seconds": 50.62041223200001,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,
@@ -717,7 +717,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 6.013784423,
+            "seconds": 6.017917963,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -737,7 +737,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 5.12130997,
+            "seconds": 5.084821482,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -761,7 +761,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.435030712,
+            "seconds": 7.493679617,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -781,7 +781,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.625588914,
+            "seconds": 6.6464699320000005,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -801,17 +801,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253568,
-              "producer_consumer_same_wgp": 8576,
+              "producer_consumer_cross_wgp": 254720,
+              "producer_consumer_same_wgp": 7424,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 252160,
-              "reader_producer_same_wgp": 9984
+              "reader_producer_cross_wgp": 253440,
+              "reader_producer_same_wgp": 8704
             },
             "reader_cover_dwords": 2048,
-            "seconds": 4.278241339,
+            "seconds": 4.303507274,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -831,7 +831,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.79685457,
+            "seconds": 3.782569766,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -851,17 +851,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 254336,
-              "producer_consumer_same_wgp": 7808,
+              "producer_consumer_cross_wgp": 252928,
+              "producer_consumer_same_wgp": 9216,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 252928,
-              "reader_producer_same_wgp": 9216
+              "reader_producer_cross_wgp": 253440,
+              "reader_producer_same_wgp": 8704
             },
             "reader_cover_dwords": 32768,
-            "seconds": 8.078838003,
+            "seconds": 8.083987391,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -881,7 +881,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 9.25863106,
+            "seconds": 9.257515599,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -910,7 +910,7 @@
           "00010180"
         ],
         "rung": "wait_inter_node",
-        "seconds": 50.608278991,
+        "seconds": 50.670469024000006,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,
@@ -937,7 +937,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 4096,
-            "seconds": 6.097896485,
+            "seconds": 6.028825456,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -957,7 +957,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 4096,
-            "seconds": 5.10475828,
+            "seconds": 5.08509735,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -981,7 +981,7 @@
               "reader_distinct_wgps_max": 32
             },
             "reader_cover_dwords": 32768,
-            "seconds": 7.514217535,
+            "seconds": 7.468810747,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1001,7 +1001,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 6.639139302,
+            "seconds": 6.6586830070000005,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1027,11 +1027,11 @@
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 254592,
-              "reader_producer_same_wgp": 7552
+              "reader_producer_cross_wgp": 253312,
+              "reader_producer_same_wgp": 8832
             },
             "reader_cover_dwords": 2048,
-            "seconds": 4.304614232,
+            "seconds": 4.290860713,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1051,7 +1051,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 2048,
-            "seconds": 3.85813566,
+            "seconds": 3.784285417,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1071,17 +1071,17 @@
             "layout": "contig",
             "placement": {
               "consumer_distinct_wgps_max": 32,
-              "producer_consumer_cross_wgp": 253184,
-              "producer_consumer_same_wgp": 8960,
+              "producer_consumer_cross_wgp": 254464,
+              "producer_consumer_same_wgp": 7680,
               "producer_distinct_wgps_max": 32,
               "reader_consumer_cross_wgp": 262144,
               "reader_consumer_same_wgp": 0,
               "reader_distinct_wgps_max": 32,
-              "reader_producer_cross_wgp": 255616,
-              "reader_producer_same_wgp": 6528
+              "reader_producer_cross_wgp": 253312,
+              "reader_producer_same_wgp": 8832
             },
             "reader_cover_dwords": 32768,
-            "seconds": 8.076423843,
+            "seconds": 8.094846701,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1101,7 +1101,7 @@
             "layout": "il32",
             "placement": {},
             "reader_cover_dwords": 32768,
-            "seconds": 9.255336124,
+            "seconds": 9.27530484,
             "stale_trials": 0,
             "trials": 131072,
             "words": {
@@ -1130,7 +1130,7 @@
           "0000c3b1"
         ],
         "rung": "wait_system",
-        "seconds": 50.850521461,
+        "seconds": 50.68671423100001,
         "stale": false,
         "stale_trials": 0,
         "trials": 1048576,
