@@ -1224,7 +1224,8 @@ def self_test():
 
 def run_perf_self_test():
     """Exercise the G-perf decision through run_perf with fake daemon data."""
-    rates = {"legacy": (100.0, 100.0), "engine": (0.0, 0.0)}
+    rates = {"legacy": ((100.0, 50.0), (103.0, 51.5), (97.0, 48.5)), "engine": ()}
+    reps = {"legacy": 0, "engine": 0}
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
@@ -1235,7 +1236,10 @@ def run_perf_self_test():
             pass
 
         def generate(self, *_args, **_kwargs):
-            prefill, decode = rates[self.arm]
+            i = reps[self.arm]
+            prefill, decode = rates[self.arm][i]
+            if _args[0] == "perf":
+                reps[self.arm] += 1
             return {"done": {"prefill_tok_s": prefill, "decode_tok_s": decode}}
 
         def close(self):
@@ -1248,15 +1252,20 @@ def run_perf_self_test():
         args = argparse.Namespace(perf_reps=3, daemon="fake", timeout=1)
         route = {"name": "self-test", "model": "fake", "perf_decode_gain": True}
         for engine, expected in (
-            ((103.0, 103.0), "intended"),
-            ((98.0, 98.0), True),
-            ((97.996, 103.0), False),
-            ((103.0, 97.996), False),
+            (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
+            (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
+            (((97.996, 53.0), (110.0, 55.0), (97.996, 54.0)), False),
+            (((103.0, 48.998), (104.0, 55.0), (102.0, 48.998)), False),
         ):
             rates["engine"] = engine
+            reps.update(legacy=0, engine=0)
             median = run_perf(args, route, "unused")["median"]
             assert median["g_perf"] == expected, (engine, median)
-        assert median["decode_tok_s_delta_pct"] == -2.004, median
+        rates["engine"] = ((97.9996, 53.0), (110.0, 54.0), (97.9996, 55.0))
+        reps.update(legacy=0, engine=0)
+        median = run_perf(args, route, "unused")["median"]
+        assert median["g_perf"] is False, median
+        assert median["prefill_tok_s_delta_pct"] == -2.0004, median
     finally:
         globals()["Daemon"], globals()["host_state"] = old_daemon, old_host_state
 
@@ -2479,7 +2488,7 @@ def run_perf(args, route, out):
                         for k in ("prefill_tok_s", "decode_tok_s")}
     for k in ("prefill_tok_s", "decode_tok_s"):
         lg, en = summary["legacy"][k], summary["engine"][k]
-        summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 3) if lg and en else None
+        summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 4) if lg and en else None
     summary["g_perf"] = perf_ok(summary["legacy"], summary["engine"], route.get("perf_decode_gain", False))
     return {"reps": rows, "median": summary}
 
