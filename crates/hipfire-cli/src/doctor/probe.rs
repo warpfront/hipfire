@@ -307,13 +307,17 @@ impl HostProbe for SystemProbe<'_> {
         preferred
     }
 
-    fn model_trunk(&self, path: &Path) -> Option<(String, u64)> {
-        let hfq = HfqFile::open(path).ok()?;
-        let config =
-            hipfire_arch_qwen4::Qwen4Config::from_metadata_json(&hfq.metadata_json).ok()?;
-        let geometry = TrunkGeometry::for_config(&config).ok()?;
-        let sha = hipfire_runtime::coproc::calibration::model_trunk_index_sha256(&hfq).ok()?;
-        Some((sha, npu_trunk::trunk_pin_bytes_for(geometry)))
+    fn model_trunk(&self, path: &Path) -> Result<Option<(String, u64)>, ()> {
+        let hfq = HfqFile::open(path).map_err(|_| ())?;
+        let config = hipfire_arch_qwen4::Qwen4Config::from_metadata_json(&hfq.metadata_json)
+            .map_err(|_| ())?;
+        let geometry = match TrunkGeometry::for_config(&config) {
+            Ok(geometry) => geometry,
+            Err(_) => return Ok(None),
+        };
+        let sha =
+            hipfire_runtime::coproc::calibration::model_trunk_index_sha256(&hfq).map_err(|_| ())?;
+        Ok(Some((sha, npu_trunk::trunk_pin_bytes_for(geometry))))
     }
 
     fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String> {
@@ -390,7 +394,7 @@ mod tests {
             tag: None,
         };
         let mut probe = FakeProbe::healthy();
-        probe.models = vec![(model_file.clone(), Some(MODEL_INDEX.to_owned()))];
+        probe.models = vec![(model_file.clone(), Ok(Some(MODEL_INDEX.to_owned())))];
         probe.trunk_pin_bytes = pin_bytes;
         probe.records = Ok(records.clone());
         probe.memlock = (Some(pin_bytes), Some(pin_bytes));
@@ -405,7 +409,7 @@ mod tests {
 
         let unmatched_index = "f".repeat(64);
         assert!(!records.iter().any(|(index, _)| index == &unmatched_index));
-        probe.models = vec![(model_file, Some(unmatched_index))];
+        probe.models = vec![(model_file, Ok(Some(unmatched_index)))];
         probe.memlock = (Some(pin_bytes), Some(pin_bytes));
         let outcome = checks::run(&probe);
         let model_check = outcome
@@ -414,7 +418,9 @@ mod tests {
             .find(|check| check.id == "model")
             .unwrap();
         assert_eq!(model_check.status, CheckStatus::Fail);
-        assert!(model_check.detail.contains("none matches a calibration"));
+        assert!(model_check
+            .detail
+            .contains("without a matching calibration"));
         assert!(outcome.model.is_none());
         assert_eq!(outcome.host.memlock.required, flash_pin_bytes);
         let memlock_check = outcome

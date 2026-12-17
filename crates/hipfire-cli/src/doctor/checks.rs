@@ -94,8 +94,9 @@ pub(crate) trait HostProbe {
     fn sudo_n_available(&self) -> bool;
     /// Qwen4 model files that can use a measured NPU trunk calibration; Flash-Next is first.
     fn local_models(&self) -> Vec<LocalModelFile>;
-    /// NPU trunk index digest and pinned bytes from the local model geometry.
-    fn model_trunk(&self, path: &Path) -> Option<(String, u64)>;
+    /// NPU trunk index digest and pinned bytes; `Ok(None)` means unsupported geometry,
+    /// and `Err(())` means unreadable model data.
+    fn model_trunk(&self, path: &Path) -> Result<Option<(String, u64)>, ()>;
     /// NPU trunk index digest and source for each loaded calibration.
     fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String>;
 }
@@ -342,19 +343,33 @@ struct Matched {
 }
 
 fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
-    let fix = format!("hipfire pull {FLASH_NEXT_TAG}");
     let records = match probe.calibration_records() {
         Ok(records) => records,
         Err(error) => {
-            let check = fail("model", format!("calibration unreadable: {error}"), fix);
-            return (check, None);
+            return (
+                fail(
+                    "model",
+                    format!("calibration unreadable: {error}"),
+                    "Check the calibration file, or remove its override to use built-ins.",
+                ),
+                None,
+            );
         }
     };
     let candidates = probe.local_models();
     let mut seen = Vec::new();
+    let (mut unsupported, mut unreadable) = (0, 0);
     for file in &candidates {
-        let Some((sha, trunk_pin_bytes)) = probe.model_trunk(&file.path) else {
-            continue;
+        let (sha, trunk_pin_bytes) = match probe.model_trunk(&file.path) {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                unsupported += 1;
+                continue;
+            }
+            Err(()) => {
+                unreadable += 1;
+                continue;
+            }
         };
         if let Some((_, calibration)) = records.iter().find(|(admitted, _)| *admitted == sha) {
             let shown = file.tag.as_deref().unwrap_or("local model");
@@ -374,19 +389,38 @@ fn model(probe: &dyn HostProbe) -> (Check, Option<Matched>) {
     }
     let detail = if candidates.is_empty() {
         "no local Qwen4 (arch 16) model".to_owned()
-    } else if seen.is_empty() {
-        format!(
-            "{} installed Qwen4 (arch 16) model(s), none has a supported NPU trunk geometry",
-            candidates.len()
-        )
     } else {
+        let mut categories = Vec::new();
+        if !seen.is_empty() {
+            categories.push(format!(
+                "{} without a matching calibration (trunk index sha256 {})",
+                seen.len(),
+                seen.join(", ")
+            ));
+        }
+        if unsupported > 0 {
+            categories.push(format!(
+                "{} with unsupported NPU trunk geometry",
+                unsupported
+            ));
+        }
+        if unreadable > 0 {
+            categories.push(format!("{} unreadable", unreadable));
+        }
         format!(
-            "{} local Qwen4 model(s), none matches a calibration (trunk index sha256 {})",
-            seen.len(),
-            seen.join(", ")
+            "{} local Qwen4 model(s): {}",
+            candidates.len(),
+            categories.join("; ")
         )
     };
-    (fail("model", detail, fix), None)
+    (
+        fail(
+            "model",
+            detail,
+            "Pull a supported Qwen4 model, or restore a matching NPU trunk calibration.",
+        ),
+        None,
+    )
 }
 
 /// `gpu` is `None` when there is no gfx1151 GPU to probe.
@@ -576,7 +610,7 @@ pub(crate) mod testing {
         pub serve: bool,
         pub lock: GpuLock,
         pub sudo: bool,
-        pub models: Vec<(LocalModelFile, Option<String>)>,
+        pub models: Vec<(LocalModelFile, Result<Option<String>, ()>)>,
         pub trunk_pin_bytes: u64,
         pub records: Result<Vec<CalibrationRecord>, String>,
         pub writable: RefCell<BTreeSet<String>>,
@@ -661,7 +695,7 @@ pub(crate) mod testing {
                 serve: false,
                 lock: GpuLock::Free,
                 sudo: true,
-                models: vec![(model, Some(REFERENCE_INDEX.to_owned()))],
+                models: vec![(model, Ok(Some(REFERENCE_INDEX.to_owned())))],
                 trunk_pin_bytes: npu_trunk::trunk_pin_bytes(),
                 records: Ok(vec![(REFERENCE_INDEX.to_owned(), "builtin")]),
                 writable: RefCell::new(BTreeSet::new()),
@@ -744,12 +778,12 @@ pub(crate) mod testing {
         fn local_models(&self) -> Vec<LocalModelFile> {
             self.models.iter().map(|(file, _)| file.clone()).collect()
         }
-        fn model_trunk(&self, path: &Path) -> Option<(String, u64)> {
-            self.models
-                .iter()
-                .find(|(file, _)| file.path == path)
-                .and_then(|(_, sha)| sha.clone())
-                .map(|sha| (sha, self.trunk_pin_bytes))
+        fn model_trunk(&self, path: &Path) -> Result<Option<(String, u64)>, ()> {
+            match self.models.iter().find(|(file, _)| file.path == path) {
+                Some((_, Ok(Some(sha)))) => Ok(Some((sha.clone(), self.trunk_pin_bytes))),
+                Some((_, Ok(None))) => Ok(None),
+                Some((_, Err(()))) | None => Err(()),
+            }
         }
         fn calibration_records(&self) -> Result<Vec<CalibrationRecord>, String> {
             self.records.clone()
@@ -1026,34 +1060,55 @@ mod tests {
     #[test]
     fn model_blocks_without_an_admitted_local_model() {
         let mut probe = FakeProbe::healthy();
-        probe.models[0].1 = Some("f".repeat(64));
+        probe.models[0].1 = Ok(Some("f".repeat(64)));
         let outcome = run(&probe);
-        let check = only_failure(&outcome, "model");
-        assert_eq!(
-            check.fix.as_deref(),
-            Some("hipfire pull qwen3.8:flash-next")
-        );
+        let unmatched = only_failure(&outcome, "model");
+        assert!(unmatched.fix.as_deref().unwrap().contains("Qwen4"));
         assert!(
-            check.detail.contains("none matches a calibration"),
+            unmatched.detail.contains("without a matching calibration"),
             "{}",
-            check.detail
+            unmatched.detail
         );
         assert!(outcome.model.is_none());
 
-        probe.models[0].1 = None;
+        probe.models[0].1 = Ok(None);
         let outcome = run(&probe);
-        let geometry_check = outcome
-            .checks
-            .iter()
-            .find(|check| check.id == "model")
-            .unwrap();
-        assert!(
-            geometry_check
-                .detail
-                .contains("supported NPU trunk geometry"),
-            "{}",
-            geometry_check.detail
-        );
+        let geometry = only_failure(&outcome, "model");
+        assert!(geometry.detail.contains("unsupported NPU trunk geometry"));
+
+        let matched_model = probe.models[0].0.clone();
+        probe.models = vec![
+            (matched_model, Ok(Some("f".repeat(64)))),
+            (
+                LocalModelFile {
+                    path: PathBuf::from(format!(
+                        "/home/{FAKE_USER}/.hipfire/models/unsupported.hfq"
+                    )),
+                    tag: None,
+                },
+                Ok(None),
+            ),
+            (
+                LocalModelFile {
+                    path: PathBuf::from(format!(
+                        "/home/{FAKE_USER}/.hipfire/models/unreadable.hfq"
+                    )),
+                    tag: None,
+                },
+                Err(()),
+            ),
+        ];
+        let outcome = run(&probe);
+        let mixed = only_failure(&outcome, "model");
+        assert!(mixed.detail.contains("3 local Qwen4 model(s)"));
+        assert!(mixed.detail.contains("1 without a matching calibration"));
+        assert!(mixed
+            .detail
+            .contains("1 with unsupported NPU trunk geometry"));
+        assert!(mixed.detail.contains("1 unreadable"));
+        for (file, _) in &probe.models {
+            assert!(!mixed.detail.contains(file.path.to_str().unwrap()));
+        }
 
         probe.models.clear();
         let outcome = run(&probe);
@@ -1067,7 +1122,10 @@ mod tests {
         probe.records = Err("unsupported calibration schema_version".into());
         let outcome = run(&probe);
         let check = only_failure(&outcome, "model");
-        assert!(check.detail.contains("calibration unreadable"));
+        assert!(check
+            .detail
+            .contains("unsupported calibration schema_version"));
+        assert!(check.fix.as_deref().unwrap().contains("override"));
     }
 
     #[test]
@@ -1078,7 +1136,7 @@ mod tests {
             path: PathBuf::from("/fake/models/other.mq4"),
             tag: None,
         };
-        probe.models.insert(0, (other, Some("e".repeat(64))));
+        probe.models.insert(0, (other, Ok(Some("e".repeat(64)))));
         let outcome = run(&probe);
         assert!(failed(&outcome).is_empty());
         let model = outcome.model.unwrap();

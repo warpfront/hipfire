@@ -12429,6 +12429,63 @@ mod tests {
         sizes.iter().sum()
     }
 
+    #[test]
+    fn native_mtp_request_respects_target_in_census_and_inventory() {
+        // The process snapshots its config on first use. Never change the parent environment.
+        const CHILD: &str = "QWEN4_MTP_RESERVE_TEST_MODE";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test =
+                format!("{module}::native_mtp_request_respects_target_in_census_and_inventory");
+            for mode in ["auto", "off"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test, "--nocapture"])
+                    .env(CHILD, mode)
+                    .env(crate::npu_trunk::NPU_TRUNK_ENV, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains(&test),
+                    "{mode}: {result:?}"
+                );
+            }
+            return;
+        };
+
+        // One or two 8192-row banks plus three hidden carries, no capture or fill.
+        for (json, single, paired) in [
+            (
+                include_str!("../tests/fixtures/qwen4_35b_a3b_config.json"),
+                268_533_760,
+                536_969_216,
+            ),
+            (
+                include_str!("../tests/fixtures/qwen4_vision_config.json"),
+                335_667_200,
+                671_211_520,
+            ),
+        ] {
+            let config = crate::Qwen4Config::from_nested_json(json).unwrap();
+            for arch in ["gfx1100", "gfx1151"] {
+                let allowed = crate::npu_trunk::arch_admits_auto(arch);
+                let expected = if mode == "auto" && arch == "gfx1151" {
+                    paired
+                } else {
+                    single
+                };
+                let bytes =
+                    native_mtp_request_bytes(&config, allowed, 40_960, 8192, 3, None, false);
+                assert_eq!(bytes, Some(expected), "{arch} {mode} census");
+                let sizes = native_mtp_request_allocation_sizes(
+                    &config, allowed, 40_960, 8192, 3, None, false,
+                )
+                .unwrap();
+                assert_eq!(sum(&sizes), expected, "{arch} {mode} inventory");
+            }
+        }
+    }
+
     /// NPU auto reserves both hidden banks on gfx1151, but not on gfx1100.
     #[test]
     fn native_mtp_auto_reserve_is_arch_aware_for_supported_profiles() {
