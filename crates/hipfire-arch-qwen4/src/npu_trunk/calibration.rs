@@ -20,12 +20,14 @@ pub fn builtin_record(route: &str) -> &'static str {
 }
 
 /// The compiled-in measured Halo record of `route` for `geom` and `dtype`; `None` when that combination has no built-in.
-/// Qwen4-35B-A3B has only the stock MQ6 record; its Q8_0 record remains file-only until it is measured.
 pub fn builtin_record_for(geom: &TrunkGeometry, dtype: DType, route: &str) -> Option<&'static str> {
     match (geom.id, dtype) {
         (GeometryId::FlashNext, DType::MQ6G256V2) => Some(builtin_record(route)),
         (GeometryId::Qwen4_35bA3b, DType::MQ6G256V2) => {
             (route == "stock").then_some(include_str!("calibrations/halo-xdna2-35b-a3b-v1.json"))
+        }
+        (GeometryId::Qwen4_35bA3b, DType::Q8_0) => {
+            (route == "stock").then_some(include_str!("calibrations/halo-xdna2-35b-a3b-q8-v1.json"))
         }
         _ => None,
     }
@@ -824,6 +826,7 @@ mod geometry_tests {
     /// Normalized trunk index of the real Qwen4-35B-A3B MQ4 (`qwen4-35b-a3b.mq4-xts`).
     const Q35_TRUNK_INDEX: &str =
         "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
+    const Q35_Q8_INDEX: &str = "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794";
 
     #[test]
     fn q35_stock_builtin_record_validates_and_admits_for_this_build() {
@@ -844,8 +847,7 @@ mod geometry_tests {
         cal.key_matches(&key).unwrap();
         let mut other_source = key.clone();
         // The published Q8_0 file has the same widths as MQ6.
-        other_source.model_trunk_index_sha256 =
-            "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794".into();
+        other_source.model_trunk_index_sha256 = Q35_Q8_INDEX.into();
         assert_eq!(
             cal.clone().bind_builtin(&other_source),
             Err("calibration key mismatch: model_trunk_index_sha256".into())
@@ -862,23 +864,58 @@ mod geometry_tests {
     }
 
     #[test]
-    fn q35_q8_stock_uses_a_file_until_its_builtin_is_measured() {
-        assert_eq!(
-            builtin_record_for(&QWEN4_35B_GEOM, DType::Q8_0, "stock"),
-            None
+    fn q35_q8_stock_pairs_only_with_the_matching_index() {
+        use hipfire_runtime::coproc::{crossover, executable_plan_for, plan_executable, Step};
+        assert!(
+            builtin_record_for(&QWEN4_35B_GEOM, DType::Q8_0, "overlay:gfx1151-zab-v1").is_none()
         );
-        let err = load_calibration_for(
+        let (mut cal, source) = load_calibration_for(
             &QWEN4_35B_GEOM,
             DType::Q8_0,
             "/nonexistent/npu-trunk-35b-q8.json",
             "stock",
         )
-        .unwrap_err();
-        assert!(
-            err.contains("Qwen4-35B-A3B")
-                && err.contains("Q8_0")
-                && err.contains("no built-in record"),
-            "{err}"
+        .unwrap();
+        assert_eq!(source, "builtin");
+        let key = calibration_key(
+            "gfx1151",
+            "0000:c5:00.0",
+            "1.1.2.65",
+            "7.3.1-cachyos-lto",
+            Q35_Q8_INDEX,
+            "stock",
+        );
+        cal.key_matches(&key).unwrap();
+        let families = auto_admission(&QWEN4_35B, &cal, &key).unwrap();
+        let armed = crossover(&QWEN4_35B, &cal, families.into());
+        for rows in [16384, 57344] {
+            let plan = plan_executable(&QWEN4_35B, &cal, families.into(), rows);
+            let exec = executable_plan_for(&QWEN4_35B, &cal, families.into(), &plan, rows, armed);
+            assert!(
+                exec.steps.iter().any(|s| matches!(s, Step::Pipe { .. })),
+                "{rows}"
+            );
+        }
+        let mut mq6 = key;
+        mq6.model_trunk_index_sha256 = Q35_TRUNK_INDEX.into();
+        assert_eq!(
+            cal.bind_builtin(&mq6),
+            Err("calibration key mismatch: model_trunk_index_sha256".into())
+        );
+    }
+
+    #[test]
+    fn q35_q8_wrong_source_override_is_refused_not_replaced() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/npu_trunk/calibrations/halo-xdna2-35b-a3b-v1.json");
+        let (cal, source) =
+            load_calibration_for(&QWEN4_35B_GEOM, DType::Q8_0, path, "stock").unwrap();
+        assert_eq!(source, "file");
+        let mut key = cal.key.clone();
+        key.model_trunk_index_sha256 = Q35_Q8_INDEX.into();
+        assert_eq!(
+            auto_admission(&QWEN4_35B, &cal, &key).unwrap_err(),
+            "calibration key mismatch: model_trunk_index_sha256"
         );
     }
 

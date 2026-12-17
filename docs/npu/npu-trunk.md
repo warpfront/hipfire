@@ -472,20 +472,25 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   and `HIPFIRE_QWEN4_NPU_TRUNK` env. The developer variable
   `HIPFIRE_QWEN4_NPU_TRUNK_FAULT_CHAIN` exercises the fault chain: the first
   fault latches the route off and reruns the pair GPU-only.
-- **Calibration.** The built-in record
-  `calibrations/halo-xdna2-35b-a3b-v1.json` covers only `MQ6G256V2`; its model
-  trunk-index SHA-256 prefix is `fb8599ef30f0…`. The `Q8_0` source has index
-  SHA-256 prefix `424ffd24d193…`, but no built-in calibration yet. Under `auto`,
-  provide a matching calibration file or the trunk stays GPU-only. Forced `on`
-  and `emulate` can run without a matching record. The trunk index digest
+- **Calibration.** Qwen4-35B-A3B has separate compiled-in measured stock
+  records for both source formats:
+  - `MQ6G256V2`: `calibrations/halo-xdna2-35b-a3b-v1.json`, keyed by model
+    trunk-index SHA-256
+    `fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775`.
+  - `Q8_0`: `calibrations/halo-xdna2-35b-a3b-q8-v1.json`, keyed by model
+    trunk-index SHA-256
+    `424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794`.
+  An override file configured through either key takes precedence over both
+  built-ins. Only a missing file uses the matching built-in record. A file must
+  match every key field. Invalid or unreadable files error and do not fall back.
+  A mismatched file under `auto` keeps the trunk GPU-only. Forced `on` and
+  `emulate` can run without a matching record. The trunk index digest
   distinguishes the two sources even though the group widths match.
-  Produce a record with
-  `hipfire calibrate-npu-trunk --geometry qwen4-35b-a3b --from measurements.json --out ...`.
 
-The hardware and quality results below use the `MQ6G256V2` source. They do not
-qualify `Q8_0` performance or quality.
+The hardware, speed-gate and quality results below use only the
+`MQ6G256V2` source. They do not qualify `Q8_0` performance or quality.
 
-Measured on Strix Halo at pp16384 with 8192-row chunks:
+Measured on Strix Halo with `MQ6G256V2` at pp16384 and 8192-row chunks:
 
 | Item | Value |
 |---|---|

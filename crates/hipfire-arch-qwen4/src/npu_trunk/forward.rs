@@ -354,6 +354,32 @@ fn calibration_record_missing(geom: &TrunkGeometry, dtype: DType, route: &str) -
     })
 }
 
+fn admit_stock_source(
+    geom: &TrunkGeometry,
+    selected: Option<DType>,
+    family: Family,
+    name: &str,
+    source_shape: &[usize],
+    source_dtype: DType,
+    bytes: usize,
+) -> Result<DType, String> {
+    let dtype = selected.unwrap_or(source_dtype);
+    if !geom.admits_source(source_dtype) || source_dtype != dtype {
+        return Err(format!(
+            "{name}: unsupported or mixed {} source {:?} (first: {dtype:?})",
+            geom.name, source_dtype
+        ));
+    }
+    let (width, k) = (geom.family_cols(family), geom.k());
+    if source_shape != [width, k] {
+        return Err(format!("{name} requires [{width},{k}]"));
+    }
+    if bytes < trunk::source_bytes(dtype, width, k)? {
+        return Err(format!("{name}: short {dtype:?} source buffer"));
+    }
+    Ok(dtype)
+}
+
 fn match_calibration(
     geom: &TrunkGeometry,
     dtype: DType,
@@ -540,24 +566,19 @@ impl NpuForward {
                         return Err(fail("layer has no trunk projections"));
                     };
                     for (reference, &family) in refs.into_iter().zip(shape.families()) {
-                        let (width, k) = (geom.family_cols(family), geom.k());
                         let w = bundle.weights.resident(reference)?;
-                        let dtype = *source.get_or_insert(w.dtype);
-                        if !geom.admits_source(w.dtype) || w.dtype != dtype {
-                            return Err(fail(format!(
-                                "{}: unsupported or mixed {} source {:?} (first: {dtype:?})",
-                                reference.name, geom.name, w.dtype
-                            )));
-                        }
-                        if reference.shape.as_slice() != [width, k] {
-                            return Err(fail(format!("{} requires [{width},{k}]", reference.name)));
-                        }
-                        if w.buf.size() < trunk::source_bytes(dtype, width, k).map_err(fail)? {
-                            return Err(fail(format!(
-                                "{}: short {dtype:?} source buffer",
-                                reference.name
-                            )));
-                        }
+                        source = Some(
+                            admit_stock_source(
+                                geom,
+                                source,
+                                family,
+                                &reference.name,
+                                reference.shape.as_slice(),
+                                w.dtype,
+                                w.buf.size(),
+                            )
+                            .map_err(fail)?,
+                        );
                     }
                 }
                 let dtype = source.ok_or_else(|| fail("no trunk projections"))?;
@@ -2938,6 +2959,32 @@ mod tests {
     use super::*;
     use crate::npu_trunk::{load_calibration, FLASH_NEXT, FLASH_NEXT_GEOM};
     use hipfire_runtime::coproc::Calibration;
+    #[test]
+    fn source_guard_refuses_mixed_or_short_projections() {
+        let geom = &trunk::QWEN4_35B_GEOM;
+        let family = Family::GdnQkv;
+        let width = geom.family_cols(family);
+        let dims = [width, geom.k()];
+        let mq6_bytes = trunk::source_bytes(DType::MQ6G256V2, width, geom.k()).unwrap();
+        let q8_bytes = trunk::source_bytes(DType::Q8_0, width, geom.k()).unwrap();
+        let admit = |selected, dtype, bytes| {
+            admit_stock_source(geom, selected, family, "qkv", &dims, dtype, bytes)
+        };
+        let q8 = admit(None, DType::Q8_0, q8_bytes).unwrap();
+        let mq6 = admit(None, DType::MQ6G256V2, mq6_bytes).unwrap();
+        assert_eq!(q8, DType::Q8_0);
+        assert_eq!(mq6, DType::MQ6G256V2);
+        for (first, next, bytes) in [(q8, mq6, mq6_bytes), (mq6, q8, q8_bytes)] {
+            assert!(admit(Some(first), next, bytes)
+                .unwrap_err()
+                .contains("mixed"));
+            assert!(admit(Some(next), next, bytes - 1)
+                .unwrap_err()
+                .contains("short"));
+            assert_eq!(admit(Some(next), next, bytes).unwrap(), next);
+        }
+    }
+
     #[test]
     fn two_hip_runtime_guard_uses_live_symbol_identity() {
         let path = "/opt/rocm/lib/libamdhip64.so";

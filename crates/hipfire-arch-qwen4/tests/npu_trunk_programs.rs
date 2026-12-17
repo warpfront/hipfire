@@ -389,5 +389,8 @@ fn rowmajor_programs_follow_the_geometry() {
     assert_eq!(q35_gdn_pdi, q35_qsa_pdi, "K2048 input shapes share a PDI");
     assert_ne!(q35_gdn_pdi, flash_pdi, "K2048 and K2560 use distinct PDIs");
     assert_ne!(q35_gdn_txn, flash_txn, "K2048 and K2560 use distinct TXNs");
-    assert!(!q35_qsa_txn.is_empty());
+    let independent_qsa =
+        peacemaker_npu::kernels::gemm_g80::build_panel_program_rowmajor(WAVE_M, 10_240, 0, 2048)
+            .unwrap();
+    assert_eq!(q35_qsa_txn, independent_qsa.insts);
 }

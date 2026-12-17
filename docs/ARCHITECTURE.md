@@ -277,8 +277,13 @@ QSA input projections. A mixed Q8_0/MQ6G256V2 source is refused. The MQ6 source
 uses rotated F16 activations; the Q8_0 source uses unrotated F16 activations.
 `auto` requires full 8192-row scratch, an open NPU and a matching calibration
 that selects at least one family. Set `fusions.npu_trunk_calibration` or
-`HIPFIRE_QWEN4_NPU_TRUNK_CAL` to supply a record. The built-in 35B record
-covers only MQ6. Without a matching file, Q8_0 stays GPU-only under `auto`.
+`HIPFIRE_QWEN4_NPU_TRUNK_CAL` to supply a record. The 35B stock calibrations
+cover both `MQ6G256V2` and `Q8_0`, with a separate trunk-index SHA-256 digest
+for each source; see [`npu/npu-trunk.md`](npu/npu-trunk.md) for record names
+and full digests. A configured file overrides the built-ins. Only a missing
+file uses a built-in record. Invalid or unreadable files error and do not fall
+back. A mismatched file does not fall back; under `auto`, the load stays
+GPU-only.
 Forced `on` and `emulate` can run without a record. A load refusal under `auto`
 logs one reason and keeps the GPU route. `off` disables the NPU trunk.
 Forced `on` and `emulate` refuse an ineligible load or architecture. Details:
