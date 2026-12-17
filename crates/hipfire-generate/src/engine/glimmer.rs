@@ -283,3 +283,112 @@ pub fn lane_wire(
         ordinal: crate::dense::glimmer_assistant_ordinal(history.as_deref()),
     })
 }
+
+/// A batched Glimmer request handed to the singleton, with the prompt the
+/// lane rendered (its assistant-turn replay resolved then).
+struct HandedOff {
+    id: String,
+    attempt_id: u64,
+    /// The request's render inputs, so a later request with the same key
+    /// and other content never takes this prompt.
+    inputs: String,
+    prompt: Vec<u32>,
+}
+
+/// The prompts of handed-off requests, until their singleton takes them.
+static HANDED_OFF: std::sync::Mutex<Vec<HandedOff>> = std::sync::Mutex::new(Vec::new());
+
+fn render_inputs(
+    prompt: &str,
+    system: Option<&str>,
+    history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> String {
+    serde_json::json!([prompt, system, history]).to_string()
+}
+
+/// Keep `prompt` (rendered at lane assignment) for the singleton that serves
+/// the handed-off request `key` (wire message `msg`): a peer that commits a
+/// turn before the singleton runs can change or evict the cached reasoning
+/// the prompt replayed.
+pub fn note_handoff(
+    key: &hipfire_engine::terminal::AttemptKey,
+    msg: &serde_json::Value,
+    prompt: &[u32],
+) {
+    let Ok(history) = hipfire_engine::prompt::parse_generate_messages(msg) else {
+        return;
+    };
+    let inputs = render_inputs(
+        &hipfire_engine::prompt::generate_prompt(msg),
+        msg.get("system").and_then(|v| v.as_str()),
+        history.as_deref(),
+    );
+    let mut handed = HANDED_OFF.lock().unwrap_or_else(|e| e.into_inner());
+    handed.retain(|h| (h.id.as_str(), h.attempt_id) != (key.id.as_str(), key.attempt_id));
+    handed.push(HandedOff {
+        id: key.id.clone(),
+        attempt_id: key.attempt_id,
+        inputs,
+        prompt: prompt.to_vec(),
+    });
+}
+
+/// The prompt kept for this handed-off request, when its inputs are the
+/// ones the lane rendered; the entry is consumed either way.
+pub fn take_handoff(
+    id: &str,
+    attempt_id: u64,
+    prompt: &str,
+    system: Option<&str>,
+    history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> Option<Vec<u32>> {
+    let mut handed = HANDED_OFF.lock().unwrap_or_else(|e| e.into_inner());
+    let at = handed
+        .iter()
+        .position(|h| (h.id.as_str(), h.attempt_id) == (id, attempt_id))?;
+    let h = handed.remove(at);
+    (h.inputs == render_inputs(prompt, system, history)).then_some(h.prompt)
+}
+
+/// A new batch: no handed-off request of an earlier batch is still waiting
+/// for its singleton (they run first, in order); drop entries of requests
+/// that ended before it ran (an abort during the transfer).
+pub fn clear_handoffs() {
+    HANDED_OFF.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handed_off_request_keeps_the_prompt_its_lane_rendered() {
+        let msg = |prompt: &str| {
+            serde_json::json!({"type": "generate", "id": "hipf1456-a", "attempt_id": 1,
+                               "messages": [{"role": "user", "content": prompt}]})
+        };
+        let key = hipfire_engine::terminal::AttemptKey::new("hipf1456-a", 1);
+        let take = |prompt: &str| {
+            let m = msg(prompt);
+            let history = hipfire_engine::prompt::parse_generate_messages(&m).unwrap();
+            take_handoff(
+                "hipf1456-a",
+                1,
+                &hipfire_engine::prompt::generate_prompt(&m),
+                None,
+                history.as_deref(),
+            )
+        };
+        // The replayed render survives whatever the turn cache holds later.
+        note_handoff(&key, &msg("follow-up"), &[1, 2, 3]);
+        assert_eq!(take("follow-up"), Some(vec![1, 2, 3]));
+        assert_eq!(take("follow-up"), None, "taken once");
+        // A reused key with other content renders afresh.
+        note_handoff(&key, &msg("follow-up"), &[1, 2, 3]);
+        assert_eq!(take("another request"), None);
+        assert_eq!(take("follow-up"), None, "the mismatch consumed it");
+        note_handoff(&key, &msg("follow-up"), &[1, 2, 3]);
+        clear_handoffs();
+        assert_eq!(take("follow-up"), None);
+    }
+}
