@@ -2459,12 +2459,36 @@ impl Gpu {
 
     /// The identity of the hipcc objects this device runs, for exactness claims
     /// ([`crate::exactness_toolchain`]): the device compiler or installed kernel pack that
-    /// builds them, and whether the compile flags are this arch's default.
-    // bind_thread: skip — reads the compiler probe taken at construction; no HIP call.
+    /// builds them, the compile inputs a local compiler resolves, and whether the compile
+    /// recipe is this arch's default.
+    // bind_thread: skip — reads the compiler probe (host processes and files); no HIP call.
     pub fn exactness_toolchain(&self) -> crate::exactness_toolchain::ExactnessToolchain {
         let default_flags = self.compiler.extra_flags
             == crate::feature_flags::FeatureFlags::default_hipcc_extra_flags(&self.arch);
         self.compiler.exactness_toolchain(default_flags)
+    }
+
+    /// [`Self::exactness_toolchain`] plus, for every registry module in `modules`, the `.text`
+    /// digest of the object this load builds ([`crate::exactness_toolchain::QualifiedObject`]).
+    /// The object comes through the compiler path a later load of the module reads (installed
+    /// pack, hot cache or a fresh hipcc compile into the hot cache), so asking before the
+    /// decision moves the compile earlier and does not repeat it. A module that cannot be built
+    /// (or has no registry entry on this arch) is recorded with its reason: a claim that binds
+    /// it refuses.
+    // bind_thread: skip — compiles and reads files on the host; no HIP call.
+    pub fn exactness_toolchain_with_objects(
+        &mut self,
+        modules: &[&str],
+    ) -> crate::exactness_toolchain::ExactnessToolchain {
+        let mut identity = self.exactness_toolchain();
+        if modules.is_empty() {
+            return identity;
+        }
+        for module in modules {
+            let digest = self.compiler.exactness_module_text_digest(module);
+            identity = identity.with_object(module, digest);
+        }
+        identity
     }
 
     /// Whether this device is a unified-memory APU whose device allocations

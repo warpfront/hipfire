@@ -137,6 +137,7 @@ pub mod state_parity;
 /// The stock-FP8 MTP head sidecar (`<model>.mtp`): bind, routing and log lines.
 pub mod stock_mtp_sidecar;
 pub mod sym_verdict_cache;
+pub(crate) mod toolchain_receipts;
 pub(crate) mod trunk_a8;
 pub mod trunk_overlay;
 pub(crate) mod trunk_route;

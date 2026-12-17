@@ -106,7 +106,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "c0c2ecaeeae83d88fad9e5af82c6d521ee5b06492a563a95561677aadf4bf6ce",
       "symbols": [
         "embedding_q8_batched"
@@ -149,7 +149,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "bbb1a93064b553995df25fa6b844d9d68f72973d29d4ea3bb0747bc4388905e3",
       "symbols": [
         "gated_delta_chunk_gate_wmma"
@@ -192,7 +192,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "7926e457806b6620ffc6b8fb4548169d6266f03b8642b47ba34cdd90cc462ae4",
       "symbols": [
         "convert_bf16_to_f16"
@@ -241,7 +241,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "9430c531ae2a2538ea92793bf876f4256cae7ba3b33fb118c6c4652a16530d3f",
       "symbols": [
         "gemm_wmma_lds_128_128_32_64_k64_p",
@@ -468,7 +468,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "e7a0d4f1a24338a447b07c65c6bac414b1c9257cb967862c18c057d8abe5decb",
       "symbols": [
         "hyper_read_up_wmma_bf16_swap"
@@ -513,7 +513,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "5664142b8350721326adba278fd26cbde29e19c932e8db77072f4b8016773924",
       "symbols": [
         "moe_router_softmax_top10_f32_fast"
@@ -556,7 +556,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "ade980c82585cb5a4e92a5afe6e54e56f14f2df6aa4bc879de9f3bca81d01867",
       "symbols": [
         "mq_rotate_x_i4"
@@ -599,7 +599,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "be8e88c8ab656edfd8ee1262d123d4febd64c62f9b6ff2dac96f64ea64e7d96b",
       "symbols": [
         "gemm_mq6g256v2_wmma_gfx11_bt8_x4_hcw"
@@ -812,7 +812,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "1fbb17ecfab27b67e9cec914af95dbf09993b5f096b69b8dc0e08912dd149e2e",
       "symbols": [
         "mq_rotate_x_bf16_f16",
@@ -867,7 +867,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "fb1fcae98660e1bad807d9fda24de3bab45a8cb0c5b951da9d1e4fd67e4c8b25",
       "symbols": [
         "quantize_bf16_q8_0"
@@ -942,7 +942,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "787acbd1a749e1fc28687fbcf31633eeb55da3b85c442e74f139199971744f39",
       "symbols": [
         "hc_streams_init_from_embed_batched_bf16"
@@ -985,7 +985,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "a2bf86ef70fbc7b9092c88ca3c3aa9a63b9cba8deb839980509e1ca393f088c2",
       "symbols": [
         "qwen4_moe_sym_check_gfx1151"
@@ -1036,7 +1036,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "c0db256b8e7b34be46cf15a14f232951394cb9c4f7d6673d5486066913824621",
       "symbols": [
         "qwen4_moe_group_prefix",
@@ -1099,7 +1099,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "e1b664949b353cd477df298475be66bdeed881e075986486312e45821f598f51",
       "symbols": [
         "shared_expert_activation_bf16_f32"
@@ -1144,7 +1144,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "630ea330756b91863c05c2c9930c921844a698e21af2ef69b9feb63d362c4854",
       "symbols": [
         "requant_mqg256v2_to_f32",
@@ -1201,7 +1201,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "025735d483ef906c80c9d023d9af401552d40d177403c0f68ea24301c8b7bd2a",
       "symbols": [
         "gated_delta_conv_qknorm_bf16_f32_batched_k4",
@@ -1434,7 +1434,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "435dd520f811cc41df0a0c61b149259ca3dfc6ac4e3de3499d8c2530928729fe",
       "symbols": [
         "argmax_f32_batched"
@@ -1476,7 +1476,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "0d18e59eff671c2cc95487d5ae4e48113b533e0235ed574915272ee3f17dede6",
       "symbols": [
         "attention_verify_wmma_pv2_d2_gfx1151",
@@ -1529,7 +1529,7 @@
         "-DIU4_A4_CANDIDATES=2"
       ],
       "scheduler_profile": "default",
-      "cache_abi": 6,
+      "cache_abi": 7,
       "sha256": "09c3a20cd11d1e330087448d7d7ccae643717a15ac3ff6b2d6e3144fe6cd53b1",
       "symbols": [
         "greedy_accept_from_argmax_i32"

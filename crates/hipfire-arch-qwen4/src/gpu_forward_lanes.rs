@@ -589,12 +589,14 @@ pub struct RowTwinProof {
     /// the 35B classifies as the same expert class as packed Flash-Next, so a
     /// route alone cannot tell them apart).
     pub profiles: &'static [LaneProofProfile],
-    /// The `hipcc --version` first lines of the device-code toolchains the receipt ran under
+    /// The toolchains the receipt ran under, each with the compile environment (and, where
+    /// the receipt names them, the exactness-critical objects) it was measured on
     /// ([`rdna_compute::exactness_toolchain`]). A row proves its shared launch byte-identical
-    /// only on the kernels those compilers built: a load whose hipcc objects come from any
-    /// other compiler (or other compile flags) keeps the row's stage per lane. A compiler is
-    /// added to a row only with that compiler's own lane-oracle receipt for the row.
-    pub toolchains: &'static [&'static str],
+    /// only on the kernels those builds made: a load whose hipcc objects come from any
+    /// other compiler, compile environment or flags, or whose bound objects' `.text` differs,
+    /// keeps the row's stage per lane. An entry is added to a row only with that toolchain's
+    /// own lane-oracle receipt for the row.
+    pub toolchains: &'static [rdna_compute::exactness_toolchain::QualifiedToolchain],
 }
 
 /// The model profile a row-twin proof is evidenced on.
@@ -636,10 +638,13 @@ const MOE35B_PACKED_ROUTE: StageRoute = StageRoute::Moe {
     decode_admitted: true,
 };
 
-/// Toolchain every row is seeded with: HIP 7.16 / clang 24, the release toolchain (ROCm 10.1.0
-/// packages) the lane gates run under. A row whose receipt ran under another compiler
-/// lists that one instead; the list is per row so owners extend it with evidence.
-const LANE_RELEASE_TOOLCHAINS: &[&str] = &[rdna_compute::exactness_toolchain::HIP_7_16_26385];
+/// The release toolchain the rows are qualified under ([`crate::toolchain_receipts`]): HIP
+/// 7.16 / clang 24 (ROCm 10.1.0 packages) on `arch`'s recorded compile environment. A row whose
+/// receipt ran under another toolchain lists that one instead; the list is per row so owners
+/// extend it with evidence.
+#[cfg(test)]
+const LANE_RELEASE_TOOLCHAINS: &[rdna_compute::exactness_toolchain::QualifiedToolchain] =
+    crate::toolchain_receipts::release_toolchains("unlisted", false);
 
 const fn proof(
     arch: &'static str,
@@ -666,8 +671,17 @@ const fn proof_for(
         domain,
         receipt,
         profiles,
-        toolchains: LANE_RELEASE_TOOLCHAINS,
+        toolchains: crate::toolchain_receipts::release_toolchains(arch, false),
     }
+}
+
+/// `row` with its qualified toolchains replaced: the one row whose receipt names exactness-
+/// critical objects.
+const fn with_toolchains(
+    row: RowTwinProof,
+    toolchains: &'static [rdna_compute::exactness_toolchain::QualifiedToolchain],
+) -> RowTwinProof {
+    RowTwinProof { toolchains, ..row }
 }
 
 const LANE_ALL_TOPOLOGIES: &[LaneTopology] =
@@ -754,13 +768,16 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         LANE_ALL_TOPOLOGIES,
         GFX1151_LANE_RECEIPT,
     ),
-    proof_for(
-        LANE_MOE35B_ONLY,
-        "gfx1151",
-        StageName::Moe,
-        MOE35B_PACKED_ROUTE,
-        LANE_SINGLE_ONLY,
-        GFX1151_MOE35B_LANE_RECEIPT,
+    with_toolchains(
+        proof_for(
+            LANE_MOE35B_ONLY,
+            "gfx1151",
+            StageName::Moe,
+            MOE35B_PACKED_ROUTE,
+            LANE_SINGLE_ONLY,
+            GFX1151_MOE35B_LANE_RECEIPT,
+        ),
+        crate::toolchain_receipts::release_toolchains("gfx1151", true),
     ),
     proof(
         "gfx1151",
@@ -1234,8 +1251,9 @@ pub struct LanePolicyResolution {
 }
 
 /// [`resolve_with_proofs_under`] for a load whose hipcc objects come from the release
-/// toolchain every row is seeded with: the table logic's tests are about routes, rows and
-/// topologies, not compilers.
+/// toolchain every row is seeded with (on `arch`'s recorded environment, with the receipts'
+/// object digests): the table logic's tests are about routes, rows and topologies, not
+/// compilers.
 #[cfg(test)]
 fn resolve_with_proofs(
     arch: &str,
@@ -1250,11 +1268,29 @@ fn resolve_with_proofs(
         profile,
         routes,
         proofs,
-        &rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
-            rdna_compute::exactness_toolchain::HIP_7_16_26385,
-            true,
-        ),
+        &crate::toolchain_receipts::release_identity(arch),
     )
+}
+
+/// The registry modules whose `.text` digests the proof rows of `arch`, `topology` and
+/// `profile` bind: what the lane store must build before it resolves the stage policy
+/// against the load's toolchain ([`resolve_with_proofs_under`]).
+pub fn lane_object_modules(
+    arch: &str,
+    topology: LaneTopology,
+    profile: LaneProofProfile,
+) -> Vec<&'static str> {
+    let mut modules: Vec<&'static str> = Vec::new();
+    for row in LANE_ROW_TWIN_PROOFS.iter().filter(|row| {
+        row.arch == arch && row.domain.contains(&topology) && row.profiles.contains(&profile)
+    }) {
+        for module in rdna_compute::exactness_toolchain::qualified_object_modules(row.toolchains) {
+            if !modules.contains(&module) {
+                modules.push(module);
+            }
+        }
+    }
+    modules
 }
 
 /// Resolve [`STAGE_SHARE`] against `proofs`. A shared candidate stage stays
@@ -7396,7 +7432,14 @@ mod tests {
         use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
         const OTHER: &str =
             "HIP version: 7.2-hiprtc-shim-rtc720 (AMD clang version 22.0.0git via comgr)";
-        const BOTH: &[&str] = &[HIP_7_16_26385, OTHER];
+        const BOTH: &[rdna_compute::exactness_toolchain::QualifiedToolchain] = &[
+            LANE_RELEASE_TOOLCHAINS[0],
+            rdna_compute::exactness_toolchain::QualifiedToolchain {
+                version: OTHER,
+                inputs: rdna_compute::exactness_toolchain::QualifiedInputs::VersionOnly,
+                objects: &[],
+            },
+        ];
         let row = |stage, receipt, toolchains| RowTwinProof {
             arch: "gfx9996",
             stage,
@@ -7464,10 +7507,10 @@ mod tests {
     /// proven stages.
     #[test]
     fn shipped_rows_go_per_lane_under_another_compiler() {
-        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        use rdna_compute::exactness_toolchain::ExactnessToolchain;
         let other = ExactnessToolchain::local_compiler("HIP version: 7.2.0", true);
-        let release = ExactnessToolchain::local_compiler(HIP_7_16_26385, true);
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
+            let release = crate::toolchain_receipts::release_identity(arch);
             for topology in ALL_TOPOLOGIES {
                 for profile in [LaneProofProfile::FlashNext, LaneProofProfile::Moe35b] {
                     let routes = routes_from(LANE_ROW_TWIN_PROOFS, arch, topology);
@@ -7493,6 +7536,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The shipped rows hold only in the recorded compile environment, and the one row whose
+    /// receipt names the gate/up pair (the gfx1151 35B Moe row) also only on its `.text`: a
+    /// shadowed header tree sends every shared stage of the arch per lane, a moved gate/up
+    /// object only that row's stage; the lane store asks for exactly the objects the rows bind.
+    #[test]
+    fn shipped_rows_bind_the_compile_environment_and_the_gate_up_objects() {
+        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        let arch = "gfx1151";
+        let topology = LaneTopology::Single;
+        let mut routes = routes_from(LANE_ROW_TWIN_PROOFS, arch, topology);
+        // The 35B binds the packed MoE route; the Flash-Next `Any` row is not its instance.
+        routes[StageName::Moe.index()] = vec![instance_of(MOE35B_PACKED_ROUTE)];
+        let under = |profile, toolchain: &ExactnessToolchain| {
+            LaneStagePolicy::for_bound_routes_under(arch, topology, profile, &routes, toolchain)
+        };
+        let release = crate::toolchain_receipts::release_identity(arch);
+        let proven = under(LaneProofProfile::Moe35b, &release);
+        assert_eq!(proven.toolchain_refusal, None);
+        assert_eq!(
+            proven.policy.share(StageName::Moe),
+            StageShare::OnceAllRows,
+            "the release identity keeps the 35B Moe row"
+        );
+        // Another environment behind the same version line refuses every stage.
+        let shadowed = ExactnessToolchain::local_compiler(HIP_7_16_26385, true)
+            .with_compile_inputs(Ok("e".repeat(64)));
+        let refused = under(LaneProofProfile::Moe35b, &shadowed);
+        assert_eq!(refused.policy, LaneStagePolicy::all_per_lane());
+        assert!(refused
+            .toolchain_refusal
+            .as_deref()
+            .is_some_and(|reason| reason.contains("compile environment")));
+        // A moved gate/up object loses only the stage whose row binds it.
+        let object = crate::toolchain_receipts::release_toolchains(arch, true)[0].objects[0];
+        let moved = release
+            .clone()
+            .with_object(object.module, Ok("0".repeat(64)));
+        let partial = under(LaneProofProfile::Moe35b, &moved);
+        assert_eq!(partial.policy.share(StageName::Moe), StageShare::PerLane);
+        assert_eq!(
+            partial.policy.share(StageName::Embed),
+            proven.policy.share(StageName::Embed)
+        );
+        assert!(partial
+            .toolchain_refusal
+            .as_deref()
+            .is_some_and(|reason| reason.contains(object.module)));
+        // Flash-Next on the same arch binds no object: a moved 35B object does not reach it.
+        assert_eq!(
+            under(LaneProofProfile::FlashNext, &moved).policy,
+            under(LaneProofProfile::FlashNext, &release).policy
+        );
+        // What the lane store builds before resolving: the 35B row's pair, nothing otherwise.
+        let bound = lane_object_modules(arch, topology, LaneProofProfile::Moe35b);
+        assert_eq!(
+            bound,
+            crate::toolchain_receipts::release_toolchains(arch, true)[0]
+                .objects
+                .iter()
+                .map(|o| o.module)
+                .collect::<Vec<_>>()
+        );
+        assert!(lane_object_modules(arch, topology, LaneProofProfile::FlashNext).is_empty());
+        assert!(lane_object_modules("gfx942", topology, LaneProofProfile::Moe35b).is_empty());
     }
 
     #[test]

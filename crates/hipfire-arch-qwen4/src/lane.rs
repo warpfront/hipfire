@@ -2542,12 +2542,21 @@ impl Qwen4LaneStore {
                                 bundle.config.profile.id()
                             )
                         })?;
+                // The proof rows that name exactness-critical objects bind their `.text`
+                // digests: build them now (into the cache the load reads) so the policy is
+                // resolved against the bytes this load runs.
+                let object_modules = crate::gpu_forward_lanes::lane_object_modules(
+                    &gpu.arch,
+                    facts.topology,
+                    proof_profile,
+                );
+                let toolchain = gpu.exactness_toolchain_with_objects(&object_modules);
                 let resolution = LaneStagePolicy::for_bound_routes_under(
                     &gpu.arch,
                     facts.topology,
                     proof_profile,
                     &routes,
-                    &gpu.exactness_toolchain(),
+                    &toolchain,
                 );
                 let evidence = resolution.receipts.join(",");
                 eprintln!(

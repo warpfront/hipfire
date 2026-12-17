@@ -10,6 +10,7 @@ pub mod attention_wmma_verify;
 pub mod byte_arena;
 pub mod cdna;
 pub mod code_object;
+mod compile_inputs;
 pub mod compile_jobs;
 mod compiler;
 pub mod device_counter;

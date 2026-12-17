@@ -927,43 +927,56 @@ impl Moe35bCellArch {
 pub struct Moe35bQualifiedCell {
     pub arch: Moe35bCellArch,
     pub gdn: crate::GdnStateFormat,
-    /// The `hipcc --version` first lines of the toolchains the cell's gate receipts ran under
+    /// The toolchains the cell's gate receipts ran under, each with the compile environment
+    /// and the exactness-critical objects it was measured on
     /// ([`rdna_compute::exactness_toolchain`]). A load whose hipcc objects come from another
-    /// compiler, or from other compile flags, does not take the cell: sampled requests run AR
-    /// and greedy windows verify the grouped rows. An identity is added here only with that
-    /// compiler's own full gate receipts (G1, greedy identity, the sampled law).
-    pub toolchains: &'static [&'static str],
+    /// compiler, another compile environment (a different header or device-library tree behind
+    /// the same `hipcc --version`), other compile flags or objects whose `.text` differs from
+    /// the receipts' does not take the cell: sampled requests run AR and greedy windows
+    /// verify the grouped rows. An entry is added here only with that toolchain's own full
+    /// gate receipts (G1, greedy identity, the sampled law).
+    pub toolchains: &'static [rdna_compute::exactness_toolchain::QualifiedToolchain],
 }
-
-/// Toolchains of the cells' receipts: HIP 7.16 / clang 24.
-const MOE35B_RELEASE_TOOLCHAINS: &[&str] = &[rdna_compute::exactness_toolchain::HIP_7_16_26385];
 
 /// The (architecture x GDN state format) cells whose row-exact verify passed the promotion
 /// gates (bit-exact logits, replay and rollback, the sampled law, end to end). A cell is added
 /// by a one-line change here after its gate receipts; a cell not listed stays on the
-/// sampled AR guard.
+/// sampled AR guard. Both architectures' receipts ran on HIP 7.16 / clang 24
+/// ([`crate::toolchain_receipts`]).
 const MOE35B_QUALIFIED_CELLS: &[Moe35bQualifiedCell] = &[
     Moe35bQualifiedCell {
         arch: Moe35bCellArch::Gfx1201,
         gdn: crate::GdnStateFormat::Q8,
-        toolchains: MOE35B_RELEASE_TOOLCHAINS,
+        toolchains: crate::toolchain_receipts::release_toolchains("gfx1201", true),
     },
     Moe35bQualifiedCell {
         arch: Moe35bCellArch::Gfx1201,
         gdn: crate::GdnStateFormat::F32,
-        toolchains: MOE35B_RELEASE_TOOLCHAINS,
+        toolchains: crate::toolchain_receipts::release_toolchains("gfx1201", true),
     },
     Moe35bQualifiedCell {
         arch: Moe35bCellArch::Gfx1151,
         gdn: crate::GdnStateFormat::Q8,
-        toolchains: MOE35B_RELEASE_TOOLCHAINS,
+        toolchains: crate::toolchain_receipts::release_toolchains("gfx1151", true),
     },
     Moe35bQualifiedCell {
         arch: Moe35bCellArch::Gfx1151,
         gdn: crate::GdnStateFormat::F32,
-        toolchains: MOE35B_RELEASE_TOOLCHAINS,
+        toolchains: crate::toolchain_receipts::release_toolchains("gfx1151", true),
     },
 ];
+
+/// The registry modules whose `.text` digests the (architecture, GDN format) cell binds: what
+/// the decision must build before it judges the load's toolchain ([`moe35b_cell_status`]).
+fn moe35b_cell_object_modules(
+    table: &[Moe35bQualifiedCell],
+    arch: Option<Moe35bCellArch>,
+    gdn: crate::GdnStateFormat,
+) -> Vec<&'static str> {
+    moe35b_cell_in(table, arch, gdn).map_or_else(Vec::new, |cell| {
+        rdna_compute::exactness_toolchain::qualified_object_modules(cell.toolchains)
+    })
+}
 
 /// The table row of the (architecture, GDN format) cell, if listed.
 fn moe35b_cell_in(
@@ -1019,6 +1032,24 @@ pub fn moe35b_cell_status(
             Err(refusal) => Moe35bCellStatus::Toolchain(refusal),
         },
     }
+}
+
+/// The status of the shipped cell ([`MOE35B_QUALIFIED_CELLS`]) of `gpu`'s architecture and the
+/// GDN format `gdn` under the device's own toolchain: builds the cell's bound objects
+/// ([`rdna_compute::Gpu::exactness_toolchain_with_objects`]) and judges them with the compile
+/// environment and recipe, exactly as a 35B load does.
+pub fn moe35b_cell_status_of(
+    gpu: &mut rdna_compute::Gpu,
+    gdn: crate::GdnStateFormat,
+) -> Moe35bCellStatus {
+    let arch = Moe35bCellArch::of(&gpu.arch_caps);
+    let modules = moe35b_cell_object_modules(MOE35B_QUALIFIED_CELLS, arch, gdn);
+    moe35b_cell_status(
+        MOE35B_QUALIFIED_CELLS,
+        arch,
+        gdn,
+        &gpu.exactness_toolchain_with_objects(&modules),
+    )
 }
 
 /// What the load-time verify-plan qualification reads ([`moe35b_verify_plan_of`]): every term
@@ -17864,16 +17895,19 @@ impl Qwen4GpuForward {
     }
 
     /// Qualify the 35B verify plan of this load; called once when the forward is attached.
-    pub(crate) fn qualify_moe35b_verify(&mut self, gpu: &Gpu, bundle: &Qwen4Bundle) {
+    /// A 35B load asks its device for the `.text` digests of the cell's exactness-critical
+    /// objects first (the compile moves ahead of the decision, into the cache the load reads),
+    /// so the cell decision binds the bytes the receipts ran and not only the compiler name.
+    pub(crate) fn qualify_moe35b_verify(&mut self, gpu: &mut Gpu, bundle: &Qwen4Bundle) {
         let facts = self.moe35b_plan_facts(gpu, bundle);
         self.moe35b_plan = moe35b_verify_plan_of(&facts);
         self.moe35b_facts = Some(facts);
-        self.moe35b_cell = moe35b_cell_status(
-            MOE35B_QUALIFIED_CELLS,
-            facts.arch,
-            bundle.state.gdn_format(),
-            &gpu.exactness_toolchain(),
-        );
+        self.moe35b_cell = if facts.moe_35b {
+            moe35b_cell_status_of(gpu, bundle.state.gdn_format())
+        } else {
+            // The cells are the 35B's: nothing is compiled or judged for another model.
+            Moe35bCellStatus::NotListed
+        };
         if facts.moe_35b {
             eprintln!(
                 "  qwen4 35B verify plan: {:?} (cell qualified: {})",
@@ -17884,8 +17918,8 @@ impl Qwen4GpuForward {
                 eprintln!(
                     "  qwen4 35B row-exact verify cell refused (device-code toolchain): {refusal}; \
                      sampled requests run AR and greedy native MTP verifies grouped rows (not \
-                     AR-identical). A compiler is added to MOE35B_QUALIFIED_CELLS only with its own \
-                     full gate receipts"
+                     AR-identical). A compiler or environment is added to MOE35B_QUALIFIED_CELLS \
+                     only with its own full gate receipts"
                 );
             }
         }
@@ -23177,7 +23211,7 @@ mod row_exact_verify_tests {
         let table = [Moe35bQualifiedCell {
             arch: Moe35bCellArch::Gfx1201,
             gdn: crate::GdnStateFormat::Q8,
-            toolchains: MOE35B_RELEASE_TOOLCHAINS,
+            toolchains: crate::toolchain_receipts::release_toolchains("gfx1201", true),
         }];
         let cell = |arch: &str, gdn| {
             moe35b_cell_in(&table, Moe35bCellArch::of(&caps(arch)), gdn).is_some()
@@ -23189,31 +23223,49 @@ mod row_exact_verify_tests {
         assert!(!cell("gfx1100", crate::GdnStateFormat::Q8));
     }
 
-    /// A listed cell is taken only under a toolchain its receipts ran under (and the arch's
-    /// default flags); another compiler fails the cell closed, per cell, and a cell that lists
+    /// A listed cell is taken only under a toolchain its receipts ran under (the arch's default
+    /// recipe, the recorded compile environment and the bound objects' `.text`); another
+    /// compiler, environment or object fails the cell closed, per cell, and a cell that lists
     /// another toolchain is taken under it.
     #[test]
     fn cell_takes_only_its_qualified_toolchain() {
-        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        use rdna_compute::exactness_toolchain::{
+            ExactnessToolchain, QualifiedInputs, QualifiedToolchain, HIP_7_16_26385,
+        };
         const OTHER: &str =
             "HIP version: 7.2-hiprtc-shim-rtc720 (AMD clang version 22.0.0git via comgr)";
+        const BOTH: &[QualifiedToolchain] = &[
+            crate::toolchain_receipts::release_toolchains("gfx1151", true)[0],
+            QualifiedToolchain {
+                version: OTHER,
+                inputs: QualifiedInputs::VersionOnly,
+                objects: &[],
+            },
+        ];
         let table = [
             Moe35bQualifiedCell {
                 arch: Moe35bCellArch::Gfx1151,
                 gdn: crate::GdnStateFormat::F32,
-                toolchains: MOE35B_RELEASE_TOOLCHAINS,
+                toolchains: crate::toolchain_receipts::release_toolchains("gfx1151", true),
             },
             Moe35bQualifiedCell {
                 arch: Moe35bCellArch::Gfx1151,
                 gdn: crate::GdnStateFormat::Q8,
-                toolchains: &[HIP_7_16_26385, OTHER],
+                toolchains: BOTH,
             },
         ];
         let status = |gdn, toolchain: &ExactnessToolchain| {
             moe35b_cell_status(&table, Some(Moe35bCellArch::Gfx1151), gdn, toolchain)
         };
-        let release = ExactnessToolchain::local_compiler(HIP_7_16_26385, true);
-        let pack = ExactnessToolchain::installed_pack(HIP_7_16_26385, true);
+        let release = crate::toolchain_receipts::release_identity("gfx1151");
+        // The pack has no compile environment to read; its bound objects are checked.
+        let pack = crate::toolchain_receipts::release_toolchains("gfx1151", true)[0]
+            .objects
+            .iter()
+            .fold(
+                ExactnessToolchain::installed_pack(HIP_7_16_26385, true),
+                |pack, object| pack.with_object(object.module, Ok(object.text_sha256.to_owned())),
+            );
         let other = ExactnessToolchain::local_compiler(OTHER, true);
         for matching in [&release, &pack] {
             assert!(status(crate::GdnStateFormat::F32, matching).qualified());
@@ -23229,9 +23281,12 @@ mod row_exact_verify_tests {
         }
         // Per cell: the Q8 row lists the other compiler, the F32 row does not.
         assert!(status(crate::GdnStateFormat::Q8, &other).qualified());
-        // Changed flags, an unknown identity and an unlisted cell never qualify.
+        // Changed flags, an override, an unknown identity and an unlisted cell never qualify.
         for unqualified in [
             ExactnessToolchain::local_compiler(HIP_7_16_26385, false),
+            release
+                .clone()
+                .with_recipe_override("HIPFIRE_SCHED_PROFILE selects scheduler profile `max_ilp`"),
             ExactnessToolchain::unresolved(),
         ] {
             assert!(matches!(
@@ -23252,6 +23307,97 @@ mod row_exact_verify_tests {
             ),
             Moe35bCellStatus::NotListed
         );
+    }
+
+    /// The same version line is not enough: another compile environment (a shadowing header
+    /// tree), a moved gate/up object or an object that could not be built fails the cell
+    /// closed with one line naming it, on both architectures.
+    #[test]
+    fn cell_binds_the_compile_environment_and_the_gate_up_objects() {
+        use rdna_compute::exactness_toolchain::HIP_7_16_26385;
+        for (arch, cell_arch) in [
+            ("gfx1151", Moe35bCellArch::Gfx1151),
+            ("gfx1201", Moe35bCellArch::Gfx1201),
+        ] {
+            let entry = crate::toolchain_receipts::release_toolchains(arch, true)[0];
+            let status = |toolchain: &rdna_compute::exactness_toolchain::ExactnessToolchain| {
+                moe35b_cell_status(
+                    MOE35B_QUALIFIED_CELLS,
+                    Some(cell_arch),
+                    crate::GdnStateFormat::F32,
+                    toolchain,
+                )
+            };
+            let release = crate::toolchain_receipts::release_identity(arch);
+            assert!(status(&release).qualified(), "{arch}");
+            let refusal_of = |toolchain| match status(&toolchain) {
+                Moe35bCellStatus::Toolchain(refusal) => refusal.to_string(),
+                unexpected => panic!("{arch}: must fail closed: {unexpected:?}"),
+            };
+            let shadowed = refusal_of(
+                rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
+                    HIP_7_16_26385,
+                    true,
+                )
+                .with_compile_inputs(Ok("f".repeat(64)))
+                .with_object(
+                    entry.objects[0].module,
+                    Ok(entry.objects[0].text_sha256.to_owned()),
+                )
+                .with_object(
+                    entry.objects[1].module,
+                    Ok(entry.objects[1].text_sha256.to_owned()),
+                ),
+            );
+            assert!(
+                shadowed.contains("compile environment"),
+                "{arch}: {shadowed}"
+            );
+            for moved in 0..2 {
+                let module = entry.objects[moved].module;
+                let line = refusal_of(release.clone().with_object(module, Ok("0".repeat(64))));
+                assert!(line.contains(module), "{arch}: {line}");
+                assert!(line.contains(".text"), "{arch}: {line}");
+                let unbuilt = refusal_of(
+                    release
+                        .clone()
+                        .with_object(module, Err("hipcc failed".to_owned())),
+                );
+                assert!(unbuilt.contains("hipcc failed"), "{arch}: {unbuilt}");
+            }
+            // Objects the decision never built are no evidence.
+            let unchecked = refusal_of(
+                rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
+                    HIP_7_16_26385,
+                    true,
+                )
+                .with_compile_inputs(Ok(match entry.inputs {
+                    rdna_compute::exactness_toolchain::QualifiedInputs::Digests(listed) => {
+                        listed[0].to_owned()
+                    }
+                    rdna_compute::exactness_toolchain::QualifiedInputs::VersionOnly => {
+                        unreachable!("{arch} records an environment")
+                    }
+                })),
+            );
+            assert!(unchecked.contains("was not built"), "{arch}: {unchecked}");
+            // The decision asks for exactly the modules the cell binds.
+            assert_eq!(
+                moe35b_cell_object_modules(
+                    MOE35B_QUALIFIED_CELLS,
+                    Some(cell_arch),
+                    crate::GdnStateFormat::Q8
+                ),
+                entry.objects.iter().map(|o| o.module).collect::<Vec<_>>(),
+                "{arch}"
+            );
+        }
+        assert!(moe35b_cell_object_modules(
+            MOE35B_QUALIFIED_CELLS,
+            Some(Moe35bCellArch::Gfx1151),
+            crate::GdnStateFormat::Q8Ef
+        )
+        .is_empty());
     }
 
     /// (a) The rows=R binding equals the rows=1 binding while the route capability does not

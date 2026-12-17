@@ -2186,7 +2186,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
-        forward.qualify_moe35b_verify(&*gpu, &*self);
+        forward.qualify_moe35b_verify(gpu, &*self);
         self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);

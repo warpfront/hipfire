@@ -433,7 +433,12 @@ fn seed_hot_from_cold(cold: &Path, hot: &Path) -> std::io::Result<()> {
 ///
 /// 6: `core_hipcc_flags` gained `-mcode-object-version=6`, so the code-object
 /// version no longer follows the compiler default (which LLVM 24 may move).
-pub const KERNEL_CACHE_ABI: u32 = 6;
+///
+/// 7: the JIT argv gained `-isystem<root>/include`, so objects built under 6 on a host with
+/// distro HIP development headers (`/usr/include/hip`) were compiled against those headers
+/// instead of the selected ROCm root's; on a clean host the bytes do not change, but the key
+/// cannot tell the two apart, so a hot cache or pack built under 6 is rebuilt.
+pub const KERNEL_CACHE_ABI: u32 = 7;
 
 /// Leading hipcc flags of every runtime JIT and packaged compile. The argv and
 /// the recipe recorded in pack indexes both come from here, so they cannot drift.
@@ -509,6 +514,8 @@ pub struct KernelCompiler {
     /// Override scheduler profile applied to all kernels when set via
     /// `HIPFIRE_SCHED_PROFILE`. `None` selects the per-kernel table.
     sched_profile_override: Option<SchedulerProfile>,
+    /// [`Self::exactness_compile_inputs`], probed on first use.
+    exactness_inputs: std::sync::OnceLock<Result<String, String>>,
 }
 
 /// Resolved device compiler and its identity, probed once per process use.
@@ -712,6 +719,7 @@ impl KernelCompiler {
             gfx1151_cumode_modules,
             toolchain_id,
             sched_profile_override,
+            exactness_inputs: std::sync::OnceLock::new(),
         })
     }
 
@@ -1286,6 +1294,12 @@ impl KernelCompiler {
     /// rebuilt); without one the installed pack loads verbatim and its recorded toolchain
     /// is the identity. Windows loads the Linux-built pack even beside a local compiler, so
     /// there the pack wins. A load that names neither is unresolved.
+    ///
+    /// A local compiler's identity carries the digest of its compile inputs (the compiler build
+    /// and every flag and file the driver and preprocessor resolve, read once per compiler by
+    /// [`Self::exactness_compile_inputs`]). Both paths carry the recipe overrides that change
+    /// the object under the same version line: `HIPFIRE_SCHED_PROFILE` and
+    /// `HIPFIRE_GFX1151_CUMODE_MODULES`, both keyed in the JIT cache and neither in the version.
     pub fn exactness_toolchain(
         &self,
         default_flags: bool,
@@ -1300,6 +1314,7 @@ impl KernelCompiler {
         let local = || {
             (self.has_hipcc && !self.toolchain_id.is_empty()).then(|| {
                 ExactnessToolchain::local_compiler(self.toolchain_id.clone(), default_flags)
+                    .with_compile_inputs(self.exactness_compile_inputs().clone())
             })
         };
         let found = if cfg!(windows) {
@@ -1307,7 +1322,118 @@ impl KernelCompiler {
         } else {
             local().or_else(pack)
         };
-        found.unwrap_or_else(ExactnessToolchain::unresolved)
+        let mut identity = found.unwrap_or_else(ExactnessToolchain::unresolved);
+        if let Some(profile) = self.sched_profile_override {
+            identity = identity.with_recipe_override(format!(
+                "HIPFIRE_SCHED_PROFILE selects scheduler profile `{}` for every kernel",
+                profile.as_str()
+            ));
+        }
+        if !self.gfx1151_cumode_modules.is_empty() {
+            let mut modules: Vec<&str> = self
+                .gfx1151_cumode_modules
+                .iter()
+                .map(String::as_str)
+                .collect();
+            modules.sort_unstable();
+            identity = identity.with_recipe_override(format!(
+                "HIPFIRE_GFX1151_CUMODE_MODULES compiles {} in CU mode",
+                modules.join(",")
+            ));
+        }
+        identity
+    }
+
+    /// The digest of everything the local hipcc resolves for a compile besides the source
+    /// ([`crate::compile_inputs`]), or why it could not be read. Probed once per compiler: two
+    /// short driver runs (`-###` and `-E -H`) on a fixed header-only source, with the runtime's
+    /// own argv.
+    pub fn exactness_compile_inputs(&self) -> &Result<String, String> {
+        self.exactness_inputs
+            .get_or_init(|| self.probe_compile_inputs())
+    }
+
+    fn probe_compile_inputs(&self) -> Result<String, String> {
+        use crate::compile_inputs::{digest, ProbeOutput, PROBE_SOURCE, PROBE_STEM};
+        if !self.has_hipcc {
+            return Err("no device compiler resolves".to_owned());
+        }
+        let scratch = self
+            .cache_dir
+            .join(format!(".exactness-probe-{}", unique_token()));
+        std::fs::create_dir_all(&scratch)
+            .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+        let result = (|| {
+            let src = scratch.join(format!("{PROBE_STEM}.hip"));
+            let obj = scratch.join(format!("{PROBE_STEM}.hsaco"));
+            std::fs::write(&src, PROBE_SOURCE)
+                .map_err(|e| format!("cannot write {}: {e}", src.display()))?;
+            let passthrough =
+                Self::hipcc_passthrough(PROBE_STEM, PROBE_SOURCE, &self.extra_flags, &[]);
+            let args = Self::direct_hipcc_args(&self.arch, &src, &obj, passthrough);
+            let run = |leading: &[&str], tail: &[String]| -> Result<std::process::Output, String> {
+                let mut cmd = Command::new(&self.hipcc_bin);
+                cmd.args(leading).args(tail).current_dir(&scratch);
+                if let Some(root) = &self.rocm_env_root {
+                    cmd.env("ROCM_PATH", root);
+                }
+                let output = cmd
+                    .output()
+                    .map_err(|e| format!("cannot run {}: {e}", self.hipcc_bin.display()))?;
+                if output.status.success() {
+                    Ok(output)
+                } else {
+                    Err(format!(
+                        "{} {} failed: {}",
+                        self.hipcc_bin.display(),
+                        leading.join(" "),
+                        String::from_utf8_lossy(&output.stderr)
+                            .lines()
+                            .last()
+                            .unwrap_or("")
+                    ))
+                }
+            };
+            let version = run(&["--version"], &[])?;
+            let driver = run(&["-###"], &args)?;
+            let headers = run(&["-E", "-H"], &args)?;
+            digest(
+                &ProbeOutput {
+                    version: &String::from_utf8_lossy(&version.stdout),
+                    driver_dump: &String::from_utf8_lossy(&driver.stderr),
+                    header_listing: &String::from_utf8_lossy(&headers.stderr),
+                },
+                &scratch,
+                &self.arch,
+                &mut |path| std::fs::read(path),
+            )
+        })();
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    /// The `.text` digest ([`crate::exactness_toolchain::text_section_sha256`]) of the object
+    /// this compiler hands out for the registry module `module` of its arch: the installed
+    /// pack's verified object, the hot cache entry or a fresh compile, exactly what a later load
+    /// of the module reads (the registry's source is the source the launchers compile).
+    pub fn exactness_module_text_digest(&mut self, module: &str) -> Result<String, String> {
+        let entries = crate::kernel_registry::corpus_entries(&self.arch, &self.extra_flags)
+            .map_err(|error| format!("no kernel registry for {}: {error:?}", self.arch))?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.module == module)
+            .ok_or_else(|| format!("`{module}` is not a registry module of {}", self.arch))?;
+        let symbol = entry
+            .symbols
+            .first()
+            .ok_or_else(|| format!("`{module}` exports no symbol"))?;
+        let path = self
+            .compile_for_symbol(entry.module, entry.source(), symbol)
+            .map_err(|e| e.to_string())?
+            .to_path_buf();
+        let image =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        crate::exactness_toolchain::text_section_sha256(&image, &self.arch)
     }
 
     /// The installed kernel pack (`kernels/compiled/<arch>`) this compiler
@@ -1814,6 +1940,16 @@ impl KernelCompiler {
                 // Reported in #82.
                 let resolved = Self::win_short_path_if_needed(&candidate);
                 passthrough.push(format!("-I{resolved}"));
+                // `-I` alone does not order this directory: hipcc also lists the ROCm root's
+                // include directory as an implicit system directory, and clang keeps that
+                // later system position and drops the duplicate `-I`, which puts it behind
+                // `/usr/include`. A distro `libamdhip64-dev` (`/usr/include/hip`) then wins
+                // `#include <hip/hip_runtime.h>` and the kernels build against another HIP
+                // version's headers under the same `hipcc --version`. `-isystem` is the first
+                // system directory, ahead of every default one, so the selected root's headers
+                // are the ones that resolve; on a host without shadowing headers the objects
+                // are byte-identical to the `-I`-only argv.
+                passthrough.push(format!("-isystem{resolved}"));
             }
         }
         for flag in extra_flags.split_whitespace() {
@@ -2332,6 +2468,7 @@ mod tests {
             hipcc_bin: PathBuf::from("hipcc"),
             rocm_env_root: None,
             sched_profile_override: None,
+            exactness_inputs: std::sync::OnceLock::new(),
         }
     }
 
@@ -2356,13 +2493,19 @@ mod tests {
 
         let mut local = test_compiler("", HIP_7_16_26385);
         local.has_hipcc = true;
+        local
+            .exactness_inputs
+            .set(Ok("probe-digest".to_owned()))
+            .unwrap();
         assert_eq!(
             local.exactness_toolchain(true),
             ExactnessToolchain::local_compiler(HIP_7_16_26385, true)
+                .with_compile_inputs(Ok("probe-digest".to_owned()))
         );
         assert_eq!(
             local.exactness_toolchain(false),
             ExactnessToolchain::local_compiler(HIP_7_16_26385, false)
+                .with_compile_inputs(Ok("probe-digest".to_owned()))
         );
 
         // No compiler: the pack index names the identity.
@@ -2382,6 +2525,181 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(index_toolchain_id(b"not json"), None);
         assert_eq!(index_toolchain_id(index_json("").as_bytes()), None);
+    }
+
+    /// The overrides that change the object under one version line (`HIPFIRE_SCHED_PROFILE`,
+    /// `HIPFIRE_GFX1151_CUMODE_MODULES`) are named by the identity of a local compiler and of an
+    /// installed pack alike, and an identity that carries one is not admitted.
+    #[test]
+    fn exactness_identity_carries_the_recipe_overrides() {
+        use crate::exactness_toolchain::{
+            ExactnessToolchain, QualifiedInputs, QualifiedToolchain, HIP_7_16_26385,
+        };
+        const DIGEST: &str = "0123456789abcdef0123456789abcdef";
+        const QUALIFIED: &[QualifiedToolchain] = &[QualifiedToolchain {
+            version: HIP_7_16_26385,
+            inputs: QualifiedInputs::Digests(&[DIGEST]),
+            objects: &[],
+        }];
+        let mut local = test_compiler("", HIP_7_16_26385);
+        local.has_hipcc = true;
+        local.exactness_inputs.set(Ok(DIGEST.to_owned())).unwrap();
+        assert_eq!(
+            local.exactness_toolchain(true).admitted_by(QUALIFIED),
+            Ok(())
+        );
+
+        local.sched_profile_override = Some(SchedulerProfile::MaxIlp);
+        let refusal = local
+            .exactness_toolchain(true)
+            .admitted_by(QUALIFIED)
+            .unwrap_err();
+        assert!(
+            refusal.reason().contains("HIPFIRE_SCHED_PROFILE"),
+            "{refusal}"
+        );
+        assert!(refusal.reason().contains("max_ilp"), "{refusal}");
+
+        local.sched_profile_override = None;
+        local.gfx1151_cumode_modules = ["tensor_ops".to_owned(), "add".to_owned()].into();
+        let refusal = local
+            .exactness_toolchain(true)
+            .admitted_by(QUALIFIED)
+            .unwrap_err();
+        assert!(
+            refusal
+                .reason()
+                .contains("HIPFIRE_GFX1151_CUMODE_MODULES compiles add,tensor_ops in CU mode"),
+            "{refusal}"
+        );
+
+        // The pack path names them too: its objects are rejected and rebuilt under an override.
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-exactness-override-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.index.json"), index_json(HIP_7_16_26385)).unwrap();
+        let mut packed = test_compiler("", "");
+        packed.cold_dir = Some(dir.clone());
+        assert_eq!(
+            packed.exactness_toolchain(true).admitted_by(QUALIFIED),
+            Ok(())
+        );
+        packed.sched_profile_override = Some(SchedulerProfile::PipelineIlp);
+        assert!(packed
+            .exactness_toolchain(true)
+            .admitted_by(QUALIFIED)
+            .is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = ExactnessToolchain::unresolved();
+    }
+
+    /// A hipcc that answers the three probe commands (`--version`, `-###`, `-E -H`) from a root
+    /// holding one HIP header tree, one device library and one forced include.
+    fn install_probe_hipcc(root: &Path, runtime_header: &str) -> PathBuf {
+        let include = root.join("include");
+        std::fs::create_dir_all(include.join("hip")).unwrap();
+        std::fs::write(include.join("hip/hip_runtime.h"), runtime_header).unwrap();
+        std::fs::write(include.join("wrap.h"), "wrapper").unwrap();
+        std::fs::write(root.join("ocml.bc"), "ocml").unwrap();
+        let hipcc = root.join("probe_hipcc");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) printf 'HIP version: 7.16.26385-0000000\\nAMD clang version 24.0.0git (abc)\\n' ;;\n\
+             -###) printf ' \"/rocm/clang-24\" \"-cc1\" \"-mlink-builtin-bitcode\" \"{root}/ocml.bc\" \"-include\" \"wrap.h\" \"-internal-isystem\" \"{include}\" \"-o\" \"x.o\"\\n' >&2 ;;\n\
+             -E) printf '. {include}/hip/hip_runtime.h\\n' >&2 ;;\n\
+             esac\n",
+            root = root.display(),
+            include = include.display()
+        );
+        write_executable(&hipcc, &script);
+        hipcc
+    }
+
+    fn probe_compiler(root: &Path, hipcc: PathBuf) -> KernelCompiler {
+        let mut compiler =
+            test_compiler("-DIU4_A4_CANDIDATES=2", "HIP version: 7.16.26385-0000000");
+        compiler.cache_dir = root.join("cache");
+        std::fs::create_dir_all(&compiler.cache_dir).unwrap();
+        compiler.has_hipcc = true;
+        compiler.hipcc_bin = hipcc;
+        compiler
+    }
+
+    /// The identity of a local compiler reads the compile inputs the driver resolves: another
+    /// header behind the same version line moves it, the probe leaves nothing behind, and a
+    /// compiler that cannot answer the probe has an unknown (refused) environment.
+    #[test]
+    fn exactness_compile_inputs_follow_the_files_the_compiler_resolves() {
+        use crate::exactness_toolchain::{QualifiedInputs, QualifiedToolchain};
+        let root = temp_root("exactness_inputs");
+        let _ = std::fs::remove_dir_all(&root);
+        let clean = root.join("clean");
+        let probed = |dir: &Path, header: &str| {
+            let hipcc = install_probe_hipcc(dir, header);
+            let compiler = probe_compiler(dir, hipcc);
+            let digest = compiler.exactness_compile_inputs().clone();
+            let leftovers = std::fs::read_dir(&compiler.cache_dir).unwrap().count();
+            (compiler, digest, leftovers)
+        };
+        let (clean_compiler, clean_digest, leftovers) = probed(&clean, "ROCm 10.1 runtime");
+        let clean_digest = clean_digest.unwrap();
+        assert_eq!(clean_digest.len(), 64);
+        assert_eq!(leftovers, 0, "the probe removes its scratch directory");
+        // Probed once: a second read is the same answer without another run.
+        assert_eq!(
+            clean_compiler.exactness_compile_inputs(),
+            &Ok(clean_digest.clone())
+        );
+        // A new compiler over the same files (and a new scratch directory) reads the same digest.
+        let (_, again, _) = probed(&clean, "ROCm 10.1 runtime");
+        assert_eq!(again, Ok(clean_digest.clone()));
+        // The same version line and paths over another header content is another environment.
+        let (shadow_compiler, shadow_digest, _) = probed(&clean, "distro runtime 7.1.0");
+        let shadow_digest = shadow_digest.unwrap();
+        assert_ne!(shadow_digest, clean_digest);
+        assert_eq!(
+            clean_compiler
+                .exactness_toolchain(true)
+                .compile_inputs_digest(),
+            Some(clean_digest.as_str())
+        );
+        assert_eq!(
+            shadow_compiler
+                .exactness_toolchain(true)
+                .compile_inputs_digest(),
+            Some(shadow_digest.as_str())
+        );
+
+        // Neither digest is listed: the claim refuses both, naming the environment.
+        const OTHER: &[QualifiedToolchain] = &[QualifiedToolchain {
+            version: "HIP version: 7.16.26385-0000000",
+            inputs: QualifiedInputs::Digests(&["feedfacefeedfacefeedfacefeedface"]),
+            objects: &[],
+        }];
+        let refusal = shadow_compiler
+            .exactness_toolchain(true)
+            .admitted_by(OTHER)
+            .unwrap_err();
+        assert!(
+            refusal.reason().contains("compile environment"),
+            "{refusal}"
+        );
+        assert!(refusal.reason().contains(&shadow_digest[..16]), "{refusal}");
+
+        // A compiler that fails the probe is an unknown environment, not an equal one.
+        let failing = install_fake_hipcc(&root.join("failing"), b"", true);
+        let broken = probe_compiler(&root, failing);
+        assert!(broken.exactness_compile_inputs().is_err());
+        let refusal = broken
+            .exactness_toolchain(true)
+            .admitted_by(OTHER)
+            .unwrap_err();
+        assert!(refusal.reason().contains("could not be read"), "{refusal}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The compiler identity keys hipcc objects only: a builder-authored (PeaceMaker) image

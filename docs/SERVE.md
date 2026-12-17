@@ -1209,13 +1209,17 @@ prefill, independent of the share policy.
   tokens, 4 fresh loads): C8 151 tok/s aggregate (TTFT 1.88 s, 208 tok/s
   steady decode) against C1 60 tok/s, every stream's text identical to C1.
   Other cards run every stage per lane until their own G0 run.
-  The lane proof rows carry the `hipcc --version` first lines their receipts ran under
-  (`toolchains` of each `LANE_ROW_TWIN_PROOFS` row, today `HIP version: 7.16.26385-0000000`):
-  a load whose hipcc kernels come from another compiler (or non-default
-  `HIPFIRE_HIPCC_EXTRA_FLAGS`) runs every shared stage per lane, exact by construction at a
-  throughput cost, and logs `qwen4 lanes: the shared lane stages run per lane because their
-  row-twin proofs do not cover this device-code toolchain: ...`. A compiler is qualified for
-  the rows its `fn_lane_oracle --g0 --controls` receipt covers by listing its line in them.
+  The lane proof rows carry the toolchains their receipts ran under (`toolchains` of each
+  `LANE_ROW_TWIN_PROOFS` row, data in `crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`):
+  the `hipcc --version` first line (today `HIP version: 7.16.26385-0000000`), the digest of the
+  compile environment behind it (gfx1151, gfx1201) and, for the gfx1151 35B Moe row, the `.text`
+  digests of the gate/up pair. A load whose hipcc kernels come from another compiler, another
+  compile environment, a non-default compile recipe (`HIPFIRE_HIPCC_EXTRA_FLAGS`,
+  `HIPFIRE_SCHED_PROFILE`, `HIPFIRE_GFX1151_CUMODE_MODULES`) or moved gate/up objects runs every
+  shared stage the row covers per lane, exact by construction at a throughput cost, and logs
+  `qwen4 lanes: the shared lane stages run per lane because their row-twin proofs do not cover
+  this device-code toolchain: ...`. A toolchain is qualified for the rows its
+  `fn_lane_oracle --g0 --controls` receipt covers by adding its entry to them.
 - **Under `topology.pp` / `topology.ep` (2..=8 cards):** the same exact
   **AR** fn-lanes route is staged across the cards, with these differences from
   the single-card route above. The lane store is budgeted per device: every
