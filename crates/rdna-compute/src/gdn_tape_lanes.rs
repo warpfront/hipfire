@@ -84,9 +84,18 @@ fn replace_once(
     Ok(out)
 }
 
+fn normalize_source(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.contains('\r') {
+        source.replace("\r\n", "\n").into()
+    } else {
+        source.into()
+    }
+}
+
 fn derive_pre_source(source: &str) -> Result<String, &'static str> {
+    let source = normalize_source(source);
     let source = replace_once(
-        source,
+        &source,
         "    const float* conv_state_src;  // [n_channels x 3] pre-step ring (snapshot)\n",
         "    const float* conv_state_src;  // [n_channels x 3] pre-step ring (snapshot)\n    unsigned int lane_steps;\n    unsigned int lane_pad;\n",
         "gdn tape rollback preamble struct anchor",
@@ -106,8 +115,9 @@ fn derive_pre_source(source: &str) -> Result<String, &'static str> {
 }
 
 fn derive_gdn_source(source: &str) -> Result<String, &'static str> {
+    let source = normalize_source(source);
     let source = replace_once(
-        source,
+        &source,
         "    const __half* s_ef_residual_src;\n#endif\n};\n",
         "    const __half* s_ef_residual_src;\n#endif\n    unsigned int lane_tokens;\n    unsigned int lane_frame_off;\n};\n",
         "gdn tape rollback recurrence struct anchor",
@@ -389,7 +399,7 @@ mod tests {
                 GDN_TAPE_ROLLBACK_PRE_SYMBOL,
                 dflash_gdn_replay::DFLASH_GDN_REPLAY_PRE_ML_FROM_SYMBOL,
             );
-        assert_eq!(pre, pre_original);
+        assert_eq!(pre, pre_original.replace("\r\n", "\n"));
 
         let gdn_original = dflash_gdn_replay::GATED_DELTA_NET_Q8_FAST_ML_FROM_SRC;
         let gdn = derive_gdn_source(gdn_original).expect("recurrence anchors");
@@ -413,7 +423,24 @@ mod tests {
             .replace("    n_tokens = (int)gdn_layer.lane_tokens;\n", "")
             .replace("    const unsigned int frame = frame_base + gdn_layer.lane_frame_off;\n", "    const unsigned int frame = frame_base + (unsigned int)blockIdx.z * (unsigned int)n_tokens;\n")
             .replace(GDN_TAPE_ROLLBACK_GDN_SYMBOL, dflash_gdn_replay::GATED_DELTA_NET_Q8_FAST_ML_FROM_SYMBOL);
-        assert_eq!(gdn, gdn_original);
+        assert_eq!(gdn, gdn_original.replace("\r\n", "\n"));
+    }
+
+    #[test]
+    fn crlf_sources_are_normalized_before_anchor_matching() {
+        let pre_original = dflash_gdn_replay::DFLASH_GDN_REPLAY_PRE_ML_FROM_SRC;
+        let pre_crlf = normalize_source(pre_original).replace('\n', "\r\n");
+        assert_eq!(
+            derive_pre_source(&pre_crlf).expect("CRLF preamble anchors"),
+            derive_pre_source(pre_original).expect("LF preamble anchors"),
+        );
+
+        let gdn_original = dflash_gdn_replay::GATED_DELTA_NET_Q8_FAST_ML_FROM_SRC;
+        let gdn_crlf = normalize_source(gdn_original).replace('\n', "\r\n");
+        assert_eq!(
+            derive_gdn_source(&gdn_crlf).expect("CRLF recurrence anchors"),
+            derive_gdn_source(gdn_original).expect("LF recurrence anchors"),
+        );
     }
 
     #[test]

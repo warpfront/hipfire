@@ -10,7 +10,7 @@ use rdna_compute::dflash_gdn_replay::{
     table_bytes, DflashReplayPreLayer, GdnLayerTable, GdnLayerTableFrom,
 };
 use rdna_compute::gdn_tape_lanes::{DflashReplayPreTapeLaneFrom, GdnLayerTapeLaneFrom};
-use rdna_compute::{Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu, GpuTensor};
 use std::mem::{align_of, size_of};
 
 const HEAD_DIM: usize = 128;
@@ -21,16 +21,20 @@ const MAX_GRID_ROWS: usize = 65_535;
 /// One lane's snapshot or live Q8 GDN state.
 #[derive(Clone, Copy)]
 pub struct GdnTapeRollbackState<'a> {
+    /// F32 convolution ring, one per layer.
     pub conv_states: &'a [GpuTensor],
+    /// Raw byte storage for the Q8 state, one per layer.
     pub s_q8: &'a [GpuTensor],
+    /// F32 state scales, one per layer.
     pub s_scales: &'a [GpuTensor],
-    /// Empty when the model does not use F16 error feedback; otherwise one tensor per layer.
+    /// F16 error feedback, or empty when the model does not use it.
     pub ef_residuals: &'a [GpuTensor],
 }
 
 /// The tape and entry/live state for one lane. Its state buffers must not alias
 /// another lane's live state or convolution ring.
 pub struct GdnTapeRollbackLane<'a> {
+    /// F32 QKV, alpha and beta tapes.
     pub tape: GdnTapeView<'a>,
     pub snapshot: GdnTapeRollbackState<'a>,
     pub live: GdnTapeRollbackState<'a>,
@@ -41,11 +45,13 @@ pub struct GdnTapeRollbackLane<'a> {
 /// caller-owned and must remain alive through both launches.
 pub struct GdnTapeRollbackOp<'a> {
     pub lanes: &'a [GdnTapeRollbackLane<'a>],
-    /// Shared convolution weights, one per GDN layer.
+    /// Shared F32 convolution weights, one per GDN layer.
     pub conv_weights: &'a [GpuTensor],
     /// Four contiguous F32 regions: q, k, v and unused GDN output.
     pub scratch: &'a GpuTensor,
+    /// Raw byte storage for the preamble table.
     pub pre_table: &'a GpuTensor,
+    /// Raw byte storage for the recurrence table.
     pub gdn_table: &'a GpuTensor,
     pub layers: usize,
     pub key_heads: usize,
@@ -65,15 +71,17 @@ fn invalid(what: &'static str) -> DispatchError {
     DispatchError::Hip(format!("gdn tape rollback: {what}"))
 }
 
-fn device_range(
+fn typed_device_range(
     t: &GpuTensor,
+    dtype: DType,
+    alignment: usize,
     bytes: usize,
     what: &'static str,
 ) -> Result<DeviceRange, DispatchError> {
-    if bytes == 0 || bytes > t.buf.size() {
+    let start = t.buf.as_ptr() as usize;
+    if t.dtype != dtype || !start.is_multiple_of(alignment) || bytes == 0 || bytes > t.buf.size() {
         return Err(invalid(what));
     }
-    let start = t.buf.as_ptr() as usize;
     let end = start
         .checked_add(bytes)
         .ok_or_else(|| invalid("device range overflow"))?;
@@ -208,12 +216,13 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
         "scratch byte extent overflow",
     )?;
     let scratch_bytes = checked_bytes(region_bytes, 4, "scratch byte extent overflow")?;
-    let scratch_range = device_range(op.scratch, scratch_bytes, "scratch buffer is too small")?;
-    if scratch_range.start % 16 != 0 {
-        return Err(invalid(
-            "scratch buffer must be 16-byte aligned for float4 accesses",
-        ));
-    }
+    let scratch_range = typed_device_range(
+        op.scratch,
+        DType::F32,
+        16,
+        scratch_bytes,
+        "scratch must be aligned F32 storage with enough bytes",
+    )?;
     let pre_bytes = checked_bytes(
         row_count,
         size_of::<DflashReplayPreTapeLaneFrom>(),
@@ -224,23 +233,22 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
         size_of::<GdnLayerTapeLaneFrom>(),
         "recurrence table extent overflow",
     )?;
-    let pre_range = device_range(
+    let pre_range = typed_device_range(
         op.pre_table,
+        DType::Raw,
+        align_of::<DflashReplayPreTapeLaneFrom>(),
         pre_bytes,
-        "preamble table buffer is too small",
+        "preamble table must be aligned raw storage with enough bytes",
     )?;
-    let gdn_range = device_range(
+    let gdn_range = typed_device_range(
         op.gdn_table,
+        DType::Raw,
+        align_of::<GdnLayerTapeLaneFrom>(),
         gdn_bytes,
-        "recurrence table buffer is too small",
+        "recurrence table must be aligned raw storage with enough bytes",
     )?;
-    if pre_range.start % align_of::<DflashReplayPreTapeLaneFrom>() != 0
-        || gdn_range.start % align_of::<GdnLayerTapeLaneFrom>() != 0
-    {
-        return Err(invalid("table buffers are misaligned"));
-    }
 
-    let mut writes = Vec::with_capacity(row_count * 3 + 3);
+    let mut writes = Vec::with_capacity(row_count * 4 + 3);
     writes.extend([scratch_range, pre_range, gdn_range]);
     let mut reads = Vec::with_capacity(row_count * 8);
     let conv_bytes = checked_bytes(
@@ -257,10 +265,12 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
         "convolution weight extent overflow",
     )?;
     for weight in op.conv_weights {
-        reads.push(device_range(
+        reads.push(typed_device_range(
             weight,
+            DType::F32,
+            align_of::<f32>(),
             weight_bytes,
-            "convolution weights are too small",
+            "convolution weights must be aligned F32 storage with enough bytes",
         )?);
     }
     for lane in op.lanes {
@@ -275,64 +285,58 @@ fn make_tables(op: &GdnTapeRollbackOp<'_>) -> Result<Tables, DispatchError> {
             "gate tape extent overflow",
         )?;
         for layer in 0..layers {
-            reads.push(device_range(
+            reads.push(typed_device_range(
                 &lane.tape.qkv_bufs[layer],
+                DType::F32,
+                align_of::<f32>(),
                 lane_qkv_bytes,
-                "QKV tape is too small",
+                "QKV tape must be aligned F32 storage with enough bytes",
             )?);
-            reads.push(device_range(
+            reads.push(typed_device_range(
                 &lane.tape.alpha_bufs[layer],
+                DType::F32,
+                align_of::<f32>(),
                 lane_gate_bytes,
-                "alpha tape is too small",
+                "alpha tape must be aligned F32 storage with enough bytes",
             )?);
-            reads.push(device_range(
+            reads.push(typed_device_range(
                 &lane.tape.beta_bufs[layer],
+                DType::F32,
+                align_of::<f32>(),
                 lane_gate_bytes,
-                "beta tape is too small",
+                "beta tape must be aligned F32 storage with enough bytes",
             )?);
-            reads.push(device_range(
-                &lane.snapshot.conv_states[layer],
-                conv_bytes,
-                "snapshot convolution ring is too small",
-            )?);
-            reads.push(device_range(
-                &lane.snapshot.s_q8[layer],
-                state_bytes,
-                "snapshot Q8 state is too small",
-            )?);
-            reads.push(device_range(
-                &lane.snapshot.s_scales[layer],
-                scales_bytes,
-                "snapshot state scales are too small",
-            )?);
-            if !lane.snapshot.ef_residuals.is_empty() {
-                reads.push(device_range(
-                    &lane.snapshot.ef_residuals[layer],
-                    ef_bytes,
-                    "snapshot EF plane is too small",
+            for (state, ranges) in [(&lane.snapshot, &mut reads), (&lane.live, &mut writes)] {
+                ranges.push(typed_device_range(
+                    &state.conv_states[layer],
+                    DType::F32,
+                    align_of::<f32>(),
+                    conv_bytes,
+                    "convolution ring must be aligned F32 storage with enough bytes",
                 )?);
-            }
-            writes.push(device_range(
-                &lane.live.conv_states[layer],
-                conv_bytes,
-                "live convolution ring is too small",
-            )?);
-            writes.push(device_range(
-                &lane.live.s_q8[layer],
-                state_bytes,
-                "live Q8 state is too small",
-            )?);
-            writes.push(device_range(
-                &lane.live.s_scales[layer],
-                scales_bytes,
-                "live state scales are too small",
-            )?);
-            if !lane.live.ef_residuals.is_empty() {
-                writes.push(device_range(
-                    &lane.live.ef_residuals[layer],
-                    ef_bytes,
-                    "live EF plane is too small",
+                ranges.push(typed_device_range(
+                    &state.s_q8[layer],
+                    DType::Raw,
+                    align_of::<u8>(),
+                    state_bytes,
+                    "Q8 state must be raw storage with enough bytes",
                 )?);
+                ranges.push(typed_device_range(
+                    &state.s_scales[layer],
+                    DType::F32,
+                    align_of::<f32>(),
+                    scales_bytes,
+                    "state scales must be aligned F32 storage with enough bytes",
+                )?);
+                if let Some(ef) = state.ef_residuals.get(layer) {
+                    ranges.push(typed_device_range(
+                        ef,
+                        DType::F16,
+                        align_of::<u16>(),
+                        ef_bytes,
+                        "EF plane must be aligned F16 storage with enough bytes",
+                    )?);
+                }
             }
         }
     }
@@ -433,8 +437,8 @@ pub fn execute_gdn_tape_rollback(
         .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: compile kernels: {e}")))?;
     gpu.upload_gdn_tape_rollback_tables(op.pre_table, pre_bytes, op.gdn_table, gdn_bytes)
         .map_err(|e| DispatchError::Hip(format!("gdn tape rollback: upload tables: {e}")))?;
-    // SAFETY: make_tables checks row and frame limits, table and scratch
-    // alignment, buffer extents, and writable aliases before any upload.
+    // SAFETY: make_tables checks geometry, dtypes, alignment, capacities, and aliases
+    // before upload.
     unsafe {
         gpu.gdn_tape_rollback_lanes(
             op.pre_table.buf.as_ptr(),
