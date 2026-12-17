@@ -456,6 +456,11 @@ fn stream_weights(
     cfg: &EmbedConfig,
     vision_mode: &str,
 ) -> Result<EmbedWeights, String> {
+    let load_vision = vision_mode != "off" && crate::vision::has_inline_tower(src, cfg);
+    if vision_mode == "on" && !load_vision {
+        return Err("qwen35-embed: vision.mode=on requires an inline vision tower".into());
+    }
+
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
 
@@ -630,10 +635,7 @@ fn stream_weights(
         dense,
         vision: None,
     };
-    if vision_mode != "off"
-        && cfg.vision.is_some()
-        && names::read(src, "patch_embed.proj.weight", true).is_ok()
-    {
+    if load_vision {
         match crate::vision::load_vision_weights(gpu, src, cfg, vision_mode) {
             Ok(vision) => weights.vision = Some(vision),
             Err(error) => {

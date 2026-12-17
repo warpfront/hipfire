@@ -243,6 +243,20 @@ impl Drop for VisionUploads<'_> {
     }
 }
 
+/// A configured tower must have an inline patch projection in the source.
+pub(crate) fn has_inline_tower(src: &ModelSource, cfg: &EmbedConfig) -> bool {
+    use hipfire_runtime::model_source::ModelSource as Source;
+
+    let source: &dyn Source = match src {
+        ModelSource::Dir(dir) => dir,
+        ModelSource::Hfq(hfq) => hfq,
+    };
+    cfg.vision.is_some()
+        && names::vision_tensor_candidates("patch_embed.proj.weight")
+            .iter()
+            .any(|name| source.tensor_info(name).is_some())
+}
+
 /// Load the tower into the qwen35-vl weight set (see module docs for why
 /// this isn't `qwen35_vl::load_vision_weights`).
 pub fn load_vision_weights(
@@ -552,9 +566,7 @@ mod tests {
         parse_config(config_from_metadata(&v)).unwrap()
     }
 
-    #[test]
-    #[ignore = "requires a HIP device"]
-    fn missing_merger_weight_releases_tower_uploads() {
+    fn tower_fixture(test: &str, complete: bool) -> (std::path::PathBuf, EmbedConfig) {
         let mut cfg = pplx_cfg();
         let vision = cfg.vision.as_mut().unwrap();
         vision.num_layers = 1;
@@ -563,7 +575,7 @@ mod tests {
         vision.out_hidden_size = 64;
         vision.num_position_embeddings = 1;
         let dir = std::env::temp_dir().join(format!(
-            "hipfire-embed-vision-rollback-{}",
+            "hipfire-embed-vision-{test}-{}",
             std::process::id()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -591,7 +603,8 @@ mod tests {
         ];
         let mut header = serde_json::Map::new();
         let mut offset = 0;
-        for (name, shape) in tensors {
+        let last_matrix = complete.then_some(("merger.linear_fc2.weight", &[64, 256][..]));
+        for (name, shape) in tensors.into_iter().chain(last_matrix) {
             let end = offset + shape.iter().product::<usize>() * size_of::<f32>();
             header.insert(
                 format!("visual.{name}"),
@@ -610,6 +623,13 @@ mod tests {
             r#"{"model_type":"qwen3_5","architectures":["Qwen3_5Model"]}"#,
         )
         .unwrap();
+        (dir, cfg)
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device"]
+    fn missing_merger_weight_releases_tower_uploads() {
+        let (dir, cfg) = tower_fixture("missing-merger", false);
         let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
         hip_bridge::registry::enable_programmatic();
         let mut gpu = Gpu::init().expect("HIP device");
@@ -632,6 +652,44 @@ mod tests {
                 assert_eq!(hip_bridge::registry::live_allocations(), before, "{mode}");
                 assert_eq!(gpu.host_mapped_count(), host_mappings, "{mode}");
             }
+        }
+        drop(src);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device and default embed vision placement"]
+    fn initialized_tower_is_released_when_state_initialization_fails() {
+        let (dir, cfg) = tower_fixture("streamed-state", true);
+        let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
+        hip_bridge::registry::enable_programmatic();
+        let mut gpu = Gpu::init().expect("HIP device");
+        gpu.drain_pool();
+        let before = hip_bridge::registry::live_allocations();
+        let live_views = gpu.hip.slab_stats().live_views;
+        let host_mappings = gpu.host_mapped_count();
+        for _ in 0..2 {
+            let vision = load_vision_weights(&mut gpu, &src, &cfg, "on").unwrap();
+            assert_eq!(vision.residency(), TowerResidency::Streamed);
+            let weights = crate::weights::EmbedWeights {
+                embed_table: Vec::new(),
+                layers: Vec::new(),
+                final_norm: gpu.upload_f32(&[0.0], &[1]).unwrap(),
+                dense: gpu.upload_f16_bits(&[0], &[1]).unwrap(),
+                vision: Some(vision),
+            };
+            let error = crate::carrier::initialize_loaded_weights(&mut gpu, weights, |gpu| {
+                assert!(hip_bridge::registry::live_allocations().len() > before.len());
+                assert!(gpu.hip.slab_stats().live_views >= live_views);
+                Err("injected encoder state initialization failure".into())
+            })
+            .err()
+            .expect("initialized tower followed by state error must fail");
+            assert_eq!(error, "injected encoder state initialization failure");
+            gpu.drain_pool();
+            assert_eq!(hip_bridge::registry::live_allocations(), before);
+            assert_eq!(gpu.hip.slab_stats().live_views, live_views);
+            assert_eq!(gpu.host_mapped_count(), host_mappings);
         }
         drop(src);
         std::fs::remove_dir_all(dir).unwrap();

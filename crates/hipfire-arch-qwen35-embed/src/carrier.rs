@@ -16,7 +16,7 @@ use crate::bundle::{EmbedBundle, MarkerIds};
 use crate::config::{parse_config, EmbedConfig, InputKind};
 use crate::post::{skiplist_token_ids, VocabPieces};
 use crate::state::GdnEncodeState;
-use crate::weights::load_weights;
+use crate::weights::{load_weights, EmbedWeights};
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource};
 use hipfire_runtime::model_source::ModelSource as ModelSourceTrait;
 use hipfire_runtime::tokenizer::Tokenizer;
@@ -163,13 +163,8 @@ pub(crate) fn load_qwen35_embed_from_source_with_vision_mode(
     let skiplist_ids = skiplist_token_ids(&BundleVocab(&tokenizer), &config.skiplist_words);
 
     let weights = load_weights(gpu, &src, &config, vision_mode)?;
-    let state = match GdnEncodeState::new(gpu, &config) {
-        Ok(state) => state,
-        Err(error) => {
-            weights.free_gpu(gpu);
-            return Err(error);
-        }
-    };
+    let (weights, state) =
+        initialize_loaded_weights(gpu, weights, |gpu| GdnEncodeState::new(gpu, &config))?;
 
     eprintln!(
         "  qwen35-embed: {} layers ({} GDN / {} full-attn, bidirectional), dense {}→{}, \
@@ -216,6 +211,20 @@ pub(crate) fn load_qwen35_embed_from_source_with_vision_mode(
         markers,
         skiplist_ids,
     })
+}
+
+pub(crate) fn initialize_loaded_weights(
+    gpu: &mut rdna_compute::Gpu,
+    weights: EmbedWeights,
+    init: impl FnOnce(&mut rdna_compute::Gpu) -> Result<GdnEncodeState, String>,
+) -> Result<(EmbedWeights, GdnEncodeState), String> {
+    match init(gpu) {
+        Ok(state) => Ok((weights, state)),
+        Err(error) => {
+            weights.free_gpu(gpu);
+            Err(error)
+        }
+    }
 }
 
 /// The encode-side request assembly shared by the CLI, daemon verb and HTTP
@@ -385,11 +394,6 @@ pub fn preflight_slot(
         None => hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(st.metadata_json())
             .map_err(|e| format!("qwen35-embed: tokenizer from metadata: {e}"))?,
     };
-    // The tower is in the trunk when the checkpoint declares a vision config
-    // and the patch-embed tensor resolves — the same two conditions
-    // `load_weights` uses to decide whether to build it.
-    let is_vl = config.vision.is_some()
-        && crate::names::read(&src, "patch_embed.proj.weight", true).is_ok();
     Ok(Some(SlotModelPreflight {
         arch_id: crate::ARCH_ID,
         arch_str: "qwen3_5_embed".to_string(),
@@ -397,7 +401,8 @@ pub fn preflight_slot(
         layers: config.num_layers,
         vocab: config.vocab_size,
         tokenizer,
-        is_vl,
+        is_vl: crate::vision::has_inline_tower(&src, &config),
+        accepts_vision_sidecar: false,
         // No audio tower and no video leg on this encoder: the embed body
         // refuses both by name whatever a resident vision tower does.
         audio: false,

@@ -2156,6 +2156,20 @@ fn cpu_preflight(
             "off" => (None, false),
             _ => {
                 let explicit = vision.filter(|v| !v.is_empty()).map(PathBuf::from);
+                if !p.accepts_vision_sidecar {
+                    if explicit.is_some() {
+                        return Err(format!(
+                            "{}: vision sidecars are unsupported; use a checkpoint with an inline vision tower",
+                            p.arch_str
+                        ));
+                    }
+                    if vision_mode == "on" && !p.is_vl {
+                        return Err(format!(
+                            "{}: vision.mode=on requires an inline vision tower",
+                            p.arch_str
+                        ));
+                    }
+                }
                 match explicit.or(p.vl_path) {
                     Some(v) => (Some(v), true),
                     None if vision_mode == "on" && !p.is_vl => {
