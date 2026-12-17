@@ -44,6 +44,8 @@
 //!   tokens are the singleton's for the same seed.
 //! - An abort or failure ends only its own request; [`Ended`] names where its
 //!   state was, so the caller releases exactly that.
+//!   An abort during prefill ends a lane as aborted even if it already sent
+//!   a terminal token before that prefill.
 //! - A speculative request ([`super::spec`]) runs one window ([`Work::Verify`])
 //!   per tick on the resident state, beside the lane epoch of the AR
 //!   requests. Where the lanes run windows ([`Batch::lane_takes`]) it moves
@@ -2093,6 +2095,63 @@ mod tests {
                 assert!(ended.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn ready_ar_lanes_wait_for_prefill_if_joining_prompts_can_fill_the_epoch() {
+        for rows in [3, 4] {
+            let mut b = fake(&[vec![1], vec![2], vec![3], vec![4]], 4, rows);
+            b.eos = u32::MAX;
+            let mut s = Scheduler::default();
+            s.admit(2);
+            s.admit(3);
+            assert!(s.tick(&mut b).is_empty());
+
+            s.admit(0);
+            s.admit(1);
+            b.calls.clear();
+            assert!(s.tick(&mut b).is_empty());
+            if rows == 3 {
+                assert_eq!(b.calls.first(), Some(&Call::Prefill(0)));
+                assert_eq!(b.calls.last(), Some(&Call::Lanes(vec![0, 1, 2])));
+                assert_eq!(b.emitted[&3].len(), 1);
+            } else {
+                assert_eq!(
+                    &b.calls[..3],
+                    &[Call::Emit(2), Call::Emit(3), Call::Prefill(0)]
+                );
+                assert_eq!(b.calls.last(), Some(&Call::Lanes(vec![0, 1, 2, 3])));
+            }
+        }
+    }
+
+    #[test]
+    fn abort_during_prefill_counts_an_early_send_without_running_its_row() {
+        let mut b = fake(&[vec![1], vec![2], vec![3; 3 * CHUNK]], 3, 3);
+        b.eos = u32::MAX;
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+
+        s.admit(2);
+        b.calls.clear();
+        b.abort_during_prefill = Some((2, 0));
+        let ended = s.tick(&mut b);
+        assert_eq!(
+            b.calls,
+            vec![
+                Call::Emit(0),
+                Call::Emit(1),
+                Call::Prefill(2),
+                Call::Lanes(vec![1])
+            ]
+        );
+        assert_eq!(ended.len(), 1);
+        assert_eq!(
+            (ended[0].idx, &ended[0].exit, ended[0].generated),
+            (0, &Exit::Aborted, 2)
+        );
     }
 
     #[test]
