@@ -3381,6 +3381,11 @@ mod rows6_gap_tests {
             &[0xed05_007c, 0x0030_0003, 0x0000_0000],
             "scratch_load_b32 v3, off, off th:TH_LOAD_LU",
         ),
+        (
+            "scratch_load_b64",
+            &[0xed05_407c, 0x0030_0002, 0x0000_0000],
+            "scratch_load_b64 v[2:3], off, off th:TH_LOAD_LU",
+        ),
     ];
 
     fn v(base: u16) -> Operand {
@@ -3450,6 +3455,26 @@ mod rows6_gap_tests {
             .iter()
             .find(|f| f.name == "global_th");
         assert_eq!(th.map(|f| f.value), Some(0x30_0000));
+    }
+
+    #[test]
+    fn scratch_load_b64_lu_lifts_and_unverified_th_still_refuses() {
+        // Pinned llvm-mc/objdump: `scratch_load_b64 v[2:3], off, off th:TH_LOAD_LU` = ED05407C 00300002 00000000.
+        let inst = roundtrip("scratch_load_b64", &[0xed05_407c, 0x0030_0002, 0x0000_0000]);
+        let th = inst
+            .fields
+            .honored()
+            .iter()
+            .find(|f| f.name == "global_th")
+            .map(|f| f.value);
+        assert_eq!(th, Some(0x30_0000));
+        // Sibling TH values (HT 0x200000, NT 0x100000, RT_NT 0x400000) and the 0x700000 cap stay outside the modeled form.
+        for th in [0x10_0000u32, 0x20_0000, 0x40_0000, 0x70_0000] {
+            assert!(
+                decode(&[0xed05_407c, 0x0000_0002 | th, 0x0000_0000]).is_err(),
+                "th {th:#x}"
+            );
+        }
     }
 
     #[test]
