@@ -74,10 +74,10 @@ pub enum PrefillRoute {
     /// beneath [`PrefillRoute::MoeRouterFusedPrefill`]. Unset follows its exact-gfx1201
     /// qualification.
     MoeRouterTopkMultirow,
-    /// `HIPFIRE_MOE_COMBINE_V2`: the IU4 grouped-expert combine and, with an explicit flag on gfx1151, the
-    /// 35B WMMA chain combine run the v2 BF16-input twin
+    /// `HIPFIRE_MOE_COMBINE_V2`: the IU4 grouped-expert combine and the 35B WMMA chain combine
+    /// run the v2 BF16-input twin
     /// (`moe_down_combine_grouped_bf16in_v2_pm_<arch>`, eight contiguous columns per lane) in
-    /// place of v1. Unset follows its exact-gfx1201 qualification.
+    /// place of v1. Unset follows its qualification (exact gfx1201 and gfx1151).
     MoeCombineV2,
     /// VRAM-resident symmetric IU4 routed experts take the
     /// NT8 gate/up entry (`qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1201_nt8`) instead of NT4 when
@@ -147,7 +147,7 @@ pub struct QualifiedCell {
 
 /// The explicit qualification rows. A route is on by default exactly where a row names its
 /// architecture AND the raw inventory is present.
-pub const QUALIFIED: [QualifiedCell; 15] = [
+pub const QUALIFIED: [QualifiedCell; 16] = [
     QualifiedCell {
         arch: "gfx1201",
         route: PrefillRoute::GdnQkIndexed,
@@ -187,6 +187,11 @@ pub const QUALIFIED: [QualifiedCell; 15] = [
         arch: "gfx1201",
         route: PrefillRoute::MoeCombineV2,
         evidence: "a3b-pp-hold/p31-run1 (j1647): stacked prefill-prompt kldseq byte-equal to BASE a152cd40; moe_combine_v2_oracle GPU byte oracle all_byte_identical (p3thin-run1/2 + p31 stack-tip oracles); stacked pp4096 Ornith 13649->15095 / Qwen 13651->15076 tok/s, pp8192 Ornith 12935->13957",
+    },
+    QualifiedCell {
+        arch: "gfx1151",
+        route: PrefillRoute::MoeCombineV2,
+        evidence: "exact v2 combine on the Qwen4 35B WMMA prefill chain: GPU byte oracle all_byte_identical at 512/2048/4096/8192 rows with poison tails and a flipped-byte control; 24x512 kldseq and logits digests identical to v1 with the NPU trunk on and off; fresh-process ABBA pp2048 +14.0% (auto) / +13.5% (GPU-only), pp16384 +13.8% / +11.5%",
     },
     QualifiedCell {
         arch: "gfx1201",
@@ -519,12 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn qualification_is_exact_gfx1201_today_for_every_route() {
+    fn qualification_is_exact_gfx1201_plus_gfx1151_combine_v2_for_every_route() {
         for route in PrefillRoute::ALL {
             for arch in ARCHES {
+                let want =
+                    arch == "gfx1201" || (arch == "gfx1151" && route == PrefillRoute::MoeCombineV2);
                 assert_eq!(
                     qualified(arch, route),
-                    arch == "gfx1201",
+                    want,
                     "qualification of {route:?} on {arch}"
                 );
             }
@@ -558,7 +565,13 @@ mod tests {
                     rows += 1;
                 }
             }
-            assert_eq!(rows, 1, "{route:?} qualified row count");
+            // One gfx1201 row per route, plus the gfx1151 row of MoeCombineV2.
+            let want = if route == PrefillRoute::MoeCombineV2 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(rows, want, "{route:?} qualified row count");
         }
     }
 
@@ -757,15 +770,19 @@ mod tests {
         assert_eq!(PrefillRoute::ALL.len(), 15);
         assert_eq!(
             QUALIFIED.len(),
-            15,
-            "six prior rows, the five phase-3 rows and the four late-H rows"
+            16,
+            "six prior rows, the five phase-3 rows, the four late-H rows and the gfx1151 combine v2 row"
         );
         for (index, route, oracle) in PHASE3 {
             assert_eq!(PrefillRoute::ALL[index], route, "ALL order is unchanged");
-            let mut rows = QUALIFIED.iter().filter(|cell| cell.route == route);
-            let cell = rows.next().expect("one qualified row");
-            assert!(rows.next().is_none(), "{route:?} has exactly one row");
-            assert_eq!(cell.arch, "gfx1201", "{route:?}");
+            let mut rows = QUALIFIED
+                .iter()
+                .filter(|cell| cell.route == route && cell.arch == "gfx1201");
+            let cell = rows.next().expect("one qualified gfx1201 row");
+            assert!(
+                rows.next().is_none(),
+                "{route:?} has exactly one gfx1201 row"
+            );
             for needle in [
                 "a3b-pp-hold/p31-run1 (j1647)",
                 "BASE a152cd40",
@@ -780,17 +797,12 @@ mod tests {
                     "{route:?} evidence lacks {needle}"
                 );
             }
+            // gfx1201 qualifies every route; gfx1151 additionally qualifies MoeCombineV2 only.
             for arch in ARCHES {
-                assert_eq!(
-                    qualified(arch, route),
-                    arch == "gfx1201",
-                    "{route:?} on {arch}"
-                );
-                assert_eq!(
-                    enabled(None, arch, route),
-                    arch == "gfx1201",
-                    "{route:?} on {arch}"
-                );
+                let want =
+                    arch == "gfx1201" || (arch == "gfx1151" && route == PrefillRoute::MoeCombineV2);
+                assert_eq!(qualified(arch, route), want, "{route:?} on {arch}");
+                assert_eq!(enabled(None, arch, route), want, "{route:?} on {arch}");
             }
         }
     }
@@ -823,9 +835,12 @@ mod tests {
                 matches!(arch, "gfx1201" | "gfx1151"),
                 "{arch}"
             );
-            // Only gfx1201 carries a QUALIFIED row: gfx1151 has the bundle (explicit flag only)
-            // until its measured cell is recorded.
-            assert_eq!(qualified(arch, route), arch == "gfx1201", "{arch}");
+            // gfx1201 and gfx1151 carry QUALIFIED rows.
+            assert_eq!(
+                qualified(arch, route),
+                matches!(arch, "gfx1201" | "gfx1151"),
+                "{arch}"
+            );
             if let Some((image, symbol)) = bundle {
                 assert!(!image.is_empty(), "{arch}: empty v2 bundle");
                 let (want_image, want_symbol) = match arch {

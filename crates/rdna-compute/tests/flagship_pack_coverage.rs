@@ -307,7 +307,7 @@ fn halo_and_rdna3_fixtures_pin_measured_route_counts() {
                 ("27b-ar", 41, 0),
                 ("27b-dflash-default", 59, 0),
                 ("27b-mtp", 58, 0),
-                ("a3b-ar", 51, 3),
+                ("a3b-ar", 51, 4),
                 ("a3b-ar-iu4off", 55, 0),
             ],
         ),

@@ -230,7 +230,7 @@ a3b-ar-iu4off	gfx1151	hip	sigmoid_mul	sigmoid_mul_f32	--genco --offload-arch=gfx
 a3b-ar-iu4off	gfx1151	hip	sigmoid_scaled_residual_add_batched	sigmoid_scaled_residual_add_batched_f32	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	1e05d584858cc4ebb0c8a58f17c55872faf8d436c4211c60c2fcbeb2917ca24b
 a3b-ar-iu4off	gfx1151	hip	silu_mul	silu_mul_f32	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	ce3a8a16d37262193749f540de891c9a13b14877da0ed4f274d0307f42b12719
 a3b-ar-iu4off	gfx1151	hip	softmax	softmax_f32	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	ff1f14295434672c489f453a26c174b4916f836552024a506a45fc211b65303e
-#route a3b-ar	model=qwen3.6:35b-a3b-mq4rs	--spec off	arch=gfx1151	modules_loaded=54	hip=51	embedded=3
+#route a3b-ar	model=qwen3.6:35b-a3b-mq4rs	--spec off	arch=gfx1151	modules_loaded=55	hip=51	embedded=4
 a3b-ar	gfx1151	hip	attention_flash_q8_0_reduce_gated_mq_rotate_gfx1151	attention_flash_q8_0_reduce_gated_mq_rotate_gfx1151	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	2efd1a53933e8507e3e5f20b1b84f85077d62318c3d1aacd58b06495c52bb199
 a3b-ar	gfx1151	hip	attention_flash_q8_0_tile	attention_flash_q8_0_tile	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	3803ea20780ef57b080b1b115a362c0d482d015d72a7dc8431a3e6c12e629bb8
 a3b-ar	gfx1151	hip	attention_q8_0_flash_prefill_wmma_gfx11_hd256	attention_q8_0_flash_prefill_wmma	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	fabca9622282d451e63f69f27a84ea965b676b4dc6e19e5f87d83a92786e3d9e
@@ -284,4 +284,5 @@ a3b-ar	gfx1151	hip	silu_mul	silu_mul_f32	--genco --offload-arch=gfx1151 -O3 --no
 a3b-ar	gfx1151	hip	softmax	softmax_f32	--genco --offload-arch=gfx1151 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6 -DIU4_A4_CANDIDATES=2	default	ff1f14295434672c489f453a26c174b4916f836552024a506a45fc211b65303e
 a3b-ar	gfx1151	embedded	gemm_mq4g256v2_residual_iu4_pm_v2b_gfx1151	gemm_mq4g256v2_residual_iu4_pm_v2b_set_gfx1151			c2890da64946418b3112565dcc0d8cd2d262fb6f085d63fc1265414822b517d1
 a3b-ar	gfx1151	embedded	moe_down_combine_grouped_bf16in_pm_gfx1151	moe_down_combine_grouped_bf16in_pm_gfx1151			d65203b93520542e0e24cf74ca33fad65d23fd3825ab7b6f869ecec665a89d89
+a3b-ar	gfx1151	embedded	moe_down_combine_grouped_bf16in_v2_pm_gfx1151	moe_down_combine_grouped_bf16in_v2_pm_gfx1151			9ed8ce20f5bd1930c203fe5ca922aee4803a83a2bb4d4c250f9f736312903469
 a3b-ar	gfx1151	embedded	qwen4_moe_iu4_sym_pm_gfx1151	qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1151_nt4			20d6a98d700d2eb47dc5c5f8b74ee65835912c317898ce42c345cf0cddb78c0a

@@ -7402,8 +7402,8 @@ mod tests {
                 "qwen4_moe_iu4_sym_pm_gfx1151",
                 "qwen4_moe_gate_up_silu_iu4_sym_pm_gfx1151_nt4",
                 "qwen4_moe_down_iu4_sym_pm_gfx1151_nt4",
-                "moe_slot_ops_pm_gfx1151",
-                "moe_down_combine_grouped_bf16in_pm_gfx1151",
+                "moe_slot_ops_v2_pm_gfx1151",
+                "moe_down_combine_grouped_bf16in_v2_pm_gfx1151",
             ),
         ] {
             let line =
@@ -8468,7 +8468,7 @@ mod tests {
                 for available in [false, true] {
                     for (plan, shape_ok) in shapes {
                         let want = flag != Some(false)
-                            && (flag == Some(true) || arch == "gfx1201")
+                            && (flag == Some(true) || matches!(arch, "gfx1201" | "gfx1151"))
                             && available
                             && shape_ok;
                         assert_eq!(
@@ -8482,7 +8482,7 @@ mod tests {
             // Unset follows qualification: on at exact gfx1201 only.
             assert_eq!(
                 enabled(None, arch, PrefillRoute::MoeCombineV2),
-                arch == "gfx1201"
+                matches!(arch, "gfx1201" | "gfx1151")
             );
         }
     }
@@ -8502,7 +8502,8 @@ mod tests {
         // explicit 0 kills it, an explicit 1 opts in.
         assert!(expert_iu4_combine_v2_admits(None, "gfx1201", true, &plan));
         assert!(!expert_iu4_combine_v2_admits(None, "gfx1201", false, &plan));
-        assert!(!expert_iu4_combine_v2_admits(None, "gfx1151", true, &plan));
+        assert!(expert_iu4_combine_v2_admits(None, "gfx1151", true, &plan));
+        assert!(!expert_iu4_combine_v2_admits(None, "gfx1100", true, &plan));
         assert!(!expert_iu4_combine_v2_admits(
             Some(false),
             "gfx1201",
@@ -8553,8 +8554,8 @@ mod tests {
             512,
             512 * 8 + 256 * 15
         ));
-        // Unset follows qualification: gfx1151 is not qualified (explicit flag only), gfx1201 is.
-        assert!(!wmma_chain_combine_v2_admits(
+        // Unset follows qualification: gfx1151 and gfx1201 are both qualified.
+        assert!(wmma_chain_combine_v2_admits(
             None, "gfx1151", true, 2048, 8, rows, grouped
         ));
         assert!(wmma_chain_combine_v2_admits(
