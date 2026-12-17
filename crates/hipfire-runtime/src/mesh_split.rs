@@ -458,6 +458,8 @@ fn gated_mlp_admission(
 /// `kv_heads` must split evenly over `parts` and every split weight passes
 /// [`weight_geometry`]. Every weight the op reads (including `out_proj`) must
 /// be planned, else `UnknownWeight`.
+/// Explicit `ColumnSlices` for KV-width inputs must match per rank, so separate
+/// K/V weights use the same head replicas.
 #[allow(clippy::too_many_arguments)]
 fn head_mixer_admission(
     graph: &StepGraph,
@@ -527,8 +529,23 @@ fn head_mixer_admission(
         }
     }
     weight_geometry(graph, plan, parts, out_proj)?;
-    for (resource, _) in weights() {
+    let kv_width = if sliced && decl.kind == OpKind::GatedAttention {
+        out.logical_shape
+            .get(1)
+            .and_then(|width| (width / heads).checked_mul(kv_heads))
+    } else {
+        None
+    };
+    let mut kv_slices = None;
+    for (resource, p) in weights() {
         weight_geometry(graph, plan, parts, resource)?;
+        if let ShardPolicy::ColumnSlices(slices) = &p.policy {
+            if kv_width.is_some_and(|width| p.logical_shape.first() == Some(&width))
+                && kv_slices.replace(slices).is_some_and(|prev| prev != slices)
+            {
+                return Err(SplitError::UnsupportedPolicy { op, resource });
+            }
+        }
     }
     Ok(())
 }
@@ -2763,6 +2780,57 @@ mod tests {
         let sp = split_program(&b.g, &plan, &mesh).unwrap();
         assert!(sp.collectives.is_empty());
         assert_eq!(sp.resources[p.0 as usize].exit, ShardSpec::Whole);
+    }
+
+    #[test]
+    fn head_mixer_refuses_mismatched_kv_replica_maps() {
+        let mesh = DeviceMesh::rect(&[(DimKind::Tp, 5)]).unwrap();
+        let mut b = B::new();
+        let input = b.act(64);
+        let slices = |heads: [usize; 5]| -> crate::weight_manifest::TpSlices {
+            heads.map(|h| Vec::from([h * 8..h * 8 + 8])).into()
+        };
+        let q_ranges: crate::weight_manifest::TpSlices = [0..8, 8..16, 16..32, 32..48, 48..64]
+            .map(|r| Vec::from([r]))
+            .into();
+        let q = b.weight(
+            "q_proj",
+            0,
+            vec![64, 64],
+            ShardPolicy::ColumnSlices(q_ranges.clone()),
+        );
+        let k = b.weight(
+            "k_proj",
+            0,
+            vec![32, 64],
+            ShardPolicy::ColumnSlices(slices([0, 0, 1, 2, 3])),
+        );
+        let v = b.weight(
+            "v_proj",
+            0,
+            vec![32, 64],
+            ShardPolicy::ColumnSlices(slices([0, 1, 1, 2, 3])),
+        );
+        let out = b.weight("o_proj", 0, vec![64, 64], ShardPolicy::RowSlices(q_ranges));
+        let output = b.act(64);
+        let op = b.op(
+            OpKind::GatedAttention,
+            Some(0),
+            SplitRule::HeadMixer {
+                input,
+                out_proj: out,
+                output,
+                heads: 8,
+                kv_heads: 4,
+            },
+            &[input, q, k, v, out],
+            &[output],
+        );
+        let plan = b.plan(&mesh, 1);
+        assert_eq!(
+            split_program(&b.g, &plan, &mesh).unwrap_err(),
+            SplitError::UnsupportedPolicy { op, resource: v }
+        );
     }
 
     #[test]

@@ -320,6 +320,12 @@ pub(super) fn check_mesh_capture(
         .alloc_tensor(&[reference.rows * reference.dim], DType::F32)
         .map_err(|error| error.to_string())?;
     fill_f32(&gpus.devices[0], &post_norm, VERIFY_HIDDEN_SENTINEL)?;
+    if gpus.devices[0].device_id != gpus.devices[1].device_id {
+        tapes.swap(0, 1);
+        let result = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &post_norm, &tapes);
+        assert!(matches!(result, Err(error) if error.contains("not local device memory")));
+        tapes.swap(0, 1);
+    }
     let ticket = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &post_norm, &tapes)?;
     gpus.drain_mesh_epoch(ticket)?;
 

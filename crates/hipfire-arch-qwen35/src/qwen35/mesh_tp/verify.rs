@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::speculative::GdnTape;
+use hipfire_runtime::multi_gpu::executor::require_local;
 use rdna_compute::GpuTensor;
 
 pub(super) struct VerifyBuffers<'a> {
@@ -54,7 +55,12 @@ impl Qwen35TpProgram {
     /// Enqueue a batched verify epoch on the generic executor. Write every
     /// post-norm row to `post_norm` on rank 0. A nonempty `tapes` slice supplies
     /// one rank-local GDN tape per rank, in device order. The caller owns all
-    /// capture storage and must drain the returned ticket before reuse.
+    /// capture storage. Drain the ticket before you reuse or free that storage.
+    ///
+    /// The epoch commits all tentative rows to KV, DeltaNet and the rank
+    /// positions. It does not update logits. There is no partial rewind.
+    /// If you reject any row, drain the ticket, reset every rank and replay
+    /// the accepted prefix before the next epoch.
     #[allow(clippy::too_many_arguments)]
     pub fn run_verify_epoch(
         &self,
@@ -68,6 +74,20 @@ impl Qwen35TpProgram {
     ) -> Result<MeshTicket> {
         if epoch.route != MeshRoute::Verify {
             return Err("Qwen3.5 TP verify buffers require a Verify epoch".into());
+        }
+        if gpus.devices.is_empty() || gpus.devices.len() != ranks.len() {
+            return Err("Qwen3.5 TP verify needs one device per rank".into());
+        }
+        require_local(&gpus.devices[0], post_norm)?;
+        for (gpu, tape) in gpus.devices.iter().zip(tapes) {
+            for buffer in tape
+                .qkv_bufs
+                .iter()
+                .chain(&tape.alpha_bufs)
+                .chain(&tape.beta_bufs)
+            {
+                require_local(gpu, buffer)?;
+            }
         }
         let mut bindings = Qwen35TpBindings::new(self, ranks, plan);
         bindings.set_tokens(tokens);
