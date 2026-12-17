@@ -303,7 +303,7 @@ pub fn parse_config(config: &serde_json::Value) -> Result<EmbedConfig, String> {
 /// Build the qwen35-vl [`VisionConfig`] out of `vision_config` (its HFQ
 /// parser reads the same keys out of embedded metadata; this is the dir /
 /// composite form).
-fn parse_vision_config(vc: &serde_json::Value) -> Option<VisionConfig> {
+pub(crate) fn parse_vision_config(vc: &serde_json::Value) -> Option<VisionConfig> {
     let hidden_size = u64_of(vc, "hidden_size")? as usize;
     let num_heads = u64_of(vc, "num_heads").unwrap_or(16) as usize;
     // A declared-but-zero head count would divide by zero below — treat it

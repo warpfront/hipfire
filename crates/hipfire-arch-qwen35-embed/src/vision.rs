@@ -243,18 +243,50 @@ impl Drop for VisionUploads<'_> {
     }
 }
 
-/// A configured tower must have an inline patch projection in the source.
-pub(crate) fn has_inline_tower(src: &ModelSource, cfg: &EmbedConfig) -> bool {
-    use hipfire_runtime::model_source::ModelSource as Source;
+/// The HFQ index remains available after dropping the mmap. Its generic
+/// ModelSource::tensor_info always returns None (see names::read).
+fn has_patch_projection(src: &ModelSource) -> bool {
+    use hipfire_runtime::model_source::ModelSource as _;
+    names::vision_tensor_candidates("patch_embed.proj.weight")
+        .iter()
+        .any(|name| match src {
+            ModelSource::Dir(dir) => dir.tensor_info(name).is_some(),
+            ModelSource::Hfq(hfq) => hfq.find_tensor_info(name).is_some(),
+        })
+}
 
-    let source: &dyn Source = match src {
-        ModelSource::Dir(dir) => dir,
-        ModelSource::Hfq(hfq) => hfq,
+pub(crate) fn has_inline_tower(src: &ModelSource, cfg: &EmbedConfig) -> bool {
+    cfg.vision.is_some() && has_patch_projection(src)
+}
+
+pub(crate) fn vision_enabled(mode: &str, present: bool) -> Result<bool, String> {
+    match mode {
+        "on" if !present => {
+            Err("qwen35-embed: vision.mode=on requires an inline vision tower".into())
+        }
+        "off" => Ok(false),
+        _ => Ok(present),
+    }
+}
+
+/// Read-only ordinary admission, before the daemon retires its active model.
+/// Check the same configuration and source index as the slot and load paths.
+pub fn admit_vision(src: &ModelSource, mode: &str) -> Result<bool, String> {
+    use hipfire_runtime::model_source::ModelSource as _;
+    if mode == "off" || !has_patch_projection(src) {
+        return vision_enabled(mode, false);
+    }
+    let metadata = match src {
+        ModelSource::Dir(dir) => dir.metadata_json(),
+        ModelSource::Hfq(hfq) => hfq.metadata_json(),
     };
-    cfg.vision.is_some()
-        && names::vision_tensor_candidates("patch_embed.proj.weight")
-            .iter()
-            .any(|name| source.tensor_info(name).is_some())
+    let meta =
+        serde_json::from_str(metadata).map_err(|e| format!("qwen35-embed: config JSON: {e}"))?;
+    let configured = crate::config::config_from_metadata(&meta)
+        .get("vision_config")
+        .and_then(crate::config::parse_vision_config)
+        .is_some();
+    vision_enabled(mode, configured)
 }
 
 /// Load the tower into the qwen35-vl weight set (see module docs for why
@@ -637,6 +669,7 @@ mod tests {
         let before = hip_bridge::registry::live_allocations();
         let live_views = gpu.hip.slab_stats().live_views;
         let host_mappings = gpu.host_mapped_count();
+        let handles = hip_bridge::registry::test_resources::snapshot();
         assert!(gpu.upload_f16_bits(&[0], &[2]).is_err());
         gpu.drain_pool();
         assert_eq!(gpu.hip.slab_stats().live_views, live_views);
@@ -651,6 +684,11 @@ mod tests {
                 assert_eq!(gpu.hip.slab_stats().live_views, live_views, "{mode}");
                 assert_eq!(hip_bridge::registry::live_allocations(), before, "{mode}");
                 assert_eq!(gpu.host_mapped_count(), host_mappings, "{mode}");
+                assert_eq!(
+                    hip_bridge::registry::test_resources::snapshot(),
+                    handles,
+                    "{mode}"
+                );
             }
         }
         drop(src);
@@ -658,8 +696,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a HIP device and default embed vision placement"]
+    #[ignore = "requires a HIP device; run serially with and without HIPFIRE_EMBED_VISION_OFFLOAD=1"]
     fn initialized_tower_is_released_when_state_initialization_fails() {
+        use hip_bridge::registry::test_resources::snapshot;
         let (dir, cfg) = tower_fixture("streamed-state", true);
         let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
         hip_bridge::registry::enable_programmatic();
@@ -668,9 +707,23 @@ mod tests {
         let before = hip_bridge::registry::live_allocations();
         let live_views = gpu.hip.slab_stats().live_views;
         let host_mappings = gpu.host_mapped_count();
+        let handles = snapshot();
+        let placement = hipfire_config::developer_var("HIPFIRE_EMBED_VISION_OFFLOAD").ok();
+        let expected = tower_residency("on", placement.as_deref());
         for _ in 0..2 {
             let vision = load_vision_weights(&mut gpu, &src, &cfg, "on").unwrap();
-            assert_eq!(vision.residency(), TowerResidency::Streamed);
+            assert_eq!(vision.residency(), expected);
+            let live = snapshot();
+            if expected == TowerResidency::Streamed {
+                assert_eq!(live.pinned.difference(&handles.pinned).count(), 2);
+                assert_eq!(live.streams.difference(&handles.streams).count(), 1);
+                assert_eq!(live.events.difference(&handles.events).count(), 4);
+            } else {
+                assert_eq!(live, handles);
+                if expected == TowerResidency::HostMapped {
+                    assert!(gpu.host_mapped_count() > host_mappings);
+                }
+            }
             let weights = crate::weights::EmbedWeights {
                 embed_table: Vec::new(),
                 layers: Vec::new(),
@@ -690,9 +743,40 @@ mod tests {
             assert_eq!(hip_bridge::registry::live_allocations(), before);
             assert_eq!(gpu.hip.slab_stats().live_views, live_views);
             assert_eq!(gpu.host_mapped_count(), host_mappings);
+            assert_eq!(snapshot(), handles, "{expected:?}");
         }
         drop(src);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hfq_index_detects_inline_tower_with_or_without_a_live_mmap() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+        let path =
+            std::env::temp_dir().join(format!("hipfire-embed-index-{}.hfq", std::process::id()));
+        let mut cfg = pplx_cfg();
+        for name in names::vision_tensor_candidates("patch_embed.proj.weight") {
+            let tensor = HfqMemTensor {
+                name,
+                quant_type: 1,
+                shape: vec![1],
+                group_size: 0,
+                data: vec![0; 2],
+            };
+            write_hfqm_package_mem(&path, crate::ARCH_ID, "{}", &[tensor]).unwrap();
+            let mut src = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+            assert!(has_inline_tower(&src, &cfg));
+            let ModelSource::Hfq(hfq) = &mut src else {
+                unreachable!()
+            };
+            hfq.drop_mmap();
+            assert!(has_inline_tower(&src, &cfg));
+            let vision = cfg.vision.take();
+            assert!(!has_inline_tower(&src, &cfg));
+            cfg.vision = vision;
+            assert!(admit_vision(&src, "on").is_err(), "missing vision_config");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

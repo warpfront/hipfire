@@ -1568,6 +1568,26 @@ pub fn classify_vision(
     }
 }
 
+/// A swap involving the slot engine retires the current owner before either
+/// ordinary admission or the new engine runs. Check an inline-only tower at
+/// that boundary too, without building a tokenizer or touching the GPU.
+pub fn check_inline_vision_replacement(
+    path: &str,
+    mode: &str,
+    sidecar: Option<&str>,
+) -> Result<(), String> {
+    if mode != "on" && sidecar.is_none() {
+        return Ok(());
+    }
+    let source = ModelSource::from_path(path)?;
+    if let Ok(carrier) = resolve_carrier(&source) {
+        if let Some(result) = carrier.admit_inline_vision(&source, mode, sidecar) {
+            result?;
+        }
+    }
+    Ok(())
+}
+
 /// Read the vision-tower probes out of an already-open source and fold them
 /// through [`classify_vision`]. Read-only: probes the HFQ tensor index and (for
 /// LFM2) parses `vision_config` metadata; touches no GPU state.
@@ -3805,7 +3825,11 @@ pub fn admit_source_with_options(
         }
         _ => None,
     };
-    let mut has_vision = probe_vision(&source, arch_id)?;
+    let mut has_vision =
+        match carrier_decl.and_then(|c| c.admit_inline_vision(&source, vision_mode, vision)) {
+            Some(result) => result?,
+            None => probe_vision(&source, arch_id)?,
+        };
     // Shared tower sidecar (registry `vision` slot / `params.vision` /
     // `HIPFIRE_VISION_SIDECAR`), validated fail-closed; a tower-bearing
     // sidecar promotes a tower-less trunk to VL.
@@ -5450,7 +5474,9 @@ mod tests {
                     data: vec![0u8; 32],
                 });
             }
-            let metadata = if arch_id == 5 {
+            let metadata = if arch_id == hipfire_arch_qwen35_embed::ARCH_ID {
+                r#"{"config":{"vision_config":{"hidden_size":768,"num_heads":12}}}"#
+            } else if arch_id == 5 {
                 r#"{"config":{"text_config":{"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":4,"vocab_size":1000,"max_position_embeddings":131072}}}"#
             } else {
                 "{}"
@@ -5462,6 +5488,45 @@ mod tests {
         fn cleanup(path: &std::path::Path) {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_dir(path.parent().unwrap());
+        }
+
+        #[test]
+        fn embed_hfq_requires_an_inline_tower_before_replacement() {
+            for tower in [false, true] {
+                let trunk = write_hfq("embed-inline", hipfire_arch_qwen35_embed::ARCH_ID, tower);
+                let path = trunk.to_str().unwrap();
+                assert!(
+                    super::super::check_inline_vision_replacement(path, "on", Some("sidecar"))
+                        .is_err()
+                );
+                for mode in ["auto", "resident", "on", "off"] {
+                    assert_eq!(
+                        super::super::check_inline_vision_replacement(path, mode, None).is_ok(),
+                        tower || mode != "on"
+                    );
+                    let result = admit_source(
+                        trunk.to_str().unwrap(),
+                        1,
+                        1,
+                        None,
+                        None,
+                        "gfx1151",
+                        None,
+                        mode,
+                        None,
+                        4096,
+                    );
+                    if mode == "on" && !tower {
+                        let error = result
+                            .err()
+                            .expect("refuse before retiring the active model");
+                        assert!(error.contains("requires an inline vision tower"), "{error}");
+                    } else {
+                        assert_eq!(result.unwrap().has_vision, tower && mode != "off", "{mode}");
+                    }
+                }
+                cleanup(&trunk);
+            }
         }
 
         /// Tower-less trunk + tower-bearing sidecar admits as VL on qwen35.

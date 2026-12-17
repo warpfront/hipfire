@@ -16065,6 +16065,19 @@ impl Carrier for Qwen35EmbedCarrier {
             )
         })
     }
+    fn admit_inline_vision(
+        &self,
+        src: &ModelSource,
+        mode: &str,
+        sidecar: Option<&str>,
+    ) -> Option<Result<bool, String>> {
+        if sidecar.is_some() {
+            return Some(Err(
+                "qwen35-embed: vision sidecars are unsupported; use an inline vision tower".into(),
+            ));
+        }
+        Some(hipfire_arch_qwen35_embed::vision::admit_vision(src, mode))
+    }
     /// The daemon's slot preflight reads the qwen35 HFQ layout; this arch's
     /// checkpoint is often a safetensors directory, and its geometry lives in
     /// `config.json` either way. Both facts are the arch crate's, so it reads
