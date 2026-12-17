@@ -95,7 +95,7 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   Gemma 4 follow-up reuses only the previous prompt rounded down to the chunk
   (or a 1024-token stride snapshot), so short prompts reuse nothing (HIPF-598).
 - `perf_decode_gain` (default false): a G-perf decode gain above +2 % is
-  `intended` (intended diff 7). Set it only on a route whose engine greedy decode reads back only the device argmax while its legacy loop reads back the whole logits row.
+  `intended` (intended diff 7). Set it only on a Gemma 4 AR route.
 - `legacy_cold` (default false): the legacy loop of the route restarts every
   turn cold and reuses nothing. `multi_turn` turns after the first are then
   judged like intended diff 4: the engine must reuse a prefix, and more reuse
