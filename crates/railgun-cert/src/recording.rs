@@ -4913,6 +4913,12 @@ pub const SITES: &[Site] = &[
         decisions: &["eager-only-refusals"],
     },
     Site {
+        file: "rdna-compute/src/tensor_ops.rs",
+        function: "gated_delta_rollback_lanes",
+        occurrences: 2,
+        decisions: &["eager-only-refusals"],
+    },
+    Site {
         file: "rdna-compute/src/gemm.rs",
         function: "gemm_mq6g256v2_hcw_applies",
         occurrences: 2,
