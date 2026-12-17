@@ -76,6 +76,46 @@ static __device__ __forceinline__ float mq4v2_gate_up_bf16_rt(float v) {
 #define MQ4V2_GATE_UP_STORE(v) (v)
 #endif
 
+// Pinned eight-term contraction of one thread's slice of a group. Every
+// rounding is explicit so no device compiler can pick another association:
+// the dequant is one fused `sc * q + zp`, the chain is seeded by ONE product
+// (an exact `__fmul_rn`) and continues with fused multiply-adds in index
+// order, and the caller adds the finished chain to its accumulator with a
+// plain add. The gate plane seeds with term 0, the up plane (UP = 1) with
+// term 1. That is the arrangement ROCm 7.16 (clang 24) emits for the
+// unpinned `a += t0 + t1 + ... + t7`; ROCm 7.2.0 emitted both planes seeded
+// with term 1, which moved the AR reference the exact-verify split gate/up
+// (`gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt`) is matched to.
+template <int UP>
+static __device__ __forceinline__ float mq4v2_gate_up_chain8(
+    float sc, float zp, unsigned int pk,
+    float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7
+) {
+    const float w0 = __fmaf_rn(sc, (float)(pk & 0xFu), zp);
+    const float w1 = __fmaf_rn(sc, (float)((pk >> 4) & 0xFu), zp);
+    const float w2 = __fmaf_rn(sc, (float)((pk >> 8) & 0xFu), zp);
+    const float w3 = __fmaf_rn(sc, (float)((pk >> 12) & 0xFu), zp);
+    const float w4 = __fmaf_rn(sc, (float)((pk >> 16) & 0xFu), zp);
+    const float w5 = __fmaf_rn(sc, (float)((pk >> 20) & 0xFu), zp);
+    const float w6 = __fmaf_rn(sc, (float)((pk >> 24) & 0xFu), zp);
+    const float w7 = __fmaf_rn(sc, (float)((pk >> 28) & 0xFu), zp);
+    float e;
+    if (UP) {
+        e = __fmul_rn(w1, x1);
+        e = __fmaf_rn(w0, x0, e);
+    } else {
+        e = __fmul_rn(w0, x0);
+        e = __fmaf_rn(w1, x1, e);
+    }
+    e = __fmaf_rn(w2, x2, e);
+    e = __fmaf_rn(w3, x3, e);
+    e = __fmaf_rn(w4, x4, e);
+    e = __fmaf_rn(w5, x5, e);
+    e = __fmaf_rn(w6, x6, e);
+    e = __fmaf_rn(w7, x7, e);
+    return e;
+}
+
 #if defined(HIPFIRE_MQ4V2_GATE_UP_NOLDS)
 __launch_bounds__(32, 8)
 #else
@@ -170,19 +210,13 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         const float pfx##0 = pfx##v0.x, pfx##1 = pfx##v0.y, pfx##2 = pfx##v0.z, pfx##3 = pfx##v0.w; \
         const float pfx##4 = pfx##v1.x, pfx##5 = pfx##v1.y, pfx##6 = pfx##v1.z, pfx##7 = pfx##v1.w
 
-    #define DOG_X8(gp, a, pfx) do { \
+    #define DOG_X8(gp, a, pfx, UP) do { \
         unsigned int h = *(const unsigned int*)((gp) + hoff); \
         float sc = __half2float(__ushort_as_half((unsigned short)(h & 0xFFFFu))); \
         float zp = __half2float(__ushort_as_half((unsigned short)(h >> 16))); \
         unsigned int pk = *(const unsigned int*)((gp) + 8 + boff); \
-        (a) += (sc * (float)((pk) & 0xFu)         + zp) * pfx##0 \
-             + (sc * (float)(((pk) >> 4) & 0xFu)  + zp) * pfx##1 \
-             + (sc * (float)(((pk) >> 8) & 0xFu)  + zp) * pfx##2 \
-             + (sc * (float)(((pk) >> 12) & 0xFu) + zp) * pfx##3 \
-             + (sc * (float)(((pk) >> 16) & 0xFu) + zp) * pfx##4 \
-             + (sc * (float)(((pk) >> 20) & 0xFu) + zp) * pfx##5 \
-             + (sc * (float)(((pk) >> 24) & 0xFu) + zp) * pfx##6 \
-             + (sc * (float)(((pk) >> 28) & 0xFu) + zp) * pfx##7; \
+        (a) += mq4v2_gate_up_chain8<UP>(sc, zp, pk, \
+            pfx##0, pfx##1, pfx##2, pfx##3, pfx##4, pfx##5, pfx##6, pfx##7); \
     } while (0)
 
     for (int q = 0; q < quads; q++) {
@@ -196,14 +230,14 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         LOAD_X8_INTO(base0 + 768, xd);
 
         // Gate+up dual-stream DOG with all x resident (no mid-quad x reload).
-        DOG_X8(gate_ptr + g * 136, gacc0, xa);
-        DOG_X8(up_ptr + g * 136, uacc0, xa);
-        DOG_X8(gate_ptr + (g + 1) * 136, gacc1, xb);
-        DOG_X8(up_ptr + (g + 1) * 136, uacc1, xb);
-        DOG_X8(gate_ptr + (g + 2) * 136, gacc2, xc);
-        DOG_X8(up_ptr + (g + 2) * 136, uacc2, xc);
-        DOG_X8(gate_ptr + (g + 3) * 136, gacc3, xd);
-        DOG_X8(up_ptr + (g + 3) * 136, uacc3, xd);
+        DOG_X8(gate_ptr + g * 136, gacc0, xa, 0);
+        DOG_X8(up_ptr + g * 136, uacc0, xa, 1);
+        DOG_X8(gate_ptr + (g + 1) * 136, gacc1, xb, 0);
+        DOG_X8(up_ptr + (g + 1) * 136, uacc1, xb, 1);
+        DOG_X8(gate_ptr + (g + 2) * 136, gacc2, xc, 0);
+        DOG_X8(up_ptr + (g + 2) * 136, uacc2, xc, 1);
+        DOG_X8(gate_ptr + (g + 3) * 136, gacc3, xd, 0);
+        DOG_X8(up_ptr + (g + 3) * 136, uacc3, xd, 1);
     }
 
     // Tail: at most 3 groups; sequential load is fine.
@@ -213,41 +247,34 @@ extern "C" __global__ void HIPFIRE_MQ4V2_GATE_UP_KERNEL(
         const float x0 = xv0.x, x1 = xv0.y, x2 = xv0.z, x3 = xv0.w; \
         const float x4 = xv1.x, x5 = xv1.y, x6 = xv1.z, x7 = xv1.w
 
-    #define DOG_X8_TAIL(gp, a) do { \
+    #define DOG_X8_TAIL(gp, a, UP) do { \
         unsigned int h = *(const unsigned int*)((gp) + hoff); \
         float sc = __half2float(__ushort_as_half((unsigned short)(h & 0xFFFFu))); \
         float zp = __half2float(__ushort_as_half((unsigned short)(h >> 16))); \
         unsigned int pk = *(const unsigned int*)((gp) + 8 + boff); \
-        (a) += (sc * (float)((pk) & 0xFu)         + zp) * x0 \
-             + (sc * (float)(((pk) >> 4) & 0xFu)  + zp) * x1 \
-             + (sc * (float)(((pk) >> 8) & 0xFu)  + zp) * x2 \
-             + (sc * (float)(((pk) >> 12) & 0xFu) + zp) * x3 \
-             + (sc * (float)(((pk) >> 16) & 0xFu) + zp) * x4 \
-             + (sc * (float)(((pk) >> 20) & 0xFu) + zp) * x5 \
-             + (sc * (float)(((pk) >> 24) & 0xFu) + zp) * x6 \
-             + (sc * (float)(((pk) >> 28) & 0xFu) + zp) * x7; \
+        (a) += mq4v2_gate_up_chain8<UP>(sc, zp, pk, x0, x1, x2, x3, x4, x5, x6, x7); \
     } while (0)
 
     if (tail >= 1) {
         const int g = quads << 2;
         int base = g * 256 + tid * 8;
         LOAD_X8(base);
-        DOG_X8_TAIL(gate_ptr + g * 136, gacc0);
-        DOG_X8_TAIL(up_ptr + g * 136, uacc0);
+        DOG_X8_TAIL(gate_ptr + g * 136, gacc0, 0);
+        DOG_X8_TAIL(up_ptr + g * 136, uacc0, 1);
     }
     if (tail >= 2) {
         const int g = (quads << 2) + 1;
         int base = g * 256 + tid * 8;
         LOAD_X8(base);
-        DOG_X8_TAIL(gate_ptr + g * 136, gacc1);
-        DOG_X8_TAIL(up_ptr + g * 136, uacc1);
+        DOG_X8_TAIL(gate_ptr + g * 136, gacc1, 0);
+        DOG_X8_TAIL(up_ptr + g * 136, uacc1, 1);
     }
     if (tail >= 3) {
         const int g = (quads << 2) + 2;
         int base = g * 256 + tid * 8;
         LOAD_X8(base);
-        DOG_X8_TAIL(gate_ptr + g * 136, gacc2);
-        DOG_X8_TAIL(up_ptr + g * 136, uacc2);
+        DOG_X8_TAIL(gate_ptr + g * 136, gacc2, 0);
+        DOG_X8_TAIL(up_ptr + g * 136, uacc2, 1);
     }
     #undef DOG_X8_TAIL
     #undef LOAD_X8

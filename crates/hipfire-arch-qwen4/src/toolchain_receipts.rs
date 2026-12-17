@@ -49,7 +49,7 @@ const GFX1201_INPUTS: &[&str] =
 const GFX1151_PAIR: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
-        text_sha256: "5e09a2d22cf51c480831faae7996344c41c2ebde0f9dd2dfd7bc4d6d738d96db",
+        text_sha256: "5d9c3961a5f71db8930308908a724ad782204404dde653a9caeecb97c9cfa735",
     },
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
@@ -62,7 +62,7 @@ const GFX1151_PAIR: &[QualifiedObject] = &[
 const GFX1201_PAIR: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
-        text_sha256: "ade9abba7b4197395bfe7cfa80973826e2385c50461b31d4cee282c862261a48",
+        text_sha256: "73c56ee21f9b2a942c4bf6d33312651e15d71aaec2742c569298e7c00ebda8ae",
     },
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
