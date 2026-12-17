@@ -6,6 +6,16 @@ use super::*;
 use crate::speculative::GdnTape;
 use hipfire_runtime::multi_gpu::executor::require_local;
 use rdna_compute::GpuTensor;
+use std::ops::Range;
+
+fn buffer_range(tensor: &GpuTensor) -> Range<usize> {
+    let start = tensor.buf.as_ptr() as usize;
+    start..start.saturating_add(tensor.buf.size())
+}
+
+fn overlaps(output: &Range<usize>, tape: Range<usize>) -> bool {
+    output.start < tape.end && tape.start < output.end
+}
 
 pub(super) struct VerifyBuffers<'a> {
     pub post_norm: &'a GpuTensor,
@@ -80,8 +90,7 @@ impl Qwen35TpProgram {
             return Err("Qwen3.5 TP verify needs one device per rank".into());
         }
         require_local(&gpus.devices[0], post_norm)?;
-        let start = post_norm.buf.as_ptr() as usize;
-        let end = start.saturating_add(post_norm.buf.size());
+        let output = buffer_range(post_norm);
         for (gpu, tape) in gpus.devices.iter().zip(tapes) {
             for buffer in tape
                 .qkv_bufs
@@ -91,8 +100,7 @@ impl Qwen35TpProgram {
             {
                 require_local(gpu, buffer)?;
                 // The final RMS norm must not overwrite an earlier layer's capture.
-                let tape_start = buffer.buf.as_ptr() as usize;
-                if tape_start < end && start < tape_start.saturating_add(buffer.buf.size()) {
+                if overlaps(&output, buffer_range(buffer)) {
                     return Err("Qwen3.5 TP verify post_norm overlaps a GDN tape buffer".into());
                 }
             }
@@ -102,4 +110,16 @@ impl Qwen35TpProgram {
         bindings.verify = Some(VerifyBuffers { post_norm, tapes });
         gpus.submit_mesh_epoch(plan, epoch, &mut bindings)
     }
+}
+
+#[test]
+fn verify_overlap_uses_half_open_byte_ranges() {
+    let output = 100..200;
+    assert!(overlaps(&output, 50..101));
+    assert!(overlaps(&output, 199..250));
+    assert!(overlaps(&output, 125..175));
+    assert!(overlaps(&output, 50..250));
+    assert!(overlaps(&output, 100..200));
+    assert!(!overlaps(&output, 50..100));
+    assert!(!overlaps(&output, 200..250));
 }

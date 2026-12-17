@@ -320,7 +320,14 @@ pub(super) fn check_mesh_capture(
         .alloc_tensor(&[reference.rows * reference.dim], DType::F32)
         .map_err(|error| error.to_string())?;
     fill_f32(&gpus.devices[0], &post_norm, VERIFY_HIDDEN_SENTINEL)?;
-    if let Some(qkv) = tapes[0].qkv_bufs.first() {
+    // Emulated ranks share rank 0's device, so locality cannot catch a later alias.
+    for (index, tape) in tapes.iter().enumerate() {
+        if gpus.devices[index].device_id != gpus.devices[0].device_id {
+            continue;
+        }
+        let Some(qkv) = tape.qkv_bufs.first() else {
+            continue;
+        };
         assert!(ranks
             .iter()
             .all(|rank| rank.position() == epoch.start_position));
