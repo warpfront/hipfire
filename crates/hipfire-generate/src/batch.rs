@@ -3014,9 +3014,6 @@ fn engine_lane_request_eligible(
     {
         return false;
     }
-    if route == GenerationRoute::GlimmerAr && glimmer_request_near_cap(msg, m) {
-        return false;
-    }
     let sampling = resolve_batch_sampling(msg, m);
     if qwen4 {
         return qwen4_lane_sampling_admits(
@@ -3027,39 +3024,6 @@ fn engine_lane_request_eligible(
         );
     }
     engine_lane_policy_admits(route, msg, sampling.temp, sampled)
-}
-
-/// A Glimmer request that may reach the last context rows goes to the
-/// singleton, which serves it (or its legacy loop does) to the cache cap: a
-/// lane reserves a trailer row and fits `max_tokens_fit` with a margin, where
-/// the legacy loop admits the whole budget. Decided before the lane render;
-/// `ponytail:` the estimate renders without the assistant-turn replay, so the
-/// fit margin also covers a replayed turn that tokenizes a few rows longer.
-fn glimmer_request_near_cap(msg: &serde_json::Value, m: &LoadedModel) -> bool {
-    let (Some(tokenizer), Some(b)) = (m.tokenizer.as_ref(), m.muse_glimmer()) else {
-        return true;
-    };
-    let max_tokens = msg
-        .get("max_tokens")
-        .and_then(|v| v.as_u64())
-        .map_or(DEFAULT_GENERATE_MAX_TOKENS, |v| v as usize);
-    match crate::lanes::render_glimmer_lane_prompt(
-        tokenizer,
-        m.chat_template.as_ref(),
-        b.config.bos_token,
-        msg,
-    ) {
-        Ok(prompt) => glimmer_near_cap(prompt.len(), max_tokens, m.max_seq),
-        // The singleton reports the render error.
-        Err(_) => true,
-    }
-}
-
-pub(crate) fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> bool {
-    prompt_len
-        .saturating_add(max_tokens)
-        .saturating_add(crate::common::FIT_MAX_TOKENS_MARGIN)
-        >= max_seq
 }
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for

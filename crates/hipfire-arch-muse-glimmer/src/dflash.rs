@@ -993,6 +993,8 @@ mod tests {
         assert_eq!(d.guard.evaluations, 0);
         // Past the cache a step decodes one greedy AR step, not a window.
         assert_eq!(d.next_step(4090, 4096), NextStep::Ar { greedy: true });
+        // A window that ends exactly at the cache still runs (legacy `>`).
+        assert_eq!(d.next_step(4080, 4096), NextStep::Window);
         assert_eq!(d.done_fields().unwrap()["cycles"], 5);
     }
 }

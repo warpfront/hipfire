@@ -27,7 +27,10 @@ use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
-use crate::batch::{drain_qwen_batch_inbox, is_vmm_batch_request_eligible, publish_terminal};
+use crate::batch::{
+    drain_qwen_batch_inbox, handoff_started_in_think, is_vmm_batch_request_eligible,
+    publish_terminal,
+};
 use crate::common::{
     emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
@@ -87,6 +90,7 @@ pub fn drive(
         route,
         gpu_arch: gpu.arch.clone(),
         poisoned: false,
+        handoffs: Vec::new(),
     };
     let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
@@ -433,6 +437,8 @@ struct Driver {
     gpu_arch: String,
     /// A rollback was not attested: the resident state must never serve again.
     poisoned: bool,
+    /// Requests handed to the singleton at assignment, for the inbox front.
+    handoffs: Vec<DaemonMsg>,
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -591,6 +597,10 @@ impl Driver {
             self.admit(sched, m, stdout, key, ticket)?;
             admitted = true;
         }
+        // The singleton serves them after this batch, in arrival order.
+        for handoff in self.handoffs.drain(..).rev() {
+            inbox.push_front(handoff);
+        }
         Ok(admitted)
     }
 
@@ -679,6 +689,17 @@ impl Driver {
         if prompt.is_empty() {
             let message = format!("{} prompt rendered to zero tokens", route.name());
             refuse(sched, stdout, &message, "validation");
+            return Ok(());
+        }
+        // A Glimmer prompt (with its assistant-turn replay) that may reach the
+        // last rows goes to the singleton, which serves it whole, as legacy
+        // does: a lane would refuse it or cut its budget.
+        if route == GenerationRoute::GlimmerAr
+            && glimmer_near_cap(prompt.len(), req.max_tokens, m.max_seq)
+        {
+            drop(_scope);
+            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            self.handoffs.push(handoff);
             return Ok(());
         }
         // A running speculative request holds the load's drafter.
@@ -1163,6 +1184,16 @@ fn admit_lane_budget(
             _ => fit_max_tokens_if(fit, n, used, cap),
         },
     )
+}
+
+/// A Glimmer lane cannot serve this prompt whole: with the trailer row and
+/// the `max_tokens_fit` margin it may reach the last rows, where the legacy
+/// loop admits the whole budget.
+fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> bool {
+    prompt_len
+        .saturating_add(max_tokens)
+        .saturating_add(crate::common::FIT_MAX_TOKENS_MARGIN)
+        >= max_seq
 }
 
 /// The speculative route a batched request takes on this load, as its
@@ -2796,15 +2827,17 @@ mod tests {
         );
     }
 
-    /// HIPF-1377 B1: a Glimmer request that stays on the lanes gets its whole
+    /// HIPF-1377 B1 / HIPF-1385: a Glimmer prompt (as rendered at
+    /// assignment, with its replay) that stays on a lane gets its whole
     /// budget, fit or not (legacy admits it); one that may reach the last
     /// rows goes to the singleton instead of a `context_length` or a cut.
     #[test]
     fn glimmer_lanes_keep_only_requests_they_serve_whole() {
         let cap = 4096;
-        for prompt in [1, 53, 77, 2000, 4094] {
+        let margin = crate::common::FIT_MAX_TOKENS_MARGIN;
+        for prompt in [1, 53, 77, 163, 2000, 4000] {
             for max_tokens in 1..=cap {
-                if crate::batch::glimmer_near_cap(prompt, max_tokens, cap) {
+                if glimmer_near_cap(prompt, max_tokens, cap) {
                     continue;
                 }
                 for fit in [false, true] {
@@ -2822,10 +2855,20 @@ mod tests {
                     );
                 }
             }
-            // The legacy boundary itself never stays on the lanes.
-            assert!(crate::batch::glimmer_near_cap(prompt, cap - prompt, cap));
+            // The threshold itself: lanes keep everything below it.
+            let last_lane = cap - prompt - margin - 1;
+            assert!(!glimmer_near_cap(prompt, last_lane, cap), "prompt {prompt}");
+            assert!(
+                glimmer_near_cap(prompt, last_lane + 1, cap),
+                "prompt {prompt}"
+            );
+            // The legacy boundary never stays on the lanes.
+            assert!(glimmer_near_cap(prompt, cap - prompt, cap));
         }
-        assert!(crate::batch::glimmer_near_cap(77, usize::MAX, cap));
+        // HIPF-1385 repro: the replayed prompt (163 rows), not the bare one (82).
+        assert!(!glimmer_near_cap(82, 3949, cap));
+        assert!(glimmer_near_cap(163, 3949, cap));
+        assert!(glimmer_near_cap(77, usize::MAX, cap));
     }
 
     /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
@@ -3035,6 +3078,7 @@ mod tests {
             route: GenerationRoute::Qwen4Ar,
             gpu_arch: String::new(),
             poisoned: false,
+            handoffs: Vec::new(),
         }
     }
 
