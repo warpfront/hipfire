@@ -1136,12 +1136,9 @@ impl Qwen4Config {
                         required_usize(text, "ngram_size")?,
                         required_u64(text, "ngram_vocab_size_base")?,
                         required_usize(text, "make_ngram_vocab_size_divisible_by")?,
-                        match family {
-                            Qwen4Family::FlashNext => Some(PLE_VALID_ROWS),
-                            // The row count is the sum of the head tables' primes,
-                            // derived from the checkpoint's own n-gram vocabulary base.
-                            Qwen4Family::Moe => None,
-                        },
+                        // Neither checkpoint declares a row count. Derive it here;
+                        // validate_flash_next checks the entire PLE against the pinned profile.
+                        None,
                     )
                     .map_err(|error| {
                         format!("{error} [{} PLE geometry]", family.text_model_type())
@@ -4795,6 +4792,25 @@ mod moe_35b_tests {
         let mut value = value_35b();
         edit(value["text_config"].as_object_mut().unwrap());
         value
+    }
+
+    #[test]
+    fn doctor_preserves_strict_envelope_and_profile_checks() {
+        let invalid = with_text(|text| {
+            text.insert("norm_topk_prob".into(), false.into());
+        })
+        .to_string();
+        assert!(Qwen4Config::from_metadata_json(&invalid).is_err());
+        assert!(Qwen4Config::probe_metadata_json(&invalid)
+            .unwrap()
+            .is_none());
+
+        let mut duplicate = value_35b();
+        let architectures = duplicate["architectures"].as_array_mut().unwrap();
+        architectures.push(architectures[0].clone());
+        let duplicate = duplicate.to_string();
+        assert!(Qwen4Config::from_metadata_json(&duplicate).is_err());
+        assert!(Qwen4Config::probe_metadata_json(&duplicate).is_err());
     }
 
     #[test]

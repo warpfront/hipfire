@@ -381,7 +381,7 @@ mod tests {
             )
             .unwrap();
         };
-        let mut config: serde_json::Value = serde_json::from_str(include_str!(
+        let config: serde_json::Value = serde_json::from_str(include_str!(
             "../../../hipfire-arch-qwen4/tests/fixtures/qwen4_vision_config.json"
         ))
         .unwrap();
@@ -391,9 +391,18 @@ mod tests {
         let records = read_calibration_records(&paths.root.join("absent.json")).unwrap();
         assert!(!records.iter().any(|(digest, _)| digest == &sha));
 
-        config["text_config"]["hidden_size"] = 2561.into();
-        write(&config.to_string());
-        assert_eq!(probe.model_trunk(&path), Ok(None));
+        for (field, value) in [
+            ("hidden_size", 2561),
+            ("ngram_vocab_size_base", 20_001_000),
+            ("heads_per_ngram", 4),
+        ] {
+            let mut variant = config.clone();
+            variant["text_config"][field] = value.into();
+            let metadata = variant.to_string();
+            assert!(hipfire_arch_qwen4::Qwen4Config::from_metadata_json(&metadata).is_err());
+            write(&metadata);
+            assert_eq!(probe.model_trunk(&path), Ok(None), "{field}");
+        }
         // Unlike Flash-Next, 35B admits other widths before the trunk checks them.
         let mut moe: serde_json::Value = serde_json::from_str(include_str!(
             "../../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"

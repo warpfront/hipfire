@@ -1117,6 +1117,18 @@ mod tests {
         let fix = check.fix.as_deref().unwrap();
         assert!(fix.contains("Remove the override"));
         assert!(!fix.contains(FAKE_USER));
+
+        // Without a digest the override cannot explain the failure.
+        for result in [Ok(None), Err(())] {
+            probe.models[0].1 = result;
+            let outcome = run(&probe);
+            let check = only_failure(&outcome, "model");
+            assert!(!check
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("Remove the override"));
+        }
     }
 
     #[test]
