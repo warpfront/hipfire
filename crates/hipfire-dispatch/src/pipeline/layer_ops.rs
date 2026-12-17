@@ -345,36 +345,9 @@ pub(super) fn q8_trunk_prefill_wmma(declared: bool, route: usize, few_row_limit:
     declared && route > few_row_limit
 }
 
-/// Only ordinary prefill may change the trunk arithmetic. Never opt decode or verify into A8.
-fn q8_trunk_a8(declared: bool, ordinary: bool, legacy: bool) -> bool {
-    declared && ordinary && !legacy
-}
-
 #[cfg(test)]
 mod q8_trunk_prefill_route_tests {
-    use super::{q8_trunk_a8, q8_trunk_prefill_wmma};
-    use rdna_compute::prefill_invariant::QWEN4_PREFILL_CANON_ROWS;
-
-    #[test]
-    fn a8_is_independent_of_prefill_extent_and_excludes_decode_and_legacy() {
-        for rows in [1, 40, 63, 64, 80] {
-            for ordinary in [false, true] {
-                let route = if ordinary {
-                    QWEN4_PREFILL_CANON_ROWS
-                } else {
-                    rows
-                };
-                let admits = |declared, legacy| {
-                    q8_trunk_prefill_wmma(true, route, 8)
-                        && q8_trunk_a8(declared, ordinary, legacy)
-                        && route >= super::super::q8_prefill::PREFILL_QUANT_MIN_ROWS
-                };
-                assert_eq!(admits(true, false), ordinary, "rows={rows}");
-                assert!(!admits(true, true));
-                assert!(!admits(false, false));
-            }
-        }
-    }
+    use super::q8_trunk_prefill_wmma;
 
     #[test]
     fn only_a_declared_call_wider_than_the_few_row_window_takes_the_f16_route() {
@@ -1344,24 +1317,21 @@ fn project_rotated(
         // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
         // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
         // and otherwise to the scalar kernel below. On gfx1151 the 35B A8 prefill route
-        // changes arithmetic. Use the same canonical route for a tail and a joint prompt.
+        // changes arithmetic. The last chunk must use the same recipe as the first.
         (DType::Q8_0, true)
             if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
         {
             if gpu.arch_caps.is_gfx1151()
-                && q8_trunk_a8(
-                    gpu.qwen4_q8_prefill_a8,
-                    gpu.ordinary_prefill_active(),
-                    gpu.flags.q8_batched_legacy,
-                )
                 && x.dtype == DType::F32
                 && output.dtype == DType::F32
-                && super::q8_prefill::q8_0_prefill_runs(
-                    gpu,
-                    super::q8_prefill::PrefillActTier::A8,
+                && super::q8_prefill::q8_trunk_a8(
+                    &gpu.flags,
+                    gpu.prefill_route_intent(),
+                    gpu.qwen4_q8_prefill_a8,
+                    gpu.graphs.capture_mode || gpu.replay.is_recording(),
                     weight.m,
                     weight.k,
-                    route,
+                    rows,
                 )
             {
                 // The tiled gfx11 W8A8 kernels (64x128 at these widths) are bitwise the 64x64

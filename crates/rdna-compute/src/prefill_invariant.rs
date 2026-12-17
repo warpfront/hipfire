@@ -365,7 +365,8 @@ pub const QWEN4_EXACT_WAVE_ROUTE_ROWS_CAP: usize = crate::gemm::QWEN4_F16_WMMA_M
 /// The routing rows of a forward of `rows` rows ([`Gpu::route_rows`], pure): the canonical chunk
 /// under the invariant profile, else `rows` clamped to `cap` when a routing-row cap is set
 /// (`cap != 0`, [`Gpu::qwen4_route_rows_cap`]).
-pub(crate) fn route_rows_of(invariant: bool, cap: usize, rows: usize) -> usize {
+#[inline]
+pub fn route_rows_of(invariant: bool, cap: usize, rows: usize) -> usize {
     if invariant {
         QWEN4_PREFILL_CANON_ROWS
     } else if cap != 0 {

@@ -147,6 +147,75 @@ fn tiles_are_bit_identical_to_the_64x64_kernel() {
 }
 
 #[test]
+#[ignore = "needs a gfx1151 GPU"]
+fn qwen4_35b_mmq_outputs_are_bitwise_prefix_stable() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    if !gpu.arch_caps.is_gfx1151() {
+        eprintln!("skip: needs gfx1151, got {}", gpu.arch);
+        return;
+    }
+
+    const BULK_N: usize = 1147;
+    const PREFIXES: [usize; 5] = [1, 40, 63, 64, 80];
+    // Qwen4-35B trunk shapes: GDN qkv/z/out and QSA q+gate.
+    let shapes = [
+        (8192usize, 2048usize),
+        (4096, 2048),
+        (2048, 4096),
+        (1024, 2048),
+    ];
+
+    for (i, &(m, k)) in shapes.iter().enumerate() {
+        let mut rng = Rng(0x1151_35b0 + i as u64);
+        let wbytes = make_weights(m, k, &mut rng);
+        let x = make_x(BULK_N, k, &mut rng);
+        let w = gpu
+            .upload_raw(&wbytes, &[wbytes.len()])
+            .expect("aligned weights");
+        let mut shifted_wbytes = Vec::with_capacity(wbytes.len() + 2);
+        shifted_wbytes.extend_from_slice(&[0, 0]);
+        shifted_wbytes.extend_from_slice(&wbytes);
+        let shifted_w_owner = gpu
+            .upload_raw(&shifted_wbytes, &[shifted_wbytes.len()])
+            .expect("shifted weights");
+        let shifted_w = shifted_w_owner.sub_offset(2, wbytes.len());
+        let xt = gpu.upload_f32(&x, &[BULK_N * k]).expect("x");
+        let y = gpu
+            .zeros(&[BULK_N * m], rdna_compute::DType::F32)
+            .expect("y");
+
+        assert_eq!(shifted_w.buf.as_ptr() as usize % 4, 2);
+        assert!(gpu.q8_mmq_gfx11_supported(k, w.buf.as_ptr()));
+        assert!(!gpu.q8_mmq_gfx11_supported(k, shifted_w.buf.as_ptr()));
+
+        let mut run = |n: usize, tiled: bool| {
+            let out = y.sub_offset(0, n * m);
+            gpu.memset_stream_ordered(&out.buf, 0xff, n * m * 4)
+                .expect("poison output");
+            if tiled {
+                gpu.gemm_q8_0_mmq_gfx11_batched(&w, &xt, &out, m, k, n)
+            } else {
+                gpu.gemm_q8_0_mmq_4w_gfx1151(&shifted_w, &xt, &out, m, k, n)
+            }
+            .unwrap_or_else(|e| panic!("({m},{k},{n}) tiled={tiled}: {e:?}"));
+            gpu.download_f32(&out).expect("download output")
+        };
+        let want = run(BULK_N, true);
+        assert!(want.iter().all(|v| v.is_finite()));
+        assert_bits_eq(&run(BULK_N, false), &want, "unaligned bulk");
+        for n in PREFIXES {
+            for tiled in [true, false] {
+                assert_bits_eq(
+                    &run(n, tiled),
+                    &want[..n * m],
+                    &format!("({m},{k},{n}) tiled={tiled}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs a gfx1100 / gfx1151 GPU"]
 fn prepared_activations_detect_overwrite() {
     let mut gpu = Gpu::init().expect("gpu init");
