@@ -11,25 +11,29 @@
 //! tokens are the legacy loop's. Each turn starts cold, as the legacy loop
 //! does: the rendered prompt carries the whole conversation.
 //!
-//! A decoding request moves into a lane of its own (a KV of the resident's
-//! shape). An epoch of two or more shared lane rows runs one
+//! Engine lanes run on the runtime lane store
+//! ([`hipfire_runtime::lane_store`], [`LaneStateFamily`]): a decoding request
+//! moves into a lane of its own (a KV of the resident's shape, swapped with
+//! the resident one). A shared lane epoch of two or more rows runs one
 //! [`forward_lane_rows`](crate::forward::forward_lane_rows): each row runs
 //! the decode trunk on its own lane, and one LM head projection reads the
-//! head (the largest weight of a token) once for all rows. Rows of the
-//! `serve.batch_exact` class join it only when it is row-exact (at most
-//! [`FEW_ROW_ROUTE_ROWS`] rows); they and lone rows run the one-row
-//! [`decode_step_device`] on their lane otherwise.
+//! head (the largest weight of a token) once for all rows. A row-exact epoch
+//! (`serve.batch_exact`) runs the same forward when it is row-exact (at most
+//! [`FEW_ROW_ROUTE_ROWS`] rows on gfx1151 with a Q8_0 head); otherwise, and
+//! for a lone row, each row runs the one-row [`decode_step_device`] on its
+//! lane.
 
 use crate::bundle::MapleBundle;
-use crate::forward::{decode_step_device, forward_batch_device, forward_batch_supported, view};
+use crate::forward::{decode_step_device, forward_batch_device, forward_batch_supported};
 use crate::maple::MapleState;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase, RequestClass};
+use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
-    dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
-    MeshLanes,
+    dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows,
+    LaneSlots, LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -42,14 +46,6 @@ use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor};
-
-/// The one band of a one-owner mesh: device 0.
-fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
-    match gpus.devices.as_mut_slice() {
-        [gpu] => Ok(gpu),
-        _ => Err("a Maple engine load runs on a one-owner mesh".into()),
-    }
-}
 
 /// The engine state manifest: one KV per layer.
 pub(crate) fn maple_state_manifest(state: &MapleState) -> Vec<StateEntry> {
@@ -66,54 +62,30 @@ pub(crate) fn maple_state_manifest(state: &MapleState) -> Vec<StateEntry> {
         .collect()
 }
 
-/// Bytes of one position of one layer's K (or V) cache.
-fn kv_row_bytes(kv: &KvCache) -> Result<usize> {
-    if kv.quant_bf16 {
-        Ok(kv.kv_dim * 2)
-    } else if kv.quant_q8 {
-        Ok(kv.n_kv_heads * (kv.head_dim / 32) * 34)
-    } else {
-        Err("maple lanes copy bf16 or q8 KV only".into())
-    }
-}
-
-/// Copy positions `0..rows` of every layer's K and V from `src` to `dst`.
-fn copy_kv_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result<()> {
-    let bytes = rows * kv_row_bytes(src)?;
-    for (d, s) in dst
-        .k_gpu
-        .iter()
-        .chain(&dst.v_gpu)
-        .zip(src.k_gpu.iter().chain(&src.v_gpu))
-    {
-        gpu.memcpy_dtod_at_auto(&d.buf, 0, &s.buf, 0, bytes)
-            .map_err(|e| format!("maple lane KV copy: {e:?}"))?;
-    }
-    Ok(())
-}
-
-/// The first `rows` u32 of a device argmax slot buffer.
-fn read_top1(gpu: &mut Gpu, top1: &GpuTensor, rows: usize) -> Result<Vec<u32>> {
-    let bytes = gpu
-        .download_raw_bytes(top1)
-        .map_err(|e| format!("maple argmax readback: {e:?}"))?;
-    if bytes.len() < rows * 4 {
-        return Err("maple argmax readback is short".into());
-    }
-    Ok(bytes[..rows * 4]
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect())
-}
-
-/// The legacy greedy pick's kernel over `rows` rows of `logits`: BF16-rounded
+/// The legacy greedy pick's kernel over `rows` rows of `logits` into the
+/// argmax slots `top1` from slot `first` (one u32 per row): BF16-rounded
 /// logits tie often, and argmax kernels break ties differently.
-fn argmax_rows(gpu: &mut Gpu, logits: &GpuTensor, top1: &GpuTensor, rows: usize) -> Result<()> {
+fn argmax_rows(
+    gpu: &mut Gpu,
+    logits: &GpuTensor,
+    top1: &GpuTensor,
+    first: usize,
+    rows: usize,
+) -> Result<()> {
+    let word = std::mem::size_of::<u32>();
+    if (first + rows) * word > top1.buf.size() {
+        return Err("maple argmax slots are short".into());
+    }
+    let indices = GpuTensor {
+        buf: top1.buf.byte_view(first * word, rows * word),
+        shape: vec![rows * word],
+        dtype: DType::Raw,
+    };
     argmax_f32(
         gpu,
         &ArgmaxF32 {
             logits,
-            indices: top1,
+            indices: &indices,
             rows,
             vocab: logits.numel() / rows,
         },
@@ -121,21 +93,11 @@ fn argmax_rows(gpu: &mut Gpu, logits: &GpuTensor, top1: &GpuTensor, rows: usize)
     .map_err(|e| format!("maple argmax: {e:?}"))
 }
 
-struct MapleLane {
-    kv: KvCache,
-    n_tokens: usize,
-    tag: Option<u64>,
-}
-
-/// Staged engine lanes and the shared step's outputs.
+/// Maple's lane state on the runtime lane store
+/// ([`hipfire_runtime::lane_store`]): one KV per lane, shaped like the
+/// resident one, and the row-exact width of the shared step.
 pub struct MapleLanes {
-    lanes: Vec<MapleLane>,
-    /// `[lanes, vocab]` logits of a shared step.
-    logits: GpuTensor,
-    /// `[lanes]` u32 argmax slots (raw bytes).
-    top1: GpuTensor,
-    sampled: bool,
-    exact: LaneRowExact,
+    lanes: Vec<KvCache>,
     /// Rows up to which a shared step is row-exact on this load
     /// ([`shared_exact_rows`]).
     shared_rows: usize,
@@ -143,97 +105,43 @@ pub struct MapleLanes {
 
 impl MapleLanes {
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
-        for lane in self.lanes {
-            let _ = lane.kv.free_gpu(gpu);
+        for kv in self.lanes {
+            let _ = kv.free_gpu(gpu);
         }
-        let _ = gpu.free_tensor(self.logits);
-        let _ = gpu.free_tensor(self.top1);
     }
 }
 
 impl MapleBundle {
-    /// Stage `n` engine lanes, each a KV shaped like the resident one. AR
-    /// only: Maple has no speculative route.
+    /// Stage engine lanes on the runtime lane store: `n` requested, at most
+    /// the row-exact width under an exact `serve.batch_exact` mode. AR only:
+    /// Maple has no speculative route.
     pub fn stage_engine_lanes(&mut self, gpu: &mut Gpu, n: usize, sampled: bool) -> Result<()> {
-        if self.lanes.is_some() {
-            return Err("maple engine lanes are already staged".into());
-        }
-        // Lane rows share one head step (`forward_lane_rows`), which reads
-        // only a BF16 or Q8 head; any other head (a rotated overlay) keeps the
-        // singleton.
         let head = self.weights.lm_head.gpu_dtype;
-        if !matches!(head, DType::BF16 | DType::Q8_0) {
-            return Err(format!(
-                "maple engine lanes: head dtype {head:?} is not BF16 or Q8"
-            ));
-        }
-        let exact = hipfire_config::qwen4_lane_row_exact();
         let shared_rows = shared_exact_rows(gpu.arch_caps.is_gfx1151(), head);
+        let exact = hipfire_config::qwen4_lane_row_exact();
         let n = exact_lane_count(n, exact, shared_rows).ok_or_else(|| {
             format!(
                 "maple engine lanes: serve.batch_exact has no row-exact shared step on {} with a {head:?} head",
                 gpu.arch
             )
         })?;
-        // The range applies to the staged count, after an exact mode's cap.
-        if !(2..=64).contains(&n) {
-            return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
-        }
-        let kv = &self.state.kv;
-        kv_row_bytes(kv)?;
-        let vocab = self.config.vocab_size;
-        let logits = gpu
-            .zeros(&[n * vocab], DType::F32)
-            .map_err(|e| format!("maple lane logits: {e:?}"))?;
-        let top1 = match gpu.zeros(&[n * std::mem::size_of::<u32>()], DType::Raw) {
-            Ok(top1) => top1,
-            Err(e) => {
-                let _ = gpu.free_tensor(logits);
-                return Err(format!("maple lane argmax slots: {e:?}"));
-            }
-        };
-        let mut staged = MapleLanes {
-            lanes: Vec::with_capacity(n),
-            logits,
-            top1,
-            sampled,
-            exact,
-            shared_rows,
-        };
-        let (layers, heads, head_dim, max_seq) =
-            (kv.k_gpu.len(), kv.n_kv_heads, kv.head_dim, kv.max_seq);
-        for _ in 0..n {
-            let lane = if kv.quant_q8 {
-                KvCache::new_gpu_q8(gpu, layers, heads, head_dim, max_seq)
-            } else {
-                KvCache::new_gpu_bf16(gpu, layers, heads, head_dim, max_seq)
-            };
-            match lane {
-                Ok(kv) => staged.lanes.push(MapleLane {
-                    kv,
-                    n_tokens: 0,
-                    tag: None,
-                }),
-                Err(e) => {
-                    staged.free_gpu(gpu);
-                    return Err(format!("maple lane KV: {e:?}"));
-                }
-            }
-        }
-        self.lanes = Some(staged);
-        Ok(())
+        hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, None)
     }
 
     pub fn engine_lanes_sampled(&self) -> Option<bool> {
-        self.lanes.as_ref().map(|l| l.sampled)
+        self.lane_store.as_ref().map(LaneStore::sampled)
     }
 
     /// A lane step runs at most one row per staged lane, so the ack folds
     /// rows up to that count, not the whole row budget.
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        self.lanes
-            .as_ref()
-            .map(|l| lane_exact_ack(l.exact, l.shared_rows, row_budget.min(l.lanes.len())))
+        let store = self.lane_store.as_ref()?;
+        let shared_rows = self.lanes.as_ref()?.shared_rows;
+        Some(lane_exact_ack(
+            store.exact(),
+            shared_rows,
+            row_budget.min(store.capacity()),
+        ))
     }
 }
 
@@ -271,6 +179,196 @@ fn lane_exact_ack(mode: LaneRowExact, shared_rows: usize, row_budget: usize) -> 
     ExactAck::of(false, row_budget, |phase, rows, class| {
         phase != LanePhase::Decode || rows <= shared_rows || class_row_exact(mode, class)
     })
+}
+
+impl LaneStateFamily for MapleBundle {
+    /// Lanes own their KV ([`LaneBackingPolicy::DescriptorSwap`]): no
+    /// slot-owned arena.
+    fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
+        Ok(LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: self.state.max_seq,
+        })
+    }
+
+    /// `n` KVs shaped like the resident one (BF16 or Q8). The shared step
+    /// (`forward_lane_rows`) reads only a BF16 or Q8 LM head; any other head
+    /// (a rotated overlay) refuses the lanes and keeps the singleton.
+    fn alloc_lane_state(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        _slots: &LaneSlots,
+        exact: LaneRowExact,
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<LaneAlloc> {
+        if self.lanes.is_some() {
+            return Err("maple engine lanes are already staged".into());
+        }
+        if drafter.is_some() {
+            return Err("maple lanes run no speculative windows".into());
+        }
+        if !(2..=64).contains(&n) {
+            return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
+        }
+        let head = self.weights.lm_head.gpu_dtype;
+        if !matches!(head, DType::BF16 | DType::Q8_0) {
+            return Err(format!(
+                "maple engine lanes: head dtype {head:?} is not BF16 or Q8"
+            ));
+        }
+        let shared_rows = shared_exact_rows(gpu.arch_caps.is_gfx1151(), head);
+        if exact_lane_count(n, exact, shared_rows) != Some(n) {
+            return Err(format!(
+                "maple engine lanes: {n} exact lanes exceed the row-exact width {shared_rows}"
+            ));
+        }
+        let kv = &self.state.kv;
+        if !(kv.quant_bf16 || kv.quant_q8) {
+            return Err("maple lanes need a BF16 or Q8 KV".into());
+        }
+        let (layers, heads, head_dim, max_seq) =
+            (kv.k_gpu.len(), kv.n_kv_heads, kv.head_dim, kv.max_seq);
+        let mut staged = MapleLanes {
+            lanes: Vec::with_capacity(n),
+            shared_rows,
+        };
+        for _ in 0..n {
+            let lane = if kv.quant_q8 {
+                KvCache::new_gpu_q8(gpu, layers, heads, head_dim, max_seq)
+            } else {
+                KvCache::new_gpu_bf16(gpu, layers, heads, head_dim, max_seq)
+            };
+            match lane {
+                Ok(kv) => staged.lanes.push(kv),
+                Err(e) => {
+                    staged.free_gpu(gpu);
+                    return Err(format!("maple lane KV: {e:?}"));
+                }
+            }
+        }
+        self.lanes = Some(staged);
+        Ok(LaneAlloc {
+            policy: LaneBackingPolicy::DescriptorSwap,
+            shared: true,
+            windows: false,
+        })
+    }
+
+    fn free_lane_state(&mut self, gpu: &mut Gpu) {
+        if let Some(staged) = self.lanes.take() {
+            staged.free_gpu(gpu);
+        }
+    }
+
+    fn lane_store(&self) -> Option<&LaneStore> {
+        self.lane_store.as_ref()
+    }
+
+    fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+        &mut self.lane_store
+    }
+
+    /// The resident KV and the free lane's KV swap owners, and the resident
+    /// position resets: the next turn starts cold over the lane's old rows,
+    /// which attention never reads past the position.
+    fn transfer_to_lane(
+        &mut self,
+        _gpus: &mut Gpus,
+        lane: usize,
+        _position: usize,
+        _drafter: Option<&mut dyn Speculator>,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let staged = self.lanes.as_mut().ok_or("no maple engine lanes staged")?;
+        let kv = staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("maple lane {lane} is not staged"))?;
+        std::mem::swap(&mut self.state.kv, kv);
+        self.state.n_tokens = 0;
+        Ok(())
+    }
+}
+
+/// One lane epoch on the staged lanes; the resident position is kept. A
+/// [`EpochRecipe::LaneRows`] epoch, and an [`EpochRecipe::ExactLaneRows`]
+/// epoch of 2 to `shared_rows` rows (its byte-identical super-op), run one
+/// [`forward_lane_rows`](crate::forward::forward_lane_rows); other exact
+/// rows run the one-row decode on their lane.
+fn run_lane_epoch(
+    bundle: &mut MapleBundle,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    rows: &LaneRows<'_>,
+) -> Result<()> {
+    let MapleBundle {
+        config,
+        weights,
+        state,
+        lanes,
+        ..
+    } = bundle;
+    let staged = lanes.as_mut().ok_or("no maple engine lanes staged")?;
+    let LaneCapture::Head { output, picks } = rows.capture else {
+        return Err("maple lanes capture the one-row head".into());
+    };
+    let slots = rows
+        .row_slot
+        .ok_or("maple lanes address each row by its lane")?;
+    let n = tokens.len();
+    if picks.len() < n || slots.len() != n || rows.positions.len() != n {
+        return Err("maple lane epoch needs one pick, slot and position per row".into());
+    }
+    if slots.iter().any(|&lane| lane >= staged.lanes.len()) {
+        return Err("maple lane epoch names an unstaged lane".into());
+    }
+    let vocab = config.vocab_size;
+    let shared = n >= 2
+        && match rows.recipe {
+            EpochRecipe::LaneRows => true,
+            EpochRecipe::ExactLaneRows => n <= staged.shared_rows,
+        };
+    if shared {
+        let kvs: Vec<(&KvCache, usize)> = slots
+            .iter()
+            .zip(rows.positions)
+            .map(|(&lane, &position)| (&staged.lanes[lane], position))
+            .collect();
+        let logits = output.logits.try_sub_offset(0, n * vocab)?;
+        crate::forward::forward_lane_rows(config, weights, state, gpu, tokens, &kvs, &logits)?;
+        if picks[..n].contains(&LanePick::Top1) {
+            let top1 = output.top1.ok_or("maple lane epoch has no argmax rows")?;
+            argmax_rows(gpu, &logits, top1, 0, n)?;
+        }
+        return Ok(());
+    }
+    // Each row as the one-row decode, its lane's KV swapped into the
+    // resident state.
+    hipfire_dispatch::pipeline::singleton::run(
+        tokens,
+        rows.positions,
+        Some(slots),
+        |row, lane, token, position| {
+            let resident = state.n_tokens;
+            std::mem::swap(&mut state.kv, &mut staged.lanes[lane]);
+            let out = decode_step_device(config, weights, state, gpu, token, position as u32)
+                .and_then(|()| {
+                    let logits = output.logits.try_sub_offset(row * vocab, vocab)?;
+                    gpu.memcpy_dtod_auto(&logits.buf, &state.logits.buf, vocab * 4)
+                        .map_err(|e| format!("maple lane logits: {e:?}"))?;
+                    match (picks[row], output.top1) {
+                        (LanePick::Top1, Some(top1)) => {
+                            argmax_rows(gpu, &state.logits, top1, row, 1)
+                        }
+                        (LanePick::Top1, None) => Err("maple lane row has no argmax slot".into()),
+                        _ => Ok(()),
+                    }
+                });
+            std::mem::swap(&mut state.kv, &mut staged.lanes[lane]);
+            state.n_tokens = resident;
+            out
+        },
+    )
 }
 
 impl MeshFamily for MapleBundle {
@@ -368,13 +466,16 @@ impl MeshFamily for MapleBundle {
             bundle: self,
             tokens: input.tokens,
             head: input.head,
+            lanes: input.lanes,
             prepared: None,
             ran: false,
         })
     }
 
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.lanes.is_some().then_some(self as &mut dyn MeshLanes)
+        self.lane_store
+            .is_some()
+            .then_some(self as &mut dyn MeshLanes)
     }
 }
 
@@ -385,6 +486,8 @@ struct MapleEngineBindings<'a> {
     bundle: &'a mut MapleBundle,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
+    /// A lane epoch of the staged lanes; the resident position is kept.
+    lanes: Option<LaneRows<'a>>,
     prepared: Option<ForwardEpoch>,
     ran: bool,
 }
@@ -404,17 +507,34 @@ impl MeshStepBindings for MapleEngineBindings<'_> {
         let rows = epoch.actual_rows;
         let at = self.bundle.state.n_tokens;
         let cap = self.bundle.state.max_seq;
-        if rows == 0
-            || epoch.route_rows != rows
-            || self.tokens.len() != rows
-            || epoch.route == MeshRoute::Verify
-            || (epoch.route == MeshRoute::Decode && rows != 1)
-            || epoch.start_position != at
-            || at + rows > cap
-        {
+        let valid = match &self.lanes {
+            Some(lanes) => {
+                rows > 0
+                    && epoch.route == MeshRoute::Decode
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && lanes.positions.len() == rows
+                    && lanes.row_slot.is_some_and(|slots| slots.len() == rows)
+                    && lanes.positions.iter().all(|&position| position < cap)
+                    && self.head.is_none()
+                    && self.bundle.lanes.is_some()
+            }
+            None => {
+                rows > 0
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && epoch.route != MeshRoute::Verify
+                    && (epoch.route != MeshRoute::Decode || rows == 1)
+                    && epoch.start_position == at
+                    && at + rows <= cap
+            }
+        };
+        if !valid {
             return Err(format!(
-                "invalid Maple mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {cap})",
-                epoch.route, epoch.start_position
+                "invalid Maple mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {cap}, lanes {})",
+                epoch.route,
+                epoch.start_position,
+                self.lanes.is_some()
             ));
         }
         if self
@@ -441,6 +561,9 @@ impl MeshStepBindings for MapleEngineBindings<'_> {
             return Err("the Maple trunk runs once, on owner 0".into());
         }
         self.ran = true;
+        if let Some(rows) = &self.lanes {
+            return run_lane_epoch(self.bundle, gpu, self.tokens, rows);
+        }
         let MapleBundle {
             config,
             weights,
@@ -473,7 +596,7 @@ impl MeshStepBindings for MapleEngineBindings<'_> {
             gpu.memcpy_dtod_auto(&head.logits.buf, &state.logits.buf, vocab * 4)
                 .map_err(|e| format!("maple mesh head logits: {e:?}"))?;
             if let Some(top1) = head.top1 {
-                argmax_rows(gpu, &state.logits, top1, 1)?;
+                argmax_rows(gpu, &state.logits, top1, 0, 1)?;
             }
         }
         Ok(())
@@ -586,180 +709,6 @@ impl MeshStepBindings for MapleEngineBindings<'_> {
         _ticket: MeshCheckpointId,
     ) {
         // Unreachable: `checkpoint_rank` never issues a ticket.
-    }
-}
-
-impl MeshLanes for MapleBundle {
-    fn lane_capacity(&self) -> usize {
-        self.lanes.as_ref().map_or(0, |l| l.lanes.len())
-    }
-
-    fn free_lanes(&self) -> usize {
-        self.lanes.as_ref().map_or(0, |l| {
-            l.lanes.iter().filter(|lane| lane.tag.is_none()).count()
-        })
-    }
-
-    fn lane_rows(&self) -> usize {
-        self.lane_capacity()
-    }
-
-    /// A turn never continues a lane: every turn starts cold.
-    fn keeps_records(&self) -> bool {
-        false
-    }
-
-    fn park(
-        &mut self,
-        gpus: &mut Gpus,
-        tag: u64,
-        prompt: &[u32],
-        ran: &[u32],
-        _seed: u32,
-        _remaining: usize,
-    ) -> std::result::Result<(), LaneTransferError> {
-        let position = prompt.len() + ran.len();
-        if self.state.n_tokens != position {
-            return Err(LaneTransferError::Refused(format!(
-                "maple park: the resident state sits at {}, not after its {position} tokens",
-                self.state.n_tokens
-            )));
-        }
-        let gpu = device(gpus)?;
-        let staged = self.lanes.as_mut().ok_or("no maple engine lanes staged")?;
-        let lane = staged
-            .lanes
-            .iter_mut()
-            .find(|lane| lane.tag.is_none())
-            .ok_or("no free maple engine lane")?;
-        // A failed copy leaves the lane free and the resident state intact.
-        copy_kv_rows(gpu, &lane.kv, &self.state.kv, position)
-            .map_err(LaneTransferError::Refused)?;
-        lane.n_tokens = position;
-        lane.tag = Some(tag);
-        // The next turn's `begin_prompt` resets the resident position.
-        self.state.n_tokens = 0;
-        Ok(())
-    }
-
-    fn unpark(
-        &mut self,
-        _gpus: &mut Gpus,
-        tag: u64,
-        _tokens: &[u32],
-        _drafter: Option<&mut dyn Speculator>,
-    ) -> std::result::Result<(), LaneTransferError> {
-        Err(LaneTransferError::Refused(format!(
-            "maple lane {tag} is not a conversation record"
-        )))
-    }
-
-    fn step_lanes(
-        &mut self,
-        gpus: &mut Gpus,
-        rows: &[(u64, u32, LanePick)],
-    ) -> Result<Vec<DecodeOut>> {
-        let gpu = device(gpus)?;
-        let MapleBundle {
-            config,
-            weights,
-            state,
-            lanes,
-            ..
-        } = self;
-        let staged = lanes.as_mut().ok_or("no maple engine lanes staged")?;
-        let lane_of = rows
-            .iter()
-            .map(|&(tag, ..)| {
-                staged
-                    .lanes
-                    .iter()
-                    .position(|lane| lane.tag == Some(tag))
-                    .ok_or_else(|| format!("no maple lane holds request {tag}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // An exact-class row joins the shared step only when that step is
-        // row-exact; otherwise it runs the one-row decode below. Staging caps
-        // an exact mode at `shared_rows` lanes, so today the fallback serves
-        // only a lone row; the filter guards a load that changes that cap.
-        let row_exact = rows.len() <= staged.shared_rows;
-        let shared: Vec<usize> = (0..rows.len())
-            .filter(|&i| row_exact || !class_row_exact(staged.exact, rows[i].2.class()))
-            .collect();
-        let vocab = config.vocab_size;
-        let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
-
-        if shared.len() >= 2 {
-            let n = shared.len();
-            let tokens: Vec<u32> = shared.iter().map(|&i| rows[i].1).collect();
-            let kvs: Vec<(&KvCache, usize)> = shared
-                .iter()
-                .map(|&i| {
-                    let lane = &staged.lanes[lane_of[i]];
-                    (&lane.kv, lane.n_tokens)
-                })
-                .collect();
-            let logits = view(&staged.logits, 0, &[n * vocab]);
-            crate::forward::forward_lane_rows(config, weights, state, gpu, &tokens, &kvs, &logits)?;
-            let top1 = if shared.iter().any(|&i| rows[i].2 == LanePick::Top1) {
-                argmax_rows(gpu, &logits, &staged.top1, n)?;
-                read_top1(gpu, &staged.top1, n)?
-            } else {
-                Vec::new()
-            };
-            let host = if shared.iter().any(|&i| rows[i].2 != LanePick::Top1) {
-                gpu.download_f32(&logits)
-                    .map_err(|e| format!("maple lane logits: {e:?}"))?
-            } else {
-                Vec::new()
-            };
-            for (r, &i) in shared.iter().enumerate() {
-                staged.lanes[lane_of[i]].n_tokens += 1;
-                outs[i] = Some(match rows[i].2 {
-                    LanePick::Top1 => DecodeOut::Top1(top1[r]),
-                    _ => DecodeOut::Logits(host[r * vocab..(r + 1) * vocab].to_vec()),
-                });
-            }
-        }
-
-        // Lone rows (and exact-class rows of a step wider than `shared_rows`,
-        // which the staging cap rules out): the one-row decode on the lane's
-        // KV, swapped into the resident state.
-        for (i, &(_, token, pick)) in rows.iter().enumerate() {
-            if outs[i].is_some() {
-                continue;
-            }
-            let lane = &mut staged.lanes[lane_of[i]];
-            let resident_at = state.n_tokens;
-            std::mem::swap(&mut state.kv, &mut lane.kv);
-            state.n_tokens = lane.n_tokens;
-            let out = decode_step_device(config, weights, state, gpu, token, lane.n_tokens as u32)
-                .and_then(|()| match pick {
-                    LanePick::Top1 => argmax_rows(gpu, &state.logits, &staged.top1, 1)
-                        .and_then(|()| read_top1(gpu, &staged.top1, 1))
-                        .map(|ids| DecodeOut::Top1(ids[0])),
-                    _ => gpu
-                        .download_f32(&state.logits)
-                        .map(DecodeOut::Logits)
-                        .map_err(|e| format!("maple lane logits: {e:?}")),
-                });
-            std::mem::swap(&mut state.kv, &mut lane.kv);
-            state.n_tokens = resident_at;
-            outs[i] = Some(out?);
-            lane.n_tokens += 1;
-        }
-        Ok(outs.into_iter().flatten().collect())
-    }
-
-    fn free_lane(&mut self, tag: u64) {
-        if let Some(lane) = self
-            .lanes
-            .as_mut()
-            .and_then(|l| l.lanes.iter_mut().find(|lane| lane.tag == Some(tag)))
-        {
-            lane.tag = None;
-            lane.n_tokens = 0;
-        }
     }
 }
 

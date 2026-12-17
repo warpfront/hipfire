@@ -24,8 +24,10 @@ pub struct MapleBundle {
     pub eos_tok: u32,
     /// State manifest of the engine loop (`MeshFamily::manifest`).
     pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
-    /// Staged engine lanes (`serve.vmm_batch` on the engine loop).
+    /// Staged engine lanes (`serve.vmm_batch` on the engine loop): Maple's
+    /// lane KVs, and the runtime's lane store over them.
     pub(crate) lanes: Option<crate::engine::MapleLanes>,
+    pub(crate) lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
 }
 
 impl ArchModel for MapleBundle {
@@ -95,9 +97,13 @@ impl ArchModel for MapleBundle {
             eos_tok: _,
             mesh_state: _,
             lanes,
+            lane_store,
         } = *self;
         if let Some(lanes) = lanes {
             lanes.free_gpu(gpu);
+        }
+        if let Some(store) = lane_store {
+            store.free_gpu(gpu);
         }
         state.free_gpu(gpu);
         weights.free_gpu(gpu);
@@ -178,6 +184,7 @@ pub fn load_maple_from_hfq_with_head(
         eos_tok,
         mesh_state,
         lanes: None,
+        lane_store: None,
     })
 }
 
