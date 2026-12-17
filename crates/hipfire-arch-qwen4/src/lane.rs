@@ -57,13 +57,13 @@
 //! the lane state back. See [`Qwen4LaneStore::state_mirror`].
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::{LayerType, Qwen4Config};
+use crate::config::{LayerType, Qwen4Config, Qwen4Profile};
 use crate::expert_arena::{ExpertArenaLayer, ExpertArenaPlan};
 use crate::expert_slabs::ExpertFormat;
 use crate::gpu_forward::{EpLaneExpertKind, Qwen4GpuForward, DECODE_Q8_PER_LAYER};
 use crate::gpu_forward_lanes::{
-    LaneExpertRoute, LaneStagePolicy, LaneStageRoutes, LaneTopology, StageName, StageRoute,
-    LANE_MAX_ROWS,
+    LaneExpertRoute, LaneProofProfile, LaneStagePolicy, LaneStageRoutes, LaneTopology, StageName,
+    StageRoute, LANE_MAX_ROWS,
 };
 use crate::kv_backend::{Qwen4ContextCommit, Qwen4KvBackend};
 use crate::lane_exec::LanePhase;
@@ -917,6 +917,29 @@ fn derive_stage_routes(arch: &str, facts: &StageFacts) -> LaneStageRoutes {
         );
     }
     routes
+}
+
+/// Resolve the default stage policy from bound facts without a device.
+fn default_stage_policy(
+    arch: &str,
+    profile: &Qwen4Profile,
+    facts: &StageFacts,
+) -> Result<(LaneStagePolicy, String), String> {
+    let routes = derive_stage_routes(arch, facts);
+    let proof_profile = LaneProofProfile::of(profile).ok_or_else(|| {
+        format!(
+            "lane store: profile {} has no lane proof profile",
+            profile.id()
+        )
+    })?;
+    let resolution =
+        LaneStagePolicy::for_bound_routes(arch, facts.topology, proof_profile, &routes);
+    let evidence = resolution.receipts.join(",");
+    eprintln!(
+        "{}",
+        stage_policy_log(&resolution.policy, &evidence, &resolution.per_lane)
+    );
+    Ok((resolution.policy, evidence))
 }
 
 /// The store's one stage-policy log line: proof receipts and the reason each
@@ -2520,30 +2543,11 @@ impl Qwen4LaneStore {
             }
             // Shared stages only where every stage instance this band runs
             // matches a proof: routes come from the bound weights.
-            None => {
-                let facts = gather_stage_facts(bundle);
-                let routes = derive_stage_routes(&gpu.arch, &facts);
-                let proof_profile =
-                    crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile)
-                        .ok_or_else(|| {
-                            format!(
-                                "lane store: profile {} has no lane proof profile",
-                                bundle.config.profile.id()
-                            )
-                        })?;
-                let resolution = LaneStagePolicy::for_bound_routes(
-                    &gpu.arch,
-                    facts.topology,
-                    proof_profile,
-                    &routes,
-                );
-                let evidence = resolution.receipts.join(",");
-                eprintln!(
-                    "{}",
-                    stage_policy_log(&resolution.policy, &evidence, &resolution.per_lane)
-                );
-                (resolution.policy, evidence)
-            }
+            None => default_stage_policy(
+                &gpu.arch,
+                &bundle.config.profile,
+                &gather_stage_facts(bundle),
+            )?,
         };
         // This band's ownership: the single scope allocates the historical
         // whole-model store.
@@ -4549,6 +4553,26 @@ mod tests {
         for name in StageName::ALL.into_iter().filter(|name| name.stateful()) {
             assert!(stage(name).is_empty(), "{name:?}");
         }
+    }
+
+    #[test]
+    fn default_stage_policy_uses_the_bound_moe_profile() {
+        use crate::gpu_forward_lanes::StageShare;
+
+        let mut facts = stage_facts();
+        for layer in &mut facts.layers {
+            let FfnFacts::Moe(moe) = &mut layer.ffn else {
+                panic!("expected MoE facts");
+            };
+            moe.dense[1..4].fill(Some(DType::Q8G256));
+        }
+        let (moe35b, _) = default_stage_policy(ARCH, &Qwen4Profile::Moe35bA3b, &facts).unwrap();
+        let (flash, _) = default_stage_policy(ARCH, &Qwen4Profile::FlashNext, &facts).unwrap();
+        assert_eq!(flash.share(StageName::Moe), StageShare::OnceAllRows);
+        assert_eq!(
+            moe35b,
+            flash.with(StageName::Moe, StageShare::PerLane).unwrap()
+        );
     }
 
     #[test]

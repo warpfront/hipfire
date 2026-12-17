@@ -1140,10 +1140,12 @@ the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 Qwen4-35B-A3B lanes on gfx1151 run the MoE stage per lane (`moe=lane`).
 The shared MoE changed the logits on a two-row decode with resident packed
 experts (HIPF-1441). The other stages keep their existing share policy.
-The 35B's native-MTP lanes run on gfx1151: with the seed-matched few-row gate/up,
-a lane's verify window commits the AR singleton's ids. On the Q8 GDN state a
-lane whose prompt is 2048 tokens long still diverges from the singleton at
-prefill, independent of the share policy.
+Leave `HIPFIRE_FN_LANE_POLICY` unset to use the proofs. An explicit `production`
+override bypasses them and can restore the incorrect shared MoE even in `greedy`.
+
+The 35B supports native MTP lanes on gfx1151. The AR exactness result does not
+establish parity for MTP verify windows. With Q8 GDN state, a 2048-token prompt
+can still diverge from the singleton at prefill, independent of the share policy.
 
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the

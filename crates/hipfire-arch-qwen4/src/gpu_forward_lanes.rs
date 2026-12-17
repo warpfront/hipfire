@@ -2135,6 +2135,42 @@ fn run_pieces(
     pieces
 }
 
+fn stage_segments(share: StageShare, lanes: usize, groups: usize) -> std::ops::Range<usize> {
+    if share.per_lane() {
+        0..lanes
+    } else {
+        lanes..lanes + groups
+    }
+}
+
+/// Emit each same-share run segment-major. A per-lane run never uses an all-rows segment.
+fn program_runs<'a>(
+    program: &'a [(LaneOp, StageName)],
+    policy: &'a LaneStagePolicy,
+    lanes: usize,
+    groups: usize,
+    all_rows: Option<(usize, AllRowsPlan)>,
+    ple_seg: Option<usize>,
+) -> impl Iterator<Item = Vec<(usize, std::ops::Range<usize>)>> + 'a {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let share = policy.share(program.get(start)?.1);
+        let mut end = start + 1;
+        while end < program.len() && policy.share(program[end].1).per_lane() == share.per_lane() {
+            end += 1;
+        }
+        let items = run_items(
+            start,
+            &program[start..end],
+            stage_segments(share, lanes, groups),
+            all_rows.filter(|_| !share.per_lane()),
+            ple_seg,
+        );
+        start = end;
+        Some(items)
+    })
+}
+
 /// The `(segment, ops)` items of one same-share run, in emission order: `run`
 /// starts at program index `start`, `segs` are the segments its share places
 /// it over (every group, or every lane), `all_rows` is `Some((all-rows segment,
@@ -3442,13 +3478,7 @@ fn forward_lanes_scoped(
         }
         state
     };
-    let segs_for = |share: StageShare| {
-        if share.per_lane() {
-            0..lane_segs.len()
-        } else {
-            lane_segs.len()..lane_segs.len() + group_segs.len()
-        }
-    };
+    let segs_for = |share| stage_segments(share, lane_segs.len(), group_segs.len());
     let mut all_segs: Vec<Segment> = lane_segs.iter().chain(&group_segs).copied().collect();
     // The all-rows segment (on exact gfx1201 and gfx942). An AR / verify
     // step of more than LANE_MAX_ROWS rows (several groups) runs every HC stage -- each
@@ -4190,31 +4220,14 @@ fn forward_lanes_scoped(
         let mut ep_invocations = 0usize;
         // Launches emitted per stage (one per segment per operation): the step trace's shape.
         let mut stage_calls = [0usize; StageName::ALL.len()];
-        // Runs of consecutive operations with the same share, emitted
-        // segment-major.
-        let mut start = 0usize;
-        while start < program.len() {
-            let per_lane = policy.share(program[start].1).per_lane();
-            let mut end = start + 1;
-            while end < program.len() && policy.share(program[end].1).per_lane() == per_lane {
-                end += 1;
-            }
-            let share = if per_lane {
-                StageShare::PerLane
-            } else {
-                StageShare::OnceAllRows
-            };
-            // The run's pieces: with the all-rows segment the HC ops (and, on exact gfx1201
-            // and gfx942, every other non-MoE op) of a once-over-all-rows run form their own
-            // all-rows pieces (the routed MoE keeps its groups); each
-            // piece is emitted segment-major over its own segments, pieces in order.
-            let items = run_items(
-                start,
-                &program[start..end],
-                segs_for(share),
-                all_rows_plan.filter(|_| share == StageShare::OnceAllRows),
-                ple_seg.filter(|_| ple_project),
-            );
+        for items in program_runs(
+            &program,
+            policy,
+            lane_segs.len(),
+            group_segs.len(),
+            all_rows_plan,
+            ple_seg.filter(|_| ple_project),
+        ) {
             for (i, ops) in items {
                 let (seg, v) = (&all_segs[i], &views[i]);
                 let r = seg.rows;
@@ -4785,7 +4798,6 @@ fn forward_lanes_scoped(
                     }
                 }
             }
-            start = end;
         }
         // Sequence-parallel wave: the final hyper read and the wide-hidden capture read every row.
         if let Some(sp) = sp_views.as_ref().filter(|_| sp_streams_partial) {
@@ -7648,6 +7660,7 @@ mod tests {
         vec![
             LaneStagePolicy::all_per_lane(),
             LaneStagePolicy::production(),
+            production_without(&[StageName::Moe]),
             LaneStagePolicy::all_per_lane()
                 .with(StageName::GdnInProj, StageShare::OnceAllRows)
                 .unwrap(),
@@ -8009,25 +8022,11 @@ mod tests {
         all_rows: Option<AllRowsPlan>,
     ) -> Vec<(usize, LaneOp)> {
         let mut emitted = Vec::new();
-        let mut start = 0;
-        while start < program.len() {
-            let per_lane = policy.share(program[start].1).per_lane();
-            let mut end = start + 1;
-            while end < program.len() && policy.share(program[end].1).per_lane() == per_lane {
-                end += 1;
-            }
-            let segs = if per_lane {
-                0..lanes
-            } else {
-                lanes..lanes + groups
-            };
-            let hc = all_rows
-                .filter(|_| !per_lane)
-                .map(|plan| (lanes + groups, plan));
-            for (seg, ops) in run_items(start, &program[start..end], segs, hc, None) {
+        let hc = all_rows.map(|plan| (lanes + groups, plan));
+        for items in program_runs(program, policy, lanes, groups, hc, None) {
+            for (seg, ops) in items {
                 emitted.extend(program[ops].iter().map(|&(op, _)| (seg, op)));
             }
-            start = end;
         }
         emitted
     }
@@ -8176,28 +8175,11 @@ mod tests {
                 // The PLE project segment is appended after the groups and the all-rows one.
                 let ple_seg = lanes + groups + usize::from(all_rows.is_some());
                 let mut emitted: Vec<(usize, LaneOp)> = Vec::new();
-                let mut start = 0;
-                while start < program.len() {
-                    let per_lane = policy.share(program[start].1).per_lane();
-                    let mut end = start + 1;
-                    while end < program.len() && policy.share(program[end].1).per_lane() == per_lane
-                    {
-                        end += 1;
-                    }
-                    let segs = if per_lane {
-                        0..lanes
-                    } else {
-                        lanes..lanes + groups
-                    };
-                    let hc = all_rows
-                        .filter(|_| !per_lane)
-                        .map(|plan| (lanes + groups, plan));
-                    for (seg, ops) in
-                        run_items(start, &program[start..end], segs, hc, Some(ple_seg))
-                    {
+                let hc = all_rows.map(|plan| (lanes + groups, plan));
+                for items in program_runs(&program, &policy, lanes, groups, hc, Some(ple_seg)) {
+                    for (seg, ops) in items {
                         emitted.extend(program[ops].iter().map(|&(op, _)| (seg, op)));
                     }
-                    start = end;
                 }
                 let tag = format!(
                     "lanes {lanes} groups {groups} all_rows {}",
