@@ -3061,14 +3061,25 @@ impl Qwen4Bundle {
     }
 
     /// Whether this load's (architecture, GDN state format) cell passed the row-exact
-    /// promotion gates: the load's plan runs rows and the cell is in the qualification table
-    /// ([`crate::gpu_forward::moe35b_cell_qualified`], empty until a cell's gates pass).
+    /// promotion gates under this load's device-code toolchain: the load's plan runs rows and
+    /// the cell is in the qualification table ([`crate::gpu_forward::MOE35B_QUALIFIED_CELLS`])
+    /// with the load's hipcc compiler identity ([`crate::gpu_forward::moe35b_cell_status`]).
     pub fn moe35b_cell_qualified(&self) -> bool {
         self.moe35b_verify_plan() != Moe35bVerifyPlan::Unqualified
             && self
                 .execution
                 .as_ref()
                 .is_some_and(|forward| forward.moe35b_cell_qualified())
+    }
+
+    /// Why this load's listed cell was refused for its device-code toolchain; `None` when
+    /// it was taken, unlisted, or no forward is attached.
+    pub fn moe35b_cell_toolchain_refusal(
+        &self,
+    ) -> Option<&rdna_compute::exactness_toolchain::ToolchainRefusal> {
+        self.execution
+            .as_ref()
+            .and_then(|forward| forward.moe35b_cell_toolchain_refusal())
     }
 
     /// Lab: replace the verify plan after load, before the first verify key records.

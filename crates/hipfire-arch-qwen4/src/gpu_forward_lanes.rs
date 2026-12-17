@@ -589,6 +589,12 @@ pub struct RowTwinProof {
     /// the 35B classifies as the same expert class as packed Flash-Next, so a
     /// route alone cannot tell them apart).
     pub profiles: &'static [LaneProofProfile],
+    /// The `hipcc --version` first lines of the device-code toolchains the receipt ran under
+    /// ([`rdna_compute::exactness_toolchain`]). A row proves its shared launch byte-identical
+    /// only on the kernels those compilers built: a load whose hipcc objects come from any
+    /// other compiler (or other compile flags) keeps the row's stage per lane. A compiler is
+    /// added to a row only with that compiler's own lane-oracle receipt for the row.
+    pub toolchains: &'static [&'static str],
 }
 
 /// The model profile a row-twin proof is evidenced on.
@@ -630,6 +636,11 @@ const MOE35B_PACKED_ROUTE: StageRoute = StageRoute::Moe {
     decode_admitted: true,
 };
 
+/// Toolchain every row is seeded with: HIP 7.16 / clang 24, the release toolchain (ROCm 10.1.0
+/// packages) the lane gates run under. A row whose receipt ran under another compiler
+/// lists that one instead; the list is per row so owners extend it with evidence.
+const LANE_RELEASE_TOOLCHAINS: &[&str] = &[rdna_compute::exactness_toolchain::HIP_7_16_26385];
+
 const fn proof(
     arch: &'static str,
     stage: StageName,
@@ -655,6 +666,7 @@ const fn proof_for(
         domain,
         receipt,
         profiles,
+        toolchains: LANE_RELEASE_TOOLCHAINS,
     }
 }
 
@@ -1216,17 +1228,15 @@ pub struct LanePolicyResolution {
     pub policy: LaneStagePolicy,
     pub receipts: Vec<&'static str>,
     pub per_lane: Vec<(StageName, String)>,
+    /// Why proof rows were refused for the load's device-code toolchain (the first refusal
+    /// of a stage whose every row was refused for it); `None` when no row was.
+    pub toolchain_refusal: Option<String>,
 }
 
-/// Resolve [`STAGE_SHARE`] against `proofs`. A shared candidate stage stays
-/// shared only when a proof row exists for the arch, stage and topology and
-/// EVERY owned route instance matches a row (an `Any` row, or an equal
-/// non-`Unclassified` route). A stage that owns no instance is admitted
-/// vacuously once such a row exists (a band without that stage must not
-/// demote the rest), and cites no receipt. Stateful stages are always per
-/// lane. A [`COMBINED_ONLY_RECEIPTS`] receipt admits its stages only
-/// together: when any stage it has a row for (on this arch and topology)
-/// stays per lane, every stage admitted under it goes back per lane.
+/// [`resolve_with_proofs_under`] for a load whose hipcc objects come from the release
+/// toolchain every row is seeded with: the table logic's tests are about routes, rows and
+/// topologies, not compilers.
+#[cfg(test)]
 fn resolve_with_proofs(
     arch: &str,
     topology: LaneTopology,
@@ -1234,9 +1244,42 @@ fn resolve_with_proofs(
     routes: &LaneStageRoutes,
     proofs: &[RowTwinProof],
 ) -> LanePolicyResolution {
+    resolve_with_proofs_under(
+        arch,
+        topology,
+        profile,
+        routes,
+        proofs,
+        &rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
+            rdna_compute::exactness_toolchain::HIP_7_16_26385,
+            true,
+        ),
+    )
+}
+
+/// Resolve [`STAGE_SHARE`] against `proofs`. A shared candidate stage stays
+/// shared only when a proof row exists for the arch, stage and topology and
+/// EVERY owned route instance matches a row (an `Any` row, or an equal
+/// non-`Unclassified` route). A row whose `toolchains` do not cover the load's device
+/// code (`toolchain`: its hipcc compiler and flags) is no proof: a stage with rows only of
+/// that kind stays per lane. A stage that owns no instance is admitted
+/// vacuously once such a row exists (a band without that stage must not
+/// demote the rest), and cites no receipt. Stateful stages are always per
+/// lane. A [`COMBINED_ONLY_RECEIPTS`] receipt admits its stages only
+/// together: when any stage it has a row for (on this arch and topology)
+/// stays per lane, every stage admitted under it goes back per lane.
+fn resolve_with_proofs_under(
+    arch: &str,
+    topology: LaneTopology,
+    profile: LaneProofProfile,
+    routes: &LaneStageRoutes,
+    proofs: &[RowTwinProof],
+    toolchain: &rdna_compute::exactness_toolchain::ExactnessToolchain,
+) -> LanePolicyResolution {
     let mut policy = LaneStagePolicy::all_per_lane();
     let mut per_lane: Vec<(StageName, String)> = Vec::new();
     let mut admitted: Vec<(StageName, Vec<&'static str>)> = Vec::new();
+    let mut toolchain_refusal: Option<String> = None;
     for (stage, share) in STAGE_SHARE {
         if stage.stateful() {
             per_lane.push((stage, "stateful".to_string()));
@@ -1246,7 +1289,7 @@ fn resolve_with_proofs(
             policy.shares[stage.index()] = share;
             continue;
         }
-        let rows: Vec<&RowTwinProof> = proofs
+        let candidate_rows: Vec<&RowTwinProof> = proofs
             .iter()
             .filter(|row| {
                 row.arch == arch
@@ -1255,7 +1298,7 @@ fn resolve_with_proofs(
                     && row.profiles.contains(&profile)
             })
             .collect();
-        if rows.is_empty() {
+        if candidate_rows.is_empty() {
             per_lane.push((
                 stage,
                 format!(
@@ -1263,6 +1306,23 @@ fn resolve_with_proofs(
                     stage.key()
                 ),
             ));
+            continue;
+        }
+        let mut toolchain_refused: Option<String> = None;
+        let rows: Vec<&RowTwinProof> = candidate_rows
+            .iter()
+            .copied()
+            .filter(|row| match toolchain.admitted_by(row.toolchains) {
+                Ok(()) => true,
+                Err(refusal) => {
+                    toolchain_refused.get_or_insert_with(|| refusal.to_string());
+                    false
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            toolchain_refusal.get_or_insert(toolchain_refused.unwrap_or_default());
+            per_lane.push((stage, "device-code toolchain not qualified".to_string()));
             continue;
         }
         let mut stage_receipts: Vec<&'static str> = Vec::new();
@@ -1347,6 +1407,7 @@ fn resolve_with_proofs(
         policy,
         receipts,
         per_lane,
+        toolchain_refusal,
     }
 }
 
@@ -1358,8 +1419,30 @@ pub struct LaneStagePolicy {
 
 impl LaneStagePolicy {
     /// The policy for the route instances a lane store owns on `arch` /
-    /// `topology`, resolved stage by stage against [`LANE_ROW_TWIN_PROOFS`].
-    pub fn for_bound_routes(
+    /// `topology`, resolved stage by stage against [`LANE_ROW_TWIN_PROOFS`] for a load whose
+    /// hipcc objects have the identity `toolchain`: a stage whose rows were not qualified
+    /// under that toolchain runs per lane.
+    pub fn for_bound_routes_under(
+        arch: &str,
+        topology: LaneTopology,
+        profile: LaneProofProfile,
+        routes: &LaneStageRoutes,
+        toolchain: &rdna_compute::exactness_toolchain::ExactnessToolchain,
+    ) -> LanePolicyResolution {
+        resolve_with_proofs_under(
+            arch,
+            topology,
+            profile,
+            routes,
+            LANE_ROW_TWIN_PROOFS,
+            toolchain,
+        )
+    }
+
+    /// [`Self::for_bound_routes_under`] for a load on the release toolchain the rows are
+    /// seeded with (the table tests).
+    #[cfg(test)]
+    fn for_bound_routes(
         arch: &str,
         topology: LaneTopology,
         profile: LaneProofProfile,
@@ -1369,7 +1452,7 @@ impl LaneStagePolicy {
     }
 
     /// The G0-evidenced share table: every row-local stage shared. It is not
-    /// route-bound; [`Self::for_bound_routes`] resolves it per stage.
+    /// route-bound; [`Self::for_bound_routes_under`] resolves it per stage.
     pub fn production() -> Self {
         let mut shares = [StageShare::PerLane; 16];
         for (stage, share) in STAGE_SHARE {
@@ -7003,6 +7086,7 @@ mod tests {
             domain,
             receipt,
             profiles: LANE_ALL_PROFILES,
+            toolchains: LANE_RELEASE_TOOLCHAINS,
         };
         let proofs = [
             row(
@@ -7147,6 +7231,7 @@ mod tests {
             domain: &[LaneTopology::Single],
             receipt: "T-unclassified",
             profiles: LANE_ALL_PROFILES,
+            toolchains: LANE_RELEASE_TOOLCHAINS,
         }];
         let mut routes = LaneStageRoutes::default();
         routes[StageName::Head.index()] = vec![StageRoute::Unclassified];
@@ -7302,6 +7387,114 @@ mod tests {
         }
     }
 
+    /// A proof row is a proof only on the compilers its receipt ran under: another compiler
+    /// (or other flags, or an unknown one) sends the stage per lane with one named refusal; a
+    /// row listing the compiler keeps the stage shared, per row; a load on the release
+    /// toolchain is unchanged.
+    #[test]
+    fn proof_rows_hold_only_under_their_toolchains() {
+        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        const OTHER: &str =
+            "HIP version: 7.2-hiprtc-shim-rtc720 (AMD clang version 22.0.0git via comgr)";
+        const BOTH: &[&str] = &[HIP_7_16_26385, OTHER];
+        let row = |stage, receipt, toolchains| RowTwinProof {
+            arch: "gfx9996",
+            stage,
+            route: StageRoute::Any,
+            domain: &[LaneTopology::Single],
+            receipt,
+            profiles: LANE_ALL_PROFILES,
+            toolchains,
+        };
+        let proofs = [
+            row(StageName::Embed, "release-only", LANE_RELEASE_TOOLCHAINS),
+            row(StageName::Head, "both", BOTH),
+        ];
+        let mut routes = LaneStageRoutes::default();
+        routes[StageName::Embed.index()] = vec![StageRoute::Any];
+        routes[StageName::Head.index()] = vec![StageRoute::Any];
+        let resolve = |toolchain: &ExactnessToolchain| {
+            resolve_with_proofs_under(
+                "gfx9996",
+                LaneTopology::Single,
+                LaneProofProfile::FlashNext,
+                &routes,
+                &proofs,
+                toolchain,
+            )
+        };
+        let shared = |resolution: &LanePolicyResolution| {
+            [StageName::Embed, StageName::Head]
+                .into_iter()
+                .filter(|stage| resolution.policy.share(*stage) == StageShare::OnceAllRows)
+                .collect::<Vec<_>>()
+        };
+        // The release toolchain takes both rows; a local compiler and the installed pack alike.
+        for toolchain in [
+            ExactnessToolchain::local_compiler(HIP_7_16_26385, true),
+            ExactnessToolchain::installed_pack(HIP_7_16_26385, true),
+        ] {
+            let resolution = resolve(&toolchain);
+            assert_eq!(shared(&resolution), [StageName::Embed, StageName::Head]);
+            assert_eq!(resolution.toolchain_refusal, None);
+        }
+        // Another compiler keeps only the row that lists it, per row.
+        let other = resolve(&ExactnessToolchain::local_compiler(OTHER, true));
+        assert_eq!(shared(&other), [StageName::Head]);
+        assert_eq!(other.receipts, ["both"]);
+        let refusal = other.toolchain_refusal.as_deref().unwrap();
+        assert!(
+            refusal.contains(OTHER) && refusal.contains(HIP_7_16_26385),
+            "{refusal}"
+        );
+        assert!(reason_of(&other, StageName::Embed).contains("toolchain"));
+        // Changed flags and an unknown compiler share nothing.
+        for toolchain in [
+            ExactnessToolchain::local_compiler(HIP_7_16_26385, false),
+            ExactnessToolchain::unresolved(),
+        ] {
+            let resolution = resolve(&toolchain);
+            assert!(shared(&resolution).is_empty(), "{toolchain:?}");
+            assert!(resolution.toolchain_refusal.is_some(), "{toolchain:?}");
+        }
+    }
+
+    /// The shipped table under another compiler runs every row-local stage per lane on every
+    /// arch it carries rows for; under the release toolchain the same loads share their
+    /// proven stages.
+    #[test]
+    fn shipped_rows_go_per_lane_under_another_compiler() {
+        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        let other = ExactnessToolchain::local_compiler("HIP version: 7.2.0", true);
+        let release = ExactnessToolchain::local_compiler(HIP_7_16_26385, true);
+        for arch in ["gfx1151", "gfx1201", "gfx942"] {
+            for topology in ALL_TOPOLOGIES {
+                for profile in [LaneProofProfile::FlashNext, LaneProofProfile::Moe35b] {
+                    let routes = routes_from(LANE_ROW_TWIN_PROOFS, arch, topology);
+                    let under = |toolchain: &ExactnessToolchain| {
+                        LaneStagePolicy::for_bound_routes_under(
+                            arch, topology, profile, &routes, toolchain,
+                        )
+                    };
+                    let proven = under(&release);
+                    let refused = under(&other);
+                    assert_eq!(
+                        refused.policy,
+                        LaneStagePolicy::all_per_lane(),
+                        "{arch} {topology:?} {profile:?}"
+                    );
+                    assert!(refused.receipts.is_empty());
+                    // Only an arch/topology/profile with a proof row has a toolchain refusal.
+                    assert_eq!(
+                        refused.toolchain_refusal.is_some(),
+                        proven.policy != LaneStagePolicy::all_per_lane(),
+                        "{arch} {topology:?} {profile:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_new_arch_proof_row_enables_its_stage_without_code_changes() {
         let proofs = [RowTwinProof {
@@ -7311,6 +7504,7 @@ mod tests {
             domain: &[LaneTopology::Single],
             receipt: "T-head",
             profiles: LANE_ALL_PROFILES,
+            toolchains: LANE_RELEASE_TOOLCHAINS,
         }];
         let mut routes = LaneStageRoutes::default();
         routes[StageName::Head.index()] = vec![StageRoute::Projection(DType::BF16)];
@@ -7443,6 +7637,7 @@ mod tests {
             domain: SINGLE,
             receipt,
             profiles: LANE_ALL_PROFILES,
+            toolchains: LANE_RELEASE_TOOLCHAINS,
         };
         let proofs = [
             row(StageName::Embed, StageRoute::Any, "R1"),

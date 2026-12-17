@@ -11708,6 +11708,11 @@ pub enum Qwen4SampledRefusal {
     /// grouped multi-row verify logits differ from one-row decode, so sampled
     /// native MTP fails the AR law there.
     Moe35bUnqualified,
+    /// The 35B-A3B cell passed qualification, but under another device-code toolchain than
+    /// this load's hipcc objects come from (another compiler or compile flags): the same
+    /// refusal, named separately so the load line says why. Greedy windows return to the
+    /// grouped route.
+    Moe35bToolchain,
 }
 
 /// What a load admits for sampled (temperature > 0) native MTP: decided once,
@@ -11773,6 +11778,10 @@ impl Qwen4SampledMtp {
                 "qwen4 native MTP sampled: off for the 35B-A3B profile on this cell (sampled requests run AR; greedy MTP stays on)"
                     .to_string(),
             ),
+            Self::Refused(Qwen4SampledRefusal::Moe35bToolchain) => Some(
+                "qwen4 native MTP sampled: off for the 35B-A3B profile because this load's device-code toolchain is not the one its exactness cell was qualified under (sampled requests run AR; greedy MTP stays on and verifies grouped rows, not AR-identical)"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -11811,14 +11820,32 @@ pub fn qwen4_mtp_sampled_decision(
     }
 }
 
+/// `decision` with a plain 35B refusal renamed to its toolchain cause when the load's listed
+/// cell was refused for its device-code toolchain (`toolchain_refused`); every other
+/// decision, and a refusal with another cause, is unchanged.
+pub fn qwen4_mtp_sampled_decision_for_toolchain(
+    decision: Qwen4SampledMtp,
+    toolchain_refused: bool,
+) -> Qwen4SampledMtp {
+    match decision {
+        Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bUnqualified) if toolchain_refused => {
+            Qwen4SampledMtp::Refused(Qwen4SampledRefusal::Moe35bToolchain)
+        }
+        other => other,
+    }
+}
+
 impl Qwen4Bundle {
     /// The sampled-verification decision of this load ([`qwen4_mtp_sampled_decision`]).
     pub fn sampled_mtp_decision(&self) -> Qwen4SampledMtp {
-        qwen4_mtp_sampled_decision(
-            self.state_format().gdn,
-            &self.config.profile,
-            self.moe35b_verify_plan(),
-            self.moe35b_cell_qualified(),
+        qwen4_mtp_sampled_decision_for_toolchain(
+            qwen4_mtp_sampled_decision(
+                self.state_format().gdn,
+                &self.config.profile,
+                self.moe35b_verify_plan(),
+                self.moe35b_cell_qualified(),
+            ),
+            self.moe35b_cell_toolchain_refusal().is_some(),
         )
     }
 }
@@ -13846,6 +13873,61 @@ mod tests {
             recipe: VerifyRecipe::BatchedRows
         })
         .contains("row-exact verify, up to 6 rows"));
+    }
+
+    /// A listed 35B cell refused for its device-code toolchain takes the sampled AR guard,
+    /// names the toolchain in its load line, and returns greedy windows to the grouped route
+    /// (no exact tag, no row cap): the gfx1151 greedy flip needs the qualified cell. A
+    /// qualified or differently-refused load is unchanged.
+    #[test]
+    fn toolchain_refusal_returns_sampled_to_ar_and_greedy_to_grouped() {
+        use Qwen4SampledMtp::{AllowedExact, Refused};
+        use Qwen4SampledRefusal::{GdnQ8Ef, Moe35bToolchain, Moe35bUnqualified};
+        let profile = crate::Qwen4Profile::Moe35bA3b;
+        let plan = Moe35bVerifyPlan::GroupedExact { max_rows: 8 };
+        // The load-level decision of a cell refused for its toolchain: cell not taken.
+        let refused = qwen4_mtp_sampled_decision_for_toolchain(
+            qwen4_mtp_sampled_decision(crate::GdnStateFormat::F32, &profile, plan, false),
+            true,
+        );
+        assert_eq!(refused, Refused(Moe35bToolchain));
+        assert!(refused
+            .load_note()
+            .unwrap()
+            .contains("device-code toolchain"));
+        // Qualified: the exact decision stands, toolchain flag or not.
+        let exact = qwen4_mtp_sampled_decision(crate::GdnStateFormat::F32, &profile, plan, true);
+        assert_eq!(
+            exact,
+            AllowedExact {
+                max_rows: 8,
+                recipe: VerifyRecipe::Grouped
+            }
+        );
+        assert_eq!(
+            qwen4_mtp_sampled_decision_for_toolchain(exact, false),
+            exact
+        );
+        // An unlisted cell and q8_ef keep their own refusal.
+        let unlisted = qwen4_mtp_sampled_decision(crate::GdnStateFormat::Q8, &profile, plan, false);
+        assert_eq!(
+            qwen4_mtp_sampled_decision_for_toolchain(unlisted, false),
+            Refused(Moe35bUnqualified)
+        );
+        let q8ef = qwen4_mtp_sampled_decision(crate::GdnStateFormat::Q8Ef, &profile, plan, true);
+        assert_eq!(
+            qwen4_mtp_sampled_decision_for_toolchain(q8ef, true),
+            Refused(GdnQ8Ef)
+        );
+        // Sampled runs AR; greedy stays native but plain grouped: neither the exact tag nor the
+        // 8-row cap of the flip applies.
+        let speculator = build_for(refused);
+        assert!(speculator.requires_greedy());
+        assert!(!speculator.supports_temp_verify());
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None).with_sampled_decision(refused);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        assert_eq!(drafter.native_intent(), Qwen4TargetIntent::Ordinary);
+        assert_eq!(drafter.rows_cap(), usize::MAX);
     }
 
     fn sampled_cfg(temp: f32) -> SpecRequestConfig {

@@ -1145,6 +1145,12 @@ impl FeatureFlags {
         &FLAGS
     }
 
+    /// The hipcc extra flags of `arch` with nothing overridden: the flags a release pack is
+    /// built with and exactness claims are qualified under.
+    pub fn default_hipcc_extra_flags(arch: &str) -> String {
+        Self::from_lookup(arch, |_| Err(())).hipcc_extra_flags
+    }
+
     fn from_lookup(arch: &str, value: impl Fn(&str) -> std::result::Result<String, ()>) -> Self {
         Self::from_lookup_on_host(arch, cfg!(windows), value)
     }

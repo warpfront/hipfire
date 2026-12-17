@@ -2457,6 +2457,16 @@ impl Gpu {
         }
     }
 
+    /// The identity of the hipcc objects this device runs, for exactness claims
+    /// ([`crate::exactness_toolchain`]): the device compiler or installed kernel pack that
+    /// builds them, and whether the compile flags are this arch's default.
+    // bind_thread: skip — reads the compiler probe taken at construction; no HIP call.
+    pub fn exactness_toolchain(&self) -> crate::exactness_toolchain::ExactnessToolchain {
+        let default_flags = self.compiler.extra_flags
+            == crate::feature_flags::FeatureFlags::default_hipcc_extra_flags(&self.arch);
+        self.compiler.exactness_toolchain(default_flags)
+    }
+
     /// Whether this device is a unified-memory APU whose device allocations
     /// come from GTT (host RAM through TTM) rather than a carve-out: the device
     /// pool is larger than the carve-out ([`crate::uma_memory::gtt_backed`]).

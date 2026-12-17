@@ -947,6 +947,17 @@ fn stage_policy_log(
     )
 }
 
+/// The one load line a lane store prints when proof rows were refused for its device-code
+/// toolchain: why, what it costs, and how a row gets qualified for another compiler.
+fn lane_toolchain_log(reason: &str) -> String {
+    format!(
+        "  qwen4 lanes: the shared lane stages run per lane because their row-twin proofs do not cover this device-code toolchain: {reason}. \
+         Per-lane stages are exact by construction, so this costs throughput only. A compiler is qualified by running the lane oracle \
+         (fn_lane_oracle --g0 --controls) under it and listing its `hipcc --version` first line in the `toolchains` of the proof rows its \
+         receipt covers (LANE_ROW_TWIN_PROOFS in gpu_forward_lanes.rs)"
+    )
+}
+
 /// What a staged lane store reports (load ack, oracle receipts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneStoreReceipt {
@@ -2531,17 +2542,21 @@ impl Qwen4LaneStore {
                                 bundle.config.profile.id()
                             )
                         })?;
-                let resolution = LaneStagePolicy::for_bound_routes(
+                let resolution = LaneStagePolicy::for_bound_routes_under(
                     &gpu.arch,
                     facts.topology,
                     proof_profile,
                     &routes,
+                    &gpu.exactness_toolchain(),
                 );
                 let evidence = resolution.receipts.join(",");
                 eprintln!(
                     "{}",
                     stage_policy_log(&resolution.policy, &evidence, &resolution.per_lane)
                 );
+                if let Some(reason) = &resolution.toolchain_refusal {
+                    eprintln!("{}", lane_toolchain_log(reason));
+                }
                 (resolution.policy, evidence)
             }
         };
@@ -5093,6 +5108,18 @@ mod tests {
                 policy.describe()
             )
         );
+    }
+
+    #[test]
+    fn the_lane_toolchain_log_names_why_and_how_a_row_is_qualified() {
+        let line = lane_toolchain_log("the hipcc kernels come from X, not Y");
+        assert!(
+            line.contains("the hipcc kernels come from X, not Y"),
+            "{line}"
+        );
+        assert!(line.contains("run per lane"), "{line}");
+        assert!(line.contains("LANE_ROW_TWIN_PROOFS"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 }
 

@@ -163,6 +163,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The recorded toolchain of one pack index (`<module>.index.json`), `None` for bytes that
+/// are not an index or record no toolchain.
+fn index_toolchain_id(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<PackIndex>(bytes)
+        .ok()
+        .map(|index| index.toolchain_id)
+        .filter(|id| !id.is_empty())
+}
+
+/// The toolchain an installed pack directory was built by: the first index's record. A pack
+/// is uniform by construction (`kernel_pack::verify_dir` rejects a mixed one at install).
+fn pack_toolchain_id(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".index.json"))
+        })
+        .find_map(|path| index_toolchain_id(&std::fs::read(path).ok()?))
+}
+
 fn valid_identifier(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -1255,6 +1279,37 @@ impl KernelCompiler {
         &self.toolchain_id
     }
 
+    /// The identity of the hipcc objects this compiler hands out, for exactness claims
+    /// ([`crate::exactness_toolchain`]). `default_flags`: `extra_flags` are the arch default.
+    /// With a device compiler every hipcc object is built by it (an installed pack object
+    /// is used only when its index records that same compiler, so a mismatching pack is
+    /// rebuilt); without one the installed pack loads verbatim and its recorded toolchain
+    /// is the identity. Windows loads the Linux-built pack even beside a local compiler, so
+    /// there the pack wins. A load that names neither is unresolved.
+    pub fn exactness_toolchain(
+        &self,
+        default_flags: bool,
+    ) -> crate::exactness_toolchain::ExactnessToolchain {
+        use crate::exactness_toolchain::ExactnessToolchain;
+        let pack = || {
+            self.cold_dir
+                .as_deref()
+                .and_then(pack_toolchain_id)
+                .map(|id| ExactnessToolchain::installed_pack(id, default_flags))
+        };
+        let local = || {
+            (self.has_hipcc && !self.toolchain_id.is_empty()).then(|| {
+                ExactnessToolchain::local_compiler(self.toolchain_id.clone(), default_flags)
+            })
+        };
+        let found = if cfg!(windows) {
+            pack().or_else(local)
+        } else {
+            local().or_else(pack)
+        };
+        found.unwrap_or_else(ExactnessToolchain::unresolved)
+    }
+
     /// The installed kernel pack (`kernels/compiled/<arch>`) this compiler
     /// loads packaged objects from; `None` when no pack was found. Read-only:
     /// the loaded objects are validated copies of this directory's files.
@@ -2278,6 +2333,79 @@ mod tests {
             rocm_env_root: None,
             sched_profile_override: None,
         }
+    }
+
+    fn index_json(toolchain: &str) -> String {
+        serde_json::json!({
+            "version": PACK_INDEX_VERSION, "module": "m", "symbols": ["m"], "arch": "gfx1151",
+            "source_sha256": "", "flags": [], "scheduler_profile": "default",
+            "cache_abi": KERNEL_CACHE_ABI, "packaging_key": "", "object_sha256": "",
+            "toolchain_id": toolchain, "toolchain_sha256": "",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn exactness_identity_follows_the_compiler_then_the_installed_pack() {
+        use crate::exactness_toolchain::{ExactnessToolchain, HIP_7_16_26385};
+        let none = test_compiler("", "");
+        assert_eq!(
+            none.exactness_toolchain(true),
+            ExactnessToolchain::unresolved()
+        );
+
+        let mut local = test_compiler("", HIP_7_16_26385);
+        local.has_hipcc = true;
+        assert_eq!(
+            local.exactness_toolchain(true),
+            ExactnessToolchain::local_compiler(HIP_7_16_26385, true)
+        );
+        assert_eq!(
+            local.exactness_toolchain(false),
+            ExactnessToolchain::local_compiler(HIP_7_16_26385, false)
+        );
+
+        // No compiler: the pack index names the identity.
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-exactness-identity-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.index.json"), index_json(HIP_7_16_26385)).unwrap();
+        let mut packed = test_compiler("", "");
+        packed.cold_dir = Some(dir.clone());
+        assert_eq!(
+            packed.exactness_toolchain(true),
+            ExactnessToolchain::installed_pack(HIP_7_16_26385, true)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(index_toolchain_id(b"not json"), None);
+        assert_eq!(index_toolchain_id(index_json("").as_bytes()), None);
+    }
+
+    /// The compiler identity keys hipcc objects only: a builder-authored (PeaceMaker) image
+    /// is keyed with an empty toolchain whatever compiler resolves, so a toolchain mismatch
+    /// never reaches PM objects.
+    #[test]
+    fn compiler_identity_keys_hipcc_objects_and_never_native_images() {
+        let release = test_compiler("", "HIP version: 7.16.26385-0000000");
+        let other = test_compiler("", "HIP version: 7.2-hiprtc-shim-rtc720");
+        assert_ne!(release.cache_hash("m", "src"), other.cache_hash("m", "src"));
+        let native = KernelCompiler::custom_isa_hash_for("src", "gfx1151", "v1", "", "asm");
+        let keyed_without_toolchain = KernelCompiler::hash_parts(
+            "src",
+            "gfx1151",
+            "",
+            &[],
+            "",
+            SchedulerProfile::Default,
+            "custom-isa",
+            "v1",
+            "",
+            "asm",
+        );
+        assert_eq!(native, keyed_without_toolchain);
     }
 
     /// Install `text` at `path` as an executable script, without this process

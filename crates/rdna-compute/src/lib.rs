@@ -30,6 +30,7 @@ pub mod e8p_moe_decode;
 pub mod embedding;
 pub mod emu;
 pub mod emu_validate;
+pub mod exactness_toolchain;
 pub mod expert_capabilities;
 pub mod fa_prefill_pm;
 pub mod fa_qprep_pm;

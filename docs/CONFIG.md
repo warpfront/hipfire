@@ -795,6 +795,22 @@ its break-even by more than 1.28 standard deviations (checked at 3, 8, 16, 32,
 share), then re-enters with a fresh epoch. Every window, AR or native, samples
 the exact target, so the output law is unchanged.
 
+**Exactness cells apply only under the compiler they were qualified on.** hipfire builds its
+hipcc kernels with the machine's own ROCm toolchain (or loads the release kernel pack, built
+with HIP 7.16 / clang 24), and another compiler schedules the same source differently: under
+ROCm 7.2.0's compiler the shipped row-exact verify gate fails every multi-row window that
+passes under HIP 7.16. A qualified 35B-A3B cell therefore records the `hipcc --version` first
+lines its gate receipts ran under (`MOE35B_QUALIFIED_CELLS` in
+`crates/hipfire-arch-qwen4/src/gpu_forward.rs`; today
+`HIP version: 7.16.26385-0000000`, ROCm 10.1.0), and a load takes the cell only when its
+hipcc objects come from such a compiler (the local `hipcc`, or the installed kernel pack
+when no compiler resolves) with the arch's default `HIPFIRE_HIPCC_EXTRA_FLAGS`. Otherwise the
+load logs `qwen4 35B row-exact verify cell refused (device-code toolchain): ...`, sampled
+requests run AR, and greedy native MTP verifies the grouped rows on every arch (not
+AR-identical on gfx1151 either). PeaceMaker `.hxaco` images are assembled by hipfire and carry
+no compiler identity. Qualifying another compiler means running its own full gates (G1,
+greedy identity, the sampled law) and adding its line to the cell.
+
 **Greedy native MTP on the 35B-A3B profile is AR-identical on gfx1151 and not on
 gfx1201.** On gfx1151 a greedy window verifies exactly as a sampled one does (the
 grouped few-row MoE with the seed-matched split gate/up, at most N rows per
