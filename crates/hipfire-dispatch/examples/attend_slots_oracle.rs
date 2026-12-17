@@ -290,6 +290,22 @@ fn diff(got: &[f32], want: &[f32]) -> (f32, i64, bool) {
         })
 }
 
+fn q8_slot_error(slots: &[f32], cpu: &[f32]) -> R<f32> {
+    let (abs, _, finite) = diff(slots, cpu);
+    if !finite {
+        return Err("non-finite Q8 slot output or CPU reference".into());
+    }
+    Ok(abs)
+}
+
+#[test]
+fn q8_rejects_nonfinite_cpu_reference_even_when_other_elements_match() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(q8_slot_error(&[1., 2.], &[1., bad]).is_err());
+    }
+    assert_eq!(q8_slot_error(&[1., 2.], &[1., 2.25]), Ok(0.25));
+}
+
 /// Exact output equality is a bitwise claim, including signed zero and NaNs.
 fn bits_equal(got: &[f32], want: &[f32]) -> bool {
     got.len() == want.len()
@@ -779,7 +795,7 @@ fn run_case(gpu: &mut Gpu, ctx: &DispatchCtx, sc: &Scratch, c: &Case) -> R<bool>
             )
         });
         if let Some(cpu) = &cpu {
-            cpu_slot = cpu_slot.max(diff(&want_out, cpu).0);
+            cpu_slot = cpu_slot.max(q8_slot_error(&want_out, cpu)?);
         }
         let lpos: Vec<usize> = idx.iter().map(|&r| rows[r].1).collect();
         debug_assert_eq!(lpos, (h..h + kn).collect::<Vec<_>>());
