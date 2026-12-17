@@ -320,6 +320,16 @@ pub(super) fn check_mesh_capture(
         .alloc_tensor(&[reference.rows * reference.dim], DType::F32)
         .map_err(|error| error.to_string())?;
     fill_f32(&gpus.devices[0], &post_norm, VERIFY_HIDDEN_SENTINEL)?;
+    if let Some(qkv) = tapes[0].qkv_bufs.first() {
+        assert!(ranks
+            .iter()
+            .all(|rank| rank.position() == epoch.start_position));
+        let result = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, qkv, &tapes);
+        assert!(matches!(result, Err(error) if error.contains("post_norm overlaps")));
+        assert!(ranks
+            .iter()
+            .all(|rank| rank.position() == epoch.start_position));
+    }
     if gpus.devices[0].device_id != gpus.devices[1].device_id {
         tapes.swap(0, 1);
         let result = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &post_norm, &tapes);
@@ -328,6 +338,9 @@ pub(super) fn check_mesh_capture(
     }
     let ticket = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &post_norm, &tapes)?;
     gpus.drain_mesh_epoch(ticket)?;
+    assert!(ranks
+        .iter()
+        .all(|rank| rank.position() == epoch.start_position + rows));
 
     let actual = read_f32(&gpus.devices[0], &post_norm)?;
     assert_bits_equal(&reference.hidden, &actual, "TP verify post-norm rows");

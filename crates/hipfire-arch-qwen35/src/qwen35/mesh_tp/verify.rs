@@ -56,6 +56,7 @@ impl Qwen35TpProgram {
     /// post-norm row to `post_norm` on rank 0. A nonempty `tapes` slice supplies
     /// one rank-local GDN tape per rank, in device order. The caller owns all
     /// capture storage. Drain the ticket before you reuse or free that storage.
+    /// Keep `post_norm` disjoint from all tape buffers, including unused capacity.
     ///
     /// The epoch commits all tentative rows to KV, DeltaNet and the rank
     /// positions. It does not update logits. There is no partial rewind.
@@ -79,6 +80,8 @@ impl Qwen35TpProgram {
             return Err("Qwen3.5 TP verify needs one device per rank".into());
         }
         require_local(&gpus.devices[0], post_norm)?;
+        let start = post_norm.buf.as_ptr() as usize;
+        let end = start.saturating_add(post_norm.buf.size());
         for (gpu, tape) in gpus.devices.iter().zip(tapes) {
             for buffer in tape
                 .qkv_bufs
@@ -87,6 +90,11 @@ impl Qwen35TpProgram {
                 .chain(&tape.beta_bufs)
             {
                 require_local(gpu, buffer)?;
+                // The final RMS norm must not overwrite an earlier layer's capture.
+                let tape_start = buffer.buf.as_ptr() as usize;
+                if tape_start < end && start < tape_start.saturating_add(buffer.buf.size()) {
+                    return Err("Qwen3.5 TP verify post_norm overlaps a GDN tape buffer".into());
+                }
             }
         }
         let mut bindings = Qwen35TpBindings::new(self, ranks, plan);
