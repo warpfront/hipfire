@@ -1143,9 +1143,13 @@ experts (HIPF-1441). The other stages keep their existing share policy.
 Leave `HIPFIRE_FN_LANE_POLICY` unset to use the proofs. An explicit `production`
 override bypasses them and can restore the incorrect shared MoE even in `greedy`.
 
-The 35B supports native MTP lanes on gfx1151. The AR exactness result does not
-establish parity for MTP verify windows. With Q8 GDN state, a 2048-token prompt
-can still diverge from the singleton at prefill, independent of the share policy.
+On gfx1151, 35B native MTP lanes with F32 or Q8 GDN matched the committed
+tokens and checked state of a singleton replaying the same window routes
+and draft depths. This did not test independent scheduling. Some streams
+differed from plain AR, even with one F32 lane. `serve.batch_exact=greedy`
+still requires singleton tokens within the same mode. With Q8 GDN state,
+a 2048-token prompt can still diverge from the singleton at prefill,
+independent of the share policy.
 
 - **Enable:** `serve.vmm_batch = true` (`HIPFIRE_SERVE_VMM_BATCH=1`) **and**
   `serve.continuous_batch_size >= 2` (`HIPFIRE_CONTINUOUS_BATCH_SIZE`); the
@@ -1190,14 +1194,14 @@ can still diverge from the singleton at prefill, independent of the share policy
   their own agreement (`HIPFIRE_QWEN4_EP_LANE_AR_FLOOR=1` restores it, see
   [env-vars.md](env-vars.md)): it retired single lanes of a code C8 burst that
   were emitting three tokens per step, leaving one stream to finish alone.
-- **Exact per lane:** every MTP lane window is byte-identical to the one
-  singleton window it takes (a batched window at the lane's draft depth, or
-  the singleton's AR step), on the lane's own states. Stateful stages (PLE
+- **Exact per lane:** the reference for each MTP window is the singleton
+  window at the same draft depth, or the singleton's AR step on the lane's
+  own state. Stateful stages (PLE
   conv, GDN core, QSA core) run per lane on the lane's own state; a row-local
   stage runs once over all lanes' rows only where the G0 byte-identity oracle
   admitted it, otherwise per lane.
-  On gfx1151 G0 admitted every row-local stage (embedding, HC read/write, the
-  GDN/QSA projections, the MoE, final HC read, head, argmax). On gfx942
+  On gfx1151, Flash-Next can share the MoE under its G0 proof. The 35B
+  cannot. On gfx942
   (MI300X, the single-card stock-FP8 artifact, AR lanes: that artifact has no
   MTP head) G0 passed the combined policy (every row-local stage plus the PLE
   projection once over all rows, bound to the BF16 trunk and the resident FP8

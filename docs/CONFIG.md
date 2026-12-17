@@ -795,15 +795,15 @@ its break-even by more than 1.28 standard deviations (checked at 3, 8, 16, 32,
 share), then re-enters with a fresh epoch. Every window, AR or native, samples
 the exact target, so the output law is unchanged.
 
-**Greedy native MTP on the 35B-A3B profile is AR-identical on gfx1151 and not on
-gfx1201.** On gfx1151 a greedy window verifies exactly as a sampled one does (the
-grouped few-row MoE with the seed-matched split gate/up, at most N rows per
-window), so its tokens equal `--spec off` greedy output and the KV and GDN state
-a greedy MTP turn leaves are AR's. On gfx1201 greedy windows keep the grouped MoE
-for their verify rows, so the tokens can differ from `--spec off` greedy output;
-a session's KV and GDN state after a greedy MTP turn there carry those
-grouped-verify bits, and a later sampled turn on that session is exact given that
-state, not given the text AR would have produced.
+**Greedy native MTP on the 35B-A3B profile can differ from `--spec off` on
+gfx1151 and gfx1201.** Do not assume identical tokens, KV or GDN state across
+these modes. On gfx1151 with F32 or Q8 GDN, lanes matched singleton replay
+of the same window routes and draft depths, but some token streams differed
+from plain AR. Replay does not test independent scheduling. On gfx1201 greedy
+windows use grouped MoE verification. A later sampled turn is exact given the
+session's actual state, not the state AR would have produced.
+`serve.batch_exact=greedy` still requires singleton tokens within the same mode.
+
 Flash-Next keeps sampled native MTP on `q8` and `fp32`.
 Under `q8_ef` (Flash-Next only), temperature > 0 requests also run AR until
 the sampled-MTP law is verified on a GPU, and the load logs `qwen4 native MTP
