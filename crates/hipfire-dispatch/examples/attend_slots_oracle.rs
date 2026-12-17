@@ -299,9 +299,10 @@ fn q8_slot_error(slots: &[f32], cpu: &[f32]) -> R<f32> {
 }
 
 #[test]
-fn q8_rejects_nonfinite_cpu_reference_even_when_other_elements_match() {
+fn q8_rejects_nonfinite_slot_or_cpu_values_even_when_other_elements_match() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(q8_slot_error(&[1., 2.], &[1., bad]).is_err());
+        assert!(q8_slot_error(&[1., bad], &[1., 2.]).is_err());
     }
     assert_eq!(q8_slot_error(&[1., 2.], &[1., 2.25]), Ok(0.25));
 }
