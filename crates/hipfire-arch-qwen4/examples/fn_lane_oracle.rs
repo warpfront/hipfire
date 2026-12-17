@@ -2537,6 +2537,22 @@ fn drive_spec(
             }
         };
         run.steps_run += 1;
+        // A lane whose prompt completes in this step is at the prompt-end fence: fold its GDN
+        // streams (a no-op once the engine sealed them) so the prefill-state checkpoint reads the
+        // same logical state as the sealed singleton on either engine.
+        for rr in plan
+            .requests
+            .iter()
+            .filter(|rr| rr.kind == RequestStepKind::Prefill)
+        {
+            let completes = run
+                .lanes
+                .iter()
+                .any(|l| l.epoch == rr.epoch && l.prefilled + rr.rows.len == l.prompt_len);
+            if completes {
+                w.bundle.lab_seal_lane_gdn_streams(&mut w.gpu, &rr.epoch)?;
+            }
+        }
         absorb_spec(w, run, &plan, &res, &drafts, ckpt_windows, dir)?;
     }
     if run.diff.bad == 0 && run.error.is_none() {
@@ -2630,7 +2646,6 @@ impl App {
     fn replay_lane(&mut self, diff: &mut Diff, l: &SpecLane, k: usize) -> R<usize> {
         let prompt = self.prompts[l.req].clone();
         let max_seq = self.max_seq;
-        let joint = self.joint;
         let World { gpu, bundle, .. } = &mut self.w;
         bundle.reset(gpu).map_err(e)?;
         let mut drafter = Qwen4MtpDrafter::new(k, max_seq, None);
@@ -2647,12 +2662,11 @@ impl App {
                 .ok_or_else(|| format!("req {req}: the lane never produced its first token"))?;
             diff.ids(&format!("req {req} prompt pick"), seed, lane_first);
             if let Some(c) = l.ckpts.iter().find(|c| c.step == 0) {
-                // A joint lane's wave leaves its GDN streams sealed; the singleton's prompt end
-                // leaves them open until its first verify seals them, before anything reads the
-                // live slot. Seal here, at that fence, so both sides compare the sealed bytes.
-                if joint {
-                    bundle.seal_gdn_streams(gpu).map_err(e)?;
-                }
+                // A lane seals its GDN streams when its prompt completes (the singleton's
+                // terminal fence); the resident singleton's `mtp_prefill` leaves them open until
+                // its first verify seals them, before anything reads the live slot. Seal here, at
+                // that fence, so both sides compare the sealed bytes whatever the lane route.
+                bundle.seal_gdn_streams(gpu).map_err(e)?;
                 let live = singleton_items(gpu, bundle, &drafter)?;
                 compare_live(diff, &format!("req {req} prefill"), c, &live, false)?;
                 compared += 1;

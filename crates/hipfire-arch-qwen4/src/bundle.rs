@@ -6830,6 +6830,27 @@ impl Qwen4Bundle {
         crate::lane_exec::prefill_joint(self, gpu, prompts)
     }
 
+    /// Lab: seal the GDN streams of the lane `epoch` ([`Self::seal_state_gdn_streams`]): the
+    /// prompt-end fence an oracle applies to a lane that has not sealed itself, so a state
+    /// checkpoint reads the folded live slot on either engine. A no-op on a sealed or
+    /// carry-less lane.
+    #[cfg(feature = "lab")]
+    pub fn lab_seal_lane_gdn_streams(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+    ) -> Result<(), String> {
+        self.with_lanes(|store, bundle| {
+            let lane = store
+                .lane_mut(epoch)
+                .ok_or_else(|| format!("seal lane streams: unknown or stale epoch {epoch:?}"))?;
+            bundle
+                .seal_state_gdn_streams(gpu, &mut lane.state)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
+    }
+
     /// One prefill wave: every lane's rows forwarded together
     /// ([`crate::gpu_forward_lanes`] module docs). Each lane state's QSA
     /// arenas are mapped through its end position first; the wave then runs
