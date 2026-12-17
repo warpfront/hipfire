@@ -1137,10 +1137,9 @@ byte-identical to the same request run alone: the tile leaves a GDN recurrent
 state that differs from the singleton prefill's, so its text can diverge from
 the singleton's after some tokens (greedy included). EP2 lanes are unchanged.
 
-Qwen4-35B-A3B on gfx1151 lanes share the MoE stage once over all rows (`moe=once`)
-only on the 35B's own proof row: a single-device load whose experts are resident
-packed and whose router and shared expert bind BF16 / Q8G256. Any other 35B
-expert binding, or a PP / EP topology, runs the MoE per lane (`moe=lane`; #1360).
+Qwen4-35B-A3B lanes on gfx1151 run the MoE stage per lane (`moe=lane`).
+The shared MoE changed the logits on a two-row decode with resident packed
+experts (HIPF-1441). The other stages keep their existing share policy.
 The 35B's native-MTP lanes run on gfx1151: with the seed-matched few-row gate/up,
 a lane's verify window commits the AR singleton's ids. On the Q8 GDN state a
 lane whose prompt is 2048 tokens long still diverges from the singleton at

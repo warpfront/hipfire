@@ -295,8 +295,7 @@ pub const LANE_MAX_ROWS: usize = 8;
 /// and argmax — produced the per-lane bytes once over all rows; the stateful
 /// cores stay per lane. S0's chunk-vs-singles mismatch therefore lives in the
 /// multi-row GDN/QSA cores of consecutive positions, which a lane never runs.
-/// That MoE receipt is Flash-Next's; the 35B's MoE share rests on its own
-/// route-bound row ([`GFX1151_MOE35B_LANE_RECEIPT`]).
+/// The MoE receipt covers Flash-Next only. The 35B shared MoE failed G0 (HIPF-1441).
 pub const STAGE_SHARE: [(StageName, StageShare); 16] = [
     (StageName::Embed, StageShare::OnceAllRows),
     (StageName::PleRows, StageShare::OnceAllRows),
@@ -421,18 +420,6 @@ pub const GFX1201_PLE_PROJECT_RECEIPT: &str =
 pub const GFX1151_PLE_PROJECT_RECEIPT: &str =
     "HIPF-699 fn_lane_oracle runs/ple 2026-12-05 gfx1151 flash-next mq4-xts bf16 ple key/value lanes2-8";
 
-/// Byte-oracle receipt behind the gfx1151 Qwen4-35B-A3B MoE row-twin proof
-/// ([`MOE35B_PACKED_ROUTE`], single-device domain): with the few-row MoE gate/up on the
-/// seed-matched split kernel, `fn_lane_oracle --policy bound --g0 --controls` on the 35B
-/// mq4-xts fixture probed `moe=once` identical to the per-lane arm, and the bound policy
-/// (`moe=once`) passed every lane's logits, ids and state bytes against the singleton at 1..8
-/// lanes: contexts 64/512/2048 on the F32 GDN state, 64/512 on the Q8 GDN state (a 2048-token
-/// Q8 prompt diverges at prefill with every stage per lane too, so that case is not a share
-/// effect). Native-MTP lanes (k=3, cycle / floor / batched routes, 24 windows) at 1/2/4 lanes
-/// committed the singleton's ids on both states.
-pub const GFX1151_MOE35B_LANE_RECEIPT: &str =
-    "L1 fn_lane_oracle a+c 2026-12-16 gfx1151 qwen4-35b-a3b mq4-xts moe=once q8+f32 gdn lanes1-8";
-
 /// G0 oracle receipt behind the gfx942 single-device stock-FP8 row-twin proofs
 /// (`fn_lane_oracle --g0 --controls`, one MI300X, `qwen3.8-flash-next.stock-fp8.hfq`
 /// sha256 `650e7f43…`, contexts 512/2048, 64 steps): the combined production
@@ -461,9 +448,7 @@ pub enum LaneTopology {
 }
 
 /// The 35B lane recipe is evidenced on this arch only (HIPF-924 G0 and lane
-/// gate on gfx1151); other archs have no receipt yet. The 35B shares its
-/// sealed MoE only on its own single-device packed row
-/// ([`GFX1151_MOE35B_LANE_RECEIPT`]); Flash-Next's `Any` row does not cover it (#1360).
+/// gate on gfx1151); other archs have no receipt yet.
 const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 
 /// Profile admission of [`crate::lane::Qwen4LaneStore::new`]. The store is
@@ -473,7 +458,7 @@ const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
 /// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
 ///   single-card, PP and EP) on every arch.
 /// - Qwen4-35B-A3B runs single-card AR, native-MTP and external-verify (DFlash2)
-///   lanes on gfx1151 only, the MoE shared on its own proof row ([`LaneProofProfile`]);
+///   lanes on gfx1151 only, with the MoE per lane ([`LaneProofProfile`]);
 ///   other archs and PP / EP topologies are refused with a stated reason until
 ///   evidenced.
 /// - Synthetic profiles never run lanes.
@@ -614,21 +599,6 @@ impl LaneProofProfile {
 const LANE_ALL_PROFILES: &[LaneProofProfile] =
     &[LaneProofProfile::FlashNext, LaneProofProfile::Moe35b];
 const LANE_FLASH_NEXT_ONLY: &[LaneProofProfile] = &[LaneProofProfile::FlashNext];
-const LANE_MOE35B_ONLY: &[LaneProofProfile] = &[LaneProofProfile::Moe35b];
-
-/// The MoE route a Qwen4-35B-A3B mq4-xts layer binds on one device: resident packed experts,
-/// BF16 router, Q8G256 shared-expert gate / up / down, BF16 shared-expert gate scalar.
-const MOE35B_PACKED_ROUTE: StageRoute = StageRoute::Moe {
-    experts: LaneExpertRoute::ResidentPacked,
-    dense: [
-        DType::BF16,
-        DType::Q8G256,
-        DType::Q8G256,
-        DType::Q8G256,
-        DType::BF16,
-    ],
-    decode_admitted: true,
-};
 
 const fn proof(
     arch: &'static str,
@@ -741,14 +711,6 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         StageRoute::Any,
         LANE_ALL_TOPOLOGIES,
         GFX1151_LANE_RECEIPT,
-    ),
-    proof_for(
-        LANE_MOE35B_ONLY,
-        "gfx1151",
-        StageName::Moe,
-        MOE35B_PACKED_ROUTE,
-        LANE_SINGLE_ONLY,
-        GFX1151_MOE35B_LANE_RECEIPT,
     ),
     proof(
         "gfx1151",
@@ -5714,17 +5676,11 @@ mod tests {
             })
     }
 
-    /// The gfx1151 MoE stage carries one row per profile: Flash-Next's `Any` row (#1360: the
-    /// 35B classifies as the same packed expert class, so that receipt is narrowed by profile,
-    /// not route) and the 35B's own packed single-device row. Every other row evidences both
-    /// profiles.
+    /// The two profiles can both bind ResidentPacked. Only Flash-Next has a valid MoE proof.
     #[test]
-    fn gfx1151_moe_rows_are_per_profile() {
+    fn gfx1151_moe_row_is_flash_next_only() {
         for proof in LANE_ROW_TWIN_PROOFS {
             let expected: &[LaneProofProfile] = match (proof.arch, proof.stage) {
-                ("gfx1151", StageName::Moe) if proof.receipt == GFX1151_MOE35B_LANE_RECEIPT => {
-                    &[LaneProofProfile::Moe35b]
-                }
                 ("gfx1151", StageName::Moe) => &[LaneProofProfile::FlashNext],
                 _ => &[LaneProofProfile::FlashNext, LaneProofProfile::Moe35b],
             };
@@ -5739,8 +5695,19 @@ mod tests {
     }
 
     #[test]
-    fn gfx1151_35b_shares_its_moe_only_on_the_packed_single_device_route() {
-        let packed = MOE35B_PACKED_ROUTE;
+    fn gfx1151_35b_keeps_moe_per_lane_for_packed_experts() {
+        // HIPF-1441: this binding passed the old proof but changed the first two-row logits.
+        let packed = StageRoute::Moe {
+            experts: LaneExpertRoute::ResidentPacked,
+            dense: [
+                DType::BF16,
+                DType::Q8G256,
+                DType::Q8G256,
+                DType::Q8G256,
+                DType::BF16,
+            ],
+            decode_admitted: true,
+        };
         let mut with_packed = LaneStageRoutes::default();
         with_packed[StageName::Moe.index()] = vec![packed; 2];
         let mut with_mapped = with_packed.clone();
@@ -5772,29 +5739,18 @@ mod tests {
                     &routes,
                 );
                 let moe_routes = &routes[StageName::Moe.index()];
-                let shared = topology == LaneTopology::Single
-                    && moe_routes.iter().all(|route| *route == packed);
-                let share = if shared {
-                    StageShare::OnceAllRows
-                } else {
-                    StageShare::PerLane
-                };
                 assert_eq!(flash.policy.share(StageName::Moe), StageShare::OnceAllRows);
                 assert_eq!(
                     moe35.policy,
-                    flash.policy.with(StageName::Moe, share).unwrap(),
+                    flash
+                        .policy
+                        .with(StageName::Moe, StageShare::PerLane)
+                        .unwrap(),
                     "{topology:?} {moe_routes:?}"
                 );
                 assert!(!fallback_stages(&flash).contains(&StageName::Moe));
-                assert_eq!(
-                    fallback_stages(&moe35).contains(&StageName::Moe),
-                    !shared,
-                    "{topology:?} {moe_routes:?}"
-                );
-                if !shared {
-                    let reason = reason_of(&moe35, StageName::Moe);
-                    assert!(reason.contains("moe"), "{reason}");
-                }
+                let reason = reason_of(&moe35, StageName::Moe);
+                assert!(reason.contains("moe"), "{reason}");
                 assert_stateful_reasons(&moe35);
             }
         }
@@ -5805,8 +5761,7 @@ mod tests {
         let shared = shared_stages();
         assert_eq!(shared.len(), 13);
         // gfx1151: one all-topology row per shared stage but `ple_project`, plus one
-        // single-device `ple_project` row (its own receipt) and the 35B's single-device
-        // packed MoE row. gfx1201: one PP row
+        // single-device `ple_project` row (its own receipt). gfx1201: one PP row
         // and one EP row per shared stage, plus the second PP MoE row (the
         // mq3 slab class), the two EP Q8F16 QSA overlay rows (qsa_in x4,
         // qsa_out) and the three EP Q8F16 trunk rows (gdn_in x4, gdn_out,
@@ -5815,7 +5770,7 @@ mod tests {
         // single card: one row per shared stage but the MoE and `ple_project`.
         assert_eq!(
             LANE_ROW_TWIN_PROOFS.len(),
-            shared.len() + 1 + 2 * shared.len() + 1 + 2 + 3 + 2 + shared.len() + (shared.len() - 2)
+            shared.len() + 2 * shared.len() + 1 + 2 + 3 + 2 + shared.len() + (shared.len() - 2)
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
             for stage in StageName::ALL {
@@ -5841,20 +5796,13 @@ mod tests {
                         ("gfx942", LaneTopology::Single) => shared.contains(&stage),
                         _ => false,
                     };
-                    // The PP MoE stage carries the mq2 and the mq3 slab rows; the
-                    // gfx1151 single-device MoE stage Flash-Next's and the 35B's rows;
+                    // The PP MoE stage carries the mq2 and the mq3 slab rows;
                     // the EP QSA in/out stages the MQ6 and the Q8F16 rows.
                     let count = usize::from(expected)
                         + usize::from(
                             expected
                                 && arch == "gfx1201"
                                 && topology == LaneTopology::Pp
-                                && stage == StageName::Moe,
-                        )
-                        + usize::from(
-                            expected
-                                && arch == "gfx1151"
-                                && topology == LaneTopology::Single
                                 && stage == StageName::Moe,
                         )
                         + usize::from(
@@ -5880,11 +5828,6 @@ mod tests {
                                 assert_eq!(proof.route, StageRoute::PleProject([DType::BF16; 2]));
                                 assert_eq!(proof.domain, [LaneTopology::Single]);
                                 assert_eq!(proof.receipt, GFX1151_PLE_PROJECT_RECEIPT);
-                            }
-                            ("gfx1151", _) if proof.receipt == GFX1151_MOE35B_LANE_RECEIPT => {
-                                assert_eq!(stage, StageName::Moe);
-                                assert_eq!(proof.route, MOE35B_PACKED_ROUTE);
-                                assert_eq!(proof.domain, [LaneTopology::Single]);
                             }
                             ("gfx1151", _) => {
                                 assert_eq!(proof.route, StageRoute::Any);
