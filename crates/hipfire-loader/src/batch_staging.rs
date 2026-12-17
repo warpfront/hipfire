@@ -697,6 +697,13 @@ fn stage_qwen4_lanes(
     let Some(bundle) = m.qwen4() else {
         return refuse("model state not Qwen4");
     };
+    // A 35B load whose row-exact verify cell was refused for its device-code toolchain stages
+    // AR lanes: native-MTP lane windows are AR-identical only through that cell.
+    let natural_spec_off = natural_spec_off.or_else(|| {
+        bundle
+            .moe35b_cell_toolchain_refusal()
+            .map(|_| "35B row-exact verify cell refused for this device-code toolchain")
+    });
     let topology = bundle.lane_topology();
     if let Some(why) =
         d2_single_card_lane_refusal(topology, bundle.split_layers().len(), lanes_on_d2_enabled())

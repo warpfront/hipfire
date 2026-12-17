@@ -2588,6 +2588,15 @@ impl Qwen4LaneStore {
                     "lane store: MTP lanes need the GDN row capture this GPU lacks".to_string(),
                 );
             }
+            // A 35B lane window commits the AR singleton's ids only through the row-exact verify
+            // cell; a load whose device-code toolchain the cell was not qualified under verifies
+            // grouped rows, which diverge from the singleton (lane oracle under ROCm 7.2.0).
+            if let Some(refusal) = bundle.moe35b_cell_toolchain_refusal() {
+                return Err(format!(
+                    "lane store: {} native-MTP lanes need the row-exact verify cell, refused for this device-code toolchain: {refusal}",
+                    bundle.config.profile.id()
+                ));
+            }
             // gfx942 captures the F32 recurrent state only and runs the single-card
             // topology (the capture recurrence and its rollback are the gfx942-pinned
             // F32 persistent body; PP/EP rings were never proven there).
