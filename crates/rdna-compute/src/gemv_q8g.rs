@@ -212,10 +212,21 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
-        let bytes = q8g256_bytes(m, k).ok_or_else(|| invalid("Q8G256 GEMV needs K % 256 == 0"))?;
         if !(1..=Q8G_MAX_ROWS).contains(&rows) {
             return Err(invalid("Q8G256 GEMV serves 1..=8 activation rows"));
         }
+        Self::q8g_check_layout(weight, x, y, m, k, rows)
+    }
+
+    fn q8g_check_layout(
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        let bytes = q8g256_bytes(m, k).ok_or_else(|| invalid("Q8G256 GEMV needs K % 256 == 0"))?;
         if weight.dtype != DType::Q8G256
             || x.dtype != DType::F32
             || y.dtype != DType::F32
@@ -296,7 +307,6 @@ impl Gpu {
         if !matches!((g, no, wpb), (1 | 2 | 8, 1 | 2, 2) | (1, 1, 1)) {
             return Err(invalid("Q8G256 rows GEMV: no such output tile"));
         }
-        self.bind_thread()?;
         let func = if wpb == 1 {
             if !(2..=Q8G_MAX_ROWS).contains(&rows) {
                 return Err(invalid("Q8G256 one-wave rows GEMV serves 2..=8 rows"));
@@ -305,7 +315,57 @@ impl Gpu {
         } else {
             format!("gemv_q8g_rows_g{g}_o{no}_r{rows}")
         };
-        self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, &func)?;
+        self.q8g_plain_grid(
+            weight,
+            x,
+            y,
+            m,
+            &func,
+            [m.div_ceil(wpb * no) as u32, 1, 1],
+            wpb,
+        )
+    }
+
+    /// MTP prompt fill only. Return false for tails, other projections and
+    /// other devices so the caller keeps the existing few-row path.
+    pub fn try_q8g_mtp_prompt_fc(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<bool> {
+        if !self.arch_caps.is_gfx1151() || !matches!((m, k, rows), (2048, 2048, 64 | 256)) {
+            return Ok(false);
+        }
+        Self::q8g_check_layout(weight, x, y, m, k, rows)?;
+        self.q8g_plain_grid(
+            weight,
+            x,
+            y,
+            m,
+            "gemv_q8g_rows_g8_o2_r4_mtp",
+            [128 * (rows as u32 / 4), 4, 1],
+            2,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8g_plain_grid(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        func: &str,
+        grid: [u32; 3],
+        wpb: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, func)?;
         let w_ptr = weight.buf.as_ptr();
         let x_ptr = x.buf.as_ptr();
         let y_ptr = y.buf.as_ptr();
@@ -316,21 +376,14 @@ impl Gpu {
             &y_ptr as *const _ as *mut c_void,
             &m_val as *const _ as *mut c_void,
         ];
-        self.launch_maybe_blob(
-            &func,
-            [m.div_ceil(wpb * no) as u32, 1, 1],
-            [32 * wpb as u32, 1, 1],
-            0,
-            &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                b.push_ptr(w_ptr);
-                b.push_ptr(x_ptr);
-                b.push_ptr(y_ptr);
-                b.push_i32(m_val);
-                b
-            },
-        )
+        self.launch_maybe_blob(func, grid, [32 * wpb as u32, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(w_ptr);
+            b.push_ptr(x_ptr);
+            b.push_ptr(y_ptr);
+            b.push_i32(m_val);
+            b
+        })
     }
 
     /// The HC read down: `y[r, row] = hc_act(dot(W[row], x[r]))` of a Q8G256 `[m, 8192]` weight over

@@ -1315,6 +1315,9 @@ fn append_q8g_projection(
     hc_act: Option<f32>,
 ) -> Result<(), MtpGpuError> {
     let (m, k) = (weight.m, weight.k);
+    if hc_act.is_none() && gpu.try_q8g_mtp_prompt_fc(weight.buf, x, y, m, k, rows)? {
+        return Ok(());
+    }
     let mut first = 0;
     while first < rows {
         let n = (rows - first).min(MTP_FILL_ROWS_Q8G);

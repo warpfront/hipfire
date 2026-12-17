@@ -198,6 +198,33 @@ static __device__ __forceinline__ void q8g_rows_body(
     }
 }
 
+// gfx1151 Qwen4-35B MTP prompt FCs, M = K = 2048. Each wave reuses four
+// activation rows across two outputs. A stripe of 128 workgroups (512 outputs)
+// visits all four-row groups before moving to the next stripe. Full batches
+// only: grid (128 * rows/4, 4), block 64. The singleton dot and tree stay exact.
+extern "C" __global__ __launch_bounds__(64) void gemv_q8g_rows_g8_o2_r4_mtp(
+    const unsigned char* __restrict__ W, const float* __restrict__ x,
+    float* __restrict__ y, int M
+) {
+    const int tile = (blockIdx.x % 128 + blockIdx.y * 128) * 2 + (threadIdx.x >> 5);
+    const int row0 = tile * 2;
+    const int base = (blockIdx.x / 128) * 4;
+    const int lane = threadIdx.x & 31;
+    const unsigned char* w[2] = {W + row0 * 8 * Q8G_REC, W + (row0 + 1) * 8 * Q8G_REC};
+    float s[2][4];
+    q8g_dot<4, 2, 8, true>(w, x + base * 2048, 2048, lane, s);
+#pragma unroll
+    for (int o = 0; o < 2; ++o) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float v = s[o][r];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            if (lane == 0) y[(base + r) * M + row0 + o] = v;
+        }
+    }
+}
+
 // K-split rows GEMV with the HC activation epilogue (the HC read down): four waves split each
 // row's K = 1024 G in quarters of G records, NO rows per workgroup (block 128).
 template <int R, int NO, int G, bool PIN = false>
