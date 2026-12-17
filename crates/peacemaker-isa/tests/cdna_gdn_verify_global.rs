@@ -41,18 +41,52 @@ const SOURCE_SHA256: &str = "cc4aff6a4571b5f70ea7c0630b513b0ea99ea6d5ce8352f6601
 const BUNDLE_SHA256: &str = "98b7f4176fb329bb0ec5b42a4e55434e46a24a0350967a17a85abe60a843b80c";
 const DEVICE_ELF_SHA256: &str = "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f";
 
+// Current packaged module: the versioned rollback entry rejects the older discard-racy image.
+const CURRENT_ANCHOR: &[u8] =
+    include_bytes!("../../../kernels/qwen4_g942_gdn_verify_hipcc_gfx942.co");
+const CURRENT_SOURCE: &[u8] =
+    include_bytes!("../../../kernels/src/qwen4_g942_gdn_verify.gfx942.hip");
+const CURRENT_SYMBOLS: [&str; 4] = [
+    "qwen4_g942_gdn_verify_capture_f32",
+    "qwen4_g942_gdn_verify_rollback_f32_v2",
+    "qwen4_g942_gdn_verify_conv_params_k4",
+    "qwen4_g942_gdn_verify_gate_batched",
+];
+const CURRENT_SOURCE_SHA256: &str =
+    "adfacbd3d46558cc96d555e53837d7013c3a06ccf9c2b6828cbb596642893d9b";
+const CURRENT_ANCHOR_SHA256: &str =
+    "66616402c6e8519ab1360c7c1e3f5e3b039445905788e7a1e05e9ff3ad96a1ee";
+const CURRENT_DEVICE_ELF_SHA256: &str =
+    "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65";
+
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn specs() -> Vec<KernelSpec<'static>> {
-    SYMBOLS
+fn specs(symbols: &[&'static str]) -> Vec<KernelSpec<'static>> {
+    symbols
         .iter()
         .map(|symbol| KernelSpec {
             symbol,
             abi_ref: None,
         })
         .collect()
+}
+
+/// The current image is separate from the historical owner-provided anchor above.
+#[test]
+fn old_image_does_not_satisfy_versioned_rollback_entry() {
+    let versioned_rollback = [KernelSpec {
+        symbol: "qwen4_g942_gdn_verify_rollback_f32_v2",
+        abi_ref: None,
+    }];
+    let error = seal_many(ANCHOR, Arch::Gfx942, &versioned_rollback)
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("kernel `qwen4_g942_gdn_verify_rollback_f32_v2` not found"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -91,7 +125,7 @@ fn replacement_anchor_is_byte_exact_and_distinct_from_the_original_negative_fixt
 
 #[test]
 fn replacement_anchor_certifies_all_four_entries() {
-    let sealed = seal_many(ANCHOR, Arch::Gfx942, &specs()).unwrap_or_else(|e| {
+    let sealed = seal_many(ANCHOR, Arch::Gfx942, &specs(&SYMBOLS)).unwrap_or_else(|e| {
         panic!("the pinned replacement GDN anchor must certify all four entries, got: {e}")
     });
     assert_eq!(sealed.len(), SYMBOLS.len());
@@ -122,44 +156,14 @@ fn replacement_anchor_certifies_all_four_entries() {
         assert_eq!(b.report["hazards"]["findings"], 0);
         assert_eq!(b.report["hazards"]["hazard"]["rewritten_instructions"], 0);
     }
-}
 
-#[test]
-fn committed_twin_reproduces_and_binds_the_exact_hardware_receipt() {
-    let hxaco = include_bytes!("../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.hxaco");
-    let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.twin.json"
-    ))
-    .unwrap();
-    let sha_file = include_str!("../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.hxaco.sha256");
+    // The hardware run belongs to the old anchor, never to the v2 package.
     let log = include_str!("fixtures/cdna/gfx942_gdn_verify_oracle.txt");
-    let sealed = seal_many(ANCHOR, Arch::Gfx942, &specs()).unwrap();
-    assert_eq!(sealed[0].hxaco.as_slice(), hxaco.as_slice());
-    assert_eq!(sha_file.split_whitespace().next().unwrap(), sha(hxaco));
-    assert_eq!(manifest["anchor"]["sha256"], BUNDLE_SHA256);
-    assert_eq!(manifest["source"]["sha256"], SOURCE_SHA256);
-    assert_eq!(manifest["hxaco"]["sha256"], sha(hxaco));
-    assert_eq!(
-        manifest["seal"]["reports"].as_array().unwrap().len(),
-        SYMBOLS.len()
-    );
-    for (report, symbol) in manifest["seal"]["reports"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(SYMBOLS)
-    {
-        assert_eq!(report["kernel"], symbol);
-        assert_eq!(report["elf_sha256"], DEVICE_ELF_SHA256);
-        assert_eq!(report["hazards"]["checked"], true);
-        for field in ["findings", "blocking", "bypasses"] {
-            assert_eq!(report["hazards"][field], 0);
-        }
-    }
-    let receipt = &manifest["gpu_oracle"];
+    let receipt: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/cdna/gfx942_gdn_verify_oracle.json")).unwrap();
     assert_eq!(receipt["status"], "PASS");
     assert_eq!(receipt["target"], "gfx942");
-    assert_eq!(receipt["input_hxaco_sha256"], sha(hxaco));
+    assert_eq!(receipt["input_hxaco_sha256"], sealed[0].hxaco_sha256);
     assert_eq!(receipt["hipcc_image_sha256"], BUNDLE_SHA256);
     assert_eq!(receipt["pm_device_elf_sha256"], DEVICE_ELF_SHA256);
     assert_eq!(receipt["hipcc_device_elf_sha256"], DEVICE_ELF_SHA256);
@@ -194,4 +198,69 @@ fn committed_twin_reproduces_and_binds_the_exact_hardware_receipt() {
     assert_eq!(receipt["exit_code"], 0);
     assert_eq!(receipt["ledger"]["row"], 248);
     assert_eq!(receipt["ledger"]["exit"], 0);
+}
+
+#[test]
+fn committed_twin_reproduces_the_current_versioned_image_and_receipt_if_current() {
+    let hxaco = include_bytes!("../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.hxaco");
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.twin.json"
+    ))
+    .unwrap();
+    let sha_file = include_str!("../../../kernels/qwen4_g942_gdn_verify_pm_gfx942.hxaco.sha256");
+    let sealed = seal_many(CURRENT_ANCHOR, Arch::Gfx942, &specs(&CURRENT_SYMBOLS))
+        .expect("current versioned GDN image must certify");
+    assert_eq!(sealed.len(), CURRENT_SYMBOLS.len());
+    assert_eq!(sealed[0].hxaco.as_slice(), hxaco.as_slice());
+    assert_eq!(sha_file.split_whitespace().next().unwrap(), sha(hxaco));
+    assert_eq!(sha(CURRENT_SOURCE), CURRENT_SOURCE_SHA256);
+    assert_eq!(sha(CURRENT_ANCHOR), CURRENT_ANCHOR_SHA256);
+    assert_eq!(manifest["source"]["sha256"], CURRENT_SOURCE_SHA256);
+    assert!(manifest["source"].get("owner_commit").is_none());
+    assert_eq!(manifest["anchor"]["sha256"], CURRENT_ANCHOR_SHA256);
+    assert_eq!(manifest["hxaco"]["sha256"], sha(hxaco));
+    assert_eq!(manifest["symbols"], serde_json::json!(CURRENT_SYMBOLS));
+
+    assert_eq!(
+        manifest["anchor"]["device_elf_sha256"],
+        CURRENT_DEVICE_ELF_SHA256
+    );
+    assert!(sealed
+        .iter()
+        .all(|entry| entry.elf_sha256 == CURRENT_DEVICE_ELF_SHA256));
+    assert_eq!(
+        manifest["seal"]["reports"].as_array().unwrap().len(),
+        CURRENT_SYMBOLS.len()
+    );
+    for (report, symbol) in manifest["seal"]["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(CURRENT_SYMBOLS)
+    {
+        assert_eq!(report["kernel"], symbol);
+        assert_eq!(report["elf_sha256"], CURRENT_DEVICE_ELF_SHA256);
+        assert_eq!(report["hazards"]["checked"], true);
+        for field in ["findings", "blocking", "bypasses"] {
+            assert_eq!(report["hazards"][field], 0);
+        }
+    }
+
+    let verified = verify_hxaco_many(hxaco, Arch::Gfx942, &CURRENT_SYMBOLS)
+        .expect("current versioned GDN twin must verify");
+    assert_eq!(verified.len(), CURRENT_SYMBOLS.len());
+    assert!(verified
+        .iter()
+        .all(|entry| entry.report["hazards"]["blocking"] == 0));
+    if let Some(receipt) = manifest.get("gpu_oracle") {
+        assert_eq!(receipt["status"], "PASS");
+        assert_eq!(receipt["target"], "gfx942");
+        assert_eq!(receipt["input_hxaco_sha256"], sha(hxaco));
+        assert_eq!(receipt["hipcc_image_sha256"], CURRENT_ANCHOR_SHA256);
+        assert_eq!(receipt["pm_device_elf_sha256"], CURRENT_DEVICE_ELF_SHA256);
+        assert_eq!(
+            receipt["hipcc_device_elf_sha256"],
+            CURRENT_DEVICE_ELF_SHA256
+        );
+    }
 }

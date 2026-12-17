@@ -3,13 +3,14 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // qwen4_g942_gdn_verify: the exact-gfx942 GDN verify-window entries of native MTP, in a module
-// of their own (gfx942 only, its own cache key and its own frozen hipcc anchor / twin seat).
+// of their own (gfx942 only, its own cache key and its own hipcc anchor / twin seat).
 //
 //   qwen4_g942_gdn_verify_capture_f32      = gated_delta_step_halves_state128_persistent256_capture_f32
-//   qwen4_g942_gdn_verify_rollback_f32     = gated_delta_rollback_layers_f32
+//   qwen4_g942_gdn_verify_rollback_f32_v2  = gated_delta_rollback_layers_f32
 //   qwen4_g942_gdn_verify_conv_params_k4   = gated_delta_conv_bf16_f32_batched_k4
 //   qwen4_g942_gdn_verify_gate_batched     = gated_delta_gate_bf16_f32_batched
 //
+// The rollback v2 name rejects an old image that races on the shared discard buffer.
 // Every block between the `BEGIN` / `END verbatim tensor_ops.hip` markers is a byte-for-byte copy of
 // tensor_ops.hip up to the four entry names above (the entries are renamed so they cannot collide
 // with the tensor_ops symbols in the per-context function table); a unit test in rdna-compute
@@ -605,7 +606,7 @@ extern "C" __global__ void qwen4_g942_gdn_verify_capture_f32(
 // would make them flat_*); the body is untouched.
 #define QWEN4_G942_GDN_GLOBAL __attribute__((address_space(1)))
 __launch_bounds__(256)
-extern "C" __global__ void qwen4_g942_gdn_verify_rollback_f32(
+extern "C" __global__ void qwen4_g942_gdn_verify_rollback_f32_v2(
     const unsigned long long* table, float* discard, int rows, int keep, int from, int to,
     int qkv_width, int key_heads, int value_heads, float query_scale) {
     const unsigned long long QWEN4_G942_GDN_GLOBAL* table_g =

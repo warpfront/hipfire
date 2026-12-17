@@ -16,8 +16,8 @@
 use crate::types::DispatchError;
 pub use rdna_compute::tensor_ops::GDN_ROLLBACK_LANES_MAX;
 use rdna_compute::tensor_ops::{
-    copy_regions, copy_regions_bf16, gated_delta_rollback_lanes, CopyRegion,
-    GatedDeltaRollbackLane, GatedDeltaRollbackLanes, GdnStateFormat,
+    gated_delta_rollback_lanes, CopyRegion, GatedDeltaRollbackLane, GatedDeltaRollbackLanes,
+    GdnStateFormat,
 };
 use rdna_compute::{Gpu, GpuTensor};
 
@@ -65,14 +65,7 @@ pub fn execute_gdn_rollback(gpu: &mut Gpu, op: &GdnRollbackOp<'_>) -> Result<(),
         key_heads: op.key_heads,
         value_heads: op.value_heads,
     };
-    recurrence.validate().map_err(hip("recurrence"))?;
     let copies: Vec<CopyRegion<'_>> = op.lanes.iter().flat_map(|l| l.copies).copied().collect();
     let rounded: Vec<CopyRegion<'_>> = op.lanes.iter().flat_map(|l| l.rounded).copied().collect();
-    if !copies.is_empty() {
-        copy_regions(gpu, &copies).map_err(hip("copies"))?;
-    }
-    if !rounded.is_empty() {
-        copy_regions_bf16(gpu, &rounded).map_err(hip("rounded copies"))?;
-    }
-    gated_delta_rollback_lanes(gpu, &recurrence).map_err(hip("recurrence"))
+    gated_delta_rollback_lanes(gpu, &recurrence, &copies, &rounded).map_err(hip("grouped replay"))
 }

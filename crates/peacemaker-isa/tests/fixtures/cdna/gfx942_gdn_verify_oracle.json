@@ -1,0 +1,28 @@
+{
+  "status": "PASS",
+  "target": "gfx942",
+  "input_hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
+  "hipcc_image_sha256": "98b7f4176fb329bb0ec5b42a4e55434e46a24a0350967a17a85abe60a843b80c",
+  "pm_device_elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+  "hipcc_device_elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+  "capture_lanes_pm_device_elf_sha256": "a3c20760f46746da7188305a55665114c229d0255bf53e15a99e54de740752fa",
+  "failed_cases": 0,
+  "exit_code": 0,
+  "case_count": 280,
+  "conv_checks": 84,
+  "gate_checks": 12,
+  "raw_log_fixture": "crates/peacemaker-isa/tests/fixtures/cdna/gfx942_gdn_verify_oracle.txt",
+  "raw_log_sha256": "f6f192f8f86e99806cdb78b1b26ac38574657d4d537e076fcc7e4e3dc38c1733",
+  "oracle_binary_sha256": "2ecc14cfb1dd105cdac8e6b77b298b764c7d14e5472862f7c3316b2330c4f24c",
+  "ledger": {
+    "row": 248,
+    "owner": "TwinWide942b",
+    "class": "oracle",
+    "start": "2026-11-12T20:12:44+00:00",
+    "end": "2026-11-12T20:12:54+00:00",
+    "wait_s": 0,
+    "run_s": 10,
+    "exit": 0,
+    "command": "bash /scratch/quant/fn-fp8/beat/WC8/twin/gdn/run-verify.sh"
+  }
+}
