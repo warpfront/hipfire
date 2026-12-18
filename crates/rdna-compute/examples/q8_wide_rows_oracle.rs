@@ -1188,7 +1188,7 @@ impl Case {
     }
 }
 
-fn loaded_identity(gpu: &Gpu, symbol: &str, module: &str, pin: Option<&str>) -> Result<()> {
+fn loaded_identity(gpu: &Gpu, symbol: &str, module: &str, bundle_pin: Option<&str>) -> Result<()> {
     let (actual_module, container_sha, object_sha) =
         gpu.lab_kernel_device_identity(symbol).map_err(err)?;
     if actual_module != module || !valid_sha(&object_sha) || !valid_sha(&container_sha) {
@@ -1196,10 +1196,10 @@ fn loaded_identity(gpu: &Gpu, symbol: &str, module: &str, pin: Option<&str>) -> 
             "REFUSAL symbol={symbol} expected_module={module} actual_module={actual_module} object_sha={object_sha}"
         ));
     }
-    if let Some(expected) = pin {
-        if object_sha != expected {
+    if let Some(expected) = bundle_pin {
+        if container_sha != expected {
             return Err(format!(
-                "REFUSAL {symbol} loaded object SHA={object_sha} embedded pin={expected}"
+                "REFUSAL {symbol} loaded container SHA={container_sha} embedded pin={expected}"
             ));
         }
     }
