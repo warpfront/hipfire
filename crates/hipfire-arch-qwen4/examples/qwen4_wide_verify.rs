@@ -938,10 +938,14 @@ impl Model {
         // Daemon parity: keep host-mapped expert memory out of reclaim before the first HIP call (KFD userptr eviction stalls, ROCm/rocm-systems#12528).
         hipfire_loader::prepare_host_memory_for(path);
         let mut gpu = Gpu::init().map_err(es)?;
+        let ple_request = hipfire_arch_qwen4::artifact::effective_ple_format_request(
+            &hfq.metadata_json,
+            hipfire_config::memory::ple_format(),
+        );
         let choice = resolve_and_attach_ple_rows(
             &mut hfq,
             path,
-            hipfire_config::memory::ple_format(),
+            ple_request,
             &gpu.arch,
             ResolvePolicy {
                 derive_missing_q4: false,

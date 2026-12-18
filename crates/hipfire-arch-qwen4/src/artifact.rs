@@ -1278,6 +1278,24 @@ fn admit_ple_metadata(
     Ok(Some(ple))
 }
 
+/// The `memory.ple_format` request a PLE-bearing artifact is resolved with.
+/// Qwen4-35B-A3B's `auto` is its embedded q8 rows on every architecture (q4 is
+/// an explicit opt-in, so a `.ple-q4` beside the file is never picked by
+/// `auto`); every other artifact keeps the request as given.  A metadata that
+/// does not admit as a Qwen4 config is not the 35B.
+pub fn effective_ple_format_request(
+    metadata_json: &str,
+    request: hipfire_config::memory::PleFormatRequest,
+) -> hipfire_config::memory::PleFormatRequest {
+    use hipfire_config::memory::PleFormatRequest;
+    let moe_35b =
+        parse_artifact_config(metadata_json).is_ok_and(|config| config.profile.is_moe_35b());
+    match request {
+        PleFormatRequest::Auto if moe_35b => PleFormatRequest::Q8,
+        request => request,
+    }
+}
+
 /// Production admission parses with the production parser, which refuses every
 /// `hipfire_profile` marker.  Only a build with the explicit
 /// `qwen4-dev-profiles` feature routes the developer marker to the developer

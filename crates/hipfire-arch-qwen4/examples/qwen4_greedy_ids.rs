@@ -405,10 +405,14 @@ impl Model {
         let template = hfq.chat_template();
         // Never derives a missing q4 PLE table: derive it with
         // `hipfire ple derive` (or a serve load) first.
+        let ple_request = hipfire_arch_qwen4::artifact::effective_ple_format_request(
+            &hfq.metadata_json,
+            hipfire_config::memory::ple_format(),
+        );
         let choice = resolve_and_attach_ple_rows(
             &mut hfq,
             path,
-            hipfire_config::memory::ple_format(),
+            ple_request,
             &gpu.arch,
             ResolvePolicy {
                 derive_missing_q4: false,

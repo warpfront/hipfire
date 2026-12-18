@@ -1680,6 +1680,23 @@ q4 rows are about 25.28 GB smaller on disk and in the download. The PLE rows are
 read from the external file, not held in VRAM, so this is not a VRAM reduction.
 No GPU gate result is claimed here.
 
+Qwen4-35B-A3B has its own PLE geometry (128 shards of 1,250,028 rows x 128
+values: 136-byte Q8 rows, 72-byte Q4LM rows) and `memory.ple_format = auto` is
+always its embedded q8 rows, on every architecture; a `<model>.ple-q4` beside
+the file is not picked by `auto`. The q4 rows are an explicit opt-in: create
+them with `hipfire ple derive --format q4 <model>` and set
+`memory.ple_format = q4`. q4 is opt-in and not recommended by default. It
+halves the row table (11.52 GB instead of 21.76 GB) and leaves decode and
+2048-token prefill speed unchanged, but costs quality on the MQ6 LAB file
+(prompt KLD against the BF16 reference). On the discrete-GPU measurement it is
+0.0524 on code24 (+9.8%) and 0.0875 on WT2 (+3.7%), over the 0.0870 WT2 cap, so
+it is not recommended there, and its only saving on a discrete GPU is disk
+(process RSS and the host page cache are the same for q8 and q4). On the
+unified-memory measurement it is +2.4%
+on code24 and +5.4% on WT2, inside the caps, and saves about 10 GB of unified
+memory. The hot store, the prewarm and rank-order tables stay Flash-Next-only
+(`memory.ple_hot_store_bytes` must stay 0 for the 35B).
+
 `memory.ple_hot_store_bytes` (above) also applies to the sidecars: the
 hot-row pack is cut from, and verified against, the rows file in use.
 With the q4 sidecar and no hot-row pack attached, the sidecar's data is

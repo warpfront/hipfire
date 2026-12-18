@@ -539,10 +539,14 @@ fn real_main() -> R<bool> {
 
     // ── real artifact, admitted and sized as the product loader does ──
     let mut hfq = HfqFile::open(&args.model).map_err(|x| format!("open HFQM: {x}"))?;
+    let ple_request = hipfire_arch_qwen4::artifact::effective_ple_format_request(
+        &hfq.metadata_json,
+        hipfire_config::memory::ple_format(),
+    );
     resolve_and_attach_ple_rows(
         &mut hfq,
         &args.model,
-        hipfire_config::memory::ple_format(),
+        ple_request,
         &args.arch,
         ResolvePolicy {
             derive_missing_q4: false,

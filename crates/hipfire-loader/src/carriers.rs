@@ -7317,6 +7317,7 @@ fn load_qwen4_rank_unscoped(
     }
     if let Some(note) = crate::admission::qwen4_developer_ple_policy(
         receipt.config.profile.is_flash_next(),
+        receipt.config.profile.is_moe_35b(),
         receipt.config.profile.id(),
         hipfire_config::memory::ple_format(),
         hipfire_config::memory::ple_hot_store_bytes(),
@@ -7396,6 +7397,7 @@ fn load_qwen4_rank_unscoped(
         .ple_rows()
         .filter(|rows| {
             ple_owner
+                && receipt.config.profile.is_flash_next()
                 && rows.encoding() == hipfire_runtime::external_rows::RowEncoding::Q4Lm
                 && rows.order() == hipfire_runtime::ple_hot_pack::PackOrder::Row
         })

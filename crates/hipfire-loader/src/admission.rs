@@ -539,14 +539,16 @@ pub(crate) fn push_stock_mtp_domain_digest(
     }
 }
 
-/// Sidecar PLE rows (`memory.ple_format`), the hot-row store
-/// (`memory.ple_hot_store_bytes`), the prewarm and the rank table are
-/// Flash-Next-only: a developer profile reads its embedded rows directly.  An
-/// explicit request for any of them on a developer profile is refused before
-/// allocation; `auto` is skipped, with the returned note for the load log.
-/// Flash-Next never reaches either arm.
+/// Sidecar PLE rows (`memory.ple_format`) are admitted for Flash-Next and
+/// Qwen4-35B-A3B (the 35B's `auto` is its embedded q8 rows; q4 is an explicit
+/// opt-in).  The hot-row store (`memory.ple_hot_store_bytes`), the prewarm
+/// and the rank table are Flash-Next-only: any other profile reads its
+/// embedded rows directly.  An explicit request for any of them where it is
+/// not admitted is refused before allocation; `auto` is skipped, with the
+/// returned note for the load log.  Flash-Next never reaches either arm.
 pub(crate) fn qwen4_developer_ple_policy(
     flash_next: bool,
+    moe_35b: bool,
     id: &str,
     format: hipfire_config::memory::PleFormatRequest,
     hot_store: hipfire_config::memory::PleHotStoreBudget,
@@ -555,7 +557,7 @@ pub(crate) fn qwen4_developer_ple_policy(
     if flash_next {
         return Ok(None);
     }
-    if format != PleFormatRequest::Auto {
+    if format != PleFormatRequest::Auto && !moe_35b {
         return Err(format!(
             "qwen4: memory.ple_format = {format:?} requests PLE sidecar rows, which are Flash-Next-only; \
              developer profile {id} reads its embedded PLE rows (unset memory.ple_format)"
@@ -1221,6 +1223,10 @@ fn resolve_qwen4_ple_rows_requested(
     if !qwen4_ple_rows_layout_present(hfq) {
         return Ok(None);
     }
+    // Qwen4-35B-A3B: `auto` is the embedded q8 rows on every arch (the q4
+    // sidecar is explicit opt-in); a `.ple-q4` beside the file is not picked.
+    let request =
+        hipfire_arch_qwen4::artifact::effective_ple_format_request(&hfq.metadata_json, request);
     if qwen4_ple_rows_fp8(hfq) {
         // Stock-FP8 PLE rows are the artifact's own qt=56 shards (their scale
         // is per shard): there is no q4/q8 sidecar to resolve or derive.
@@ -1334,6 +1340,7 @@ pub fn admit_qwen4_source(
     .map_err(|error| error.to_string())?;
     qwen4_developer_ple_policy(
         receipt.config.profile.is_flash_next(),
+        receipt.config.profile.is_moe_35b(),
         receipt.config.profile.id(),
         hipfire_config::memory::ple_format(),
         hipfire_config::memory::ple_hot_store_bytes(),
@@ -5064,14 +5071,14 @@ mod tests {
                 PleHotStoreBudget::Bytes(1 << 30),
             ] {
                 assert_eq!(
-                    qwen4_developer_ple_policy(true, "fn", format, hot),
+                    qwen4_developer_ple_policy(true, false, "fn", format, hot),
                     Ok(None)
                 );
             }
         }
         // A developer profile: defaults pass, `auto` hot store is skipped with
         // a note, explicit sidecar/hot requests are refused.
-        let dev = |format, hot| qwen4_developer_ple_policy(false, "tiny-dense", format, hot);
+        let dev = |format, hot| qwen4_developer_ple_policy(false, false, "tiny-dense", format, hot);
         assert_eq!(
             dev(PleFormatRequest::Auto, PleHotStoreBudget::Bytes(0)),
             Ok(None)
@@ -5095,6 +5102,89 @@ mod tests {
             error.contains("memory.ple_hot_store_bytes") && error.contains("tiny-dense"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn qwen4_35b_accepts_explicit_ple_format_but_refuses_a_hot_store() {
+        use hipfire_config::memory::{PleFormatRequest, PleHotStoreBudget};
+        let moe =
+            |format, hot| qwen4_developer_ple_policy(false, true, "qwen4-35b-a3b", format, hot);
+        for format in [
+            PleFormatRequest::Auto,
+            PleFormatRequest::Q4,
+            PleFormatRequest::Q8,
+        ] {
+            assert_eq!(moe(format, PleHotStoreBudget::Bytes(0)), Ok(None));
+            let note = moe(format, PleHotStoreBudget::Auto)
+                .unwrap()
+                .expect("the auto hot store is skipped with a note");
+            assert!(note.contains("off"), "{note}");
+            let error = moe(format, PleHotStoreBudget::Bytes(4096)).unwrap_err();
+            assert!(error.contains("memory.ple_hot_store_bytes"), "{error}");
+        }
+    }
+
+    /// `auto` on the 35B is the embedded q8 rows on every arch, even where
+    /// `auto` resolves q4 for Flash-Next (gfx1151) and a `.ple-q4` sits beside
+    /// the file.
+    #[cfg(unix)]
+    #[test]
+    fn qwen4_35b_auto_ple_rows_are_embedded_q8_whatever_sits_beside_the_file() {
+        use hipfire_config::memory::PleFormatRequest;
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqFile, HfqMemTensor};
+        let metadata =
+            include_str!("../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json");
+        // The shared rule: the 35B's auto is q8; an explicit request is untouched.
+        assert_eq!(
+            hipfire_arch_qwen4::artifact::effective_ple_format_request(
+                metadata,
+                PleFormatRequest::Auto
+            ),
+            PleFormatRequest::Q8
+        );
+        assert_eq!(
+            hipfire_arch_qwen4::artifact::effective_ple_format_request(
+                metadata,
+                PleFormatRequest::Q4
+            ),
+            PleFormatRequest::Q4
+        );
+        let root = std::env::temp_dir().join(format!(
+            "hipfire-loader-ple-35b-auto-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("moe.mq4-xts");
+        let tensor = HfqMemTensor {
+            name: "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+                .into(),
+            quant_type: 54,
+            shape: vec![3],
+            group_size: 0,
+            data: (0u8..24).collect(),
+        };
+        write_hfqm_package_mem(&model, QWEN4_ARCH_ID, &metadata, &[tensor]).unwrap();
+        // A q4 file beside the model that auto must ignore.
+        std::fs::write(root.join("moe.mq4-xts.ple-q4"), b"not a sidecar").unwrap();
+        let mut hfq = HfqFile::open(&model).unwrap();
+        let path = model.to_str().unwrap();
+        for arch in ["gfx1151", "gfx1201", "gfx1100"] {
+            let choice =
+                resolve_qwen4_ple_rows_requested(&mut hfq, path, PleFormatRequest::Auto, arch)
+                    .unwrap()
+                    .expect("a PLE-bearing base resolves");
+            assert_eq!(choice.format.name(), "q8", "{arch}");
+            assert!(
+                matches!(
+                    choice.origin,
+                    hipfire_runtime::ple_sidecar::PleRowsOrigin::Embedded
+                ),
+                "{arch}"
+            );
+            assert!(hfq.ple_rows().is_none(), "{arch}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     mod qwen4_source_option_admission {

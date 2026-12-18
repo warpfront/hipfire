@@ -1232,7 +1232,7 @@ impl Qwen4Bundle {
             Qwen4PleRows::Sidecar {
                 rows: SidecarRows::Descriptors(descriptors),
                 ..
-            } => sidecar_ple_descriptors(descriptors, &ple.metadata),
+            } => sidecar_ple_descriptors(descriptors, ple_config, &ple.metadata),
             Qwen4PleRows::Sidecar {
                 path,
                 rows: SidecarRows::Table(_),
@@ -7555,9 +7555,10 @@ struct PleInputs {
 
 /// The profile, the PLE hash metadata and the rows source must agree before
 /// anything is assembled: `config.ple` `None` <=> no metadata <=> no rows
-/// source.  Sidecar rows (and with them the hot store, the prewarm and the
-/// rank table) are Flash-Next-only; a developer profile reads its embedded
-/// rows.  The metadata must match the profile's PLE geometry.
+/// source.  Sidecar rows are admitted for Flash-Next and Qwen4-35B-A3B
+/// (row-order only for the 35B); the hot store, the prewarm and the rank
+/// table stay Flash-Next-only, and any other developer profile reads its
+/// embedded rows.  The metadata must match the profile's PLE geometry.
 fn admit_ple_inputs(
     config: &Qwen4Config,
     metadata: Option<PleHashMetadata>,
@@ -7577,9 +7578,18 @@ fn admit_ple_inputs(
             "qwen4: profile {profile} declares PLE but no PLE rows source was provided"
         ))),
         (Some(ple), Some(metadata), source) => {
-            if !config.profile.is_flash_next() && !matches!(source, Qwen4PleRows::Embedded) {
+            let admitted = match &source {
+                Qwen4PleRows::Embedded => true,
+                Qwen4PleRows::Sidecar { rows, .. } => {
+                    config.profile.is_flash_next()
+                        || (config.profile.is_moe_35b()
+                            && matches!(rows, SidecarRows::Descriptors(_)))
+                }
+                Qwen4PleRows::Absent => false,
+            };
+            if !admitted {
                 return Err(refuse(format!(
-                    "qwen4: PLE sidecar rows are Flash-Next-only; profile {profile} reads its embedded PLE rows"
+                    "qwen4: this PLE sidecar form is not admitted for profile {profile}: row-order sidecar rows are admitted for Flash-Next and Qwen4-35B-A3B, rank-order tables for Flash-Next only; other profiles read their embedded PLE rows"
                 )));
             }
             validate_ple_geometry(ple, &metadata)?;
@@ -7765,11 +7775,18 @@ impl Drop for PleHotWorker {
 /// [`SourceFormat::PleRows`] identity.
 fn sidecar_ple_descriptors(
     descriptors: &[SourceRangeDescriptor],
+    ple: &Qwen4PleConfig,
     metadata: &PleHashMetadata,
 ) -> Result<Vec<SourceRangeDescriptor>, BundleError> {
     let mismatch = |message: String| BundleError::Weights(WeightError::DescriptorMismatch(message));
-    validate_ple_metadata(metadata)?;
-    check_sidecar_layout(&shard_layouts(descriptors)).map_err(mismatch)?;
+    validate_ple_geometry(ple, metadata)?;
+    check_sidecar_layout(
+        &shard_layouts(descriptors),
+        ple.shard_count,
+        ple.shard_rows,
+        ple.row_width,
+    )
+    .map_err(mismatch)?;
     let first = &descriptors[0];
     if first.source_identity().format != SourceFormat::PleRows {
         return Err(mismatch(
@@ -7807,14 +7824,20 @@ fn shard_layouts(descriptors: &[SourceRangeDescriptor]) -> Vec<ShardLayout> {
         .collect()
 }
 
-/// A sidecar's shard layout: [`PLE_SHARD_COUNT`] shards of one Q8F16/Q4Lm
-/// encoding, each `[PLE_SHARD_ROWS, PLE_ROW_WIDTH]`, laid back to back in
+/// A sidecar's shard layout: `shard_count` shards of one Q8F16/Q4Lm
+/// encoding, each `[shard_rows, row_width]`, laid back to back in
 /// shard order (so position proves order: shard `i` sits at
-/// `first.offset + i * shard_bytes`).
-fn check_sidecar_layout(layouts: &[ShardLayout]) -> Result<RowEncoding, String> {
-    if layouts.len() != PLE_SHARD_COUNT {
+/// `first.offset + i * shard_bytes`).  The geometry is the profile's
+/// (`Qwen4PleConfig`), never a Flash-Next constant.
+fn check_sidecar_layout(
+    layouts: &[ShardLayout],
+    shard_count: usize,
+    shard_rows: usize,
+    row_width: usize,
+) -> Result<RowEncoding, String> {
+    if layouts.len() != shard_count {
         return Err(format!(
-            "PLE sidecar has {} shard descriptors, expected {PLE_SHARD_COUNT}",
+            "PLE sidecar has {} shard descriptors, expected {shard_count}",
             layouts.len()
         ));
     }
@@ -7828,17 +7851,17 @@ fn check_sidecar_layout(layouts: &[ShardLayout]) -> Result<RowEncoding, String> 
             ))
         }
     };
-    let shard_bytes = (PLE_SHARD_ROWS * encoding.encoded_row_bytes(PLE_ROW_WIDTH)) as u64;
+    let shard_bytes = (shard_rows * encoding.encoded_row_bytes(row_width)) as u64;
     for (shard, layout) in layouts.iter().enumerate() {
         let expected_offset = first.offset.checked_add(shard as u64 * shard_bytes);
         if RowEncoding::from_dtype(&layout.dtype) != Some(encoding)
-            || layout.logical_shape.as_slice() != [PLE_SHARD_ROWS, PLE_ROW_WIDTH]
+            || layout.logical_shape.as_slice() != [shard_rows, row_width]
             || layout.length != shard_bytes
             || Some(layout.offset) != expected_offset
         {
             return Err(format!(
                 "PLE sidecar shard {shard} is {} {:?} at {} for {} bytes, expected {} \
-                 [{PLE_SHARD_ROWS}, {PLE_ROW_WIDTH}] at {expected_offset:?} for {shard_bytes} bytes",
+                 [{shard_rows}, {row_width}] at {expected_offset:?} for {shard_bytes} bytes",
                 layout.dtype,
                 layout.logical_shape,
                 layout.offset,
@@ -7867,12 +7890,12 @@ fn build_ple_row_store(
         Qwen4PleRows::Sidecar {
             rows: SidecarRows::Descriptors(descriptors),
             ..
-        } => sidecar_ple_descriptors(descriptors, metadata)?,
+        } => sidecar_ple_descriptors(descriptors, ple, metadata)?,
         Qwen4PleRows::Sidecar {
             rows: SidecarRows::Table(store),
             ..
         } => {
-            validate_ple_metadata(metadata)?;
+            validate_ple_geometry(ple, metadata)?;
             return RowStore::from_table_store(
                 "qwen4-ple-reader",
                 store.clone(),
@@ -8474,12 +8497,15 @@ mod tests {
 
     #[test]
     fn sidecar_layout_accepts_both_encodings_and_proves_order_by_position() {
+        let check = |layouts: &[ShardLayout]| {
+            check_sidecar_layout(layouts, PLE_SHARD_COUNT, PLE_SHARD_ROWS, PLE_ROW_WIDTH)
+        };
         for encoding in [RowEncoding::Q8F16, RowEncoding::Q4Lm] {
             let mut ok = layouts(encoding, 8192);
-            assert_eq!(check_sidecar_layout(&ok).unwrap(), encoding);
+            assert_eq!(check(&ok).unwrap(), encoding);
             // Swapping two shards (out of order) is refused.
             ok.swap(2, 3);
-            let error = check_sidecar_layout(&ok).unwrap_err();
+            let error = check(&ok).unwrap_err();
             assert!(error.contains("shard 2"), "{error}");
         }
         let q4 = layouts(RowEncoding::Q4Lm, 0);
@@ -8487,14 +8513,61 @@ mod tests {
         // Q4LM label is refused, as is a short shard list or a BF16 sidecar.
         let mut wrong_stride = q4.clone();
         wrong_stride[0].length = (PLE_SHARD_ROWS * 170) as u64;
-        assert!(check_sidecar_layout(&wrong_stride).is_err());
-        assert!(check_sidecar_layout(&q4[..100]).is_err());
+        assert!(check(&wrong_stride).is_err());
+        assert!(check(&q4[..100]).is_err());
         let mut bf16 = q4;
         for layout in &mut bf16 {
             layout.dtype = "BF16".to_string();
         }
-        let error = check_sidecar_layout(&bf16).unwrap_err();
+        let error = check(&bf16).unwrap_err();
         assert!(error.contains("expected Q8_0 or Q4LM"), "{error}");
+    }
+
+    /// A Qwen4-35B-A3B row-order sidecar (128 shards x 1,250,028 rows x 128
+    /// values, not the Flash-Next 2,500,012 x 160) is admitted by the geometry
+    /// the profile declares, in both encodings, and refused at Flash-Next's.
+    #[test]
+    fn moe_35b_sidecar_geometry_follows_the_profile_not_flash_next() {
+        const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).unwrap();
+        assert!(config.profile.is_moe_35b());
+        let ple = config.ple.as_ref().expect("the 35B declares PLE");
+        assert_eq!((ple.shard_rows, ple.row_width), (1_250_028, 128));
+        let metadata = PleHashMetadata::from_json_for(&config.developer_metadata_json(), ple)
+            .expect("35B PLE metadata");
+        validate_ple_geometry(ple, &metadata).expect("the 35B metadata fits its geometry");
+        let layouts_for = |encoding: RowEncoding, base: u64| -> Vec<ShardLayout> {
+            let shard_bytes = (ple.shard_rows * encoding.encoded_row_bytes(ple.row_width)) as u64;
+            (0..ple.shard_count)
+                .map(|shard| ShardLayout {
+                    dtype: encoding.dtype_name().to_string(),
+                    logical_shape: vec![ple.shard_rows, ple.row_width],
+                    offset: base + shard as u64 * shard_bytes,
+                    length: shard_bytes,
+                })
+                .collect()
+        };
+        for encoding in [RowEncoding::Q8F16, RowEncoding::Q4Lm] {
+            let ok = layouts_for(encoding, 4096);
+            assert_eq!(
+                check_sidecar_layout(&ok, ple.shard_count, ple.shard_rows, ple.row_width).unwrap(),
+                encoding
+            );
+            // The Flash-Next geometry does not fit it.
+            assert!(
+                check_sidecar_layout(&ok, PLE_SHARD_COUNT, PLE_SHARD_ROWS, PLE_ROW_WIDTH).is_err()
+            );
+        }
+        // Admission: the 35B takes a row-order sidecar, not a rank-order table.
+        let sidecar = Qwen4PleRows::Sidecar {
+            path: PathBuf::from("/models/lab.ple-q4"),
+            encoding: RowEncoding::Q4Lm,
+            rows: SidecarRows::Descriptors(Vec::new()),
+        };
+        assert!(matches!(
+            admit_ple_inputs(&config, Some(metadata), sidecar),
+            Ok(Some(_))
+        ));
     }
 
     #[test]
@@ -8606,9 +8679,10 @@ mod tests {
             Qwen4PleRows::Absent
         ))
         .contains("no PLE rows source"));
-        // Sidecar rows are Flash-Next-only.
+        // Row-order sidecar rows are Flash-Next / 35B only; a developer profile
+        // reads its embedded rows.
         assert!(
-            refused(admit_ple_inputs(&pled, Some(metadata), sidecar())).contains("Flash-Next-only")
+            refused(admit_ple_inputs(&pled, Some(metadata), sidecar())).contains("not admitted")
         );
         // The metadata must be this profile's geometry: the pinned Flash-Next
         // tables have 16 heads, the tiny profile 2.

@@ -291,9 +291,22 @@ fn kv_auto(out: &mut Effective, ctx: &ArchCtx) {
     }
 }
 
-/// `memory.ple_format = auto` → `PleFormatRequest::Auto.resolve(arch)`.
+/// `memory.ple_format = auto` → `PleFormatRequest::Auto.resolve(arch)`, except
+/// for the Qwen4-35B-A3B, whose `auto` is its embedded q8 rows on every arch
+/// (the loader's `effective_ple_format_request`); the model is recognised by
+/// its registry tag.
 fn ple_auto(out: &mut Effective, ctx: &ArchCtx) {
     let arch = ctx.arch();
+    let moe_35b = ctx
+        .registry_tag
+        .as_deref()
+        .is_some_and(|tag| tag.trim().to_ascii_lowercase().starts_with("qwen4:35b-a3b"));
+    if moe_35b {
+        out.value = ConfigValue::String("q8".into());
+        out.by_arch_rule = false;
+        out.reason = Some("auto: q8 (Qwen4-35B-A3B; q4 rows are an explicit opt-in)".into());
+        return;
+    }
     let format = PleFormatRequest::Auto.resolve(arch);
     out.value = ConfigValue::String(format.name().into());
     out.by_arch_rule = arch == "gfx1151";
@@ -755,6 +768,17 @@ mod tests {
             assert!(!e.by_arch_rule);
         }
         assert_eq!(eff(PLE_KEY, &c).applies, Applies::ServeRestart);
+    }
+
+    #[test]
+    fn ple_auto_is_q8_for_the_35b_on_every_arch() {
+        for arch in ["gfx1151", "gfx1100", "gfx1201", "gfx1030"] {
+            let mut c = ctx(arch);
+            c.registry_tag = Some("qwen4:35b-a3b-mq4-xts".into());
+            let e = eff(PLE_KEY, &c);
+            assert_eq!(e.value, s("q8"), "{arch}");
+            assert!(!e.by_arch_rule, "{arch}");
+        }
     }
 
     #[test]
