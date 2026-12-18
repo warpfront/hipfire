@@ -1145,6 +1145,8 @@ pub(crate) fn source_dtype(dtype: &str) -> Result<DType, String> {
         "MQ4G128V2" => DType::MQ4G128V2,
         "MQ4G256V2P" => DType::MQ4G256V2P,
         "MQ4G128V2P" => DType::MQ4G128V2P,
+        "TQ3G256" => DType::TQ3G256,
+        "TQ3G128" => DType::TQ3G128,
         "MQ4CG256" => DType::MQ4CG256,
         "MQ6G256V2" => DType::MQ6G256V2,
         "MQ5G256V2" => DType::MQ5G256V2,
@@ -1216,6 +1218,8 @@ fn quant_block_bytes(dtype: DType) -> usize {
         DType::Q4K => 144,
         DType::HFQ4G256 | DType::MQ4G256 | DType::MQ4G256V2 => 136,
         DType::MQ4G128V2 => 68,
+        DType::TQ3G256 => 104,
+        DType::TQ3G128 => 52,
         DType::MQ4CG256 => 136,
         DType::HFQ6G256 | DType::MQ6G256 | DType::MQ6G256V2 => 200,
         DType::Q8_0 => 34,
@@ -1280,6 +1284,8 @@ pub(crate) fn expected_payload_bytes(
     let k_alignment = match dtype {
         DType::MQ4G256V2 => 256usize,
         DType::MQ4G128V2 => 1,
+        DType::TQ3G256 => 256usize,
+        DType::TQ3G128 => 128usize,
         // `[rows, K]` matrices only: the MQ4 FWHT rotation spans whole
         // 256-element groups of a row. Higher ranks are packed flat, e.g. the
         // GDN conv1d `[C, 1, 4]` (K = 4) in A3B mq4r files.

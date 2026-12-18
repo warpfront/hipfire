@@ -39,6 +39,7 @@ mod quant_hfp4;
 mod quant_mq;
 mod quant_mq4v2_lloyd;
 mod quant_q4;
+mod quant_trellis;
 mod qwen4;
 mod qwen4_expert_codes;
 mod qwen4_gptq3;

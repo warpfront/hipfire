@@ -38,6 +38,7 @@ use crate::quant_fwht::{
     quantize_mq4g256v2_symmetric, quantize_mq6g256v2,
 };
 use crate::quant_q4::quantize_q8f16;
+use crate::quant_trellis::{quantize_tq3g128, quantize_tq3g256};
 use crate::qwen4_expert_codes::{
     trunk_expert_layer, ExpertCodeSet, ExpertMatrix, RecordStatus,
     CALIBRATION as EXPERT_CALIBRATION, METADATA_KEY as EXPERT_CALIBRATION_KEY,
@@ -95,6 +96,14 @@ const MQ4G128V2_GROUP_SIZE: u64 = 128;
 const MQ4G128V2_GROUP_BYTES: u64 = 68;
 const MQ4G256V2_QUANT_TYPE: u8 = 44;
 const MQ4G128V2_QUANT_TYPE: u8 = 53;
+/// TQ3G256 (qt=58) / TQ3G128 (qt=59): 3.25 bpw Viterbi trellis quantization
+/// (52 B per 128 weights, two 128-groups = 104 B per 256-wide FWHT block).
+const TQ3G256_GROUP_SIZE: u64 = 256;
+const TQ3G256_GROUP_BYTES: u64 = 104;
+const TQ3G128_GROUP_SIZE: u64 = 128;
+const TQ3G128_GROUP_BYTES: u64 = 52;
+const TQ3G256_QUANT_TYPE: u8 = 58;
+const TQ3G128_QUANT_TYPE: u8 = 59;
 /// MQ6G256V2 (qt=47) shares the aligned-K 256 group with MQ4G256V2 but carries
 /// four more bits per weight (200 B/group instead of 136 B/group).
 const MQ6G256V2_GROUP_SIZE: u64 = 256;
@@ -231,7 +240,13 @@ fn validate_row_chunk(row_chunk: usize) -> Result<(), Qwen4Error> {
 fn qwen4_quantized_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::MQ4G256V2 | DType::MQ4G128V2 | DType::MQ6G256V2 | DType::MFP4G32E8SOA | DType::Q8_0
+        DType::MQ4G256V2
+            | DType::MQ4G128V2
+            | DType::MQ6G256V2
+            | DType::MFP4G32E8SOA
+            | DType::Q8_0
+            | DType::TQ3G256
+            | DType::TQ3G128
     )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +267,9 @@ pub(crate) struct Qwen4Options<'a> {
     /// `--qwen4-expert-grid symmetric`: encode every routed expert with the
     /// symmetric RTN encoder (implied by `expert_codes`).
     pub(crate) symmetric_experts: bool,
+    /// `--qwen4-expert-grid trellis3`: encode every routed expert with the
+    /// 3.25 bpw Viterbi trellis encoder (`TQ3G256` gate/up, `TQ3G128` down).
+    pub(crate) trellis3_experts: bool,
 }
 
 impl<'a> Qwen4Options<'a> {
@@ -263,6 +281,7 @@ impl<'a> Qwen4Options<'a> {
             mode: Qwen4Mode::Production,
             expert_codes: None,
             symmetric_experts: false,
+            trellis3_experts: false,
         }
     }
 
@@ -275,6 +294,7 @@ impl<'a> Qwen4Options<'a> {
             mode: Qwen4Mode::CompactFixture,
             expert_codes: None,
             symmetric_experts: false,
+            trellis3_experts: false,
         }
     }
 }
@@ -365,7 +385,7 @@ impl std::error::Error for Qwen4Error {}
 /// CLI-facing producer entry point.  The existing quantizer routes do not call
 /// this function unless `--qwen4-flash-next` is explicitly selected.
 pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4Error> {
-    run_cli_with_mode(input, output, Qwen4Mode::Production, None, false)
+    run_cli_with_mode(input, output, Qwen4Mode::Production, None, false, false)
 }
 
 pub(crate) fn run_cli_with_mode(
@@ -374,11 +394,13 @@ pub(crate) fn run_cli_with_mode(
     mode: Qwen4Mode,
     expert_codes: Option<&Path>,
     symmetric_experts: bool,
+    trellis3_experts: bool,
 ) -> Result<Qwen4Summary, Qwen4Error> {
     let mut options = Qwen4Options::new(input, output);
     options.mode = mode;
     options.expert_codes = expert_codes;
     options.symmetric_experts = symmetric_experts;
+    options.trellis3_experts = trellis3_experts;
     write_qwen4_artifact(&options)
 }
 
@@ -427,7 +449,13 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     admission.validate_inventory(&tensors)?;
     let tokenizer = load_tokenizer_metadata(&source)?;
 
-    let plan = plan_entries(tensors, options.row_chunk, &manifest, &geometry)?;
+    let plan = plan_entries(
+        tensors,
+        options.row_chunk,
+        &manifest,
+        &geometry,
+        options.trellis3_experts,
+    )?;
     let ple_metadata = plan.ple_metadata.as_ref().ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 plan did not produce PLE metadata".to_string())
     })?;
@@ -3441,6 +3469,8 @@ fn matrix_quant_type(dtype: DType) -> Result<(u8, u32), Qwen4Error> {
         DType::MQ6G256V2 => Ok((MQ6G256V2_QUANT_TYPE, MQ6G256V2_GROUP_SIZE as u32)),
         DType::Q8_0 => Ok((Q8F16_QUANT_TYPE, Q8F16_BLOCK_SIZE as u32)),
         DType::MFP4G32E8SOA => Ok((MFP4G32E8SOA_QUANT_TYPE, MFP4G32E8SOA_BLOCK_SIZE as u32)),
+        DType::TQ3G256 => Ok((TQ3G256_QUANT_TYPE, TQ3G256_GROUP_SIZE as u32)),
+        DType::TQ3G128 => Ok((TQ3G128_QUANT_TYPE, TQ3G128_GROUP_SIZE as u32)),
         other => Err(Qwen4Error::Invalid(format!(
             "Qwen4 matrix quant dtype {other:?} has no wire tag; add it to matrix_quant_type"
         ))),
@@ -3456,6 +3486,8 @@ fn quantized_data_len_for_dtype(dtype: DType, rows: u64, k: u64) -> Result<u64, 
         DType::MQ4G128V2 => (MQ4G128V2_GROUP_SIZE, MQ4G128V2_GROUP_BYTES, false),
         DType::MQ6G256V2 => (MQ6G256V2_GROUP_SIZE, MQ6G256V2_GROUP_BYTES, true),
         DType::Q8_0 => (Q8F16_BLOCK_SIZE, Q8F16_BLOCK_BYTES, false),
+        DType::TQ3G256 => (TQ3G256_GROUP_SIZE, TQ3G256_GROUP_BYTES, true),
+        DType::TQ3G128 => (TQ3G128_GROUP_SIZE, TQ3G128_GROUP_BYTES, true),
         _ => {
             return Err(Qwen4Error::Invalid(format!(
                 "unsupported Qwen4 matrix quant dtype {dtype:?}"
@@ -3763,6 +3795,7 @@ fn plan_entries(
     row_chunk: usize,
     manifest: &Qwen4Manifest,
     geometry: &ModelGeometry,
+    trellis3_experts: bool,
 ) -> Result<EntryPlan, Qwen4Error> {
     let inventory = ManifestIndex::build(manifest, &geometry.ple)?;
     validate_manifest_inventory_names(&tensors, &inventory)?;
@@ -3845,6 +3878,14 @@ fn plan_entries(
                         ManifestRole::Bf16 | ManifestRole::Matrix(_) | ManifestRole::Ple => {
                             unreachable!("matched expert manifest role")
                         }
+                    };
+                    let dtype = if trellis3_experts {
+                        match kind {
+                            ExpertKind::GateUp => DType::TQ3G256,
+                            ExpertKind::Down => DType::TQ3G128,
+                        }
+                    } else {
+                        dtype
                     };
                     let (rows, k) = validate_expert_shape(&tensor, kind, &expected.shape)?;
                     geometry
@@ -4127,6 +4168,9 @@ fn plan_matrix_recipe(plan: &EntryPlan) -> Value {
             MQ4G128V2_QUANT_TYPE => "MQ4G128V2",
             MQ6G256V2_QUANT_TYPE => "MQ6G256V2",
             MFP4G32E8SOA_QUANT_TYPE => "MFP4G32E8SOA",
+            TQ3G256_QUANT_TYPE => "TQ3G256",
+            TQ3G128_QUANT_TYPE => "TQ3G128",
+            Q8F16_QUANT_TYPE => "Q8F16",
             _ => "unknown",
         };
         formats.insert(
@@ -4150,13 +4194,36 @@ fn build_metadata(
     tokenizer: Option<&TokenizerMetadata>,
 ) -> Result<String, Qwen4Error> {
     let moe = &plan.geometry.moe;
+    let is_tq3 = plan
+        .entries
+        .iter()
+        .any(|e| matches!(e.kind, EntryKind::Quant(DType::TQ3G256 | DType::TQ3G128)));
+    let (gu_qt, gu_fmt, gu_gs, dn_qt, dn_fmt, dn_gs) = if is_tq3 {
+        (
+            TQ3G256_QUANT_TYPE,
+            "TQ3G256",
+            TQ3G256_GROUP_SIZE,
+            TQ3G128_QUANT_TYPE,
+            "TQ3G128",
+            TQ3G128_GROUP_SIZE,
+        )
+    } else {
+        (
+            MQ4G256V2_QUANT_TYPE,
+            "MQ4G256V2",
+            MQ4G256V2_GROUP_SIZE,
+            MQ4G128V2_QUANT_TYPE,
+            "MQ4G128V2",
+            MQ4G128V2_GROUP_SIZE,
+        )
+    };
     let recipe = json!({
         "version": 2,
         "stacked_experts": true,
         "routing": {"num_experts": moe.experts, "top_k": moe.top_k},
         "matrix": plan_matrix_recipe(plan),
-        "gate_up": {"quant_type": MQ4G256V2_QUANT_TYPE, "format": "MQ4G256V2", "group_size": MQ4G256V2_GROUP_SIZE, "k": moe.hidden},
-        "down": {"quant_type": MQ4G128V2_QUANT_TYPE, "format": "MQ4G128V2", "group_size": MQ4G128V2_GROUP_SIZE, "k": moe.down_k},
+        "gate_up": {"quant_type": gu_qt, "format": gu_fmt, "group_size": gu_gs, "k": moe.hidden},
+        "down": {"quant_type": dn_qt, "format": dn_fmt, "group_size": dn_gs, "k": moe.down_k},
         // The eight-bit classes: the token embedding and the language head,
         // which every MoE recipe in this tree holds at Q8F16 rather than at
         // a four-bit matrix tier.
@@ -4434,6 +4501,13 @@ fn stream_quantized_rows(
             DType::Q8_0 => quantize_q8f16(&values),
             DType::MFP4G32E8SOA => {
                 quantize_mfp4g32_e8_soa_2d(&values, count_usize, k_usize, signs1_256, signs2_256)
+            }
+            DType::TQ3G256 => {
+                quantize_tq3g256(&values, count_usize, k_usize, signs1_256, signs2_256)
+            }
+            DType::TQ3G128 => {
+                quantize_tq3g128(&values, count_usize, k_usize, signs1_128, signs2_128)
+                    .map_err(Qwen4Error::Invalid)?
             }
             _ => {
                 return Err(Qwen4Error::Invalid(format!(
@@ -5026,6 +5100,8 @@ impl Qwen4ReopenPlan {
                     | MQ6G256V2_QUANT_TYPE
                     | Q8F16_QUANT_TYPE
                     | MFP4G32E8SOA_QUANT_TYPE
+                    | TQ3G256_QUANT_TYPE
+                    | TQ3G128_QUANT_TYPE
                     | QWEN4_I64_QUANT_TYPE
             ) {
                 return Err(Qwen4Error::Invalid(format!(
@@ -5245,6 +5321,12 @@ fn validate_non_i64_output_entry_len(
         }
         MFP4G32E8SOA_QUANT_TYPE => {
             validate_quantized_output_len(name, shape, data_len, DType::MFP4G32E8SOA)?;
+        }
+        TQ3G256_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::TQ3G256)?;
+        }
+        TQ3G128_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::TQ3G128)?;
         }
         other => {
             return Err(Qwen4Error::Invalid(format!(

@@ -1038,7 +1038,15 @@ pub enum DType {
     /// (`u = q + 128`, `q` in `[-127, 127]`), then the eight f16 scales of the record's 32-element
     /// blocks. Same values and bytes as `Q8_0` (34 B per 32), records 16-byte aligned. `K % 256
     /// == 0`. Read only by the `qwen4_gemv_q8g` routes: every other consumer must refuse it.
+    /// Q8G256: whole 272-byte records (256 codes + eight f16 scales).
     Q8G256,
+    /// TQ3-G256 (qt=58): FWHT-256 rotated 3-bit Viterbi trellis quantization for routed
+    /// gate/up experts, 52 B per 128 weights (`[f16 sc][u16 init_state][48 B 3-bit codes]`,
+    /// 3.25 bpw, register-only 1-mul Irwin-Hall i8 decode + DPP16 cross-half carry).
+    TQ3G256,
+    /// TQ3-G128 (qt=59): FWHT-128 rotated 3-bit Viterbi trellis quantization for routed
+    /// down experts, same 52 B per 128 weights (3.25 bpw) layout as `TQ3G256`.
+    TQ3G128,
 }
 
 impl DType {
@@ -1108,7 +1116,9 @@ impl DType {
             | DType::GgmlQ8_0
             | DType::GgmlIQ4XS
             | DType::HC8E4M3Row
-            | DType::Q8G256 => 1, // byte-level
+            | DType::Q8G256
+            | DType::TQ3G256
+            | DType::TQ3G128 => 1, // byte-level
         }
     }
 
@@ -1130,6 +1140,7 @@ impl DType {
             DType::Q8_0 => grouped(32, 34),
             DType::HFQ4G256 | DType::MQ4G256 | DType::MQ4G256V2 => grouped(256, 136),
             DType::MQ4G128V2 => grouped(128, 68),
+            DType::TQ3G256 | DType::TQ3G128 => grouped(128, 52),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1200,14 +1211,20 @@ impl DType {
         matches!(self, DType::MQ4G256V2P | DType::MQ4G128V2P)
     }
 
+    /// Whether this is one of the 3-bit Viterbi trellis routed-expert formats
+    /// (`TQ3G256` qt=58 gate/up, `TQ3G128` qt=59 down; 52 B per 128 weights).
+    pub fn is_tq3(self) -> bool {
+        matches!(self, DType::TQ3G256 | DType::TQ3G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P => DType::MQ4G256V2,
-            DType::MQ4G128V2P => DType::MQ4G128V2,
+            DType::MQ4G256V2P | DType::TQ3G256 => DType::MQ4G256V2,
+            DType::MQ4G128V2P | DType::TQ3G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1770,6 +1787,9 @@ pub struct Gpu {
     /// `MQ4G128V2P`, DESIGN F1) instead of the shipped qt44/qt53 layout. Set
     /// once by the loader before any forward; every layer of the load shares one layout.
     pub(crate) mq4_experts_planar: bool,
+    /// Whether this device's Qwen4 routed experts are TQ3 trellis-quantized
+    /// (`TQ3G256` gate/up + `TQ3G128` down, qt=58/59).
+    pub(crate) tq3_experts: bool,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3472,6 +3492,7 @@ impl Gpu {
             hc_pair_sync: None,
             moe_route_sync: None,
             mq4_experts_planar: false,
+            tq3_experts: false,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

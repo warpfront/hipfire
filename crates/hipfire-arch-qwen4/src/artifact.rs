@@ -58,6 +58,10 @@ const QWEN4_QT_FP8E4M3PT: u8 = 56;
 /// HC8E4M3Row (qt=57): the Flash-Next HC8 sidecar format (`<model>.hc8`). Named
 /// only; a base artifact tensor carrying it is refused by validation.
 const QWEN4_QT_HC8E4M3ROW: u8 = 57;
+/// TQ3G256 (qt=58): 3.25 bpw Viterbi trellis routed gate/up (52 B per 128 weights, group_size 256).
+const QWEN4_QT_TQ3G256: u8 = 58;
+/// TQ3G128 (qt=59): 3.25 bpw Viterbi trellis routed down (52 B per 128 weights, group_size 128).
+const QWEN4_QT_TQ3G128: u8 = 59;
 /// One FWHT-256 segment: the unit the encoder rotates and the decode GEMV/GEMM
 /// assert (`assert!(k % 256 == 0)`).  A payload that only satisfied the
 /// 32-weight block size would pass every byte count here and then either panic
@@ -438,6 +442,8 @@ fn source_dtype_name(quant_type: u8) -> Option<&'static str> {
         QWEN4_QT_FP8E4M3B128 => Some("FP8E4M3B128"),
         QWEN4_QT_FP8E4M3PT => Some("FP8E4M3PT"),
         QWEN4_QT_HC8E4M3ROW => Some("HC8E4M3Row"),
+        QWEN4_QT_TQ3G256 => Some("TQ3G256"),
+        QWEN4_QT_TQ3G128 => Some("TQ3G128"),
         _ => None,
     }
 }
@@ -610,6 +616,28 @@ fn validate_weight_geometry(
             let (row_stride, extent) =
                 quantized_extent(&info.shape, &entry.name, DType::MQ4G128V2, 1)?;
             (Some(DType::MQ4G128V2), extent, row_stride)
+        }
+        QWEN4_QT_TQ3G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt58 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::TQ3G256, 256)?;
+            (Some(DType::TQ3G256), extent, row_stride)
+        }
+        QWEN4_QT_TQ3G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt59 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::TQ3G128, 128)?;
+            (Some(DType::TQ3G128), extent, row_stride)
         }
         QWEN4_QT_FP8E4M3B128 => {
             if info.group_size != 128 {

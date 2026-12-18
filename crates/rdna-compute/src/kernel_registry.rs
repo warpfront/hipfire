@@ -3201,6 +3201,30 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "qwen4_moe_ep_a8_opt_down_planar_nt2",
                 ]
             );
+            add!(
+                "qwen4_moe_ep_a8_tq3_gfx12",
+                kernels::QWEN4_MOE_EP_A8_TQ3_SRC,
+                [
+                    "qwen4_moe_ep_a8_tq3_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_tq3_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_tq3_gate_up_nt1",
+                    "qwen4_moe_ep_a8_tq3_gate_up_nt2",
+                    "qwen4_moe_ep_a8_tq3_down_nt1",
+                    "qwen4_moe_ep_a8_tq3_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_tq3g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_tq3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_tq3g128_moe_ninepath_d4_gfx1201",
+                    "gemv_tq3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_tq3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",

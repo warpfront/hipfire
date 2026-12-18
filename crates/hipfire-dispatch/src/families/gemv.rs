@@ -798,6 +798,8 @@ mod residual_coverage_tests {
             E8PI4G128R128,
             MQ4G256V2P,
             MQ4G128V2P,
+            TQ3G256,
+            TQ3G128,
             GgmlQ4K,
             GgmlQ5K,
             GgmlQ6K,

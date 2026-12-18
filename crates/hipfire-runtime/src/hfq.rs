@@ -2327,6 +2327,8 @@ fn quant_type_to_dtype(quant_type: u8) -> &'static str {
         55 => "FP8E4M3B128",
         56 => "FP8E4M3PT",
         57 => "HC8E4M3Row",
+        58 => "TQ3G256",
+        59 => "TQ3G128",
         131 => "MQ3I4G128R256",
         132 => "MQ3I4G128R128",
         133 => "MQ2I4G128R256",

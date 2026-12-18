@@ -4196,7 +4196,7 @@ impl Gpu {
         )?;
         // Exact gfx1201 symmetric experts, 1..=48 tokens: the int8 A8 routed down (one fold for
         // every row count, bytewise equal to the grouped A8 entry); see qwen4_moe_down_a8.rs.
-        if self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top) {
+        if !self.tq3_experts && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top) {
             require_span(
                 expert_ptrs,
                 &[n_exp, 8],
@@ -4270,7 +4270,19 @@ impl Gpu {
         };
         // Only the frozen eager admission selects the physical eight-row PM
         // tile. Narrow, capture and generic prefill keep their original ABI.
-        if batch_size > 8
+        let (module, src, func, rows_per_block, block_threads) = if self.tq3_experts {
+            (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                "gemv_tq3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            )
+        } else {
+            (module, src, func, rows_per_block, block_threads)
+        };
+        if !self.tq3_experts
+            && batch_size > 8
             && !planar
             && self.row_tile_twin_enabled(crate::gemv::WideTwinFamily::Mq4, batch_size)
         {

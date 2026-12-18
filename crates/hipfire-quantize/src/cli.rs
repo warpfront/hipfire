@@ -22,6 +22,8 @@ pub(crate) enum Qwen4ExpertGrid {
     Asymmetric,
     /// Symmetric RTN, `z = f16(-8 s)`.
     Symmetric,
+    /// Sub-4-bit Viterbi trellis quantization (`TQ3G256` qt=58 gate/up + `TQ3G128` qt=59 down, 3.25 bpw).
+    Trellis3,
 }
 
 /// Candidate grid for the A4-aware AWQ alpha search (`--awq-a4-grid`).

@@ -52,6 +52,8 @@ pub const EP_A8_ROT_MODULE: &str = "qwen4_moe_ep_a8_rot_gfx12";
 /// Module of the optimized small-M / verify A8 MoE entries (fused gate/up + rotate128 for both
 /// non-planar QT44 and drop-zero planar, plus vectorized b128 down GEMM).
 pub const EP_A8_OPT_MODULE: &str = "qwen4_moe_ep_a8_opt_gfx12";
+/// Module of the 3.25 bpw Viterbi trellis (`TQ3G256` / `TQ3G128`) A8 MoE WMMA entries.
+pub const EP_A8_TQ3_MODULE: &str = "qwen4_moe_ep_a8_tq3_gfx12";
 
 /// Developer kill switch for the optimized fused gate/up + rotate128 + b128 down A8 route
 /// (`=0` disables for A/B comparison against the legacy unfused A8 chain; default on).
@@ -141,6 +143,33 @@ pub fn ep_a8_opt_down_symbol(planar: bool, nt: usize) -> Option<&'static str> {
         (false, 2) => "qwen4_moe_ep_a8_opt_down_nt2",
         (true, 1) => "qwen4_moe_ep_a8_opt_down_planar_nt1",
         (true, 2) => "qwen4_moe_ep_a8_opt_down_planar_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the TQ3 trellis fused gate/up + rotate128 entry.
+pub fn ep_a8_tq3_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_tq3_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_tq3_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the TQ3 trellis unfused gate/up entry.
+pub fn ep_a8_tq3_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_tq3_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_tq3_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the TQ3 trellis down entry.
+pub fn ep_a8_tq3_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_tq3_down_nt1",
+        2 => "qwen4_moe_ep_a8_tq3_down_nt2",
         _ => return None,
     })
 }
@@ -524,6 +553,35 @@ impl Gpu {
                 self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
             }
         }
+        if self.tq3_experts {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_tq3_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt tq3 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f_rot)?;
+                let f_gu = ep_a8_tq3_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt tq3 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_tq3_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt tq3 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_tq3g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_tq3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_tq3g128_moe_ninepath_d4_gfx1201",
+                "gemv_tq3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_tq3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_tq3_moe_k8_gfx12",
+                    kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
         self.prewarm_moe_down_combine()
     }
 
@@ -802,10 +860,18 @@ impl Gpu {
         let xp = xq.checked_ptr(generation, live, k, x_src_rows)?;
         self.ensure_mq_signs_128()?;
         let planar = self.mq4_experts_planar;
+        let tq3 = self.tq3_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(false, grouped_rows));
-        let func = ep_a8_opt_gate_up_rot_symbol(planar, nt)
-            .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
-        self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
+        let (module, src, func) = if tq3 {
+            let f = ep_a8_tq3_gate_up_rot_symbol(nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f)
+        } else {
+            let f = ep_a8_opt_gate_up_rot_symbol(planar, nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
+        };
+        self.ensure_kernel(module, src, func)?;
         self.scratch.int8_mmq_down_pending = None;
         let reservation = self.reserve_int8_mmq_down(m / 2, total_slots)?;
         let ep = ptrs.buf.as_ptr();
@@ -920,10 +986,18 @@ impl Gpu {
         let (generation, live) = self.scratch.int8_mmq_down_live();
         let xp = pending.checked_ptr(generation, live, k, x_src_rows)?;
         let planar = self.mq4_experts_planar;
+        let tq3 = self.tq3_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(true, grouped_rows));
-        let func = ep_a8_opt_down_symbol(planar, nt)
-            .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
-        self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
+        let (module, src, func) = if tq3 {
+            let f = ep_a8_tq3_down_symbol(nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f)
+        } else {
+            let f = ep_a8_opt_down_symbol(planar, nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
+        };
+        self.ensure_kernel(module, src, func)?;
         let ep = ptrs.buf.as_ptr();
         let tp = tiles.buf.as_ptr();
         let sp = sorted.buf.as_ptr();
@@ -1175,14 +1249,26 @@ impl Gpu {
             return Err(err(&format!("{what}: extent exceeds 32-bit slot indices")));
         }
         let planar = self.mq4_experts_planar;
+        let tq3 = self.tq3_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(down, grouped_rows));
-        let func = if down {
-            ep_a8_down_symbol(planar, nt)
+        let (module, src, func) = if tq3 {
+            let f = if down {
+                ep_a8_tq3_down_symbol(nt)
+            } else {
+                ep_a8_tq3_gate_up_symbol(nt)
+            }
+            .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+            (EP_A8_TQ3_MODULE, kernels::QWEN4_MOE_EP_A8_TQ3_SRC, f)
         } else {
-            ep_a8_gate_up_symbol(planar, nt)
-        }
-        .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
-        self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+            let f = if down {
+                ep_a8_down_symbol(planar, nt)
+            } else {
+                ep_a8_gate_up_symbol(planar, nt)
+            }
+            .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+            (EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, f)
+        };
+        self.ensure_kernel(module, src, func)?;
         let ep = ptrs.buf.as_ptr();
         let tp = tiles.buf.as_ptr();
         let sp = sorted.buf.as_ptr();

@@ -143,7 +143,13 @@ const MAX_PLE_SHARD_TENSORS: usize = 65_536;
 fn qwen4_quantized_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::MQ4G256V2 | DType::MQ4G128V2 | DType::MQ6G256V2 | DType::MFP4G32E8SOA | DType::Q8_0
+        DType::MQ4G256V2
+            | DType::MQ4G128V2
+            | DType::MQ6G256V2
+            | DType::MFP4G32E8SOA
+            | DType::Q8_0
+            | DType::TQ3G256
+            | DType::TQ3G128
     )
 }
 
@@ -324,7 +330,13 @@ fn qwen4_q8_source() -> DTypeConstraint {
 /// Routed experts accept the checkpoint's BF16 or the published four-bit
 /// payload at either declared geometry.
 fn qwen4_quant_source() -> DTypeConstraint {
-    DTypeConstraint::source_from_sources(vec![DType::BF16, ROUTED_GATE_UP_DTYPE, ROUTED_DOWN_DTYPE])
+    DTypeConstraint::source_from_sources(vec![
+        DType::BF16,
+        ROUTED_GATE_UP_DTYPE,
+        ROUTED_DOWN_DTYPE,
+        DType::TQ3G256,
+        DType::TQ3G128,
+    ])
 }
 
 /// The trunk's wide attention/GDN projections are the one packed class whose

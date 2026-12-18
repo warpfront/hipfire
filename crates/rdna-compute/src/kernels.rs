@@ -12591,3 +12591,13 @@ pub const QWEN4_MOE_EP_A8_OPT_SRC: &str = concat!(
     include_str!("../../../kernels/src/block_i8_128_quant.hip"),
     include_str!("../../../kernels/src/qwen4_moe_ep_a8_opt.gfx12.hip")
 );
+/// Sub-4-bit Viterbi trellis (`TQ3G256` qt=58 / `TQ3G128` qt=59, 3.25 bpw) A8 grouped MoE WMMA
+/// kernels on gfx1201: register-only 1-mul Irwin-Hall `i8` decode + `v_permlanex16` half-carry.
+pub const QWEN4_MOE_EP_A8_TQ3_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_tq3.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `TQ3G256` / `TQ3G128` (3.25 bpw trellis) on gfx1201.
+pub const GEMV_TQ3_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_tq3_moe_k8.gfx12.hip");

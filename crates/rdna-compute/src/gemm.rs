@@ -53014,6 +53014,18 @@ impl Gpu {
         self.mq4_experts_planar
     }
 
+    /// Declare that the routed-expert tensors this device's Qwen4 MoE launchers read
+    /// are in the 3.25 bpw Viterbi trellis layout (`TQ3G256` qt=58 gate/up + `TQ3G128` qt=59 down):
+    /// the A8 WMMA and single-row GEMV launchers then bind their gfx1201 trellis kernels.
+    pub fn set_tq3_experts(&mut self, tq3: bool) {
+        self.tq3_experts = tq3;
+    }
+
+    /// Whether [`Gpu::set_tq3_experts`] is in force.
+    pub fn tq3_experts(&self) -> bool {
+        self.tq3_experts
+    }
+
     /// Override `HIPFIRE_QWEN4_MOE32_GU` for this device (the byte oracle toggles it in one process).
     /// `0` off, `1` the byte-equal `g32` family, `2` the `_nodz` entries (no dead-slot zero stores;
     /// live rows byte-equal, which is all the unscatter reads).

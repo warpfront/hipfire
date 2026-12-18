@@ -7600,10 +7600,9 @@ impl Qwen4MoeLayerRuntime {
             self.symmetric = false;
             return Ok(false);
         }
-        if !self.experts.is_empty() && gpu.mq4_experts_planar() {
-            // DESIGN F1: a drop-zero planar layer is symmetric by construction (the host repack
-            // verified `zp == -8*sc` on every header and dropped the zero plane, so the
-            // `qwen4_moe_sym_check` header layout it reads no longer exists).
+        if !self.experts.is_empty() && (gpu.mq4_experts_planar() || gpu.tq3_experts()) {
+            // DESIGN F1 (planar) and TQ3 (3.25 bpw symmetric Irwin-Hall trellis) are symmetric by
+            // construction and do not carry QT44/QT53 zero-point headers.
             self.symmetric = self.qt44_qt53_formats();
             return Ok(self.symmetric);
         }
@@ -14187,6 +14186,7 @@ impl Qwen4GpuForward {
                     .weights
                     .expert_layout_planar()
                     .map_err(|error| invalid(error.to_string()))?;
+                gpu.set_tq3_experts(false);
                 gpu.set_mq4_experts_planar(planar);
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
                 let state = ep.insert(Qwen4ForwardEp::new(gpu, &bundle.config, placement, seal)?);
@@ -14265,6 +14265,35 @@ impl Qwen4GpuForward {
                     )?;
                 }
             } else {
+                // Detect 3.25 bpw Viterbi trellis routed experts (`TQ3G256` / `TQ3G128`) and bind
+                // device-wide trellis launchers before constructing layer runtimes or prewarming.
+                let mut tq3_layers = 0usize;
+                let mut non_tq3_layers = 0usize;
+                for layer_ref in &bundle.weights.layer_refs {
+                    if let Some(moe_w) = layer_ref.ffn.moe() {
+                        if let (Ok(gu), Ok(dn)) = (
+                            bundle.weights.resident(&moe_w.experts_gate_up),
+                            bundle.weights.resident(&moe_w.experts_down),
+                        ) {
+                            if gu.dtype == DType::TQ3G256 && dn.dtype == DType::TQ3G128 {
+                                tq3_layers += 1;
+                            } else if gu.dtype.is_tq3() || dn.dtype.is_tq3() {
+                                return Err(invalid(format!(
+                                    "layer has mismatched TQ3 expert dtypes {:?}/{:?}",
+                                    gu.dtype, dn.dtype
+                                )));
+                            } else {
+                                non_tq3_layers += 1;
+                            }
+                        }
+                    }
+                }
+                if tq3_layers > 0 && non_tq3_layers > 0 {
+                    return Err(invalid(format!(
+                        "mixed TQ3 ({tq3_layers}) and non-TQ3 ({non_tq3_layers}) routed expert layers are not supported"
+                    )));
+                }
+                gpu.set_tq3_experts(tq3_layers > 0);
                 // Initial ctor keeps the default 4 until the real need is known;
                 // the loader's post-admission prewarm (`reserve_d2_wide_rows`)
                 // sizes armed layers to the actual need once, before the first
@@ -14654,8 +14683,9 @@ impl Qwen4GpuForward {
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
                     layer.generic_a8 = a8_wanted && layer.symmetric;
-                    layer.generic_a4 =
-                        layer.symmetric && generic_layer_a4(a4_global, a4_set, layer.label);
+                    layer.generic_a4 = !gpu.tq3_experts()
+                        && layer.symmetric
+                        && generic_layer_a4(a4_global, a4_set, layer.label);
                     // Both numerics' int8/int4 scratch is reserved below for whichever layers
                     // bind it: the A4 sidecars always, the int8 sidecar when any layer is A8.
                     if let Some((spec, _)) = layer.expert_iu4(&bundle.config, false) {

@@ -1171,16 +1171,24 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
         if args.qwen4_expert_codes.is_some()
-            && args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
+            && matches!(
+                args.qwen4_expert_grid,
+                Some(
+                    crate::cli::Qwen4ExpertGrid::Asymmetric | crate::cli::Qwen4ExpertGrid::Trellis3
+                )
+            )
         {
             eprintln!(
-                "error: --qwen4-expert-codes packs symmetric experts; \
-                 --qwen4-expert-grid asymmetric contradicts it"
+                "error: --qwen4-expert-codes packs symmetric MQ4 experts; \
+                 --qwen4-expert-grid {:?} contradicts it",
+                args.qwen4_expert_grid
             );
             std::process::exit(2);
         }
         let symmetric_experts = args.qwen4_expert_codes.is_some()
             || args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Symmetric);
+        let trellis3_experts =
+            args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Trellis3);
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {
@@ -1190,6 +1198,7 @@ pub(crate) fn run() {
                 mode,
                 args.qwen4_expert_codes.as_deref(),
                 symmetric_experts,
+                trellis3_experts,
             )
         };
         match result {

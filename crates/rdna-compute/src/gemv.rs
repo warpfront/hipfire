@@ -16912,10 +16912,22 @@ impl Gpu {
         // (4096 waves, 8 KiB each, against 8.9 MB of weights). The dequant chain
         // is untouched, so the outputs are bit-identical to the generic kernel
         // (real-layer oracle: qwen4_expert_ar_oracle).
-        let nolds_gfx1100 = self.arch_caps.is_gfx1100() && m == 1024 && k == 2048;
-        let nolds_gfx1201 = self.arch_caps.is_gfx1201() && m == 1024 && k == 2048;
-        let use_nolds = nolds_gfx1100 || nolds_gfx1201;
-        if bf16rt && nolds_gfx1201 {
+        let tq3 = self.tq3_experts;
+        let nolds_gfx1100 = !tq3 && self.arch_caps.is_gfx1100() && m == 1024 && k == 2048;
+        let nolds_gfx1201 = !tq3 && self.arch_caps.is_gfx1201() && m == 1024 && k == 2048;
+        let use_nolds = tq3 || nolds_gfx1100 || nolds_gfx1201;
+        if tq3 {
+            let sym = if bf16rt {
+                "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            } else {
+                "gemv_tq3g256_moe_gate_up_k8_indexed_gfx1201"
+            };
+            self.ensure_kernel(
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                sym,
+            )?;
+        } else if bf16rt && nolds_gfx1201 {
             // BF16-recipe twin of the arm above: the same one-wave/row
             // arithmetic with both stored accumulators rounded through BF16.
             self.ensure_kernel(
@@ -16968,7 +16980,11 @@ impl Gpu {
         ];
         // Same 136 B/group stride as qt13, so the qt13 byte estimate is exact.
         let bytes = 8 * (crate::profile::gemv_hfq4g256_bytes(m, k) + m * 4);
-        let func_name = if bf16rt && nolds_gfx1201 {
+        let func_name = if tq3 && bf16rt {
+            "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+        } else if tq3 {
+            "gemv_tq3g256_moe_gate_up_k8_indexed_gfx1201"
+        } else if bf16rt && nolds_gfx1201 {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
         } else if bf16rt {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
@@ -16996,31 +17012,29 @@ impl Gpu {
         //
         // Opt-in elsewhere: the contraction is semantically target-neutral,
         // but specialisations ship only on measured architectures.
-        let grid_x = if use_nolds {
-            // Candidate exact shape: M=1024 => [512,8,1], block [32,1,1], LDS 0.
-            (m as u32) >> 1
+        let (grid_x, block_x) = if tq3 || use_nolds {
+            // Exact shape: M=1024 => [512,8,1], block [32,1,1], LDS 0.
+            ((m as u32) >> 1, 32u32)
         } else if bf16rt {
             // gfx1201 default arm: tight grid, as the plain entry takes there.
-            if self.flags.mq4v2_gate_up_tight_grid.unwrap_or(true) {
+            let gx = if self.flags.mq4v2_gate_up_tight_grid.unwrap_or(true) {
                 (m as u32) >> 1
             } else {
                 m as u32
-            }
+            };
+            (gx, 32u32)
         } else {
             let tight = self
                 .flags
                 .mq4v2_gate_up_tight_grid
                 .unwrap_or(self.arch_caps.is_gfx1151() || self.arch_caps.is_gfx1201());
-            if tight {
-                (m as u32) >> 1
-            } else {
-                m as u32
-            }
+            let gx = if tight { (m as u32) >> 1 } else { m as u32 };
+            (gx, 32u32)
         };
         let result = self.launch_maybe_blob(
             func_name,
             [grid_x, 8, 1],
-            [32u32, 1, 1],
+            [block_x, 1, 1],
             0,
             &mut params,
             || {
@@ -17242,11 +17256,22 @@ impl Gpu {
             return Ok(());
         }
         self.bind_thread()?;
-        self.ensure_kernel(
-            "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
-            kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(self.arch_caps.is_gfx1151()),
-            "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
-        )?;
+        let (module, src, func_name) = if self.tq3_experts {
+            (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                "gemv_tq3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            )
+        } else {
+            (
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+                kernels::gemv_mq4g256v2_moe_gate_up_k8_indexed_batched_src(
+                    self.arch_caps.is_gfx1151(),
+                ),
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+            )
+        };
+        self.ensure_kernel(module, src, func_name)?;
         let pp = expert_ptrs.buf.as_ptr();
         let ip = topk_indices.buf.as_ptr();
         let xp = x.buf.as_ptr();
@@ -17269,14 +17294,9 @@ impl Gpu {
         ];
         // Same 136 B/group stride as qt13, so the qt13 byte estimate is exact.
         let bytes = batch_size * k_top * (crate::profile::gemv_hfq4g256_bytes(m, k) + m * 4);
-        let timer = crate::profile::begin_timer(
-            &self.hip,
-            "gemv",
-            "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
-            bytes,
-        );
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", func_name, bytes);
         let result = self.launch_maybe_blob(
-            "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+            func_name,
             [m as u32, k_top as u32, batch_size as u32],
             [32, 1, 1],
             0,
@@ -18522,7 +18542,21 @@ impl Gpu {
                 "gemv_mq4g128v2_moe_ninepath_d4: operand spans too small",
             ));
         }
-        self.ensure_kernel(func, src, func)?;
+        let (module, src, func) = if self.tq3_experts {
+            let f = if func.contains("bf16rt") {
+                "gemv_tq3g128_moe_ninepath_d4_bf16rt_gfx1201"
+            } else {
+                "gemv_tq3g128_moe_ninepath_d4_gfx1201"
+            };
+            (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                f,
+            )
+        } else {
+            (func, src, func)
+        };
+        self.ensure_kernel(module, src, func)?;
         self.ensure_mq_signs_128()?;
         let pp = expert_ptrs.buf.as_ptr();
         let ip = topk_indices.buf.as_ptr();
