@@ -34,8 +34,9 @@
 
 use crate::copy_lane::CopyLane;
 use crate::dflash::{
-    draft_forward_based, propose_candidates_device_penalized, propose_candidates_selector_traced,
-    DflashCandidateProposal, DflashConfig, DflashScratch, SelectorLogits, SelectorPenalty,
+    draft_forward_based, draft_project_device_rows, propose_candidates_device_penalized,
+    propose_candidates_selector_traced, DflashCandidateProposal, DflashConfig, DflashScratch,
+    SelectorLogits, SelectorPenalty,
 };
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
@@ -100,6 +101,17 @@ fn phase_log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         hipfire_config::developer_var("HIPFIRE_DFLASH_PHASE_LOG").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Zero-host-roundtrip DFlash2 fast path (`HIPFIRE_DFLASH2_GPU_RESIDENT`, default on; `=0`
+/// falls back to the legacy host-copied embed/positions/capture path for A/B comparison).
+fn gpu_resident_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hipfire_config::developer_var("HIPFIRE_DFLASH2_GPU_RESIDENT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
     })
 }
 
@@ -265,6 +277,9 @@ pub struct Dflash2Speculator {
     /// Token of every committed position `0..host_end()`: tells a session
     /// reuse whether the rows below its restart belong to that prompt.
     host_tokens: Vec<u32>,
+    /// Position through which GPU-resident `scratch.target_hidden_proj` holds
+    /// projected target features (`>= host_end()` when zero-DtoH verify is active).
+    gpu_rows_end: usize,
     /// Rows the draft reads (its declared sliding window); `None` keeps every
     /// row.
     feature_window: Option<usize>,
@@ -531,13 +546,17 @@ impl Dflash2Speculator {
     }
 
     fn check_host_rows(&self, position: usize) -> Result<(), String> {
-        if self.target_hidden_host.len() % self.row_elems() == 0 && self.host_end() == position {
+        let host_ok =
+            self.target_hidden_host.len() % self.row_elems() == 0 && self.host_end() == position;
+        let gpu_ok = self.gpu_rows_end > self.host_end() && self.gpu_rows_end == position;
+        if host_ok || gpu_ok {
             Ok(())
         } else {
             Err(format!(
-                "Dflash2Speculator: {} feature floats from row {}, expected rows up to {position}",
+                "Dflash2Speculator: {} feature floats from row {} (gpu_rows_end={}), expected rows up to {position}",
                 self.target_hidden_host.len(),
-                self.host_base
+                self.host_base,
+                self.gpu_rows_end
             ))
         }
     }
@@ -565,6 +584,7 @@ impl Dflash2Speculator {
         self.target_hidden_host.shrink_to_fit();
         self.host_base = 0;
         self.host_tokens.clear();
+        self.gpu_rows_end = 0;
         self.scratch.reset_upload_tracking();
     }
 
@@ -598,6 +618,7 @@ impl Dflash2Speculator {
             self.host_tokens.truncate(start);
         }
         self.host_base = base;
+        self.gpu_rows_end = self.host_end();
         // Device copies of rows at or past `start` are stale now.
         self.scratch.reset_upload_tracking();
         Ok(())
@@ -639,6 +660,31 @@ impl Dflash2Speculator {
         position: usize,
         seed: u32,
     ) -> Result<SpecStep, String> {
+        if self.gpu_rows_end > self.host_end() {
+            let sampled = self.sampled();
+            let penalized = self.request.penalties_active();
+            let vs = self
+                .verify_scratch
+                .as_mut()
+                .ok_or("Dflash2Speculator: verify scratch already freed")?;
+            let token = if sampled || penalized {
+                let mut logits = std::mem::take(&mut self.logits_buf);
+                let read =
+                    target.commit_row_logits(gpu, seed, position, vs.as_mut(), None, &mut logits);
+                let read = read.map(|()| self.ar_pick(&mut logits));
+                self.logits_buf = logits;
+                read?
+            } else {
+                match target.commit_row(gpu, seed, position, vs.as_mut(), None, false)? {
+                    RowPick::Argmax(token) => token,
+                    RowPick::Logits(_) => {
+                        return Err("commit_row returned logits for an argmax request".into());
+                    }
+                }
+            };
+            self.gpu_rows_end = position + 1;
+            return Ok(SpecStep::new(std::iter::once(token), token, 0, 0).cap_emit(1));
+        }
         let before = self.target_hidden_host.len();
         let result = self.commit_one_token(gpu, target, position, seed);
         let token = match result {
@@ -658,6 +704,7 @@ impl Dflash2Speculator {
         }
         self.host_tokens.push(seed);
         self.trim_host();
+        self.gpu_rows_end = self.host_end();
         Ok(SpecStep::new(std::iter::once(token), token, 0, 0).cap_emit(1))
     }
 
@@ -719,6 +766,7 @@ impl Dflash2Speculator {
         self.target_hidden_host.extend_from_slice(&rows[..elems]);
         self.host_tokens.extend_from_slice(tokens);
         self.trim_host();
+        self.gpu_rows_end = self.host_end();
         Ok(())
     }
 }
@@ -819,6 +867,7 @@ impl Speculator for Dflash2Speculator {
         drop(saved_rows);
         self.rebase_host(start + fill.len())?;
         self.host_tokens.extend_from_slice(fill);
+        self.gpu_rows_end = self.host_end();
         self.check_host_rows(start + fill.len())?;
         let penalized = self.request.penalties_active();
         let first_token = match last_logits {
@@ -1026,6 +1075,46 @@ impl Speculator for Dflash2Speculator {
         // Forced tokens must land in the feature rows too, or the next draft
         // conditions on a short prefix.
         self.check_host_rows(start_pos)?;
+        if self.gpu_rows_end > self.host_end() {
+            let capture_needed = self.scratch.fc_preprojected_rows >= start_pos;
+            let mut tmp = Vec::new();
+            let sink = capture_needed.then_some(&mut tmp);
+            if let SpecAdvance::Ready { .. } =
+                target.spec_advance(gpu, tokens, start_pos, false, abort, sink)?
+            {
+                if capture_needed && !tmp.is_empty() {
+                    let fw = self.config.feature_width();
+                    let n = tokens.len();
+                    if tmp.len() >= n * fw {
+                        let tmp_gpu = gpu
+                            .alloc_tensor(&[n * fw], rdna_compute::DType::F32)
+                            .map_err(|e| format!("Dflash2Speculator advance_forced alloc: {e}"))?;
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(tmp.as_ptr() as *const u8, n * fw * 4)
+                        };
+                        let res =
+                            gpu.hip
+                                .memcpy_htod_offset(&tmp_gpu.buf, 0, bytes)
+                                .and_then(|()| {
+                                    draft_project_device_rows(
+                                        gpu,
+                                        &self.weights,
+                                        &self.config,
+                                        &mut self.scratch,
+                                        &tmp_gpu,
+                                        start_pos,
+                                        n,
+                                    )
+                                });
+                        let _ = gpu.free_tensor(tmp_gpu);
+                        res.map_err(|e| format!("Dflash2Speculator advance_forced project: {e}"))?;
+                    }
+                }
+                self.gpu_rows_end = start_pos + tokens.len();
+                self.check_host_rows(start_pos + tokens.len())?;
+            }
+            return Ok(true);
+        }
         if let SpecAdvance::Ready { .. } = target.spec_advance(
             gpu,
             tokens,
@@ -1036,6 +1125,7 @@ impl Speculator for Dflash2Speculator {
         )? {
             self.rebase_host(start_pos + tokens.len())?;
             self.host_tokens.extend_from_slice(tokens);
+            self.gpu_rows_end = self.host_end();
             self.check_host_rows(start_pos + tokens.len())?;
         }
         Ok(true)
@@ -1238,10 +1328,51 @@ impl Dflash2Speculator {
         max_emit: usize,
     ) -> Result<SpecStep, String> {
         let drafts = &block[1..];
-        let mut rows = Vec::with_capacity(block.len() * self.row_elems());
-        let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
         let sampled = self.sampled();
         let penalized = self.request.penalties_active();
+        if !sampled && !penalized && gpu_resident_enabled() {
+            let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
+            let maybe_picks =
+                target.verify_block_keep_capture_device(gpu, block, position, vs.as_mut());
+            self.verify_scratch = Some(vs);
+            if let Some(picks) = maybe_picks? {
+                let verdict = accept_greedy_prefix(drafts, &picks, None);
+                let accepted = verdict.accepted;
+                let bonus = *verdict
+                    .committed
+                    .last()
+                    .ok_or("Dflash2Speculator: empty verdict")?;
+                target.commit_prefix(
+                    gpu,
+                    block,
+                    accepted,
+                    position,
+                    self.verify_scratch()?.as_mut(),
+                )?;
+                let capture_gpu = target.dflash_capture_device().ok_or(
+                    "Dflash2Speculator: verify_block_keep_capture_device had no capture tensor",
+                )?;
+                let keep = accepted + 1;
+                draft_project_device_rows(
+                    gpu,
+                    &self.weights,
+                    &self.config,
+                    &mut self.scratch,
+                    capture_gpu,
+                    position,
+                    keep,
+                )
+                .map_err(|e| format!("Dflash2Speculator draft_project_device_rows: {e}"))?;
+                self.gpu_rows_end = position + keep;
+                let emit = drafts[..accepted]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(bonus));
+                return Ok(SpecStep::new(emit, bonus, drafts.len(), accepted).cap_emit(max_emit));
+            }
+        }
+        let mut rows = Vec::with_capacity(block.len() * self.row_elems());
+        let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
         let verdict = if sampled || penalized {
             // Penalized rows come back as full logits for greedy too: the
             // device argmax cannot see the penalties. Neutral requests keep
@@ -1480,40 +1611,92 @@ fn draft_forward_block(
     b: usize,
 ) -> Result<(), String> {
     let h = config.hidden;
-    // Noise block [seed, MASK × (b-1)]: raw target embedding rows.
-    if mask_row.is_empty() {
-        *mask_row = target.embed_row(gpu, config.mask_token_id)?;
+    let use_gpu_resident = gpu_resident_enabled() && !scratch.draft_graph.enabled;
+    // Noise block [seed, MASK × (b-1)]: prefer GPU-resident batched embedding directly into
+    // `scratch.x` (zero DtoH sync, zero CPU assembly, zero 64 KB HtoD).
+    let mut noise_buf = Vec::new();
+    let noise_opt: Option<&[f32]> = if use_gpu_resident && b <= 32 {
+        let mut token_ids = [config.mask_token_id; 32];
+        token_ids[0] = seed;
+        if target.embed_rows_device(gpu, &token_ids[..b], &scratch.x)? {
+            None
+        } else {
+            if mask_row.is_empty() {
+                *mask_row = target.embed_row(gpu, config.mask_token_id)?;
+            }
+            let seed_row = target.embed_row(gpu, seed)?;
+            if seed_row.len() != h || mask_row.len() != h {
+                return Err(format!(
+                    "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
+                    seed_row.len()
+                ));
+            }
+            noise_buf.reserve(b * h);
+            noise_buf.extend_from_slice(&seed_row);
+            for _ in 1..b {
+                noise_buf.extend_from_slice(mask_row);
+            }
+            Some(&noise_buf)
+        }
+    } else {
+        if mask_row.is_empty() {
+            *mask_row = target.embed_row(gpu, config.mask_token_id)?;
+        }
+        let seed_row = target.embed_row(gpu, seed)?;
+        if seed_row.len() != h || mask_row.len() != h {
+            return Err(format!(
+                "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
+                seed_row.len()
+            ));
+        }
+        noise_buf.reserve(b * h);
+        noise_buf.extend_from_slice(&seed_row);
+        for _ in 1..b {
+            noise_buf.extend_from_slice(mask_row);
+        }
+        Some(&noise_buf)
+    };
+    let target_hidden_opt = if use_gpu_resident && scratch.fc_preprojected_rows >= position {
+        None
+    } else {
+        Some(rows)
+    };
+    if use_gpu_resident {
+        draft_forward_based(
+            gpu,
+            weights,
+            config,
+            noise_opt,
+            target_hidden_opt,
+            base,
+            &[],
+            &[],
+            b,
+            position,
+            scratch,
+            false,
+        )
+        .map_err(|e| format!("Dflash2Speculator draft_forward: {e}"))
+    } else {
+        // Context rows sit at their absolute positions, the block after them.
+        let positions_q: Vec<i32> = (position as i32..(position + b) as i32).collect();
+        let positions_k: Vec<i32> = (0..(position + b) as i32).collect();
+        draft_forward_based(
+            gpu,
+            weights,
+            config,
+            noise_opt,
+            target_hidden_opt,
+            base,
+            &positions_q,
+            &positions_k,
+            b,
+            position,
+            scratch,
+            false,
+        )
+        .map_err(|e| format!("Dflash2Speculator draft_forward: {e}"))
     }
-    let seed_row = target.embed_row(gpu, seed)?;
-    if seed_row.len() != h || mask_row.len() != h {
-        return Err(format!(
-            "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
-            seed_row.len()
-        ));
-    }
-    let mut noise = Vec::with_capacity(b * h);
-    noise.extend_from_slice(&seed_row);
-    for _ in 1..b {
-        noise.extend_from_slice(mask_row);
-    }
-    // Context rows sit at their absolute positions, the block after them.
-    let positions_q: Vec<i32> = (position as i32..(position + b) as i32).collect();
-    let positions_k: Vec<i32> = (0..(position + b) as i32).collect();
-    draft_forward_based(
-        gpu,
-        weights,
-        config,
-        Some(&noise),
-        Some(rows),
-        base,
-        &positions_q,
-        &positions_k,
-        b,
-        position,
-        scratch,
-        false,
-    )
-    .map_err(|e| format!("Dflash2Speculator draft_forward: {e}"))
 }
 
 /// A greedy request's draft context parked in a target lane
@@ -1881,6 +2064,7 @@ pub fn build_dflash2_speculator_with_lookup(
         target_hidden_host: Vec::new(),
         host_base: 0,
         host_tokens: Vec::new(),
+        gpu_rows_end: 0,
         feature_window,
         verify_scratch: Some(verify_scratch),
         block_size: block,

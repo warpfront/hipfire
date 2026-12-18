@@ -1863,6 +1863,40 @@ impl SpecTarget for Qwen4Bundle {
             .map_err(|error| error.to_string())
     }
 
+    fn embed_rows_device(
+        &mut self,
+        gpu: &mut Gpu,
+        token_ids: &[u32],
+        out: &GpuTensor,
+    ) -> Result<bool, String> {
+        if self.dflash.is_none() {
+            return Ok(false);
+        }
+        self.dflash_embed_rows_device(gpu, token_ids, out)
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    fn verify_block_keep_capture_device(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        scratch: &mut dyn SpecScratch,
+    ) -> Result<Option<Vec<u32>>, String> {
+        if self.dflash.is_none() {
+            return Ok(None);
+        }
+        self.disarm_dflash_capture_prefetch();
+        let picks =
+            self.verify_block_rows(&mut Qwen4Ops::Single(gpu), block, position, scratch, true)?;
+        Ok(Some(picks))
+    }
+
+    fn dflash_capture_device(&self) -> Option<&GpuTensor> {
+        self.dflash_capture_device_tensor()
+    }
+
     fn set_dflash_feature_window(&mut self, rows: usize) {
         self.set_dflash_window(rows);
     }
