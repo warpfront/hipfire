@@ -26795,16 +26795,42 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> HipResult<()> {
+        let lds_prefill = self.flags.gfx1030_q8_prefill_lds
+            && !self.flags.q8_batched_legacy
+            && self.arch_caps.is_gfx1030()
+            && self.qwen4_scope
+            && self.prefill_route_intent()
+                == crate::prefill_invariant::PrefillRouteIntent::OrdinaryPrefill
+            && self.qwen4_verify_reference().is_none()
+            && !self.replay.is_recording()
+            && !self.graphs.capture_mode
+            && (32..=8192).contains(&m)
+            && matches!(k, 512 | 2048 | 4096 | 8192)
+            // gfx1030 Qwen4's default full prefill chunk is 1536 rows.
+            && (32..=1536).contains(&batch_size)
+            && matches!(a_raw.dtype, DType::Q8_0 | DType::Raw)
+            && x.dtype == DType::F32
+            && y.dtype == DType::F32
+            && (a_raw.buf.as_ptr() as usize).is_multiple_of(2)
+            && (x.buf.as_ptr() as usize).is_multiple_of(4)
+            && (y.buf.as_ptr() as usize).is_multiple_of(4)
+            && a_raw.buf.size() >= m * (k / 32) * 34
+            && x.buf.size() >= batch_size * k * 4
+            && y.buf.size() >= batch_size * m * 4;
+        if lds_prefill {
+            return self.gemm_q8_0_batched_launch(a_raw, x, y, m, k, batch_size, true);
+        }
         for (off, take) in q8_0_batched_chunks(batch_size) {
             let x_sub = x.sub_offset(off * k, take * k);
             let y_sub = y.sub_offset(off * m, take * m);
-            self.gemm_q8_0_batched_launch(a_raw, &x_sub, &y_sub, m, k, take)?;
+            self.gemm_q8_0_batched_launch(a_raw, &x_sub, &y_sub, m, k, take, false)?;
         }
         Ok(())
     }
 
     /// One kernel launch. The kernel skips rows past `Q8_0_BATCHED_MAX_BATCH`
-    /// without an error, so more rows here would leave output rows unwritten.
+    /// without an error on the legacy route; only the LDS route has a batch grid.
+    #[allow(clippy::too_many_arguments)]
     fn gemm_q8_0_batched_launch(
         &mut self,
         a_raw: &GpuTensor,
@@ -26813,14 +26839,26 @@ impl Gpu {
         m: usize,
         k: usize,
         batch_size: usize,
+        lds_prefill: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        assert!(batch_size <= Q8_0_BATCHED_MAX_BATCH);
-        self.ensure_kernel(
-            "gemm_q8_0_batched",
-            kernels::GEMM_Q8_0_BATCHED_SRC,
-            "gemm_q8_0_batched",
-        )?;
+        let (kernel, source, grid, threads) = if lds_prefill {
+            (
+                "gemm_q8_0_batched_lds_gfx1030",
+                kernels::GEMM_Q8_0_BATCHED_LDS_GFX1030_SRC,
+                [m.div_ceil(4) as u32, batch_size.div_ceil(16) as u32, 1],
+                128,
+            )
+        } else {
+            assert!(batch_size <= Q8_0_BATCHED_MAX_BATCH);
+            (
+                "gemm_q8_0_batched",
+                kernels::GEMM_Q8_0_BATCHED_SRC,
+                [m as u32, 1, 1],
+                32,
+            )
+        };
+        self.ensure_kernel(kernel, source, kernel)?;
 
         let mut a_ptr = a_raw.buf.as_ptr();
         let mut x_ptr = x.buf.as_ptr();
@@ -26843,24 +26881,17 @@ impl Gpu {
         // silently under-reported the hottest weight path on CDNA3 (where the
         // WMMA Q8 kernels are unavailable and everything lands here).
         let bytes = m.saturating_mul(k) / 32 * 34 + batch_size.saturating_mul(k) * 4;
-        let timer = crate::profile::begin_timer(&self.hip, "gemm", "gemm_q8_0_batched", bytes);
-        let result = self.launch_maybe_blob(
-            "gemm_q8_0_batched",
-            [m as u32, 1, 1],
-            [32, 1, 1],
-            0,
-            &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                b.push_ptr(a_ptr);
-                b.push_ptr(x_ptr);
-                b.push_ptr(y_ptr);
-                b.push_i32(m_val);
-                b.push_i32(k_val);
-                b.push_i32(bs_val);
-                b
-            },
-        );
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", kernel, bytes);
+        let result = self.launch_maybe_blob(kernel, grid, [threads, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(a_ptr);
+            b.push_ptr(x_ptr);
+            b.push_ptr(y_ptr);
+            b.push_i32(m_val);
+            b.push_i32(k_val);
+            b.push_i32(bs_val);
+            b
+        });
         if let Some(t) = timer {
             t.finish(&self.hip);
         }

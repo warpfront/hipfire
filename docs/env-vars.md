@@ -999,6 +999,11 @@ is `auto`, the per-arch default. The `FeatureFlags` field has the key's name.
 | `HIPFIRE_QWEN4_PLE_FUSE` | `kernel.qwen4_ple_fuse` | on exact gfx1100 / gfx1151 / gfx1201 | |
 | `HIPFIRE_QWEN4_GDN_LANES` | `kernel.qwen4_gdn_lanes` | on exact gfx1151 / gfx1201 | Exact gfx942 is always on. |
 | `HIPFIRE_QWEN4_QSA_LANES` | `kernel.qwen4_qsa_lanes` | on exact gfx1151 / gfx1201 | Exact gfx942 is always on. |
+| `HIPFIRE_GFX1030_QSA_PREFILL_SELECT` | `kernel.gfx1030_qsa_prefill_select` | off | Opt in to the existing LDS F32 selector on exact gfx1030 for eager Qwen4 QSA prefill (4 index heads, index dimension 128, compression 4, budget 512, at least 32 query rows, context through 4096). Does not affect decode or graph/replay. |
+| `HIPFIRE_GFX1030_QSA_PREFILL_ATTEND` | `kernel.gfx1030_qsa_prefill_attend` | off | Opt in to the existing per-head parallel F32 attention on exact gfx1030 for eager Qwen4 QSA prefill (head dimension 256, compression 4, budget 512, at least 32 query rows, context through 4096). Independent of the selector opt-in. |
+| `HIPFIRE_GFX1030_QSA_AR_SELECT` | `kernel.gfx1030_qsa_ar_select` | on for exact gfx1030 | Use existing parallel F32 QSA selection and its ordered mirror in the single-device Qwen4 AR entry, for 128-4096 visible tokens when the declared score arena fits LDS. Set to `0` to use the serial selector. Multi-row verify, graph capture, and replay are unchanged. |
+| `HIPFIRE_GFX1030_QSA_AR_ATTEND` | `kernel.gfx1030_qsa_ar_attend` | on for exact gfx1030 | Use existing per-head parallel attention with F32 K/V, 16 query heads, 2 KV heads, head dimension 256, compression 4, and budget 512 in the same eager singleton AR envelope. Set to `0` to use serial attention independently of the selector. |
+| `HIPFIRE_GFX1030_Q8_PREFILL_LDS` | `kernel.gfx1030_q8_prefill_lds` | off | Reuse each F32 activation tile across four Q8_0 output rows on exact gfx1030, without changing weight format or reducing activation precision. Ordinary Qwen4 eager prefill only; decode, verify, capture, and other architectures keep their existing route. |
 | `HIPFIRE_QWEN4_LANE_PREPARE_ASYNC` | `kernel.qwen4_lane_prepare_async` | on exact gfx1201 | |
 | `HIPFIRE_QWEN4_EP_PMASK_IMPLICIT_ZERO` | `kernel.qwen4_ep_pmask_implicit_zero` | on exact gfx1201 | |
 | `HIPFIRE_QWEN4_DRAFT_GLUE_FOLD` | `kernel.qwen4_draft_glue_fold` | on exact gfx1201 / gfx942 | |
@@ -1249,7 +1254,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1741
+**Count:** 1746
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -1792,6 +1797,11 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_GEN` | crates/saddle-lab/examples/a3b_multiturn_oneshot.rs | harness |
 | `HIPFIRE_GEN_STEPS` | crates/saddle-lab/examples/oracle_xcheck.rs | harness |
 | `HIPFIRE_GEN_TIMEOUT` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |
+| `HIPFIRE_GFX1030_Q8_PREFILL_LDS` | crates/hipfire-config/src/lib.rs, crates/railgun-cert/src/recording.rs | experimental |
+| `HIPFIRE_GFX1030_QSA_AR_ATTEND` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
+| `HIPFIRE_GFX1030_QSA_AR_SELECT` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
+| `HIPFIRE_GFX1030_QSA_PREFILL_ATTEND` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
+| `HIPFIRE_GFX1030_QSA_PREFILL_SELECT` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
 | `HIPFIRE_GFX1100_DENSE_GATE_UP_DOT_REFORM` | crates/rdna-compute/src/gemm.rs | developer |
 | `HIPFIRE_GFX1100_DENSE_GATE_UP_LANE0_HEADERS` | crates/rdna-compute/src/gemm.rs | developer |
 | `HIPFIRE_GFX1100_DENSE_GATE_UP_PAIR` | crates/rdna-compute/src/gemm.rs | developer |

@@ -4933,6 +4933,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
     // launchers pass (the mmq_x16 bodies inlined as `launch_hfq4_mmq_tile*` does).
     if arch == "gfx1030" {
         add!(
+            "gemm_q8_0_batched_lds_gfx1030",
+            kernels::GEMM_Q8_0_BATCHED_LDS_GFX1030_SRC,
+            ["gemm_q8_0_batched_lds_gfx1030"]
+        );
+        add!(
             "convert_f32_to_f16",
             kernels::GEMM_HFQ4G256_RESIDUAL_FP16_SRC,
             ["convert_f32_to_f16", "gemm_hfq4g256_residual_fp16"]

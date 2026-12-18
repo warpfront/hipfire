@@ -100,6 +100,11 @@ pub fn process_gpu_arch() -> Option<&'static str> {
 }
 
 impl ArchCaps {
+    /// The gfx1030 atom, also usable while constructing feature flags.
+    pub(crate) fn arch_is_gfx1030(arch: &str) -> bool {
+        arch == "gfx1030"
+    }
+
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms
         let is_gfx906 = arch == "gfx906";

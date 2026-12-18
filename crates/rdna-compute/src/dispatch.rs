@@ -2023,6 +2023,8 @@ pub struct Gpu {
     /// on prefill chunks of >= 512 rows).  An explicit value of those
     /// variables applies everywhere, as before.
     pub qwen4_scope: bool,
+    /// The explicit single-device AR entry owns this forward, not the verify tile API.
+    pub(crate) qwen4_singleton_ar: bool,
     /// True once every qt47 trunk tensor of the loaded Qwen4 model passed
     /// [`Gpu::qwen4_mq6_sym_check`] (set by the loader through
     /// [`Gpu::set_qwen4_trunk_a8_verified`]); gates [`Gpu::qwen4_trunk_a8_applies`].
@@ -3676,6 +3678,7 @@ impl Gpu {
             capture_names: HashMap::new(),
             hessian_capture: None,
             qwen4_scope: false,
+            qwen4_singleton_ar: false,
             qwen4_trunk_a8_verified: false,
             qwen4_moe_down_a8_verified: false,
             qwen4_moe_down_a8_ep_default: false,
