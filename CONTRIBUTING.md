@@ -87,10 +87,22 @@ to run the gates. Any other value, an empty one too, skips them on any box.
 
 On halo, nothing at commit checks the speed floor. The speed gate skips there,
 because no `qwen3.5-*.mq4` model is installed. The A/B run of the PR review gives
-the perf cover. To run the qwen2 reset gate for a change to the reset handler
-(`crates/hipfire-daemon/src/main.rs`) or to `speculative.rs`, build the daemon outside the queue:
-`cargo build --release -p hipfire-daemon`. Then run
-`halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh`.
+the perf cover.
+
+To run the Qwen2 reset gate for a change to the reset handler
+(`crates/hipfire-daemon/src/main.rs`) or `speculative.rs`, build the host
+daemon and CLI outside the queue with the same target and directory as the
+hook. Then run both serve gates through the queue:
+
+```sh
+ROOT=$(git rev-parse --show-toplevel)
+HOST_TARGET=$(rustc -vV | sed -n 's/^host: //p')
+TARGET_DIR="$ROOT/target"
+GATE_BIN_DIR="$TARGET_DIR/$HOST_TARGET/release"
+cargo build --release --target "$HOST_TARGET" --target-dir "$TARGET_DIR" -p hipfire-daemon -p hipfire-cli
+HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" HIPFIRE_CLI_BIN="$GATE_BIN_DIR/hipfire" halo-gpu-run --issue HIPF-N --class short -- ./scripts/serve-loop-gate.sh
+HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" halo-gpu-run --issue HIPF-N --class short -- bash ./scripts/qwen2-reset-gate.sh
+```
 
 Generated files are never hand-edited: `cargo xtask regen` rebuilds them
 from the tree. The mechanical half of each crate map is not committed at

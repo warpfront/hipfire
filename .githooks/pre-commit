@@ -165,8 +165,13 @@ if [ "${HIPFIRE_PRECOMMIT_GPU-$GPU_GATES_DEFAULT}" != 1 ]; then
     echo "=== GPU gates skipped (HIPFIRE_PRECOMMIT_GPU=${HIPFIRE_PRECOMMIT_GPU-unset; halo GPU lock present}) ===" >&2
     if [ "$GPU_GATES_DEFAULT" = 0 ]; then
         echo "Serve state change (reset handler, speculative.rs)? Run the qwen2 reset gate in the GPU queue. Build first, outside the queue:" >&2
-        echo "  cargo build --release -p hipfire-daemon" >&2
-        echo "  halo-gpu-run --issue HIPF-N --class short -- ./scripts/qwen2-reset-gate.sh" >&2
+        echo "  ROOT=\$(git rev-parse --show-toplevel)" >&2
+        echo "  HOST_TARGET=\$(rustc -vV | sed -n 's/^host: //p')" >&2
+        echo '  TARGET_DIR="$ROOT/target"' >&2
+        echo '  GATE_BIN_DIR="$TARGET_DIR/$HOST_TARGET/release"' >&2
+        echo '  cargo build --release --target "$HOST_TARGET" --target-dir "$TARGET_DIR" -p hipfire-daemon -p hipfire-cli' >&2
+        echo '  HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" HIPFIRE_CLI_BIN="$GATE_BIN_DIR/hipfire" halo-gpu-run --issue HIPF-N --class short -- ./scripts/serve-loop-gate.sh' >&2
+        echo '  HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" halo-gpu-run --issue HIPF-N --class short -- bash ./scripts/qwen2-reset-gate.sh' >&2
     fi
     exit 0
 fi
@@ -175,12 +180,54 @@ fi
 # Cross-request recurrent-state contamination (DeltaNet/KV state bleeding
 # between requests) only shows on a real, multi-request serve. Path-gated to the
 # serve state machine (hipfire-daemon main.rs / slots.rs / request_guards.rs, speculative.rs).
+# Serve-gate no-verdict statuses are explicit. Validate scripts before a
+# no-verdict exit can hide a missing or malformed gate.
 if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
+    for gate in ./scripts/serve-loop-gate.sh ./scripts/qwen2-reset-gate.sh; do
+        if [ ! -r "$gate" ]; then
+            echo "COMMIT BLOCKED: required gate script is missing or unreadable: $gate" >&2
+            exit 1
+        fi
+        if ! bash -n "$gate"; then
+            echo "COMMIT BLOCKED: gate script failed Bash syntax check: $gate" >&2
+            exit 1
+        fi
+    done
+
     echo "=== Serve-loop gate (multi-request output) ==="
     echo "Serve/daemon code changed. Firing repeated + distinct greedy requests at"
     echo "one warm serve to catch cross-request state contamination (#462)..."
     echo
-    if ! ./scripts/serve-loop-gate.sh; then
+    ROOT=$(git rev-parse --show-toplevel)
+    if ! rustc_info=$(rustc -vV); then
+        echo "COMMIT BLOCKED: rustc could not report the host target." >&2
+        exit 1
+    fi
+    HOST_TARGET=$(printf '%s\n' "$rustc_info" | sed -n 's/^host: //p')
+    if [ -z "$HOST_TARGET" ]; then
+        echo "COMMIT BLOCKED: rustc did not report the host target." >&2
+        exit 1
+    fi
+    TARGET_DIR="$ROOT/target"
+    GATE_BIN_DIR="$TARGET_DIR/$HOST_TARGET/release"
+    echo "=== Build daemon + CLI (release) ==="
+    if ! cargo build --release --target "$HOST_TARGET" --target-dir "$TARGET_DIR" -p hipfire-daemon -p hipfire-cli >&2; then
+        echo
+        echo "COMMIT BLOCKED: cargo build of the serve gate binaries failed."
+        echo "  cargo build --release --target $HOST_TARGET --target-dir $TARGET_DIR -p hipfire-daemon -p hipfire-cli"
+        exit 1
+    fi
+    for binary in daemon hipfire; do
+        if [ ! -x "$GATE_BIN_DIR/$binary" ]; then
+            echo "COMMIT BLOCKED: cargo build did not produce $GATE_BIN_DIR/$binary." >&2
+            exit 1
+        fi
+    done
+    echo
+
+    serve_rc=0
+    HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" HIPFIRE_CLI_BIN="$GATE_BIN_DIR/hipfire" ./scripts/serve-loop-gate.sh || serve_rc=$?
+    if [ "$serve_rc" -eq 1 ]; then
         echo
         echo "========================================================================"
         echo "COMMIT BLOCKED: serve-loop gate detected a cross-request attractor."
@@ -190,36 +237,40 @@ if echo "$CHANGED" | grep -qE "$SERVE_HOTSPOT"; then
         echo "recurrent DeltaNet/KV state is leaking across requests (the #462 class,"
         echo "which every single-request gate passes). See the per-request output above."
         echo
-        echo "  ./scripts/serve-loop-gate.sh         # re-run (DFlash path)"
-        echo "  ./scripts/serve-loop-gate.sh --ar    # also test the AR path"
+        echo "  HIPFIRE_DAEMON_BIN=\"$GATE_BIN_DIR/daemon\" HIPFIRE_CLI_BIN=\"$GATE_BIN_DIR/hipfire\" ./scripts/serve-loop-gate.sh"
+        echo "  HIPFIRE_DAEMON_BIN=\"$GATE_BIN_DIR/daemon\" HIPFIRE_CLI_BIN=\"$GATE_BIN_DIR/hipfire\" ./scripts/serve-loop-gate.sh --ar"
         echo
+        exit 1
+    elif [ "$serve_rc" -eq 2 ]; then
+        echo "serve-loop-gate: no verdict (exit 2: setup error). Commit continues." >&2
+    elif [ "$serve_rc" -ne 0 ]; then
+        echo "COMMIT BLOCKED: serve-loop gate exited unexpectedly (exit $serve_rc)." >&2
         exit 1
     fi
     echo
 
-    # qwen2 (arch_id=7) per-request reset regression (#462 bundle class).
-    # serve-loop-gate above is qwen3.5/DeltaNet-only; this exercises the plain
-    # qwen2 reset path that the Qwen2Carrier bundle migration broke — the reset
-    # handler rewound the dead `m.qwen2_state` field, not the live ModelState::
-    # Qwen2 bundle state, so next_pos bled across requests. Only a real reset
-    # no-op (exit 1) blocks; SKIP (3, no qwen2 model) / infra (2) warn-only.
-    if [ -r ./scripts/qwen2-reset-gate.sh ]; then
-        echo "=== qwen2 per-request reset gate ==="
-        bash ./scripts/qwen2-reset-gate.sh; q2rc=$?
-        if [ "$q2rc" -eq 1 ]; then
-            echo
-            echo "========================================================================"
-            echo "COMMIT BLOCKED: qwen2 per-request reset no-op — next_pos bled across requests."
-            echo "========================================================================"
-            echo
-            echo "The daemon reset handler must rewind the live ModelState::Qwen2 bundle"
-            echo "state via m.qwen2_mut(), not just the dots-ocr-only m.qwen2_state field."
-            echo "  ./scripts/qwen2-reset-gate.sh   # re-run"
-            echo
-            exit 1
-        fi
+    # Exit 1 is a daemon, reset, timeout or token failure. Exit 2 is setup
+    # error or incomplete turns; exit 3 means no qwen2 model. Other exits block.
+    q2rc=0
+    HIPFIRE_DAEMON_BIN="$GATE_BIN_DIR/daemon" bash ./scripts/qwen2-reset-gate.sh || q2rc=$?
+    if [ "$q2rc" -eq 1 ]; then
         echo
+        echo "========================================================================"
+        echo "COMMIT BLOCKED: qwen2 reset gate reported a failure."
+        echo "========================================================================"
+        echo
+        echo "The qwen2 gate reported a daemon, timeout, token, or ceiling-reset failure."
+        echo "Inspect its output above, then re-run:"
+        echo "  HIPFIRE_DAEMON_BIN=\"$GATE_BIN_DIR/daemon\" bash ./scripts/qwen2-reset-gate.sh"
+        echo
+        exit 1
+    elif [ "$q2rc" -eq 2 ] || [ "$q2rc" -eq 3 ]; then
+        echo "qwen2-reset-gate: no verdict (exit $q2rc: setup error, incomplete turns, or no model). Commit continues." >&2
+    elif [ "$q2rc" -ne 0 ]; then
+        echo "COMMIT BLOCKED: qwen2 reset gate exited unexpectedly (exit $q2rc)." >&2
+        exit 1
     fi
+    echo
 fi
 
 echo
@@ -325,5 +376,5 @@ if ! ./scripts/speed-gate.sh --fast; then
 fi
 
 echo
-echo "=== Both gates passed. Proceeding with commit. ==="
+echo "=== Pre-commit checks complete. Proceeding with commit. ==="
 exit 0

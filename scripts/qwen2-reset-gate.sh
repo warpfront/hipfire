@@ -17,10 +17,11 @@
 # so the ceiling (next_pos + prompt + max_tokens > max_seq) can NEVER fire.
 # If the daemon logs "resetting Qwen2State.next_pos", the reset no-op'd → FAIL.
 #
-# Exit: 0 PASS, 1 FAIL (reset no-op), 2 infra error, 3 SKIPPED (no qwen2 model).
+# Exit: 0 pass; 1 daemon, timeout, token or ceiling-reset failure; 2 setup
+# error or incomplete turns (no verdict); 3 skipped (no qwen2 model).
 set -u
 
-EXE="./target/release/daemon"
+EXE="${HIPFIRE_DAEMON_BIN:-./target/release/daemon}"
 MODELS_DIR="${HIPFIRE_MODELS_DIR:-${HIPFIRE_DIR:-$HOME/.hipfire}/models}"
 MAX_SEQ=256
 MAX_TOKENS=32
@@ -90,17 +91,18 @@ toks="$(grep -c '"type":"token"' "$out_file")"
 panic="$(grep -cE 'panicked|"type":"error"' "$out_file")"
 commits="$(grep '"type":"done"' "$out_file" | grep -vc '"finish_reason":"aborted"')"
 
-echo "qwen2-reset-gate: model=$(basename "$MODEL") max_seq=$MAX_SEQ cycles=$CYCLES -> ceiling_resets=$ceil tokens=$toks commits=$commits panics=$panic daemon_exit=$ec"
+echo "qwen2-reset-gate: daemon=$EXE model=$(basename "$MODEL") max_seq=$MAX_SEQ cycles=$CYCLES -> ceiling_resets=$ceil tokens=$toks commits=$commits panics=$panic daemon_exit=$ec"
 echo "  (full daemon log: $out_file)"
 
-if [ "$ec" -ne 0 ] && [ "$ec" -ne 124 ]; then echo "qwen2-reset-gate: FAIL — daemon exit=$ec" >&2; exit 2; fi
 if [ "$panic" -ne 0 ]; then echo "qwen2-reset-gate: FAIL — daemon panic/error event" >&2; exit 1; fi
-if [ "$toks" -eq 0 ]; then echo "qwen2-reset-gate: FAIL — zero tokens generated" >&2; exit 2; fi
-# A rolled-back turn rewinds next_pos by itself, which would hide a reset no-op.
-if [ "$commits" -ne "$CYCLES" ]; then echo "qwen2-reset-gate: FAIL — only $commits/$CYCLES turns committed; the gate cannot observe reset" >&2; exit 2; fi
 if [ "$ceil" -ne 0 ]; then
     echo "qwen2-reset-gate: FAIL — per-request reset no-op'd: next_pos accumulated and the max_seq=$MAX_SEQ ceiling auto-reset fired $ceil time(s) across $CYCLES reset+generate cycles. The reset handler is not rewinding the live ModelState::Qwen2 bundle state." >&2
     exit 1
 fi
+if [ "$ec" -eq 124 ]; then echo "qwen2-reset-gate: FAIL — daemon test timed out" >&2; exit 1; fi
+if [ "$ec" -ne 0 ]; then echo "qwen2-reset-gate: FAIL — daemon test exited $ec" >&2; exit 1; fi
+if [ "$toks" -eq 0 ]; then echo "qwen2-reset-gate: FAIL — zero tokens generated" >&2; exit 1; fi
+# A rolled-back turn rewinds next_pos by itself, which would hide a reset no-op.
+if [ "$commits" -ne "$CYCLES" ]; then echo "qwen2-reset-gate: no verdict — only $commits/$CYCLES turns committed; the gate cannot observe reset" >&2; exit 2; fi
 echo "qwen2-reset-gate: PASS — $CYCLES reset+generate cycles at max_seq=$MAX_SEQ, ceiling never fired: reset rewinds next_pos." >&2
 exit 0
