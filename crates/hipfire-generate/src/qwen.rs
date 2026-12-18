@@ -3861,8 +3861,11 @@ pub fn generate_dflash(
         Some(crate::ar::GenerationRoute::RaonSpec)
     } else if m.llama().is_some() {
         Some(crate::ar::GenerationRoute::LlamaSpec)
-    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::Qwen2Spec) {
-        Some(crate::ar::GenerationRoute::Qwen2Spec)
+    } else if let Some(
+        route @ (crate::ar::GenerationRoute::Qwen2Spec | crate::ar::GenerationRoute::MiniMaxSpec),
+    ) = crate::ar::active_generation_route()
+    {
+        Some(route)
     } else {
         None
     }
@@ -3873,6 +3876,7 @@ pub fn generate_dflash(
             crate::ar::GenerationRoute::RaonSpec
                 | crate::ar::GenerationRoute::LlamaSpec
                 | crate::ar::GenerationRoute::Qwen2Spec
+                | crate::ar::GenerationRoute::MiniMaxSpec
         );
         let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
         if !keep_all_eos {
