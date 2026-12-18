@@ -487,8 +487,8 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   `emulate` can run without a matching record. The trunk index digest
   distinguishes the two sources even though the group widths match.
 
-The hardware, speed-gate and quality results below use only the
-`MQ6G256V2` source. They do not qualify `Q8_0` performance or quality.
+The table, speed gate and quality text below use the `MQ6G256V2` source.
+`Q8_0` results follow them.
 
 Measured on Strix Halo with `MQ6G256V2` at pp16384 and 8192-row chunks:
 
@@ -511,6 +511,39 @@ Quality. With the lab hook on all rows, WT2 24x2048 prompt KLD rises by
 code24 prompt rises by 0.000038 and decode by 0.000831. Greedy output of
 `on` equals `emulate` at 16K and 57K (AR and native MTP, including
 session-cache hits); `off` is bit-identical to the GPU-only route.
+
+`Q8_0` on Strix Halo. The HIPF-1460 gates used the built-in record and the
+published file. Each speed arm used 3 paired rounds of exactly 16384 uncached
+rows:
+
+| Item | Legacy loop | Engine loop |
+|---|---|---|
+| pp16384 `auto` vs `off` gain (95% lower bound) | 24.46 % (24.01 %) | 24.23 % (23.84 %) |
+| `off` equals the GPU-only route of beta | yes | yes |
+| `on` equals `emulate` at 16K and 57K, with cache hits | yes | yes |
+
+WT2 BF16 teacher, 2 x 16384 rows (16382 scored tokens): `off` 0.062403,
+`auto`, `on` and `emulate` 0.063971 (+0.001568). These three modes give the
+same logits.
+
+Record bias. The `Q8_0` record overpredicts. At pp16384 it predicts 11957.5 ms
+GPU-only and 8844.4 ms paired. The measured medians are 10583.5 ms (`off`) and
+7996.0 ms (`auto`). Thus the model is 13.0 % high for GPU-only and 10.6 % high
+for pairs. The record has these terms:
+
+- `fixed_per_chunk_ms` is 205.8 ms. It is the mean dispatch gap of one chunk
+  in the rocprofv3 trace of `off`. The MQ6 record uses 29.9 ms.
+- `alpha_overlap` is 1.0. The fit gave no penalty: common GPU kernels ran 114.9 ms
+  faster with the NPU active. The fit floors alpha at 1.0, so the record has no
+  co-run slowdown.
+- `margin` is 0.0.
+
+The GPU-only error is larger, so the model favors the NPU. The crossover `n*`
+is 1152 rows. The 16K gate passes with a 24 % gain. No speed gate measures
+`Q8_0` between 1K and 8K rows or at 57K. The record GPU terms were measured
+before the beta MoE combine v2 kernel. That kernel speeds up the MoE in every
+mode, so the record now overpredicts both times by more. A quiet-host
+re-capture and refit can remove the bias. It needs new G4 and G5 runs.
 
 ## Generic co-processor stage (`hipfire_runtime::coproc`, 0.4.4)
 
