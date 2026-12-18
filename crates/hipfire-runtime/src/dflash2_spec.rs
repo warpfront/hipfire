@@ -96,6 +96,13 @@ fn tracing_windows() -> bool {
     WINDOW_TRACE.lock().unwrap().is_some()
 }
 
+fn phase_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hipfire_config::developer_var("HIPFIRE_DFLASH_PHASE_LOG").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 /// Developer oracle hook: force the graph-captured draft window on (`Some(true)`),
 /// off (`Some(false)`), or back to `HIPFIRE_DFLASH_DRAFT_GRAPH` (`None`) for every
 /// speculator built after this call.
@@ -884,9 +891,16 @@ impl Speculator for Dflash2Speculator {
         }
         let h = self.config.hidden;
         let drafts_n = b - 1;
+        let phase_log = phase_log_enabled();
         let traced = tracing_windows();
-        let t_draft = traced.then(|| {
+        let t_win = phase_log.then(|| {
             let _ = gpu.hip.device_synchronize();
+            std::time::Instant::now()
+        });
+        let t_draft = (traced || phase_log).then(|| {
+            if !phase_log {
+                let _ = gpu.hip.device_synchronize();
+            }
             std::time::Instant::now()
         });
         draft_forward_block(
@@ -906,7 +920,7 @@ impl Speculator for Dflash2Speculator {
             let _ = gpu.hip.device_synchronize();
             t.elapsed().as_secs_f64() * 1e3
         });
-        let t_selector = traced.then(std::time::Instant::now);
+        let t_selector = (traced || phase_log).then(std::time::Instant::now);
 
         // Selector over the target head's logits of the draft rows 1..b.
         let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
@@ -937,23 +951,30 @@ impl Speculator for Dflash2Speculator {
             sampled.then_some(uniforms.as_slice()),
             selector_penalty.as_mut(),
         )?;
-        if let (Some(draft_ms), Some(t_selector)) = (draft_ms, t_selector) {
-            let selector_ms = t_selector.elapsed().as_secs_f64() * 1e3;
-            let hidden = gpu
-                .download_f32(&hidden_rows)
-                .map_err(|e| format!("Dflash2Speculator trace download: {e}"))?;
-            let trace = DraftWindowTrace {
-                position,
-                seed,
-                block: b,
-                tokens: proposal.tokens.clone(),
-                confidence_bits: proposal.confidence.iter().map(|c| c.to_bits()).collect(),
-                hidden_fnv: fnv1a_f32_bits(&hidden[..drafts_n * h]),
-                draft_ms,
-                selector_ms,
-            };
-            if let Some(log) = WINDOW_TRACE.lock().unwrap().as_mut() {
-                log.push(trace);
+        let sel_ms = t_selector.map(|t| {
+            if phase_log {
+                let _ = gpu.hip.device_synchronize();
+            }
+            t.elapsed().as_secs_f64() * 1e3
+        });
+        if traced {
+            if let (Some(draft_ms), Some(selector_ms)) = (draft_ms, sel_ms) {
+                let hidden = gpu
+                    .download_f32(&hidden_rows)
+                    .map_err(|e| format!("Dflash2Speculator trace download: {e}"))?;
+                let trace = DraftWindowTrace {
+                    position,
+                    seed,
+                    block: b,
+                    tokens: proposal.tokens.clone(),
+                    confidence_bits: proposal.confidence.iter().map(|c| c.to_bits()).collect(),
+                    hidden_fnv: fnv1a_f32_bits(&hidden[..drafts_n * h]),
+                    draft_ms,
+                    selector_ms,
+                };
+                if let Some(log) = WINDOW_TRACE.lock().unwrap().as_mut() {
+                    log.push(trace);
+                }
             }
         }
         // Verify only the confident prefix of the drafts: an unconfident draft
@@ -964,8 +985,21 @@ impl Speculator for Dflash2Speculator {
         let mut block = Vec::with_capacity(drafts.len() + 1);
         block.push(seed);
         block.extend_from_slice(drafts);
+        let t_verify = phase_log.then(std::time::Instant::now);
         let result = self.verify_window(gpu, target, position, &block, Some(&proposal), max_emit);
         let step = self.settle(gpu, target, result)?;
+        if let (Some(t_win), Some(t_v), Some(d_ms), Some(s_ms)) =
+            (t_win, t_verify, draft_ms, sel_ms)
+        {
+            let _ = gpu.hip.device_synchronize();
+            let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+            let tot_ms = t_win.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[dflash2-phase] pos={position} b={b} verify_rows={} acc={} draft={d_ms:.2}ms sel={s_ms:.2}ms verify_commit={v_ms:.2}ms total={tot_ms:.2}ms",
+                block.len(),
+                step.accepted
+            );
+        }
         if let Some(lookup) = self.lookup.as_mut() {
             lookup.observe_neural(
                 block.len(),

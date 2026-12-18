@@ -3187,6 +3187,20 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 kernels::QWEN4_MOE_ROTATE128_I8_SRC,
                 ["qwen4_moe_rotate128_i8"]
             );
+            add!(
+                "qwen4_moe_ep_a8_opt_gfx12",
+                kernels::QWEN4_MOE_EP_A8_OPT_SRC,
+                [
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt1",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt2",
+                    "qwen4_moe_ep_a8_opt_down_nt1",
+                    "qwen4_moe_ep_a8_opt_down_nt2",
+                    "qwen4_moe_ep_a8_opt_down_planar_nt1",
+                    "qwen4_moe_ep_a8_opt_down_planar_nt2",
+                ]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",

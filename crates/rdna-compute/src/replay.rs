@@ -1193,8 +1193,31 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_down_nt2"
             | "qwen4_moe_ep_a8_down_planar_nt1"
             | "qwen4_moe_ep_a8_down_planar_nt2"
+            | "qwen4_moe_ep_a8_opt_down_nt1"
+            | "qwen4_moe_ep_a8_opt_down_nt2"
+            | "qwen4_moe_ep_a8_opt_down_planar_nt1"
+            | "qwen4_moe_ep_a8_opt_down_planar_nt2"
     ) {
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
+    }
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_rot_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_rot_planar_nt2"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt1"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt2"
+    ) {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            write(32),
+            read(40),
+            read(48),
+        ]);
     }
     // Grouped BF16-input down combine (v1 and v2 twins, all arches): y_grouped, inverse_perm,
     // topk_weights read; x_residual is updated in place (`+=`), recorded as a write; then
@@ -2302,8 +2325,24 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_down_nt2"
             | "qwen4_moe_ep_a8_down_planar_nt1"
             | "qwen4_moe_ep_a8_down_planar_nt2"
+            | "qwen4_moe_ep_a8_opt_down_nt1"
+            | "qwen4_moe_ep_a8_opt_down_nt2"
+            | "qwen4_moe_ep_a8_opt_down_planar_nt1"
+            | "qwen4_moe_ep_a8_opt_down_planar_nt2"
     ) {
         return Some(64);
+    }
+    // Fused A8 gate/up + rotate128: 7 ptr + 7 i32 = 84 explicit bytes, padded to 16 B = 96.
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_rot_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_rot_planar_nt2"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt1"
+            | "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt2"
+    ) {
+        return Some(96);
     }
     // Grouped BF16-input down combine: 4 ptr + dim,k_top,grouped_rows,n_tokens = 48 bytes.
     if matches!(

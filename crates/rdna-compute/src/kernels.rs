@@ -12584,3 +12584,10 @@ pub const QWEN4_MOE_EP_A8_ROT_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_ep_a8.gfx12.hip"),
     include_str!("../../../kernels/src/qwen4_moe_ep_a8_rot.gfx12.hip")
 );
+/// Optimized small-M / verify A8 grouped MoE kernels on gfx1201: fused gate/up + SwiGLU + FWHT128 +
+/// A8 down-producer (both non-planar QT44 and drop-zero planar) and vectorized b128 down GEMM.
+pub const QWEN4_MOE_EP_A8_OPT_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_opt.gfx12.hip")
+);

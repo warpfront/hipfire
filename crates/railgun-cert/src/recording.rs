@@ -4755,6 +4755,12 @@ pub const SITES: &[Site] = &[
         decisions: &["qwen4-moe-glue-fold-eager"],
     },
     Site {
+        file: "rdna-compute/src/qwen4_moe_ep_a8.rs",
+        function: "qwen4_moe_opt_rot_fold_applies",
+        occurrences: 1,
+        decisions: &["qwen4-moe-glue-fold-eager"],
+    },
+    Site {
         file: "rdna-compute/src/tensor_ops.rs",
         function: "applies",
         occurrences: 2,

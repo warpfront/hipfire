@@ -8340,6 +8340,27 @@ fn prefill_expert_iu4_gate_up_stage(
     )?;
     if expert_iu4_is_a8(p) {
         let xq = hip!(gpu.qwen4_moe_rotate256_i8(p.x_norm_batch, plan.hidden, plan.rows))?;
+        if gpu.qwen4_moe_opt_rot_fold_applies(
+            2 * plan.intermediate,
+            plan.hidden,
+            plan.hidden,
+            plan.intermediate,
+            plan.grouped_rows,
+            plan.k_top,
+            plan.total_slots,
+        ) {
+            return hip!(gpu.gemm_qwen4_moe_gate_up_silu_a8_opt_rot_sym(
+                p.expert_gate_up_ptrs,
+                p.expert_tile_ids,
+                p.sorted_slot_index,
+                &xq,
+                2 * plan.intermediate,
+                plan.hidden,
+                plan.k_top,
+                plan.grouped_rows,
+                plan.rows,
+            ));
+        }
         return hip!(gpu.gemm_qwen4_moe_gate_up_silu_a8_sym(
             p.expert_gate_up_ptrs,
             p.expert_tile_ids,
@@ -8391,6 +8412,26 @@ fn prefill_expert_iu4_down_stage(
         "down rows",
     )?;
     if expert_iu4_is_a8(p) {
+        if gpu.qwen4_moe_opt_rot_fold_applies(
+            2 * plan.intermediate,
+            plan.hidden,
+            plan.hidden,
+            plan.intermediate,
+            plan.grouped_rows,
+            plan.k_top,
+            plan.total_slots,
+        ) {
+            return hip!(gpu.gemm_qwen4_moe_down_a8_opt_rot_sym(
+                p.expert_down_ptrs,
+                p.expert_tile_ids,
+                p.sorted_slot_index,
+                &y,
+                plan.hidden,
+                plan.intermediate,
+                plan.grouped_rows,
+                plan.total_slots,
+            ));
+        }
         let xq = hip!(gpu.qwen4_moe_rotate128_i8(
             &h,
             p.sorted_slot_index,
