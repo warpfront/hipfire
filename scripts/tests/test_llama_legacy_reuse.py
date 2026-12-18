@@ -45,4 +45,4 @@ if __name__ == "__main__":
             check(d, sys.argv[2])
         finally:
             rc = d.close()
-        sys.exit(rc)
+        sys.exit(1 if rc else 0)
