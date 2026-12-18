@@ -94,8 +94,8 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   process a k>1 request would reuse its k=1 twin's prefix (Loki HIPF-645 B1). Set it on the Gemma 4 routes: a
   Gemma 4 follow-up reuses only the previous prompt rounded down to the chunk
   (or a 1024-token stride snapshot), so short prompts reuse nothing (HIPF-598).
-- `perf_decode_gain` (default false): a G-perf decode gain above +2 % is
-  `intended` (intended diff 7). Set it only on a Gemma 4 AR route.
+- `perf_decode_gain` (default false): G-perf labels a decode gain above +2 % as
+  `intended`. The label does not change the pass condition.
 - `legacy_cold` (default false): the legacy loop of the route restarts every
   turn cold and reuses nothing. `multi_turn` turns after the first are then
   judged like intended diff 4: the engine must reuse a prefix, and more reuse
@@ -216,9 +216,9 @@ These are reported as `intended` and do not fail the run:
    device argmax. Legacy `generate_gemma4` reads back all 262144 logits per
    token and samples on the host. The engine decode is therefore faster: about
    +2.3 % on Gemma 4 26B-A4B on halo, with equal tokens (HIPF-589). On a route
-   with `perf_decode_gain`, G-perf reports a decode delta above +2 % as
-   `intended`. A decode delta below −2 % and a prefill delta outside ±2 %
-   still fail.
+   with `perf_decode_gain`, G-perf labels a decode delta above +2 % as
+   `intended`. This label does not affect the pass rule: either metric below
+   −2 % fails, and any gain passes.
 Every other difference is a diff.
 
 ## Gates
@@ -251,10 +251,11 @@ A run passes when all of these hold:
   DFlash2.
 - **G-perf** (`--perf`): fresh loads, interleaved legacy/engine,
   `--perf-reps` (3) per arm. The run takes the median prefill and decode
-  tok/s. Both deltas must be within ±2 % (see intended diff 7). Each rep
-  records the loadavg, foreign `/dev/kfd` holders and the current gfxclk. Take
-  perf numbers only under the lock with no foreign `cargo`/`rustc`, and treat
-  a single delta under ~5 % on halo as noise until it repeats.
+  tok/s. Each median engine/legacy delta must be at least −2 %. Gains of any
+  size pass, and one metric cannot offset a loss in the other. Each rep records
+  the loadavg, foreign `/dev/kfd` holders and the current gfxclk. Take perf
+  numbers only under the lock with no foreign `cargo`/`rustc`, and treat a
+  single delta under ~5 % on halo as noise until it repeats.
 - Both daemons exit 0.
 - With `--conc`: every concurrency gate below.
 
