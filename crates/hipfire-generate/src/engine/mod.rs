@@ -191,7 +191,11 @@ pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), St
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
     let lane_gated = model.is_some_and(|m| {
         let deepseek4_ar = m.deepseek4().is_some_and(|b| {
-            m.speculator.is_none() && b.engine_auto_supported() && deepseek4_admits(m).is_ok()
+            deepseek4_auto_ar(
+                b.engine_auto_supported(),
+                m.speculator.is_some(),
+                deepseek4_admits(m),
+            )
         });
         auto_runs_engine(
             m.gemma4().is_some(),
@@ -202,6 +206,15 @@ pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &
         )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
+}
+
+/// Whether `auto` runs a single-device DeepSeek V4 load on the engine: only
+/// the gated Flash MQ2R AR route ([`Deepseek4Bundle::engine_auto_supported`]),
+/// without a drafter, on a load the engine admits ([`deepseek4_admits`]).
+///
+/// [`Deepseek4Bundle::engine_auto_supported`]: hipfire_arch_deepseek4::Deepseek4Bundle::engine_auto_supported
+fn deepseek4_auto_ar(supported: bool, has_speculator: bool, admits: Result<(), String>) -> bool {
+    supported && !has_speculator && admits.is_ok()
 }
 
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
@@ -1342,6 +1355,26 @@ mod tests {
                 "Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
+    }
+
+    #[test]
+    fn deepseek4_auto_needs_the_gated_route_no_drafter_and_admission() {
+        let ep = || Err("DeepSeek4 EP keeps the legacy loop".to_string());
+        assert!(
+            deepseek4_auto_ar(true, false, Ok(())),
+            "gated Flash MQ2R AR"
+        );
+        // MQ2RXT, other V4 checkpoints and non-gfx1151 backends are unsupported.
+        assert!(
+            !deepseek4_auto_ar(false, false, Ok(())),
+            "unsupported route"
+        );
+        assert!(!deepseek4_auto_ar(true, true, Ok(())), "loaded drafter");
+        assert!(
+            !deepseek4_auto_ar(true, false, ep()),
+            "EP, PP or no prefill scratch"
+        );
+        assert!(!deepseek4_auto_ar(false, true, ep()));
     }
 
     #[test]

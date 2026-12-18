@@ -106,18 +106,17 @@ pub fn stage_continuous_batch(
         if requested > 1 {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, and eligible single-device DS4).
-            let ds4_lanes_allowed = m.arch_id != hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID
-                || ds4_engine_lanes_allowed(
-                    m.deepseek4().is_some(),
-                    m.speculator.is_some(),
-                    m.pp,
-                    m.ep.is_some(),
-                    req.row_budget,
-                    requested,
-                );
-            if m.arch_id == hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID
-                && req.row_budget < requested
-            {
+            let ds4 = m.arch_id == hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID;
+            let ds4_lanes_allowed = ds4_engine_lanes_allowed(
+                ds4,
+                m.deepseek4().is_some(),
+                m.speculator.is_some(),
+                m.pp,
+                m.ep.is_some(),
+                req.row_budget,
+                requested,
+            );
+            if ds4 && hipfire_runtime::config::engine_loop() && req.row_budget < requested {
                 eprintln!(
                     "[daemon] deepseek4 engine lanes refused: row_budget={} is below lanes={requested} — fallback to sequential",
                     req.row_budget
@@ -571,9 +570,12 @@ pub fn stage_continuous_batch(
     Ok(out)
 }
 
-/// DeepSeek4 engine lanes use only the ordinary single-device AR bundle.
-/// A loaded drafter disables them even when `serve.batch_spec` is off.
+/// Whether a load may stage engine lanes as far as DeepSeek4 is concerned:
+/// other architectures pass. DeepSeek4 engine lanes use only the ordinary
+/// single-device AR bundle. A loaded drafter disables them even when
+/// `serve.batch_spec` is off.
 fn ds4_engine_lanes_allowed(
+    ds4: bool,
     single_gpu_bundle: bool,
     has_speculator: bool,
     pp: usize,
@@ -581,7 +583,7 @@ fn ds4_engine_lanes_allowed(
     row_budget: usize,
     requested: usize,
 ) -> bool {
-    single_gpu_bundle && !has_speculator && pp == 1 && !has_ep && row_budget >= requested
+    !ds4 || (single_gpu_bundle && !has_speculator && pp == 1 && !has_ep && row_budget >= requested)
 }
 
 /// Return `gpu` from a finished planned kernel route to lazy loading: the
@@ -1362,13 +1364,17 @@ mod tests {
 
     #[test]
     fn ds4_engine_lanes_require_single_device_ar_without_a_drafter_or_split_epoch() {
-        assert!(ds4_engine_lanes_allowed(true, false, 1, false, 4, 4));
+        assert!(ds4_engine_lanes_allowed(true, true, false, 1, false, 4, 4));
         // The attached draft is disqualifying even when the request flag is off.
-        assert!(!ds4_engine_lanes_allowed(true, true, 1, false, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, true, true, 1, false, 4, 4));
         // Heterogeneous bundles are not the single-GPU DeepSeek4 bundle.
-        assert!(!ds4_engine_lanes_allowed(false, false, 1, false, 4, 4));
-        assert!(!ds4_engine_lanes_allowed(true, false, 2, false, 4, 4));
-        assert!(!ds4_engine_lanes_allowed(true, false, 1, true, 4, 4));
-        assert!(!ds4_engine_lanes_allowed(true, false, 1, false, 3, 4));
+        assert!(!ds4_engine_lanes_allowed(
+            true, false, false, 1, false, 4, 4
+        ));
+        assert!(!ds4_engine_lanes_allowed(true, true, false, 2, false, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, true, false, 1, true, 4, 4));
+        assert!(!ds4_engine_lanes_allowed(true, true, false, 1, false, 3, 4));
+        // Other architectures are not gated by the DeepSeek4 facts.
+        assert!(ds4_engine_lanes_allowed(false, false, true, 2, true, 1, 4));
     }
 }
