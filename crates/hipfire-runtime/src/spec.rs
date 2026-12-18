@@ -288,6 +288,20 @@ pub trait SpecTarget {
         block_size: usize,
     ) -> Result<Box<dyn SpecScratch>, String>;
 
+    /// A target that owns session restore needs the full prompt, not just
+    /// the suffix after the planned hit.
+    fn ngram_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        _prompt: &[u32],
+        suffix: &[u32],
+        start: usize,
+        reset: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<SpecAdvance, String> {
+        self.spec_advance(gpu, suffix, start, reset, abort, None)
+    }
+
     /// Advance the target over `tokens` from absolute `start_pos` (chunked,
     /// abortable), returning the greedy argmax at the LAST position. `reset`
     /// zeroes recurrent + KV state first (cache-miss prefill); `false` continues
@@ -2503,7 +2517,10 @@ impl NgramCache {
     #[inline]
     pub fn predict(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         let map = self.bigram.get(&(a, b))?;
-        let (&tok, &cnt) = map.iter().max_by_key(|(_, &c)| c)?;
+        // Equal counts take the lowest token: HashMap order differs per instance.
+        let (&tok, &cnt) = map
+            .iter()
+            .max_by_key(|&(&t, &c)| (c, std::cmp::Reverse(t)))?;
         if cnt >= self.min_count {
             Some((tok, cnt))
         } else {
@@ -2644,6 +2661,15 @@ impl PldMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngram_ties_pick_the_lowest_token_in_every_cache() {
+        for _ in 0..32 {
+            let mut cache = NgramCache::new(1);
+            cache.observe_many(&[1, 2, 23, 1, 2, 22, 1, 2, 24]);
+            assert_eq!(cache.predict(1, 2), Some((22, 1)));
+        }
+    }
 
     #[test]
     fn dense_terminal_repair_keeps_only_rows_the_window_ran() {

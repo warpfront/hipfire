@@ -3387,7 +3387,12 @@ pub fn vmm_loaded_ack(
             .and_then(|s| s.mesh_family()?.mesh_lanes())
             .is_some_and(|l| l.windows());
         v["continuous_batch_spec"] = serde_json::json!(windows);
-        v["continuous_batch_spec_mode"] = serde_json::json!(if windows { "eagle" } else { "off" });
+        v["continuous_batch_spec_mode"] = m
+            .speculator
+            .as_deref()
+            .filter(|_| windows)
+            .map_or("off", |spec| spec.name())
+            .into();
         return v.to_string();
     }
     if m.qwen4().is_some() {

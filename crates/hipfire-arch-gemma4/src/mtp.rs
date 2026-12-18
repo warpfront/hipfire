@@ -30,12 +30,14 @@ use crate::drafter::{
 };
 use crate::forward::{decode_step, forward_batch_spec};
 use hipfire_runtime::hfq::HfqFile;
+use hipfire_runtime::lane_store::{LaneDrafter, WindowCapture};
 use hipfire_runtime::llama::{argmax, reset_cpu_sampler_rng, sample_top_k_p};
+use hipfire_runtime::mesh_family::LaneWindow;
 use hipfire_runtime::sampler::{sample_cpu, SamplerConfig};
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{
-    accept_greedy_prefix, GreedyAccept, MtpDrafter, MtpWindow, PrefillOutcome, SpecAdvance,
-    SpecGrammar, SpecRequestConfig, SpecScratch, SpecTarget,
+    accept_greedy_prefix, MtpDrafter, MtpWindow, PrefillOutcome, SpecAdvance, SpecGrammar,
+    SpecRequestConfig, SpecScratch, SpecTarget, Speculator,
 };
 use hipfire_runtime::spec_sampling::{accept_naive_prefix, naive_target_sampler, PenaltyHistory};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -264,11 +266,6 @@ impl Gemma4Drafter {
             .map_err(|e| format!("gemma4 drafter: lane hidden copy: {e:?}"))
     }
 
-    /// The target holds the pending seed's row, which the next round attends.
-    pub(crate) fn seed_row_cached(&self) -> bool {
-        self.seed_row_cached
-    }
-
     /// Free this drafter's buffers; the last fork frees the shared core.
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
         let _ = gpu.free_tensor(self.pending_hidden);
@@ -332,46 +329,92 @@ impl Gemma4Drafter {
         }
         Ok(block)
     }
+}
 
-    /// Commit a greedy window whose `block` the target verified elsewhere
-    /// (an engine lane epoch): `picks` and post-norm `hidden` rows are the
-    /// block's. The caller advances the target to `position + committed`.
-    pub(crate) fn commit_greedy(
+fn eagle(spec: &mut dyn Speculator) -> Result<&mut Gemma4Drafter, String> {
+    spec.drafter_any_mut()
+        .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
+        .ok_or_else(|| "expected the Gemma 4 EAGLE drafter".into())
+}
+
+impl LaneDrafter for Gemma4Drafter {
+    fn park(
         &mut self,
         gpu: &mut Gpu,
-        block: &[u32],
-        picks: &[u32],
-        hidden: &GpuTensor,
-        dim: usize,
-        eos: u32,
-    ) -> Result<MtpWindow, String> {
-        let accept = accept_greedy_prefix(&block[1..], picks, Some(eos));
-        self.finish_window(gpu, accept, block.len(), hidden, dim, block.len() - 1)
+        from: &mut dyn Speculator,
+        _emitted: &[u32],
+    ) -> Result<(), String> {
+        self.adopt_window(gpu, eagle(from)?)
+    }
+
+    fn unpark(&mut self, gpu: &mut Gpu, to: &mut dyn Speculator) -> Result<(), String> {
+        eagle(to)?.adopt_window(gpu, self)
+    }
+
+    fn cached_seed(&self) -> bool {
+        self.seed_row_cached
+    }
+
+    fn capture(&self) -> WindowCapture {
+        WindowCapture::Hidden {
+            dim: self.config.backbone_hidden,
+        }
+    }
+
+    fn max_drafts(&self) -> usize {
+        self.k
+    }
+
+    fn draft(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.draft_block(gpu, gemma4(target)?, position, seed, k)
+    }
+
+    fn singleton(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<LaneWindow, String> {
+        let eos = target.eos_token();
+        let window = self.mtp_step(gpu, target, position, seed, &[], k, eos, None)?;
+        Ok(LaneWindow {
+            committed: window.committed,
+            accepted: window.accepted,
+            ar: false,
+        })
+    }
+
+    fn free(self: Box<Self>, gpu: &mut Gpu) {
+        self.free_gpu(gpu);
     }
 
     /// The last committed token stays pending, conditioned on the verify
     /// hidden of the row before it; its own row is cached when the block
     /// verified past it.
-    fn finish_window(
+    fn commit(
         &mut self,
         gpu: &mut Gpu,
-        accept: GreedyAccept,
+        tokens: &[u32],
         block_len: usize,
-        hidden: &GpuTensor,
-        dim: usize,
-        drafts: usize,
-    ) -> Result<MtpWindow, String> {
-        let committed = accept.committed.len();
+        hidden: Option<&GpuTensor>,
+    ) -> Result<(), String> {
+        let hidden = hidden.ok_or("EAGLE needs post-norm verify rows")?;
+        let dim = self.config.backbone_hidden;
+        let committed = tokens.len();
         self.seed_row_cached = committed < block_len;
         let row = hidden.sub_offset((committed - 1) * dim, dim);
         gpu.hip
             .memcpy_dtod_at(&self.pending_hidden.buf, 0, &row.buf, 0, dim * 4)
-            .map_err(|e| format!("gemma4 drafter: capture verify hidden: {e:?}"))?;
-        Ok(MtpWindow {
-            committed: accept.committed,
-            accepted: accept.accepted,
-            drafts_generated: drafts,
-        })
+            .map_err(|e| format!("gemma4 drafter: capture verify hidden: {e:?}"))
     }
 }
 
@@ -449,7 +492,7 @@ impl MtpDrafter for Gemma4Drafter {
             });
         }
         let k = k.min(self.k);
-        let block = self.draft_block(gpu, bundle, position, seed, k)?;
+        let block = self.draft(gpu, bundle, position, seed, k)?;
         let core = self
             .core
             .lock()
@@ -485,7 +528,12 @@ impl MtpDrafter for Gemma4Drafter {
         // The seed and every committed token but the last are in the KV; the
         // last stays pending, conditioned on the hidden of the row before it.
         bundle.state.n_tokens = position + accept.committed.len();
-        self.finish_window(gpu, accept, block.len(), &hidden, dim, k)
+        self.commit(gpu, &accept.committed, block.len(), Some(&hidden))?;
+        Ok(MtpWindow {
+            committed: accept.committed,
+            accepted: accept.accepted,
+            drafts_generated: k,
+        })
     }
 
     fn mtp_forced_advance(
@@ -568,6 +616,26 @@ impl SpecTarget for Gemma4Bundle {
         _block_size: usize,
     ) -> Result<Box<dyn SpecScratch>, String> {
         Ok(Box::new(NoScratch))
+    }
+
+    fn ngram_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        _suffix: &[u32],
+        start: usize,
+        _reset: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<SpecAdvance, String> {
+        let Some(logits) = self.prefill_abortable(gpu, prompt, start, SessionRoute::Mtp, abort)?
+        else {
+            self.reset_recurrent(gpu)?;
+            return Ok(SpecAdvance::Aborted);
+        };
+        Ok(SpecAdvance::Ready {
+            last_argmax: argmax(&logits),
+            last_logits: Some(logits),
+        })
     }
 
     fn spec_advance(

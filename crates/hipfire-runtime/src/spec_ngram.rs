@@ -23,12 +23,14 @@
 //! (high prompt-copy). On pure-attention targets the verify is block-parallel,
 //! so model-free spec wins broadly.
 
+use crate::lane_store::{LaneDrafter, WindowCapture};
+use crate::mesh_family::LaneWindow;
 use crate::spec::{
     accept_greedy_prefix, terminal_prefix_replay, NgramCache, PldMatcher, PrefillOutcome,
     SpecAdvance, SpecGrammar, SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator,
 };
 use crate::spec_sampling::sample_host_nucleus;
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 /// A token-only block drafter: it proposes a continuation block from the
 /// committed token history and maintains whatever CPU state it needs. The GPU
@@ -59,6 +61,9 @@ pub struct NgramDrafter {
     /// The rendered prompt, kept so PLD/bigram see the full context (prompt +
     /// emitted) — PLD's biggest wins are copies from the prompt.
     prompt: Vec<u32>,
+    /// Each prompt starts a fresh bigram cache. Engine lanes cannot see the
+    /// other requests' output, so their singleton reference must not see it.
+    request_local: bool,
 }
 
 impl NgramDrafter {
@@ -77,13 +82,23 @@ impl NgramDrafter {
             ngram: NgramCache::new(min_count),
             pld,
             prompt: Vec::new(),
+            request_local: false,
         }
+    }
+
+    /// Forget earlier requests' bigrams at every prompt (HIPF-1465).
+    pub fn request_local(mut self) -> Self {
+        self.request_local = true;
+        self
     }
 }
 
 impl BlockDrafter for NgramDrafter {
     fn prefill_seed(&mut self, prompt_tokens: &[u32]) {
         self.prompt.clear();
+        if self.request_local {
+            self.ngram = NgramCache::new(self.ngram.min_count);
+        }
         self.prompt.extend_from_slice(prompt_tokens);
         self.ngram.observe_many(prompt_tokens);
     }
@@ -143,6 +158,153 @@ impl BlockDrafter for NgramDrafter {
     }
 }
 
+/// One parked n-gram window drafter.
+pub(crate) struct NgramLane {
+    drafter: NgramDrafter,
+    history: Vec<u32>,
+    max_drafts: usize,
+}
+
+impl NgramLane {
+    fn park_state(&mut self, from: &mut NgramDrafter, emitted: &[u32]) {
+        std::mem::swap(&mut self.drafter, from);
+        self.history.clear();
+        self.history.extend_from_slice(emitted);
+    }
+
+    fn unpark_state(&mut self, to: &mut NgramDrafter) {
+        std::mem::swap(&mut self.drafter, to);
+    }
+}
+
+fn chain(spec: &mut dyn Speculator) -> Option<&mut ChainSpeculator<NgramDrafter>> {
+    spec.drafter_any_mut()?.downcast_mut()
+}
+
+pub(crate) fn fork_lane(spec: &mut dyn Speculator) -> Option<NgramLane> {
+    let chain = chain(spec)?;
+    if chain.sample_temp > 1e-6 {
+        return None;
+    }
+    Some(NgramLane {
+        drafter: NgramDrafter {
+            request_local: chain.drafter.request_local,
+            ..NgramDrafter::new(chain.drafter.ngram.min_count, chain.block_size)
+        },
+        history: Vec::new(),
+        max_drafts: chain.block_size - 1,
+    })
+}
+
+impl LaneDrafter for NgramLane {
+    fn park(
+        &mut self,
+        _gpu: &mut Gpu,
+        from: &mut dyn Speculator,
+        emitted: &[u32],
+    ) -> Result<(), String> {
+        let from = chain(from).ok_or("not an n-gram chain")?;
+        if from.sample_temp > 1e-6 {
+            return Err("NgramLane: sampled requests cannot use window lanes".into());
+        }
+        self.park_state(&mut from.drafter, emitted);
+        Ok(())
+    }
+
+    fn unpark(&mut self, _gpu: &mut Gpu, to: &mut dyn Speculator) -> Result<(), String> {
+        let to = chain(to).ok_or("not an n-gram chain")?;
+        self.unpark_state(&mut to.drafter);
+        Ok(())
+    }
+
+    fn capture(&self) -> WindowCapture {
+        WindowCapture::Picks
+    }
+
+    fn max_drafts(&self) -> usize {
+        self.max_drafts
+    }
+
+    fn draft(
+        &mut self,
+        _gpu: &mut Gpu,
+        _target: &mut dyn SpecTarget,
+        _position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let mut block = Vec::with_capacity(k.saturating_add(1));
+        block.push(seed);
+        block.extend(self.drafter.propose(&self.history, seed, k));
+        Ok(block)
+    }
+
+    fn singleton(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<LaneWindow, String> {
+        let block = self.draft(gpu, target, position, seed, k)?;
+        let mut scratch = target.new_spec_scratch(gpu, block.len())?;
+        let verified =
+            verify_greedy_block(target, gpu, &block, position, scratch.as_mut(), block.len());
+        scratch.free(gpu);
+        let accepted = verified?;
+        self.commit(gpu, &accepted.committed, block.len(), None)?;
+        Ok(LaneWindow {
+            committed: accepted.committed,
+            ar: false,
+            accepted: accepted.accepted,
+        })
+    }
+
+    fn commit(
+        &mut self,
+        _gpu: &mut Gpu,
+        committed: &[u32],
+        _block_len: usize,
+        _hidden: Option<&GpuTensor>,
+    ) -> Result<(), String> {
+        self.drafter.observe(&self.history, committed);
+        self.history.extend_from_slice(committed);
+        Ok(())
+    }
+}
+
+fn commit_verified_prefix(
+    target: &mut dyn SpecTarget,
+    gpu: &mut Gpu,
+    block: &[u32],
+    picks: Vec<u32>,
+    position: usize,
+    scratch: &mut dyn SpecScratch,
+    max_emit: usize,
+) -> Result<crate::spec::GreedyAccept, String> {
+    let mut accepted = accept_greedy_prefix(&block[1..], &picks, None);
+    if accepted.committed.len() > max_emit {
+        let keep = max_emit.max(1);
+        accepted.accepted = keep.saturating_sub(1).min(accepted.accepted);
+        accepted.committed.truncate(keep);
+    }
+    target.commit_prefix(gpu, block, accepted.accepted, position, scratch)?;
+    Ok(accepted)
+}
+
+fn verify_greedy_block(
+    target: &mut dyn SpecTarget,
+    gpu: &mut Gpu,
+    block: &[u32],
+    position: usize,
+    scratch: &mut dyn SpecScratch,
+    max_emit: usize,
+) -> Result<crate::spec::GreedyAccept, String> {
+    let picks = target.verify_block(gpu, block, position, scratch, None)?;
+    commit_verified_prefix(target, gpu, block, picks, position, scratch, max_emit)
+}
+
 /// Arch-agnostic chain speculator over any [`BlockDrafter`]. Owns the target
 /// verify scratch (built lazily on first `prefill` via
 /// [`SpecTarget::new_spec_scratch`]) and the verify/accept/commit flow.
@@ -183,7 +345,7 @@ impl<D: BlockDrafter> ChainSpeculator<D> {
     }
 }
 
-impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
+impl<D: BlockDrafter + 'static> Speculator for ChainSpeculator<D> {
     fn name(&self) -> &'static str {
         "ngram"
     }
@@ -207,8 +369,14 @@ impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
         // Advance the target over the prompt (miss → reset + full) or just the
         // new suffix (hit → no reset, from prefill_start). The target owns the
         // chunked/abortable forward; we only need its KV + recurrent state moved.
-        let start = if cache_hit { prefill_start } else { 0 };
-        let adv = target.spec_advance(gpu, prefill_tokens, start, !cache_hit, abort, None)?;
+        let adv = target.ngram_prefill(
+            gpu,
+            prompt_tokens,
+            prefill_tokens,
+            if cache_hit { prefill_start } else { 0 },
+            !cache_hit,
+            abort,
+        )?;
         let first_token = match adv {
             SpecAdvance::Aborted => return Ok(PrefillOutcome::Aborted),
             SpecAdvance::Ready {
@@ -284,14 +452,10 @@ impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
             .as_deref_mut()
             .ok_or("ChainSpeculator: step before prefill")?;
 
-        // Verify: target snapshots its pre-state into `scratch`, runs the block,
-        // leaves state advanced by b. Greedy → per-position argmax; sampled →
-        // per-position sample at temp/(top_k,top_p) (faithful for a point-mass
-        // n-gram draft via the same accept-prefix below). The trailing `None`
-        // hidden_out sink is the DFlash hidden-capture arg the n-gram path never
-        // uses.
-        let picks = if sampled {
-            target.verify_block_sampled(
+        // Verify, accept, and commit. Both singleton and lane windows use the
+        // same greedy target path; sampled chains supply their sampled picks.
+        let acc = if sampled {
+            let picks = target.verify_block_sampled(
                 gpu,
                 &block,
                 position,
@@ -300,33 +464,18 @@ impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
                 s_top_p,
                 s_top_k,
                 &mut rng_state,
-            )?
+            )?;
+            commit_verified_prefix(target, gpu, &block, picks, position, scratch, max_emit)?
         } else {
-            target.verify_block(gpu, &block, position, scratch, None)?
+            verify_greedy_block(target, gpu, &block, position, scratch, max_emit)?
         };
-
-        // Shared accept-prefix (eos=None: EOS handled downstream by the daemon
-        // decode loop). `committed` = accepted drafts ++ bonus. Faithful in both
-        // modes: greedy accepts on argmax match, sampled on target-sample match.
-        let mut acc = accept_greedy_prefix(&draft, &picks, None);
-        // Clamp accept so emit.len() (= accepted + 1) never exceeds max_emit
-        // *before* commit_prefix advances target state past the budget.
-        if acc.committed.len() > max_emit {
-            let keep = max_emit.max(1);
-            acc.accepted = keep.saturating_sub(1).min(acc.accepted);
-            acc.committed.truncate(keep);
-        }
         let bonus = *acc
             .committed
             .last()
             .expect("eos=None always yields a bonus");
 
-        // Fix target state to the committed prefix block[..accept_len+1] (the
-        // target decides full-accept-skip vs rewind+replay vs no-op internally).
-        target.commit_prefix(gpu, &block, acc.accepted, position, scratch)?;
         // Persist the advanced sampled-verify RNG stream (no-op in greedy mode).
         self.rng_state = rng_state;
-
         self.drafter.observe(emitted, &acc.committed);
 
         Ok(SpecStep::new(
@@ -390,6 +539,10 @@ impl<D: BlockDrafter> Speculator for ChainSpeculator<D> {
         // When false, a temp>0 request is kept off this drafter by the daemon
         // dispatch (`spec_can_sample`) and routes to AR — never silent-greedy.
         !self.samples
+    }
+
+    fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn free(mut self: Box<Self>, gpu: &mut Gpu) {
@@ -506,5 +659,52 @@ mod tests {
             "unexpected err: {err}"
         );
         assert!(err.contains("ChainSpeculator"), "{err}");
+    }
+
+    #[test]
+    fn ngram_lane_transfer_preserves_emitted_history() {
+        let prompt = [90, 91];
+        let emitted = [4, 5, 6, 7, 8, 99, 4, 5, 6, 7, 8];
+        let mut singleton = ChainSpeculator::new(NgramDrafter::new(1, 4), 4, 64, false);
+        singleton.drafter.prefill_seed(&prompt);
+
+        let mut sampled = ChainSpeculator::new(NgramDrafter::new(1, 4), 4, 64, true);
+        sampled.configure_request(SpecRequestConfig {
+            temp: 0.8,
+            ..Default::default()
+        });
+        assert!(fork_lane(&mut sampled).is_none());
+
+        let mut lane = fork_lane(&mut singleton).expect("n-gram chain forks to a lane");
+        lane.park_state(&mut singleton.drafter, &emitted);
+        let proposal = lane.drafter.propose(&lane.history, 8, 3);
+        assert_eq!(proposal, [99]);
+
+        let mut restored = NgramDrafter::new(9, 2);
+        lane.unpark_state(&mut restored);
+        assert_eq!(restored.prompt, prompt);
+        assert_eq!(restored.propose(&emitted, 8, 3), proposal);
+    }
+
+    #[test]
+    fn request_local_drafter_forgets_earlier_requests_after_a_park() {
+        // Two earlier requests teach (20, 21) -> 22 with min_count 2.
+        let teach = |d: &mut NgramDrafter| {
+            for _ in 0..2 {
+                d.prefill_seed(&[10]);
+                d.observe(&[20, 21], &[22]);
+            }
+            d.prefill_seed(&[30]);
+            d.propose(&[20, 21], 21, 3)
+        };
+        assert_eq!(teach(&mut NgramDrafter::new(2, 4)), [22]);
+
+        let mut singleton =
+            ChainSpeculator::new(NgramDrafter::new(2, 4).request_local(), 4, 64, false);
+        assert!(teach(&mut singleton.drafter).is_empty());
+        // A park swaps the lane's fresh drafter into the singleton.
+        let mut lane = fork_lane(&mut singleton).expect("n-gram chain forks to a lane");
+        lane.park_state(&mut singleton.drafter, &[21]);
+        assert!(teach(&mut singleton.drafter).is_empty());
     }
 }

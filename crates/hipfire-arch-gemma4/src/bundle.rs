@@ -524,9 +524,7 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
             session.clear(gpu);
         }
         b.state.free_gpu(gpu);
-        if let Some(lanes) = b.lanes {
-            lanes.free_gpu(gpu);
-        }
+        drop(b.lanes);
         if let Some(store) = b.lane_store {
             store.free_gpu(gpu);
         }

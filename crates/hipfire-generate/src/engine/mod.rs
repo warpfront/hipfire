@@ -233,7 +233,16 @@ fn capabilities(
         let admits = if spec_route == GenerationRoute::Gemma4Ar {
             // A Gemma 4 request verifies inside its AR route.
             let cap = m.max_seq;
-            match crate::dense::gemma4_eagle_declines(Some(drafter), false, 0.0, 0, 1, cap) {
+            match crate::dense::gemma4_spec_declines(
+                Some(drafter),
+                false,
+                0.0,
+                false,
+                false,
+                0,
+                1,
+                cap,
+            ) {
                 Some(reason) => Err(reason.to_string()),
                 None => Ok(()),
             }

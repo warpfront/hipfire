@@ -5943,6 +5943,9 @@ pub(crate) fn apply_speculation_selector(
             params["mtp_mode"] = serde_json::json!("off");
             params["ngram_draft"] = serde_json::json!(true);
             params["dspark_mode"] = serde_json::json!("off");
+            if let Some(obj) = params.as_object_mut() {
+                obj.remove("drafter");
+            }
         }
         "dspark" => {
             params["dflash_mode"] = serde_json::json!("off");
@@ -20265,6 +20268,7 @@ effort = "high"
         let lowered = |selector: &str| {
             let mut params = serde_json::json!({
                 "mtp_mode": "auto", "dflash_mode": "auto", "dspark_mode": "auto",
+                "drafter": "eagle.hfq",
             });
             apply_speculation_selector(&mut params, selector).unwrap();
             params
@@ -20285,6 +20289,9 @@ effort = "high"
             assert_eq!(params["mtp_mode"], mtp, "{selector}");
             assert_eq!(params["dspark_mode"], dspark, "{selector}");
         }
+        let ngram = lowered("ngram");
+        assert_eq!(ngram["ngram_draft"], true);
+        assert!(ngram.get("drafter").is_none());
     }
 
     /// A request the AR floor retired must not read as rejected drafts. The

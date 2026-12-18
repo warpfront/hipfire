@@ -15408,8 +15408,8 @@ impl Carrier for Gemma4Carrier {
             &meta.tokenizer,
             &["<end_of_turn>", "<turn|>", "<eos>", "<|im_end|>"],
         );
-        // Optional EAGLE drafter (arch-22) as the request speculator. A bad
-        // sidecar logs and leaves the target AR-only.
+        // Optional EAGLE drafter (arch-22) takes precedence. Without one,
+        // Gemma 4 can use the model-free n-gram speculator when explicitly enabled.
         let mut speculator = None;
         if let Some(dp) = ctx.gemma4_drafter_path {
             let draft_len = crate::gemma4_eagle_spec_len(Some(ctx.gemma4_draft_len as u64))
@@ -15430,6 +15430,14 @@ impl Carrier for Gemma4Carrier {
                     dp, e
                 ),
             }
+        } else {
+            speculator = crate::spec_build::build_speculator(
+                meta.arch_id,
+                None,
+                None,
+                ctx.max_seq,
+                ctx.spec,
+            );
         }
         Ok(LoadedModel {
             state: Some(Box::new(bundle)),

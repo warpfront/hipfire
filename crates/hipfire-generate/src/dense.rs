@@ -2328,10 +2328,12 @@ pub fn generate_gemma4(
         return;
     }
 
-    let spec_declined = gemma4_eagle_declines(
+    let spec_declined = gemma4_spec_declines(
         m.speculator.as_deref(),
         tools_nonempty,
         temp,
+        hipfire_runtime::sampler::PenaltyTable::flags_for(&sampler_cfg) != 0,
+        logprobs_top_k.is_some(),
         prompt_ids.len(),
         max_tokens,
         cache_cap,
@@ -2377,7 +2379,7 @@ pub fn generate_gemma4(
             context_fit: !spec,
             spec: spec.then(|| crate::engine::spec::SpecRequest {
                 config: gemma4_spec_config(&sampler_cfg, request_seed, false),
-                stamp: gemma4_eagle_engine_done,
+                stamp: gemma4_spec_engine_done,
             }),
             generated_only_penalties: false,
         };
@@ -3023,7 +3025,11 @@ fn generate_gemma4_spec(
     // context-capacity exit does not.
     let ended_on_stop = run.semantic_stop.is_some() && !run.ctx_exhausted;
     let mut pending_done = gemma4_pending_done(id, gemma4_finish_reason(ended_on_stop, 0), &stats);
-    pending_done["spec"] = serde_json::Value::from("gemma4_eagle");
+    pending_done["spec"] = if m.speculator.as_deref().is_some_and(|s| s.name() == "ngram") {
+        serde_json::Value::from("ngram")
+    } else {
+        serde_json::Value::from("gemma4_eagle")
+    };
     pending_done["rounds"] = serde_json::Value::from(run.spec_cycles);
     pending_done["tau"] = serde_json::Value::from((tau * 1000.0).round() / 1000.0);
     pending_done["draft_len"] = serde_json::Value::from(draft_len);
@@ -3056,9 +3062,9 @@ pub(crate) fn gemma4_spec_config(
     }
 }
 
-/// The EAGLE route's `done` fields for an engine-loop request, as
+/// The speculative `done` fields for an engine-loop request, as
 /// [`generate_gemma4_spec`] writes them (`tau`: tokens committed per window).
-pub(crate) fn gemma4_eagle_engine_done(
+pub(crate) fn gemma4_spec_engine_done(
     done: &mut serde_json::Value,
     s: &crate::engine::spec::SpecDone,
 ) {
@@ -3068,39 +3074,50 @@ pub(crate) fn gemma4_eagle_engine_done(
     } else {
         0.0
     };
-    done["spec"] = "gemma4_eagle".into();
+    done["spec"] = if s.drafter == "ngram" {
+        "ngram"
+    } else {
+        "gemma4_eagle"
+    }
+    .into();
     done["rounds"] = t.windows.into();
     done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
     done["draft_len"] = s.block.into();
 }
 
-/// Why a Gemma 4 request does not go to the EAGLE speculator (`drafter`);
-/// `None`: it does. It needs the developer opt-in `HIPFIRE_GEMMA4_EAGLE=1`,
-/// no tools, and one verify block past its budget within `cache_cap`. Greedy
-/// ones commit the target's batched verify argmax, which can differ from AR
-/// decode on near-tied logits; sampled and penalized ones draw each verify
-/// row with the AR sampler.
-pub(crate) fn gemma4_eagle_declines(
+/// EAGLE accepts sampled and penalized requests. The n-gram verifier
+/// returns greedy picks only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemma4_spec_declines(
     drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
     tools: bool,
     temp: f32,
+    penalized: bool,
+    logprobs: bool,
     prompt_len: usize,
     max_tokens: usize,
     cache_cap: usize,
 ) -> Option<&'static str> {
-    if tools {
-        return Some("a request with tools decodes AR");
-    }
-    if hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
-        .ok()
-        .as_deref()
-        != Some("1")
-    {
-        return Some("EAGLE verify needs HIPFIRE_GEMMA4_EAGLE=1");
-    }
     let Some(s) = drafter else {
         return Some("no speculator is attached");
     };
+    if s.name() != "ngram"
+        && hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
+            .ok()
+            .as_deref()
+            != Some("1")
+    {
+        return Some("EAGLE verify needs HIPFIRE_GEMMA4_EAGLE=1");
+    }
+    if tools {
+        return Some("a request with tools decodes AR");
+    }
+    if s.name() == "ngram" && logprobs {
+        return Some("n-gram speculation does not support logprobs");
+    }
+    if s.name() == "ngram" && penalized {
+        return Some("n-gram speculation does not support penalties");
+    }
     if temp > 1e-6 && s.requires_greedy() {
         return Some("the drafter verifies greedy requests only");
     }

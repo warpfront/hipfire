@@ -25,6 +25,10 @@ use crate::spec::Speculator;
 use hipfire_config::LaneRowExact;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+mod windows;
+use windows::WindowPool;
+pub use windows::{shares_verify, LaneDrafter, WindowCapture};
+
 /// How a family backs its lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneBackingPolicy {
@@ -47,8 +51,6 @@ pub struct LaneAlloc {
     /// The lanes may run [`EpochRecipe::LaneRows`] epochs of 2 or more rows;
     /// otherwise every row runs [`EpochRecipe::ExactLaneRows`].
     pub shared: bool,
-    /// The lanes run speculative windows ([`MeshLanes::windows`]).
-    pub windows: bool,
 }
 
 /// The lane-state hooks of a family on the runtime's [`MeshLanes`]: the
@@ -58,30 +60,26 @@ pub trait LaneStateFamily: MeshFamily {
     /// family's non-owning views, including on a failed stage.
     fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots>;
     /// Allocate the state of `n` lanes. `exact` is `serve.batch_exact`, for
-    /// a lane format that depends on it. With the load's `drafter`, each lane
-    /// also gets that drafter's per-request state.
+    /// a lane format that depends on it. The runtime owns the draft state.
     fn alloc_lane_state(
         &mut self,
         gpu: &mut Gpu,
         n: usize,
         slots: &LaneSlots,
         exact: LaneRowExact,
-        drafter: Option<&mut dyn Speculator>,
     ) -> Result<LaneAlloc>;
     /// Free the state [`Self::alloc_lane_state`] allocated.
     fn free_lane_state(&mut self, gpu: &mut Gpu);
     /// The staged store; `None` without lanes.
     fn lane_store(&self) -> Option<&LaneStore>;
     fn lane_store_mut(&mut self) -> &mut Option<LaneStore>;
-    /// Move the resident request's state, `position` rows, into the free
-    /// lane `lane` (with `drafter`'s state, on window lanes), and reset the
-    /// resident state. `Refused` leaves both intact.
+    /// Move the resident rows (including a cached seed) into the free
+    /// lane. `Refused` leaves the resident state intact.
     fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
         lane: usize,
-        position: usize,
-        drafter: Option<&mut dyn Speculator>,
+        rows: usize,
     ) -> std::result::Result<(), LaneTransferError>;
     /// Move lane `lane`, a prefix of `tokens`, back into the resident state
     /// as its live state (and its draft state into `drafter`). Only for
@@ -101,15 +99,26 @@ pub trait LaneStateFamily: MeshFamily {
     fn keeps_records(&self) -> bool {
         false
     }
-    /// [`MeshLanes::step_windows`]. Interim: the family runs its windows
-    /// until the runtime drives the draft, verify and commit (HIPF-939).
-    fn step_lane_windows(
+    /// Fork the model-specific drafter. Token-only drafters need no family hook.
+    fn fork_drafter(
+        &self,
+        gpu: &mut Gpu,
+        spec: &mut dyn Speculator,
+    ) -> Result<Box<dyn LaneDrafter>>;
+    /// Exchange the resident and lane caches. A second swap restores the resident.
+    fn swap_window_lane(
         &mut self,
-        _gpus: &mut Gpus,
-        _rows: &[(u64, usize)],
-    ) -> Result<Vec<LaneWindow>> {
-        Err("these lanes run no speculative windows".into())
-    }
+        lane: usize,
+        position: usize,
+    ) -> &mut dyn crate::spec::SpecTarget;
+    /// Bind one mapped verify. Hidden capture also returns the batched head's picks.
+    fn verify_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        rows: &LaneRows<'_>,
+        picks: &mut Vec<u32>,
+    ) -> Result<()>;
 }
 
 /// Stage `n` lanes of `family`: its lane state and the runtime's store.
@@ -126,7 +135,7 @@ pub fn stage_lanes<F: LaneStateFamily>(
     }
     let exact = hipfire_config::qwen4_lane_row_exact();
     let slots = family.lane_slots(gpu, n)?;
-    let mut alloc = match family.alloc_lane_state(gpu, n, &slots, exact, drafter) {
+    let mut alloc = match family.alloc_lane_state(gpu, n, &slots, exact) {
         Ok(alloc) => alloc,
         Err(error) => {
             slots.free_gpu(gpu);
@@ -136,9 +145,27 @@ pub fn stage_lanes<F: LaneStateFamily>(
     // A padded tile's `active_mask` holds 64 lanes.
     alloc.shared &= alloc.policy == LaneBackingPolicy::DescriptorSwap || n <= 64;
     let vocab = family.vocab_size();
+    let windows = if let Some(spec) = drafter {
+        match WindowPool::new(
+            family,
+            gpu,
+            spec,
+            n,
+            alloc.shared && exact == LaneRowExact::Off,
+        ) {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                family.free_lane_state(gpu);
+                slots.free_gpu(gpu);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     finish_stage(
         (family, gpu, slots),
-        alloc.windows,
+        windows.is_some(),
         |(_, gpu, _), buffer| {
             let len = match buffer {
                 HeadBuffer::Logits => n * vocab,
@@ -160,6 +187,7 @@ pub fn stage_lanes<F: LaneStateFamily>(
                 exact,
                 vocab,
                 head,
+                windows,
             });
         },
     )
@@ -208,6 +236,7 @@ pub struct LaneStore {
     exact: LaneRowExact,
     vocab: usize,
     head: Option<ArHead>,
+    windows: Option<WindowPool>,
 }
 
 struct ArHead<T = GpuTensor> {
@@ -261,6 +290,9 @@ fn finish_stage<C, T, E: std::fmt::Debug>(
 
 impl LaneStore {
     pub fn free_gpu(self, gpu: &mut Gpu) {
+        if let Some(pool) = self.windows {
+            pool.free(gpu);
+        }
         self.slots.free_gpu(gpu);
         if let Some(head) = self.head {
             let _ = gpu.free_tensor(head.logits);
@@ -293,7 +325,7 @@ impl LaneStore {
     pub fn rows_exact(&self, row_budget: usize) -> ExactAck {
         lane_rows_exact(
             self.alloc.shared,
-            self.alloc.windows,
+            self.windows.is_some(),
             self.sampled,
             self.exact,
             row_budget,
@@ -312,14 +344,11 @@ impl LaneStore {
         self.lanes[lane].position
     }
 
-    pub fn seed(&self, lane: usize) -> u32 {
-        self.lanes[lane].seed
-    }
-
-    /// Lane `lane` committed `rows` more rows; `seed` is its next seed.
-    pub fn advance(&mut self, lane: usize, rows: usize, seed: u32) {
-        self.lanes[lane].position += rows;
+    fn commit(&mut self, lane: usize, committed: &[u32]) -> Result<()> {
+        let seed = *committed.last().ok_or("a lane window committed no token")?;
+        self.lanes[lane].position += committed.len();
         self.lanes[lane].seed = seed;
+        Ok(())
     }
 
     fn free_count(&self) -> usize {
@@ -519,7 +548,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
     tag: u64,
     position: usize,
     seed: u32,
-    drafter: Option<&mut dyn Speculator>,
+    window: Option<(&mut dyn Speculator, &[u32])>,
 ) -> std::result::Result<(), LaneTransferError> {
     if family.position() != position {
         return Err(LaneTransferError::Refused(format!(
@@ -533,7 +562,27 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         .iter()
         .position(|lane| lane.tag.is_none())
         .ok_or("no free engine lane")?;
-    family.transfer_to_lane(gpus, lane, position, drafter)?;
+    if let Some((spec, emitted)) = window {
+        let pool = family
+            .lane_store_mut()
+            .as_mut()
+            .and_then(|s| s.windows.as_mut())
+            .ok_or("these lanes run no windows")?;
+        let fork = &mut pool.drafters[lane];
+        fork.park(one_owner(gpus)?, spec, emitted)?;
+        let rows = position + usize::from(fork.cached_seed());
+        if let Err(error) = family.transfer_to_lane(gpus, lane, rows) {
+            let pool = family
+                .lane_store_mut()
+                .as_mut()
+                .and_then(|s| s.windows.as_mut())
+                .ok_or("lost window state during park")?;
+            pool.drafters[lane].unpark(one_owner(gpus)?, spec)?;
+            return Err(error);
+        }
+    } else {
+        family.transfer_to_lane(gpus, lane, position)?;
+    }
     let store = family
         .lane_store_mut()
         .as_mut()
@@ -621,7 +670,8 @@ impl<F: LaneStateFamily> MeshLanes for F {
     }
 
     fn windows(&self) -> bool {
-        self.lane_store().is_some_and(|store| store.alloc.windows)
+        self.lane_store()
+            .is_some_and(|store| store.windows.is_some())
     }
 
     /// The request's window state moves with it; its seed (the last emitted
@@ -638,11 +688,17 @@ impl<F: LaneStateFamily> MeshLanes for F {
     ) -> std::result::Result<(), LaneTransferError> {
         let seed = *emitted.last().ok_or("a window lane parks with its seed")?;
         let position = prompt.len() + emitted.len() - 1;
-        park_lane(self, gpus, tag, position, seed, Some(drafter))
+        park_lane(self, gpus, tag, position, seed, Some((drafter, emitted)))
     }
 
     fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
-        self.step_lane_windows(gpus, rows)
+        let mut store = self
+            .lane_store_mut()
+            .take()
+            .ok_or("no engine lanes staged")?;
+        let result = store.step_windows(self, gpus, rows);
+        *self.lane_store_mut() = Some(store);
+        result
     }
 }
 
