@@ -438,12 +438,12 @@ pub(crate) fn validate_gdn_state(
 }
 
 /// `[start, end)` device address range of the first `bytes` of `tensor`.
-fn tensor_byte_range(tensor: &GpuTensor, bytes: usize) -> (usize, usize) {
+pub(crate) fn tensor_byte_range(tensor: &GpuTensor, bytes: usize) -> (usize, usize) {
     let start = tensor.buf.as_ptr() as usize;
     (start, start.saturating_add(bytes))
 }
 
-fn ranges_overlap(left: (usize, usize), right: (usize, usize)) -> bool {
+pub(crate) fn ranges_overlap(left: (usize, usize), right: (usize, usize)) -> bool {
     left.0 < right.1 && right.0 < left.1
 }
 

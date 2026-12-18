@@ -5637,6 +5637,8 @@ pub const GATED_RMSNORM_SIGMOID_ROWS_SRC: &str =
 /// Raon RDA prepare (`raon_rda_prepare_f32`), launched by `gated_delta_vector` (module
 /// `raon_rda_prepare`); see [`GATED_RMSNORM_SIGMOID_ROWS_SRC`].
 pub const RAON_RDA_PREPARE_SRC: &str = include_str!("../../../kernels/src/raon_rda_prepare.hip");
+/// Lane-addressed RDA recurrence and depthwise-conv scan/rollback kernels.
+pub const RECURRENT_LANES_SRC: &str = include_str!("../../../kernels/src/recurrent_lanes.hip");
 /// gfx1100 PM twins of the generic gated-delta ops (two kernels, one module):
 /// `gated_delta_net_vector_serial_f32_pm_gfx1100` and `causal_conv_depthwise_silu_rows_f32_pm_gfx1100`,
 /// the card-judged hipcc candidates `R2Rda-05-rs-tv8-prio` / `R1Conv-04-rpw32-k4` sealed by

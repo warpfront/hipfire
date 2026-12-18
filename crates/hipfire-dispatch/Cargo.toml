@@ -14,6 +14,7 @@ serde_json.workspace = true
 smallvec = "1.15.2"
 
 [dev-dependencies]
+hip-bridge = { path = "../hip-bridge", features = ["lab"] }
 # Worker-count determinism tests build their own pools.
 rayon.workspace = true
 
@@ -67,3 +68,7 @@ required-features = ["test-utils"]
 [[example]]
 name = "mtp_proj_batch_oracle"
 required-features = ["test-utils"]
+
+[[example]]
+name = "rda_lanes_oracle"
+required-features = ["test-utils", "deltanet"]

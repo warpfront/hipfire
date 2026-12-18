@@ -16,11 +16,12 @@
 //! 2. [`RaonBundle::rollback_rows`] restores the persistent-slab snapshot
 //!    (RDA matrices, conv histories, device `seq_len`; the mirror watermark is
 //!    clamped by [`crate::state::RaonState::restore`]), then runs one
-//!    `Step::Rda(RdaStage::Rollback)` per RDA layer: the layer's
-//!    `execute_gated_delta` over the first `keep` recorded rows with the same
-//!    geometry, strides and slot as the forward (output discarded), and the
-//!    conv history rebuilt as the last `K - 1 = 3` rows of
-//!    `snapshot_history ++ raw_inputs[..keep]` with pitched device copies;
+//!    `Step::Rda(RdaStage::Rollback)` over every RDA layer with this slot as
+//!    its one lane (HIPF-942): one launch reruns each layer's recurrence over
+//!    the first `keep` recorded rows from the snapshot into the live slab,
+//!    with the forward's geometry and strides (no output), and one launch
+//!    rebuilds each conv history as the last `K - 1 = 3` rows of
+//!    `snapshot_history ++ raw_inputs[..keep]`;
 //! 3. the length is set to `position + keep`. The MLA latent rows past it are
 //!    dead and rewritten by the next forward; mHC carries no state.
 //!
@@ -53,7 +54,7 @@ use crate::spec_impl::RaonSpecState;
 use crate::state::RaonStateSnapshot;
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::rda::{
-    RdaGeometry, RdaHistoryRebuild, RdaLayerState, RdaRecurrenceOp, RdaRollbackOp, RdaStage,
+    RdaGeometry, RdaRollbackLayer, RdaRollbackOp, RdaSlabLayer, RdaStage, RecLane,
 };
 use hipfire_dispatch::pipeline::Step;
 
@@ -308,55 +309,44 @@ impl RaonBundle {
         self.state.restore(gpu, snapshot)?;
 
         let ring = self.spec.ring().expect("ring ticket implies a ring");
-        let ring_plane_bytes = ring.max_rows * proj * 4;
-        let discard = self.work.rda_discard();
         let tapes: Vec<_> = (0..self.config.n_rda())
             .map(|ri| ring.tape(ri, &geom))
             .collect();
-        let states: Vec<_> = (0..self.config.n_rda())
-            .map(|ri| RdaLayerState {
-                state: &self.state.rda[ri],
-                hist_q: &self.state.conv_q[ri],
-                hist_k: &self.state.conv_k[ri],
-                hist_v: &self.state.conv_v[ri],
-                slot: 0,
-                state_slot_stride: geom.state_elems(),
+        let persist = *self.state.persist_layout();
+        // Per RDA layer: the recurrence over the kept recorded rows from the
+        // snapshot, and the history rows [0, hist) = padded[keep .. keep + hist]
+        // with padded = snapshot_history ++ raw_inputs. One lane: this slot.
+        let layers: Vec<_> = tapes
+            .iter()
+            .enumerate()
+            .map(|(ri, tape)| {
+                let conv = layout.conv_off + ri * layout.layer_stride;
+                RdaRollbackLayer {
+                    tape,
+                    slab: RdaSlabLayer {
+                        state: persist.rda_off + ri * persist.rda_stride,
+                        hist_q: conv,
+                        hist_k: conv + layout.plane_pitch,
+                        hist_v: conv + 2 * layout.plane_pitch,
+                    },
+                }
             })
             .collect();
-        // Per RDA layer: the recurrence over the kept recorded rows, then the new
-        // history rows [0, hist) = padded[keep .. keep + hist] with padded =
-        // snapshot_history ++ raw_inputs.
-        let program: Vec<Step<'_>> = (0..self.config.n_rda())
-            .map(|ri| {
-                let tape = &tapes[ri];
-                Step::Rda(RdaStage::Rollback(RdaRollbackOp {
-                    recurrence: RdaRecurrenceOp {
-                        geom: &geom,
-                        state: &states[ri],
-                        q: &tape.q,
-                        k: &tape.k,
-                        vprime: &tape.vprime,
-                        log_alpha: &tape.log_alpha,
-                        beta: &tape.beta,
-                        output: discard,
-                        rows: keep,
-                        chunk: None,
-                    },
-                    history: RdaHistoryRebuild {
-                        slab: self.state.persist_tensor(),
-                        offset: layout.conv_off + ri * layout.layer_stride,
-                        plane_pitch: layout.plane_pitch,
-                        snapshot: snapshot.tensor(),
-                        raw: &ring.layers[ri],
-                        raw_pitch: ring_plane_bytes,
-                    },
-                }))
-            })
-            .collect();
+        let lanes = [RecLane {
+            src: snapshot.tensor(),
+            dst: self.state.persist_tensor(),
+            row0: 0,
+            rows: keep,
+        }];
+        let program = [Step::Rda(RdaStage::Rollback(RdaRollbackOp {
+            geom,
+            layers: &layers,
+            lanes: &lanes,
+            rows,
+        }))];
         let ctx = DispatchCtx::new(gpu);
         crate::forward::run(gpu, &ctx, &program)
             .map_err(|e| format!("raon1_mini rollback: {e}"))?;
-        drop(program);
         self.state.set_n_tokens(gpu, position + keep)
     }
 }
