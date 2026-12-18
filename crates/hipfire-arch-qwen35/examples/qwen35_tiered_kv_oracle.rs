@@ -193,6 +193,45 @@ pub(crate) fn state_hash(gpu: &Gpu, b: &Qwen35Bundle, visible: usize) -> Result<
             dn.update(raw(gpu, t, t.numel() * t.dtype.size(), 0)?);
         }
     }
+    // At an intermediate prefill boundary Q8/EF alone is not authoritative.
+    // Include live cursors (not process-local generations), tile-entry state
+    // and only valid pending rows; alpha and beta occupy separate planes.
+    let stream = &b.dn_state.stream;
+    if stream.is_open() {
+        use rdna_compute::gdn_stream::{GdnScanAlgorithm, GdnStreamPhase};
+        let carry = stream.carry.as_ref().ok_or("open GDN without carry")?;
+        let g = &carry.geometry;
+        if stream.lanes != 1 || stream.meta.len() != stream.plans.len() {
+            return Err("unexpected tiered GDN stream geometry".into());
+        }
+        for (i, (meta, plan)) in stream.meta.iter().zip(&stream.plans).enumerate() {
+            dn.update(meta.schema_version.to_le_bytes());
+            dn.update(meta.recipe_id.to_le_bytes());
+            dn.update([u8::from(meta.phase == GdnStreamPhase::Open)]);
+            dn.update(meta.position.to_le_bytes());
+            dn.update(meta.phase_start.to_le_bytes());
+            dn.update(meta.frame_base.to_le_bytes());
+            dn.update(meta.tile_base.to_le_bytes());
+            dn.update(meta.pending_rows.to_le_bytes());
+            if meta.phase == GdnStreamPhase::Sealed {
+                continue;
+            }
+            dn.update(raw(gpu, &carry.tile_state[i], g.state_bytes(), 0)?);
+            if plan.algorithm == GdnScanAlgorithm::Scan64 {
+                let pending = meta.pending_rows as usize;
+                if pending >= g.micro_rows {
+                    return Err("invalid pending GDN rows".into());
+                }
+                dn.update(raw(gpu, &carry.tile_conv[i], g.conv_bytes(), 0)?);
+                if pending > 0 {
+                    dn.update(raw(gpu, &carry.raw_qkv[i], pending * g.qkv_width() * 4, 0)?);
+                    for offset in [0, g.raw_ab_bytes() / 2] {
+                        dn.update(raw(gpu, &carry.raw_ab[i], pending * g.hv * 4, offset)?);
+                    }
+                }
+            }
+        }
+    }
     let row = b.config.n_kv_heads * (b.config.head_dim / 32) * 34;
     let mut kv = Sha256::new();
     for (i, kind) in b.config.layer_types.iter().enumerate() {
