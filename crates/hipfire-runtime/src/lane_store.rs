@@ -99,6 +99,12 @@ pub trait LaneStateFamily: MeshFamily {
     fn keeps_records(&self) -> bool {
         false
     }
+    /// Whether the lanes can run speculative windows. A family that returns
+    /// `false` never gets a window pool: staging with a drafter fails, so the
+    /// window hooks below are never called.
+    fn runs_windows(&self) -> bool {
+        true
+    }
     /// Fork the model-specific drafter. Token-only drafters need no family hook.
     fn fork_drafter(
         &self,
@@ -132,6 +138,9 @@ pub fn stage_lanes<F: LaneStateFamily>(
 ) -> Result<()> {
     if family.lane_store().is_some() {
         return Err("engine lanes are already staged".into());
+    }
+    if drafter.is_some() && !family.runs_windows() {
+        return Err("these engine lanes run no speculative windows".into());
     }
     let exact = hipfire_config::qwen4_lane_row_exact();
     let slots = family.lane_slots(gpu, n)?;
