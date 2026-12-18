@@ -199,6 +199,15 @@ pub trait MeshFamily {
     /// Begin `prompt` with `reused` rows restored (session snapshot or live
     /// continuation) or, at 0, a reset state.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()>;
+    /// Begin a resident prompt while another request is queued or in a decode lane.
+    fn begin_concurrent_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+    ) -> Result<()> {
+        self.begin_prompt(gpus, prompt, reused)
+    }
     /// Rows of the next prompt epoch from [`Self::position`]: the family's
     /// schedule unit (session boundary, forward chunk, coprocessor pair group),
     /// at most `limit` rows where cutting the prompt there leaves every row's
