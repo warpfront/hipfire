@@ -442,6 +442,33 @@ fn batch_wire_claims_are_keyed_and_reusable_after_retirement() {
 }
 
 #[test]
+fn dispatched_cleanup_preserves_the_reader_abort_and_admission() {
+    use hipfire_engine::terminal::{
+        batch_announce_terminal, batch_apply_terminal_control, batch_check_abort,
+        batch_clear_dispatched_terminals, batch_transition_to_queued,
+    };
+
+    let _lock = begin_test();
+    let queued = batch_announce_terminal("before-reset", 1).unwrap();
+    assert!(batch_transition_to_queued("before-reset", 1, queued));
+    let announced = batch_announce_terminal("after-reset", 2).unwrap();
+    batch_apply_terminal_control("abort", "after-reset", 2);
+
+    batch_clear_dispatched_terminals();
+
+    let retry = batch_announce_terminal("before-reset", 1).expect("retired key is reusable");
+    assert_ne!(queued, retry);
+    assert!(batch_transition_to_queued("after-reset", 2, announced));
+    assert!(batch_check_abort("after-reset", 2, announced));
+    assert!(batch_clear_terminal_at_generation("before-reset", 1, retry));
+    assert!(batch_clear_terminal_at_generation(
+        "after-reset",
+        2,
+        announced
+    ));
+}
+
+#[test]
 fn batch_generation_reuse_rejects_stale_scope_without_retirement_growth() {
     let _lock = begin_test();
     batch_clear_all_terminals();

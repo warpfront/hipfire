@@ -317,6 +317,62 @@ fn engine_cancel_with_failed_reset_poisons_the_batch() {
 }
 
 #[test]
+#[ignore = "real GPU + Qwen4 fixture"]
+fn reset_preserves_reader_admissions_after_barrier() {
+    let mut d = Daemon::load(&fixture(), false);
+    d.generate("A", COUNT, 8);
+    loop {
+        let event = d.recv();
+        assert_eq!(event["id"], "A", "{event}");
+        match event["type"].as_str() {
+            Some("commit_ready") => break,
+            Some("done" | "error") => panic!("terminal before commit: {event}"),
+            _ => {}
+        }
+    }
+
+    // The stdin reader must announce C and D before it can commit A and
+    // let the main loop execute the queued reset.
+    d.send(json!({"type": "reset", "attempt_id": 9}));
+    d.generate_attempt("C", 101, YES, 8);
+    d.generate_attempt("D", 102, COUNT, 8);
+    d.send(json!({"type": "ping"}));
+    d.send(json!({"type": "commit", "id": "A", "attempt_id": 1}));
+
+    let mut reset = false;
+    let mut terminals = Vec::new();
+    loop {
+        let event = d.recv();
+        match event["type"].as_str() {
+            Some("reset") => {
+                assert_eq!(event["attempt_id"], 9, "{event}");
+                assert_eq!(event["rolled_back"], true, "{event}");
+                reset = true;
+            }
+            Some("commit_ready") => {
+                assert!(reset, "post-reset request ran before reset: {event}");
+                d.send(json!({"type": "commit", "id": event["id"],
+                    "attempt_id": event["attempt_id"]}));
+            }
+            Some("done" | "error") => terminals.push(event),
+            Some("pong") => break,
+            _ => {}
+        }
+    }
+    assert!(reset, "missing reset acknowledgment");
+    terminals.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    assert_eq!(terminals.len(), 3, "terminals through pong: {terminals:?}");
+    for (event, (id, attempt)) in terminals.iter().zip([("A", 1), ("C", 101), ("D", 102)]) {
+        assert_eq!(event["id"], id, "{event}");
+        assert_eq!(event["attempt_id"], attempt, "{event}");
+        assert_eq!(event["type"], "done", "{event}");
+    }
+    for event in &terminals[1..] {
+        assert!(event["continuous_batch"]["lane"].is_u64(), "{event}");
+    }
+}
+
+#[test]
 #[ignore = "real GPU + Qwen4 native MTP fixture"]
 fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     let mut d = Daemon::load(&fixture(), true);
