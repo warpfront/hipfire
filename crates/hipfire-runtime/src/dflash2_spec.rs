@@ -34,8 +34,9 @@
 
 use crate::copy_lane::CopyLane;
 use crate::dflash::{
-    draft_forward_based, propose_candidates_device_penalized, propose_candidates_selector_traced,
-    DflashCandidateProposal, DflashConfig, DflashScratch, SelectorLogits, SelectorPenalty,
+    draft_forward_based, draft_project_device_rows, propose_candidates_device_penalized,
+    propose_candidates_selector_traced, DflashCandidateProposal, DflashConfig, DflashScratch,
+    SelectorLogits, SelectorPenalty,
 };
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
@@ -94,6 +95,35 @@ pub fn trace_windows_take() -> Vec<DraftWindowTrace> {
 
 fn tracing_windows() -> bool {
     WINDOW_TRACE.lock().unwrap().is_some()
+}
+
+/// GPU-resident DFlash2 input/projection fast path (`HIPFIRE_DFLASH2_GPU_RESIDENT`,
+/// default on; `=0` falls back to the legacy host-copied embed/positions/capture path
+/// for A/B comparison).
+fn gpu_resident_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hipfire_config::developer_var("HIPFIRE_DFLASH2_GPU_RESIDENT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Pure gate for keeping verified capture features on-device and projecting
+/// them straight into `scratch.target_hidden_proj`: neutral greedy requests
+/// only, with `HIPFIRE_DFLASH2_GPU_RESIDENT` on, draft graph capture off, and
+/// no projection gap (`max(fc_preprojected_rows, proj_cached_rows) == position`,
+/// preventing stale K/V rows if a lookup copy window precedes the first draft
+/// forward).
+fn can_project_capture_on_device(
+    sampled: bool,
+    penalized: bool,
+    gpu_resident: bool,
+    draft_graph_enabled: bool,
+    fc_ready_rows: usize,
+    position: usize,
+) -> bool {
+    !sampled && !penalized && gpu_resident && !draft_graph_enabled && fc_ready_rows == position
 }
 
 /// Developer oracle hook: force the graph-captured draft window on (`Some(true)`),
@@ -1204,10 +1234,69 @@ impl Dflash2Speculator {
         max_emit: usize,
     ) -> Result<SpecStep, String> {
         let drafts = &block[1..];
-        let mut rows = Vec::with_capacity(block.len() * self.row_elems());
-        let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
         let sampled = self.sampled();
         let penalized = self.request.penalties_active();
+        let fc_ready_rows = self
+            .scratch
+            .thlog
+            .proj_cached_rows()
+            .max(self.scratch.fc_preprojected_rows);
+        if can_project_capture_on_device(
+            sampled,
+            penalized,
+            gpu_resident_enabled(),
+            self.scratch.draft_graph.enabled,
+            fc_ready_rows,
+            position,
+        ) {
+            let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
+            let maybe_picks =
+                target.verify_block_keep_capture_device(gpu, block, position, vs.as_mut());
+            self.verify_scratch = Some(vs);
+            if let Some(picks) = maybe_picks? {
+                let verdict = accept_greedy_prefix(drafts, &picks, None);
+                let accepted = verdict.accepted;
+                let bonus = *verdict
+                    .committed
+                    .last()
+                    .ok_or("Dflash2Speculator: empty verdict")?;
+                target.commit_prefix(
+                    gpu,
+                    block,
+                    accepted,
+                    position,
+                    self.verify_scratch()?.as_mut(),
+                )?;
+                let capture_gpu = target.dflash_capture_device().ok_or(
+                    "Dflash2Speculator: verify_block_keep_capture_device had no capture tensor",
+                )?;
+                let keep = accepted + 1;
+                draft_project_device_rows(
+                    gpu,
+                    &self.weights,
+                    &self.config,
+                    &mut self.scratch,
+                    capture_gpu,
+                    position,
+                    keep,
+                )
+                .map_err(|e| format!("Dflash2Speculator draft_project_device_rows: {e}"))?;
+                // Mirror the committed feature rows on host so session reuse,
+                // terminal repair, lane parking, and re-uploads stay exact.
+                let fw = self.config.feature_width();
+                let mut rows = Vec::with_capacity(keep * fw);
+                gpu.download_f32_into(&capture_gpu.sub_offset(0, keep * fw), &mut rows)
+                    .map_err(|e| format!("Dflash2Speculator capture download: {e}"))?;
+                self.append_rows(&rows, &block[..keep])?;
+                let emit = drafts[..accepted]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(bonus));
+                return Ok(SpecStep::new(emit, bonus, drafts.len(), accepted).cap_emit(max_emit));
+            }
+        }
+        let mut rows = Vec::with_capacity(block.len() * self.row_elems());
+        let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
         let verdict = if sampled || penalized {
             // Penalized rows come back as full logits for greedy too: the
             // device argmax cannot see the penalties. Neutral requests keep
@@ -1446,31 +1535,57 @@ fn draft_forward_block(
     b: usize,
 ) -> Result<(), String> {
     let h = config.hidden;
-    // Noise block [seed, MASK × (b-1)]: raw target embedding rows.
-    if mask_row.is_empty() {
-        *mask_row = target.embed_row(gpu, config.mask_token_id)?;
-    }
-    let seed_row = target.embed_row(gpu, seed)?;
-    if seed_row.len() != h || mask_row.len() != h {
-        return Err(format!(
-            "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
-            seed_row.len()
-        ));
-    }
-    let mut noise = Vec::with_capacity(b * h);
-    noise.extend_from_slice(&seed_row);
-    for _ in 1..b {
-        noise.extend_from_slice(mask_row);
-    }
-    // Context rows sit at their absolute positions, the block after them.
-    let positions_q: Vec<i32> = (position as i32..(position + b) as i32).collect();
-    let positions_k: Vec<i32> = (0..(position + b) as i32).collect();
+    let use_gpu_resident = gpu_resident_enabled() && !scratch.draft_graph.enabled;
+    // Noise block [seed, MASK × (b-1)]: prefer GPU-resident batched embedding directly into
+    // `scratch.x` (zero DtoH sync, zero CPU assembly, zero 64 KB HtoD).
+    let mut noise_buf = Vec::new();
+    let embedded_on_device = if use_gpu_resident && b <= 32 {
+        let mut token_ids = [config.mask_token_id; 32];
+        token_ids[0] = seed;
+        target.embed_rows_device(gpu, &token_ids[..b], &scratch.x)?
+    } else {
+        false
+    };
+    let noise_opt: Option<&[f32]> = if embedded_on_device {
+        None
+    } else {
+        if mask_row.is_empty() {
+            *mask_row = target.embed_row(gpu, config.mask_token_id)?;
+        }
+        let seed_row = target.embed_row(gpu, seed)?;
+        if seed_row.len() != h || mask_row.len() != h {
+            return Err(format!(
+                "Dflash2Speculator: target embedding rows have {} floats, the draft needs {h}",
+                seed_row.len()
+            ));
+        }
+        noise_buf.reserve(b * h);
+        noise_buf.extend_from_slice(&seed_row);
+        for _ in 1..b {
+            noise_buf.extend_from_slice(mask_row);
+        }
+        Some(&noise_buf)
+    };
+    let target_hidden_opt = if use_gpu_resident && scratch.fc_preprojected_rows >= position {
+        None
+    } else {
+        Some(rows)
+    };
+    let (positions_q, positions_k): (Vec<i32>, Vec<i32>) = if use_gpu_resident {
+        (Vec::new(), Vec::new())
+    } else {
+        // Context rows sit at their absolute positions, the block after them.
+        (
+            (position as i32..(position + b) as i32).collect(),
+            (0..(position + b) as i32).collect(),
+        )
+    };
     draft_forward_based(
         gpu,
         weights,
         config,
-        Some(&noise),
-        Some(rows),
+        noise_opt,
+        target_hidden_opt,
         base,
         &positions_q,
         &positions_k,
@@ -2977,5 +3092,32 @@ mod tests {
             med(scalar),
             med(hist_fill)
         );
+    }
+
+    #[test]
+    fn can_project_capture_on_device_guards_lookup_gap_graph_and_sampling() {
+        assert!(can_project_capture_on_device(
+            false, false, true, false, 64, 64
+        ));
+        // Projection gap (e.g. lookup copy window before first draft forward) must fall back.
+        assert!(!can_project_capture_on_device(
+            false, false, true, false, 0, 64
+        ));
+        assert!(!can_project_capture_on_device(
+            false, false, true, false, 60, 64
+        ));
+        // Sampled, penalized, kill-switch off, or draft graph enabled all fall back.
+        assert!(!can_project_capture_on_device(
+            true, false, true, false, 64, 64
+        ));
+        assert!(!can_project_capture_on_device(
+            false, true, true, false, 64, 64
+        ));
+        assert!(!can_project_capture_on_device(
+            false, false, false, false, 64, 64
+        ));
+        assert!(!can_project_capture_on_device(
+            false, false, true, true, 64, 64
+        ));
     }
 }

@@ -108,6 +108,7 @@ developer_callsite	*	HIPFIRE_DEEPSEEK4_STAGE_NORM#developer_var=ok.as_deref.==So
 developer_callsite	*	HIPFIRE_DEEPSEEK4_TOP_K#developer_var=ok.and_then.unwrap_or(0)
 developer_callsite	*	HIPFIRE_DEEPSEEK4_WO_MULTIROW#developer_var=ok.and_then.filter.unwrap_or(0)
 developer_callsite	*	HIPFIRE_DENSE_TP_ROUTE#developer_var=ok
+developer_callsite	*	HIPFIRE_DFLASH2_GPU_RESIDENT#developer_var=map.unwrap_or(true)
 developer_callsite	*	HIPFIRE_DFLASH_CHAT#developer_var=ok.as_deref.==Some("0")
 developer_callsite	*	HIPFIRE_DFLASH_CYCLE_TRACE#developer_var=ok.filter
 developer_callsite	*	HIPFIRE_DFLASH_DRAFT#developer_var=ok

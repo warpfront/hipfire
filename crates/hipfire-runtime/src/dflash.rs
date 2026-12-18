@@ -1862,6 +1862,15 @@ pub struct DflashScratch {
     /// Graph-captured fixed-shape layer segments of the draft window
     /// ([`DraftGraphState`], `HIPFIRE_DFLASH_DRAFT_GRAPH`).
     pub draft_graph: DraftGraphState,
+    /// Number of leading rows `[0..fc_preprojected_rows)` already projected
+    /// into `target_hidden_proj` directly on GPU (`draft_project_device_rows`),
+    /// ahead of `thlog.proj_cached_rows()` (per-layer K/V cache watermark).
+    pub fc_preprojected_rows: usize,
+    /// Static ascending i32 positions `[0, 1, ..., cap - 1]` uploaded once on
+    /// first use so contiguous-position DFlash2 steps avoid per-window HtoD
+    /// uploads of `positions_q` and `positions_k`.
+    pub iota_positions: Option<GpuTensor>,
+    pub iota_positions_cap: usize,
 }
 
 impl DflashScratch {
@@ -2291,6 +2300,9 @@ impl DflashScratch {
             online: crate::dflash_online::OnlineDraftTuner::from_env(),
             feature_stage_rows,
             draft_graph: DraftGraphState::from_env(),
+            fc_preprojected_rows: 0,
+            iota_positions: None,
+            iota_positions_cap: 0,
         };
         debug_assert!(live.iter().all(|s| s.is_none()));
         Ok(scratch)
@@ -2317,6 +2329,28 @@ impl DflashScratch {
     /// the first draft_forward after reset does a full rebuild.
     pub fn reset_upload_tracking(&mut self) {
         self.thlog.reset();
+        self.fc_preprojected_rows = 0;
+    }
+
+    /// Ensure `self.iota_positions` holds `[0i32, 1, ..., need - 1]` on the GPU.
+    pub fn ensure_iota_positions(&mut self, gpu: &mut Gpu, need: usize) -> HipResult<()> {
+        if self.iota_positions.is_some() && self.iota_positions_cap >= need {
+            return Ok(());
+        }
+        if let Some(old) = self.iota_positions.take() {
+            let _ = gpu.free_tensor(old);
+            self.iota_positions_cap = 0;
+        }
+        let cap = need.max(self.max_ctx_len + self.max_block_size).max(1024);
+        let buf = gpu.alloc_tensor(&[cap], DType::F32)?;
+        let vals: Vec<i32> = (0..cap as i32).collect();
+        if let Err(e) = upload_slice_i32(gpu, &buf, &vals) {
+            let _ = gpu.free_tensor(buf);
+            return Err(e);
+        }
+        self.iota_positions = Some(buf);
+        self.iota_positions_cap = cap;
+        Ok(())
     }
 
     /// The dst ring modulus for absolute-row scatters into
@@ -2368,6 +2402,9 @@ impl DflashScratch {
         let _ = gpu.free_tensor(self.v_cat);
         let _ = gpu.free_tensor(self.positions_q);
         let _ = gpu.free_tensor(self.positions_k);
+        if let Some(iota) = self.iota_positions {
+            let _ = gpu.free_tensor(iota);
+        }
         for t in self.k_ctx_cached {
             let _ = gpu.free_tensor(t);
         }
@@ -3790,6 +3827,73 @@ pub fn draft_forward_planned(
     )
 }
 
+/// Project `count` newly captured GPU-resident target feature rows directly from
+/// `capture_gpu[0..count * feature_width]` through `fc + hidden_norm` into
+/// `scratch.target_hidden_proj` at ring positions `[start_pos .. start_pos + count)`.
+///
+/// Advances `scratch.fc_preprojected_rows` (without advancing `thlog.proj_cached_rows`,
+/// so the next `draft_forward_based` skips the HtoD feature upload and `fc` GEMM while
+/// still filling every draft layer's K/V cache for `[start_pos .. start_pos + count)`).
+pub fn draft_project_device_rows(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    cfg: &DflashConfig,
+    scratch: &mut DflashScratch,
+    capture_gpu: &GpuTensor,
+    start_pos: usize,
+    count: usize,
+) -> HipResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let h = cfg.hidden;
+    let fw = cfg.feature_width();
+    let eps = cfg.norm_eps;
+    let swa_w = match scratch.ctx_mode {
+        DraftCtxMode::Legacy => usize::MAX,
+        DraftCtxMode::Windowed { w, .. } => w,
+    };
+    let end_pos = start_pos + count;
+    let chunk_cap = scratch.feature_stage_rows.unwrap_or(count).max(1);
+    for (row0, slot0, len) in ring_segments(start_pos, end_pos, swa_w) {
+        let mut done = 0usize;
+        while done < len {
+            let n = chunk_cap.min(len - done);
+            let src_row = (row0 - start_pos) + done;
+            let th_slice = capture_gpu.sub_offset(src_row * fw, n * fw);
+            let thp_slice = scratch
+                .target_hidden_proj
+                .sub_offset((slot0 + done) * h, n * h);
+            if scratch.feature_stage_rows.is_some() {
+                gemm_dispatch_fc_rows(
+                    gpu,
+                    &th_slice,
+                    &weights.fc,
+                    &thp_slice,
+                    n,
+                    scratch.mq_x_rot.as_ref(),
+                    scratch.mq_x_rot_f16.as_ref(),
+                )?;
+            } else {
+                gemm_dispatch(
+                    gpu,
+                    &th_slice,
+                    &weights.fc,
+                    &thp_slice,
+                    n,
+                    scratch.mq_x_rot.as_ref(),
+                    scratch.mq_x_rot_f16.as_ref(),
+                )?;
+            }
+            gpu.rmsnorm_batched(&thp_slice, &weights.hidden_norm, &thp_slice, n, h, eps)?;
+            done += n;
+        }
+    }
+    scratch.fc_preprojected_rows = scratch.fc_preprojected_rows.max(end_pos);
+    scratch.thlog.mark_uploaded(end_pos);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draft_forward_based_impl(
     gpu: &mut Gpu,
@@ -3879,10 +3983,11 @@ fn draft_forward_based_inner(
             )
         }
     }
-    if staged.is_none() {
+    let use_iota_positions = staged.is_none() && positions_q.is_empty() && positions_k.is_empty();
+    if staged.is_none() && !use_iota_positions {
         assert_eq!(positions_q.len(), b, "positions_q size");
         assert_eq!(positions_k.len(), tot, "positions_k size");
-    } else {
+    } else if staged.is_some() {
         assert!(
             noise_embedding.is_none() && target_hidden.is_none(),
             "staged draft inputs own the positions only; embeddings and target hidden are GPU-resident"
@@ -3939,7 +4044,7 @@ fn draft_forward_based_inner(
     // Staged features ([`DflashScratch::feature_stage_rows`]) are never
     // uploaded as a ring: step 1 streams the rows it projects from the host.
     let stage_rows = scratch.feature_stage_rows;
-    if stage_rows.is_some() && target_hidden.is_none() {
+    if stage_rows.is_some() && target_hidden.is_none() && scratch.fc_preprojected_rows < l {
         return Err(hip_bridge::HipError::new(
             0,
             "staged draft features need the host feature rows (target_hidden = Some)",
@@ -4039,6 +4144,9 @@ fn draft_forward_based_inner(
                 k_rows * 4,
             )?;
         }
+        None if use_iota_positions => {
+            scratch.ensure_iota_positions(gpu, tot)?;
+        }
         None => {
             upload_slice_i32(gpu, &scratch.positions_q, positions_q)?;
             if windowed {
@@ -4075,7 +4183,8 @@ fn draft_forward_based_inner(
     // row-local, so segments compose bit-exactly. Legacy: swa_w=MAX ⇒ one
     // identity segment, offsets identical to the pre-windowing code.
     let cached_rows = scratch.thlog.proj_cached_rows();
-    let fc_start = cached_rows.max(l.saturating_sub(swa_w));
+    let fc_done = cached_rows.max(scratch.fc_preprojected_rows);
+    let fc_start = fc_done.max(l.saturating_sub(swa_w));
     let delta = l.saturating_sub(fc_start);
     if delta > 0 {
         for (row0, slot0, len) in ring_segments(fc_start, l, swa_w) {
@@ -4276,7 +4385,15 @@ fn draft_forward_based_inner(
                 // pos_base in windowed mode and the full sequence in Legacy.
                 // RoPE is elementwise, so rotating this delta now is bitwise
                 // equivalent to rotating the same rows after concatenation.
-                let fill_positions = scratch.positions_k.sub_offset(row - pos_base, step);
+                let fill_positions = if use_iota_positions {
+                    scratch
+                        .iota_positions
+                        .as_ref()
+                        .expect("iota_positions ensured")
+                        .sub_offset(row, step)
+                } else {
+                    scratch.positions_k.sub_offset(row - pos_base, step)
+                };
                 gpu.rope_batched_f32(
                     &scratch.q, // ignored because n_heads_q = 0
                     &k_slot,
@@ -4322,10 +4439,19 @@ fn draft_forward_based_inner(
             hd,
             eps,
         )?;
+        let q_positions = if use_iota_positions {
+            scratch
+                .iota_positions
+                .as_ref()
+                .expect("iota_positions ensured")
+                .sub_offset(l, b)
+        } else {
+            scratch.positions_q.sub_offset(0, b)
+        };
         gpu.rope_batched_f32(
             &scratch.q,
             &scratch.k_noise,
-            &scratch.positions_q, // [B]
+            &q_positions, // [B]
             cfg.n_heads,
             cfg.n_kv_heads,
             hd,
