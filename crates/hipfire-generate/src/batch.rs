@@ -333,10 +333,7 @@ pub fn is_batch_request_eligible(
     serve_continuous_batch: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_tools = !request_tools_batchable(msg);
     // Any stop (string or array form), or an invalid one, takes the sequential
     // path, which honours or rejects it.
     let has_stop = request_has_stop(msg);
@@ -407,6 +404,19 @@ pub fn is_batch_request_eligible(
         return false;
     }
     true
+}
+
+/// Whether the engine driver of `route` renders the exact prompt at lane
+/// assignment (its own template and think handling), so the shared qwen35
+/// render at queue admission must neither run nor reject.
+fn renders_at_assignment(route: GenerationRoute) -> bool {
+    matches!(
+        route,
+        GenerationRoute::Qwen4Ar
+            | GenerationRoute::Gemma4Ar
+            | GenerationRoute::InklingAr
+            | GenerationRoute::MapleAr
+    )
 }
 
 /// The generation route a batched request would take as a singleton
@@ -652,15 +662,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar / Gemma4Ar / InklingAr: the engine driver renders the exact
-                    // prompt at assignment (its own template/think handling),
-                    // so the shared qwen35 render must neither run nor reject.
-                    let renders_at_assignment = matches!(
-                        route,
-                        GenerationRoute::Qwen4Ar
-                            | GenerationRoute::Gemma4Ar
-                            | GenerationRoute::InklingAr
-                    );
+                    let renders_at_assignment = renders_at_assignment(route);
                     let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
@@ -2938,6 +2940,19 @@ pub fn is_vmm_batch_request_eligible(
     sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
 }
 
+/// Whether a request's `tools` let it batch: absent, `null` or an empty
+/// array, which the singleton treats as no tools. Any other value stays
+/// sequential, where the singleton serves a non-empty array or rejects a
+/// malformed value. The one tools rule of every batch gate (lanes,
+/// continuous batch, EP batch).
+pub(crate) fn request_tools_batchable(msg: &serde_json::Value) -> bool {
+    match msg.get("tools") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(tools)) => tools.is_empty(),
+        Some(_) => false,
+    }
+}
+
 /// The request checks every lane route shares: a text chat without tools,
 /// images, logprobs, budget alerts or an invalid stop, on a load without
 /// adaptive KV.
@@ -2947,10 +2962,7 @@ fn lane_request_shape_ok(
     multi_turn_without_jinja: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_tools = !request_tools_batchable(msg);
     let jinja = m.chat_template.is_some();
     let shape_ok = if jinja || multi_turn_without_jinja {
         batch_messages_are_text_chat(msg)
@@ -2990,7 +3002,10 @@ fn engine_lane_request_eligible(
     let qwen4 = route == GenerationRoute::Qwen4Ar;
     let multi_turn_no_jinja = matches!(
         route,
-        GenerationRoute::DotsOcr | GenerationRoute::LlamaAr | GenerationRoute::Qwen2Ar
+        GenerationRoute::DotsOcr
+            | GenerationRoute::LlamaAr
+            | GenerationRoute::Qwen2Ar
+            | GenerationRoute::MapleAr
     );
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
@@ -3011,7 +3026,7 @@ fn engine_lane_request_eligible(
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
 /// non-Qwen4 engine-lane families (`LlamaAr`, `Qwen2Ar`, `DotsOcr`, `Gemma4Ar`,
-/// `InklingAr`).
+/// `InklingAr`, `MapleAr`).
 fn engine_lane_policy_admits(
     route: GenerationRoute,
     msg: &serde_json::Value,
@@ -3021,8 +3036,9 @@ fn engine_lane_policy_admits(
     if route == GenerationRoute::LlamaAr {
         return temp <= 0.0 || sampled;
     }
+    // Maple decodes greedy on both loops, so a sampled request takes a lane too.
     !request_sets_min_tokens(msg)
-        && (temp <= 0.0 || sampled)
+        && (temp <= 0.0 || sampled || route == GenerationRoute::MapleAr)
         && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
             .is_ok_and(|stop| stop.is_empty())
 }
@@ -3185,27 +3201,22 @@ fn qwen4_lane_sampling_admits(
         && qwen4_lane_request_supported(msg, sampling)
 }
 
-/// Qwen4 lane request gate beyond the shared text-chat predicate: neutral
-/// resolved penalties (the lane sampler is the singleton's `sample_cpu` with
-/// neutral penalties), no tools (absent/empty array only; a non-array value
-/// is a validation error the singleton reports), images, or logprobs.
+/// Qwen4 lane request gate beyond the shared text-chat predicate (which owns
+/// the tools rule, `request_tools_batchable`): neutral resolved penalties
+/// (the lane sampler is the singleton's `sample_cpu` with neutral
+/// penalties), no images, no logprobs.
 fn qwen4_lane_request_supported(
     msg: &serde_json::Value,
     sampling: &hipfire_engine::scheduler::BatchSampling,
 ) -> bool {
     use serde_json::Value;
-    let tools_ok = match msg.get("tools") {
-        None => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(_) => false,
-    };
     let images_ok = !hipfire_engine::prompt::wire_has_image(msg);
     let logprobs_ok = matches!(msg.get("logprobs"), None | Some(Value::Bool(false)))
         && matches!(msg.get("top_logprobs"), None | Some(Value::Null))
         && sampling.repeat_penalty == 1.0
         && sampling.presence_penalty == 0.0
         && sampling.frequency_penalty == 0.0;
-    tools_ok && images_ok && logprobs_ok
+    images_ok && logprobs_ok
 }
 
 /// Qwen4 load-ack fields: `fn-lanes` route, exact lanes (native MTP lanes
@@ -5731,10 +5742,7 @@ pub fn is_qwen_ep_batch_request_eligible(
     // Staged `batch` above is the admission: staging already passed the full
     // `validate_ep_batch_compatibility` (embd/lm_head/all-global-experts).
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_tools = !request_tools_batchable(msg);
     let has_stop = request_has_stop(msg);
     if has_image || has_tools || has_stop {
         return false;
@@ -7183,7 +7191,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_lane_request_gate_refuses_penalties_tools_images_logprobs() {
+    fn qwen4_lane_request_gate_refuses_penalties_images_logprobs() {
         use serde_json::json;
         let neutral = qwen4_neutral_sampling();
         assert!(qwen4_lane_request_supported(&json!({}), &neutral));
@@ -7220,10 +7228,6 @@ mod tests {
             assert!(!qwen4_lane_request_supported(&json!({}), s), "{s:?}");
         }
         for refused in [
-            json!({"tools": [{"type": "function"}]}),
-            json!({"tools": {"type": "function"}}),
-            json!({"tools": "none"}),
-            json!({"tools": null}),
             json!({"image": "x"}),
             json!({"image_base64": "x"}),
             json!({"images_base64": ["x"]}),
@@ -8980,6 +8984,59 @@ mod tests {
             engine_lanes_route_with(&model, |r| r == GenerationRoute::Qwen4Ar),
             None
         );
+    }
+
+    /// Engine drivers that render their own prompt skip the qwen35 render at
+    /// queue admission; Maple renders at assignment like Qwen4/Gemma 4/Inkling.
+    #[test]
+    fn maple_renders_its_prompt_at_lane_assignment() {
+        assert!(renders_at_assignment(GenerationRoute::MapleAr));
+        assert!(!renders_at_assignment(GenerationRoute::QwenAr));
+    }
+
+    /// One tools rule for every batch gate: absent, `null` or an empty array
+    /// batch (the singleton treats them as no tools); a non-empty array or a
+    /// malformed value stays sequential, where the singleton serves or
+    /// rejects it.
+    #[test]
+    fn batch_gates_admit_only_absent_null_or_empty_tools() {
+        use serde_json::json;
+        let model = LoadedModel::skeleton(
+            15,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let msg = |tools: Option<serde_json::Value>| {
+            let mut msg = json!({"prompt": "hi"});
+            if let Some(t) = tools {
+                msg["tools"] = t;
+            }
+            msg
+        };
+        for (tools, batches) in [
+            (None, true),
+            (Some(serde_json::Value::Null), true),
+            (Some(json!([])), true),
+            (Some(json!({})), false),
+            (Some(json!("none")), false),
+            (Some(json!({"type": "function"})), false),
+            (Some(json!([{"type": "function"}])), false),
+        ] {
+            let m = msg(tools.clone());
+            assert_eq!(request_tools_batchable(&m), batches, "{tools:?}");
+            assert_eq!(
+                lane_request_shape_ok(&m, &model, true),
+                batches,
+                "{tools:?}"
+            );
+        }
     }
 
     #[test]

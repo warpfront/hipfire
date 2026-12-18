@@ -36,9 +36,12 @@
 use crate::batch::moe_grouped_m_total_bound;
 use crate::config::MapleConfig;
 use crate::maple::{MapleState, MapleWeights};
-use crate::program::{head_steps, lm_head_ref, Bufs, LayerRefs, MoeRow, MoeRows, Route};
+use crate::program::{
+    head_steps, lm_head_ref, rows_head_steps, Bufs, LayerRefs, MoeRow, MoeRows, Route,
+};
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::execute_steps;
+use hipfire_runtime::llama::KvCache;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Decode one token; returns the full logits vector.
@@ -50,35 +53,197 @@ pub fn decode_step(
     token_id: u32,
     position: u32,
 ) -> Result<Vec<f32>, String> {
+    decode_step_device(cfg, weights, state, gpu, token_id, position)?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("maple: download logits: {e:?}"))
+}
+
+/// [`decode_step`] with the logits left in `state.logits`.
+pub fn decode_step_device(
+    cfg: &MapleConfig,
+    weights: &MapleWeights,
+    state: &mut MapleState,
+    gpu: &mut Gpu,
+    token_id: u32,
+    position: u32,
+) -> Result<(), String> {
+    gpu.hip
+        .memcpy_htod(&state.pos_buf, &(position as i32).to_ne_bytes())
+        .map_err(|e| format!("maple: htod pos: {e:?}"))?;
+    decode_trunk(
+        cfg,
+        weights,
+        state,
+        gpu,
+        &state.kv,
+        &state.pos_buf,
+        &state.h,
+        token_id,
+        position as usize,
+    )?;
+    let ctx = DispatchCtx::new(gpu);
+    let lm_head = lm_head_ref(weights);
+    let head = head_steps(
+        cfg,
+        weights,
+        &lm_head,
+        &state.h,
+        &state.final_norm_buf,
+        &state.logits,
+    );
+    execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: head: {e:?}"))?;
+    // Keep `state.n_tokens` truthful on BOTH paths. `forward_batch` maintains
+    // it, `reset` zeroes it, and it is the only record of how far the KV cache
+    // is populated (`KvCache` itself carries no cursor). A field that only one
+    // of two entry points updates is worse than no field at all: after any
+    // decode it would silently under-report.
+    state.n_tokens = state.n_tokens.max(position as usize + 1);
+    Ok(())
+}
+
+/// One decode row for each `(kv, position)` lane in one forward, layer by
+/// layer: each layer runs every row's one-row decode attention (on the row's
+/// own lane KV), then every row's decode MoE, so the layer's weights serve
+/// all rows while they are still in the GPU cache; then one LM head
+/// projection reads the head weight (the largest weight of a token) once for
+/// all rows. Leaves the `[rows, vocab]` logits in `logits`. Every row runs
+/// the kernels of [`decode_step`] on its own data. `state.kv` is not touched.
+///
+/// Measured on halo (HIPF-1284, conc k=2 stateless): layer by layer 202.7
+/// out tok/s, row by row (each row's whole trunk in turn) 166.1. The batched
+/// (prefill) MoE for 3+ rows was slower than the per-row decode MoE with
+/// distinct tokens and drifted rows.
+///
+/// ponytail: the projections still launch once per row: no few-row
+/// MQ2G256LloydU GEMV exists. Batch them once HIPF-1297 lands.
+pub fn forward_lane_rows(
+    cfg: &MapleConfig,
+    weights: &MapleWeights,
+    state: &MapleState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    lanes: &[(&KvCache, usize)],
+    logits: &GpuTensor,
+) -> Result<(), String> {
+    let b = tokens.len();
+    if !(2..=state.max_b).contains(&b) || lanes.len() != b {
+        return Err(format!(
+            "maple lane rows: {b} tokens for {} lanes (2..={} rows)",
+            lanes.len(),
+            state.max_b
+        ));
+    }
+    if let Some(&(kv, at)) = lanes.iter().find(|&&(kv, at)| at >= kv.max_seq) {
+        return Err(format!(
+            "maple lane rows: position {at} exceeds the lane's max_seq {}",
+            kv.max_seq
+        ));
+    }
+    let pos_bytes: Vec<u8> = lanes
+        .iter()
+        .flat_map(|&(_, at)| (at as i32).to_ne_bytes())
+        .collect();
+    gpu.hip
+        .memcpy_htod(&state.b_positions.buf, &pos_bytes)
+        .map_err(|e| format!("maple: htod lane positions: {e:?}"))?;
+    let hidden = cfg.hidden_size;
+    let h_rows: Vec<GpuTensor> = (0..b)
+        .map(|r| view(&state.b_h, r * hidden, &[hidden]))
+        .collect();
+    let pos_bufs: Vec<hip_bridge::DeviceBuffer> = (0..b)
+        .map(|r| state.b_positions.buf.byte_view(r * 4, 4))
+        .collect();
+    for (h, &token) in h_rows.iter().zip(tokens) {
+        embed_lookup(gpu, weights, hidden, token, h)?;
+    }
+    let row_bufs: Vec<Bufs<'_>> = lanes
+        .iter()
+        .enumerate()
+        .map(|(r, &(kv, at))| decode_bufs(state, kv, &pos_bufs[r], &h_rows[r], at))
+        .collect();
+    for (l, layer) in weights.layers.iter().enumerate() {
+        let refs = LayerRefs::new(layer);
+        for rb in &row_bufs {
+            let ctx = DispatchCtx::new(gpu);
+            let attn = refs
+                .attention_steps(cfg, rb, l)
+                .map_err(|e| format!("maple L{l}: lane attention: {e}"))?;
+            execute_steps(gpu, &ctx, &attn)
+                .map_err(|e| format!("maple L{l}: lane attention: {e:?}"))?;
+        }
+        for rb in &row_bufs {
+            let ctx = DispatchCtx::new(gpu);
+            let moe = refs
+                .moe_steps(cfg, &ctx, rb, l)
+                .map_err(|e| format!("maple L{l}: lane moe: {e}"))?;
+            execute_steps(gpu, &ctx, &moe).map_err(|e| format!("maple L{l}: lane moe: {e:?}"))?;
+        }
+    }
+    let normed_rows: Vec<GpuTensor> = (0..b)
+        .map(|r| view(&state.b_normed, r * hidden, &[hidden]))
+        .collect();
+    let normed = view(&state.b_normed, 0, &[b * hidden]);
+    let ctx = DispatchCtx::new(gpu);
+    let head = rows_head_steps(cfg, weights, &h_rows, &normed_rows, &normed, logits);
+    execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: lane head: {e:?}"))
+}
+
+/// Every layer of one decode row: `token` at `position` (the device I32 in
+/// `pos_buf`) writes and attends `kv`, the residual stream in `h`.
+#[allow(clippy::too_many_arguments)]
+fn decode_trunk(
+    cfg: &MapleConfig,
+    weights: &MapleWeights,
+    state: &MapleState,
+    gpu: &mut Gpu,
+    kv: &KvCache,
+    pos_buf: &hip_bridge::DeviceBuffer,
+    h: &GpuTensor,
+    token_id: u32,
+    position: usize,
+) -> Result<(), String> {
     // Fail closed on a position past the KV allocation. Without this the KV
     // write runs off the end of the cache and the first symptom is
     // `hipMemcpy D2H: an illegal memory access was encountered` from a
     // downstream kernel — a fault that names the wrong culprit and says
     // nothing about the cause.
-    if position as usize >= state.max_seq {
+    if position >= kv.max_seq {
         return Err(format!(
             "maple: position {position} exceeds max_seq {} — allocate the state \
              with a larger max_seq (prompt + generation must fit)",
-            state.max_seq
+            kv.max_seq
         ));
     }
-    gpu.hip
-        .memcpy_htod(&state.pos_buf, &(position as i32).to_ne_bytes())
-        .map_err(|e| format!("maple: htod pos: {e:?}"))?;
-    embed_lookup(gpu, weights, cfg.hidden_size, token_id, &state.h)?;
-    let b = Bufs {
-        h: &state.h,
+    embed_lookup(gpu, weights, cfg.hidden_size, token_id, h)?;
+    run_layers(
+        cfg,
+        weights,
+        gpu,
+        &decode_bufs(state, kv, pos_buf, h, position),
+    )
+}
+
+/// The program buffers of one decode row (`state`'s one-row scratch).
+fn decode_bufs<'a>(
+    state: &'a MapleState,
+    kv: &'a KvCache,
+    pos_buf: &'a hip_bridge::DeviceBuffer,
+    h: &'a GpuTensor,
+    position: usize,
+) -> Bufs<'a> {
+    Bufs {
+        h,
         normed: &state.normed,
         fa_q: &state.fa_q,
         fa_k: &state.fa_k,
         fa_v: &state.fa_v,
         attn_out: &state.fa_attn_out,
         proj_out: &state.fa_attn_out,
-        pos_buf: &state.pos_buf,
-        kv: &state.kv,
+        pos_buf,
+        kv,
         flash_partials: &state.flash_partials,
         route: Route::Decode {
-            position: position as usize,
+            position,
             moe: MoeRow {
                 router_logits: &state.router_logits,
                 topk_indices: &state.topk_indices,
@@ -97,27 +262,7 @@ pub fn decode_step(
                 ],
             },
         },
-    };
-    run_layers(cfg, weights, gpu, &b)?;
-    let ctx = DispatchCtx::new(gpu);
-    let lm_head = lm_head_ref(weights);
-    let head = head_steps(
-        cfg,
-        weights,
-        &lm_head,
-        &state.h,
-        &state.final_norm_buf,
-        &state.logits,
-    );
-    execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: head: {e:?}"))?;
-    // Keep `state.n_tokens` truthful on BOTH paths. `forward_batch` maintains
-    // it, `reset` zeroes it, and it is the only record of how far the KV cache
-    // is populated (`KvCache` itself carries no cursor). A field that only one
-    // of two entry points updates is worse than no field at all: after any
-    // decode it would silently under-report.
-    state.n_tokens = state.n_tokens.max(position as usize + 1);
-    gpu.download_f32(&state.logits)
-        .map_err(|e| format!("maple: download logits: {e:?}"))
+    }
 }
 
 /// Seed the residual stream with the embedding row for `token_id`.
@@ -265,6 +410,22 @@ pub fn forward_batch(
     tokens: &[u32],
     start_pos: usize,
 ) -> Result<Vec<f32>, String> {
+    forward_batch_device(cfg, weights, state, gpu, tokens, start_pos, true)?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("maple: download logits: {e:?}"))
+}
+
+/// [`forward_batch`] with the last row's logits left in `state.logits`, or
+/// without the head when `head` is false (a prompt chunk before the last).
+pub fn forward_batch_device(
+    cfg: &MapleConfig,
+    weights: &MapleWeights,
+    state: &mut MapleState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    start_pos: usize,
+    head: bool,
+) -> Result<(), String> {
     let b = tokens.len();
     if b == 0 {
         return Err("maple forward_batch: empty token slice".into());
@@ -417,21 +578,22 @@ pub fn forward_batch(
 
     // Head: last row only — the caller wants the next-token distribution, and
     // running lm_head over all B rows would cost B × vocab.
-    let last = view(&state.b_h, (b - 1) * hidden, &[hidden]);
-    let ctx = DispatchCtx::new(gpu);
-    let lm_head = lm_head_ref(weights);
-    let head = head_steps(
-        cfg,
-        weights,
-        &lm_head,
-        &last,
-        &state.final_norm_buf,
-        &state.logits,
-    );
-    execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: head: {e:?}"))?;
+    if head {
+        let last = view(&state.b_h, (b - 1) * hidden, &[hidden]);
+        let ctx = DispatchCtx::new(gpu);
+        let lm_head = lm_head_ref(weights);
+        let head = head_steps(
+            cfg,
+            weights,
+            &lm_head,
+            &last,
+            &state.final_norm_buf,
+            &state.logits,
+        );
+        execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: head: {e:?}"))?;
+    }
     state.n_tokens = state.n_tokens.max(start_pos + b);
-    gpu.download_f32(&state.logits)
-        .map_err(|e| format!("maple: download logits: {e:?}"))
+    Ok(())
 }
 
 /// Non-owning view of `shape` (product) 4-byte elements at element `offset`
@@ -440,7 +602,7 @@ pub fn forward_batch(
 /// The returned tensor MUST NOT be freed — it aliases `t`'s allocation, and
 /// `DeviceBuffer::from_raw` has no Drop-time free, so the alias and the owner
 /// coexist until the OWNER is freed once.
-fn view(t: &GpuTensor, offset: usize, shape: &[usize]) -> GpuTensor {
+pub(crate) fn view(t: &GpuTensor, offset: usize, shape: &[usize]) -> GpuTensor {
     let len: usize = shape.iter().product();
     assert!(
         offset + len <= t.numel() && t.dtype == DType::F32,

@@ -1,0 +1,54 @@
+{
+  "name": "maple-preview-ar",
+  "model": "/home/bjoern/.hipfire/models/maple-preview.mq2lloydu",
+  "load": {
+    "max_seq": 8192
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "chat_system": false,
+  "legacy_cold": true,
+  "conc": {
+    "ack_exact_greedy": true,
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless",
+      "multiturn"
+    ],
+    "runs": 2,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "require_overlap": true,
+    "lane_drift": true,
+    "args": [
+      "--num-prompts",
+      "8",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "8192",
+      "--spec",
+      "off"
+    ],
+    "lane_drift_max_frac": 0.3
+  }
+}

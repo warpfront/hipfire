@@ -935,15 +935,18 @@ pub fn dense_turn_mark(turn_start: usize, ran: &[u32]) -> Option<usize> {
     (turn_start > 0 && turn_start < ran.len()).then_some(turn_start)
 }
 
-/// Declarative whole-trunk step graph for a dense-attention KV-only transformer
-/// (`Embed`, `n_layers` x (`Attend` + `GatedMlp`), optional `Project` and
-/// `Argmax`). Shared by one-owner dense families (LLaMA, Qwen2, dots-ocr).
+/// Declarative whole-trunk step graph for a KV-only transformer (`Embed`,
+/// `n_layers` x (`Attend` + `ffn`), optional `Project` and `Argmax`). Shared
+/// by one-owner families: LLaMA, Qwen2 and dots-ocr (`GatedMlp`), Maple
+/// (`Moe`).
+#[allow(clippy::too_many_arguments)]
 pub fn dense_kv_step_graph(
     label: &str,
     n_layers: usize,
     dim: usize,
     kv_dim: usize,
     vocab_size: usize,
+    ffn: hipfire_dispatch::pipeline::step_graph::OpKind,
     head: bool,
     top1: bool,
 ) -> Result<StepGraph> {
@@ -996,7 +999,7 @@ pub fn dense_kv_step_graph(
     op(OpKind::Embed, 0, vec![tokens], vec![x]);
     for (layer, &layer_kv) in kv.iter().enumerate() {
         op(OpKind::Attend, layer, vec![x, layer_kv], vec![x, layer_kv]);
-        op(OpKind::GatedMlp, layer, vec![x], vec![x]);
+        op(ffn, layer, vec![x], vec![x]);
     }
     if head {
         op(OpKind::Project, n_layers - 1, vec![x], vec![logits]);
@@ -1013,6 +1016,7 @@ pub fn dense_kv_step_graph(
 #[cfg(test)]
 mod dense_kv_graph_tests {
     use super::{dense_kv_step_graph, dense_turn_mark};
+    use hipfire_dispatch::pipeline::step_graph::OpKind::GatedMlp;
 
     #[test]
     fn dense_turn_mark_is_the_turn_start_inside_ran() {
@@ -1025,17 +1029,16 @@ mod dense_kv_graph_tests {
 
     #[test]
     fn dense_kv_step_graph_rejects_zero_layers_and_headless_top1() {
-        assert!(dense_kv_step_graph("test", 0, 128, 64, 1000, true, false).is_err());
-        assert!(dense_kv_step_graph("test", 2, 128, 64, 1000, false, true).is_err());
+        assert!(dense_kv_step_graph("test", 0, 128, 64, 1000, GatedMlp, true, false).is_err());
+        assert!(dense_kv_step_graph("test", 2, 128, 64, 1000, GatedMlp, false, true).is_err());
     }
 
     #[test]
     fn dense_kv_step_graph_op_counts_match_head_and_top1_flags() {
-        let no_head = dense_kv_step_graph("test", 3, 128, 64, 1000, false, false).unwrap();
-        assert_eq!(no_head.ops().len(), 1 + 3 * 2);
-        let with_head = dense_kv_step_graph("test", 3, 128, 64, 1000, true, false).unwrap();
-        assert_eq!(with_head.ops().len(), 1 + 3 * 2 + 1);
-        let with_top1 = dense_kv_step_graph("test", 3, 128, 64, 1000, true, true).unwrap();
-        assert_eq!(with_top1.ops().len(), 1 + 3 * 2 + 2);
+        let graph =
+            |head, top1| dense_kv_step_graph("test", 3, 128, 64, 1000, GatedMlp, head, top1);
+        assert_eq!(graph(false, false).unwrap().ops().len(), 1 + 3 * 2);
+        assert_eq!(graph(true, false).unwrap().ops().len(), 1 + 3 * 2 + 1);
+        assert_eq!(graph(true, true).unwrap().ops().len(), 1 + 3 * 2 + 2);
     }
 }

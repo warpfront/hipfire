@@ -10,7 +10,7 @@
 
 use crate::carrier::LlamaBundle;
 use hipfire_config::LaneRowExact;
-use hipfire_dispatch::pipeline::step_graph::{OpId, StepGraph};
+use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::llama::{self, KvCache, PrefillBatchScratch};
 use hipfire_runtime::mesh_family::{
@@ -254,6 +254,7 @@ impl MeshFamily for LlamaBundle {
             self.config.dim,
             self.config.n_kv_heads * self.config.head_dim,
             self.config.vocab_size,
+            OpKind::GatedMlp,
             head,
             top1,
         )
@@ -901,6 +902,7 @@ mod tests {
                 cfg.dim,
                 cfg.n_kv_heads * cfg.head_dim,
                 cfg.vocab_size,
+                hipfire_dispatch::pipeline::step_graph::OpKind::GatedMlp,
                 head,
                 top1,
             )

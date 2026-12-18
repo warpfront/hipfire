@@ -122,17 +122,19 @@ pub fn stage_continuous_batch(
                 if let Some(staged) = staged {
                     return Ok(match staged {
                         Ok(()) => {
-                            // What the staged lanes run, not whether a drafter was offered.
-                            let windows = m
+                            // What the staged lanes run, not what was requested: a family may
+                            // stage fewer lanes (Maple caps an exact mode at its row-exact width)
+                            // and runs no drafter it was offered but does not window.
+                            let (lanes, windows) = m
                                 .state
                                 .as_deref_mut()
                                 .and_then(|s| s.mesh_family())
                                 .and_then(|f| f.mesh_lanes())
-                                .is_some_and(|l| l.windows());
-                            eprintln!("[daemon] {arch_key} engine lanes staged: lanes={requested} windows={windows}");
+                                .map_or((requested, false), |l| (l.lane_capacity(), l.windows()));
+                            eprintln!("[daemon] {arch_key} engine lanes staged: lanes={lanes} windows={windows}");
                             BatchStaging {
                                 capable: true,
-                                slots: requested,
+                                slots: lanes,
                                 lane_capacity: max_seq,
                                 vmm: true,
                                 row_budget: req.row_budget,
