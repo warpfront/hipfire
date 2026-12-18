@@ -902,6 +902,7 @@ module	gemv_q8hfq	codec-outside-core-rungs	Q8HFQ route absent from admitted core
 module	gemv_q8hfq_wide	codec-outside-core-rungs	Q8HFQ route absent from admitted core artifact rungs; gemv.rs:18791-18832
 module	gemv_tq2g128	codec-outside-core-rungs	TQ2G128 route absent from admitted core artifact rungs; hipfire-dispatch/src/families/gemv.rs:534
 module	gemv_tq2g128_xbatch	codec-outside-core-rungs	TQ2G128 route absent from admitted core artifact rungs; rdna-compute/src/gemv.rs:9929
+module	gu_seed_control	developer-opt-in	Lab-only negative control (rdna-compute feature lab, gemv::gu_screen); the term-0 gate twin of the gfx1151 split gate/up for moe_gate_up_split_rows and row_exact_verify_hw; rdna-compute/src/gemv.rs:17394
 module	hash_router_normalize_f32	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:5710
 module	hash_router_normalize_f32_batched	non-core-family	Non-core family route: DeepSeek4; pipeline/mod.rs:2260
 module	hash_router_normalize_f32_buf	non-core-family	Non-core family route: DeepSeek4; hipfire-arch-deepseek4/src/forward.rs:5144

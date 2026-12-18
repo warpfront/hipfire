@@ -11,7 +11,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
-/// Reproduce the old split gate seed without changing the route under test.
+/// Reproduce the old split gate seed without changing the route under test. The switch is
+/// thread-local: only launches on the thread that set it take the control kernel.
 #[cfg(feature = "lab")]
 pub mod gu_screen {
     thread_local! {

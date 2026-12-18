@@ -419,15 +419,11 @@ fn launch_candidate(gpu: &mut Gpu, w: &Weights, rig: &Rig, n: usize) {
     .expect("candidate launch");
 }
 
-/// The incumbent-order candidate split + two bf16 round trips over the N live rows of each plane.
+/// The candidate split with the old term-0 gate order. Its store already rounds through BF16.
 fn launch_control(gpu: &mut Gpu, w: &Weights, rig: &Rig, n: usize) {
     rdna_compute::gemv::gu_screen::set_incumbent_control(true);
     launch_candidate(gpu, w, rig, n);
     rdna_compute::gemv::gu_screen::set_incumbent_control(false);
-    gpu.bf16_round_trip_f32(&rig.gate.sub_offset(0, n * PLANE))
-        .expect("control rt gate");
-    gpu.bf16_round_trip_f32(&rig.up.sub_offset(0, n * PLANE))
-        .expect("control rt up");
 }
 
 fn run_control(gpu: &mut Gpu, w: &Weights, rig: &Rig, n: usize) -> (Vec<u32>, Vec<u32>) {
@@ -780,7 +776,7 @@ fn o1_split_rows_timing_hw() {
             let ids = scenario_ids(kind, n, 9);
             let xs: Vec<Vec<f32>> = (0..n).map(|l| make_x(9, l)).collect();
             load_inputs(&mut gpu, &rig, &ids, &xs);
-            for arm in ["paired x N", "term-0 gate control + 2 RT", "candidate"] {
+            for arm in ["paired x N", "term-0 gate control", "candidate"] {
                 let run = |gpu: &mut Gpu| match arm {
                     "paired x N" => {
                         for r in 0..n {
@@ -796,7 +792,7 @@ fn o1_split_rows_timing_hw() {
                             .unwrap();
                         }
                     }
-                    "term-0 gate control + 2 RT" => launch_control(gpu, &w, &rig, n),
+                    "term-0 gate control" => launch_control(gpu, &w, &rig, n),
                     _ => launch_candidate(gpu, &w, &rig, n),
                 };
                 for _ in 0..20 {

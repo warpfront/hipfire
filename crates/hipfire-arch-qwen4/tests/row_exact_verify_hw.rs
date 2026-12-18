@@ -1020,7 +1020,7 @@ impl Rig {
                 .filter(|(_, _, l)| l.starts_with("prefill"))
                 .count();
             self.emit(format!(
-                "NEGATIVE-CONTROL grouped incumbent_split={incumbent} R={rows} logits_bad_words={bad_l} hidden_bad_words={bad_h} prefill_route_calls={grouped}"
+                "NEGATIVE-CONTROL grouped term0_gate_control={incumbent} R={rows} logits_bad_words={bad_l} hidden_bad_words={bad_h} prefill_route_calls={grouped}"
             ));
             differing += bad_l + bad_h;
             prefill_calls += grouped;
@@ -1034,7 +1034,7 @@ impl Rig {
             self.fail(format!(
                 "negative control: the {} matched AR on the fixture, the oracle cannot fail",
                 if incumbent {
-                    "incumbent split gate/up"
+                    "term-0 gate control"
                 } else {
                     "grouped recipe"
                 }
