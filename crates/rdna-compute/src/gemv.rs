@@ -11,6 +11,19 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
+pub(crate) const MQ2_DOWN_ROWS_SRC: &str = concat!(
+    "#define HIPFIRE_MQ2_DOWN_ROWS\n",
+    include_str!("../../../kernels/src/gemv_mq2g256_lloyd_moe_down_indexed.hip"),
+    "\n",
+    include_str!("../../../kernels/src/lloyd_down_rows_exact.hip")
+);
+pub(crate) const MQ3_DOWN_ROWS_SRC: &str = concat!(
+    "#define HIPFIRE_MQ3_DOWN_ROWS\n",
+    include_str!("../../../kernels/src/gemv_mq3g256_lloyd_moe_down_indexed.hip"),
+    "\n",
+    include_str!("../../../kernels/src/lloyd_down_rows_exact.hip")
+);
+
 /// Lower row bound of the Qwen4 lane WMMA route ([`Gpu::lane_wmma_applies`]); the upper
 /// bound is [`WIDE_VERIFY_MAX_ROWS`]. Measured on R9700 layer 4 cold: HC down/up and the dense BF16 rows beat the
 /// SIMT all-rows kernels from 16 rows; <= 8-row decode/verify keeps the bitwise SIMT path.
@@ -24255,6 +24268,174 @@ impl Gpu {
         )?;
         self.moe_down_add_scaled_rank_ordered(expert_outputs, topk_weights, x_residual, m, k_top)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_mqg256_lloyd_down_rows_exact(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        rot_batch: &GpuTensor,
+        x_residual: &GpuTensor,
+        m: usize,
+        k: usize,
+        k_top: usize,
+        batch_size: usize,
+        source: &'static str,
+        symbol: &'static str,
+        weight_group_bytes: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.arch_caps.is_gfx1151()
+            || m != 3072
+            || k != 1536
+            || k_top != 8
+            || !(1..=4).contains(&batch_size)
+        {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "MQ Lloyd down rows exact requires gfx1151, M=3072, K=1536, k_top=8, batch_size=1..=4",
+            ));
+        }
+
+        let expert_ptr_bytes = expert_ptrs.buf.size();
+        if expert_ptr_bytes == 0 || expert_ptr_bytes % std::mem::size_of::<u64>() != 0 {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "MQ Lloyd down rows exact requires a non-empty u64 expert-pointer array",
+            ));
+        }
+        let n_experts = expert_ptr_bytes / std::mem::size_of::<u64>();
+        let n_experts_val = i32::try_from(n_experts).map_err(|_| {
+            hip_bridge::HipError::new(1, "MQ Lloyd down rows exact expert count exceeds i32")
+        })?;
+
+        let route_values = batch_size * k_top;
+        let index_bytes = route_values * std::mem::size_of::<i32>();
+        let weight_bytes = route_values * std::mem::size_of::<f32>();
+        let rot_bytes = route_values * k * std::mem::size_of::<f32>();
+        let residual_bytes = batch_size * m * std::mem::size_of::<f32>();
+        if topk_indices.buf.size() < index_bytes
+            || topk_weights.buf.size() < weight_bytes
+            || rot_batch.buf.size() < rot_bytes
+            || x_residual.buf.size() < residual_bytes
+        {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "MQ Lloyd down rows exact input buffers do not cover the requested extents",
+            ));
+        }
+
+        self.ensure_kernel(symbol, source, symbol)?;
+        let pp = expert_ptrs.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let wp = topk_weights.buf.as_ptr();
+        let rbp = rot_batch.buf.as_ptr();
+        let xrp = x_residual.buf.as_ptr();
+        let m_val = m as i32;
+        let k_val = k as i32;
+        let kt_val = k_top as i32;
+        let mut params: [*mut c_void; 9] = [
+            &pp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &rbp as *const _ as *mut c_void,
+            &xrp as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+            &kt_val as *const _ as *mut c_void,
+            &n_experts_val as *const _ as *mut c_void,
+        ];
+        let mq_weight_bytes = m * (k / 256) * weight_group_bytes;
+        let bytes = batch_size * k_top * (mq_weight_bytes + k * 4 + m * 4);
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", symbol, bytes);
+        let result = self.launch_maybe_blob(
+            symbol,
+            [m as u32, 1, batch_size as u32],
+            [32, 8, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(pp);
+                b.push_ptr(ip);
+                b.push_ptr(wp);
+                b.push_ptr(rbp);
+                b.push_ptr(xrp);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b.push_i32(kt_val);
+                b.push_i32(n_experts_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Run the exact rank-ordered MQ2-Lloyd down GEMV for MiniMax on gfx1151.
+    /// The supported shape is M=3072, K=1536, k_top=8, with 1 to 4 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mq2g256_lloyd_down_rows_exact(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        rot_batch: &GpuTensor,
+        x_residual: &GpuTensor,
+        m: usize,
+        k: usize,
+        k_top: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.gemv_mqg256_lloyd_down_rows_exact(
+            expert_ptrs,
+            topk_indices,
+            topk_weights,
+            rot_batch,
+            x_residual,
+            m,
+            k,
+            k_top,
+            batch_size,
+            MQ2_DOWN_ROWS_SRC,
+            "gemv_mq2g256_lloyd_down_rows_exact",
+            72,
+        )
+    }
+
+    /// Run the exact rank-ordered MQ3-Lloyd down GEMV for MiniMax on gfx1151.
+    /// The supported shape is M=3072, K=1536, k_top=8, with 1 to 4 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mq3g256_lloyd_down_rows_exact(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        rot_batch: &GpuTensor,
+        x_residual: &GpuTensor,
+        m: usize,
+        k: usize,
+        k_top: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.gemv_mqg256_lloyd_down_rows_exact(
+            expert_ptrs,
+            topk_indices,
+            topk_weights,
+            rot_batch,
+            x_residual,
+            m,
+            k,
+            k_top,
+            batch_size,
+            MQ3_DOWN_ROWS_SRC,
+            "gemv_mq3g256_lloyd_down_rows_exact",
+            112,
+        )
+    }
+
     pub fn deepseek4_gemv_mq2g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
         &mut self,
         expert_ptrs: &GpuTensor,

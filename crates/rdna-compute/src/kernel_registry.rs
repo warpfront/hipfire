@@ -2226,6 +2226,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["qsa_decode_splitk_partial_q8_g8"]
         );
         add!(
+            "attention_q8_0_kv_rows_exact",
+            crate::attention::Q8_KV_ROWS_SRC,
+            ["attention_q8_0_kv_rows_exact"]
+        );
+        add!(
+            "gemv_mq2g256_lloyd_down_rows_exact",
+            crate::gemv::MQ2_DOWN_ROWS_SRC,
+            ["gemv_mq2g256_lloyd_down_rows_exact"]
+        );
+        add!(
+            "gemv_mq3g256_lloyd_down_rows_exact",
+            crate::gemv::MQ3_DOWN_ROWS_SRC,
+            ["gemv_mq3g256_lloyd_down_rows_exact"]
+        );
+        add!(
             "gemma4_rmsnorm_f32",
             kernels::GEMMA4_RMSNORM_F32_SRC,
             ["gemma4_rmsnorm_qkv_f32", "gemma4_rmsnorm_residual_f32"]
