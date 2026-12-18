@@ -2566,6 +2566,12 @@ pub fn gemv_mq6g256v2_specialized(
 /// x-batch and draft-head re-score sources below build on it.
 pub const QWEN4_GEMV_MQ6G256V2_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip");
+/// gfx1151 geometry twin of `gemv_mq6g256v2_x4` (eight one-row waves per block),
+/// compiled after the shared row helper so each row keeps `mq6g256v2_row_dot`.
+pub const QWEN4_GEMV_MQ6G256V2_X4_W8_SRC: &str = concat!(
+    include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip"),
+    include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2_x4_w8.hip")
+);
 /// Generic-K x-batched MQ6G256V2 GEMV (`y[b] = A . x[b]`, B <= 4), one weight
 /// decode per launch and the scalar kernel's per-row accumulation order. The
 /// batched path on GPUs without WMMA.

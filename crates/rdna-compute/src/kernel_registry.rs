@@ -3392,6 +3392,15 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
         if arch == "gfx1151" {
             add!(
+                "qwen4_gemv_mq6g256v2_x4_w8",
+                kernels::QWEN4_GEMV_MQ6G256V2_X4_W8_SRC,
+                [
+                    "gemv_mq6g256v2",
+                    "gemv_mq6g256v2_x4",
+                    "gemv_mq6g256v2_x4_w8"
+                ]
+            );
+            add!(
                 "gemv_mq6g256v2_k2560_mq6v2",
                 kernels::GEMV_MQ6G256V2_K2560_SRC,
                 ["gemv_mq6g256v2_k2560"]

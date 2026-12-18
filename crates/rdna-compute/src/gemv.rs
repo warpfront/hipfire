@@ -25855,14 +25855,29 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "qwen4_gemv_mq6g256v2",
-            kernels::QWEN4_GEMV_MQ6G256V2_SRC,
-            "gemv_mq6g256v2_x4",
-        )?;
+        // gfx1151: eight one-row waves per 256-thread block (same row body, same
+        // per-output order); every other arch keeps one wave per block.
+        let (module, src, symbol, block_threads, rows_per_block) = if self.arch_caps.is_gfx1151() {
+            (
+                "qwen4_gemv_mq6g256v2_x4_w8",
+                kernels::QWEN4_GEMV_MQ6G256V2_X4_W8_SRC,
+                "gemv_mq6g256v2_x4_w8",
+                256u32,
+                8usize,
+            )
+        } else {
+            (
+                "qwen4_gemv_mq6g256v2",
+                kernels::QWEN4_GEMV_MQ6G256V2_SRC,
+                "gemv_mq6g256v2_x4",
+                32u32,
+                1usize,
+            )
+        };
+        self.ensure_kernel(module, src, symbol)?;
         #[cfg(feature = "lab")]
         self.lab_observe_projection(crate::dispatch::LabProjectionLaunch {
-            symbol: "gemv_mq6g256v2_x4",
+            symbol,
             family: WideTwinFamily::Mq6,
             form: "x4",
             weights: parts.map(|(w, _, m)| (m > 0).then_some((w, m))),
@@ -25871,8 +25886,16 @@ impl Gpu {
             k,
             scale: None,
             hc_act: false,
-            grid: [parts.iter().map(|(_, _, m)| *m as u32).sum(), 1, 1],
-            block: [32, 1, 1],
+            grid: [
+                parts
+                    .iter()
+                    .map(|(_, _, m)| *m)
+                    .sum::<usize>()
+                    .div_ceil(rows_per_block) as u32,
+                1,
+                1,
+            ],
+            block: [block_threads, 1, 1],
             shared_mem: 0,
         })?;
         let a = parts.map(|(w, _, _)| w.buf.as_ptr());
@@ -25894,9 +25917,9 @@ impl Gpu {
         }
         params.push(&k_val as *const _ as *mut std::ffi::c_void);
         self.launch_maybe_blob(
-            "gemv_mq6g256v2_x4",
-            [rows as u32, 1, 1],
-            [32, 1, 1],
+            symbol,
+            [rows.div_ceil(rows_per_block) as u32, 1, 1],
+            [block_threads, 1, 1],
             0,
             &mut params,
             || {
