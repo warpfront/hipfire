@@ -121,6 +121,9 @@ pub mod slot_batch;
 pub mod spec;
 /// EAGLE draft heads as declared programs on runtime draft rounds.
 pub mod spec_eagle;
+/// Experimental host-history / bounded-device KV primitives; not a serve route.
+#[cfg(feature = "lab")]
+pub mod tiered_kv;
 
 pub mod hc8_sidecar;
 pub mod ngram_mod;
