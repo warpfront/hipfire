@@ -249,13 +249,51 @@ A run passes when all of these hold:
   `pass-partial` (unexercised `G-spec`). Set `spec_noise` only on routes whose
   counters really differ between same-binary runs (Qwen4 MTP), not EAGLE or
   DFlash2.
-- **G-perf** (`--perf`): fresh loads, interleaved legacy/engine,
-  `--perf-reps` (3) per arm. The run takes the median prefill and decode
-  tok/s. Each median engine/legacy delta must be at least −2 %. Gains of any
-  size pass, and one metric cannot offset a loss in the other. Each rep records
-  the loadavg, foreign `/dev/kfd` holders and the current gfxclk. Take perf
-  numbers only under the lock with no foreign `cargo`/`rustc`, and treat a
-  single delta under ~5 % on halo as noise until it repeats.
+- **G-perf** (`--perf`): a resident-daemon smoke gate. One daemon for each arm,
+  legacy first and then engine (the arms are not interleaved). Each daemon
+  serves a warm request and then `--perf-reps` (3) requests. Rep N sends the
+  same prompt to both arms. The prompt starts with N, so no rep reuses the
+  prefix of another. The reps are different workloads: the generated text and
+  the speculation change with the prompt. The gate takes the delta of the two
+  arms for each rep and then the median of these deltas, so it never compares
+  two arm medians that come from different prompts. The gate reads the
+  unrounded medians; the receipt keeps four decimals. Each median delta must be
+  at least −2 %: exactly 98 % of legacy passes (the check allows 1e-9 of float
+  noise). Gains of any size pass, and one metric cannot offset a loss in the
+  other. Each rep records the loadavg, foreign `/dev/kfd` holders, the current
+  gfxclk, `cached_tokens` and the sha256 of its prompt. The receipt names the
+  policy: `perf.policy` is `resident-daemon`. Take perf numbers only under the
+  lock with no foreign
+  `cargo`/`rustc`, and treat a single delta under ~5 % on halo as noise until
+  it repeats.
+  - The run stops with exit code 2 and writes no receipt (the raw daemon logs
+    stay in `--out`) when a perf request fails or ends with a finish reason
+    that is not normal, when a rate is missing, when a route that is
+    `cache_capable` in its load ack reports no `cached_tokens`, or when a rep
+    reuses more than 5 % of its prompt. It stops too when a perf daemon does
+    not shut down clean: the unload gets an `error` event, the daemon sends no
+    `unloaded`, the daemon exits with a status other than 0 (a signal counts),
+    or it must be killed (status -9). The harness always closes the stdin of
+    the daemon and reaps it. A failed request keeps its own error. A cleanup
+    failure after a failed request is added to that error. Without a failed
+    request, a cleanup failure (a daemon log that cannot be closed) is an
+    error of its own. `--perf-reps` must be 1 or more.
+  - `Daemon.close` does the same for every stage: an `error` event with no
+    request id, a JSON answer that is not an object or a missing `unloaded` is
+    an unload problem. A line that is not JSON is skipped, as everywhere in the
+    harness. A daemon that exits 0 after such a problem gives `daemon_rc` 256
+    (no real exit status), so the A/B stage, the engine arm of the batch stage
+    and the MTP prefill pair, which compare the status with 0, fail on it too.
+    The legacy arm of the batch stage is a reference row and does not gate the
+    run. A late `error` event that carries the id of an earlier request is not
+    an unload problem.
+  - A resident daemon cannot show a load-time effect or a first-request
+    effect, and the arm order is fixed. The gate is not a fresh-process commit
+    A/B. A number that you cite later still needs the matched fresh-process
+    samples of `docs/methodology/perf-benchmarking.md`.
+  - The prompt text differs from a receipt that was made before HIPF-1129, so
+    the absolute tok/s differs too (Gemma 4 EAGLE: 64 to 69 decode tok/s
+    against 79). Compare the two arms inside one receipt only.
 - Both daemons exit 0.
 - With `--conc`: every concurrency gate below.
 

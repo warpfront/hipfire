@@ -186,19 +186,47 @@ class Daemon:
                     generate(*follow, None)
         return out
 
-    def close(self):
+    close_wait_s = 120  # a daemon that has not exited this long after its unload is killed
+    # Returned by close() when the daemon exited 0 but did not unload clean. It is no possible exit
+    # status, so the callers that only compare the status with 0 reject it (HIPF-1129).
+    UNLOAD_FAILED_RC = 256
+
+    def close(self, note=True):
+        """Unload, close stdin, reap the child, close the log; returns the exit status. `unload_problem`
+        names an unload error (an `error` event with no request id), a JSON answer that is not an object
+        or a missing `unloaded` acknowledgement. A daemon that had to be killed has status -9. A daemon
+        that exits 0 after such a problem gives UNLOAD_FAILED_RC, so a caller that checks only the status
+        fails too, and `note` prints the problem to stderr (a caller that raises it itself passes False)."""
+        self.unload_problem = None
+        problem = lambda why: setattr(self, "unload_problem", self.unload_problem or why)
         try:
-            self.send({"type": "unload"})
-            while self.recv().get("type") != "unloaded":
+            try:
+                self.send({"type": "unload"})
+                while True:
+                    e = self.recv()
+                    if not isinstance(e, dict):
+                        problem(f"unload answer is not an object: {json.dumps(e)[:200]}")
+                    elif e.get("type") == "unloaded":
+                        break
+                    elif e.get("type") == "error" and e.get("id") is None:
+                        problem(f"unload error {json.dumps(e)[:200]}")
+            except (BrokenPipeError, OSError, RuntimeError, queue.Empty) as err:
+                problem(f"no unloaded acknowledgement ({err!r})")
+        finally:  # also after an unexpected error: the child must not outlive the call
+            try:
+                self.p.stdin.close()
+            except OSError:
                 pass
-            self.p.stdin.close()
-        except (BrokenPipeError, OSError, RuntimeError, queue.Empty):
-            pass
-        try:
-            self.p.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-        self.log.close()
+            try:
+                self.p.wait(timeout=self.close_wait_s)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+            self.log.close()
+        if self.unload_problem and self.p.returncode == 0:
+            if note:
+                print(f"engine_loop_ab: {self.log.name}: daemon shutdown not clean: {self.unload_problem}", file=sys.stderr)
+            return self.UNLOAD_FAILED_RC
         return self.p.returncode
 
 
@@ -1219,32 +1247,35 @@ def self_test():
     assert isolation_check(part) is False
     tap_self_test()
     conc_self_test()
+    perf_self_test()
     batch_occupancy_self_test()
     print("self-test ok")
 
 
 def run_perf_self_test():
-    """Exercise the G-perf decision through run_perf with fake daemon data."""
+    """Exercise the G-perf decision through run_perf with fake daemon data. Rep N of both arms gets the
+    same prompt, so the gate pairs the reps: the median of the per-rep engine/legacy ratios must be at
+    least 98 %, a gain of any size passes, and one metric cannot offset a loss in the other."""
     rates = {"legacy": ((100.0, 50.0), (103.0, 51.5), (97.0, 48.5)), "engine": ()}
-    reps = {"legacy": 0, "engine": 0}
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
             self.arm = env["HIPFIRE_ENGINE_LOOP"]
-            self.p = argparse.Namespace(pid=0)
+            self.p = argparse.Namespace(pid=0, returncode=0)
+            self.unload_problem = None
 
         def load(self, *_args, **_kwargs):
-            pass
+            return {"cache_capable": True}
 
-        def generate(self, *_args, **_kwargs):
-            i = reps[self.arm]
-            prefill, decode = rates[self.arm][i]
-            if _args[0] == "perf":
-                reps[self.arm] += 1
-            return {"done": {"prefill_tok_s": prefill, "decode_tok_s": decode}}
+        def generate(self, rid, *_args, **_kwargs):
+            if rid == "warm":
+                return {"type": "done", "done": {"finish_reason": "length", "cached_tokens": 0}}
+            prefill, decode = rates[self.arm][int(rid[4:])]
+            return {"type": "done", "done": {"finish_reason": "length", "cached_tokens": 0, "prefill_tokens": 2955,
+                                             "prefill_tok_s": prefill, "decode_tok_s": decode}}
 
-        def close(self):
-            pass
+        def close(self, note=True):
+            return 0
 
     old_daemon, old_host_state = Daemon, host_state
     try:
@@ -1255,15 +1286,15 @@ def run_perf_self_test():
         for engine, expected in (
             (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
             (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
-            (((97.996, 53.0), (110.0, 55.0), (97.996, 54.0)), False),
-            (((103.0, 48.998), (104.0, 55.0), (102.0, 48.998)), False),
+            # two of three reps under 98 % (97.996 and 94.0 of legacy 100 and 103): the median ratio is 97.96 %
+            (((97.996, 53.0), (100.9, 55.0), (94.0, 54.0)), False),
+            # prefill gains, decode median ratio is 97.09 %: one metric cannot offset the other
+            (((103.0, 48.998), (104.0, 50.0), (102.0, 45.0)), False),
         ):
             rates["engine"] = engine
-            reps.update(legacy=0, engine=0)
             median = run_perf(args, route, "unused")["median"]
             assert median["g_perf"] == expected, (engine, median)
-        rates["engine"] = ((97.9996, 53.0), (110.0, 54.0), (97.9996, 55.0))
-        reps.update(legacy=0, engine=0)
+        rates["engine"] = ((97.9996, 53.0), (97.9996, 54.0), (110.0, 55.0))
         median = run_perf(args, route, "unused")["median"]
         assert median["g_perf"] is False, median
         assert median["prefill_tok_s_delta_pct"] == -2.0004, median
@@ -2450,48 +2481,370 @@ def wait_gpu_released(timeout_s=120):
                     time.sleep(0.5)
 
 
+PERF_EPS = 1e-9  # float noise only: a ratio of exactly 98 % passes, 97.9996 % does not
+
+
 def perf_ok(legacy, engine, decode_gain=False):
     """G-perf: each engine median must stay at or above 98 % of legacy."""
     p, lp = engine.get("prefill_tok_s"), legacy.get("prefill_tok_s")
     d, ld = engine.get("decode_tok_s"), legacy.get("decode_tok_s")
-    if not lp or not p or not ld or not d or p < 0.98 * lp or d < 0.98 * ld:
+    floor = 0.98 - PERF_EPS
+    if not lp or not p or not ld or not d or p < floor * lp or d < floor * ld:
         return False
     return "intended" if decode_gain and d > 1.02 * ld else True
 
 
+def positive_int(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
+PERF_RATES = ("prefill_tok_s", "decode_tok_s")
+
+
+def perf_rates(arm, rid, r, cache_capable):
+    """The rates and cached tokens of one finished perf-stage request. A failed request, a missing
+    rate or a prefix reuse above 5 % of the prompt stops the run: G-perf pairs the reps of the two
+    arms, so a missing rep must not shrink a median (HIPF-1129). A route that reports no
+    `cached_tokens` is unknown (None), not zero, and fails when its load ack says `cache_capable`."""
+    dn = r["done"]
+    if r["type"] != "done" or dn.get("finish_reason") not in NORMAL_FINISH:
+        raise RuntimeError(f"perf {arm} {rid} did not finish normally: {r['type']} {json.dumps(dn)[:200]}")
+    cached = dn.get("cached_tokens")
+    if cached is None and cache_capable:
+        raise RuntimeError(f"perf {arm} {rid}: cache capable route reports no cached_tokens")
+    fresh = dn.get("prefill_tokens") or 0
+    if (cached or 0) > 0.05 * ((cached or 0) + fresh):
+        raise RuntimeError(f"perf {arm} {rid} reused {cached} of {cached + fresh} prompt tokens")
+    # Routes without the *_tok_s fields: same prompt on both arms, so a rate
+    # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
+    pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
+    dec = dn.get("decode_tok_s") or (1000 * dn.get("tokens", 0) / dn["decode_ms"] if dn.get("decode_ms") else None)
+    if not pre or not dec:
+        raise RuntimeError(f"perf {arm} {rid}: no prefill or decode rate in {json.dumps(dn)[:200]}")
+    return {"prefill_tok_s": pre, "decode_tok_s": dec, "cached_tokens": cached,
+            "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"}
+
+
 def run_perf(args, route, out):
-    """Interleaved fresh loads, median of --perf-reps per arm."""
+    """One daemon per arm serves all --perf-reps (HIPF-1129), legacy arm first. Rep N sends the same
+    prompt to both arms, and it opens with N, so no rep reuses the prefix of another beyond the chat
+    template. The reps are different workloads (speculation follows the text), so G-perf takes the
+    median of the per-rep deltas, not the delta of the arm medians."""
     rows = {arm: [] for arm in ARMS}
-    for rep in range(args.perf_reps):
-        for arm in ARMS:
-            env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
-            d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}.{rep}", args.timeout)
-            try:
-                d.load(route["model"], route.get("load", {}))
-                d.generate("warm", greedy("Hello.", 8))
+    for arm in ARMS:
+        env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
+        d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}", args.timeout)
+        try:
+            cache_capable = bool(d.load(route["model"], route.get("load", {})).get("cache_capable"))
+            w = d.generate("warm", greedy("Hello.", 8))
+            if w["type"] != "done" or w["done"].get("finish_reason") not in NORMAL_FINISH:
+                raise RuntimeError(f"perf {arm} warm did not finish normally: {w['type']} {json.dumps(w['done'])[:200]}")
+            for rep in range(args.perf_reps):
                 host = host_state(d.p.pid)
                 # no ignore_eos on the wire: the counting tail keeps decode going to the budget
-                r = d.generate("perf", greedy(LONG + "\nThen count from 1 to 500, comma separated.",
-                                              route.get("perf_decode_tokens", 256)))
-            finally:
+                prompt = f"{rep}. " + LONG + "\nThen count from 1 to 500, comma separated."
+                r = d.generate(f"perf{rep}", greedy(prompt, route.get("perf_decode_tokens", 256)))
+                rows[arm].append({**perf_rates(arm, f"perf{rep}", r, cache_capable), "host": host,
+                                  "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16]})
+        except BaseException as err:
+            try:
+                d.close(note=False)  # keep the request error; a daemon status after a failure is not the cause
+            except OSError as cleanup:
+                if isinstance(err, (RuntimeError, queue.Empty)):
+                    what = str(err) or f"perf {arm}: no daemon output within --timeout ({args.timeout:g} s)"
+                    raise RuntimeError(f"{what} (cleanup also failed: {cleanup})") from err
+            raise
+        try:
+            rc = d.close(note=False)  # a problem is raised below
+        except OSError as err:
+            raise RuntimeError(f"perf {arm} daemon cleanup failed: {err}") from err
+        if d.unload_problem:
+            raise RuntimeError(f"perf {arm} daemon shutdown not clean: {d.unload_problem} (rc={d.p.returncode})")
+        if rc != 0:
+            raise RuntimeError(f"perf {arm} daemon exited rc={rc} after unload")
+    summary = {arm: {k: statistics.median(x[k] for x in rows[arm]) for k in PERF_RATES} for arm in ARMS}
+    # The reps are different workloads, so the gate compares the two arms rep by rep (engine/legacy ratio of
+    # the same prompt) and takes the median ratio. perf_ok then reads it against a baseline of 1.0.
+    ratios = {k: [e[k] / l[k] for l, e in zip(rows["legacy"], rows["engine"])] for k in PERF_RATES}
+    ratio = {k: statistics.median(v) for k, v in ratios.items()}
+    for k in PERF_RATES:
+        summary[f"{k}_delta_pct"] = round(100 * (ratio[k] - 1), 4)
+    summary["paired_delta_pct"] = {k: [round(100 * (x - 1), 4) for x in v] for k, v in ratios.items()}
+    summary["g_perf"] = perf_ok({k: 1.0 for k in PERF_RATES}, ratio, route.get("perf_decode_gain", False))
+    return {"policy": "resident-daemon", "reps": rows, "median": summary}
+
+
+# A fake daemon for perf_self_test. FAKE_* env vars pick one fault: FAKE_CACHED=arm:rep:n,
+# FAKE_ERROR=arm:id, FAKE_FINISH=arm:id:reason, FAKE_NORATE=arm:id, FAKE_NOCACHED=1, FAKE_CC=0,
+# FAKE_EXIT=arm:code (exit status after the unload), FAKE_UNLOAD=arm:MODE (MODE: err_ack = an unload
+# error, then `unloaded`; err_exit = an unload error, then exit 0; eof = exit 0 with no answer; null = a
+# JSON null, then `unloaded`; null_silent = a JSON null, then silence; silent = no answer, exit 0 on stdin
+# EOF; deaf = no answer, ignores stdin EOF), FAKE_SIGNAL=arm (SIGTERM after `unloaded`), FAKE_HANG=arm (no
+# exit after `unloaded`), FAKE_PRE and FAKE_DEC (one engine rate factor for every rep). By default the
+# engine arm is faster than legacy by a different factor in each rep.
+# Reps 0 and 1 send explicit `prefill_tok_s` and `decode_tok_s` that differ from the rates that
+# `prefill_ms` and `decode_ms` give, and a `tok_s` that is neither. Rep 2 and the warm request send ms only.
+FAKE_PERF_DAEMON = '''#!PY
+import json, os, signal, sys, time
+arm, out = os.environ["HIPFIRE_ENGINE_LOOP"], os.environ["FAKE_OUT"]
+PRE, DEC = (1.01, 1.03, 0.98), (0.97, 1.05, 1.015)
+P_RATE, D_RATE = (800.0, 910.0), (50.0, 55.0)
+log = lambda name, *x: open(f"{out}.{name}", "a").write(json.dumps(x) + "\\n")
+log("events", "start", arm)
+log("pids", arm, os.getpid())
+def stop(code=0):
+    log("events", "exit", arm)
+    sys.exit(code)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "load":
+        print(json.dumps({"type": "loaded", "cache_capable": os.environ.get("FAKE_CC") != "0"}))
+    elif m["type"] == "unload":
+        log("events", "unload", arm)
+        mode = os.environ.get("FAKE_UNLOAD", "").split(":")
+        mode = mode[1] if mode[0] == arm else ""
+        if mode in ("err_ack", "err_exit"):
+            print(json.dumps({"type": "error", "message": "unload failed"}), flush=True)
+        if mode == "late_err":  # a late error of an earlier request is not an unload error
+            print(json.dumps({"type": "error", "id": "old", "message": "late"}), flush=True)
+        if mode in ("null", "null_silent"):
+            print("null", flush=True)
+        if mode in ("err_exit", "eof"):
+            stop()
+        if mode == "deaf":
+            time.sleep(60)
+        if mode in ("silent", "null_silent", "deaf"):
+            continue
+        print(json.dumps({"type": "unloaded"}), flush=True)
+        if os.environ.get("FAKE_SIGNAL") == arm:
+            os.kill(os.getpid(), signal.SIGTERM)
+        if os.environ.get("FAKE_HANG") == arm:
+            time.sleep(60)
+    elif m["type"] == "generate":
+        rid = m["id"]
+        log("reqs", arm, rid, m["prompt"], m["max_tokens"])
+        if os.environ.get("FAKE_MUTE", "").split(":")[:2] == [arm, rid]:
+            continue  # a request that never gets an answer
+        rep = int(rid[4:]) if rid.startswith("perf") else None
+        pms, dms, prate, drate = 100.0, 40.0, None, None
+        if rep is not None:
+            pms, dms = 100 * 1.25 ** rep, 40.0 + 10 * rep
+            prate, drate = (P_RATE[rep], D_RATE[rep]) if rep < 2 else (None, None)
+            if arm == "engine":
+                pf, df = float(os.environ.get("FAKE_PRE", PRE[rep])), float(os.environ.get("FAKE_DEC", DEC[rep]))
+                pms, dms = pms / pf, dms / df
+                if prate:
+                    prate, drate = prate * pf, drate * df
+        want = lambda name: os.environ.get(name, "").split(":")[:2] == [arm, rid]
+        cached = 0
+        c = os.environ.get("FAKE_CACHED", "").split(":")
+        if c[:2] == [arm, str(rep)]:
+            cached = int(c[2])
+        done = {"type": "done", "id": rid, "tokens": 4, "prefill_ms": pms, "decode_ms": dms, "tok_s": 33.0,
+                "finish_reason": "length", "cached_tokens": cached, "prefill_tokens": 2955 - cached}
+        if prate:
+            done.update(prefill_tok_s=prate, decode_tok_s=drate)
+        if want("FAKE_FINISH"):
+            done["finish_reason"] = os.environ["FAKE_FINISH"].split(":")[2]
+        if want("FAKE_NORATE"):
+            for k in ("prefill_ms", "prefill_tok_s"):
+                done.pop(k, None)
+        if os.environ.get("FAKE_NOCACHED"):
+            del done["cached_tokens"]
+        print(json.dumps({"type": "token", "id": rid, "text": "x"}))
+        print(json.dumps({"type": "error", "id": rid, "message": "boom"} if want("FAKE_ERROR") else done))
+    sys.stdout.flush()
+code = os.environ.get("FAKE_EXIT", "").split(":")
+stop(int(code[1]) if code[0] == arm else 0)
+'''
+
+
+def perf_self_test():
+    """The shutdown notes that `Daemon.close` prints go to a buffer, so that a good run prints nothing."""
+    import contextlib, io
+    wait = Daemon.close_wait_s
+    Daemon.close_wait_s = 1  # a fake daemon exits at once, or never
+    try:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            _perf_self_test(err)
+    finally:
+        Daemon.close_wait_s = wait
+
+
+def _perf_self_test(err):
+    """run_perf: one daemon per arm, legacy stopped before engine starts, the same ordered requests on
+    both arms, a distinct prompt for each rep, the explicit and the ms-derived rates, paired deltas
+    that the gate reads unrounded (one-sided: 97.996 % of legacy fails, exactly 98 % and any gain pass), and a
+    stop on a failed request, a missing rate, a missing cache count, an unload error or a missing
+    `unloaded`, a daemon exit status (also a signal and a kill), a failed log close, or a prefix reuse
+    above 5 % (147 of 2955 passes in engine rep 1, 148 fails in engine rep 0 and in legacy rep 2).
+    Every daemon is reaped, also after a failure."""
+    for bad in ("0", "-1"):  # argument parsing stops it, before any daemon starts
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--perf-reps", bad],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "--perf-reps: must be 1 or more" in r.stderr, (bad, r.returncode, r.stderr[-200:])
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        daemon = tmp / "daemon"
+        daemon.write_text(FAKE_PERF_DAEMON.replace("PY", sys.executable, 1))
+        daemon.chmod(0o755)
+        n = [0]
+
+        def run(reps=3, link=(), timeout=30, **fake):
+            """link: arms whose daemon log is /dev/full, so that closing it fails."""
+            n[0] += 1
+            for f in tmp.glob("fake.*"):
+                f.unlink()
+            out = tmp / f"out{n[0]}"
+            out.mkdir()
+            for arm in link:
+                (out / f"t.perf.{arm}.jsonl").symlink_to("/dev/full")
+            args = types.SimpleNamespace(daemon=str(daemon), timeout=timeout, perf_reps=reps)
+            route = {"name": "t", "model": "m", "perf_decode_tokens": 77, "env": {"FAKE_OUT": str(tmp / "fake"), **fake}}
+            return run_perf(args, route, out)
+
+        def log(name):
+            return [json.loads(x) for x in (tmp / f"fake.{name}").read_text().splitlines()]
+
+        def fails(why, *more, **fake):
+            try:
+                run(**fake)
+            except RuntimeError as err:
+                for w in (why, *more):
+                    assert w in str(err), (w, err)
+            else:
+                raise AssertionError(f"run_perf passed {fake}")
+            for _, pid in log("pids"):  # every daemon is stopped and reaped (a zombie still answers kill 0)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                raise AssertionError(f"daemon {pid} not reaped after {fake}")
+
+        got = run()
+        assert got["policy"] == "resident-daemon"
+        # one daemon per arm, legacy first and stopped before the engine daemon starts
+        assert [e for e in log("events") if e[0] != "unload"] == [
+            ["start", "legacy"], ["exit", "legacy"], ["start", "engine"], ["exit", "engine"]]
+        reqs = {arm: [(rid, p) for a, rid, p, _ in log("reqs") if a == arm] for arm in ARMS}
+        assert [t for _, _, _, t in log("reqs")] == [8, 77, 77, 77] * 2  # the route sets the perf decode budget
+        assert [rid for rid, _ in reqs["legacy"]] == ["warm", "perf0", "perf1", "perf2"]
+        assert reqs["legacy"] == reqs["engine"] and len({p for _, p in reqs["legacy"]}) == 4
+        assert reqs["legacy"][0][1] == "Hello." and all(p.startswith(f"{i}. ") for i, (_, p) in enumerate(reqs["legacy"][1:]))
+        for arm in ARMS:
+            assert [x["cached_tokens"] for x in got["reps"][arm]] == [0, 0, 0]
+            assert [x["prompt_sha256"] for x in got["reps"][arm]] == [
+                hashlib.sha256(p.encode()).hexdigest()[:16] for _, p in reqs[arm][1:]]
+            assert [x["prefill_field"] for x in got["reps"][arm]] == ["prefill_tok_s", "prefill_tok_s", "1000/prefill_ms"]
+        m = got["median"]
+        # paired deltas +1/+3/-2 % (prefill) and -3/+5/+1.5 % (decode); the arm medians would give +1 % and +5 %
+        assert (m["prefill_tok_s_delta_pct"], m["decode_tok_s_delta_pct"]) == (1.0, 1.5) and m["g_perf"] is True
+        # rates: explicit for reps 0 and 1 (800, 910 and 50, 55), the ms fallback for rep 2 (6.4 and 66.67)
+        close = lambda a, b: abs(a - b) < 1e-6
+        assert close(m["legacy"]["prefill_tok_s"], 800.0) and close(m["engine"]["prefill_tok_s"], 808.0)
+        assert close(m["legacy"]["decode_tok_s"], 55.0) and close(m["engine"]["decode_tok_s"], 57.75)
+        assert close(got["reps"]["legacy"][2]["prefill_tok_s"], 6.4) and close(got["reps"]["legacy"][2]["decode_tok_s"], 1000 * 4 / 60)
+        # one-sided gate: at least 98 % of legacy on each metric, a gain of any size passes, and the gate reads
+        # the unrounded medians (the receipt keeps four decimals)
+        for fake, ok in (({"FAKE_PRE": "1.5"}, True), ({"FAKE_PRE": "0.98004"}, True), ({"FAKE_PRE": "0.97996"}, False),
+                         ({"FAKE_DEC": "1.5"}, True), ({"FAKE_DEC": "0.98004"}, True), ({"FAKE_DEC": "0.97996"}, False)):
+            assert run(**fake)["median"]["g_perf"] is ok, fake
+        # 97.99996 % prints as -2.0 and still fails
+        fast = run(FAKE_PRE="0.9799996")["median"]
+        assert fast["prefill_tok_s_delta_pct"] == -2.0 and fast["g_perf"] is False
+        # exactly 98 % passes on both rates. With 2 reps the median is the mean of two pairs, and the rate
+        # pairs 800 and 910 (prefill), 50 and 55 (decode) carry float noise (a ratio a few ulp under 0.98)
+        for pre, dec, ok in (("0.98", "1.0", True), ("0.97996", "1.0", False), ("1.0", "0.98", True), ("1.0", "0.97996", False)):
+            assert run(reps=2, FAKE_PRE=pre, FAKE_DEC=dec)["median"]["g_perf"] is ok, (pre, dec)
+        assert run(FAKE_CACHED="engine:1:147")["reps"]["engine"][1]["cached_tokens"] == 147
+        assert run(FAKE_NOCACHED="1", FAKE_CC="0")["reps"]["legacy"][0]["cached_tokens"] is None
+        fails("engine perf0 reused 148 of 2955", FAKE_CACHED="engine:0:148")
+        fails("legacy perf2 reused 148 of 2955", FAKE_CACHED="legacy:2:148")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1")
+        fails("perf legacy warm did not finish normally", FAKE_ERROR="legacy:warm")
+        fails("perf engine perf2 did not finish normally", FAKE_FINISH="engine:perf2:aborted")
+        fails("perf legacy perf0: no prefill or decode rate", FAKE_NORATE="legacy:perf0")
+        fails("perf engine perf2: no prefill or decode rate", FAKE_NORATE="engine:perf2")
+        fails("cache capable route reports no cached_tokens", FAKE_NOCACHED="1")
+        # a daemon that exits non-zero after a clean run fails the run; after a failed request the request error stays
+        fails("perf engine daemon exited rc=17 after unload", FAKE_EXIT="engine:17")
+        fails("perf legacy daemon exited rc=3 after unload", FAKE_EXIT="legacy:3")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_EXIT="engine:17")
+        fails("perf engine daemon exited rc=-15 after unload", FAKE_SIGNAL="engine")  # a signal exit
+        # the unload must be answered with `unloaded` and without an error, whatever the exit status
+        fails("perf engine daemon shutdown not clean: unload error", FAKE_UNLOAD="engine:err_ack")
+        fails("perf engine daemon shutdown not clean: unload error", FAKE_UNLOAD="engine:err_exit")
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement", FAKE_UNLOAD="legacy:eof")
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_UNLOAD="engine:eof")
+        # a malformed answer (JSON null) is a protocol error and never replaces the request error
+        fails("perf legacy daemon shutdown not clean: unload answer is not an object", FAKE_UNLOAD="legacy:null")
+        fails("perf legacy perf0 did not finish normally", FAKE_ERROR="legacy:perf0", FAKE_UNLOAD="legacy:null_silent", timeout=1)
+        # a live daemon that never answers the unload (queue.Empty): one that exits 0 on stdin EOF fails, and so does one
+        # that ignores EOF and is killed
+        n_err = len(err.getvalue())
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement (Empty())", "rc=0",
+              FAKE_UNLOAD="legacy:silent", timeout=1)
+        assert len(err.getvalue()) == n_err  # run_perf raises the problem, so the daemon does not print it too
+        fails("perf engine perf1 did not finish normally", FAKE_ERROR="engine:perf1", FAKE_UNLOAD="engine:silent", timeout=1)
+        # a request that times out says so, also when the log close fails too
+        fails("no daemon output within --timeout (1 s) (cleanup also failed", link=("legacy",), FAKE_MUTE="legacy:warm", timeout=1)
+        # a daemon that does not exit after its unload is killed and reaped (status -9)
+        fails("perf legacy daemon exited rc=-9 after unload", FAKE_HANG="legacy")
+        # a daemon that ignores the unload and the stdin EOF is killed and reaped
+        fails("perf legacy daemon shutdown not clean: no unloaded acknowledgement (Empty())", "rc=-9",
+              FAKE_UNLOAD="legacy:deaf", timeout=1)
+        # a log that cannot be closed (disk full) fails the run, and never replaces the request error
+        if Path("/dev/full").exists():
+            fails("perf legacy daemon cleanup failed", link=("legacy",))
+            fails("perf engine perf1 did not finish normally", "cleanup also failed", link=("engine",), FAKE_ERROR="engine:perf1")
+        # the callers that check only the status (A/B, batch, MTP prefill, two test scripts): a daemon that exits 0
+        # without a clean unload does not give 0, a late error of an earlier request does not count as an unload error
+        def direct(mode, note=True):
+            for f in tmp.glob("fake.*"):
+                f.unlink()
+            env = {**os.environ, "HIPFIRE_ENGINE_LOOP": "legacy", "FAKE_OUT": str(tmp / "fake"), "FAKE_UNLOAD": mode}
+            d = Daemon(str(daemon), env, str(tmp / "direct"), 1)
+            d.load("m", {})
+            return d, d.close(note=note)
+        d, rc = direct("legacy:silent")
+        assert rc == Daemon.UNLOAD_FAILED_RC != 0 and d.p.returncode == 0, (rc, d.p.returncode)
+        assert "no unloaded acknowledgement" in d.unload_problem and "daemon shutdown not clean" in err.getvalue()
+        d, rc = direct("legacy:err_ack")
+        assert rc == Daemon.UNLOAD_FAILED_RC and d.unload_problem.startswith("unload error"), (rc, d.unload_problem)
+        d, rc = direct("legacy:late_err")
+        assert rc == 0 and d.unload_problem is None, (rc, d.unload_problem)
+        d, rc = direct("")
+        assert rc == 0 and d.unload_problem is None, (rc, d.unload_problem)
+        # `note=False` keeps the stderr note back (run_perf raises the problem itself)
+        n_err = len(err.getvalue())
+        d, rc = direct("legacy:silent", note=False)
+        assert rc == Daemon.UNLOAD_FAILED_RC and len(err.getvalue()) == n_err
+        # an unexpected exception in the middle of the unload still reaps the child and closes the log
+        for fake_exc in (ValueError("boom"), KeyboardInterrupt()):
+            for f in tmp.glob("fake.*"):
+                f.unlink()
+            env = {**os.environ, "HIPFIRE_ENGINE_LOOP": "legacy", "FAKE_OUT": str(tmp / "fake"), "FAKE_UNLOAD": ""}
+            d = Daemon(str(daemon), env, str(tmp / "direct"), 1)
+            d.load("m", {})
+            d.recv = lambda exc=fake_exc: (_ for _ in ()).throw(exc)
+            try:
                 d.close()
-            dn = r["done"]
-            # Routes without the *_tok_s fields: same prompt on both arms, so a rate
-            # from prefill_ms (and tokens/decode_ms) gives the same relative delta.
-            pre = dn.get("prefill_tok_s") or (1000 / dn["prefill_ms"] if dn.get("prefill_ms") else None)
-            dec = dn.get("decode_tok_s") or (1000 * dn["tokens"] / dn["decode_ms"] if dn.get("decode_ms") else None)
-            rows[arm].append({"prefill_tok_s": pre, "decode_tok_s": dec, "host": host,
-                              "prefill_field": "prefill_tok_s" if dn.get("prefill_tok_s") else "1000/prefill_ms"})
-    summary = {}
-    for arm in ARMS:
-        summary[arm] = {k: statistics.median(x[k] for x in rows[arm] if x[k] is not None)
-                        if any(x[k] is not None for x in rows[arm]) else None
-                        for k in ("prefill_tok_s", "decode_tok_s")}
-    for k in ("prefill_tok_s", "decode_tok_s"):
-        lg, en = summary["legacy"][k], summary["engine"][k]
-        summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 4) if lg and en else None
-    summary["g_perf"] = perf_ok(summary["legacy"], summary["engine"], route.get("perf_decode_gain", False))
-    return {"reps": rows, "median": summary}
+            except type(fake_exc):
+                pass
+            else:
+                raise AssertionError(f"{fake_exc!r} swallowed by close")
+            assert d.p.poll() is not None and d.log.closed, fake_exc
+        # a daemon that never answers: the CLI exits 2 and names the timeout (queue.Empty has no message)
+        mute = tmp / "mute"
+        mute.write_text("#!/bin/sh\ncat > /dev/null\n")  # exits when its stdin closes
+        mute.chmod(0o755)
+        (tmp / "route.json").write_text(json.dumps({"name": "t", "model": "m"}))
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--daemon", str(mute), "--route", str(tmp / "route.json"),
+                            "--out", str(tmp / "cli"), "--perf", "--timeout", "1"], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 2 and "engine_loop_ab: no daemon output within --timeout" in r.stderr, (r.returncode, r.stderr[-300:])
 
 
 # ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
@@ -3742,7 +4095,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=8, help="seed sweep size for the distribution check")
     ap.add_argument("--tvd-max", type=float, default=0.35)
     ap.add_argument("--perf", action="store_true", help="also run the perf arm")
-    ap.add_argument("--perf-reps", type=int, default=3)
+    ap.add_argument("--perf-reps", type=positive_int, default=3)
     ap.add_argument("--timeout", type=float, default=1800, help="per-event timeout, seconds")
     ap.add_argument("--conc", action="store_true", help="also run the route's concurrency matrix (`conc`)")
     ap.add_argument("--conc-only", action="store_true", help="skip the A/B scenarios; run the concurrency matrix")
@@ -3800,6 +4153,9 @@ def main():
                        f"{sampled['engine_reproducible']} distinct={sampled['legacy_distinct']}/{sampled['engine_distinct']}")
         summary.append(f"loop={j['loop']['engine']}" + ("" if j["loop_ok"] else " (FAIL)"))
         summary.append(f"isolation={j['isolation']}")
+        bad_rc = {arm: res[arm]["daemon_rc"] for arm in ARMS if res[arm]["daemon_rc"] != 0}
+        if bad_rc:
+            summary.append(f"daemon_rc={bad_rc} (FAIL)")
         if j["g_spec"] is not None:
             summary.append(f"G-spec={j['g_spec']}" + (" (report-only)" if route.get("spec_noise") else ""))
         if perf:
@@ -3887,5 +4243,6 @@ if __name__ == "__main__":
     try:
         main()
     except (RuntimeError, queue.Empty) as e:
-        print(f"engine_loop_ab: {e}", file=sys.stderr)
+        # queue.Empty has no message: name the timeout
+        print(f"engine_loop_ab: {str(e) or 'no daemon output within --timeout'}", file=sys.stderr)
         sys.exit(2)
