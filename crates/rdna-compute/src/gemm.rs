@@ -34777,7 +34777,7 @@ impl Gpu {
                 }
             }
         }
-        if self.gfx1151_xlds_active(batch_size, k) {
+        if self.gfx1151_xlds_eligible(batch_size, k) {
             return self.gemm_qkvza_mq4g256v2_wmma_gfx1151_xlds(
                 a_qkv, a_z, a_beta, a_alpha, x, y_qkv, y_z, y_beta, y_alpha, qkv_m, z_m, beta_m,
                 alpha_m, k, batch_size, false,
@@ -36236,7 +36236,7 @@ impl Gpu {
                 }
             }
         }
-        if self.gfx1151_xlds_active(batch_size, k) {
+        if self.gfx1151_xlds_eligible(batch_size, k) {
             return self.gemm_qkv_mq4g256v2_wmma_gfx1151_xlds(
                 a_q, a_k, a_v, x, y_q, y_k, y_v, q_m, k_m, v_m, k, batch_size, false,
             );
@@ -37668,7 +37668,7 @@ impl Gpu {
                 }
             }
         }
-        if self.gfx1151_xlds_active(batch_size, k) {
+        if self.gfx1151_xlds_eligible(batch_size, k) {
             return self.gemm_gate_up_mq4g256v2_wmma_gfx1151_xlds(
                 a_gate, a_up, x, y_gate, y_up, gate_m, up_m, k, batch_size, false,
             );
@@ -39807,7 +39807,7 @@ impl Gpu {
                 }
             }
         }
-        if self.gfx1151_xlds_active(batch_size, k) {
+        if self.gfx1151_xlds_eligible(batch_size, k) {
             return self
                 .gemm_mq4g256v2_residual_wmma_gfx1151_xlds(a_raw, x, y, m, k, batch_size, false);
         }
@@ -39912,15 +39912,16 @@ impl Gpu {
         self.flags.iu4_prefill_enabled()
     }
 
-    /// Exact-gfx1151 small-batch 4-bit G256 WMMA route (`*_gfx1151_xlds`, MQ4V2 and
-    /// HFQ4G256/MQ4G256 v1): 1..=16 rows,
-    /// K % 256 == 0, eager or HipGraph capture; Redline replay recording keeps the
-    /// base contract. Exact gfx1151 only.
-    pub(crate) fn gfx1151_xlds_active(&self, batch_size: usize, k: usize) -> bool {
+    /// Only MQ4V2 records xlds. Keep the v1, F16 and Q8_0 tape contracts,
+    /// including the single fused Q8_0 gate/up launch.
+    fn gfx1151_xlds_active(&self, batch_size: usize, k: usize) -> bool {
+        self.gfx1151_xlds_eligible(batch_size, k) && !self.replay.is_recording()
+    }
+
+    fn gfx1151_xlds_eligible(&self, batch_size: usize, k: usize) -> bool {
         self.flags.gfx1151_xlds
             && self.arch_caps.is_gfx1151()
             && self.arch == "gfx1151"
-            && !self.replay.is_recording()
             && (1..=16).contains(&batch_size)
             && k > 0
             && k % 256 == 0
