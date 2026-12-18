@@ -200,6 +200,23 @@ class VramGuardTests(unittest.TestCase):
         self.assertEqual(report["child_exit_code"], -signal.SIGKILL)
         self.assertEqual(report["termination_signals"], ["SIGTERM", "SIGKILL"])
 
+    def test_gtt_growth_during_descendant_cleanup_overrides_success(self):
+        ready = self.root / "ready"
+        child = ("import signal, time; from pathlib import Path; "
+                 f"p=Path({str(self.gtt)!r}); "
+                 "next_value=p.with_name('next_gtt'); next_value.write_text('801'); "
+                 "signal.signal(signal.SIGTERM, lambda *_: next_value.replace(p)); "
+                 f"Path({str(ready)!r}).touch(); time.sleep(10)")
+        code = (f"import subprocess, sys, time; from pathlib import Path; "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                f"p=Path({str(ready)!r}); "
+                "\nwhile not p.exists(): time.sleep(.005)\n")
+        result, report = self.invoke(code, extra=("--terminate-timeout-seconds", "0.5"))
+        self.assertEqual(result.returncode, GUARD.EXIT_GUARD, result.stderr)
+        self.assertEqual(report["status"], "limit_exceeded")
+        self.assertEqual(report["child_exit_code"], 0)
+        self.assertEqual(report["peak_bytes"], 901)
+
     def test_term_resistant_descendant_is_killed_after_leader_exits(self):
         pidfile = self.root / "descendant.pid"
         child = ("import os, signal, time; from pathlib import Path; "

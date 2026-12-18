@@ -107,7 +107,7 @@ def group_exists(process):
         return False
 
 
-def terminate_owned_group(process, grace_seconds):
+def terminate_owned_group(process, grace_seconds, check_memory=None):
     """Bounded TERM -> KILL, retaining the unreaped leader until all signals."""
     pgid = process.pid  # start_new_session=True makes PID == PGID.
     if pgid <= 1 or pgid == os.getpgrp():
@@ -126,6 +126,8 @@ def terminate_owned_group(process, grace_seconds):
         send(signal.SIGTERM)
         deadline = time.monotonic() + grace_seconds
         while time.monotonic() < deadline:
+            if check_memory is not None and not check_memory():
+                break
             if not group_exists(process):
                 break
             time.sleep(min(SAMPLE_INTERVAL_SECONDS,
@@ -174,6 +176,23 @@ def run_guard(args, report):
         report["peak_delta_bytes"] = report["peak_bytes"] - report["baseline_bytes"]
         return value > report["guard_limit_bytes"]
 
+    def check_cleanup_memory():
+        # Never let a counter error skip process-group cleanup or reaping.
+        # A descendant may still be live after the leader exited successfully.
+        nonlocal exit_code
+        if report["status"] == "completed":
+            try:
+                if sample(counter):
+                    report["status"] = "limit_exceeded"
+                    exit_code = EXIT_GUARD
+                    return False
+            except (OSError, ValueError) as exc:
+                report["status"] = "monitor_error"
+                report["error"] = str(exc)
+                exit_code = EXIT_MONITOR
+                return False
+        return True
+
     def on_signal(signum, _frame):
         if not interrupted:
             interrupted.append(signum)
@@ -205,8 +224,7 @@ def run_guard(args, report):
                         report["status"] = "interrupted"
                         exit_code = 128 + interrupted[0]
                         break
-                    # Includes an immediate post-launch and final post-exit
-                    # sample: even a fast child cannot yield a fake monitor PASS.
+                    # Sample immediately on launch, then until the leader exits.
                     if sample(counter):
                         report["status"] = "limit_exceeded"
                         exit_code = EXIT_GUARD
@@ -228,7 +246,8 @@ def run_guard(args, report):
         if process is not None:
             try:
                 report["termination_signals"] = terminate_owned_group(
-                    process, args.terminate_timeout_seconds)
+                    process, args.terminate_timeout_seconds, check_cleanup_memory)
+                check_cleanup_memory()
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 report["status"] = "cleanup_error"
                 report["cleanup_error"] = str(exc)
