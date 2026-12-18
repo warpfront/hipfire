@@ -29,7 +29,9 @@ use crate::maple::MapleState;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase, RequestClass};
-use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
+use hipfire_runtime::lane_store::{
+    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
+};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows,
@@ -41,7 +43,7 @@ use hipfire_runtime::multi_gpu::executor::{
     Result,
 };
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::spec::{SpecTarget, Speculator};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
@@ -200,13 +202,9 @@ impl LaneStateFamily for MapleBundle {
         n: usize,
         _slots: &LaneSlots,
         exact: LaneRowExact,
-        drafter: Option<&mut dyn Speculator>,
     ) -> Result<LaneAlloc> {
         if self.lanes.is_some() {
             return Err("maple engine lanes are already staged".into());
-        }
-        if drafter.is_some() {
-            return Err("maple lanes run no speculative windows".into());
         }
         if !(2..=64).contains(&n) {
             return Err(format!("maple engine lanes: lane count {n} outside 2..=64"));
@@ -251,7 +249,6 @@ impl LaneStateFamily for MapleBundle {
         Ok(LaneAlloc {
             policy: LaneBackingPolicy::DescriptorSwap,
             shared: true,
-            windows: false,
         })
     }
 
@@ -277,7 +274,6 @@ impl LaneStateFamily for MapleBundle {
         _gpus: &mut Gpus,
         lane: usize,
         _position: usize,
-        _drafter: Option<&mut dyn Speculator>,
     ) -> std::result::Result<(), LaneTransferError> {
         let staged = self.lanes.as_mut().ok_or("no maple engine lanes staged")?;
         let kv = staged
@@ -287,6 +283,29 @@ impl LaneStateFamily for MapleBundle {
         std::mem::swap(&mut self.state.kv, kv);
         self.state.n_tokens = 0;
         Ok(())
+    }
+
+    fn fork_drafter(
+        &self,
+        _gpu: &mut Gpu,
+        _spec: &mut dyn Speculator,
+    ) -> Result<Box<dyn LaneDrafter>> {
+        Err("maple lanes run no speculative windows".into())
+    }
+
+    /// `stage_engine_lanes` stages no windows, so the store never calls this.
+    fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+        unreachable!("maple lanes run no speculative windows")
+    }
+
+    fn verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _rows: &LaneRows<'_>,
+        _picks: &mut Vec<u32>,
+    ) -> Result<()> {
+        Err("maple lanes run no speculative windows".into())
     }
 }
 
