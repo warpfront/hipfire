@@ -24,7 +24,7 @@
     "runs": 2,
     "arms": [
       [
-        "legacy",
+        "engine",
         "noslots"
       ],
       [
@@ -33,11 +33,11 @@
       ]
     ],
     "ref": [
-      "legacy",
+      "engine",
       "noslots"
     ],
     "target": [
-      "legacy",
+      "engine",
       "noslots"
     ],
     "require_overlap": true,

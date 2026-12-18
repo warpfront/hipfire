@@ -1943,7 +1943,7 @@ impl Batch for Ctx<'_> {
 
     /// The singleton's request start on the resident state: the session plan
     /// picks the reused prefix (restore, live continuation or reset).
-    fn begin(&mut self, idx: usize) -> Result<RequestRun, String> {
+    fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String> {
         self.conversation.clear();
         *self.seq_pos = 0;
         let live = self.lives[idx]
@@ -1997,7 +1997,11 @@ impl Batch for Ctx<'_> {
             .ok_or("the model declares no engine family")?;
         // Kept from here on: a failed begin rolls back through it.
         live.request = Some(self.runner.begin(&*family, self.gpus)?);
-        family.begin_prompt(self.gpus, &live.prompt, reused)?;
+        if concurrent {
+            family.begin_concurrent_prompt(self.gpus, &live.prompt, reused)?;
+        } else {
+            family.begin_prompt(self.gpus, &live.prompt, reused)?;
+        }
         live.reused = reused;
         Ok(RequestRun::new(
             live.prompt.len(),

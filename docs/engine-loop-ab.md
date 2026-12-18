@@ -511,6 +511,9 @@ still hold it after its bench returned.
   set `lane_drift_max_frac` 0.30. Their off-mode lanes drift 41 and 40 of 144
   k>1 requests (28.5 % and 27.8 %), and the smollm2 drifted set is the same
   41 requests on two builds (`1be75211b` and `b5892e11a`).
+  When an `engine-batch` arm uses an `engine-noslots` `ref`, `engine-batch` is
+  the lane arm. Lane-drift allowances, lane-count, shared-gain and C1-cache
+  checks apply only to that arm; the reference keeps the ordinary C1/ref checks.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue
