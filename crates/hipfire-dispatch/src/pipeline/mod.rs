@@ -8548,9 +8548,9 @@ fn prefill_wmma_chain_down_stage(
 /// BF16 grouped down rows widened to F32 and combined in ascending top-k slot order
 /// (`fma(w, v, acc)`), then `+=` into the target the Path-2 combine
 /// (`moe_down_combine_grouped_k8`) would use: the slot-ops BF16-input combine twin of the
-/// arch. Runs the v2 twin only when `moe_program::wmma_chain_combine_v2_selected` admits it
-/// (`HIPFIRE_MOE_COMBINE_V2` resolved on, v2 bundle present, dim 2048, top-k 8, at least 512 rows);
-/// otherwise the v1 twin.
+/// arch. `moe_program::wmma_chain_combine_selected` picks the kernel: the v2 twin when admitted
+/// (`HIPFIRE_MOE_COMBINE_V2` resolved on, v2 bundle present, dim 2048, top-k 8, at least 512 rows),
+/// else the exact-gfx1151 x8 twin unless the flag is `0`, else the v1 twin.
 fn prefill_wmma_chain_combine_stage(
     gpu: &mut Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
@@ -8560,33 +8560,16 @@ fn prefill_wmma_chain_combine_stage(
     res.check_generic_route(None)?;
     let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
     let target = p.routed_out.unwrap_or(p.x_batch);
-    if moe_program::wmma_chain_combine_v2_selected(gpu, p, grouped_rows) {
-        return hip!(gpu.moe_down_combine_grouped_bf16in_v2_pm(
-            &y,
-            p.inverse_perm,
-            p.topk_weights,
-            target,
-            p.down_m,
-            p.k_top,
-            p.batch_size,
-            grouped_rows,
-        ));
-    }
-    // Exact gfx1151: the byte-identical hipcc twin in the v2 lane layout (one 16-byte BF16
-    // load per slot instead of one 2-byte load per lane).
-    if gpu.moe_combine_x8_gfx1151_ok(&y, target, p.down_m, p.k_top, p.batch_size, grouped_rows) {
-        return hip!(gpu.moe_down_combine_grouped_bf16in_x8_gfx1151(
-            &y,
-            p.inverse_perm,
-            p.topk_weights,
-            target,
-            p.down_m,
-            p.k_top,
-            p.batch_size,
-            grouped_rows,
-        ));
-    }
-    hip!(gpu.moe_down_combine_grouped_bf16in_pm(
+    use moe_program::WmmaChainCombine::{V1, V2, X8};
+    let launch = match moe_program::wmma_chain_combine_selected(gpu, p, &y, target, grouped_rows) {
+        V2 => Gpu::moe_down_combine_grouped_bf16in_v2_pm,
+        // Exact gfx1151: the byte-identical hipcc twin in the v2 lane layout (one 16-byte BF16
+        // load per slot instead of one 2-byte load per lane).
+        X8 => Gpu::moe_down_combine_grouped_bf16in_x8_gfx1151,
+        V1 => Gpu::moe_down_combine_grouped_bf16in_pm,
+    };
+    hip!(launch(
+        gpu,
         &y,
         p.inverse_perm,
         p.topk_weights,
