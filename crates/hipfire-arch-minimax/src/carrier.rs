@@ -61,11 +61,13 @@ pub fn load_minimax_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<MiniMa
                     .map_err(|e| format!("tokenizer not found: {e}"))?;
             let eos_tok =
                 resolve_eos_tok(&tokenizer, &["[e~[", "<|im_end|>", "</s>", "<|endoftext|>"]);
+            let engine = crate::engine::MiniMaxEngineState::new(&config, &weights);
             Ok(MiniMaxBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                engine,
             })
         }
         ModelSource::Dir(source) => {
@@ -78,11 +80,13 @@ pub fn load_minimax_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<MiniMa
             let tokenizer = tokenizer_from_dir(&source)?;
             let eos_tok =
                 resolve_eos_tok(&tokenizer, &["[e~[", "<|im_end|>", "</s>", "<|endoftext|>"]);
+            let engine = crate::engine::MiniMaxEngineState::new(&config, &weights);
             Ok(MiniMaxBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                engine,
             })
         }
     }

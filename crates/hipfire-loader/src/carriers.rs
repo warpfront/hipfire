@@ -13459,16 +13459,18 @@ impl Carrier for MinimaxCarrier {
         dir_diag(&src);
         let meta = resolve_source_meta(&src, ctx.path)?;
         let bundle = hipfire_arch_minimax::load_minimax_bundle(src, ctx)?;
+        // The attention LDS limit can make the allocated KV shorter than the request.
+        let max_seq = bundle.state.max_seq;
         let speculator =
-            crate::spec_build::build_speculator(meta.arch_id, None, None, ctx.max_seq, ctx.spec);
+            crate::spec_build::build_speculator(meta.arch_id, None, None, max_seq, ctx.spec);
         Ok(LoadedModel {
             state: Some(Box::new(bundle)),
             speculator,
             ..LoadedModel::skeleton(
                 meta.arch_id,
                 meta.tokenizer,
-                ctx.max_seq,
-                ctx.max_seq,
+                max_seq,
+                max_seq,
                 ctx.path.to_string(),
                 meta.chat_template,
                 meta.chat_template_source,
