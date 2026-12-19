@@ -25,6 +25,7 @@ use crate::forward::{
     forward_prefill_batch_chunk, forward_prefill_batch_chunk_preuploaded,
     upload_prefill_batch_inputs, PrefillBatchScratch,
 };
+use crate::lanes::Deepseek4Lanes;
 use hipfire_dispatch::batch_bodies::{BatchBodyLog, BatchTransport};
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::replay::{ReplayCaptureSummary, ReplayController};
@@ -40,6 +41,7 @@ pub struct Deepseek4Bundle {
     pub state: DeepseekV4State,
     pub eos_tok: u32,
     pub pbs: Option<PrefillBatchScratch>,
+    pub lanes: Deepseek4Lanes,
 }
 
 /// Thin verify scratch for the DSpark `DsparkDrafter` path. It carries no GPU

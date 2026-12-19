@@ -281,6 +281,8 @@ impl LaneStateFamily for Gemma4Bundle {
         gpus: &mut Gpus,
         lane: usize,
         rows: usize,
+        _prompt: &[u32],
+        _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
         let staged = self.lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;

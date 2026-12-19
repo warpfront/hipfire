@@ -232,6 +232,7 @@ fn main() -> Result<(), String> {
         state,
         eos_tok,
         pbs: None,
+        lanes: Default::default(),
     };
 
     let ctx_cap = cfg.max_position_embeddings;

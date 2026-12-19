@@ -2286,7 +2286,7 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Enum(&["auto", "legacy", "engine"]),
         true,
         "HIPFIRE_ENGINE_LOOP",
-        "Which generation loop runs an allowlisted route (G12): `auto` (default) = the shared engine loop for the families whose lane gate passed (Qwen4 Flash-Next, Gemma 4, Maple-Preview on gfx1151), the route's own loop for every other family; `engine` = the engine loop for every allowlisted route; `legacy` = the route's own loop for every route (kept for one release). Routes off the allowlist keep their own loop whatever this says. Each load decides `auto` for its own model; every done envelope reports the loop that produced it as `loop`."
+        "Which generation loop runs an allowlisted route (G12): `auto` (default) = the shared engine loop for the families whose lane gate passed (Qwen4 Flash-Next, Gemma 4, Maple-Preview on gfx1151, and single-device DeepSeek V4 Flash MQ2R AR on gfx1151 with replicated F32 KV, six experts per token and no drafter), the route's own loop for every other family; `engine` = the engine loop for every allowlisted route; `legacy` = the route's own loop for every route (kept for one release). Routes off the allowlist keep their own loop whatever this says. Each load decides `auto` for its own model; every done envelope reports the loop that produced it as `loop`."
     ),
     process_field!(
         "kernel.flash_partials_batch",

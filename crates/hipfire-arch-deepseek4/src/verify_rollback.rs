@@ -615,7 +615,32 @@ mod tests {
             state,
             eos_tok: 0,
             pbs: None,
+            lanes: Default::default(),
         }
+    }
+
+    #[test]
+    fn engine_auto_requires_the_verified_flash_route() {
+        let mut config = cfg(4);
+        config.num_hidden_layers = 43;
+        config.num_experts_per_tok = 6;
+        config.mq2r = true;
+        let mut model = bundle(config);
+        model.state.compressor_cache_dtype = rdna_compute::DType::F32;
+        assert!(!model.engine_auto_supported());
+        model.weights.mq2r_backend = crate::backend::Mq2rBackend::Gfx1151;
+        assert!(model.engine_auto_supported());
+        model.config.mq2rxt = true;
+        assert!(!model.engine_auto_supported());
+        model.config.mq2rxt = false;
+        model.config.num_experts_per_tok = 5;
+        assert!(!model.engine_auto_supported());
+        model.config.num_experts_per_tok = 6;
+        model.config.num_hidden_layers = 42;
+        assert!(!model.engine_auto_supported());
+        model.config.num_hidden_layers = 43;
+        model.state.compressor_cache_dtype = rdna_compute::DType::F16;
+        assert!(!model.engine_auto_supported());
     }
 
     /// Deterministic values in `[-1, 1)`: stream `seed`, `n` values per position.

@@ -306,6 +306,11 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
+    /// Lane storage can also serve a native resident forward without a mesh graph.
+    fn engine_lanes(&mut self) -> Option<&mut dyn crate::mesh_family::MeshLanes> {
+        self.mesh_family()?.mesh_lanes()
+    }
+
     /// The model as the speculative verifier ([`crate::spec::SpecTarget`])
     /// its drafter drives. `None` (the default): no speculative target.
     fn spec_target(&mut self) -> Option<&mut dyn crate::spec::SpecTarget> {

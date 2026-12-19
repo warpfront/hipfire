@@ -23,6 +23,7 @@
 //! `tokens`, and a stop on the last budget token finishes `stop`.
 
 pub mod chatml;
+mod deepseek4;
 pub mod gemma;
 pub mod inkling;
 pub mod maple;
@@ -59,6 +60,7 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
+    crate::ar::GenerationRoute::Deepseek4Ar,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -124,8 +126,8 @@ pub fn loaded_ack(
 }
 
 /// Whether this load's default route (`ar` without a speculator, `verify` with
-/// one) runs on the engine loop on `gpu`. Uses the same route allowlist and
-/// `MeshFamily::admit` check as [`loaded_ack`] and [`run::run`].
+/// one) runs on the engine loop on `gpu`. Uses the route allowlist and
+/// route-specific load admission, as does [`loaded_ack`].
 pub fn load_admits_default_route(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -143,21 +145,76 @@ pub fn load_admits_default_route(
     if !runs_on_engine(route) {
         return Err(format!("route {} has no engine loop", route.name()));
     }
-    run::load_admits(m, gpu, spec)
+    load_admits_for_route(m, gpu, route, spec)
+}
+
+fn load_admits_for_route(
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    route: crate::ar::GenerationRoute,
+    spec: bool,
+) -> Result<(), String> {
+    if route == crate::ar::GenerationRoute::Deepseek4Ar {
+        if spec {
+            return Err("DeepSeek4 verification keeps the legacy loop".into());
+        }
+        deepseek4_admits(m)
+    } else {
+        run::load_admits(m, gpu, spec)
+    }
+}
+
+/// Whether this load can run a single-device DeepSeek4 AR request on the
+/// engine loop. DeepSeek4 uses its bundle and prefill scratch, not a
+/// `MeshFamily`.
+pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), String> {
+    if m.ep.is_some() {
+        return Err("DeepSeek4 EP keeps the legacy loop".into());
+    }
+    if m.pp > 1 || m.pp_gpus.is_some() {
+        return Err("DeepSeek4 pipeline parallel keeps the legacy loop".into());
+    }
+    let Some(bundle) = m.deepseek4() else {
+        return Err("the model has no single-device DeepSeek4 bundle".into());
+    };
+    if bundle.pbs.is_none() {
+        return Err("DeepSeek4 prefill scratch is missing".into());
+    }
+    if m.tokenizer.is_none() {
+        return Err("the model has no tokenizer".into());
+    }
+    Ok(())
 }
 
 /// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
 /// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
     let lane_gated = model.is_some_and(|m| {
+        let deepseek4_ar = m.deepseek4().is_some_and(|b| {
+            deepseek4_auto_ar(
+                b.engine_auto_supported(),
+                m.speculator.is_some(),
+                deepseek4_admits(m),
+            )
+        });
         auto_runs_engine(
             m.gemma4().is_some(),
             m.maple().is_some(),
             m.qwen4().map(|b| &b.config.profile),
             gpu_arch,
+            deepseek4_ar,
         )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
+}
+
+/// Whether `auto` runs a single-device DeepSeek V4 load on the engine: only
+/// the gated Flash MQ2R AR route ([`Deepseek4Bundle::engine_auto_supported`]),
+/// without a drafter, on a load the engine admits ([`deepseek4_admits`]).
+///
+/// [`Deepseek4Bundle::engine_auto_supported`]: hipfire_arch_deepseek4::Deepseek4Bundle::engine_auto_supported
+fn deepseek4_auto_ar(supported: bool, has_speculator: bool, admits: Result<(), String>) -> bool {
+    supported && !has_speculator && admits.is_ok()
 }
 
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
@@ -166,15 +223,20 @@ pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &
 /// gates ran on gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts` and
 /// Maple-Preview `mq2lloydu`; Björn approved the Gemma 4 and Flash-Next flip
 /// by family (HIPF-1016 D1). Maple-Preview has no receipt on another arch, so
-/// it keeps its own loop there. Every other family (Qwen4-35B-A3B included)
-/// keeps its own loop until its lane gate passes.
+/// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
+/// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
+/// family (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
     gpu_arch: &str,
+    deepseek4_ar: bool,
 ) -> bool {
-    gemma4 || (maple && gpu_arch == "gfx1151") || qwen4.is_some_and(|p| p.is_flash_next())
+    gemma4
+        || deepseek4_ar
+        || (maple && gpu_arch == "gfx1151")
+        || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -236,7 +298,7 @@ fn capabilities(
         }
     };
     let ar_route = route(m, None);
-    let ar = on_engine(ar_route).and_then(|()| run::load_admits(m, gpu, false));
+    let ar = on_engine(ar_route).and_then(|()| load_admits_for_route(m, gpu, ar_route, false));
     let mut ar = decision(ar);
     ar["route"] = ar_route.name().into();
     let drafter = m.speculator.as_deref().map(|drafter| {
@@ -286,12 +348,12 @@ fn capabilities(
             verify
         }
     };
-    let session_reuse = m
-        .state
-        .as_deref()
-        .is_some_and(|state| state.session_cache_attached());
+    let session_reuse = m.deepseek4().is_some_and(|bundle| bundle.pbs.is_some())
+        || m.state
+            .as_deref()
+            .is_some_and(|state| state.session_cache_attached());
     let lanes = crate::batch::engine_lanes_route(m)
-        .and_then(|_| m.state.as_deref_mut()?.mesh_family()?.mesh_lanes())
+        .and_then(|_| m.state.as_deref_mut()?.engine_lanes())
         .map_or(serde_json::Value::Null, |lanes| {
             serde_json::json!({
                 "capacity": lanes.lane_capacity(),
@@ -422,6 +484,8 @@ pub struct RequestRun {
     finish: Option<Finish>,
     interrupted: bool,
     sampler: SamplerConfig,
+    /// G9 draws with xorshift64* and its own nucleus filter, as in singleton AR.
+    deepseek4_rng: Option<(hipfire_arch_deepseek4::sampling::Xorshift, usize)>,
     /// Penalties see the generated tokens only, not the prompt (Raon).
     generated_only_penalties: bool,
     rng: u32,
@@ -458,6 +522,7 @@ impl RequestRun {
             generated_only_penalties: false,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
+            deepseek4_rng: None,
             prompt_base: reused,
             reran: false,
             draft: None,
@@ -738,6 +803,15 @@ impl RequestRun {
     }
 
     fn sample(&mut self, row: &mut [f32], history: &[u32]) -> u32 {
+        if let Some((rng, top_k)) = self.deepseek4_rng.as_mut() {
+            return hipfire_arch_deepseek4::sampling::sample_token(
+                row,
+                self.sampler.temperature,
+                *top_k,
+                self.sampler.top_p,
+                rng,
+            );
+        }
         let history = if self.generated_only_penalties {
             &history[self.prompt_len.min(history.len())..]
         } else {
@@ -913,6 +987,20 @@ pub fn drive(
     forwards: &mut impl Forwards,
     emit: &mut (impl Emit + ?Sized),
 ) -> Exit {
+    drive_steps(
+        run,
+        emit,
+        |io| io.aborted(),
+        |run, io| step(run, &mut Both(forwards, io)),
+    )
+}
+
+fn drive_steps<T: ?Sized>(
+    run: &mut RequestRun,
+    io: &mut T,
+    aborted: impl Fn(&T) -> bool,
+    mut advance: impl FnMut(&mut RequestRun, &mut T) -> Result<(), String>,
+) -> Exit {
     loop {
         if run.interrupted {
             return Exit::Aborted;
@@ -920,13 +1008,50 @@ pub fn drive(
         if let Work::Done(finish) = run.next_work() {
             return Exit::Finished(finish);
         }
-        if emit.aborted() {
+        if aborted(io) {
             return Exit::Aborted;
         }
-        if let Err(error) = step(run, &mut Both(forwards, emit)) {
+        if let Err(error) = advance(run, io) {
             return Exit::Failed(error);
         }
     }
+}
+
+/// Resume after a resident prompt fill. The protocol picks each token with
+/// its grammar and RNG, emits before the forward and never runs EOS.
+pub(crate) fn drive_host_picks(
+    prompt_len: usize,
+    reused: usize,
+    budget: usize,
+    first: u32,
+    eos: u32,
+    aborted: impl Fn() -> bool,
+    mut decode: impl FnMut(u32, usize) -> Result<u32, String>,
+) -> Exit {
+    if budget == 0 {
+        return Exit::Finished(Finish::Length);
+    }
+    let mut run = RequestRun::new(prompt_len, reused, budget, SamplerConfig::greedy(), 1);
+    if let Err(error) = run.apply_prefill_pick(prompt_len, first) {
+        return Exit::Failed(error);
+    }
+    drive_steps(
+        &mut run,
+        &mut decode,
+        |_| aborted(),
+        |run, decode| {
+            let Work::Decode { token: Some(token) } = run.next_work() else {
+                return Err("expected a host token after the prompt pick".into());
+            };
+            if token == eos {
+                run.apply_decode(Next::Device, Verdict::Eos, &[], &[]);
+            } else {
+                let next = decode(token, run.generated())?;
+                run.apply_decode(Next::Top1(next), Verdict::Continue, &[], &[]);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// One forward of a request and its apply: the next prompt epoch (reporting
@@ -1191,14 +1316,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_runs_engine_only_for_gemma4_qwen4_flash_next_and_maple_on_gfx1151() {
+    fn auto_runs_engine_only_for_gated_routes() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
         };
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch),
+                    auto_runs_engine(false, false, Some(&p), arch, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1208,20 +1333,73 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch),
+                    !auto_runs_engine(false, false, Some(&p), arch, false),
                     "{p:?} {arch}"
                 );
             }
-            assert!(auto_runs_engine(true, false, None, arch), "Gemma 4 {arch}");
+            assert!(
+                auto_runs_engine(true, false, None, arch, false),
+                "Gemma 4 {arch}"
+            );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch),
+                auto_runs_engine(false, true, None, arch, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch),
-                "Raon, Inkling-2-Mini and every other family"
+                auto_runs_engine(false, false, None, arch, true),
+                "DeepSeek V4 Flash AR {arch}"
             );
+            assert!(
+                !auto_runs_engine(false, false, None, arch, false),
+                "Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek4_auto_needs_the_gated_route_no_drafter_and_admission() {
+        let ep = || Err("DeepSeek4 EP keeps the legacy loop".to_string());
+        assert!(
+            deepseek4_auto_ar(true, false, Ok(())),
+            "gated Flash MQ2R AR"
+        );
+        // MQ2RXT, other V4 checkpoints and non-gfx1151 backends are unsupported.
+        assert!(
+            !deepseek4_auto_ar(false, false, Ok(())),
+            "unsupported route"
+        );
+        assert!(!deepseek4_auto_ar(true, true, Ok(())), "loaded drafter");
+        assert!(
+            !deepseek4_auto_ar(true, false, ep()),
+            "EP, PP or no prefill scratch"
+        );
+        assert!(!deepseek4_auto_ar(false, true, ep()));
+    }
+
+    #[test]
+    fn host_picks_run_the_last_budget_token_but_never_eos() {
+        for (budget, finish, expected) in [
+            (0, Finish::Length, &[][..]),
+            (1, Finish::Length, &[7][..]),
+            (3, Finish::Stop, &[7, 8][..]),
+        ] {
+            let mut rows = Vec::new();
+            let exit = drive_host_picks(
+                5,
+                3,
+                budget,
+                7,
+                9,
+                || false,
+                |token, index| {
+                    assert_eq!(index, rows.len());
+                    rows.push(token);
+                    Ok(token + 1)
+                },
+            );
+            assert_eq!(exit, Exit::Finished(finish));
+            assert_eq!(rows, expected);
         }
     }
 
@@ -1341,6 +1519,26 @@ mod tests {
             Work::Decode { token: Some(9) },
             "a forced close token replaces the device argmax"
         );
+    }
+
+    #[test]
+    fn deepseek4_draws_follow_the_singleton_stream_across_prefill_and_decode() {
+        use hipfire_arch_deepseek4::sampling::{sample_token, Xorshift};
+        let sampler = SamplerConfig {
+            temperature: 0.8,
+            top_p: 0.95,
+            ..greedy()
+        };
+        let mut run = RequestRun::new(1, 0, 32, sampler, 1285);
+        run.deepseek4_rng = Some((Xorshift::new(1285), 3));
+        let mut reference = Xorshift::new(1285);
+        let row = [0.1, 0.4, 0.2, 0.3];
+        run.apply_prefill(1, Some(row.to_vec()), &[]).unwrap();
+        for _ in 0..16 {
+            let token = sample_token(&row, 0.8, 3, 0.95, &mut reference);
+            assert_eq!(run.next_work(), Work::Decode { token: Some(token) });
+            run.apply_decode(Next::Logits(row.to_vec()), Verdict::Continue, &[], &[]);
+        }
     }
 
     #[test]
