@@ -7,6 +7,9 @@
 //! See `lib.rs` for the layering rationale.
 
 use gemma4::emit::{GemmaEmit, GemmaThoughtRouter};
+use glimmer::dflash::{
+    glimmer_ar_forward_pending, glimmer_tap_layers, GlimmerProfitProbeKind, GlimmerSpecProfitGuard,
+};
 use hipfire_arch_cohere2moe as cohere2moe;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_gemma4 as gemma4;
@@ -3181,51 +3184,6 @@ pub(crate) fn gemma4_spec_declines(
     None
 }
 
-/// Muse Glimmer dense text (arch_id=14) eager AR path.
-///
-/// Mirrors `generate_gemma4` shape (prefill loop / decode loop, JSONL
-/// `token` / `done` events) with Glimmer specifics:
-///
-///   1. Prompt build goes through `JinjaChatFrame` when the model carries a
-///      chat_template, falling back to
-///      `tokenizer.encode` (BOS-prepended) otherwise.
-///   2. `glimmer::forward::decode_step` returns the full logits `Vec<f32>`
-///      (the state does NOT stash a greedy next-token), so sampling runs
-///      host-side via `deepseek4::sampling::sample_token` on that vector.
-///   3. Stop set: config `eos_token` (scalar 200001) UNION any
-///      tokenizer-resolved end-of-turn token (e.g. `<end_of_turn>` /
-///      `<|im_end|>` if present). Glimmer's `eos_token_id` is a scalar
-///      (200001), unlike Gemma4's HF list [1, 106] which required a
-///      special-cased 106 fallback — do not copy that workaround.
-///   4. No LCP prompt-cache block (same reason as gemma4): this path
-///      always cold-prefills the full Jinja render. Arch 14 is therefore
-///      intentionally ABSENT from the `cache_capable` allowlist.
-///   5. No hipGraph-captured decode path (per spec).
-#[allow(clippy::too_many_arguments)]
-/// Tap layers whose residual stream feeds the DFlash drafter's `encoder.fc`.
-///
-/// HF's `output_hidden_states` tuple is 1-indexed with entry 0 being the
-/// EMBEDDING output, so a config `target_layer_ids = [1,13,25,37,49]` most
-/// likely names `hidden_states[i]` — the output of decoder layers
-/// `[0,12,24,36,48]`. We capture after `glimmer_layer_decode(l)`, where `l` is a
-/// 0-based decoder index, so the two conventions differ by exactly one.
-///
-/// This is invisible in every check except the acceptance rate: a one-layer
-/// shift still produces well-formed hidden states of the right magnitude, so
-/// nothing errors and nothing looks wrong — the drafter simply never agrees.
-/// `HIPFIRE_GLIMMER_TAP_LAYERS=0,12,24,36,48` selects the other convention so
-/// the two can be compared on hardware instead of argued about.
-pub fn glimmer_tap_layers(n_layers: usize) -> Vec<usize> {
-    match hipfire_config::developer_var("HIPFIRE_GLIMMER_TAP_LAYERS") {
-        Ok(v) if !v.trim().is_empty() => v
-            .split(',')
-            .filter_map(|t| t.trim().parse::<usize>().ok())
-            .filter(|l| *l < n_layers)
-            .collect(),
-        _ => vec![1, 13, 25, 37, 49],
-    }
-}
-
 /// Harmony channel state for Muse Glimmer (arch 14).
 /// Model generates ` to=<recipient><|message|>...<|eom|>` per channel.
 /// `<|eom|>` ending a `self` (reasoning) channel -> keep decoding into answer;
@@ -3987,6 +3945,37 @@ pub fn prepare_glimmer_onyx_history(
     Ok(out)
 }
 
+/// Assistant turns in a request's history: the ordinal of the turn it
+/// generates ([`glimmer_turn_key`]).
+pub fn glimmer_assistant_ordinal(
+    history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> usize {
+    history.map_or(0, |h| {
+        h.iter()
+            .filter(|m| matches!(m.role, hipfire_runtime::prompt_frame::Role::Assistant))
+            .count()
+    })
+}
+
+/// The committed-id event of the `committed`-th generated token (the
+/// `HIPFIRE_EMIT_TOKEN_IDS` tap), stamped with its decode index, on the
+/// legacy and the engine Glimmer loops alike.
+pub fn emit_glimmer_committed(
+    out: &mut std::io::Stdout,
+    id: &str,
+    token: u32,
+    committed: usize,
+    t0: Instant,
+) {
+    emit_committed_event(
+        out,
+        id,
+        token,
+        committed - 1,
+        t0.elapsed().as_millis() as u64,
+    );
+}
+
 pub fn glimmer_store_cached_turn(
     cache: &mut hipfire_loader::AsstTurnCache,
     recorder: GlimmerChannelRecorder,
@@ -4134,326 +4123,6 @@ pub fn glimmer_commit_terminal(
     }
 }
 
-/// Request-local profitability controller for Muse Glimmer speculative serve.
-///
-/// Pure integer state machine: no GPU, no allocation, no float in the decision path.
-/// Caller feeds only eligible full windows (invalid/terminal/truncated already filtered).
-/// First eligible window is an untimed warmup AR B=1; every subsequent disjoint group of
-/// four eligible windows requests one measured B=1 probe. Retirement is sticky for this
-/// object; the next request constructs a fresh controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlimmerProfitProbeKind {
-    None,
-    /// Untimed useful B=1 after the first eligible window; excluded from evaluation.
-    Warmup,
-    /// Timed B=1 after four measured eligible windows.
-    Measured,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlimmerProfitGuardStatus {
-    Disabled,
-    Warming,
-    Monitoring,
-    Retired,
-}
-
-/// Frozen policy constants (not knobs).
-pub const GLIMMER_PROFIT_WARMUP_WINDOWS: u32 = 1;
-pub const GLIMMER_PROFIT_WINDOWS_PER_EVAL: u32 = 4;
-pub const GLIMMER_PROFIT_BAD_NUM: u128 = 105; // ratio >= 1.05
-pub const GLIMMER_PROFIT_GOOD_NUM: u128 = 98; // ratio <= 0.98
-pub const GLIMMER_PROFIT_RATIO_DEN: u128 = 100;
-pub const GLIMMER_PROFIT_BAD_TO_RETIRE: u32 = 2;
-
-#[derive(Debug, Clone)]
-pub struct GlimmerSpecProfitGuard {
-    pub enabled: bool,
-    pub retired: bool,
-    pub warmup_done: bool,
-    /// Eligible full windows observed (warmup + measured), excluding ignored zeros.
-    pub eligible_windows: u32,
-    /// Windows accumulated in the current post-warmup evaluation group (0..4).
-    pub group_windows: u32,
-    pub sum_spec_ns: u128,
-    pub sum_productive: u128,
-    pub pending_probe: GlimmerProfitProbeKind,
-    /// Completed measured evaluations.
-    pub evaluations: u32,
-    pub bad_evaluations: u32,
-    /// Last measured evaluation inputs (telemetry only).
-    pub last_spec_ns: u128,
-    pub last_productive: u128,
-    pub last_ar_probe_ns: u128,
-    /// Last ratio as milli-units S*1000/(A*P) when defined; else 0. Telemetry only.
-    pub last_ratio_milli: u128,
-    /// Evaluation index (1-based) at which retirement latched; 0 if not retired.
-    pub retire_evaluation: u32,
-    /// `eligible_windows` snapshot at retirement; 0 if not retired.
-    pub retire_cycle: u32,
-}
-
-impl GlimmerSpecProfitGuard {
-    pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            retired: false,
-            warmup_done: false,
-            eligible_windows: 0,
-            group_windows: 0,
-            sum_spec_ns: 0,
-            sum_productive: 0,
-            pending_probe: GlimmerProfitProbeKind::None,
-            evaluations: 0,
-            bad_evaluations: 0,
-            last_spec_ns: 0,
-            last_productive: 0,
-            last_ar_probe_ns: 0,
-            last_ratio_milli: 0,
-            retire_evaluation: 0,
-            retire_cycle: 0,
-        }
-    }
-
-    pub fn status(&self) -> GlimmerProfitGuardStatus {
-        if !self.enabled {
-            GlimmerProfitGuardStatus::Disabled
-        } else if self.retired {
-            GlimmerProfitGuardStatus::Retired
-        } else if !self.warmup_done {
-            GlimmerProfitGuardStatus::Warming
-        } else {
-            GlimmerProfitGuardStatus::Monitoring
-        }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn is_retired(&self) -> bool {
-        self.retired
-    }
-
-    pub fn evaluations(&self) -> u32 {
-        self.evaluations
-    }
-
-    pub fn bad_evaluations(&self) -> u32 {
-        self.bad_evaluations
-    }
-
-    pub fn eligible_windows(&self) -> u32 {
-        self.eligible_windows
-    }
-
-    pub fn pending_probe(&self) -> GlimmerProfitProbeKind {
-        self.pending_probe
-    }
-
-    pub fn last_spec_ns(&self) -> u128 {
-        self.last_spec_ns
-    }
-
-    pub fn last_productive(&self) -> u128 {
-        self.last_productive
-    }
-
-    pub fn last_ar_probe_ns(&self) -> u128 {
-        self.last_ar_probe_ns
-    }
-
-    pub fn last_ratio_milli(&self) -> u128 {
-        self.last_ratio_milli
-    }
-
-    pub fn retire_evaluation(&self) -> u32 {
-        self.retire_evaluation
-    }
-
-    pub fn retire_cycle(&self) -> u32 {
-        self.retire_cycle
-    }
-
-    /// Observe one eligible full speculative window.
-    ///
-    /// `spec_ns` is the synchronized draft+verify(+commit tail) cost; `productive_rows`
-    /// is keep_rows (== accepted+1). Zero time or zero rows are ignored and never become
-    /// evidence. While a probe is outstanding, further windows are ignored until
-    /// `observe_probe` clears the latch.
-    pub fn observe_full_window(
-        &mut self,
-        spec_ns: u128,
-        productive_rows: usize,
-    ) -> GlimmerProfitProbeKind {
-        if !self.enabled || self.retired {
-            return GlimmerProfitProbeKind::None;
-        }
-        if !matches!(self.pending_probe, GlimmerProfitProbeKind::None) {
-            return GlimmerProfitProbeKind::None;
-        }
-        if spec_ns == 0 || productive_rows == 0 {
-            return GlimmerProfitProbeKind::None;
-        }
-
-        self.eligible_windows = self.eligible_windows.saturating_add(1);
-
-        if !self.warmup_done {
-            // First eligible window: request untimed useful AR B=1; exclude from S/P.
-            let _ = GLIMMER_PROFIT_WARMUP_WINDOWS; // frozen = 1
-            self.warmup_done = true;
-            self.pending_probe = GlimmerProfitProbeKind::Warmup;
-            return GlimmerProfitProbeKind::Warmup;
-        }
-
-        self.sum_spec_ns = self.sum_spec_ns.saturating_add(spec_ns);
-        self.sum_productive = self.sum_productive.saturating_add(productive_rows as u128);
-        self.group_windows = self.group_windows.saturating_add(1);
-
-        if self.group_windows >= GLIMMER_PROFIT_WINDOWS_PER_EVAL {
-            self.pending_probe = GlimmerProfitProbeKind::Measured;
-            return GlimmerProfitProbeKind::Measured;
-        }
-        GlimmerProfitProbeKind::None
-    }
-
-    /// Record the AR B=1 probe that followed a prior `observe_full_window` request.
-    ///
-    /// Warmup probes are discarded (no evaluation). Measured probes compare
-    /// `S*100` against `A*P*{105,98}` with saturating/checked integer arithmetic only.
-    /// Zero probe time or zero accumulated rows/time is not evidence.
-    pub fn observe_probe(&mut self, ar_probe_ns: u128) {
-        if !self.enabled || self.retired {
-            return;
-        }
-        match self.pending_probe {
-            GlimmerProfitProbeKind::None => {}
-            GlimmerProfitProbeKind::Warmup => {
-                self.pending_probe = GlimmerProfitProbeKind::None;
-            }
-            GlimmerProfitProbeKind::Measured => {
-                self.pending_probe = GlimmerProfitProbeKind::None;
-                let s = self.sum_spec_ns;
-                let p = self.sum_productive;
-                // Clear the group whether or not this sample is evidence so cadence
-                // cannot stall on a zero probe.
-                self.sum_spec_ns = 0;
-                self.sum_productive = 0;
-                self.group_windows = 0;
-
-                if ar_probe_ns == 0 || p == 0 || s == 0 {
-                    return;
-                }
-
-                self.last_spec_ns = s;
-                self.last_productive = p;
-                self.last_ar_probe_ns = ar_probe_ns;
-                // Telemetry-only milli-ratio; never used for the decision.
-                if let Some(den) = ar_probe_ns.checked_mul(p) {
-                    if den > 0 {
-                        self.last_ratio_milli = s.saturating_mul(1000) / den;
-                    }
-                }
-
-                self.evaluations = self.evaluations.saturating_add(1);
-
-                // bad iff S*100 >= A*P*105; good iff S*100 <= A*P*98; else deadband.
-                let left = match s.checked_mul(GLIMMER_PROFIT_RATIO_DEN) {
-                    Some(v) => v,
-                    None => u128::MAX, // overflow => treat as extremely unprofitable
-                };
-                let ap = match ar_probe_ns.checked_mul(p) {
-                    Some(v) => v,
-                    None => {
-                        // Denominator overflow: cannot form a finite ratio safely; skip.
-                        return;
-                    }
-                };
-                let bad_right = match ap.checked_mul(GLIMMER_PROFIT_BAD_NUM) {
-                    Some(v) => v,
-                    None => u128::MAX,
-                };
-                let good_right = match ap.checked_mul(GLIMMER_PROFIT_GOOD_NUM) {
-                    Some(v) => v,
-                    None => u128::MAX,
-                };
-
-                if left >= bad_right {
-                    self.bad_evaluations = self.bad_evaluations.saturating_add(1);
-                    if self.bad_evaluations >= GLIMMER_PROFIT_BAD_TO_RETIRE {
-                        self.retired = true;
-                        self.retire_evaluation = self.evaluations;
-                        self.retire_cycle = self.eligible_windows;
-                    }
-                } else if left <= good_right {
-                    self.bad_evaluations = 0;
-                }
-                // deadband: retain bad_evaluations
-            }
-        }
-    }
-}
-
-/// Capture-aware one-token target step used by AR, profit probes, and
-/// `HIPFIRE_GLIMMER_SPEC_FALLBACK=1` recovery. Mutates only target KV/capture/logits
-/// and RNG — never Harmony routing, mirrors, or generation counters.
-pub fn glimmer_ar_forward_pending(
-    bundle: &mut hipfire_loader::MuseGlimmerBundle,
-    gpu: &mut rdna_compute::Gpu,
-    token: u32,
-    temp: f32,
-    top_p: f32,
-    top_k: Option<u32>,
-    gpu_rng: u32,
-) -> Result<(u32, u32), String> {
-    let position = bundle.state.n_tokens as u32;
-    let has_drafter = bundle.drafter.is_some();
-    let device_capture = has_drafter && bundle.device_hidden_capture_enabled();
-    if device_capture {
-        glimmer::forward::decode_step_sampled_with_device_capture(
-            &bundle.config,
-            &bundle.weights,
-            &mut bundle.state,
-            gpu,
-            token,
-            position,
-            temp,
-            top_p,
-            top_k,
-            gpu_rng,
-        )
-    } else if has_drafter {
-        let tap = glimmer_tap_layers(bundle.config.n_layers);
-        glimmer::forward::decode_step_sampled_with_capture(
-            &bundle.config,
-            &bundle.weights,
-            &mut bundle.state,
-            gpu,
-            token,
-            position,
-            &tap,
-            &mut bundle.target_hidden_host,
-            temp,
-            top_p,
-            top_k,
-            gpu_rng,
-        )
-    } else {
-        glimmer::forward::decode_step_sampled(
-            &bundle.config,
-            &bundle.weights,
-            &mut bundle.state,
-            gpu,
-            token,
-            position,
-            temp,
-            top_p,
-            top_k,
-            gpu_rng,
-        )
-    }
-}
-
 /// Pure post-window ledger: bonus already routed, not yet in KV/capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlimmerProfitLedger {
@@ -4482,23 +4151,6 @@ pub fn glimmer_profit_ledger_route_prediction(led: GlimmerProfitLedger) -> Glimm
     GlimmerProfitLedger {
         mirror_len: led.mirror_len.saturating_add(1),
         state_n_tokens: led.state_n_tokens,
-    }
-}
-
-pub fn glimmer_profit_guard_status_label(g: &GlimmerSpecProfitGuard) -> &'static str {
-    if !g.enabled() {
-        "disabled"
-    } else if g.is_retired() {
-        "retired"
-    } else if g.evaluations() > 0 {
-        "continue"
-    } else {
-        match g.status() {
-            GlimmerProfitGuardStatus::Warming => "warming",
-            GlimmerProfitGuardStatus::Monitoring => "monitoring",
-            GlimmerProfitGuardStatus::Disabled => "disabled",
-            GlimmerProfitGuardStatus::Retired => "retired",
-        }
     }
 }
 
@@ -4758,21 +4410,16 @@ pub fn generate_muse_glimmer(
         false,
     );
 
-    // Abort latched while parked (e.g. behind a batch barrier): no prefill, no decode.
-    if check_abort(id) {
-        crate::ar::emit_active_route_cancel(stdout, id, 0);
-        return;
-    }
-
     if m.tokenizer.is_none() {
         emit_error_with_id(stdout, id, "tokenizer not loaded");
         return;
     }
-    // Contract: MuseGlimmerBundle(bundle) — see cross-agent contract.
-    // If the loader has not yet published this variant, this match will fail
-    // to compile, which is intentional (loud Err rather than silent drop).
-    let Some(bundle) = m.state.as_mut().and_then(|s| {
-        (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::MuseGlimmerBundle>()
+    let Some((bos_tok, cfg_eos_tok, bundle_eos_tok, spec_mode)) = m.muse_glimmer().map(|b| {
+        let batched_logits =
+            glimmer::forward::glimmer_batched_logits_available(&b.config, &b.weights);
+        let mode =
+            glimmer_spec_admission(b.drafter.is_some(), max_tokens, temp, min_p, batched_logits);
+        (b.config.bos_token, b.config.eos_token, b.eos_tok, mode)
     }) else {
         emit_error_with_id(
             stdout,
@@ -4782,9 +4429,6 @@ pub fn generate_muse_glimmer(
         return;
     };
 
-    let bos_tok = bundle.config.bos_token;
-    let cfg_eos_tok = bundle.config.eos_token;
-
     // Splice telemetry. Without it, a cache MISS is indistinguishable from a cache that was
     // never consulted — and a silently-inert verbatim splice still produces plausible output
     // (the render just falls back to retokenizing), so only the LCP would ever betray it.
@@ -4792,20 +4436,33 @@ pub fn generate_muse_glimmer(
     let glimmer_replay_lookups = std::cell::Cell::new(0usize);
 
     // ── Prompt build (same two-path branch as the gemma4 AR path) ──
-    let prompt_ids: Vec<u32> = match glimmer_prompt_ids(
-        m.tokenizer.as_ref().unwrap(),
-        m.chat_template.as_ref(),
-        &mut m.asst_turn_cache,
-        bos_tok,
+    // A request a Glimmer lane handed off prefills the prompt the lane rendered:
+    // a peer turn committed since then must not change its replay.
+    let handed_off = crate::engine::glimmer::take_handoff(
+        id,
+        active_attempt_id(),
         prompt,
         system_prompt,
-        reasoning_effort,
-        max_think_tokens,
-        tools,
         messages_history,
-        &glimmer_replay_hits,
-        &glimmer_replay_lookups,
-    ) {
+    );
+    let rendered = match handed_off {
+        Some(ids) => Ok(ids),
+        None => glimmer_prompt_ids(
+            m.tokenizer.as_ref().unwrap(),
+            m.chat_template.as_ref(),
+            &mut m.asst_turn_cache,
+            bos_tok,
+            prompt,
+            system_prompt,
+            reasoning_effort,
+            max_think_tokens,
+            tools,
+            messages_history,
+            &glimmer_replay_hits,
+            &glimmer_replay_lookups,
+        ),
+    };
+    let prompt_ids: Vec<u32> = match rendered {
         Ok(ids) => ids,
         Err(e) => {
             emit_error_with_id(stdout, id, e);
@@ -4822,11 +4479,100 @@ pub fn generate_muse_glimmer(
     // end-of-turn token. Do NOT copy Gemma4's 106 fallback — Glimmer's
     // HF eos_token_id is a scalar, not a list. Check tokenizer for
     // end-of-turn / im_end style tokens and include if present.
-    let stop_set = glimmer_stop_set(m.tokenizer.as_ref().unwrap(), cfg_eos_tok, bundle.eos_tok);
+    let stop_set = glimmer_stop_set(m.tokenizer.as_ref().unwrap(), cfg_eos_tok, bundle_eos_tok);
+
+    // G12: the engine loop serves the turn when the flag is set and the load
+    // admits it: the AR route, or with the drafter the speculative one (the
+    // admission below picks the same mode). A decline (nothing emitted after
+    // `gen_start`) keeps the loop below.
+    let engine_route = if spec_mode == GlimmerSpecMode::Off {
+        crate::ar::GenerationRoute::GlimmerAr
+    } else {
+        crate::ar::GenerationRoute::GlimmerSpec
+    };
+    // The engine reserves a trailer row that the legacy loop does not need: a
+    // request that may reach the last context row keeps the legacy loop.
+    let last_row = prompt_ids.len().saturating_add(max_tokens) >= m.max_seq;
+    if last_row && crate::engine::runs_on_engine(engine_route) {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::EngineToLegacy,
+            "the request may reach the last context row",
+        );
+    } else if crate::engine::runs_on_engine(engine_route) {
+        let protocol = crate::engine::glimmer::GlimmerWire {
+            stop_set: stop_set.clone(),
+            max_think_tokens,
+            ordinal: glimmer_assistant_ordinal(messages_history),
+        };
+        let greedy = spec_mode == GlimmerSpecMode::Greedy;
+        let sampler = crate::engine::glimmer::sampler(
+            if greedy { 0.0 } else { temp },
+            top_p,
+            Some(top_k as u32),
+        );
+        let spec = (spec_mode != GlimmerSpecMode::Off).then(|| crate::engine::spec::SpecRequest {
+            config: hipfire_runtime::spec::SpecRequestConfig {
+                temp: sampler.temperature,
+                top_p,
+                top_k: sampler.top_k,
+                rng_seed: request_seed as u64,
+                ..Default::default()
+            },
+            stamp: if greedy {
+                crate::engine::glimmer_spec::stamp_greedy
+            } else {
+                crate::engine::glimmer_spec::stamp_chain_sampled
+            },
+        });
+        let request = crate::engine::run::Request {
+            sampler,
+            max_tokens,
+            seed: request_seed,
+            opened: true,
+            // The legacy loop stops at the cache cap with `length`.
+            context_fit: true,
+            generated_only_penalties: false,
+            spec,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            engine_route,
+            &prompt_ids,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
+
+    // Abort latched while parked (e.g. behind a batch barrier): no prefill, no decode.
+    if check_abort(id) {
+        crate::ar::emit_active_route_cancel(stdout, id, 0);
+        return;
+    }
+    let Some(bundle) = m.state.as_mut().and_then(|s| {
+        (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::MuseGlimmerBundle>()
+    }) else {
+        unreachable!("checked above");
+    };
+    // This turn moves the state off the engine's live conversation.
+    bundle.leave_engine_session();
 
     // Capacity guard. No eviction on arch_id=14 — reset the KV cursors when
     // the requested run would overflow the physical cache.
-    let overflow = { bundle.state.n_tokens + prompt_ids.len() + max_tokens > bundle.state.max_seq };
+    let overflow = bundle
+        .state
+        .n_tokens
+        .saturating_add(prompt_ids.len())
+        .saturating_add(max_tokens)
+        > bundle.state.max_seq;
     if overflow {
         let (n, cap) = (bundle.state.n_tokens, bundle.state.max_seq);
         eprintln!("[daemon] arch_id=14 context full ({n}/{cap}) — resetting GlimmerState");
@@ -5119,6 +4865,7 @@ pub fn generate_muse_glimmer(
             // Seed was routed through harmony; if it indicated stop, we still count it but don't enter spec loop
             m.conversation_tokens.push(last_pick);
             glimmer_emitted_ids.push(last_pick);
+            emit_glimmer_committed(stdout, id, last_pick, glimmer_emitted_ids.len(), t0);
             generated_count += 1;
             if should_stop_seed {
                 let tau = 0.0;
@@ -5430,6 +5177,13 @@ pub fn generate_muse_glimmer(
                             glimmer_recorder.push(next_tok, &frag);
                             m.conversation_tokens.push(next_tok);
                             glimmer_emitted_ids.push(next_tok);
+                            emit_glimmer_committed(
+                                stdout,
+                                id,
+                                next_tok,
+                                glimmer_emitted_ids.len(),
+                                t0,
+                            );
                             generated_count += 1;
                             last_pick = next_tok;
                             if should_stop_fb {
@@ -5789,6 +5543,7 @@ pub fn generate_muse_glimmer(
                         last_pick = tok;
                         m.conversation_tokens.push(tok);
                         glimmer_emitted_ids.push(tok);
+                        emit_glimmer_committed(stdout, id, tok, glimmer_emitted_ids.len(), t0);
                         generated_count += 1;
                         should_stop_block = true;
                         break;
@@ -5813,6 +5568,7 @@ pub fn generate_muse_glimmer(
                     glimmer_recorder.push(tok, &frag);
                     m.conversation_tokens.push(tok);
                     glimmer_emitted_ids.push(tok);
+                    emit_glimmer_committed(stdout, id, tok, glimmer_emitted_ids.len(), t0);
                     generated_count += 1;
                     if should_stop {
                         last_pick = tok;
@@ -5983,6 +5739,7 @@ pub fn generate_muse_glimmer(
                             glimmer_recorder.push(pred, &frag);
                             m.conversation_tokens.push(pred);
                             glimmer_emitted_ids.push(pred);
+                            emit_glimmer_committed(stdout, id, pred, glimmer_emitted_ids.len(), t0);
                             generated_count += 1;
                             last_pick = pred;
                             if should_stop_pred {
@@ -6123,6 +5880,7 @@ pub fn generate_muse_glimmer(
                     gpu_rng = new_rng;
                     m.conversation_tokens.push(next_tok);
                     glimmer_emitted_ids.push(next_tok);
+                    emit_glimmer_committed(stdout, id, next_tok, glimmer_emitted_ids.len(), t0);
                     generated_count += 1;
                     next_tok = sampled;
                 }
@@ -6220,6 +5978,8 @@ pub fn generate_muse_glimmer(
         "tokens": generated_count,
         "tok_s": (tok_s * 10.0).round() / 10.0,
         "prefill_ms": prefill_ms,
+        "prefill_tokens": prefill_ids.len(),
+        "cached_tokens": prefill_start_pos,
         "decode_ms": decode_ms as f64,
         "total_ms": total_ms,
         "finish_reason": finish_reason,
@@ -6250,20 +6010,10 @@ pub fn generate_muse_glimmer(
         pending_done["dflash_mode"] = serde_json::Value::String(mode_str.into());
     }
     if use_spec {
-        pending_done["dflash_profit_guard"] =
-            serde_json::Value::String(glimmer_profit_guard_status_label(&profit_guard).into());
-        pending_done["dflash_retired"] = serde_json::Value::Bool(profit_guard.is_retired());
-        pending_done["dflash_guard_evaluations"] = serde_json::json!(profit_guard.evaluations());
-        if profit_guard.evaluations() > 0 {
-            let ratio = profit_guard.last_ratio_milli() as f64 / 1000.0;
-            pending_done["dflash_profit_ratio"] =
-                serde_json::json!((ratio * 1000.0).round() / 1000.0);
-            pending_done["dflash_ar_b1_ms"] = serde_json::json!(
-                ((profit_guard.last_ar_probe_ns() as f64 / 1_000_000.0) * 1000.0).round() / 1000.0
-            );
-        }
-        if profit_guard.is_retired() {
-            pending_done["dflash_retire_cycle"] = serde_json::json!(profit_guard.retire_cycle());
+        if let serde_json::Value::Object(fields) = profit_guard.done_fields() {
+            for (key, value) in fields {
+                pending_done[key] = value;
+            }
         }
     }
 
@@ -6271,20 +6021,11 @@ pub fn generate_muse_glimmer(
     // Cache store is a COMMITTED side effect: publish it only after the client commits.
     if glimmer_commit_terminal(stdout, id, &pending_done, generated_count) {
         if !hit_length_cap && !glimmer_emitted_ids.is_empty() {
-            let ordinal = messages_history
-                .map(|h| {
-                    h.iter()
-                        .filter(|m| {
-                            matches!(m.role, hipfire_runtime::prompt_frame::Role::Assistant)
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
             let _ = glimmer_store_cached_turn(
                 &mut m.asst_turn_cache,
                 glimmer_recorder,
                 &parsed_tool_calls,
-                ordinal,
+                glimmer_assistant_ordinal(messages_history),
             );
         }
     } else {

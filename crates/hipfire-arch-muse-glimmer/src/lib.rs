@@ -28,8 +28,11 @@
 //! Logits: `logits *= output_multiplier` (0.196116135 == 1/sqrt(6656/256)) and then
 //! `tanh(x/cap)*cap` with cap 20.0. Gemma4 softcaps at 30 with no multiplier.
 
+pub mod bundle;
 pub mod config;
+pub mod dflash;
 pub mod drafter;
+pub mod engine;
 pub mod forward;
 pub mod glimmer;
 pub mod lanes;

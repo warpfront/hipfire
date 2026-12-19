@@ -106,6 +106,9 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   (the template's row after the EOS) than the engine. The engine then reuses
   exactly one token fewer of the same prompt, which is `intended`. Set it on
   the LLaMA and Qwen2 routes (HIPF-986).
+- `legacy_spec_eos` (default false): the legacy speculative window of the
+  route commits and counts the terminal EOS that it ends on (intended diff 8).
+  Set it on the Muse Glimmer DFlash route (HIPF-1363).
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
   (intended diff 2). Set it to the `eos_token_id` list of the model's
@@ -137,7 +140,7 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 The aborted stream's length is not compared, because the abort lands
 asynchronously and a run may emit a few more tokens before it sees it. Done
 fields are compared except timing keys (`*_ms`, `*_s`, `*tok_s`, `*timings`,
-..., at any nesting depth) and `loop`.
+`dflash_profit_ratio` (a wall-time ratio), ..., at any nesting depth) and `loop`.
 
 **Scenario status** is `equal`, `intended` (only whitelisted diffs),
 `unexercised` or `diff`. Only `diff` fails a scenario. `unexercised` means the
@@ -155,12 +158,13 @@ needs another route or fixture. Baseline: on Gemma 4 26B-A4B, `multi_turn`,
 
 **Speculation counters** (`tau`, `cycles`, `rounds`, `accepted`,
 `mtp_windows`, `floor_ar_windows`, `ar_windows`, `mtp_retired`, `ngram_mod_*`,
-`dflash_profit_ratio`, `dflash_retired`, `dflash_retire_cycle`) are compared
+`dflash_retired`, `dflash_retire_cycle`) are compared
 exactly by default. With `"spec_noise": true` a differing value is a
 `spec-stat` note and only G-spec judges it. On Qwen4 native MTP these counters
 differ between two **legacy** processes even when the tokens are identical,
 with or without the AR floor (HIPF-474). A counter present on one arm only is
-a diff in both modes.
+a diff in both modes. These comparisons cover the greedy scenarios; the
+`seeded*` scenarios compare only the prompt-side fields.
 
 ### EOS at the minimum token count (HIPF-902)
 
@@ -219,6 +223,13 @@ These are reported as `intended` and do not fail the run:
    with `perf_decode_gain`, G-perf labels a decode delta above +2 % as
    `intended`. This label does not affect the pass rule: either metric below
    −2 % fails, and any gain passes.
+8. **Glimmer legacy DFlash counts its terminal EOS.** On a route with
+   `legacy_spec_eos`, a legacy speculative window that ends on an id in
+   `eos_ids` commits that id and counts it. The legacy Glimmer AR loop and
+   the engine end the turn on it and do not commit it (HIPF-1363). Legacy
+   ids = engine ids + that EOS id, with legacy `tokens` = its ids and engine
+   `tokens` = its ids, is `intended`. Any other count is a diff. The text
+   events stay equal.
 Every other difference is a diff.
 
 ## Gates

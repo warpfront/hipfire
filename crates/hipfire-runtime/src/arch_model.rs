@@ -145,6 +145,13 @@ pub trait ArchModel: Send + std::any::Any {
         self.session_commit()
     }
 
+    /// A client cancelled the running turn: roll the state back to the live
+    /// conversation the turn continued, and keep it live. `true`: kept, the
+    /// caller skips its reset. Default `false` (the caller resets).
+    fn session_keep_turn_start(&mut self) -> bool {
+        false
+    }
+
     /// Once per request, after prefill and before the first decode forward
     /// (and so before any decode capture/record): map the model's
     /// context-growing state ahead for a decode that starts at `position`,

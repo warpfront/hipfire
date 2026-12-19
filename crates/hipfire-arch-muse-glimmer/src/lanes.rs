@@ -19,6 +19,12 @@ use hipfire_dispatch::pipeline::{execute_steps, RowsRoute};
 use hipfire_runtime::llama::KvCache;
 use rdna_compute::Gpu;
 
+/// One position of one layer's Q8_0 K (or V): `n_kv * head_dim / 32` blocks
+/// of 34 bytes, in F32 words.
+fn q8_row_words(cfg: &GlimmerConfig) -> usize {
+    cfg.n_kv_heads * (cfg.head_dim / 32) * 34 / 4
+}
+
 /// Lane-major KV and the `max_batch`-row scratch of a lane decode.
 pub struct GlimmerLanes {
     pub max_batch: usize,
@@ -97,31 +103,84 @@ impl GlimmerLanes {
         lane: usize,
         len: usize,
     ) -> Result<(), String> {
+        self.copy_rows(gpu, cfg, state, lane, len, true)
+    }
+
+    /// Copy positions `0..len` of lane `lane` into `state`'s KV (the reverse
+    /// of [`Self::import`]).
+    pub fn export(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &GlimmerConfig,
+        state: &mut GlimmerState,
+        lane: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        // No-op on the contiguous backend; maps VMM pages up to `len`.
+        for kv in [&mut state.kv_sliding, &mut state.kv_full] {
+            kv.ensure_mapped_capacity(gpu, len)
+                .map_err(|e| format!("glimmer lanes: export kv map: {e:?}"))?;
+        }
+        self.copy_rows(gpu, cfg, state, lane, len, false)
+    }
+
+    fn copy_rows(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &GlimmerConfig,
+        state: &GlimmerState,
+        lane: usize,
+        len: usize,
+        into_lane: bool,
+    ) -> Result<(), String> {
         if lane >= self.max_batch || len > self.lane_capacity || len > state.max_seq {
             return Err(format!(
-                "glimmer lanes: import of {len} rows into lane {lane} (lanes {}, capacity {})",
+                "glimmer lanes: copy of {len} rows of lane {lane} (lanes {}, capacity {})",
                 self.max_batch, self.lane_capacity
             ));
         }
-        // Q8_0 rows of `n_kv * head_dim / 32` blocks of 34 bytes, in F32 words.
-        let row = cfg.n_kv_heads * (cfg.head_dim / 32) * 34 / 4;
-        let (dst_off, n) = (lane * self.lane_capacity * row, len * row);
-        for (src, dst) in [
+        let row = q8_row_words(cfg);
+        let (lane_off, n) = (lane * self.lane_capacity * row, len * row);
+        for (resident, lanes) in [
             (&state.kv_sliding, &self.kv_sliding),
             (&state.kv_full, &self.kv_full),
         ] {
-            for (s, d) in src
+            for (r, l) in resident
                 .k_gpu
                 .iter()
-                .zip(&dst.k_gpu)
-                .chain(src.v_gpu.iter().zip(&dst.v_gpu))
+                .zip(&lanes.k_gpu)
+                .chain(resident.v_gpu.iter().zip(&lanes.v_gpu))
             {
+                let (r, l) = (r.sub_offset(0, n), l.sub_offset(lane_off, n));
+                let (dst, src) = if into_lane { (&l, &r) } else { (&r, &l) };
                 // A kernel copy, so graph capture and replay see it.
-                gpu.copy_f32_buffer(&d.sub_offset(dst_off, n), &s.sub_offset(0, n), n)
-                    .map_err(|e| format!("glimmer lanes: import: {e:?}"))?;
+                gpu.copy_f32_buffer(dst, src, n)
+                    .map_err(|e| format!("glimmer lanes: copy: {e:?}"))?;
             }
         }
         Ok(())
+    }
+
+    /// Lane `lane`'s rows as KV caches of the resident state's shape (no
+    /// allocation; never freed on their own): swapped into the state, the
+    /// singleton decode runs on the lane.
+    pub fn lane_views(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &GlimmerConfig,
+        lane: usize,
+    ) -> Result<(KvCache, KvCache), String> {
+        let row = q8_row_words(cfg);
+        let (off, n) = (lane * self.lane_capacity * row, self.lane_capacity * row);
+        let mut view = |arena: &KvCache| -> Result<KvCache, String> {
+            let mut v =
+                KvCache::new_gpu_q8(gpu, 0, cfg.n_kv_heads, cfg.head_dim, self.lane_capacity)
+                    .map_err(|e| format!("glimmer lanes: view: {e:?}"))?;
+            v.k_gpu = arena.k_gpu.iter().map(|t| t.sub_offset(off, n)).collect();
+            v.v_gpu = arena.v_gpu.iter().map(|t| t.sub_offset(off, n)).collect();
+            Ok(v)
+        };
+        Ok((view(&self.kv_sliding)?, view(&self.kv_full)?))
     }
 
     /// Decode one token per lane: lane `r` takes `tokens[r]` at

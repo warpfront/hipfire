@@ -278,6 +278,12 @@ impl Job<'_> {
                             generated: usize| {
             *spec_deferred_seed = None;
             emitter.clear_history();
+            // A cancel the state rolls back to its turn's start keeps that
+            // conversation live (and the turn cache, which the turn did not touch).
+            if error.is_none() && keep_turn_start(state, gpus) {
+                emit_engine_cancel(route, emitter.out(), id, generated);
+                return;
+            }
             asst_turn_cache.clear();
             // A client cancel keeps the snapshots the prompt already captured
             // (a failure drops them with the state), as the speculative one.
@@ -578,6 +584,19 @@ impl Job<'_> {
     }
 }
 
+/// A cancelled request's state rolls back to the live conversation its turn
+/// continued ([`ArchModel::session_keep_turn_start`]), after the device
+/// drained cleanly. `true`: no reset follows.
+///
+/// [`ArchModel::session_keep_turn_start`]: hipfire_runtime::arch_model::ArchModel::session_keep_turn_start
+fn keep_turn_start(
+    state: &mut dyn hipfire_runtime::arch_model::ArchModel,
+    gpus: &mut Gpus,
+) -> bool {
+    crate::common::fail_closed_device_sync(&mut gpus.devices[0]).rolled_back
+        && state.session_keep_turn_start()
+}
+
 /// A lane record's move onto the resident state left state unattested: the
 /// load refuses all further engine work, as the batch driver's poison does.
 fn unattested_record(
@@ -643,6 +662,10 @@ impl SpecEnd<'_> {
             }
             *spec_deferred_seed = None;
             emitter.clear_history();
+            if error.is_none() && keep_turn_start(state, gpus) {
+                emit_engine_cancel(route, emitter.out(), id, generated);
+                return;
+            }
             asst_turn_cache.clear();
             // Else a client cancel keeps the snapshots the prompt already
             // captured (a failure drops them with the state).
