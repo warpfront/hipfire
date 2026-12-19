@@ -512,13 +512,13 @@ code24 prompt rises by 0.000038 and decode by 0.000831. Greedy output of
 `on` equals `emulate` at 16K and 57K (AR and native MTP, including
 session-cache hits); `off` is bit-identical to the GPU-only route.
 
-`Q8_0` on Strix Halo. The HIPF-1460 gates used the built-in record and the
-published file. Each speed arm used 3 paired rounds of exactly 16384 uncached
-rows:
+`Q8_0` on Strix Halo. The HIPF-1533 gates measured `28e43c720` on beta
+`204428faa` with the built-in record and the published file. Each speed arm used
+3 paired rounds of exactly 16384 uncached rows:
 
 | Item | Legacy loop | Engine loop |
 |---|---|---|
-| pp16384 `auto` vs `off` gain (95% lower bound) | 24.46 % (24.01 %) | 24.23 % (23.84 %) |
+| pp16384 `auto` vs `off` gain (95% lower bound) | 25.44 % (24.88 %) | 25.65 % (25.53 %) |
 | `off` equals the GPU-only route of beta | yes | yes |
 | `on` equals `emulate` at 16K and 57K, with cache hits | yes | yes |
 
@@ -528,38 +528,40 @@ same logits.
 
 Record bias. The `Q8_0` record overpredicts. At pp16384 it predicts 11957.5 ms
 GPU-only and 8844.4 ms paired. The measured medians, pooled over both loops
-(18 requests each), are 10583.5 ms (`off`) and 7996.0 ms (`auto`). Thus the
-model is 13.0 % high for GPU-only and 10.6 % high for pairs. Per loop, the
-GPU-only error is 13.5 % (legacy) and 12.9 % (engine). The pair error is
-11.1 % and 10.3 %.
+(18 requests each), are 9993.2 ms (`off`) and 7435.1 ms (`auto`). Thus the
+model is 19.7 % high for GPU-only and 19.0 % high for pairs. Per loop, the
+GPU-only error is 19.8 % (legacy) and 19.5 % (engine). The pair error is
+18.9 % and 19.0 %.
 
-Causes of the 1374 ms GPU-only excess:
+The excess is 1964 ms GPU-only and 1409 ms paired. It has these sources:
 
-- About 70 % (about 962 ms) comes from the GPU kernel rates. The fit takes
-  them from the rocprofv3 trace of `off`. Per row, that traced run is 23 %
-  slower than the untraced run (0.795 against 0.646 ms per row).
-- About 30 % (411.6 ms) comes from `fixed_per_chunk_ms`, 205.8 ms for each of
-  the two chunks. The fit computes it as the total idle time per chunk in the
-  traced run: (trace span - kernel time - chunk boundary) / 2. The MQ6 record
-  uses 29.9 ms.
+- The fit takes the GPU kernel rates from a rocprofv3 trace of `off` on beta
+  `057e9f432`. Per row, that traced run was 23 % slower than the untraced run
+  (0.795 against 0.646 ms per row).
+- `fixed_per_chunk_ms` is 205.8 ms for each of the two chunks (411.6 ms, 21 %
+  of the GPU-only excess). The fit computes it as the total idle time per chunk
+  in the traced run: (trace span - kernel time - chunk boundary) / 2. The MQ6
+  record uses 29.9 ms.
+- Beta changed after the trace. On the same host, `off` fell from 10583.5 to
+  9993.2 ms and `auto` from 7996.0 to 7435.1 ms. The MQ6 beta arms fell by a
+  similar amount, so the cause is in beta, not in this route. The likely cause
+  is the MoE combine v2 kernel, which speeds up the 35B MoE combine in every
+  mode. No isolated run confirms it, and no refit separates these sources.
 
 Two other terms do not cause the GPU-only error:
 
 - `alpha_overlap` is 1.0. It applies only to the pair contention term. The fit
   found no slowdown: common GPU kernels ran 114.9 ms faster with the NPU
   active. The fit floors alpha at 1.0, so the record drops that credit. This
-  explains at most 114.9 ms of the 848.5 ms pair excess.
+  explains at most 114.9 ms of the 1409 ms pair excess.
 - `margin` is 0.0. It is only the decision threshold of the planner and changes
   no predicted time.
 
-At pp16384 the GPU-only error is larger, so the model favors the NPU there:
-it predicts a 26.0 % gain, and the measured gain is 24.5 %. No measurement shows
-the direction at other sizes. The crossover `n*` is 1152 rows. No speed gate
-measures `Q8_0` between 1K and 8K
-rows or at 57K. The record GPU terms were measured before the beta MoE combine
-v2 kernel. That kernel speeds up the MoE in every mode, so the record now
-overpredicts both times by more. A quiet-host re-capture without the profiler
-and a refit can remove the bias. That needs new G4 and G5 runs.
+At pp16384 the model predicts a 26.0 % gain, and the measured gain is 25.6 %.
+No measurement shows the direction at other sizes. The crossover `n*` is 1152
+rows. No speed gate measures `Q8_0` between 1K and 8K rows or at 57K. A
+quiet-host re-capture without the profiler on the current beta and a refit can
+remove the bias. That needs new G4 and G5 runs.
 
 ## Generic co-processor stage (`hipfire_runtime::coproc`, 0.4.4)
 
