@@ -664,7 +664,8 @@ fn large_batch_topology_supported(cfg: &MiniMaxConfig) -> bool {
 /// Per-row inputs for one batched decode over a lane-major Q8 KV arena. Row
 /// `r` reads and writes lane `row_lanes[r]` (lane `r` when `None`) at
 /// `positions[r]`; lanes repeat when one lane contributes several rows, as in
-/// an n-gram window. Rows outside `active_mask` neither write nor attend.
+/// an n-gram window. Rows outside `active_mask` write no KV and their outputs
+/// are not defined; the exact attention still reads their lane.
 pub struct LaneRows<'a> {
     pub kv: &'a KvCache,
     pub positions: &'a [usize],

@@ -2707,9 +2707,7 @@ impl Batch for Ctx<'_> {
     }
 
     fn commit_prompt(&mut self, idx: usize) {
-        let Some(live) = self.lives[idx].as_mut() else {
-            return;
-        };
+        let live = self.lives[idx].as_mut().expect("admitted");
         let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
             return;
         };

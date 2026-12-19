@@ -444,6 +444,13 @@ impl LaneStore {
         }
     }
 
+    /// The turn mark `tag`'s lane took at its park; `None` without one (a
+    /// cold turn's mark is 0) or without the lane.
+    fn rewind_mark(&self, tag: u64) -> Option<usize> {
+        let mark = self.lanes[self.lane_of(tag).ok()?].mark;
+        (mark > 0).then_some(mark)
+    }
+
     /// Step `rows` once per lane. Resolve tags before dispatch and commit
     /// positions only after a complete result in input order.
     fn step<F: LaneEpoch + ?Sized>(
@@ -801,9 +808,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
     }
 
     fn rewind_point(&self, tag: u64) -> Option<usize> {
-        let store = self.lane_store()?;
-        let mark = store.lanes[store.lane_of(tag).ok()?].mark;
-        (mark > 0).then_some(mark)
+        self.lane_store()?.rewind_mark(tag)
     }
 
     fn mark_for(&self, ran: &[u32]) -> Option<usize> {
@@ -960,6 +965,20 @@ mod tests {
             store.park_lane_index(7),
             Err(LaneTransferError::Refused(_))
         ));
+    }
+
+    /// A lane rewinds to the turn start it took at its park; a cold turn
+    /// (mark 0), a released lane and an unknown tag have no rewind point.
+    #[test]
+    fn a_lane_rewinds_to_its_parked_turn_start_only() {
+        let mut store = store_with_tags(&[Some(7), Some(8)]);
+        store.lanes[0].mark = 3;
+        assert_eq!(store.rewind_mark(7), Some(3));
+        assert_eq!(store.rewind_mark(8), None, "cold turn");
+        assert_eq!(store.rewind_mark(9), None, "unknown tag");
+        store.release(7);
+        assert_eq!(store.lanes[0].mark, 0);
+        assert_eq!(store.rewind_mark(7), None, "released lane");
     }
 
     /// The `beta` Gemma 4 tile rule (HIPF-545, HIPF-1007 S4): sparse pairs

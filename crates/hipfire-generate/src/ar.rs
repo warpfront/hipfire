@@ -3761,6 +3761,12 @@ pub fn generate(
             ) {
                 return;
             }
+            // A drafter capacity miss (`spec_to_ar`) falls through to the
+            // legacy loop, which writes KV without the engine's record
+            // (HIPF-1541 B1, as the MiniMaxAr arm below).
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3819,6 +3825,11 @@ pub fn generate(
                 request_seed,
             ) {
                 return;
+            }
+            // Legacy writes the resident KV without updating the engine's
+            // token record (HIPF-1540 B1, as LLaMA in HIPF-1361).
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
             }
             let _ = (
                 budget_alert_at_tok,

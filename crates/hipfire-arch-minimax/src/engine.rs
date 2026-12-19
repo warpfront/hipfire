@@ -13,8 +13,10 @@
 //! without them runs each exact row as the one-row decode on its lane.
 //! [`EpochRecipe::LaneRows`] runs one shared forward over every row
 //! ([`forward::forward_lane_rows`]). A tile of up to 4 rows takes the exact
-//! kernels too (AR lanes never step more rows); a larger tile (a shared
-//! n-gram verify) takes the batched kernels, whose rows can drift.
+//! kernels too; a larger tile takes the batched kernels, whose rows can
+//! drift. The tile spans the highest staged lane, so AR lanes match the
+//! singleton only with `serve.continuous_batch_size` ≤ 4; a shared n-gram
+//! verify of more than 4 rows can drift.
 //!
 //! A finished lane stays its conversation's record, and a park keeps the
 //! resident turn's start as the lane's rewind mark. The runtime owns the
@@ -254,6 +256,10 @@ fn run_lane_epoch(
             },
         ),
         EpochRecipe::ExactLaneRows if staged.exact_rows => {
+            let full = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+            if rows.active_mask & full != full {
+                return Err("minimax exact rows are compact: every row is live".into());
+            }
             let slots = rows
                 .row_slot
                 .ok_or("minimax exact rows address each row by its lane")?;
