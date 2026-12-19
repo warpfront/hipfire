@@ -14,6 +14,7 @@ use hipfire_arch_qwen4::npu_trunk::{
 };
 use hipfire_config::devices::GpuDevice;
 use hipfire_runtime::hfq::HfqFile;
+use rdna_compute::DType;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -33,12 +34,13 @@ const DAEMON_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn read_calibration_records(path: &Path) -> Result<Vec<CalibrationRecord>, String> {
     let mut records = Vec::new();
-    for (geometry, routes) in [
-        (&FLASH_NEXT_GEOM, &ROUTES[..]),
-        (&QWEN4_35B_GEOM, &["stock"][..]),
+    for (geometry, dtype, routes) in [
+        (&FLASH_NEXT_GEOM, DType::MQ6G256V2, &ROUTES[..]),
+        (&QWEN4_35B_GEOM, DType::MQ6G256V2, &["stock"][..]),
+        (&QWEN4_35B_GEOM, DType::Q8_0, &["stock"][..]),
     ] {
         for route in routes {
-            let (calibration, source) = load_calibration_for(geometry, path, route)?;
+            let (calibration, source) = load_calibration_for(geometry, dtype, path, route)?;
             let record = (
                 calibration
                     .key
@@ -427,6 +429,7 @@ mod tests {
 
         const MODEL_INDEX: &str =
             "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
+        const Q8_INDEX: &str = "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794";
         let records =
             read_calibration_records(Path::new("/nonexistent/npu-trunk-calibration.json")).unwrap();
         let pin_bytes = npu_trunk::trunk_pin_bytes_for(&QWEN4_35B_GEOM);
@@ -438,6 +441,7 @@ mod tests {
         for route in ["stock", "overlay:gfx1151-zab-v1"] {
             let (calibration, source) = load_calibration_for(
                 &FLASH_NEXT_GEOM,
+                DType::MQ6G256V2,
                 "/nonexistent/npu-trunk-calibration.json",
                 route,
             )
@@ -448,11 +452,12 @@ mod tests {
         }
 
         assert!(records.contains(&(MODEL_INDEX.to_owned(), "builtin")));
+        assert!(records.contains(&(Q8_INDEX.to_owned(), "builtin")));
 
         let calibration_path = scratch("builtin-35b").join("calibration.json");
         std::fs::write(
             &calibration_path,
-            npu_trunk::builtin_record_for(&QWEN4_35B_GEOM, "stock").unwrap(),
+            npu_trunk::builtin_record_for(&QWEN4_35B_GEOM, DType::MQ6G256V2, "stock").unwrap(),
         )
         .unwrap();
         assert_eq!(
