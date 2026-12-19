@@ -814,15 +814,7 @@ impl Driver {
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
-        let logprobs = req
-            .original_msg
-            .get("logprobs")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-            || req
-                .original_msg
-                .get("top_logprobs")
-                .is_some_and(|value| !value.is_null());
+        let logprobs = crate::common::logprobs_top_k(&req.original_msg).is_some();
         let spec = speculative(
             m,
             request_route,
@@ -1129,7 +1121,7 @@ fn admit_lane_budget(
 
 /// The speculative route a batched request takes on this load, as its
 /// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
-/// `Qwen4Spec`), or Gemma 4 EAGLE (the opt-in, one window past the budget
+/// `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window past the budget
 /// fits). `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
 #[allow(clippy::too_many_arguments)]
 fn speculative(
@@ -1153,8 +1145,7 @@ fn speculative(
         if let Some(reason) = crate::dense::gemma4_spec_declines(
             Some(drafter),
             false,
-            sampler.temperature,
-            hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
+            sampler,
             logprobs,
             prompt_len,
             budget,
