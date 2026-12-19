@@ -15,6 +15,7 @@ use crate::config::{Qwen4Config, Qwen4Profile};
 use hipfire_runtime::coproc::{
     EpilogueContract, FamilyDecl, FamilySet, GroupDecl, LayerKindDecl, StageMap,
 };
+use rdna_compute::DType;
 use std::fmt;
 use std::ops::BitOr;
 
@@ -308,6 +309,16 @@ impl TrunkGeometry {
     /// Layers of the kind `shape` fuses the in-projections of (36 / 12 for Flash-Next, 30 / 10 for the 35B).
     pub fn layers(&self, shape: Shape) -> usize {
         self.stage.kinds[shape.index()].layers
+    }
+
+    /// Whether a stock projection source format belongs to this static geometry.
+    pub const fn admits_source(&self, dtype: DType) -> bool {
+        matches!(
+            (self.id, dtype),
+            (GeometryId::FlashNext, DType::MQ6G256V2)
+                | (GeometryId::Qwen4_35bA3b, DType::MQ6G256V2)
+                | (GeometryId::Qwen4_35bA3b, DType::Q8_0)
+        )
     }
 
     /// Output features (matrix rows `M`) of `family` in this geometry.

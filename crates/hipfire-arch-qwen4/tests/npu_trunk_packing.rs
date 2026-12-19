@@ -23,7 +23,9 @@ use hipfire_arch_qwen4::npu_trunk::{
     Family, FamilyMask, LayerTrunkRefs, MatrixRef, Shape, FLASH_NEXT_GEOM, PANEL_COLS,
     QWEN4_35B_GEOM, TRUNK_K,
 };
+
 use hipfire_runtime::coproc::EpilogueContract;
+use rdna_compute::DType;
 
 mod oracle {
     //! Lab CPU oracle, see the file header for the source citation.
@@ -606,7 +608,8 @@ fn refs(d: &ShapeData) -> Vec<MatrixRef<'_>> {
         .iter()
         .map(|(f, m, b)| MatrixRef {
             family: *f,
-            mq6: b,
+            dtype: DType::MQ6G256V2,
+            bytes: b,
             m: *m,
             k: TRUNK_K,
         })
@@ -730,7 +733,8 @@ fn pack_shape_single_family_masks_and_validation() {
             // Unselected entries may be omitted.
             let only = vec![MatrixRef {
                 family: all[fi].family,
-                mq6: all[fi].mq6,
+                dtype: all[fi].dtype,
+                bytes: all[fi].bytes,
                 m: all[fi].m,
                 k: all[fi].k,
             }];
@@ -779,7 +783,8 @@ fn pack_shape_single_family_masks_and_validation() {
         let mut dup = refs(&d);
         dup.push(MatrixRef {
             family: all[0].family,
-            mq6: all[0].mq6,
+            dtype: all[0].dtype,
+            bytes: all[0].bytes,
             m: all[0].m,
             k: all[0].k,
         });
@@ -801,7 +806,7 @@ fn pack_shape_single_family_masks_and_validation() {
         );
         let mut bad_m = refs(&d);
         bad_m[0].m -= 1;
-        bad_m[0].mq6 = &d.blobs[0].2[..d.blobs[0].2.len() - (TRUNK_K / 256) * GROUP_BYTES];
+        bad_m[0].bytes = &d.blobs[0].2[..d.blobs[0].2.len() - (TRUNK_K / 256) * GROUP_BYTES];
         assert!(
             pack_shape(&FLASH_NEXT_GEOM, shape, &bad_m, mask).is_err(),
             "{shape:?}: wrong family rows"
@@ -813,7 +818,7 @@ fn pack_shape_single_family_masks_and_validation() {
             "{shape:?}: K must be 2560"
         );
         let mut short = refs(&d);
-        short[0].mq6 = &d.blobs[0].2[..d.blobs[0].2.len() - 1];
+        short[0].bytes = &d.blobs[0].2[..d.blobs[0].2.len() - 1];
         assert!(
             pack_shape(&FLASH_NEXT_GEOM, shape, &short, mask).is_err(),
             "{shape:?}: truncated blob"
@@ -891,24 +896,25 @@ fn pack_trunk_layers_share_shape_map_and_ws() {
 }
 
 #[test]
-fn q35_pack_shape_single_panel_k2048() {
-    // The FN integration tests assert no panel byte length, so check structure and `ws` only.
+fn q35_pack_shape_single_panel_k2048_preserves_mq6() {
     let k = QWEN4_35B_GEOM.k();
-    assert_eq!(k, 2048);
     let mut rng = Rng::new(0x35a3);
-    let a = random_blob_fast(&mut rng, 32, k);
-    let b = random_blob_fast(&mut rng, 32, k);
-    assert_eq!(a.len(), 32 * k / 256 * GROUP_BYTES);
+    let (a, b) = (
+        random_blob_fast(&mut rng, 32, k),
+        random_blob_fast(&mut rng, 32, k),
+    );
     let mats = [
         MatrixRef {
             family: Family::GdnA,
-            mq6: &a,
+            dtype: DType::MQ6G256V2,
+            bytes: &a,
             m: 32,
             k,
         },
         MatrixRef {
             family: Family::GdnB,
-            mq6: &b,
+            dtype: DType::MQ6G256V2,
+            bytes: &b,
             m: 32,
             k,
         },
@@ -916,7 +922,153 @@ fn q35_pack_shape_single_panel_k2048() {
     let mask = Family::GdnA | Family::GdnB;
     let packed = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap();
     assert_eq!(packed.panels.len(), 1);
-    assert_eq!(packed.ws.len(), 1280);
-    assert!(packed.ws[..64].iter().any(|&w| w != 0.0));
-    assert!(packed.ws[64..].iter().all(|&w| w == 0.0));
+    assert_eq!(packed.ws.len(), PANEL_COLS);
+    assert!(packed.ws[..64].iter().any(|&ws| ws != 0.0));
+    assert!(packed.ws[64..].iter().all(|&ws| ws == 0.0));
+}
+
+#[test]
+fn geometry_accepts_stock_sources_and_rejects_mixed_shapes() {
+    assert!(FLASH_NEXT_GEOM.admits_source(DType::MQ6G256V2));
+    assert!(!FLASH_NEXT_GEOM.admits_source(DType::Q8_0));
+    assert!(QWEN4_35B_GEOM.admits_source(DType::MQ6G256V2));
+    assert!(QWEN4_35B_GEOM.admits_source(DType::Q8_0));
+    assert!(!QWEN4_35B_GEOM.admits_source(DType::F16));
+
+    let k = QWEN4_35B_GEOM.k();
+    let q8 = q8_0_source(32, k);
+    let mut rng = Rng::new(0x35a4);
+    let mq6 = random_blob_fast(&mut rng, 32, k);
+    let mixed = [
+        MatrixRef {
+            family: Family::GdnA,
+            dtype: DType::Q8_0,
+            bytes: &q8,
+            m: 32,
+            k,
+        },
+        MatrixRef {
+            family: Family::GdnB,
+            dtype: DType::MQ6G256V2,
+            bytes: &mq6,
+            m: 32,
+            k,
+        },
+    ];
+    let error = pack_shape(
+        &QWEN4_35B_GEOM,
+        Shape::GdnIn,
+        &mixed,
+        Family::GdnA | Family::GdnB,
+    )
+    .unwrap_err();
+    assert!(error.contains("mixed source dtypes"), "{error}");
+}
+
+#[test]
+fn q35_pack_shape_single_panel_k2048_matches_q8_oracle() {
+    let k = QWEN4_35B_GEOM.k();
+    assert_eq!(k, 2048);
+    let (a, b) = (q8_0_source(32, k), q8_0_source(32, k));
+    let mats = [
+        MatrixRef {
+            family: Family::GdnA,
+            dtype: DType::Q8_0,
+            bytes: &a,
+            m: 32,
+            k,
+        },
+        MatrixRef {
+            family: Family::GdnB,
+            dtype: DType::Q8_0,
+            bytes: &b,
+            m: 32,
+            k,
+        },
+    ];
+    let mut expected_codes = Vec::with_capacity(64 * k);
+    let mut expected_ws = Vec::with_capacity(64);
+    let mut expected_scales = Vec::with_capacity(64);
+    for source in [&a, &b] {
+        for row in source.chunks_exact(k / 32 * 34) {
+            let (codes, ws, scale) = q8_0_w8_oracle(row);
+            expected_codes.extend(codes);
+            expected_ws.push(ws);
+            expected_scales.push(scale);
+        }
+    }
+
+    let mask = Family::GdnA | Family::GdnB;
+    let packed = pack_shape(&QWEN4_35B_GEOM, Shape::GdnIn, &mats, mask).unwrap();
+    assert_eq!(packed.map.useful_cols(), 64);
+    assert_eq!(packed.map.padded_cols(), PANEL_COLS);
+    assert_eq!(packed.panels.len(), 1);
+    assert_eq!(packed.ws[..64], expected_ws);
+    assert!(packed.ws[64..].iter().all(|&ws| ws == 0.0));
+    assert_eq!(packed.scales[..64], expected_scales);
+    assert!(packed.scales[64..].iter().all(|&scale| scale == (0, 0)));
+
+    let design = peacemaker_npu::kernels::gemm_g80::design_g80(
+        1,
+        PANEL_COLS,
+        k,
+        peacemaker_npu::kernels::gemm_core::Epilogue::Bf16,
+        peacemaker_npu::kernels::gemm_core::Control::Fast,
+    );
+    let mut panel_b = vec![0i8; k * PANEL_COLS];
+    let mut scales = vec![(0u16, 0i16); PANEL_COLS];
+    for col in 0..64 {
+        scales[col] = expected_scales[col];
+        for row in 0..k {
+            panel_b[row * PANEL_COLS + col] = expected_codes[col * k + row];
+        }
+    }
+    assert_eq!(
+        packed.panels[0],
+        peacemaker_npu::kernels::gemm_g80::pack_b_bf16(&design, &panel_b, &scales)
+    );
+}
+
+fn q8_0_source(rows: usize, k: usize) -> Vec<u8> {
+    let row_bytes = k / 32 * 34;
+    let mut source = vec![0u8; rows * row_bytes];
+    for row in 0..rows {
+        if row == 1 {
+            continue;
+        }
+        for block in 0..k / 32 {
+            let at = row * row_bytes + block * 34;
+            let scale = 0.03125 * (1 + block % 8) as f32;
+            source[at..at + 2].copy_from_slice(&f32_to_f16_rne(scale).to_le_bytes());
+            for j in 0..32 {
+                let code = ((row * 13 + block * 17 + j * 7) % 255) as i32 - 127;
+                source[at + 2 + j] = code as i8 as u8;
+            }
+        }
+    }
+    source
+}
+
+fn q8_0_w8_oracle(row: &[u8]) -> (Vec<i8>, f32, (u16, i16)) {
+    let mut values = Vec::with_capacity(2048);
+    for block in row.chunks_exact(34) {
+        let scale = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        values.extend(block[2..].iter().map(|&code| (code as i8 as f32) * scale));
+    }
+    let raw = (f64::from(values.iter().fold(0.0f32, |a, &x| a.max(x.abs()))) / 127.0) as f32;
+    if raw == 0.0 {
+        return (vec![0; values.len()], 0.0, (0, 0));
+    }
+    let mut exponent = raw.log2().floor() as i16 - 14;
+    let mut mantissa = (f64::from(raw) * 2f64.powi(-i32::from(exponent))).ceil() as u16;
+    if mantissa == 32768 {
+        mantissa = 16384;
+        exponent += 1;
+    }
+    let ws = (f64::from(mantissa) * 2f64.powi(i32::from(exponent))) as f32;
+    let codes = values
+        .into_iter()
+        .map(|x| (x / ws).round_ties_even().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (codes, ws, (mantissa, exponent))
 }
