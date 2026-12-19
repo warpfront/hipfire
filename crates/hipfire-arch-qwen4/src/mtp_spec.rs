@@ -8660,7 +8660,10 @@ pub(crate) fn mtp_append_prefill_chunk(
     // fill (exact gfx1151), which uses
     // the scratch even with batched fill off. Without a scratch (the head
     // does not support the rows route) the chunk is per-row either way.
-    let det = mtp_append_det_enabled(ops.gpu()?);
+    let machine_det = mtp_append_det_enabled(ops.gpu()?);
+    let det = append_scratch
+        .as_ref()
+        .is_some_and(|s| s.route.prompt_det(machine_det));
     let batched = mtp_batched_fill_enabled();
     if let Some(scratch) = append_scratch.filter(|_| batched || det) {
         // The chunk's ids upload once, here: the target forward's pick

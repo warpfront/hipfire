@@ -3495,6 +3495,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gemv_q8g_rows_g8_o2_r2",
                 "gemv_q8g_rows_g8_o2_r3",
                 "gemv_q8g_rows_g8_o2_r4",
+                "gemv_q8g_rows_g8_o2_r4_mtp",
                 "gemv_q8g_rows_g8_o2_r5",
                 "gemv_q8g_rows_g8_o2_r6",
                 "gemv_q8g_rows_g8_o2_r7",
