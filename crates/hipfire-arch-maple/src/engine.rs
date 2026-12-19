@@ -29,9 +29,7 @@ use crate::maple::MapleState;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase, RequestClass};
-use hipfire_runtime::lane_store::{
-    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
-};
+use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows,
@@ -43,7 +41,7 @@ use hipfire_runtime::multi_gpu::executor::{
     Result,
 };
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::spec::SpecTarget;
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
@@ -285,14 +283,6 @@ impl LaneStateFamily for MapleBundle {
         std::mem::swap(&mut self.state.kv, kv);
         self.state.n_tokens = 0;
         Ok(())
-    }
-
-    fn fork_drafter(
-        &self,
-        _gpu: &mut Gpu,
-        _spec: &mut dyn Speculator,
-    ) -> Result<Box<dyn LaneDrafter>> {
-        Err("maple lanes run no speculative windows".into())
     }
 
     /// `stage_engine_lanes` stages no windows, so the store never calls this.

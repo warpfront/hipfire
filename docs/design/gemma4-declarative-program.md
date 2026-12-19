@@ -173,14 +173,20 @@ After the program port, Gemma 4 moved onto the seams Qwen4 introduced:
   shared with Qwen4 (which also keeps a live continuation). Each request now
   plans against its own prompt. Before this, a Gemma 4 request continued the
   previous request's KV in the same process.
-- **Spec seams.** `mtp.rs`: `Gemma4Drafter: MtpDrafter` (driven by the
-  generic `MtpSpeculator`) and `SpecTarget for Gemma4Bundle`. A window at
+- **Spec seams.** `mtp.rs`: the arch-22 head as the runtime's
+  `EagleProgram` (`hipfire_runtime::spec_eagle`), driven by the runtime's
+  `EagleDrafter: MtpDrafter` under the generic `MtpSpeculator`, and
+  `SpecTarget for Gemma4Bundle`. A window at
   position `p` holds the pending seed and the target's post-norm hidden of
   `p - 1`. It drafts `k` tokens at the constant query position `p` through
   the step-list draft head (`Embed`, `Scale`, `Gemv` pre-projection, the
   query-only blocks, norm, `DraftHead` whole-vocab argmax, `Gemv`
   post-projection), verifies `[seed, drafts]` in one batched forward and
-  commits the greedy prefix plus bonus. KV is position-indexed, so
+  commits the greedy prefix plus bonus. The runtime owns the draft rounds,
+  the window and the commit state; the arch crate binds the steps and the
+  target forwards (HIPF-1004). In a shared engine window epoch, one round
+  drafts every lane over the lane arenas (`KvRoute::Lanes` with per-row
+  last keys, one batched Q8 head). KV is position-indexed, so
   `commit_prefix` only moves the cursor. `emit.rs` `GemmaSpecEmit` routes
   the thought channel, and `generate_gemma4_spec` wraps the engine's
   `generate_spec`. The inline EAGLE loop and `speculative.rs` are deleted.

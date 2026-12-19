@@ -278,12 +278,13 @@ pub(crate) struct Resident<'a> {
 
 /// Lane layout of [`Resident::lanes`]: lane `l` owns the `capacity` rows
 /// from row `l * capacity`; rows outside `active_mask` neither write nor
-/// attend.
+/// attend. `through` holds a draft head's last key per row.
 #[derive(Clone, Copy)]
 pub(crate) struct LaneKv<'a> {
     pub capacity: usize,
     pub active_mask: u64,
     pub row_lanes: Option<RowLanes<'a>>,
+    pub through: Option<&'a GpuTensor>,
 }
 
 /// Which cache slot a layer attends, and whether it writes its own row.
@@ -615,6 +616,7 @@ impl<'a> ProgramBinding<'a> {
                         row_lanes: lanes.row_lanes,
                         // Sized for 64 rows at the lane capacity (`max_seq`).
                         flash_partials: Some(r.flash_partials),
+                        through: lanes.through,
                     },
                     None => KvRoute::Tier {
                         tier: kv.tier_inputs(),

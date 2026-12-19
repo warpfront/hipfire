@@ -9,7 +9,7 @@ use crate::forward;
 use crate::spec_impl::Deepseek4Bundle;
 use hipfire_config::LaneRowExact;
 use hipfire_runtime::lane_store::{
-    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneEpoch, LaneStateFamily, LaneStore,
+    LaneAlloc, LaneBackingPolicy, LaneEpoch, LaneStateFamily, LaneStore,
 };
 use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::Gpus;
@@ -244,14 +244,6 @@ impl LaneStateFamily for Deepseek4Bundle {
     /// DeepSeek V4 lanes run no speculative windows: staging with a drafter fails.
     fn runs_windows(&self) -> bool {
         false
-    }
-
-    fn fork_drafter(
-        &self,
-        _gpu: &mut Gpu,
-        _spec: &mut dyn Speculator,
-    ) -> Result<Box<dyn LaneDrafter>, String> {
-        Err("DeepSeek V4 engine lanes do not support speculation".into())
     }
 
     fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {

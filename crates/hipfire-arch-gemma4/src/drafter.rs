@@ -1019,6 +1019,426 @@ fn run_step(
     execute_steps(gpu, &ctx, &steps).map_err(|e| format!("gemma4-drafter: {e}"))
 }
 
+// ─── Draft rounds over engine lanes (K4) ────────────────────────────────────
+
+/// Buffers of a draft round over the engine lanes, for up to `rows` rows:
+/// row `r` drafts the window of one lane at that lane's query position.
+pub struct LaneDraftScratch {
+    rows: usize,
+    /// `[rows, 2·backbone_hidden]`: each row's embedding half ‖ hidden half.
+    concat: GpuTensor,
+    /// `[rows, backbone_hidden]`: a step's embedding rows, then its
+    /// post-projection rows, before they move into `concat`.
+    half: GpuTensor,
+    x: GpuTensor,
+    residual: GpuTensor,
+    tmp: GpuTensor,
+    /// FWHT and projection scratch of the widest projection input.
+    rot: GpuTensor,
+    q: GpuTensor,
+    attn_out: GpuTensor,
+    gate: GpuTensor,
+    up: GpuTensor,
+    act: GpuTensor,
+    mlp_out: GpuTensor,
+    normed: GpuTensor,
+    /// `[rows]` i32 each: input tokens, query positions, last key
+    /// positions and lanes.
+    token_ids: GpuTensor,
+    positions: GpuTensor,
+    through: GpuTensor,
+    row_lanes: GpuTensor,
+    /// `[rows, vocab]` and `[rows]`: the batched head's logits and argmax.
+    logits: GpuTensor,
+    top1: GpuTensor,
+    /// Rows of the staged round.
+    staged: usize,
+}
+
+impl LaneDraftScratch {
+    fn new(gpu: &mut Gpu, cfg: &Gemma4DrafterConfig, rows: usize) -> Result<Self, String> {
+        let bb = cfg.backbone_hidden;
+        let rot = cfg
+            .pre_proj_in()
+            .max(cfg.max_q_dim())
+            .max(cfg.hidden)
+            .max(cfg.hidden_dim);
+        let widths = [
+            2 * bb,
+            bb,
+            cfg.hidden,
+            cfg.hidden,
+            cfg.hidden,
+            rot,
+            cfg.max_q_dim(),
+            cfg.max_q_dim(),
+            cfg.hidden_dim,
+            cfg.hidden_dim,
+            cfg.hidden_dim,
+            cfg.hidden,
+            cfg.hidden,
+            1,
+            1,
+            1,
+            1,
+            cfg.vocab_size,
+            1,
+        ];
+        let mut owned = Vec::with_capacity(widths.len());
+        for width in widths {
+            match gpu.zeros(&[rows * width], DType::F32) {
+                Ok(t) => owned.push(t),
+                Err(e) => {
+                    for t in owned {
+                        let _ = gpu.free_tensor(t);
+                    }
+                    return Err(format!("gemma4-drafter: lane round scratch: {e:?}"));
+                }
+            }
+        }
+        let mut t = owned.into_iter();
+        let mut next = || t.next().expect("lane round scratch count");
+        Ok(Self {
+            rows,
+            concat: next(),
+            half: next(),
+            x: next(),
+            residual: next(),
+            tmp: next(),
+            rot: next(),
+            q: next(),
+            attn_out: next(),
+            gate: next(),
+            up: next(),
+            act: next(),
+            mlp_out: next(),
+            normed: next(),
+            token_ids: next(),
+            positions: next(),
+            through: next(),
+            row_lanes: next(),
+            logits: next(),
+            top1: next(),
+            staged: 0,
+        })
+    }
+
+    pub fn free_gpu(self, gpu: &mut Gpu) {
+        for t in [
+            self.concat,
+            self.half,
+            self.x,
+            self.residual,
+            self.tmp,
+            self.rot,
+            self.q,
+            self.attn_out,
+            self.gate,
+            self.up,
+            self.act,
+            self.mlp_out,
+            self.normed,
+            self.token_ids,
+            self.positions,
+            self.through,
+            self.row_lanes,
+            self.logits,
+            self.top1,
+        ] {
+            let _ = gpu.free_tensor(t);
+        }
+    }
+}
+
+/// One row of a lane draft round: the lane, its query position, whether
+/// the lane's cache holds the query row, and the first step's hidden.
+pub struct LaneDraftRow<'a> {
+    pub lane: usize,
+    pub position: usize,
+    pub row_cached: bool,
+    pub hidden: &'a GpuTensor,
+}
+
+fn upload_i32(
+    gpu: &mut Gpu,
+    dst: &GpuTensor,
+    values: impl Iterator<Item = usize>,
+) -> Result<(), String> {
+    let bytes: Vec<u8> = values.flat_map(|v| (v as i32).to_ne_bytes()).collect();
+    gpu.hip
+        .memcpy_htod(&dst.buf, &bytes)
+        .map_err(|e| format!("gemma4-drafter: lane round upload: {e:?}"))
+}
+
+/// Stage a draft round of `rows` in `scratch` (grown to fit): the rows'
+/// positions, last keys, lanes and first-step hidden halves.
+pub fn begin_lane_round(
+    gpu: &mut Gpu,
+    dcfg: &Gemma4DrafterConfig,
+    scratch: &mut Option<LaneDraftScratch>,
+    rows: &[LaneDraftRow<'_>],
+) -> Result<(), String> {
+    let b = rows.len();
+    if !(1..=64).contains(&b) {
+        return Err(format!(
+            "gemma4-drafter: a lane round takes 1..=64 rows, got {b}"
+        ));
+    }
+    if scratch.as_ref().is_none_or(|s| s.rows < b) {
+        if let Some(old) = scratch.take() {
+            old.free_gpu(gpu);
+        }
+        *scratch = Some(LaneDraftScratch::new(gpu, dcfg, b)?);
+    }
+    let s = scratch.as_mut().expect("lane round scratch");
+    let mut through = Vec::with_capacity(b);
+    for row in rows {
+        through.push(if row.row_cached {
+            row.position
+        } else {
+            row.position
+                .checked_sub(1)
+                .ok_or("gemma4-drafter: a round at position 0 has no context")?
+        });
+    }
+    upload_i32(gpu, &s.positions, rows.iter().map(|r| r.position))?;
+    upload_i32(gpu, &s.through, through.into_iter())?;
+    upload_i32(gpu, &s.row_lanes, rows.iter().map(|r| r.lane))?;
+    let bb = dcfg.backbone_hidden;
+    for (r, row) in rows.iter().enumerate() {
+        gpu.hip
+            .memcpy_dtod_at(
+                &s.concat.buf,
+                (r * 2 + 1) * bb * 4,
+                &row.hidden.buf,
+                0,
+                bb * 4,
+            )
+            .map_err(|e| format!("gemma4-drafter: stage lane hidden half: {e:?}"))?;
+    }
+    s.staged = b;
+    Ok(())
+}
+
+/// One draft step of the staged lane round: the same declared steps as
+/// [`draft_step`] over `rows` rows, each attending its lane of the arenas
+/// (`slots`: sliding, then full) through its last key, and one batched head
+/// for all rows. Returns each row's draft token.
+#[allow(clippy::too_many_arguments)]
+pub fn lane_draft_step(
+    gpu: &mut Gpu,
+    dw: &Gemma4DrafterWeights,
+    dcfg: &Gemma4DrafterConfig,
+    ds: &mut Gemma4DrafterScratch,
+    scratch: &LaneDraftScratch,
+    target_weights: &Gemma4Weights,
+    target_state: &Gemma4State,
+    target_cfg: &Gemma4Config,
+    slots: &hipfire_runtime::mesh_family::LaneSlots,
+    prev: &[u32],
+) -> Result<Vec<u32>, String> {
+    use crate::program::{
+        Geometry, LaneKv, LayerKv, LayerRefs, LayerScratch, ProgramBinding, Resident,
+    };
+    use hipfire_dispatch::families::gemv::WeightRef;
+    use hipfire_dispatch::pipeline::sandwich::{RowLanes, ScaleOp};
+    use hipfire_dispatch::pipeline::{execute_steps, EmbeddingOp, ProjectLadder, ProjectOp, Step};
+
+    let s = scratch;
+    let b = s.staged;
+    if prev.len() != b {
+        return Err(format!(
+            "gemma4-drafter: {} tokens for a lane round of {b} rows",
+            prev.len()
+        ));
+    }
+    let [kv_sliding, kv_full] = slots.arenas.as_slice() else {
+        return Err("gemma4-drafter: lane rounds need the sliding and full arenas".into());
+    };
+    let sliding_slot = target_cfg
+        .n_sliding_layers()
+        .checked_sub(1)
+        .ok_or("gemma4-drafter: target has no sliding layers to share KV from")?;
+    let full_slot = target_cfg
+        .n_full_layers()
+        .checked_sub(1)
+        .ok_or("gemma4-drafter: target has no full layers to share KV from")?;
+    let table = target_embedding_table(target_weights)
+        .ok_or("gemma4-drafter: target embedding format has no batched lookup")?;
+    upload_i32(gpu, &s.token_ids, prev.iter().map(|&t| t as usize))?;
+    let ctx = hipfire_dispatch::context::DispatchCtx::new(gpu);
+    let (bb, hidden, vocab) = (dcfg.backbone_hidden, dcfg.hidden, dcfg.vocab_size);
+    let half = s.half.sub_offset(0, b * bb);
+    let concat = s.concat.sub_offset(0, b * 2 * bb);
+    let x = s.x.sub_offset(0, b * hidden);
+    let normed = s.normed.sub_offset(0, b * hidden);
+    // Rows `[bb, 2·bb)` stride apart: one pitched copy moves `half` into a half of `concat`.
+    let into_concat = |gpu: &mut Gpu, offset: usize| {
+        gpu.memcpy_dtod_2d_at_ordered_async(
+            &concat.buf,
+            offset * 4,
+            2 * bb * 4,
+            &half.buf,
+            0,
+            bb * 4,
+            bb * 4,
+            b,
+        )
+        .map_err(|e| format!("gemma4-drafter: lane concat copy: {e:?}"))
+    };
+    let embed = [
+        Step::Embed(EmbeddingOp {
+            table: &table,
+            rotated: &s.rot,
+            token_ids: &s.token_ids,
+            output: &half,
+            rows: b,
+            dim: bb,
+        }),
+        // The target's ScaledWordEmbedding bakes ·√backbone into its forward.
+        Step::Scale(ScaleOp {
+            x: &half,
+            factor: (bb as f32).sqrt(),
+        }),
+    ];
+    execute_steps(gpu, &ctx, &embed).map_err(|e| format!("gemma4-drafter: {e}"))?;
+    into_concat(gpu, 0)?;
+
+    let row_lanes = RowLanes {
+        map: &s.row_lanes,
+        lanes: kv_sliding.max_seq / slots.lane_capacity,
+    };
+    let binding = ProgramBinding {
+        geo: Geometry::drafter(dcfg),
+        resident: Resident {
+            kv_sliding,
+            kv_full,
+            pos_buf: &ds.pos_buf,
+            attend_through: None,
+            v_norm_ones: &target_state.v_norm_ones,
+            flash_partials: &target_state.q8_flash_partials,
+            lanes: Some(LaneKv {
+                capacity: slots.lane_capacity,
+                active_mask: u64::MAX >> (64 - b),
+                row_lanes: Some(row_lanes),
+                through: Some(&s.through),
+            }),
+        },
+        rows: b,
+        position: 0,
+        positions: Some(&s.positions),
+        scratch: LayerScratch {
+            x: &s.x,
+            residual: &s.residual,
+            normed: &s.tmp,
+            attn_rot: &s.rot,
+            mlp_rot: &s.rot,
+            q: &s.q,
+            k: &s.q,
+            v: &s.q,
+            attn_out: &s.attn_out,
+            gate: &s.gate,
+            up: &s.up,
+            act: &s.act,
+            mlp_out: &s.mlp_out,
+            ple: None,
+            moe: None,
+        },
+    };
+    fn project<'x>(
+        weight: WeightRef<'x>,
+        input: &'x GpuTensor,
+        output: &'x GpuTensor,
+        rotation: &'x GpuTensor,
+        rows: usize,
+    ) -> Step<'x> {
+        Step::Project(ProjectOp {
+            weight,
+            input,
+            output,
+            rows,
+            rotation: Some(rotation),
+            ladder: ProjectLadder::Gemm,
+            residual: None,
+            grouped: None,
+        })
+    }
+    let mut steps = Vec::with_capacity(3 * dcfg.n_layers + 3);
+    steps.push(project(
+        dw.pre_projection.dispatch_ref(),
+        &concat,
+        &x,
+        &s.rot,
+        b,
+    ));
+    for (layer_idx, layer) in dw.layers.iter().enumerate() {
+        let layer_type = dcfg.layer_types[layer_idx];
+        let slot = match layer_type {
+            LayerType::Sliding => sliding_slot,
+            LayerType::Full => full_slot,
+        };
+        binding.layer(
+            layer_idx,
+            LayerRefs::drafter(layer, layer_type, dcfg.hidden_dim),
+            LayerKv {
+                slot,
+                writes: false,
+            },
+            &mut steps,
+        )?;
+    }
+    steps.push(Step::RmsnormAutomatic {
+        x: &x,
+        norm_weight: &dw.final_norm,
+        x_plain: &normed,
+        out: &normed,
+        awq_scale: None,
+        k: hidden,
+        eps: dcfg.norm_eps,
+        rotation: hipfire_dispatch::types::RotationPlan::None,
+        rows: b,
+    });
+    // The next step's hidden halves; pre_projection already consumed these.
+    steps.push(project(
+        dw.post_projection.dispatch_ref(),
+        &normed,
+        &half,
+        &s.rot,
+        b,
+    ));
+    execute_steps(gpu, &ctx, &steps).map_err(|e| format!("gemma4-drafter: {e}"))?;
+    drop(steps);
+    into_concat(gpu, bb)?;
+
+    if dw.lm_head.gpu_dtype != DType::Q8_0 {
+        // No batched head for this table: each row ranks it alone.
+        return (0..b)
+            .map(|r| {
+                ds.head
+                    .draft(gpu, &dw.lm_head.buf, &normed.sub_offset(r * hidden, hidden))
+                    .map_err(|e| format!("gemma4-drafter: draft head: {e}"))
+            })
+            .collect();
+    }
+    // One batched Q8 head reads the table once for all rows, as the target's
+    // lane verify head does.
+    let logits = s.logits.sub_offset(0, b * vocab);
+    crate::forward::q8_head_rows(gpu, &dw.lm_head, &normed, &logits, b, true)
+        .map_err(|e| format!("gemma4-drafter: lane head: {e}"))?;
+    let top1 = s.top1.sub_offset(0, b);
+    gpu.argmax_f32_batched(&logits, &top1, vocab, b)
+        .map_err(|e| format!("gemma4-drafter: lane head argmax: {e:?}"))?;
+    let bytes = gpu
+        .download_raw_bytes(&top1)
+        .map_err(|e| format!("gemma4-drafter: lane head download: {e:?}"))?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| i32::from_ne_bytes(w) as u32)
+        .collect())
+}
+
 /// Oracle outputs of one validation step: the draft, its full logits, the
 /// final normed hidden and the post-projected hidden half.
 pub struct DrafterStepOut {

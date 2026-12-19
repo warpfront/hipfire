@@ -2992,7 +2992,7 @@ pub fn gemma4_commit_terminal<W: Write>(
 }
 
 /// Gemma 4 EAGLE spec decode on the generic `generate_spec` core: the
-/// `MtpSpeculator<Gemma4Drafter>` in `m.speculator`, the bundle as
+/// `MtpSpeculator<EagleDrafter>` in `m.speculator`, the bundle as
 /// `SpecTarget` and `GemmaSpecEmit`. `reused` prompt tokens come from the
 /// session plan; tool-free only. The request's sampler (temperature,
 /// top-p/k, min-p, penalties, seed) and logprobs reach the drafter through
