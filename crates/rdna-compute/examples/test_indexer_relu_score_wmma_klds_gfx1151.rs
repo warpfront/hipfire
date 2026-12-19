@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Raw-bit parity and production-shape microbench for sharing the DeepSeek4
-//! indexer WMMA K tile across the four warps in each gfx1151 block.
+//! Check RDNA3 DeepSeek4 WMMA scores and top-k against the CPU.
+//! On gfx1151 also compare the portable and cooperative K kernels.
 
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -97,7 +97,13 @@ fn time_arm(
     case: &Case,
     candidate: bool,
 ) -> f64 {
-    let iterations = if case.n_stride <= 8192 { 3 } else { 2 };
+    let iterations = if case.batch == 4 {
+        500
+    } else if case.n_stride <= 8192 {
+        3
+    } else {
+        2
+    };
     launch(gpu, q, k, weights, n_valid, scores, case, candidate);
     gpu.hip.device_synchronize().expect("sync warmup");
     let start = std::time::Instant::now();
@@ -120,15 +126,124 @@ fn first_raw_diff(reference: &[f32], candidate: &[f32]) -> Option<(usize, u32, u
         })
 }
 
+fn check_scores(gpu: &mut Gpu) {
+    const K: usize = 512;
+    let case = Case {
+        name: "ranked",
+        batch: 4,
+        n_iter: 1024,
+        n_stride: 1041,
+    };
+    // Integer Q and K survive F16 conversion. Wider weights separate the top 512.
+    let mut seed = 42u32;
+    let mut inputs = |len, bits: u32| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> (32 - bits)) as f32 - (1u32 << (bits - 1)) as f32
+            })
+            .collect::<Vec<_>>()
+    };
+    let q = inputs(case.batch * H * D, 4);
+    let keys = inputs(case.n_stride * D, 4);
+    let weights = inputs(case.batch * H, 12);
+    let counts = n_per_batch(&case);
+    let mut expected = vec![-1e30f32; case.batch * case.n_stride];
+    let mut ranks = Vec::new();
+    for (b, row) in expected.chunks_mut(case.n_stride).enumerate() {
+        for (n, score) in row.iter_mut().take(counts[b] as usize).enumerate() {
+            *score = (b * H..(b + 1) * H)
+                .map(|h| {
+                    let dot: f32 = (0..D).map(|d| q[h * D + d] * keys[n * D + d]).sum();
+                    dot.max(0.0) * weights[h]
+                })
+                .sum();
+        }
+        let mut ids: Vec<_> = (0..counts[b]).collect();
+        ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+        // WMMA can round even integer products. No accepted error can change a rank.
+        for pair in ids[..=K].windows(2) {
+            assert!(row[pair[0] as usize] - row[pair[1] as usize] > 4.0);
+        }
+        ranks.extend_from_slice(&ids[..K]);
+    }
+    let q = gpu.upload_f32(&q, &[case.batch, H, D]).unwrap();
+    let keys = gpu.upload_f32(&keys, &[case.n_stride, D]).unwrap();
+    let weights = gpu.upload_f32(&weights, &[case.batch, H]).unwrap();
+    let valid = upload_i32(gpu, &counts);
+    let mut failed = false;
+    for klds in [false, true] {
+        if klds && !gpu.arch_caps.is_gfx1151() {
+            continue;
+        }
+        let scores = gpu
+            .upload_f32(
+                &vec![f32::NAN; expected.len()],
+                &[case.batch, case.n_stride],
+            )
+            .unwrap();
+        let out = upload_i32(gpu, &vec![-1; ranks.len()]);
+        launch(gpu, &q, &keys, &weights, &valid, &scores, &case, klds);
+        let stride = case.n_stride as i32;
+        let batch = case.batch as i32;
+        if klds {
+            gpu.indexer_top_k_batched_bounded_gfx1151(
+                &scores,
+                &out,
+                1,
+                stride,
+                case.n_iter as i32,
+                K as i32,
+                K as i32,
+                batch,
+            )
+            .unwrap();
+        } else {
+            gpu.indexer_top_k_batched_buf(&scores, &out, &valid, 1, stride, K as i32, batch)
+                .unwrap();
+        }
+        gpu.hip.device_synchronize().unwrap();
+        let actual = gpu.download_f32(&scores).unwrap();
+        let mut bytes = vec![0; ranks.len() * 4];
+        gpu.hip.memcpy_dtoh(&mut bytes, &out.buf).unwrap();
+        let wrong_scores = actual
+            .iter()
+            .zip(&expected)
+            .filter(|&(&a, &b)| !a.is_finite() || (a - b).abs() > 2.0)
+            .count();
+        let wrong_ranks = bytes
+            .chunks_exact(4)
+            .zip(&ranks)
+            .filter(|(a, b)| *a != b.to_ne_bytes())
+            .count();
+        let peak = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "CPU klds={klds} peak={peak} wrong_scores={wrong_scores} wrong_ranks={wrong_ranks}"
+        );
+        failed |= wrong_scores != 0 || wrong_ranks != 0;
+    }
+    assert!(!failed);
+}
+
 fn main() {
     let mut gpu = Gpu::init().expect("GPU init");
-    assert_eq!(
-        gpu.arch, "gfx1151",
-        "refuse: this candidate probe is gfx1151-only"
-    );
+    assert!(gpu.arch_caps.has_wmma_w32(), "requires RDNA3 WMMA");
+    if !gpu.arch_caps.is_gfx1151() {
+        return check_scores(&mut gpu);
+    }
     eprintln!("detected_arch={} arch_gate=PASS", gpu.arch);
 
     let cases = [
+        Case {
+            name: "verify_live1024_b4",
+            batch: 4,
+            n_iter: 1024,
+            n_stride: 2048,
+        },
         Case {
             name: "capacity2048_live512_b1024",
             batch: 1024,
@@ -222,6 +337,7 @@ fn main() {
         }
     }
 
+    check_scores(&mut gpu);
     if failed {
         eprintln!("OVERALL=FAIL");
         std::process::exit(1);
