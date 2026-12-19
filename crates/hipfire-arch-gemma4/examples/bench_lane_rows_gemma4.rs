@@ -6,7 +6,8 @@
 //! rows vs the one-row decode (eager and captured graph), for HIPF-545; the
 //! shared verify of whole `--draft + 1`-row lane blocks with the all-row head
 //! (HIPF-700; it runs the lane program even at 1 lane: lane KV views, and
-//! one-row MoE up to 4 rows); with `--drafter`, `--draft` draft steps, the
+//! one-row MoE up to 4 rows); with `--drafter`, `--draft` draft steps, one
+//! draft round over each `--rows` count of lanes (HIPF-1004 K4), the
 //! `--draft + 1`-row `forward_batch` (last-row head only), and the Q8 lm_head
 //! alone. The singleton window's verify (`forward_batch_spec`, crate-private)
 //! is not timed; it is about the `forward_batch` line plus the batched head
@@ -21,7 +22,8 @@
 
 use hipfire_arch_gemma4::config::Gemma4Config;
 use hipfire_arch_gemma4::drafter::{
-    draft_step, Gemma4DrafterConfig, Gemma4DrafterScratch, Gemma4DrafterWeights,
+    begin_lane_round, draft_step, lane_draft_step, Gemma4DrafterConfig, Gemma4DrafterScratch,
+    Gemma4DrafterWeights, LaneDraftRow,
 };
 use hipfire_arch_gemma4::forward::{
     decode_step_device, decode_step_with_graph_device, forward_lane_rows, LaneRows,
@@ -30,7 +32,7 @@ use hipfire_arch_gemma4::forward_batch;
 use hipfire_arch_gemma4::gemma4::{Gemma4State, Gemma4Weights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::KvCache;
-use hipfire_runtime::mesh_family::EpochHead;
+use hipfire_runtime::mesh_family::{EpochHead, LaneSlots};
 use rdna_compute::DType;
 use std::time::Instant;
 
@@ -238,6 +240,38 @@ fn main() {
         "singleton window: {draft} draft steps {drafts:.2} ms; {}-row forward_batch (last-row head) {verify:.2} ms",
         block.len()
     );
+    // One draft round over `n` lanes (K4, HIPF-1004): each step reads the
+    // head's weights once for all lanes.
+    let slots = LaneSlots {
+        arenas: vec![sliding, full],
+        lane_capacity: max_seq,
+    };
+    let mut lane_scratch = None;
+    for &n in &rows {
+        let lane_rows: Vec<LaneDraftRow<'_>> = (0..n)
+            .map(|r| LaneDraftRow {
+                lane: r,
+                position: pos + 37 * r,
+                row_cached: false,
+                hidden: &hidden,
+            })
+            .collect();
+        let ms = time(&mut gpu, &mut |gpu| {
+            begin_lane_round(gpu, &dcfg, &mut lane_scratch, &lane_rows).unwrap();
+            let mut prev = vec![token; n];
+            for _ in 0..draft {
+                let s = lane_scratch.as_ref().unwrap();
+                prev = lane_draft_step(
+                    gpu, &dw, &dcfg, &mut ds, s, &weights, &state, &cfg, &slots, &prev,
+                )
+                .unwrap();
+            }
+        });
+        println!(
+            "lane draft round {n} lanes x {draft} steps: {ms:.2} ms (per-lane rounds {:.2} ms)",
+            drafts * n as f64
+        );
+    }
     if weights.lm_head.gpu_dtype != DType::Q8_0 {
         return;
     }

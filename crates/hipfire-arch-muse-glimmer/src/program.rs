@@ -182,6 +182,7 @@ pub(crate) fn layer_steps<'a>(
             active_mask: l.active_mask,
             row_lanes: None,
             flash_partials: None,
+            through: None,
         },
         None => KvRoute::WindowedQ8 {
             tiled: io.tiled,

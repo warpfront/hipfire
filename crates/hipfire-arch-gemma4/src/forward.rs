@@ -1182,6 +1182,7 @@ fn forward_rows(
                         map,
                         lanes: arena_lanes,
                     }),
+                    through: None,
                 }),
                 ..eager_resident(state)
             },
@@ -1300,34 +1301,15 @@ fn forward_rows(
                 // per-element map (tanh-scaled), so argmax(softcap(z)) ==
                 // argmax(z). The host rows of (3) take it.
                 let logits_b = bufs.alloc(b * vocab, "spec_logits_b")?;
-                // Not `_chunked` (gfx12 WMMA, whose drift accumulates in KV):
-                // `_f32_chunked` keeps decode's arithmetic, a few-row decode
-                // GEMV on gfx1151, else the scalar kernel split at its 64-row
-                // cap, so a block wider than 64 rows cannot assert (#732).
-                // On gfx1151 a lane verify block wider than the few-row route
-                // runs in chunks of it: halo 26B-A4B 8 rows 4.8 ms, 12 rows
-                // 57.8 ms in one call (HIPF-700). Other arches take
-                // `gemm_q8_0_batched` at any row count, which reads the head
-                // once, and other blocks keep one call.
-                let chunk = match lanes {
-                    Some(_) if gpu.arch_caps.is_gfx1151() => {
-                        rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS
-                    }
-                    _ => b,
-                };
-                for start in (0..b).step_by(chunk) {
-                    let n = chunk.min(b - start);
-                    let (k, m) = (weights.lm_head.k, weights.lm_head.m);
-                    gpu.gemm_q8_0_batched_f32_chunked(
-                        &weights.lm_head.buf,
-                        &normed_hidden.sub_offset(start * k, n * k),
-                        &logits_b.sub_offset(start * m, n * m),
-                        m,
-                        k,
-                        n,
-                    )
-                    .map_err(|e| format!("gemma4 forward_batch_spec batched lm_head: {e:?}"))?;
-                }
+                q8_head_rows(
+                    gpu,
+                    &weights.lm_head,
+                    normed_hidden,
+                    &logits_b,
+                    b,
+                    lanes.is_some(),
+                )
+                .map_err(|e| format!("gemma4 forward_batch_spec batched lm_head: {e}"))?;
                 if let Some(out) = per_pos_argmax_out {
                     out.clear();
                     out.reserve(b);
@@ -1416,6 +1398,45 @@ fn forward_rows(
     if cfg.final_logit_softcapping > 0.0 {
         gpu.logit_softcap_f32(&state.logits, cfg.vocab_size, cfg.final_logit_softcapping)
             .map_err(|e| format!("gemma4 forward_batch logit softcap: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// `rows` rows of `x` (`[rows, k]`) through the Q8 head `head` into `logits`
+/// (`[rows, m]`): one batched call reads the head once for its rows.
+///
+/// Not `_chunked` (gfx12 WMMA, whose drift accumulates in KV):
+/// `_f32_chunked` keeps decode's arithmetic, a few-row decode GEMV on
+/// gfx1151, else the scalar kernel split at its 64-row cap, so a block wider
+/// than 64 rows cannot assert (#732). On gfx1151 `lanes` rows wider than the
+/// few-row route run in chunks of it: halo 26B-A4B 8 rows 4.8 ms, 12 rows
+/// 57.8 ms in one call (HIPF-700). Other arches take `gemm_q8_0_batched` at
+/// any row count, which reads the head once, and other blocks keep one call.
+pub(crate) fn q8_head_rows(
+    gpu: &mut Gpu,
+    head: &WeightTensor,
+    x: &GpuTensor,
+    logits: &GpuTensor,
+    rows: usize,
+    lanes: bool,
+) -> Result<(), String> {
+    let chunk = if lanes && gpu.arch_caps.is_gfx1151() {
+        rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS
+    } else {
+        rows
+    };
+    let (k, m) = (head.k, head.m);
+    for start in (0..rows).step_by(chunk) {
+        let n = chunk.min(rows - start);
+        gpu.gemm_q8_0_batched_f32_chunked(
+            &head.buf,
+            &x.sub_offset(start * k, n * k),
+            &logits.sub_offset(start * m, n * m),
+            m,
+            k,
+            n,
+        )
+        .map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
 }

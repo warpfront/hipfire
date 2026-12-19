@@ -1046,6 +1046,10 @@ pub enum KvRoute<'a> {
         active_mask: u64,
         row_lanes: Option<RowLanes<'a>>,
         flash_partials: Option<&'a GpuTensor>,
+        /// `[rows]` i32 last key position of each query-only row (a draft
+        /// head at a pending token whose own row is not cached); RoPE keeps
+        /// `positions`. `None` attends through `positions`.
+        through: Option<&'a GpuTensor>,
     },
 }
 
@@ -1352,6 +1356,7 @@ impl SandwichAttentionOp<'_> {
                 lane_capacity,
                 active_mask,
                 row_lanes,
+                through,
                 ..
             } => {
                 if !s.batched() || rows > 64 {
@@ -1361,6 +1366,14 @@ impl SandwichAttentionOp<'_> {
                 }
                 if let Some(m) = row_lanes {
                     need(m.map, rows, L, "row lanes")?;
+                }
+                if let Some(through) = through {
+                    if self.kv_proj.is_some() {
+                        return Err(invalid(format!(
+                            "{L}: attending through a row needs query-only rows"
+                        )));
+                    }
+                    need(through, rows, L, "through positions")?;
                 }
                 let lanes = row_lanes.map_or(rows, |m| m.lanes);
                 if *lane_capacity == 0 || lanes * lane_capacity > kv.physical_cap {
@@ -1615,12 +1628,14 @@ impl SandwichAttentionOp<'_> {
                 active_mask,
                 row_lanes,
                 flash_partials,
+                through,
             } => self.attend_lanes(
                 gpu,
                 *lane_capacity,
                 *active_mask,
                 row_lanes.map(|m| m.map),
                 *flash_partials,
+                *through,
             ),
         }
     }
@@ -1951,10 +1966,10 @@ impl SandwichAttentionOp<'_> {
     }
 
     /// [`KvRoute::Lanes`]: masked per-lane K/V writes (a query-only sublayer
-    /// writes none), then per-lane causal attention, windowed on sliding
-    /// layers: the split-K lane pair where admitted without `row_lane`, else
-    /// the per-head kernel (with `row_lane`, row `r` belongs to lane
-    /// `row_lane[r]`).
+    /// writes none), then per-lane causal attention through `positions` (or
+    /// `through`), windowed on sliding layers: the split-K lane pair where
+    /// admitted without `row_lane`, else the per-head kernel (with
+    /// `row_lane`, row `r` belongs to lane `row_lane[r]`).
     fn attend_lanes(
         &self,
         gpu: &mut Gpu,
@@ -1962,6 +1977,7 @@ impl SandwichAttentionOp<'_> {
         active_mask: u64,
         row_lane: Option<&GpuTensor>,
         flash_partials: Option<&GpuTensor>,
+        through: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
         let kv = &self.kv;
         let (n_heads, n_kv, hd, rows) = (
@@ -1986,6 +2002,7 @@ impl SandwichAttentionOp<'_> {
             )
             .map_err(hip)?;
         }
+        let last_keys = through.unwrap_or(positions);
         // The split-K pair indexes q, output, partials and positions by lane
         // (grid z), so it needs batch row `r` to be lane `r` (`row_lane.is_none()`).
         if let Some(partials) = split_k_lanes_partials(
@@ -1999,7 +2016,7 @@ impl SandwichAttentionOp<'_> {
                     kv.k_cache,
                     kv.v_cache,
                     self.attn_out,
-                    positions,
+                    last_keys,
                     n_heads,
                     n_kv,
                     hd,
@@ -2016,7 +2033,7 @@ impl SandwichAttentionOp<'_> {
             kv.k_cache,
             kv.v_cache,
             self.attn_out,
-            positions,
+            last_keys,
             n_heads,
             n_kv,
             hd,
@@ -3627,6 +3644,7 @@ mod validation_tests {
             active_mask,
             row_lanes: None,
             flash_partials: None,
+            through: None,
         };
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b1011)).is_ok());
         // Gemma 4 runs its rows on the Wide ladder.
@@ -3644,6 +3662,24 @@ mod validation_tests {
             check_kv(RowsRoute::Decode, STEPS, 0, 1, lanes(CAP, 1)),
             "lanes need 1..=64 batched rows",
         );
+        // The helper's sublayer writes K/V: a row it writes is cached.
+        let through = tensor(4);
+        refused(
+            check_kv(
+                RowsRoute::Prefill,
+                STEPS,
+                0,
+                4,
+                KvRoute::Lanes {
+                    lane_capacity: CAP / 4,
+                    active_mask: 0b1111,
+                    row_lanes: None,
+                    flash_partials: None,
+                    through: Some(&through),
+                },
+            ),
+            "attending through a row needs query-only rows",
+        );
     }
 
     #[test]
@@ -3654,6 +3690,7 @@ mod validation_tests {
             active_mask: 0b1111,
             row_lanes: Some(RowLanes { map, lanes }),
             flash_partials: None,
+            through: None,
         };
         // Four rows of two lanes fit lanes twice as long as four lanes.
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &map)).is_ok());

@@ -15407,13 +15407,11 @@ impl Carrier for Gemma4Carrier {
         if let Some(dp) = ctx.gemma4_drafter_path {
             let draft_len = crate::gemma4_eagle_spec_len(Some(ctx.gemma4_draft_len as u64))
                 .map_err(|e| format!("gemma4 drafter spec_len: {e}"))?;
-            match hipfire_arch_gemma4::Gemma4Drafter::load(dp, draft_len, &bundle, ctx.gpu) {
-                Ok(drafter) => {
+            match hipfire_arch_gemma4::load_eagle(dp, draft_len, &bundle, ctx.gpu) {
+                Ok((drafter, config)) => {
                     eprintln!(
                         "  gemma4 EAGLE drafter loaded: {} (layers={}, hidden={}, draft_len={draft_len})",
-                        dp,
-                        drafter.config().n_layers,
-                        drafter.config().hidden,
+                        dp, config.n_layers, config.hidden,
                     );
                     speculator = Some(Box::new(hipfire_runtime::spec::MtpSpeculator::new(drafter))
                         as Box<dyn hipfire_runtime::spec::Speculator>);

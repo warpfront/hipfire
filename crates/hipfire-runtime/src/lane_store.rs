@@ -129,12 +129,12 @@ pub trait LaneStateFamily: LaneEpoch {
     fn runs_windows(&self) -> bool {
         true
     }
-    /// Fork the model-specific drafter. Token-only drafters need no family hook.
-    fn fork_drafter(
-        &self,
-        gpu: &mut Gpu,
-        spec: &mut dyn Speculator,
-    ) -> Result<Box<dyn LaneDrafter>>;
+    /// The resident target, for one draft round over the caches of every
+    /// window lane ([`crate::spec_eagle::draft_lanes`]). `None` drafts each
+    /// lane in turn on its swapped-in caches.
+    fn window_target(&mut self) -> Option<&mut dyn crate::spec::SpecTarget> {
+        None
+    }
     /// Exchange the resident and lane caches. A second swap restores the resident.
     fn swap_window_lane(
         &mut self,

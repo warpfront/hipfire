@@ -6,7 +6,7 @@
 //!
 //! The loader retains `LoadedModel` assembly, `SourceMeta`/`resolve_source_meta`,
 //! chat-template and tokenizer handling, the session cache attach and the
-//! EAGLE speculator (`crate::mtp::Gemma4Drafter`). This module owns the GPU bundle
+//! EAGLE speculator (`crate::mtp::load_eagle`). This module owns the GPU bundle
 //! construction: config admission, weights, state and both KV caches, for
 //! every Gemma 4 variant (dense, E-series, MoE).
 

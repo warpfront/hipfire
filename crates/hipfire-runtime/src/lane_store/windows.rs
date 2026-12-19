@@ -7,6 +7,7 @@ use crate::mesh_family::{EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows
 use crate::multi_gpu::executor::Result;
 use crate::multi_gpu::Gpus;
 use crate::spec::{accept_greedy_prefix, SpecTarget, Speculator};
+use crate::spec_eagle::{draft_lanes, EagleDrafter, EagleLane};
 use hipfire_config::LaneRowExact;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -51,6 +52,11 @@ pub trait LaneDrafter: Send {
         hidden: Option<&GpuTensor>,
     ) -> Result<()>;
     fn free(self: Box<Self>, _gpu: &mut Gpu) {}
+    /// The EAGLE drafter behind this lane, for one draft round over all
+    /// lanes ([`draft_lanes`]).
+    fn eagle(&self) -> Option<&EagleDrafter> {
+        None
+    }
 }
 
 /// HIPF-700: two four-row windows cost 71.7 ms together vs 92.5 ms apart.
@@ -87,8 +93,11 @@ impl WindowPool {
             {
                 Box::new(ngram)
             } else {
-                match family.fork_drafter(gpu, spec) {
-                    Ok(fork) => fork,
+                let eagle = crate::spec_eagle::eagle(spec)
+                    .map_err(|_| "window lanes require EAGLE or n-gram".to_string())
+                    .and_then(|eagle| eagle.fork(gpu));
+                match eagle {
+                    Ok(fork) => Box::new(fork),
                     Err(error) => {
                         pool.free(gpu);
                         return Err(error);
@@ -182,28 +191,39 @@ impl LaneStore {
         let mut positions = Vec::with_capacity(capacity);
         let mut slots = Vec::with_capacity(capacity);
         let mut target_eos = None;
+        let mut drafted = None;
+        if shared {
+            if let Some((blocks, eos)) = self.draft_all(family, gpu, pool, &blocks)? {
+                target_eos = Some(eos);
+                drafted = Some(blocks.into_iter());
+            }
+        }
         for (lane, size) in &mut blocks {
             let index = *lane;
             let state = self.lanes[index];
-            let drafter = &mut pool.drafters[index];
-            let target = family.swap_window_lane(index, state.position);
-            if shared
-                && target_eos.is_none()
-                && matches!(drafter.capture(), WindowCapture::Hidden { .. })
-            {
-                target_eos = Some(target.eos_token());
-            }
-            if !shared {
-                let result = drafter.singleton(gpu, target, state.position, state.seed, *size);
+            let block = if let Some(drafted) = drafted.as_mut() {
+                drafted.next().ok_or("missing lane draft")?
+            } else {
+                let drafter = &mut pool.drafters[index];
+                let target = family.swap_window_lane(index, state.position);
+                if shared
+                    && target_eos.is_none()
+                    && matches!(drafter.capture(), WindowCapture::Hidden { .. })
+                {
+                    target_eos = Some(target.eos_token());
+                }
+                if !shared {
+                    let result = drafter.singleton(gpu, target, state.position, state.seed, *size);
+                    family.swap_window_lane(index, resident);
+                    let window = result?;
+                    self.commit(index, &window.committed)?;
+                    windows.push(window);
+                    continue;
+                }
+                let result = drafter.draft(gpu, target, state.position, state.seed, *size);
                 family.swap_window_lane(index, resident);
-                let window = result?;
-                self.commit(index, &window.committed)?;
-                windows.push(window);
-                continue;
-            }
-            let result = drafter.draft(gpu, target, state.position, state.seed, *size);
-            family.swap_window_lane(index, resident);
-            let block = result?;
+                result?
+            };
             if block.first() != Some(&state.seed) || block.len() > *size + 1 {
                 return Err("invalid lane verify block".into());
             }
@@ -279,6 +299,38 @@ impl LaneStore {
             start = end;
         }
         Ok(windows)
+    }
+
+    /// One draft round of every lane's block, when all lanes run EAGLE forks
+    /// and the family binds the round over its lanes (K4). Returns the
+    /// blocks in `blocks` order and the target's EOS. `None` drafts each
+    /// lane in turn on its swapped-in caches.
+    fn draft_all(
+        &self,
+        family: &mut impl LaneStateFamily,
+        gpu: &mut Gpu,
+        pool: &WindowPool,
+        blocks: &[(usize, usize)],
+    ) -> Result<Option<(Vec<Vec<u32>>, u32)>> {
+        let mut lanes = Vec::with_capacity(blocks.len());
+        for &(lane, k) in blocks {
+            let Some(drafter) = pool.drafters[lane].eagle() else {
+                return Ok(None);
+            };
+            let state = self.lanes[lane];
+            lanes.push(EagleLane {
+                drafter,
+                lane,
+                position: state.position,
+                seed: state.seed,
+                k,
+            });
+        }
+        let Some(target) = family.window_target() else {
+            return Ok(None);
+        };
+        let eos = target.eos_token();
+        Ok(Some((draft_lanes(gpu, target, self.slots(), &lanes)?, eos)))
     }
 
     fn accept_block(
