@@ -17,6 +17,23 @@ use rdna_compute::attention::GFX12_QUERY16_MAX_CTX;
 use rdna_compute::fa_prefill_pm::FaPrefillKvCodec;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+/// Row addressing of a multi-sequence attention: lane epochs and verify
+/// blocks (HIPF-941). Row `r` writes and attends slot `row_slot[r]` at its own
+/// position `positions[r]`; several rows of one slot form a verify block.
+#[derive(Clone, Copy)]
+pub struct AttnSlots<'a> {
+    /// `[n_slots]` `rdna_compute::kv_slots::KvSlotDesc`. A slot's K and V rows
+    /// start `legacy_k_base` / `legacy_v_base` bytes into `k_cache` / `v_cache`.
+    /// The bf16 and fp8 writers write V at `legacy_k_base`, so descriptors of
+    /// those tiers keep the two bases equal. Descriptor contents and row-slot
+    /// indices are producer invariants; host preflight checks their byte extents
+    /// without reading device memory.
+    pub slot_descs: &'a GpuTensor,
+    /// `[batch_size]` i32 slot index of each row. Each value must name a
+    /// descriptor supplied by the producer.
+    pub row_slot: &'a GpuTensor,
+}
+
 pub struct AttnParams<'a> {
     pub q: &'a GpuTensor,
     pub k: &'a GpuTensor,
@@ -75,6 +92,12 @@ pub struct AttnParams<'a> {
     /// non-Qwen constructors supply None.
     pub output_awq_scale: Option<&'a GpuTensor>,
     pub output: &'a GpuTensor,
+    /// `Some`: the rows address independent sequences through slot
+    /// descriptors ([`AttnSlots`]) on the descriptor-aware batched kernels of
+    /// the plan's tier, for any row count. It needs `positions`,
+    /// `flash_partials` and `max_ctx_len` >= every `positions[r] + 1`.
+    /// `None`: one sequence in `k_cache` / `v_cache`.
+    pub slots: Option<AttnSlots<'a>>,
 }
 
 impl<'a> AttnParams<'a> {
@@ -95,6 +118,85 @@ impl<'a> AttnParams<'a> {
         };
         AttnParams { pos_buf, ..*self }
     }
+}
+
+fn validate_attention_geometry(io: &AttnParams<'_>) -> Result<(), DispatchError> {
+    if io.batch_size == 0
+        || io.n_heads == 0
+        || io.n_kv_heads == 0
+        || !io.n_heads.is_multiple_of(io.n_kv_heads)
+    {
+        return Err(DispatchError::Hip(format!(
+            "attention geometry batch={} heads={} kv_heads={}",
+            io.batch_size, io.n_heads, io.n_kv_heads
+        )));
+    }
+    if io.head_dim == 0 || io.head_dim > 512 || !io.head_dim.is_multiple_of(32) {
+        return Err(DispatchError::Hip(format!(
+            "attention head_dim {} must be a positive multiple of 32 no greater than 512",
+            io.head_dim
+        )));
+    }
+    if io.physical_cap == 0 {
+        return Err(DispatchError::Hip("attention physical_cap is zero".into()));
+    }
+    Ok(())
+}
+
+fn need_buffer_bytes(t: &GpuTensor, bytes: usize, what: &str) -> Result<(), DispatchError> {
+    if t.buf.size() < bytes {
+        return Err(DispatchError::Hip(format!(
+            "{what} buffer holds {} bytes, needs {bytes}",
+            t.buf.size()
+        )));
+    }
+    Ok(())
+}
+
+impl AttnSlots<'_> {
+    pub(crate) fn validate_indices(
+        &self,
+        positions: &GpuTensor,
+        rows: usize,
+    ) -> Result<(), DispatchError> {
+        let bytes = rows
+            .checked_mul(4)
+            .ok_or_else(|| DispatchError::Hip("slot index byte extent overflows".into()))?;
+        need_buffer_bytes(positions, bytes, "slot positions")?;
+        need_buffer_bytes(self.row_slot, bytes, "row slots")?;
+        need_buffer_bytes(
+            self.slot_descs,
+            std::mem::size_of::<rdna_compute::kv_slots::KvSlotDesc>(),
+            "slot descriptors",
+        )
+    }
+}
+
+pub(crate) fn validate_slot_flash_partials(
+    partials: &GpuTensor,
+    n_heads: usize,
+    head_dim: usize,
+    max_ctx_len: usize,
+    tile_size: usize,
+    op: &str,
+) -> Result<(), DispatchError> {
+    // The launcher chunks by numel() floats but always launches at least one row.
+    let row = n_heads
+        .checked_mul(max_ctx_len.div_ceil(tile_size))
+        .and_then(|n| n.checked_mul(head_dim.checked_add(2)?))
+        .ok_or_else(|| DispatchError::Hip(format!("{op}: slot partial extent overflows")))?;
+    let elems = partials
+        .shape
+        .iter()
+        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .ok_or_else(|| DispatchError::Hip(format!("{op}: partial element count overflows")))?;
+    if elems < row || elems > partials.buf.size() / 4 {
+        return Err(DispatchError::Hip(format!(
+            "{op}: slot partials need {row} floats, got {elems} in {} bytes",
+            partials.buf.size()
+        )));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -384,6 +486,10 @@ impl AttentionFamily {
             is_tree: io.tree_bias.is_some(),
         };
         self.resolve(plan.write_key, ctx, Some(&shape))?; // arch-gate check
+        if let Some(slots) = io.slots {
+            self.resolve(plan.attend_key, ctx, Some(&shape))?;
+            return slot_attend(gpu, plan, io, slots, true);
+        }
         if io.q.dtype == DType::Raw
             && !((plan.attend_key == KernelKey::AttnFp8E4m3KvBatchedMasked
                 && gpu.arch == "gfx1201"
@@ -437,6 +543,11 @@ impl AttentionFamily {
             is_tree: io.tree_bias.is_some(),
         };
         let attend_var = self.resolve(plan.attend_key, ctx, Some(&shape))?;
+        if let Some(slots) = io.slots {
+            return slot_attend(gpu, plan, io, slots, false).map_err(|error| {
+                DispatchError::Hip(format!("slot attention {:?}: {error}", plan.attend_key))
+            });
+        }
         dispatch_attend(ctx, gpu, plan.attend_key, attend_var.tile, plan, io).map_err(|error| {
             DispatchError::Hip(format!("attention {:?}: {error}", plan.attend_key))
         })
@@ -677,6 +788,283 @@ fn dispatch_full_attention(
             quant: "",
         }),
     }
+}
+
+// ── Slot addressing (HIPF-941) ─────────────────────────
+
+/// KV tier of a slot launch: the tiers with descriptor-aware batched write
+/// and attend kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotTier {
+    Q8,
+    Fp8,
+    Bf16,
+    Fwht2,
+    Fwht3,
+    Fwht4,
+}
+
+impl SlotTier {
+    fn of(attend_key: KernelKey) -> Option<Self> {
+        use KernelKey::*;
+        Some(match attend_key {
+            AttnFlashQ8_0
+            | AttnQ8_0Kv
+            | AttnFlashQ8_0Windowed
+            | AttnQ8_0KvBatchedMasked
+            | AttnQ8_0KvBatchedMaskedWindowed => Self::Q8,
+            AttnFlashFp8E4m3 | AttnFp8E4m3Kv | AttnFp8E4m3KvBatchedMasked => Self::Fp8,
+            AttnFlashBf16
+            | AttnBf16Kv
+            | AttnFlashBf16Windowed
+            | AttnBf16KvBatchedMasked
+            | AttnBf16KvBatchedMaskedWindowed => Self::Bf16,
+            AttnFlashAsym2Fwht | AttnFlashAsym2FwhtBatched => Self::Fwht2,
+            AttnFlashAsym3Fwht | AttnFlashAsym3FwhtBatchedMasked => Self::Fwht3,
+            AttnFlashAsym4Fwht | AttnFlashAsym4FwhtBatchedMasked => Self::Fwht4,
+            _ => return None,
+        })
+    }
+}
+
+/// The tier and the row positions of a slot launch. Refuses what the slot
+/// kernels cannot express instead of a silent wrong attention.
+fn slot_route<'a>(
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams<'a>,
+) -> Result<(SlotTier, &'a GpuTensor), DispatchError> {
+    let refuse = |why: &str| DispatchError::Hip(why.into());
+    validate_attention_geometry(io)?;
+    if plan.batch_size != io.batch_size {
+        return Err(refuse("slot plan and parameters have different row counts"));
+    }
+    let tier = SlotTier::of(plan.attend_key)
+        .ok_or_else(|| refuse("this KV tier has no descriptor-aware kernels"))?;
+    if io.tree_bias.is_some() {
+        return Err(refuse("tree verify has no slot addressing"));
+    }
+    if io.q.dtype == DType::Raw {
+        return Err(refuse("Raw Q has no slot kernels"));
+    }
+    if io.output_gate.is_some() || io.output_awq_scale.is_some() {
+        return Err(refuse(
+            "slot attention does not support output_gate or output_awq_scale",
+        ));
+    }
+    if matches!(tier, SlotTier::Fwht2 | SlotTier::Fwht3 | SlotTier::Fwht4) && plan.v_mode_bits != 8
+    {
+        return Err(refuse("the fwht slot writer stores V at Q8_0 only"));
+    }
+    // The fwht tiles hold 128-dim halves (fwht3: one 256-point rotation);
+    // the launcher asserts this envelope, so refuse it here as an error.
+    let fwht_hd_ok = match tier {
+        SlotTier::Fwht3 => io.head_dim == 256,
+        SlotTier::Fwht2 | SlotTier::Fwht4 => matches!(io.head_dim, 128 | 256),
+        _ => true,
+    };
+    if !fwht_hd_ok {
+        return Err(refuse(
+            "this fwht tier has no slot kernel for this head_dim",
+        ));
+    }
+    if io.max_ctx_len == 0 || io.max_ctx_len > io.physical_cap {
+        return Err(refuse(
+            "slot max_ctx_len must be positive and no greater than physical_cap",
+        ));
+    }
+    let positions = io
+        .positions
+        .ok_or_else(|| refuse("slot rows need per-row positions"))?;
+    Ok((tier, positions))
+}
+
+pub(crate) fn validate_slot_f32(t: &GpuTensor, n: usize, name: &str) -> Result<(), DispatchError> {
+    let bytes = n
+        .checked_mul(4)
+        .ok_or_else(|| DispatchError::Hip("slot byte extent overflows".into()))?;
+    if t.dtype != DType::F32
+        || !t
+            .shape
+            .iter()
+            .try_fold(1usize, |v, &d| v.checked_mul(d))
+            .is_some_and(|len| len >= n)
+    {
+        return Err(DispatchError::Hip(format!(
+            "{name} needs {n} FP32 elements"
+        )));
+    }
+    need_buffer_bytes(t, bytes, name)
+}
+
+/// Both slot entry points use float pointers, even when the cache is quantized.
+/// Sandwich must check these buffers before the projections write them.
+pub(crate) fn validate_slot_rows(
+    io: &AttnParams<'_>,
+    key: KernelKey,
+    write_kv: bool,
+) -> Result<(), DispatchError> {
+    let extent = |heads: usize| {
+        io.batch_size
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(io.head_dim))
+            .ok_or_else(|| DispatchError::Hip("slot row extent overflows".into()))
+    };
+    let q = extent(io.n_heads)?;
+    validate_slot_f32(io.q, q, "slot Q")?;
+    validate_slot_f32(io.output, q, "slot output")?;
+    if write_kv {
+        let kv = extent(io.n_kv_heads)?;
+        validate_slot_f32(io.k, kv, "slot K")?;
+        validate_slot_f32(io.v, kv, "slot V")?;
+    }
+    let signs = match SlotTier::of(key) {
+        Some(SlotTier::Fwht3) => 256,
+        Some(SlotTier::Fwht2 | SlotTier::Fwht4) => 128,
+        Some(SlotTier::Fp8) => {
+            // Match the native launcher's one-row minimum before either write.
+            let row = io
+                .n_kv_heads
+                .checked_mul(io.head_dim + 2)
+                .ok_or_else(|| DispatchError::Hip("fp8 row extent overflows".into()))?;
+            for (cache, name) in [(io.k_cache, "fp8 K"), (io.v_cache, "fp8 V")] {
+                if !cache.buf.is_vmm_owner() {
+                    need_buffer_bytes(cache, row, name)?;
+                }
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let (a, b) = fwht_signs(io)?;
+    validate_slot_f32(a, signs, "slot FWHT signs1")?;
+    validate_slot_f32(b, signs, "slot FWHT signs2")
+}
+
+fn validate_slot_buffers<'a>(
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams<'a>,
+    slots: AttnSlots<'_>,
+    tile_size: usize,
+    write_kv: bool,
+) -> Result<(SlotTier, &'a GpuTensor, &'a GpuTensor), DispatchError> {
+    let (tier, positions) = slot_route(plan, io)?;
+    validate_slot_rows(io, plan.attend_key, write_kv)?;
+    slots.validate_indices(positions, io.batch_size)?;
+    let partials = io
+        .flash_partials
+        .ok_or_else(|| DispatchError::Hip("slot rows need flash partials".into()))?;
+    validate_slot_flash_partials(
+        partials,
+        io.n_heads,
+        io.head_dim,
+        io.max_ctx_len,
+        tile_size,
+        "slot attention",
+    )?;
+    Ok((tier, positions, partials))
+}
+
+/// The fwht sign tables (passed in the Givens slots of [`AttnParams`]).
+fn fwht_signs<'a>(io: &AttnParams<'a>) -> Result<(&'a GpuTensor, &'a GpuTensor), DispatchError> {
+    io.givens_cos
+        .zip(io.givens_sin)
+        .ok_or_else(|| DispatchError::Hip("fwht slot rows need the sign tables".into()))
+}
+
+/// K/V write of every row into its own slot at its own position.
+fn slot_kv_write(
+    gpu: &mut Gpu,
+    tier: SlotTier,
+    pos: &GpuTensor,
+    io: &AttnParams,
+    slots: AttnSlots,
+) -> Result<(), DispatchError> {
+    let (d, r) = (Some(slots.slot_descs), Some(slots.row_slot));
+    let (kc, vc, k, v) = (io.k_cache, io.v_cache, io.k, io.v);
+    let (nkv, hd, n) = (io.n_kv_heads, io.head_dim, io.batch_size);
+    match tier {
+        SlotTier::Q8 => {
+            hip!(gpu.kv_cache_write_q8_0_batched_slots(kc, k, pos, nkv, hd, n, d, r, false))?;
+            hip!(gpu.kv_cache_write_q8_0_batched_slots(vc, v, pos, nkv, hd, n, d, r, true))
+        }
+        SlotTier::Fp8 => {
+            hip!(gpu.kv_cache_write_fp8_e4m3_batched_slots(kc, k, pos, nkv, hd, n, d, r))?;
+            hip!(gpu.kv_cache_write_fp8_e4m3_batched_slots(vc, v, pos, nkv, hd, n, d, r))
+        }
+        SlotTier::Bf16 => {
+            hip!(gpu.kv_cache_write_bf16_batched(kc, k, pos, nkv, hd, n, d, r))?;
+            hip!(gpu.kv_cache_write_bf16_batched(vc, v, pos, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht2 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht2_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht3 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht3_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+        SlotTier::Fwht4 => {
+            let (s1, s2) = fwht_signs(io)?;
+            hip!(gpu.kv_cache_write_fwht4_batched_slots(kc, vc, k, v, pos, s1, s2, nkv, hd, n, d, r))
+        }
+    }
+}
+
+/// Attention of every row over its own slot, causal through its own
+/// position and windowed by `plan.window` on every tier: the flash tile of
+/// the tier, for one row or many.
+fn slot_attend(
+    gpu: &mut Gpu,
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams,
+    slots: AttnSlots,
+    write_kv: bool,
+) -> Result<(), DispatchError> {
+    let (tier, pos, partials) =
+        validate_slot_buffers(plan, io, slots, gpu.attn_tile_size(), write_kv)?;
+    if write_kv {
+        slot_kv_write(gpu, tier, pos, io, slots).map_err(|error| {
+            DispatchError::Hip(format!(
+                "slot KV write {:?} for {:?}: {error}",
+                plan.write_key, plan.attend_key
+            ))
+        })?;
+    }
+    let (d, r) = (Some(slots.slot_descs), Some(slots.row_slot));
+    let (q, kc, vc, out) = (io.q, io.k_cache, io.v_cache, io.output);
+    let (nh, nkv, hd) = (io.n_heads, io.n_kv_heads, io.head_dim);
+    let (cap, ctx, n, w) = (io.physical_cap, io.max_ctx_len, io.batch_size, plan.window);
+    hip!(match tier {
+        SlotTier::Q8 => gpu.attention_flash_q8_0_batched_masked_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Fp8 => gpu.attention_flash_fp8_e4m3_batched_masked_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Bf16 => gpu.attention_flash_bf16_batched_masked_windowed_slots(
+            q, kc, vc, out, pos, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d, r,
+        ),
+        SlotTier::Fwht2 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht2_batched_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, w, d, r,
+            )
+        }
+        SlotTier::Fwht3 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht3_batched_masked_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, 8, w,
+                d, r,
+            )
+        }
+        SlotTier::Fwht4 => {
+            let (s1, s2) = fwht_signs(io)?;
+            gpu.attention_flash_fwht4_batched_masked_slots(
+                q, kc, vc, out, pos, s1, s2, nh, nkv, hd, cap, ctx, n, partials, None, 0, 0, w, d,
+                r,
+            )
+        }
+    })
 }
 
 // ── KV Cache Write dispatch ────────────────────────────
@@ -2762,11 +3150,326 @@ mod tests {
             output_gate: None,
             output_awq_scale: None,
             output: &x,
+            slots: None,
         };
         let row_pos = |batch_size, p| io(batch_size, p).with_row_position().pos_buf.as_ptr();
         assert_eq!(row_pos(1, Some(&positions)), positions.buf.as_ptr());
         assert_eq!(row_pos(1, None), pos_buf.buf.as_ptr());
         assert_eq!(row_pos(2, Some(&positions)), pos_buf.buf.as_ptr());
+    }
+
+    #[test]
+    fn slot_route_refuses_what_the_slot_kernels_cannot_express() {
+        use crate::families::kv_tier::KvTierPlan;
+        use KernelKey::*;
+        let t = |addr: usize| GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(addr as *mut std::ffi::c_void, 4) },
+            shape: vec![1],
+            dtype: DType::F32,
+        };
+        let (x, positions) = (t(0x1000), t(0x2000));
+        let plan = |write_key, attend_key, v_mode_bits| KvTierPlan {
+            write_key,
+            attend_key,
+            v_mode_bits,
+            uses_givens: false,
+            batch_size: 4,
+            window: 0,
+            gemma_tiles: false,
+        };
+        let io = AttnParams {
+            q: &x,
+            k: &x,
+            v: &x,
+            k_cache: &x,
+            v_cache: &x,
+            k_scales: None,
+            v_scales: None,
+            pos_buf: &x.buf,
+            pos: 0,
+            positions: Some(&positions),
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 32,
+            physical_cap: 8,
+            batch_size: 4,
+            max_ctx_len: 8,
+            flash_partials: None,
+            givens_cos: None,
+            givens_sin: None,
+            tree_bias: None,
+            block_start: 0,
+            block_cols: 0,
+            output_gate: None,
+            output_awq_scale: None,
+            output: &x,
+            slots: None,
+        };
+        let q8 = plan(KvWriteQ8_0Batched, AttnQ8_0KvBatchedMasked, 8);
+        assert_eq!(slot_route(&q8, &io).map(|r| r.0).ok(), Some(SlotTier::Q8));
+        let refusal = |plan: &KvTierPlan, io: &AttnParams| match slot_route(plan, io) {
+            Err(DispatchError::Hip(m)) => m,
+            _ => panic!("expected a refusal"),
+        };
+        let hfq4 = plan(KvWriteHfq4, AttnHfq4Kv, 8);
+        assert!(refusal(&hfq4, &io).contains("no descriptor-aware kernels"));
+        // The slot writer stores fwht V at Q8_0 only: a lloyd V must not run.
+        let lloyd3 = plan(KvWriteAsym3FwhtBatched, AttnFlashAsym3FwhtBatchedMasked, 3);
+        assert!(refusal(&lloyd3, &io).contains("Q8_0 only"));
+        // fwht has no hd512 tile (Gemma 4 full layers); refused, not asserted.
+        let fwht4 = plan(KvWriteAsym4FwhtBatched, AttnFlashAsym4FwhtBatchedMasked, 8);
+        let hd = |head_dim| AttnParams { head_dim, ..io };
+        assert!(refusal(&fwht4, &hd(512)).contains("head_dim"));
+        assert_eq!(
+            slot_route(&fwht4, &hd(256)).map(|r| r.0).ok(),
+            Some(SlotTier::Fwht4)
+        );
+        let tree = AttnParams {
+            tree_bias: Some(&x),
+            ..io
+        };
+        assert!(refusal(&q8, &tree).contains("tree verify"));
+        let no_positions = AttnParams {
+            positions: None,
+            ..io
+        };
+        assert!(refusal(&q8, &no_positions).contains("positions"));
+        let no_ctx = AttnParams {
+            max_ctx_len: 0,
+            ..io
+        };
+        assert!(refusal(&q8, &no_ctx).contains("max_ctx_len"));
+        let too_much_ctx = AttnParams {
+            max_ctx_len: 9,
+            ..io
+        };
+        assert!(refusal(&q8, &too_much_ctx).contains("physical_cap"));
+        assert_eq!(
+            slot_route(
+                &q8,
+                &AttnParams {
+                    head_dim: 512,
+                    ..io
+                }
+            )
+            .map(|r| r.0)
+            .ok(),
+            Some(SlotTier::Q8)
+        );
+        for head_dim in [0, 31, 544] {
+            assert!(refusal(&q8, &AttnParams { head_dim, ..io }).contains("head_dim"));
+        }
+        for (n_heads, n_kv_heads) in [(0, 1), (4, 0), (3, 2)] {
+            assert!(refusal(
+                &q8,
+                &AttnParams {
+                    n_heads,
+                    n_kv_heads,
+                    ..io
+                }
+            )
+            .contains("geometry"));
+        }
+        assert!(refusal(
+            &q8,
+            &AttnParams {
+                output_gate: Some(&x),
+                ..io
+            }
+        )
+        .contains("output_gate"));
+        assert!(refusal(
+            &q8,
+            &AttnParams {
+                output_awq_scale: Some(&x),
+                ..io
+            }
+        )
+        .contains("output_awq_scale"));
+        let raw = GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(0x4000usize as *mut std::ffi::c_void, 4) },
+            shape: vec![4],
+            dtype: DType::Raw,
+        };
+        assert!(refusal(&q8, &AttnParams { q: &raw, ..io }).contains("Raw Q"));
+
+        // Four Raw row indices occupy 16 bytes, not four elements.
+        let raw = |bytes| GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(0x5000usize as *mut std::ffi::c_void, bytes) },
+            shape: vec![bytes],
+            dtype: DType::Raw,
+        };
+        let f32_buf = |bytes: usize| GpuTensor {
+            dtype: DType::F32,
+            shape: vec![bytes.div_ceil(4)],
+            ..raw(bytes)
+        };
+        let full = f32_buf(512);
+        let short = f32_buf(511);
+        let io = AttnParams {
+            q: &full,
+            k: &full,
+            v: &full,
+            output: &full,
+            ..io
+        };
+        let check =
+            |params: &AttnParams, write| validate_slot_rows(params, q8.attend_key, write).is_ok();
+        let half = GpuTensor {
+            dtype: DType::F16,
+            shape: vec![128],
+            ..raw(512)
+        };
+        for write in [false, true] {
+            assert!(check(&io, write));
+            assert!(!check(&AttnParams { q: &short, ..io }, write));
+            assert!(!check(
+                &AttnParams {
+                    output: &short,
+                    ..io
+                },
+                write
+            ));
+            assert!(!check(&AttnParams { q: &half, ..io }, write));
+            assert_eq!(check(&AttnParams { k: &short, ..io }, write), !write);
+            assert_eq!(check(&AttnParams { v: &short, ..io }, write), !write);
+        }
+        for (key, bytes) in [(fwht4.attend_key, 512), (lloyd3.attend_key, 1024)] {
+            let signs = f32_buf(bytes);
+            let small = f32_buf(bytes - 1);
+            let signed = AttnParams {
+                givens_cos: Some(&signs),
+                givens_sin: Some(&signs),
+                ..io
+            };
+            assert!(validate_slot_rows(&signed, key, true).is_ok());
+            assert!(validate_slot_rows(
+                &AttnParams {
+                    givens_cos: Some(&small),
+                    ..signed
+                },
+                key,
+                false
+            )
+            .is_err());
+            assert!(validate_slot_rows(
+                &AttnParams {
+                    givens_sin: Some(&small),
+                    ..signed
+                },
+                key,
+                true
+            )
+            .is_err());
+        }
+        let plane = raw(34);
+        let small = raw(33);
+        let fp8 = AttnParams {
+            k_cache: &plane,
+            v_cache: &plane,
+            ..io
+        };
+        let key = AttnFp8E4m3KvBatchedMasked;
+        assert!(validate_slot_rows(&fp8, key, true).is_ok());
+        assert!(validate_slot_rows(
+            &AttnParams {
+                k_cache: &small,
+                ..fp8
+            },
+            key,
+            true
+        )
+        .is_err());
+        assert!(validate_slot_rows(
+            &AttnParams {
+                v_cache: &small,
+                ..fp8
+            },
+            key,
+            true
+        )
+        .is_err());
+        let wide = f32_buf(1024);
+        let indices = raw(32);
+        let slots = AttnSlots {
+            row_slot: &indices,
+            slot_descs: &indices,
+        };
+        let grouped = AttnParams {
+            n_heads: 2,
+            q: &wide,
+            output: &wide,
+            positions: Some(&indices),
+            flash_partials: Some(&wide),
+            ..io
+        };
+        let accepts = |params: &AttnParams, write| {
+            validate_slot_buffers(&q8, params, slots, 128, write).is_ok()
+        };
+        for write in [false, true] {
+            assert!(accepts(&grouped, write));
+            assert!(!accepts(
+                &AttnParams {
+                    q: &full,
+                    ..grouped
+                },
+                write
+            ));
+            assert!(!accepts(
+                &AttnParams {
+                    output: &full,
+                    ..grouped
+                },
+                write
+            ));
+            assert_eq!(
+                accepts(
+                    &AttnParams {
+                        k: &half,
+                        ..grouped
+                    },
+                    write
+                ),
+                !write
+            );
+            assert_eq!(
+                accepts(
+                    &AttnParams {
+                        v: &short,
+                        ..grouped
+                    },
+                    write
+                ),
+                !write
+            );
+        }
+        let valid = |pos, rows, desc, scratch, elements| {
+            let positions = raw(pos);
+            let row_slot = raw(rows);
+            let slot_descs = raw(desc);
+            let slots = AttnSlots {
+                row_slot: &row_slot,
+                slot_descs: &slot_descs,
+            };
+            let partials = GpuTensor {
+                shape: vec![elements],
+                dtype: DType::F32,
+                ..raw(scratch)
+            };
+            let params = AttnParams {
+                positions: Some(&positions),
+                flash_partials: Some(&partials),
+                ..io
+            };
+            validate_slot_buffers(&q8, &params, slots, 128, true).is_ok()
+        };
+        assert!(valid(16, 16, 32, 136, 34));
+        assert!(!valid(15, 16, 32, 136, 34));
+        assert!(!valid(16, 15, 32, 136, 34));
+        assert!(!valid(16, 16, 31, 136, 34));
+        assert!(!valid(16, 16, 32, 135, 34));
+        assert!(!valid(16, 16, 32, 132, 33));
+        assert!(!valid(16, 16, 32, 136, 35));
     }
 
     fn gfx1100_split_model() -> Gfx1100SplitVerifyModel<'static> {
