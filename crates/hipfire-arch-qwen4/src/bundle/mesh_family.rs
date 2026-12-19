@@ -526,14 +526,7 @@ impl MeshFamily for Qwen4Bundle {
             .map_err(text)
     }
 
-    /// The Single prompt schedule: with the NPU trunk planned, its pair
-    /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most. Then `limit` rows at most
-    /// where ordinary prefill runs (its bytes do not follow the outer cut:
-    /// canonical routing at every extent, the GDN stream carry) and no NPU
-    /// pair can follow: the planner pairs only a prompt of two chunks or more,
-    /// at offsets a cut epoch could step over, so such a prompt keeps its
-    /// schedule.
+    /// Apply the lane limit to ordinary prefill after the NPU and session cuts.
     fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
@@ -549,10 +542,9 @@ impl MeshFamily for Qwen4Bundle {
                 .unwrap_or(prompt.len())
                 .min(position + chunk)
         };
-        let cuts = crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
-            && !(npu && prompt.len() > chunk);
-        let end = if cuts {
-            end.min(position + limit.max(1))
+        let end = if crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch) {
+            position
+                + crate::gpu_forward::budget_prompt_rows(end.saturating_sub(position), chunk, limit)
         } else {
             end
         };

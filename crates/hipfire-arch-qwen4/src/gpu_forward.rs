@@ -15267,6 +15267,20 @@ impl Qwen4GpuForward {
         }
     }
 
+    pub(crate) fn prefill_segment_rows(
+        &self,
+        position: usize,
+        end: usize,
+        chunk: usize,
+        boundaries: SessionBoundaries,
+    ) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(npu) = &self.npu_trunk {
+            return npu.segment_rows(position, end, chunk, boundaries);
+        }
+        qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
+    }
+
     pub(crate) fn note_npu_trunk_pair(&mut self, rows: [usize; 2], position: usize) {
         #[cfg(target_os = "linux")]
         if let Some(npu) = &mut self.npu_trunk {
@@ -26402,6 +26416,15 @@ mod tests {
 pub(crate) struct SessionBoundaries {
     pub next: Option<usize>,
     pub after: Option<usize>,
+}
+
+/// Only a scheduled pair spans more than one chunk. Keep its two banks together.
+pub(crate) fn budget_prompt_rows(rows: usize, chunk: usize, limit: usize) -> usize {
+    if rows > chunk {
+        rows
+    } else {
+        rows.min(limit.max(1))
+    }
 }
 
 /// A shared deterministic singleton/MTP schedule. A planned pair covers

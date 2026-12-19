@@ -5625,10 +5625,10 @@ mod tests {
                 }
                 assert_eq!(
                     crate::mtp_spec::native_mtp_device_bytes(
-                        &local, &context, 1536, 3, head, None, false
+                        &local, true, &context, 1536, 3, head, None, false
                     ),
                     crate::mtp_spec::native_mtp_device_bytes(
-                        &global, &context, 1536, 3, head, None, false
+                        &global, true, &context, 1536, 3, head, None, false
                     )
                 );
             }

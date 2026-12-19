@@ -1344,6 +1344,8 @@ pub fn band_census_native_mtp(
 /// (the head dtype comes from the manifest's language head).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeMtpCensusInputs {
+    /// Whether this GPU admits the automatic NPU trunk.
+    pub npu_trunk_auto_allowed: bool,
     /// Draft window K the request sizes (`native_mtp_window_rows` rows). The
     /// Single load passes `native_mtp_proposal_drafts` (n-gram takeover
     /// width); a PP load has no n-gram pool or copy lane, so passes its K.
@@ -1447,6 +1449,7 @@ pub fn native_mtp_census_scope(
             .ok_or_else(|| overflow("head"))?;
     let request = crate::mtp_spec::native_mtp_request_bytes(
         config,
+        mtp.npu_trunk_auto_allowed,
         context.max_seq,
         chunk_rows,
         mtp.max_k,
@@ -2349,6 +2352,7 @@ pub fn base_granule_slack(args: &GranuleSlackArgs<'_>) -> Result<GranuleSlack, S
                 .ok_or_else(|| "native MTP head allocation sizes overflow".to_string())?;
         let request = crate::mtp_spec::native_mtp_request_allocation_sizes(
             config,
+            crate::npu_trunk::arch_admits_auto(&gpu.arch),
             census_context.max_seq,
             *chunk_rows,
             drafts,
@@ -5061,6 +5065,7 @@ fn placement_inputs_charged(
             crate::mtp_spec::native_mtp_device_bytes_ring(
                 config,
                 ring_config.unwrap_or_else(|| config.mtp_geometry()),
+                crate::npu_trunk::arch_admits_auto(&gpu.arch),
                 context,
                 chunk_rows,
                 drafts,
@@ -8518,6 +8523,7 @@ mod tests {
         let native = |context: &crate::Qwen4ContextCommit, max_k, row_capture| {
             crate::mtp_spec::native_mtp_device_bytes(
                 &config,
+                true,
                 context,
                 AUTO_VRAM_RESERVE_CHUNK,
                 max_k,
@@ -8614,6 +8620,7 @@ mod tests {
             assert!(fill > 0);
             let batched = crate::mtp_spec::native_mtp_device_bytes(
                 &config,
+                true,
                 &measured,
                 AUTO_VRAM_RESERVE_CHUNK,
                 10,
@@ -10028,6 +10035,7 @@ mod tests {
             for batched_fill in [false, true] {
                 for max_k in [1usize, 3, 10, 64] {
                     let inputs = NativeMtpCensusInputs {
+                        npu_trunk_auto_allowed: true,
                         max_k,
                         row_capture: gdn,
                         batched_fill,
@@ -10039,6 +10047,7 @@ mod tests {
                         census.reserve().ok(),
                         crate::mtp_spec::native_mtp_device_bytes(
                             &config,
+                            true,
                             &context,
                             256,
                             max_k,
@@ -10063,6 +10072,7 @@ mod tests {
         let context = crate::Qwen4ContextCommit::legacy(1024);
         let gdn = crate::GdnStateFormat::Q8;
         let inputs = NativeMtpCensusInputs {
+            npu_trunk_auto_allowed: true,
             max_k: 3,
             row_capture: Some((gdn, 4)),
             batched_fill: true,
@@ -10142,6 +10152,7 @@ mod tests {
         let weights = &manifest.weights;
         let context = crate::Qwen4ContextCommit::legacy(1024);
         let inputs = NativeMtpCensusInputs {
+            npu_trunk_auto_allowed: true,
             max_k: 3,
             row_capture: Some((crate::GdnStateFormat::Q8, 4)),
             batched_fill: false,
@@ -10192,6 +10203,7 @@ mod tests {
             false,
         );
         let inputs = NativeMtpCensusInputs {
+            npu_trunk_auto_allowed: true,
             max_k: 3,
             row_capture: None,
             batched_fill: false,
@@ -10613,6 +10625,7 @@ mod tests {
         let weights = &manifest.weights;
         let context = crate::Qwen4ContextCommit::legacy(1024);
         let inputs = |gdn, ring| NativeMtpCensusInputs {
+            npu_trunk_auto_allowed: true,
             max_k: 3,
             row_capture: Some((gdn, ring)),
             batched_fill: false,
@@ -11549,6 +11562,7 @@ mod tests {
         let singleton = |fill: bool| {
             crate::mtp_spec::native_mtp_device_bytes(
                 &config,
+                true,
                 &context,
                 chunk,
                 7,
@@ -11649,6 +11663,7 @@ mod tests {
                 .config
                 .as_ref()
                 .unwrap_or_else(|| config.mtp_geometry()),
+            false,
             &census_context,
             chunk,
             7,
@@ -11830,6 +11845,7 @@ mod tests {
         let mtp = |context: &crate::Qwen4ContextCommit| {
             crate::mtp_spec::native_mtp_device_bytes(
                 &config,
+                false,
                 context,
                 chunk,
                 7,
@@ -11875,6 +11891,7 @@ mod tests {
             );
             let sizes = crate::mtp_spec::native_mtp_request_allocation_sizes(
                 &config,
+                false,
                 max_seq,
                 chunk,
                 7,

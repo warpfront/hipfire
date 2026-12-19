@@ -1165,11 +1165,7 @@ impl NpuForward {
         remaining: usize,
         chunk: usize,
     ) -> Option<[usize; 2]> {
-        if self.route_off() {
-            return None;
-        }
-        self.bank_b.as_ref()?;
-        if self.guard_tripped || self.request_families.is_empty() {
+        if !self.pairs_enabled() {
             return None;
         }
         if self.calibration.is_none() {
@@ -1183,6 +1179,33 @@ impl NpuForward {
             chunk,
         )
     }
+
+    fn pairs_enabled(&self) -> bool {
+        !self.route_off()
+            && self.bank_b.is_some()
+            && !self.guard_tripped
+            && !self.request_families.is_empty()
+    }
+
+    pub(super) fn segment_rows(
+        &self,
+        position: usize,
+        end: usize,
+        chunk: usize,
+        boundaries: SessionBoundaries,
+    ) -> usize {
+        let enabled = self.pairs_enabled();
+        if enabled && self.calibration.is_some() && chunk == coproc::CHUNK {
+            if let Some(plan) = &self.request_plan {
+                return planned_segment_rows(plan, self.request_origin, position, end, boundaries);
+            }
+        }
+        if enabled && self.calibration.is_none() {
+            return natural_segment_rows(position, end, chunk, boundaries);
+        }
+        qwen4_prefill_segment_rows(position, end, chunk, boundaries, false)
+    }
+
     pub(super) fn note_pair(&mut self, rows: [usize; 2], position: usize) {
         if !self.pair_logged && self.mode != Mode::Auto {
             eprintln!(
@@ -2822,12 +2845,49 @@ fn planned_banks(
     (a + b <= remaining).then_some([a, b])
 }
 
+fn planned_segment_rows(
+    plan: &coproc::Plan,
+    origin: usize,
+    position: usize,
+    end: usize,
+    boundaries: SessionBoundaries,
+) -> usize {
+    // A lane cut can leave the cursor inside a GPU step. Do not cross the next pair.
+    let next = position.checked_sub(origin).and_then(|offset| {
+        plan.steps.iter().find_map(|step| match step {
+            coproc::Step::Pipe { a, b } if a.start >= offset => {
+                Some((a.start - offset, b.end - offset))
+            }
+            _ => None,
+        })
+    });
+    let (rows, planned) = match next {
+        Some((0, rows)) if rows <= end - position => (rows, true),
+        Some((start, _)) if start > 0 => (start.min(end - position), false),
+        _ => (end - position, false),
+    };
+    qwen4_prefill_segment_rows(
+        position,
+        position + rows,
+        coproc::CHUNK,
+        boundaries,
+        planned,
+    )
+}
+
 /// The natural pair: 8192 + B (B in 512..=8192); bank B may be partial.
-pub(super) fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
-    if remaining < chunk + 512 {
-        return None;
-    }
-    let rows = qwen4_prefill_segment_rows(0, remaining, chunk, SessionBoundaries::default(), true);
+fn natural_segment_rows(
+    position: usize,
+    end: usize,
+    chunk: usize,
+    boundaries: SessionBoundaries,
+) -> usize {
+    let pair = end - position >= chunk + 512;
+    qwen4_prefill_segment_rows(position, end, chunk, boundaries, pair)
+}
+
+fn pair_rows(remaining: usize, chunk: usize) -> Option<usize> {
+    let rows = natural_segment_rows(0, remaining, chunk, SessionBoundaries::default());
     (rows > chunk).then_some(rows)
 }
 
@@ -3429,6 +3489,51 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[test]
+    fn budgeted_prefill_stops_at_stock_pair_after_a_cache_hit() {
+        let cal = fixture_calibration("g80bf16-stock-v2.json");
+        let families = FamilyMask::from(coproc::select_families(&FLASH_NEXT, &cal).0);
+        let star = coproc::crossover(&FLASH_NEXT, &cal, families.into());
+        let plan = request_plan(&FLASH_NEXT_GEOM, &cal, Mode::Auto, families, star, 57_344);
+        let origin = 512;
+        let end = origin + 57_344;
+        let mut position = origin + 32_768;
+        for expected in [3_000, 3_000, 2_192, 16_384] {
+            let rows =
+                planned_segment_rows(&plan, origin, position, end, SessionBoundaries::default());
+            let rows = budget_prompt_rows(rows, coproc::CHUNK, 3_000);
+            assert_eq!(rows, expected);
+            position += rows;
+        }
+        assert_eq!(position, end);
+    }
+
+    #[test]
+    fn budgeted_prefill_caps_a_cached_tail_and_a_session_cut() {
+        let chunk = coproc::CHUNK;
+        let position = 3 * chunk;
+        let next = |remaining| {
+            let rows = natural_segment_rows(
+                position,
+                position + remaining,
+                chunk,
+                SessionBoundaries::default(),
+            );
+            budget_prompt_rows(rows, chunk, 512)
+        };
+        assert_eq!(next(chunk + 511), 512);
+        assert_eq!(next(chunk + 512), chunk + 512);
+        let tail = natural_segment_rows(position, 26_000, chunk, SessionBoundaries::default());
+        assert_eq!(budget_prompt_rows(tail, chunk, 512), 512);
+        let cuts = SessionBoundaries {
+            next: Some(4096),
+            after: Some(8192),
+        };
+        let rows = natural_segment_rows(0, 2 * chunk, chunk, cuts);
+        assert_eq!(budget_prompt_rows(rows, chunk, 512), 512);
+    }
+
     #[test]
     fn forced_modes_with_a_matched_calibration_run_the_planned_pairs() {
         // The built-in v4 overlay calibration: on and emulate take the planner's pairs

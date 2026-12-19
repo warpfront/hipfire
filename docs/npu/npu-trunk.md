@@ -914,22 +914,30 @@ For the historical stock-v2/overlay-v2 planner records, executable pair starts/l
 
 ### Host memlock limit
 
-The armed trunk pins **1,053,843,456 B (1005 MiB)** against `RLIMIT_MEMLOCK`. That is
-two banks of userptr arenas, each 8192×2880 B of A, the GDN-in and QSA-in C arenas
-(272,629,760 + 230,686,720 B) and three 4 KiB placeholder pages. The driver pins them with
-`pin_user_pages(FOLL_LONGTERM)` and charges them to the process's pinned memory (`VmPin`,
-`amdxdna_ubuf.c:127-133`). Nothing else in the NPU path counts against the limit. The
-heap, command and B-panel BOs are driver-pinned `VM_PFNMAP` mappings, which railgun maps
-without `MAP_LOCKED`. Before 0.4.2 those flags made the kernel test 3.1 GiB of mappings
-against the limit, although it never locked them (`VmLck` stayed 0).
+The armed Flash-Next trunk pins **1,053,876,224 B (1005 MiB)** against
+`RLIMIT_MEMLOCK`. This is two banks of userptr arenas, each 8192×2880 B of A, the
+GDN-in and QSA-in C arenas (272,629,760 + 230,686,720 B) and seven 4 KiB
+placeholder pages. The driver pins them with `pin_user_pages(FOLL_LONGTERM)`
+and charges them to the process's pinned memory (`VmPin`,
+`amdxdna_ubuf.c:127-133`). Nothing else in the NPU path counts against the
+limit. The heap, command and B-panel BOs are driver-pinned `VM_PFNMAP` mappings.
+Railgun maps them without `MAP_LOCKED`. Before 0.4.2, those flags made the
+kernel count 3.1 GiB of mappings against the limit, although they were not
+locked (`VmLck` stayed 0).
 
-At open, the trunk computes the exact requirement from its bank layout, `VmPin` + arena
-bytes. If the soft limit is short and the hard limit allows, it raises the soft limit to
-exactly that figure. Otherwise it fails closed with a message naming the bytes and the fix:
-a `WARN npu-trunk: off (...)` line under `auto`, a load error under `on`. The 8 MiB
-default that ssh sessions and many desktop logins get is therefore too small. Grant the
-hipfire process a **bounded** limit, the requirement × 1.25 rounded up to the MiB:
-1,318,060,032 B (1257 MiB). Do not use `infinity`.
+At open, the trunk computes the exact requirement from its bank layout, `VmPin`
+plus arena bytes. If the soft limit is short and the hard limit allows it, the
+trunk raises the soft limit to the exact requirement. Otherwise it fails
+closed with the required bytes and fix. Under `auto`, it reports
+`WARN npu-trunk: off (...)`; under `on`, load fails. The 8 MiB default in many
+SSH sessions and desktop logins is too small.
+
+`hipfire doctor --npu` uses the geometry of a model that matches a calibration
+record. If no model matches, it uses the largest supported geometry. It adds
+current `VmPin` bytes in either case. The doctor recommends a bounded limit
+equal to the requirement × 1.25, rounded up to the next MiB. For Flash-Next
+with no other pinned memory, this value is 1,318,060,032 B (1257 MiB). Do not
+use `infinity`.
 
 ```ini
 # systemd unit or `systemctl edit` drop-in for the service that runs `hipfire serve`
@@ -943,15 +951,33 @@ LimitMEMLOCK=1318060032
 <user>  hard  memlock  1287168
 ```
 
-An interactive shell whose hard limit already allows it can run `ulimit -l 1287168` before
-`hipfire serve`. Tailscale SSH skips pam_limits and always starts at 8 MiB, so use the
-systemd drop-in or `prlimit` for those sessions. Driver citations are in the comment above
-`railgun::npu::Device::map_heap`. Arenas that need no memlock (driver/TTM allocations
-shared over dma-buf) are planned for 0.4.3.
+An interactive shell whose hard limit already allows it can run
+`ulimit -l 1287168` before `hipfire serve`. Tailscale SSH skips pam_limits and
+starts at 8 MiB, so use the systemd drop-in or `prlimit` for those sessions.
+Driver citations are in the comment above `railgun::npu::Device::map_heap`.
+Arenas that need no memlock (driver/TTM allocations shared over dma-buf) are
+planned for 0.4.3.
 
 ### Checking a host: `hipfire doctor --npu`
 
-`hipfire doctor --npu` checks a Strix Halo host before anyone arms the route on it. It first runs GPU-free checks (a gfx1151 GPU, the `amdxdna` XDNA2 NPU and its `accel0` node and firmware, the memlock limit above, a ROCm runtime, the daemon, a local Flash-Next model that a calibration record admits, and no running `hipfire serve`) and names a tier: `reference` for a host that matches a validated profile, `compatible-unvalidated` for any other host that passes, `blocked` when a check fails. After confirmation it runs one daemon with `npu_trunk=auto` that alternates the GPU-only route and `auto` on cold 16K and 32K-row prompts (about 6–7 minutes in all), then compares `on` and `emulate` on a short greedy generation, which must be identical. It ends with a recommendation. `--apply` only ever sets `npu_trunk off`, on a measured loss or an exactness mismatch. `--json` prints a report with no hostname, user, path or PCI address, and `--soak` runs a long stability soak instead. The full reference (checks, profiles, how the verdicts are computed, the report fields and the soak files) is in [CLI.md](../CLI.md#hipfire-doctor---npu).
+`hipfire doctor --npu` checks a Strix Halo host before it arms the route. It
+checks the gfx1151 GPU, the XDNA2 NPU and its `accel0` node and firmware, the
+memlock limit, a ROCm runtime and the daemon. It also requires a local Qwen4
+model with a supported trunk geometry and an admitted calibration. Flash-Next
+and Qwen4-35B-A3B have supported geometries. It requires `hipfire serve` to be
+stopped. The doctor reports `reference` for a validated profile,
+`compatible-unvalidated` for another host that passes, and `blocked` when a
+check fails.
+
+After confirmation, it starts one daemon with `npu_trunk=auto`. It alternates
+the GPU-only route and `auto` on cold 16K and 32K-row prompts (about 6–7
+minutes total). It then compares `on` and `emulate` on a short greedy
+generation. The outputs must match. It ends with a recommendation. `--apply`
+only sets `npu_trunk off` after a measured loss or an exactness mismatch.
+`--json` prints a report without a hostname, user, path or PCI address.
+`--soak` runs a long stability soak. The full reference (checks, profiles, how
+the verdicts are computed, the report fields and the soak files) is in
+[CLI.md](../CLI.md#hipfire-doctor---npu).
 
 ### Diagnostic GPU-only route
 
