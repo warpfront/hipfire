@@ -207,11 +207,17 @@ These are reported as `intended` and do not fail the run:
    to `max_seq - prompt - 1` on the engine and ends `length` 2 tokens before
    legacy (whose last picks are emitted without running); the ids are a prefix
    of legacy's. A prompt of `max_seq - 1` tokens is refused on the engine.
-6. **Committed positions.** Every engine route stamps a `committed` token with
-   its conversation position; legacy Gemma 4 EAGLE counts from the first
-   generated token. On a Gemma 4 EAGLE route (`load` names a `drafter`), equal
-   token ids at different positions are `intended` (HIPF-471); on every other
-   route a position difference is a diff (HIPF-552).
+6. **Committed positions.** Every engine route and legacy Gemma 4 AR stamp each
+   `committed` token with its conversation position. A legacy Gemma 4 EAGLE or
+   n-gram request starts at the first generated token. Every position
+   difference is a diff (HIPF-552), except in these two cases:
+   - A/B scenarios: on a route whose `load` names a `drafter` (Gemma 4 EAGLE),
+     equal token ids at different positions are `intended` (HIPF-471).
+   - `--conc`: the `ref` arm is legacy, its load ack has `arch` `gemma4`, and
+     the `ref` request ran speculation (its `done` has `spec`). Then the engine
+     position must equal the legacy position plus the ref's `cached_tokens` and
+     `prefill_tokens` (HIPF-1466). A receipt without `arch` gets this rule only
+     on a `"gemma4_eagle"` route, so an old n-gram receipt still fails.
 7. **Gemma 4 AR decode gain.** The engine greedy decode reads back only the
    device argmax. Legacy `generate_gemma4` reads back all 262144 logits per
    token and samples on the host. The engine decode is therefore faster: about
@@ -288,9 +294,10 @@ still hold it after its bench returned.
 
 - `ack_exact_greedy` (required when `arms` includes `["engine", "batch"]`):
   declares whether Greedy requests are row-exact for every phase this load
-  can run. Each bench capture records the continuous-batch fields from only
-  the first daemon `loaded` frame; later `loaded` frames in that capture are
-  not recorded, and separate captures produce separate group acknowledgements.
+  can run. Each bench capture records `arch` and the continuous-batch fields
+  from only the first daemon `loaded` frame; later `loaded` frames in that
+  capture are not recorded, and separate captures produce separate group
+  acknowledgements.
   A missing `continuous_batch_exact_greedy`, a non-boolean exactness flag,
   a route/load mismatch or differing group acknowledgements fails `engine-batch` only;
   `engine-noslots` and `legacy-batch` are not checked. Outside `lane_drift`,
@@ -404,9 +411,9 @@ still hold it after its bench returned.
   `lane_to_resident` (that one keeps running windows on the resident state).
   A cell that fails this check supplies no measurements.
   An AR fallback fails the run instead of counting as a spec row (e.g.
-  `"gemma4_eagle"`, HIPF-633). With `"gemma4_eagle"` and a legacy `ref`, G-tok
-  checks the intended diff 6 exactly: engine position = legacy position + the
-  ref's `cached_tokens` + `prefill_tokens` (Loki HIPF-646 S2, HIPF-690 N2).
+  `"gemma4_eagle"`, HIPF-633). With a Gemma 4 legacy `ref`, G-tok checks
+  intended diff 6 exactly: engine position = legacy position + the ref's
+  `cached_tokens` + `prefill_tokens` (Loki HIPF-646 S2, HIPF-690 N2).
 - `require_overlap`: a k>1 cell of an engine `batch` arm fails when a sample
   is serialized (`serialized_samples`): all k streams decode together for less
   than half of the steady window (`frac_all_decoding` < 0.5), or a first-wave

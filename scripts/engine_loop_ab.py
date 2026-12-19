@@ -36,7 +36,7 @@ from pathlib import Path
 
 ARMS = ("legacy", "engine")
 CONC_ARMS = (("legacy", "noslots"), ("engine", "noslots"))
-LOAD_ACK_FIELDS = ("continuous_batch_route", "continuous_batch_exact",
+LOAD_ACK_FIELDS = ("arch", "continuous_batch_route", "continuous_batch_exact",
                    "continuous_batch_exact_greedy", "continuous_batch_nonexact")
 NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
@@ -1271,11 +1271,12 @@ def conc_self_test():
         done = {k: v for k, v in (("cached_tokens", cached), ("tau", tau), ("loop", loop)) if v is not None}
         done["finish_reason"] = "length"
         return result(typ, [["t", c] for c in text], [[ord(c), i] for i, c in enumerate(text)], None, 0, done)
-    assert conc_load_ack([{"type": "done"}, {"type": "loaded", "continuous_batch_route": "greedy",
+    assert conc_load_ack([{"type": "done"}, {"type": "loaded", "arch": "gemma4",
+                                               "continuous_batch_route": "greedy",
                                                "continuous_batch_exact": True,
                                                "continuous_batch_exact_greedy": False,
                                                "continuous_batch_nonexact": True, "extra": 1}]) == {
-        "continuous_batch_route": "greedy", "continuous_batch_exact": True,
+        "arch": "gemma4", "continuous_batch_route": "greedy", "continuous_batch_exact": True,
         "continuous_batch_exact_greedy": False, "continuous_batch_nonexact": True}
     assert conc_load_ack([{"type": "loaded", "continuous_batch_exact_greedy": False},
                           {"type": "loaded", "continuous_batch_exact_greedy": True}]) == {
@@ -1499,15 +1500,31 @@ def conc_self_test():
     w = cj(eng=warm("engine"), leg=warm("legacy"), c=rr)
     assert "engine-noslots: C1 != CN 1" in w["fails"] and "engine-noslots: warm first turn 2" in w["fails"], w
     # spec: an AR fallback (no spec, or no window) fails; require_overlap: a serialized k>1 cell fails (HIPF-633)
-    def spec_arm(loop, spec="gemma4_eagle", rounds=3, rejected=0):
+    def spec_arm(loop, spec="gemma4_eagle", rounds=3, rejected=0, arch=None, prefill=0):
         a = conc_arm(loop, "noslots")
+        a["load_ack"] = {"arch": arch} if arch is not None else {}
         for x in a["reqs"].values():
-            x["done"].update(spec=spec, rounds=rounds, tau=2.0)
+            x["done"].update(spec=spec, rounds=rounds, tau=2.0, prefill_tokens=prefill)
             if loop == "engine":  # engine positions continue the prompt (intended diff 6)
-                x["ids"] = [[t, p + x["done"].get("cached_tokens", 0)] for t, p in x["ids"]]
+                offset = x["done"]["cached_tokens"] + x["done"]["prefill_tokens"]
+                x["ids"] = [[t, p + offset] for t, p in x["ids"]]
         for m in a["cells"].values():
             m.update(samples=1, overlap_rejected=rejected, serialized_samples=rejected)
         return a
+    ngram = cj(eng=spec_arm("engine", spec="ngram", arch="gemma4", prefill=4),
+               leg=spec_arm("legacy", spec="ngram", arch="gemma4", prefill=4), c={"spec": "ngram"})
+    assert ngram["ok"], ngram
+    wrong_arch = cj(eng=spec_arm("engine", spec="ngram", arch="qwen4", prefill=4),
+                    leg=spec_arm("legacy", spec="ngram", arch="qwen4", prefill=4), c={"spec": "ngram"})
+    assert "engine-noslots: tokens != ref 6" in wrong_arch["fails"], wrong_arch
+    def ar_arm(loop):  # Gemma 4 AR: both loops stamp the conversation position (Loki-Opus HIPF-1524 B1)
+        a = conc_arm(loop, "noslots")
+        a["load_ack"] = {"arch": "gemma4"}
+        for x in a["reqs"].values():
+            x["done"]["prefill_tokens"] = 4
+        return a
+    gemma4_ar = cj(eng=ar_arm("engine"), leg=ar_arm("legacy"), c={})
+    assert gemma4_ar["ok"], gemma4_ar
     eagle = {"spec": "gemma4_eagle", "require_overlap": True}
     sj = lambda eng, c=eagle: cj(eng=eng, leg=spec_arm("legacy"), batch=spec_arm("legacy"), c=c)
     assert sj(spec_arm("engine"))["ok"], sj(spec_arm("engine"))
@@ -3372,16 +3389,21 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         # since a reused prefix and a cold prefill are not token-exact
         refs = {k: next((y for y in (rr.get(at(k, kk)) for kk in [k.split("/")[1], *ks])
                          if y is not None and cached(y) == cached(x)), None) for k, x in reqs.items()}
-        # intended diff 6: legacy Gemma 4 EAGLE stamps positions from the first generated token, the
-        # engine from the prompt end: engine pos == legacy pos + the ref's cached + prefill. The
-        # prompt total (cached + prefill) must also equal the ref's, so a wrong engine prefill count
-        # cannot pass through positions the engine stamps from its own count (HIPF-710 S2).
-        tok_eq = ((lambda x, y: x["events"] == y["events"]
+        legacy_arch = ((ref or {}).get("load_ack") or {}).get("arch")
+        gemma4_legacy_ref = (ref or {}).get("loop") == "legacy" and (
+            legacy_arch == "gemma4" or (legacy_arch is None and c.get("spec") == "gemma4_eagle"))
+        # Older receipts did not keep arch; retain their EAGLE comparison rule.
+        # Intended diff 6: a legacy Gemma 4 request that ran speculation (EAGLE or n-gram; its done
+        # carries `spec`) stamps positions from the first generated token. Legacy Gemma 4 AR and the
+        # engine stamp the conversation position: engine pos == legacy pos + ref cached + prefill.
+        # The prompt total (cached + prefill) must also match, so a wrong engine prefill count cannot
+        # pass through positions the engine stamps from its own count (HIPF-710 S2).
+        shifted = (lambda x, y: x["events"] == y["events"]
                    and cached(x) + (x["done"].get("prefill_tokens") or 0)
                    == cached(y) + (y["done"].get("prefill_tokens") or 0)
                    and x["ids"] == [[t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)]
                                     for t, p in y["ids"]])
-                  if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
+        tok_eq = lambda x, y: (shifted if gemma4_legacy_ref and y["done"].get("spec") else same)(x, y)
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
                              or (refs[k] and not tok_eq(x, refs[k])))
