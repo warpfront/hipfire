@@ -25,6 +25,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -1249,6 +1250,7 @@ def self_test():
     conc_self_test()
     perf_self_test()
     batch_occupancy_self_test()
+    fixture_sha256_self_test()
     print("self-test ok")
 
 
@@ -4101,12 +4103,69 @@ def sha256_cached(path, out):
     return cache[key]
 
 
+def fixture_sha256(path, out, supplied=None):
+    """Fixture sha256: the flag value, else `fixture-sha256` on PATH (global cache), else the per-`out` cache."""
+    if supplied is None and (tool := shutil.which("fixture-sha256")):
+        try:
+            supplied = subprocess.check_output([tool, str(path)], text=True).split(maxsplit=1)[0]
+        except (OSError, subprocess.CalledProcessError, IndexError) as e:
+            raise RuntimeError(f"fixture-sha256 failed: {e}") from e
+    if supplied is None:
+        return sha256_cached(path, out)
+    # ponytail: supplied digests are format-checked only; get them from fixture-sha256.
+    if not re.fullmatch(r"[0-9a-f]{64}", supplied):
+        raise RuntimeError("fixture SHA-256 must be 64 lowercase hexadecimal characters")
+    return supplied
+
+
+def fixture_sha256_self_test():
+    digest = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"  # sha256 of b"fixture"
+    other = "0" * 64
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "fixture"
+        fixture.write_bytes(b"fixture")
+        out = Path(tmp) / "out"
+        tool_dir = Path(tmp) / "bin"
+        tool_dir.mkdir()
+        tool = tool_dir / "fixture-sha256"
+
+        def set_tool(value):
+            tool.write_text(f"#!/bin/sh\nprintf '%s  %s\\n' '{value}' \"$1\"\n")
+            tool.chmod(0o755)
+
+        set_tool(other)
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = f"{tool_dir}{os.pathsep}{old_path or ''}"
+            assert fixture_sha256(fixture, out, digest) == digest  # the flag wins over the tool
+            set_tool(digest)
+            assert fixture_sha256(fixture, out) == digest  # the tool, no per-out cache
+            assert not (out / "sha256-cache.json").exists()
+            tool.unlink()
+            os.environ["PATH"] = str(tool_dir)  # no tool: the per-out cache hashes the file
+            out.mkdir()
+            assert fixture_sha256(fixture, out) == digest
+            assert (out / "sha256-cache.json").exists()
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        try:
+            fixture_sha256(fixture, out, "not-a-digest")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("invalid fixture digest was accepted")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true", help="check the diff rules, no GPU")
     ap.add_argument("--daemon")
     ap.add_argument("--route", help="route JSON file (docs/engine-loop-ab.md)")
     ap.add_argument("--out")
+    ap.add_argument("--fixture-sha256", help="precomputed fixture sha256 (normally from fixture-sha256)")
     ap.add_argument("--seeds", type=int, default=8, help="seed sweep size for the distribution check")
     ap.add_argument("--tvd-max", type=float, default=0.35)
     ap.add_argument("--perf", action="store_true", help="also run the perf arm")
@@ -4225,7 +4284,7 @@ def main():
         "route": route, "verdict": verdict, "unexercised": unex, **{k: v for k, v in j.items() if k != "ok"},
         "daemon": {"path": os.path.realpath(args.daemon),
                    "md5": hashlib.md5(Path(args.daemon).read_bytes()).hexdigest()},
-        "fixture_sha256": sha256_cached(model, out),
+        "fixture_sha256": fixture_sha256(model, out, args.fixture_sha256),
         # identifies the harness bytes even when run from a copy outside the repo
         "harness": harness,
         "host": host_state(), "wall_s": round(time.time() - t0, 1), "arms": res,
