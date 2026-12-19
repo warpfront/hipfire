@@ -14793,6 +14793,7 @@ impl Qwen4GpuForward {
                 }
             }
             gpu.qwen4_q8_prefill_wmma = q8_trunk_prefill_wmma_declared(&bundle.config);
+            gpu.qwen4_q8_prefill_a8 = bundle.config.profile.is_moe_35b();
             if flash_next {
                 (trunk_zba, trunk_a4) = prepare_trunk_iu4(gpu, bundle)?;
                 if ep.is_none()
@@ -16983,6 +16984,7 @@ impl Qwen4GpuForward {
         }
         gpu.qwen4_trunk_iu4 = false;
         gpu.qwen4_q8_prefill_wmma = false;
+        gpu.qwen4_q8_prefill_a8 = false;
         for tensor in decode_q8
             .into_iter()
             .filter(decode_copy_is_built)

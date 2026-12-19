@@ -337,7 +337,7 @@ pub(super) fn wide_exact_rows(gpu: &Gpu, rows: usize) -> bool {
     wide_exact_route(gpu.route_rows(rows), gpu.few_row_limit())
 }
 
-/// Whether a Q8_0 trunk projection of `route` routing rows takes the F16 WMMA GEMM: the load
+/// Whether a Q8_0 trunk projection of `route` routing rows takes a batched GEMM: the load
 /// declared it (`Gpu::qwen4_q8_prefill_wmma`) and the call is wider than the few-row window
 /// `few_row_limit` (a verify forward raises that limit to its own width, so its rows stay on
 /// the row-exact launches).
@@ -1316,11 +1316,34 @@ fn project_rotated(
         // Q8_0 trunk, more rows than the few-row window: on a Qwen4 geometry that declared the
         // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
         // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
-        // and otherwise to the scalar kernel below.
+        // and otherwise to the scalar kernel below. On gfx1151 the 35B A8 prefill route
+        // changes arithmetic. The last chunk must use the same recipe as the first.
         (DType::Q8_0, true)
             if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
         {
-            gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+            if gpu.arch_caps.is_gfx1151()
+                && x.dtype == DType::F32
+                && output.dtype == DType::F32
+                && super::q8_prefill::q8_trunk_a8(
+                    &gpu.flags,
+                    gpu.prefill_route_intent(),
+                    gpu.qwen4_q8_prefill_a8,
+                    gpu.graphs.capture_mode || gpu.replay.is_recording(),
+                    weight.m,
+                    weight.k,
+                    rows,
+                )
+            {
+                // The tiled gfx11 W8A8 kernels (64x128 at these widths) are bitwise the 64x64
+                // kernel (`tests/gemm_q8_0_mmq_gfx11_tiles.rs`); they need a 4-byte aligned base.
+                if gpu.q8_mmq_gfx11_supported(weight.k, weight.buf.buf.as_ptr()) {
+                    gpu.gemm_q8_0_mmq_gfx11_batched(weight.buf, x, output, weight.m, weight.k, rows)
+                } else {
+                    gpu.gemm_q8_0_mmq_4w_gfx1151(weight.buf, x, output, weight.m, weight.k, rows)
+                }
+            } else {
+                gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+            }
         }
         // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
         // dequant: gfx1151 few-row calls at K <= 1536 or K = 2560 run row kernels bitwise

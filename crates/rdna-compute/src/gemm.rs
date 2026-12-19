@@ -26943,7 +26943,18 @@ impl Gpu {
             && !self.arch_caps.is_rdna4()
             && k % 32 == 0
             && n > 0
-            && !(self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n % 64 == 0)
+    }
+
+    /// Whether [`Self::gemm_q8_0_batched_chunked`] runs the gfx1151 4-warp 64×64 tile
+    /// (`gemm_q8_0_wmma_4w`). Any `n`: the kernel clamps the X loads and skips the stores of
+    /// a partial last 64-row tile, and each output is bitwise the single-warp kernel's.
+    /// M in 1024..4096 (Qwen4-35B mixer out-projections, M = 2048) takes the tile only at
+    /// prefill widths: few rows would leave the 64-row tile with too few workgroups.
+    pub fn q8_0_wmma_4w_ok(&self, m: usize, n: usize) -> bool {
+        self.arch_caps.is_gfx1151()
+            && m % 64 == 0
+            && n > 0
+            && (m >= 4096 || (m >= 1024 && n >= 256))
     }
 
     /// Whether [`Self::gemm_q8_0_batched_chunked`] on this device and shape runs `gemm_q8_0_wmma`
@@ -26990,8 +27001,9 @@ impl Gpu {
             // gfx1151 prefill widths: the 4-warp 64×64 tile shares each X slice
             // across 4 row tiles. Same per-accumulator dequant and K order as
             // the single-warp kernel, so bitwise identical; 2-3.5× at
-            // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp.
-            if self.arch_caps.is_gfx1151() && m >= 4096 && m % 64 == 0 && n % 64 == 0 {
+            // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp. A ragged N
+            // (a 1147-row prompt) keeps the tile: the last 64-row tile clamps its X loads.
+            if self.q8_0_wmma_4w_ok(m, n) {
                 return self.gemm_q8_0_wmma_4w(a_raw, x, y, m, k, n);
             }
             return self.gemm_q8_0_wmma(a_raw, x, y, m, k, n);
@@ -30530,9 +30542,15 @@ impl Gpu {
                 k,
             );
         }
+        // gfx1151, K <= 2048 (the Qwen4-35B shared expert at a ~1k-row prefill): the tiles above
+        // leave 36 (gate / up, 512 x 2048, 128 x 128) or 40 (down, 2048 x 512, auto 256 x 256)
+        // workgroups for 40 CUs; 64 x 64 and 128 x 128 give 144. Same K order per output.
+        let gfx1151 = self.arch_caps.is_gfx1151();
         let tile = match m {
             0..512 => LdsTile::new(64, 64, 32, 64, 64, false),
+            512..1024 if gfx1151 && k <= 2048 => LdsTile::new(64, 64, 32, 64, 64, false),
             512..1024 => LdsTile::new(128, 128, 32, 64, 64, false),
+            1024..4096 if gfx1151 && k <= 512 => LdsTile::new(128, 128, 32, 64, 64, false),
             _ => {
                 return self.gemm_f16_x_f16_wmma_lds_auto(&w_view, x_f16, y, None, m, k, batch_size)
             }
@@ -31759,11 +31777,6 @@ impl Gpu {
             m % 64,
             0,
             "gemm_q8_0_wmma_4w: M must be a multiple of 64 (got {m})"
-        );
-        debug_assert_eq!(
-            batch_size % 64,
-            0,
-            "gemm_q8_0_wmma_4w: N must be a multiple of 64 (got {batch_size})"
         );
         self.ensure_kernel(
             "gemm_q8_0_wmma_4w",
