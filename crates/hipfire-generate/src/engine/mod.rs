@@ -309,8 +309,7 @@ fn capabilities(
             match crate::dense::gemma4_spec_declines(
                 Some(drafter),
                 false,
-                0.0,
-                false,
+                &hipfire_runtime::sampler::SamplerConfig::greedy(),
                 false,
                 0,
                 1,

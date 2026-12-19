@@ -692,13 +692,14 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         fork.park(one_owner(gpus)?, spec, emitted)?;
         let rows = position + usize::from(fork.cached_seed());
         if let Err(error) = family.transfer_to_lane(gpus, lane, rows, prompt, ran) {
-            let pool = family
-                .lane_store_mut()
-                .as_mut()
-                .and_then(|s| s.windows.as_mut())
-                .ok_or("lost window state during park")?;
-            pool.drafters[lane].unpark(one_owner(gpus)?, spec)?;
-            return Err(error);
+            return Err(refuse_park(error, || {
+                let pool = family
+                    .lane_store_mut()
+                    .as_mut()
+                    .and_then(|s| s.windows.as_mut())
+                    .ok_or("lost window state during park")?;
+                pool.drafters[lane].unpark(one_owner(gpus)?, spec)
+            }));
         }
     } else {
         family.transfer_to_lane(gpus, lane, position, prompt, ran)?;
@@ -712,6 +713,16 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         seed,
     };
     Ok(())
+}
+
+/// A refused row move leaves the request resident, so its window state goes
+/// back to the resident drafter. A failed `unpark` leaves that state in the
+/// lane: the owners changed, so the park reports `Transferred`.
+fn refuse_park(error: LaneTransferError, unpark: impl FnOnce() -> Result<()>) -> LaneTransferError {
+    match unpark() {
+        Ok(()) => error,
+        Err(lost) => LaneTransferError::Transferred(format!("{error}; window rollback: {lost}")),
+    }
 }
 
 impl<F: LaneStateFamily> MeshLanes for F {
@@ -1014,5 +1025,26 @@ mod tests {
             let ack = lane_rows_exact(true, windows, true, Off, 2);
             assert!(!ack.exact && !ack.exact_greedy);
         }
+    }
+
+    /// A refused park always hands the window state back; only a failed
+    /// hand-back changes the owners.
+    #[test]
+    fn a_failed_window_rollback_reports_the_park_transferred() {
+        use crate::mesh_family::LaneTransferError::{Refused, Transferred};
+        let mut unparks = 0;
+        let kept = super::refuse_park(Refused("no room".into()), || {
+            unparks += 1;
+            Ok(())
+        });
+        assert!(matches!(kept, Refused(m) if m == "no room"));
+        let lost = super::refuse_park(Refused("no room".into()), || {
+            unparks += 1;
+            Err("copy failed".into())
+        });
+        assert!(
+            matches!(&lost, Transferred(m) if m.contains("no room") && m.contains("copy failed"))
+        );
+        assert_eq!(unparks, 2);
     }
 }

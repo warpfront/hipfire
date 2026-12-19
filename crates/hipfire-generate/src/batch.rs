@@ -3304,6 +3304,20 @@ fn put_exact_ack(v: &mut serde_json::Value, ack: hipfire_runtime::batch_exact::E
     v["continuous_batch_nonexact"] = serde_json::json!(!ack.exact);
 }
 
+/// `continuous_batch_spec` and `continuous_batch_spec_mode` of an engine-lanes
+/// load ack: the drafter's name when the lanes run its windows.
+fn put_window_spec_ack(
+    v: &mut serde_json::Value,
+    windows: bool,
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+) {
+    v["continuous_batch_spec"] = serde_json::json!(windows);
+    v["continuous_batch_spec_mode"] = drafter
+        .filter(|_| windows)
+        .map_or("off", |spec| spec.name())
+        .into();
+}
+
 fn qwen4_lane_device_receipt(r: &hipfire_arch_qwen4::lane::LaneStoreReceipt) -> serde_json::Value {
     serde_json::json!({
         "kv_backend": r.kv_backend,
@@ -3398,13 +3412,7 @@ pub fn vmm_loaded_ack(
             .as_deref_mut()
             .and_then(|s| s.engine_lanes())
             .is_some_and(|l| l.windows());
-        v["continuous_batch_spec"] = serde_json::json!(windows);
-        v["continuous_batch_spec_mode"] = m
-            .speculator
-            .as_deref()
-            .filter(|_| windows)
-            .map_or("off", |spec| spec.name())
-            .into();
+        put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
         return v.to_string();
     }
     if m.qwen4().is_some() {
@@ -6867,6 +6875,30 @@ mod tests {
             v["ep_rank_resident_bytes"].as_array().map(Vec::len),
             Some(4)
         );
+    }
+
+    #[test]
+    fn window_spec_ack_names_the_drafter_only_with_window_lanes() {
+        let ngram = hipfire_runtime::spec_ngram::ChainSpeculator::new(
+            hipfire_runtime::spec_ngram::NgramDrafter::new(1, 4),
+            4,
+            64,
+            false,
+        );
+        for (windows, drafter, mode) in [
+            (
+                true,
+                Some(&ngram as &dyn hipfire_runtime::spec::Speculator),
+                "ngram",
+            ),
+            (false, Some(&ngram), "off"),
+            (true, None, "off"),
+        ] {
+            let mut v = serde_json::json!({"type": "loaded"});
+            put_window_spec_ack(&mut v, windows, drafter);
+            assert_eq!(v["continuous_batch_spec"], windows);
+            assert_eq!(v["continuous_batch_spec_mode"], mode);
+        }
     }
 
     #[test]
