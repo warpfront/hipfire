@@ -1196,7 +1196,7 @@ struct HipBackend<'a> {
 }
 
 /// Refuse a binding tensor that is not plain device memory of `gpu`.
-fn require_local(gpu: &Gpu, tensor: &GpuTensor) -> Result<()> {
+pub fn require_local(gpu: &Gpu, tensor: &GpuTensor) -> Result<()> {
     let attributes = gpu
         .hip
         .pointer_get_attributes(&tensor.buf)
@@ -3012,6 +3012,7 @@ mod tests {
                 })
                 .collect(),
             collectives: Vec::new(),
+            weight_slices: Vec::new(),
             resources: vec![ResourceShard {
                 entry: ShardSpec::Whole,
                 exit: ShardSpec::Whole,

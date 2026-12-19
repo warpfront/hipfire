@@ -6348,8 +6348,8 @@ enum DenseTpRoute {
     /// The default: the generic mesh executor wherever it admits the load,
     /// else the hand route ([`resolve_dense_tp_route`]).
     Auto,
-    /// The hand dense-TP forward (`load_model_tp_qwen35_dense`): the rollback,
-    /// and the only route for uneven TP3/TP5 splits and dense-TP MTP.
+    /// The reference route for dense TP, required for MTP and the automatic
+    /// choice for uneven layouts until physical parity and performance pass.
     Hand,
     /// The generic mesh executor (`load_model_tp_qwen35_mesh`), forced: a
     /// load it does not admit fails instead of falling back.
@@ -6370,9 +6370,8 @@ fn parse_dense_tp_route(value: Option<&str>) -> Result<DenseTpRoute, String> {
     }
 }
 
-/// `Auto` takes the mesh route unless the load needs what only the hand route
-/// has: an uneven head/FFN split (TP3/TP5 on the 27B) or dense-TP MTP
-/// (`speculation.mtp = on`). Logs the fallback reason. `Hand`/`Mesh` pass through.
+/// `Auto` keeps the hand route for MTP and uneven layouts. Forced `Mesh`
+/// admits uneven layouts for comparison without a product cutover.
 fn resolve_dense_tp_route(
     route: DenseTpRoute,
     config: &qwen35::Qwen35Config,
@@ -6385,9 +6384,11 @@ fn resolve_dense_tp_route(
     let reason = if mtp {
         Some("MTP requested (the mesh route has no MTP verify)".to_string())
     } else {
-        qwen35::mesh_tp::tp_rank_layouts(config, tp)
-            .err()
-            .map(|e| format!("uneven split: {e}"))
+        match qwen35::mesh_tp::tp_rank_layouts(config, tp) {
+            Ok(layouts) if qwen35::mesh_tp::tp_layouts_are_even(config, &layouts) => None,
+            Ok(_) => Some("uneven layout (use route=mesh to compare)".into()),
+            Err(error) => Some(error),
+        }
     };
     match reason {
         Some(reason) => {
@@ -6400,7 +6401,7 @@ fn resolve_dense_tp_route(
 
 #[cfg(test)]
 mod dense_tp_route_tests {
-    use super::{parse_dense_tp_route, DenseTpRoute};
+    use super::{parse_dense_tp_route, qwen35, resolve_dense_tp_route, DenseTpRoute};
 
     #[test]
     fn route_knob_selects_mesh_and_refuses_unknown_values() {
@@ -6416,6 +6417,72 @@ mod dense_tp_route_tests {
                 "{error}"
             );
         }
+    }
+
+    fn dense_route_config() -> qwen35::Qwen35Config {
+        // Avoid the metadata parser, which reads process-wide REAP settings.
+        qwen35::Qwen35Config {
+            dim: 5120,
+            n_layers: 64,
+            vocab_size: 248320,
+            norm_eps: 1e-6,
+            eos_token: 248044,
+            n_heads: 48,
+            n_kv_heads: 8,
+            head_dim: 128,
+            rope_theta: 1_000_000.0,
+            partial_rotary_factor: 0.25,
+            is_vl_text: false,
+            mrope_interleaved: false,
+            mrope_section: [0; 3],
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 48,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            conv_kernel_dim: 4,
+            hidden_dim: 17408,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            moe_intermediate_size: 0,
+            shared_expert_intermediate_size: 0,
+            has_shared_expert: false,
+            norm_topk_prob: false,
+            layer_types: vec![qwen35::LayerType::LinearAttention; 64],
+            paged_experts: false,
+            vram_budget_bytes: u64::MAX,
+            reap_keep: None,
+        }
+    }
+
+    #[test]
+    fn dense_tp_route_resolution_covers_layout_mtp_and_force() {
+        let config = dense_route_config();
+        let even_layouts = qwen35::mesh_tp::tp_rank_layouts(&config, 4).unwrap();
+        assert!(qwen35::mesh_tp::tp_layouts_are_even(&config, &even_layouts));
+        assert_eq!(
+            resolve_dense_tp_route(DenseTpRoute::Auto, &config, 4, false),
+            DenseTpRoute::Mesh
+        );
+
+        for tp in [3, 5] {
+            let layouts = qwen35::mesh_tp::tp_rank_layouts(&config, tp).unwrap();
+            assert!(!qwen35::mesh_tp::tp_layouts_are_even(&config, &layouts));
+            assert_eq!(
+                resolve_dense_tp_route(DenseTpRoute::Auto, &config, tp, false),
+                DenseTpRoute::Hand,
+                "auto route for uneven TP{tp}"
+            );
+            assert_eq!(
+                resolve_dense_tp_route(DenseTpRoute::Mesh, &config, tp, false),
+                DenseTpRoute::Mesh,
+                "forced mesh route for TP{tp}"
+            );
+        }
+
+        assert_eq!(
+            resolve_dense_tp_route(DenseTpRoute::Auto, &config, 4, true),
+            DenseTpRoute::Hand
+        );
     }
 }
 
@@ -6483,8 +6550,7 @@ impl Drop for Qwen35MeshTpStaging {
 /// (`HIPFIRE_DENSE_TP_ROUTE=mesh`): the same signature and preamble as
 /// [`load_model_tp_qwen35_dense`], then `Qwen35TpRank`s provisioned with the
 /// executor's byte-qualified reduction transport. AR decode and chunked
-/// prefill only: MTP, uneven layouts and non-legacy KV backends are refused
-/// before any GPU allocation.
+/// prefill only. MTP is refused before any GPU allocation.
 #[allow(clippy::too_many_arguments)]
 fn load_model_tp_qwen35_mesh(
     path: &str,
