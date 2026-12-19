@@ -369,10 +369,13 @@ fn run_case(gpu: &mut Gpu, case: &Case, seed: u64, st: &mut Stats) -> Result<(),
         check(gpu, &ys, ms, rows, &refs, &tag, st)?;
     }
 
-    // Every export by symbol: incumbent split and pk.
-    for rows in 3..=MAX_R {
+    // Every export by symbol: incumbent split (3..=8) and pk (2..=8).
+    for rows in 2..=MAX_R {
         for (w, s) in CONFIGS {
             for pk in [false, true] {
+                if !pk && rows < 3 {
+                    continue;
+                }
                 let sym = sym_name(case.x4, pk, rows, w, s);
                 let ys = alloc_ys(gpu, ms)?;
                 let views: Vec<GpuTensor> = ys
@@ -490,11 +493,14 @@ fn time_case(gpu: &mut Gpu, case: &Case) -> Result<(), String> {
             "TIME {shape} R={rows} public us={us:.2} GBps={:.0}",
             gbps(us)
         );
-        if rows < 3 {
+        if rows < 2 {
             continue;
         }
         for (w, s) in CONFIGS {
             for pk in [false, true] {
+                if !pk && rows < 3 {
+                    continue;
+                }
                 let sym = sym_name(case.x4, pk, rows, w, s);
                 let us = time_us(gpu, iters, &mut |g, i| {
                     let parts = parts_of(&sets[i % copies], &dummy, ms, &ysv);
@@ -542,6 +548,7 @@ fn cases() -> Vec<Case> {
         single("q38_lm_head", 248320, 2560, true),
         quad("q35_gdn_in_x4", [8192, 4096, 32, 32], 2048, true),
         quad("q35_qsa_in_x4", [8192, 512, 512, 640], 2048, true),
+        single("q35_out_proj", 2048, 4096, true),
     ];
     for k in [256, 512, 768, 1280, 2304] {
         for m in [1, 7, 48, 1001] {
