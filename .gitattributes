@@ -1,6 +1,12 @@
 # Preserve byte-identical benchmark prompts whose whitespace is part of the fixture.
 benchmarks/prompts/qwen38_issue693_longcode_20676.txt whitespace=-trailing-space
 
+# HIP sources and their embedded includes are used to key precompiled kernel packs.
+*.hip text eol=lf
+*.h text eol=lf
+*.cuh text eol=lf
+*.inc text eol=lf
+
 # Generated PeaceMaker tables and LLVM oracle receipts: collapsed in GitHub diffs and language
 # stats, and excluded from ripgrep/agent search by .ignore (scripts/check-pm-generated-pins.py
 # requires the two lists to be equal). They stay committed because regenerating them needs AMD's

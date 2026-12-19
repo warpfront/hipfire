@@ -99,6 +99,7 @@ fn lane_err(msg: impl AsRef<str>) -> HipError {
 /// drift in a singleton's entry header makes assembly fail instead of building
 /// a different kernel.
 fn lane_twin_source(src: &str, header: &str, kernel: &str, twin_define: &str) -> HipResult<String> {
+    let src = kernels::lf_kernel_source(src);
     if src.matches(header).count() != 1 {
         return Err(lane_err(format!(
             "moe lane twin {kernel}: singleton entry header not found exactly once"
@@ -109,10 +110,8 @@ fn lane_twin_source(src: &str, header: &str, kernel: &str, twin_define: &str) ->
         &format!("__device__ __forceinline__ void {kernel}_row_body("),
         1,
     );
-    Ok(format!(
-        "{body}\n#define {twin_define} 1\n{}",
-        kernels::MOE_DECODE_LANES_MQ4RS_GFX1201_SRC
-    ))
+    let wrapper = kernels::lf_kernel_source(kernels::MOE_DECODE_LANES_MQ4RS_GFX1201_SRC);
+    Ok(format!("{body}\n#define {twin_define} 1\n{wrapper}"))
 }
 
 /// Module source by twin name (also used by the kernel registry).
@@ -615,9 +614,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lane_twin_line_endings() {
+        kernels::exact_source_assembly_tests::check_twin_line_endings(
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC,
+            |src| {
+                lane_twin_source(
+                    src,
+                    "extern \"C\" __launch_bounds__(64, 4)\n__global__ void moe_router_softmax_topk_k8_wave64(",
+                    "moe_router_softmax_topk_k8_wave64",
+                    "HIPFIRE_MOE_LANES_ROUTER",
+                )
+            },
+        );
+    }
+
+    #[test]
     fn every_lane_twin_module_assembles_with_its_wrapper() {
         for module in MOE_LANE_MODULES {
             let src = moe_lane_module_source(module).expect(module);
+            assert!(!src.contains("\r\n"), "{module}");
             assert!(src.contains("_row_body("), "{module}: body not wrapped");
             assert!(
                 src.contains(&format!("void {module}(")),
