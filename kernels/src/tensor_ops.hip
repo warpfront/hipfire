@@ -2676,6 +2676,14 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_outputs(
     float* inv4,
     int hidden,
     int state_bf16) {
+#if defined(__gfx1151__)
+    // The 35B BF16 row has exactly eight values per thread per branch.
+    if (hidden == 2048 && state_bf16) {
+        hyper_norm_gate_outputs_body<false>(input, norm_weight, gate_weight, gate_logits,
+                                            normalized16, normalized32, inv4, 2048, 1);
+        return;
+    }
+#endif
     hyper_norm_gate_outputs_body<false>(input, norm_weight, gate_weight, gate_logits,
                                         normalized16, normalized32, inv4, hidden, state_bf16);
 }

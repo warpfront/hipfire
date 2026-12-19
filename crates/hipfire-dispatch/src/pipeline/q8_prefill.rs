@@ -71,7 +71,31 @@ pub fn grouped_sym_tier_admits(arch: &str, tier: PrefillActTier) -> bool {
 /// quantizers allocate through the MMQ scratch). The arch, shape and weight-format conditions are
 /// the call site's ([`grouped_sym_tier_admits`], [`q8_0_prefill_runs`]).
 pub fn prefill_quant_admitted(gpu: &Gpu, rows: usize) -> bool {
-    rows >= PREFILL_QUANT_MIN_ROWS && !gpu.graphs.capture_mode && !gpu.replay.is_recording()
+    quant_admitted(rows, gpu.graphs.capture_mode || gpu.replay.is_recording())
+}
+
+fn quant_admitted(route: usize, recording: bool) -> bool {
+    route >= PREFILL_QUANT_MIN_ROWS && !recording
+}
+
+/// The gfx1151 35B trunk uses the ordinary prefill recipe even for a one-row tail.
+/// The ordinary intent overrides any EP row cap. Decode and verify cannot opt in.
+pub(super) fn q8_trunk_a8(
+    flags: &rdna_compute::FeatureFlags,
+    intent: rdna_compute::prefill_invariant::PrefillRouteIntent,
+    declared: bool,
+    recording: bool,
+    m: usize,
+    k: usize,
+    rows: usize,
+) -> bool {
+    use rdna_compute::prefill_invariant::{route_rows_of, PrefillRouteIntent};
+    let route = route_rows_of(intent.canonical_routing(), 0, rows);
+    declared
+        && !flags.q8_batched_legacy
+        && intent == PrefillRouteIntent::OrdinaryPrefill
+        && quant_admitted(route, recording)
+        && q8_0_weight_admits(&flags.arch, PrefillActTier::A8, m, k).is_ok()
 }
 
 /// Arch half of the tiered Q8_0 GEMM (pure): the weight-shape part of [`q8_0_prefill_runs`] for
@@ -381,6 +405,27 @@ mod tests {
         assert_eq!(PrefillActTier::parse("a5"), None);
         assert_eq!(PrefillActTier::parse(""), None);
         assert_eq!(PrefillActTier::default(), PrefillActTier::F16);
+    }
+
+    #[test]
+    fn q8_trunk_a8_uses_the_ordinary_recipe_even_below_the_row_floor() {
+        use rdna_compute::prefill_invariant::PrefillRouteIntent::*;
+        let mut flags = rdna_compute::FeatureFlags::for_test("gfx1151");
+        for legacy in [false, true] {
+            flags.q8_batched_legacy = legacy;
+            for rows in [1, 40, 63, 64, 80] {
+                let selects = |intent| q8_trunk_a8(&flags, intent, true, false, 4096, 2048, rows);
+                assert_eq!(selects(OrdinaryPrefill), !legacy, "rows={rows}");
+                assert!(!selects(Product), "decode rows={rows}");
+                assert!(!selects(InvariantProfile));
+            }
+        }
+        flags.q8_batched_legacy = false;
+        let selects = |declared, recording| {
+            q8_trunk_a8(&flags, OrdinaryPrefill, declared, recording, 4096, 2048, 64)
+        };
+        assert!(!selects(false, false));
+        assert!(!selects(true, true));
     }
 
     #[test]

@@ -1937,6 +1937,8 @@ pub struct Gpu {
     /// the Qwen4 load from the routed-expert geometry (false for the sealed Flash-Next
     /// geometry, whose Q8F16 trunk overlay keeps the F32 route); false otherwise.
     pub qwen4_q8_prefill_wmma: bool,
+    /// Only the 35B-A3B profile has a KLD allowance for A8 trunk prefill.
+    pub qwen4_q8_prefill_a8: bool,
     /// Artifact-level MQ3V2 (qt49) symmetric grid contract. Set by the model
     /// loader from HFQ `mq3v2.symmetric` metadata after group validation;
     /// false for legacy/asymmetric artifacts.
@@ -3626,6 +3628,7 @@ impl Gpu {
             qwen4_trunk_iu4: false,
             qwen4_trunk_iu4_prefill_scope: false,
             qwen4_q8_prefill_wmma: false,
+            qwen4_q8_prefill_a8: false,
             mq3v2_symmetric: false,
             residual_fold_arm: None,
             residual_fold_pending: None,
