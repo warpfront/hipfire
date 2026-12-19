@@ -2385,8 +2385,7 @@ pub fn generate_gemma4(
     let spec_declined = gemma4_spec_declines(
         m.speculator.as_deref(),
         tools_nonempty,
-        temp,
-        hipfire_runtime::sampler::PenaltyTable::flags_for(&sampler_cfg) != 0,
+        &sampler_cfg,
         logprobs_top_k.is_some(),
         prompt_ids.len(),
         max_tokens,
@@ -2991,13 +2990,15 @@ pub fn gemma4_commit_terminal<W: Write>(
     }
 }
 
-/// Gemma 4 EAGLE spec decode on the generic `generate_spec` core: the
-/// `MtpSpeculator<Gemma4Drafter>` in `m.speculator`, the bundle as
-/// `SpecTarget` and `GemmaSpecEmit`. `reused` prompt tokens come from the
-/// session plan; tool-free only. The request's sampler (temperature,
-/// top-p/k, min-p, penalties, seed) and logprobs reach the drafter through
-/// `configure_request`. Ends on the same two-phase terminal as AR and
-/// publishes the session's snapshots only on commit.
+/// Gemma 4 spec decode on the generic `generate_spec` core: the speculator in
+/// `m.speculator` (EAGLE `MtpSpeculator<Gemma4Drafter>` or the n-gram
+/// `ChainSpeculator`), the bundle as `SpecTarget` and `GemmaSpecEmit`.
+/// `reused` prompt tokens come from the session plan; tool-free only. The
+/// request's sampler (temperature, top-p/k, min-p, penalties, seed) and
+/// logprobs reach the drafter through `configure_request`; an n-gram request
+/// with penalties or logprobs decodes AR (`gemma4_spec_declines`). Ends on the
+/// same two-phase terminal as AR and publishes the session's snapshots only
+/// on commit.
 #[allow(clippy::too_many_arguments)]
 fn generate_gemma4_spec(
     m: &mut LoadedModel,
@@ -3145,8 +3146,7 @@ pub(crate) fn gemma4_spec_engine_done(
 pub(crate) fn gemma4_spec_declines(
     drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
     tools: bool,
-    temp: f32,
-    penalized: bool,
+    sampler: &hipfire_runtime::sampler::SamplerConfig,
     logprobs: bool,
     prompt_len: usize,
     max_tokens: usize,
@@ -3169,16 +3169,53 @@ pub(crate) fn gemma4_spec_declines(
     if s.name() == "ngram" && logprobs {
         return Some("n-gram speculation does not support logprobs");
     }
-    if s.name() == "ngram" && penalized {
+    if s.name() == "ngram" && hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0 {
         return Some("n-gram speculation does not support penalties");
     }
-    if temp > 1e-6 && s.requires_greedy() {
+    if sampler.temperature > 1e-6 && s.requires_greedy() {
         return Some("the drafter verifies greedy requests only");
     }
     if !spec_ctx_request_fits(prompt_len, max_tokens, s.block_size(), cache_cap) {
         return Some("prompt + budget + one verify block exceed max_seq");
     }
     None
+}
+
+#[cfg(test)]
+mod gemma4_spec_declines_tests {
+    use super::gemma4_spec_declines;
+    use hipfire_runtime::sampler::SamplerConfig;
+    use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+
+    /// The n-gram verifier returns greedy picks only: tools, penalties,
+    /// logprobs and sampling decode AR; a plain greedy request verifies.
+    #[test]
+    fn ngram_admits_only_plain_greedy_requests() {
+        let ngram = ChainSpeculator::new(NgramDrafter::new(1, 4), 4, 64, false);
+        let greedy = SamplerConfig::greedy();
+        let declines = |tools, sampler: &SamplerConfig, logprobs, max_tokens| {
+            gemma4_spec_declines(Some(&ngram), tools, sampler, logprobs, 8, max_tokens, 64)
+        };
+        assert_eq!(declines(false, &greedy, false, 16), None);
+        assert!(declines(true, &greedy, false, 16).is_some_and(|r| r.contains("tools")));
+        assert!(declines(false, &greedy, true, 16).is_some_and(|r| r.contains("logprobs")));
+        for (repeat_penalty, presence_penalty) in [(1.1, 0.0), (1.0, 0.5)] {
+            let penalized = SamplerConfig {
+                repeat_penalty,
+                repeat_window: 64,
+                presence_penalty,
+                ..SamplerConfig::greedy()
+            };
+            assert!(declines(false, &penalized, false, 16).is_some_and(|r| r.contains("penalties")));
+        }
+        let sampled = SamplerConfig {
+            temperature: 0.7,
+            ..SamplerConfig::greedy()
+        };
+        assert!(declines(false, &sampled, false, 16).is_some_and(|r| r.contains("greedy")));
+        assert!(declines(false, &greedy, false, 60).is_some_and(|r| r.contains("max_seq")));
+        assert!(gemma4_spec_declines(None, false, &greedy, false, 8, 16, 64).is_some());
+    }
 }
 
 /// Muse Glimmer dense text (arch_id=14) eager AR path.
