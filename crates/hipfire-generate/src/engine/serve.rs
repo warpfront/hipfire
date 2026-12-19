@@ -178,6 +178,7 @@ enum Wire {
     /// Qwen4 AR and LLaMA AR.
     ChatMl {
         started_in_think: bool,
+        tools: bool,
         stop: Vec<String>,
         min_tokens: usize,
         max_think_tokens: usize,
@@ -212,6 +213,8 @@ enum Wire {
     Deepseek4 {
         stream: super::deepseek4::Deepseek4Stream,
     },
+    /// MiniMax-M2 AR and n-gram streams.
+    MiniMax { eos: Vec<u32>, stream: PlainStream },
 }
 
 impl Wire {
@@ -230,7 +233,8 @@ impl Wire {
             Wire::Inkling { .. }
             | Wire::Plain { .. }
             | Wire::Maple { .. }
-            | Wire::Deepseek4 { .. } => false,
+            | Wire::Deepseek4 { .. }
+            | Wire::MiniMax { .. } => false,
         }
     }
 
@@ -243,6 +247,7 @@ impl Wire {
         match self {
             Wire::ChatMl {
                 started_in_think,
+                tools,
                 stop,
                 min_tokens,
                 max_think_tokens,
@@ -252,7 +257,7 @@ impl Wire {
             } => {
                 let spec = ChatMl {
                     started_in_think: *started_in_think,
-                    tools: false,
+                    tools: *tools,
                     stop,
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
@@ -285,7 +290,7 @@ impl Wire {
                 }
                 Ok(out)
             }
-            Wire::Plain { eos, stream, .. } => {
+            Wire::Plain { eos, stream, .. } | Wire::MiniMax { eos, stream } => {
                 let out = stream.emit(eos, host, token)?;
                 if out.0 != Verdict::Eos {
                     streamed.push(token);
@@ -303,6 +308,11 @@ impl Wire {
         }
     }
 
+    fn prompt_committed(&mut self, host: &mut Host<'_>) {
+        if let Wire::MiniMax { stream, .. } = self {
+            stream.emit_think_opener(host);
+        }
+    }
     /// [`super::Emit::window_cap`] of the request's stream.
     fn window_cap(&self) -> Option<usize> {
         match self {
@@ -315,7 +325,8 @@ impl Wire {
             | Wire::Inkling { .. }
             | Wire::Plain { .. }
             | Wire::Maple { .. }
-            | Wire::Deepseek4 { .. } => None,
+            | Wire::Deepseek4 { .. }
+            | Wire::MiniMax { .. } => None,
         }
     }
 
@@ -329,7 +340,9 @@ impl Wire {
             Wire::ChatMl { stream, .. } => stream.finish(out, length),
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
             Wire::Inkling { stream, .. } => stream.finish(out, id, length),
-            Wire::Plain { stream, .. } => stream.finish(out, id, length),
+            Wire::Plain { stream, .. } | Wire::MiniMax { stream, .. } => {
+                stream.finish(out, id, length)
+            }
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
         }
@@ -347,6 +360,7 @@ impl Wire {
     fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
         if let Wire::ChatMl {
             started_in_think,
+            tools,
             stop,
             min_tokens,
             max_think_tokens,
@@ -358,7 +372,7 @@ impl Wire {
         {
             let spec = ChatMl {
                 started_in_think: *started_in_think,
-                tools: false,
+                tools: *tools,
                 stop,
                 min_tokens: *min_tokens,
                 max_think_tokens: *max_think_tokens,
@@ -397,6 +411,10 @@ impl Wire {
             }
             Wire::Deepseek4 { .. } => {
                 done["drafter"] = "ar".into();
+            }
+            Wire::MiniMax { .. } => {
+                done["tok_s"] = done["decode_tok_s"].clone();
+                done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
             }
             _ => {}
         }
@@ -634,6 +652,9 @@ impl Driver {
             GenerationRoute::InklingAr => {
                 super::inkling::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::MiniMaxAr | GenerationRoute::MiniMaxSpec => {
+                super::plain::render_minimax_request(m, &req)
+            }
             GenerationRoute::Qwen2Ar => {
                 super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
             }
@@ -659,8 +680,9 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
-        let qwen_inputs = (route == GenerationRoute::Qwen4Ar && drafter.is_some())
-            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        let qwen_inputs = (matches!(route, GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr)
+            && drafter.is_some())
+        .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
             .original_msg
@@ -730,6 +752,15 @@ impl Driver {
                 stream: MapleStream::new(&spec),
                 spec,
             }
+        } else if request_route == GenerationRoute::MiniMaxAr {
+            let Some(state) = m.state.as_deref() else {
+                refuse(sched, stdout, "MiniMax bundle missing", "validation");
+                return Ok(());
+            };
+            Wire::MiniMax {
+                eos: state.eos_ids(),
+                stream: PlainStream::new_minimax(started_in_think),
+            }
         } else if matches!(route, GenerationRoute::Qwen2Ar | GenerationRoute::DotsOcr) {
             let eos = m
                 .state
@@ -759,11 +790,11 @@ impl Driver {
                 .state
                 .as_deref()
                 .map_or_else(Vec::new, |state| state.eos_ids());
-            if eos.is_empty() {
+            if eos.is_empty() && request_route != GenerationRoute::MiniMaxSpec {
                 return Err("engine lanes need a model that declares its eos".into());
             }
             let relative_pos = route == GenerationRoute::LlamaAr;
-            if relative_pos {
+            if relative_pos || request_route == GenerationRoute::MiniMaxSpec {
                 if let Some(tok) = m.tokenizer.as_ref() {
                     let im_end = tok.encode("<|im_end|>");
                     if im_end.len() == 1 && !eos.contains(&im_end[0]) {
@@ -773,10 +804,12 @@ impl Driver {
             } else {
                 eos.truncate(1);
             }
+            let tools = request_route == GenerationRoute::MiniMaxSpec
+                && req.original_msg.get("tools").is_some();
             let stream = ChatMlStream::new(
                 &ChatMl {
                     started_in_think,
-                    tools: false,
+                    tools,
                     stop: &stop,
                     min_tokens,
                     max_think_tokens: req.max_think_tokens,
@@ -786,6 +819,7 @@ impl Driver {
             );
             Wire::ChatMl {
                 started_in_think,
+                tools,
                 stop,
                 min_tokens,
                 max_think_tokens: req.max_think_tokens,
@@ -984,7 +1018,17 @@ impl Driver {
                 continue;
             }
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
-            let record = committed_record(self.route, live.tag, live.prompt.len(), live.history);
+            let repeated = m
+                .state
+                .as_deref()
+                .and_then(|state| state.record_required(&live.prompt));
+            let record = committed_record(
+                self.route,
+                live.tag,
+                live.prompt.len(),
+                repeated,
+                live.history,
+            );
             match live.held {
                 Some(Place::Resident) => {
                     // The singleton's commit, then the conversation moves into
@@ -1168,7 +1212,14 @@ fn speculative(
         });
     }
     match route {
-        GenerationRoute::Qwen4Spec => {
+        GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec => {
+            if route == GenerationRoute::MiniMaxSpec
+                && (drafter.name() != "ngram" || sampler.temperature > 1e-6)
+            {
+                return Err(Some(
+                    "MiniMax engine speculation supports greedy n-gram only".into(),
+                ));
+            }
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
             let config = crate::qwen::qwen_spec_config(
                 m.arch_id,
@@ -1208,6 +1259,7 @@ fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<(usize, us
     records
         .iter()
         .enumerate()
+        .filter(|(_, r)| prompt.len() > r.prompt_len)
         .filter_map(|(at, r)| {
             let rows = hipfire_runtime::prefix::continuation(&r.tokens, r.required, prompt);
             (rows > 0).then_some((at, rows))
@@ -1303,6 +1355,7 @@ fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u6
             tag,
             required: at,
             tokens: prompt[..at].to_vec(),
+            prompt_len: 0,
         }),
         _ => lanes.free_lane(tag),
     }
@@ -1321,21 +1374,24 @@ fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
     true
 }
 
+/// `repeated`: [`ArchModel::record_required`] of the turn's prompt.
 fn committed_record(
     route: GenerationRoute,
     tag: u64,
     prompt_len: usize,
+    repeated: Option<usize>,
     tokens: Vec<u32>,
 ) -> LaneRecord {
     let required = if route == GenerationRoute::LlamaAr {
         prompt_len
     } else {
-        tokens.len()
+        repeated.unwrap_or(tokens.len())
     };
     LaneRecord {
         tag,
         required,
         tokens,
+        prompt_len,
     }
 }
 
@@ -1599,6 +1655,7 @@ fn park_cancelled(
             tag,
             required: ran.len(),
             tokens: ran.to_vec(),
+            prompt_len: 0,
         });
     } else {
         cancel_lane(lanes, &mut runner.records, tag, prompt);
@@ -2182,7 +2239,8 @@ impl Batch for Ctx<'_> {
             budget,
             live.sampler.clone(),
             live.seed,
-        ))
+        )
+        .with_route(self.route, live.seed))
     }
 
     fn prefill(
@@ -2649,13 +2707,35 @@ impl Batch for Ctx<'_> {
     }
 
     fn commit_prompt(&mut self, idx: usize) {
-        let prompt_len = self.live(idx).prompt.len();
+        let Some(live) = self.lives[idx].as_mut() else {
+            return;
+        };
         let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
             return;
         };
-        let prompt = &self.lives[idx].as_ref().expect("admitted").prompt;
+        let prompt_len = live.prompt.len();
         lane.seq_pos = prompt_len;
-        lane.conversation_tokens.extend_from_slice(prompt);
+        lane.conversation_tokens.extend_from_slice(&live.prompt);
+        let _scope = BatchAttemptScope::enter_for_generation(
+            &live.key.id,
+            live.key.attempt_id,
+            live.admission,
+        );
+        let QwenBatchLane {
+            key,
+            conversation_tokens,
+            seq_pos,
+            ..
+        } = lane;
+        live.wire.prompt_committed(&mut Host {
+            id: &key.id,
+            out: self.stdout,
+            conversation: conversation_tokens,
+            seq_pos,
+            tokenizer: self.tokenizer,
+            prompt: &live.prompt,
+            t0: live.t0,
+        });
     }
 
     fn emit(&mut self, idx: usize, token: u32) -> Result<(Verdict, Vec<u32>), String> {
@@ -2742,14 +2822,24 @@ mod tests {
 
     #[test]
     fn llama_followup_reuses_only_the_matching_part_of_the_answer() {
-        let record = |route| committed_record(route, 1, 2, vec![10, 11, 12, 198, 198]);
-        let records = [record(GenerationRoute::LlamaAr)];
+        let record =
+            |route, repeated| committed_record(route, 1, 2, repeated, vec![10, 11, 12, 198, 198]);
         // The text renderer encodes the two generated newlines as one token.
         let followup = [10, 11, 12, 1116, 20, 21];
+        let records = [record(GenerationRoute::LlamaAr, None)];
         assert_eq!(continued_record(&records, &followup), Some((0, 3)));
+        // A family whose follow-up repeats only the first token of the turn's
+        // prompt (MiniMax's generation header) reuses the common prefix.
+        let records = [record(GenerationRoute::MiniMaxAr, Some(1))];
+        assert_eq!(continued_record(&records, &[10, 11, 99, 20]), Some((0, 2)));
+        assert_eq!(continued_record(&records, &[99, 11, 12, 20]), None);
+        // A twin conversation whose prompt equals the turn's prompt (2 rows)
+        // is no follow-up: it does not take the record.
+        assert_eq!(continued_record(&records, &[10, 11]), None);
+        let records = [record(GenerationRoute::LlamaAr, None)];
         assert_eq!(continued_record(&records, &[10, 99, 12]), None);
         assert_eq!(continued_record(&records, &[10, 11]), None);
-        let records = [record(GenerationRoute::Qwen2Ar)];
+        let records = [record(GenerationRoute::Qwen2Ar, None)];
         assert_eq!(continued_record(&records, &followup), None);
         assert_eq!(
             continued_record(&records, &[10, 11, 12, 198, 198, 20]),

@@ -19,6 +19,130 @@ use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::tokenizer::{TokenTextStream, Tokenizer};
 use std::io::{Stdout, Write};
 
+/// Render MiniMax-M2's trained prompt frame for legacy and engine requests.
+pub fn render_minimax_prompt(
+    m: &LoadedModel,
+    prompt: &str,
+    system: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+    history: Option<&[Message]>,
+    max_think_tokens: usize,
+) -> Result<(Vec<u32>, bool), String> {
+    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    let Some(template) = m.chat_template.as_ref() else {
+        return Ok((
+            ChatFrame {
+                tokenizer,
+                system,
+                user: prompt,
+                assistant_prefix: AssistantPrefix::Plain,
+                raw: false,
+            }
+            .build(),
+            false,
+        ));
+    };
+    let frame = JinjaChatFrame {
+        tokenizer,
+        template,
+        system,
+        user: prompt,
+        enable_thinking: max_think_tokens != 1,
+        bos_token: None,
+        reasoning_strength: None,
+        reasoning_effort: None,
+    };
+    let rendered = if tools.is_some() || history.is_some() {
+        let synthesized: Vec<Message>;
+        let messages = match history {
+            Some(history) => history,
+            None => {
+                let mut messages = Vec::new();
+                if let Some(system) = system {
+                    messages.push(Message {
+                        role: Role::System,
+                        content: system.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: prompt.to_string(),
+                    reasoning_content: None,
+                    name: None,
+                    rendered_name: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_plan: String::new(),
+                });
+                synthesized = messages;
+                &synthesized
+            }
+        };
+        frame.render_messages(messages, tools, None)
+    } else {
+        frame.render()
+    };
+    match rendered {
+        Ok(rendered) => {
+            let primed_think = rendered.trim_end().ends_with("<think>");
+            Ok((tokenizer.encode(&rendered), primed_think))
+        }
+        Err(error) => {
+            eprintln!(
+                "[daemon] jinja render failed in minimax path ({error}) — falling back to Plain"
+            );
+            Ok((
+                ChatFrame {
+                    tokenizer,
+                    system,
+                    user: prompt,
+                    assistant_prefix: AssistantPrefix::Plain,
+                    raw: false,
+                }
+                .build(),
+                false,
+            ))
+        }
+    }
+}
+
+/// Render a batched MiniMax request as the singleton route does.
+pub fn render_minimax_request(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<(Vec<u32>, bool), (String, &'static str)> {
+    if req.max_tokens == 0 {
+        return Err(("max_tokens must be > 0".to_string(), "validation"));
+    }
+    let msg = &req.original_msg;
+    let prompt = hipfire_runtime::tokenizer::maybe_normalize_prompt(
+        msg.get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Hello"),
+    );
+    let history = hipfire_engine::prompt::parse_generate_messages(msg)
+        .map_err(|e| (format!("invalid messages field: {e}"), "validation"))?;
+    let tools = msg
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|tools| tools.as_slice());
+    render_minimax_prompt(
+        m,
+        &prompt,
+        msg.get("system").and_then(|v| v.as_str()),
+        tools,
+        history.as_deref(),
+        req.max_think_tokens,
+    )
+    .map_err(|error| (error, "validation"))
+}
+
 /// Render a Qwen2 request's prompt ids identically to `generate_qwen2` on
 /// single-turn prompts, and through `JinjaChatFrame::render_messages` when a
 /// `messages` history is present.
@@ -184,17 +308,60 @@ impl WireProtocol for PlainWire<'_> {
     }
 }
 
-/// Per-request stream state for `PlainWire` (shared with `engine/serve.rs`).
+/// MiniMax-M2's raw UTF-8 stream, with its template-primed think opener.
+pub struct MiniMaxWire<'a> {
+    pub eos: &'a [u32],
+    pub started_in_think: bool,
+}
+
+impl WireProtocol for MiniMaxWire<'_> {
+    fn started_in_think(&self) -> bool {
+        self.started_in_think
+    }
+
+    fn open<'a>(&'a self, host: Host<'a>) -> Box<dyn ProtocolEmit + 'a> {
+        Box::new(PlainEmit {
+            stream: PlainStream::new_minimax(self.started_in_think),
+            eos: self.eos,
+            host,
+        })
+    }
+
+    fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
+        done["tok_s"] = done["decode_tok_s"].clone();
+        done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
+    }
+}
+
+/// Per-request stream state for plain MiniMax, Qwen2 and dots-ocr text.
 pub struct PlainStream {
     text: TokenTextStream,
     generated: usize,
+    think_opener: bool,
 }
 
 impl PlainStream {
     pub fn new() -> Self {
+        Self::new_minimax(false)
+    }
+
+    pub fn new_minimax(started_in_think: bool) -> Self {
         Self {
             text: TokenTextStream::new(),
             generated: 0,
+            think_opener: started_in_think,
+        }
+    }
+
+    pub(crate) fn commit_prompt(&mut self, host: &mut Host<'_>) {
+        *host.seq_pos = host.prompt.len();
+        host.conversation.extend_from_slice(host.prompt);
+        self.emit_think_opener(host);
+    }
+
+    pub(crate) fn emit_think_opener(&mut self, host: &mut Host<'_>) {
+        if std::mem::take(&mut self.think_opener) {
+            emit_dense_token_text(host.out, host.id, "<think>\n");
         }
     }
 
@@ -249,8 +416,7 @@ struct PlainEmit<'a> {
 
 impl Emit for PlainEmit<'_> {
     fn commit_prompt(&mut self) {
-        *self.host.seq_pos = self.host.prompt.len();
-        self.host.conversation.extend_from_slice(self.host.prompt);
+        self.stream.commit_prompt(&mut self.host);
     }
 
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String> {
@@ -356,6 +522,84 @@ impl ProtocolEmit for LlamaEmit<'_> {
     fn commit_turn(&mut self, _cache: &mut AsstTurnCache) {}
 }
 
+/// Run MiniMax AR on the engine loop when enabled, or fall back to legacy.
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_minimax_engine(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut Stdout,
+    id: &str,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[Message]>,
+    max_think_tokens: usize,
+    sampler: SamplerConfig,
+    max_tokens: usize,
+    request_seed: u32,
+) -> bool {
+    if !super::runs_on_engine(GenerationRoute::MiniMaxAr) {
+        return false;
+    }
+    let (prompt_tokens, started_in_think) = match render_minimax_prompt(
+        m,
+        prompt,
+        system_prompt,
+        tools,
+        messages_history,
+        max_think_tokens,
+    ) {
+        Ok(rendered) => rendered,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            return true;
+        }
+    };
+    if prompt_tokens.is_empty() {
+        emit_active_attempt_error(
+            stdout,
+            Some(id),
+            "empty prompt after tokenize",
+            "validation",
+            false,
+            false,
+        );
+        return true;
+    }
+    let Some(state) = m.state.as_deref() else {
+        return false;
+    };
+    let eos = state.eos_ids();
+    let protocol = MiniMaxWire {
+        eos: &eos,
+        started_in_think,
+    };
+    let request = super::run::Request {
+        sampler,
+        max_tokens,
+        seed: request_seed,
+        opened: false,
+        context_fit: false,
+        spec: None,
+        generated_only_penalties: false,
+    };
+    match super::run::run(
+        m,
+        gpu,
+        stdout,
+        id,
+        GenerationRoute::MiniMaxAr,
+        &prompt_tokens,
+        &protocol,
+        request,
+    ) {
+        super::run::Outcome::Served => true,
+        super::run::Outcome::Declined(reason) => {
+            super::fell_back(id, Fallback::EngineToLegacy, &reason);
+            false
+        }
+    }
+}
 /// Run a Qwen2 AR request on the engine loop when enabled. Returns `true` if
 /// the request reached a terminal (served or refused), or `false` when the
 /// engine declined and the caller must fall through to legacy `generate_qwen2`.

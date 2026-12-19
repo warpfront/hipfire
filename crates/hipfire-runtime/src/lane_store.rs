@@ -129,6 +129,12 @@ pub trait LaneStateFamily: LaneEpoch {
     fn runs_windows(&self) -> bool {
         true
     }
+    /// The resident turn's start: the reused prefix of its prompt. A park
+    /// keeps it as the lane's rewind mark ([`MeshLanes::rewind_point`]), so a
+    /// cancelled turn keeps its conversation's committed prefix. 0: no mark.
+    fn turn_start(&self) -> usize {
+        0
+    }
     /// Fork the model-specific drafter. Token-only drafters need no family hook.
     fn fork_drafter(
         &self,
@@ -267,6 +273,8 @@ struct Lane {
     position: usize,
     /// A window lane's pending seed: emitted, not in the state.
     seed: u32,
+    /// [`LaneStateFamily::turn_start`] at the park; 0 = no mark.
+    mark: usize,
 }
 
 impl LaneSlots {
@@ -678,6 +686,8 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
             resident_position
         )));
     }
+    // The transfer resets the resident state, its turn start included.
+    let mark = family.turn_start();
     let lane = family
         .lane_store()
         .ok_or("no engine lanes staged")?
@@ -710,6 +720,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         tag: Some(tag),
         position,
         seed,
+        mark,
     };
     Ok(())
 }
@@ -789,6 +800,16 @@ impl<F: LaneStateFamily> MeshLanes for F {
         LaneStateFamily::keeps_records(self)
     }
 
+    fn rewind_point(&self, tag: u64) -> Option<usize> {
+        let store = self.lane_store()?;
+        let mark = store.lanes[store.lane_of(tag).ok()?].mark;
+        (mark > 0).then_some(mark)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        crate::mesh_family::dense_turn_mark(self.turn_start(), ran)
+    }
+
     fn windows(&self) -> bool {
         self.lane_store()
             .is_some_and(|store| store.windows.is_some())
@@ -841,6 +862,7 @@ mod tests {
                     tag,
                     position: 0,
                     seed: 0,
+                    mark: 0,
                 })
                 .collect(),
             alloc: LaneAlloc {

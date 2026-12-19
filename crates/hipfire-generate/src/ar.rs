@@ -3786,13 +3786,46 @@ pub fn generate(
             return;
         }
         GenerationRoute::MiniMaxAr => {
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::MiniMaxAr) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::plain::try_run_minimax_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                tools,
+                messages_history,
+                max_think_tokens,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+            ) {
+                return;
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
                 assistant_prefix,
                 think_mode,
             );
-            let _ = (repeat_penalty, repeat_window);
             crate::dense::generate_minimax(
                 m,
                 gpu,

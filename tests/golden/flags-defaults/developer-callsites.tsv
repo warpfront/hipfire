@@ -369,7 +369,7 @@ developer_callsite	*	HIPFIRE_MAPLE_DUMP_HIDDEN#developer_var=ok
 developer_callsite	*	HIPFIRE_MAPLE_FORCE_FULL_CAUSAL#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_MEMSET_DUMP#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_MESH_TRANSPORT#developer_var=ok.as_deref
-developer_callsite	*	HIPFIRE_MINIMAX_BATCH_PREFILL#developer_var_os=map_or(true, |v| v != "0")
+developer_callsite	*	HIPFIRE_MINIMAX_BATCH_PREFILL#developer_var_os=is_none_or
 developer_callsite	*	HIPFIRE_MINIMAX_CAPTURE_POSTATTN#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_MINIMAX_ENABLE_DOWN_AWQ#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_MINIMAX_EXPERT_MQ2L#developer_var_os=is_some

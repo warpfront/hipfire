@@ -7,9 +7,9 @@
 //!
 //! `impl SpecTarget for MiniMaxBundle` lets the model-free `NgramSpeculator`
 //! drive a MiniMax-M2 target (arch_id=10) with no arch knowledge. Pure GQA
-//! attention with NO recurrent state, so `commit_prefix` is a no-op (the
-//! accepted-prefix KV the verify wrote is already correct; the rejected tail is
-//! overwritten by the next verify). Same structural pattern as qwen2 (arch_id=7).
+//! attention has no recurrent state; `commit_prefix` rewinds the KV cursor so
+//! rejected verify rows are not committed, and terminal stops repair that
+//! committed prefix. Same structural pattern as qwen2 (arch_id=7).
 //!
 //! [`MiniMaxBundle`] is defined here (in the arch crate) so that `SpecTarget`
 //! can be implemented for it without orphan-rule violations — exactly the
@@ -30,11 +30,12 @@ pub struct MiniMaxBundle {
     pub config: MiniMaxConfig,
     pub weights: MiniMaxWeights,
     pub state: MiniMaxState,
+    pub(crate) engine: crate::engine::MiniMaxEngineState,
     pub eos_tok: u32,
 }
 
-/// MiniMax verify scratch: nothing persistent. Pure attention → no recurrent
-/// snapshot to carry between windows.
+/// MiniMax verify scratch: pure attention has no recurrent model state to
+/// snapshot. The lane drafter's window state is managed separately.
 pub struct MiniMaxSpecScratch;
 
 impl SpecScratch for MiniMaxSpecScratch {
@@ -75,31 +76,57 @@ impl SpecTarget for MiniMaxBundle {
         abort: &dyn Fn() -> bool,
         _hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<SpecAdvance, String> {
-        // Pure attention: "reset" rewinds the position cursor; the per-token
-        // prefill then overwrites KV at the absolute positions it writes.
+        // Pure attention: "reset" rewinds the position cursor; the prefill
+        // then overwrites KV at the absolute positions it writes.
         if reset {
             self.state.reset();
         }
+        self.engine.mark_reused(start_pos);
         self.state.n_tokens = start_pos;
-        let mut last_logits: Vec<f32> = Vec::new();
-        for &tok in tokens {
+        // The AR prompt's batched chunks (`MiniMaxEngineBindings`), not one
+        // decode per token: a 74-token n-gram prompt took 2.6 s token by token.
+        let batched = self.uses_batched_prefill();
+        let step = if batched {
+            crate::engine::MINIMAX_BATCH_PREFILL_CHUNK
+        } else {
+            1
+        };
+        for chunk in tokens.chunks(step) {
             if abort() {
-                self.state.reset();
+                // The caller can still park the prefix that this advance did not overwrite.
+                self.state.n_tokens = start_pos;
                 return Ok(SpecAdvance::Aborted);
             }
-            let position = self.state.n_tokens as u32;
-            // decode_step downloads + returns the full logits Vec<f32>.
-            // decode_step_body also sets state.n_tokens = position + 1.
-            last_logits = crate::forward::decode_step(
-                &self.config,
-                &self.weights,
-                &mut self.state,
-                gpu,
-                tok,
-                position,
-            )
-            .map_err(|e| format!("{e:?}"))?;
+            let position = self.state.n_tokens;
+            let advanced = if batched {
+                crate::forward::forward_rows(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    chunk,
+                    position,
+                    None,
+                )
+            } else {
+                crate::forward::decode_device(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    chunk[0],
+                    position as u32,
+                )
+            };
+            advanced.map_err(|e| format!("{e:?}"))?;
         }
+        // An empty advance keeps the old contract: no logits row.
+        let last_logits = if tokens.is_empty() {
+            Vec::new()
+        } else {
+            gpu.download_f32(&self.state.logits)
+                .map_err(|e| format!("minimax spec_advance logits: {e:?}"))?
+        };
         let last_argmax = last_logits
             .iter()
             .copied()
@@ -156,13 +183,30 @@ impl SpecTarget for MiniMaxBundle {
         &mut self,
         _gpu: &mut Gpu,
         _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
-        // Pure attention: verify's accepted-prefix KV is already correct, and the
-        // rejected tail is overwritten by the next verify. Nothing to rewind.
+        self.state.n_tokens = position + accept_len + 1;
         Ok(())
+    }
+
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = hipfire_runtime::spec::dense_terminal_repair(
+            position,
+            replay.len(),
+            self.state.n_tokens.saturating_sub(1),
+        );
+        if let Some(end) = end {
+            self.state.n_tokens = end;
+        }
+        Ok(end.is_some())
     }
 
     fn eos_token(&self) -> u32 {
@@ -172,7 +216,4 @@ impl SpecTarget for MiniMaxBundle {
     fn ctx_capacity(&self) -> usize {
         self.state.max_seq
     }
-
-    // kv_cache_mut: defaulted to `None` — MiniMaxState uses its own KvCache
-    // (not the shared llama::KvCache).
 }

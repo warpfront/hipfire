@@ -132,9 +132,13 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
         if m.speculator.is_none() {
             return Err("no speculator is attached".into());
         }
-    } else if m.speculator.is_some() {
-        // The engine's rollback attests the target only; a load with a
-        // drafter keeps its legacy loop, whose rollback resets both.
+    } else if m
+        .speculator
+        .as_deref()
+        .is_some_and(|d| m.arch_id != 10 || d.name() != "ngram")
+    {
+        // AR rollback only resets the target. MiniMax's CPU n-gram drafter
+        // has no target state and takes no part in a sampled AR request.
         return Err("a speculator is attached".into());
     }
     let (Some(state), Some(_)) = (m.state.as_deref_mut(), m.tokenizer.as_ref()) else {
@@ -321,6 +325,7 @@ impl Job<'_> {
             }
         };
         let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
+            .with_route(route, request.seed)
             .with_generated_only_penalties(request.generated_only_penalties);
         let (exit, prompt_done) = match family.begin_prompt(gpus, prompt, reused) {
             Err(error) => (Exit::Failed(error), None),
@@ -469,6 +474,7 @@ impl Job<'_> {
                         | GenerationRoute::RaonSpec
                         | GenerationRoute::LlamaSpec
                         | GenerationRoute::Qwen2Spec
+                        | GenerationRoute::MiniMaxSpec
                 ) {
                     // The DFlash handler already fitted the final prompt.
                     n
