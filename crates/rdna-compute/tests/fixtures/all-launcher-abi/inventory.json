@@ -248,11 +248,11 @@
       "anchor": "kernels/qwen4_g942_gdn_verify_hipcc_gfx942.co",
       "symbols": [
         "qwen4_g942_gdn_verify_capture_f32",
-        "qwen4_g942_gdn_verify_rollback_f32",
+        "qwen4_g942_gdn_verify_rollback_f32_v2",
         "qwen4_g942_gdn_verify_conv_params_k4",
         "qwen4_g942_gdn_verify_gate_batched"
       ],
-      "reason": "Byte-identical four-entry gfx942 GDN verify Route-A twin with strict typed control and wait proofs and exact-image hardware receipt. Owner live launches must independently pass all-launcher ABI; no dispatch or obligation exemption."
+      "reason": "The rollback v2 symbol rejects older images with the shared-discard race. The twin has strict typed control and wait proofs; any hardware receipt must bind this anchor and image. Every live launcher keeps its ABI check."
     },
     "kernels/gemm_bf16_mfma_gfx942_rows16_pm_gfx942.hxaco": {
       "hip_source": "kernels/src/gemm_bf16_mfma.gfx942.hip",
@@ -509,6 +509,7 @@
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_ensure": "GDN lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_f32 method contains the required independently checked live blob site.",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_capture_ensure": "GDN capture lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_capture_f32 method retains its independently checked live blob site; no symbol is exempted from live launch coverage.",
     "crates/rdna-compute/src/cdna/gfx942.rs::ensure_gdn_verify_kernel": "Selects the exact gfx942 verify entry and loads its module (or the original tensor_ops module off-target); never launches. Every capture/rollback/conv/gate caller retains its independently checked live launch site; no symbol is exempt from coverage.",
+    "crates/rdna-compute/src/tensor_ops.rs::gated_delta_rollback_lanes": "Preloads the gfx942 rollback entry before state repairs; no direct launch. The checked gfx942 launch remains in gated_delta_rollback_layers_g942.",
     "crates/rdna-compute/src/cdna/gfx942_qsa_lanes.rs::g942_qsa_lanes_ensure": "QSA lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. All five required blob launch sites remain checked in qwen4_qsa_lanes_core; no symbol is exempted from live launch coverage.",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_wide_ensure": "wide module loader: ensure_kernel or ensure_embedded_kernel only, never launches; gemm_bf16_mfma_gfx942_wide calls it and its actual params/blob site checks all three returned entry names",
     "crates/rdna-compute/src/cdna/gfx942.rs::wide_entry": "pure WIDE_ENTRIES selector returning the symbol, tile rows and chunk size; never launches or loads; gemm_bf16_mfma_gfx942_wide consumes the returned symbol at its checked live launch site",

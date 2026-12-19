@@ -515,9 +515,11 @@ const QWEN4_G942_GDN_VERIFY_SRC: &str =
     include_str!("../../../../kernels/src/qwen4_g942_gdn_verify.gfx942.hip");
 /// The exact-gfx942 GDN verify-window module (its own cache key and twin seat).
 pub const QWEN4_G942_GDN_VERIFY_MODULE: &str = "qwen4_g942_gdn_verify";
-/// `(tensor_ops entry, gfx942 verify module entry)`: the four entries whose gfx942 launches live in
-/// [`QWEN4_G942_GDN_VERIFY_MODULE`]. The names differ (the per-context function table is keyed by
-/// entry name, so the module cannot reuse the tensor_ops symbols); every body is a verbatim copy.
+/// (`QWEN4_G942_GDN_VERIFY_MODULE`): the entries differ from the tensor_ops names so they cannot
+/// collide in the per-context function table. The rollback entry is versioned to reject older
+/// images with a race on the shared discard buffer.
+/// The capture, convolution and gate bodies are verbatim copies; rollback adapts its layer table
+/// to the global address space.
 pub const QWEN4_G942_GDN_VERIFY_ENTRIES: [(&str, &str); 4] = [
     (
         "gated_delta_step_halves_state128_persistent256_capture_f32",
@@ -525,7 +527,7 @@ pub const QWEN4_G942_GDN_VERIFY_ENTRIES: [(&str, &str); 4] = [
     ),
     (
         "gated_delta_rollback_layers_f32",
-        "qwen4_g942_gdn_verify_rollback_f32",
+        "qwen4_g942_gdn_verify_rollback_f32_v2",
     ),
     (
         "gated_delta_conv_bf16_f32_batched_k4",
@@ -573,7 +575,7 @@ pub(crate) fn ensure_gdn_verify_kernel(
     }
     let own = match kernel {
         "qwen4_g942_gdn_verify_capture_f32"
-        | "qwen4_g942_gdn_verify_rollback_f32"
+        | "qwen4_g942_gdn_verify_rollback_f32_v2"
         | "qwen4_g942_gdn_verify_conv_params_k4"
         | "qwen4_g942_gdn_verify_gate_batched" => kernel,
         _ => {
