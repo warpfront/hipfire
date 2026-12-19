@@ -906,25 +906,7 @@ impl Driver {
                 stream: Box::new(stream),
             }
         };
-        let s = &req.sampling;
-        let sampler = if route == GenerationRoute::MapleAr {
-            // `generate_maple` ignores the sampling fields: greedy.
-            SamplerConfig::greedy()
-        } else if route == GenerationRoute::GlimmerAr {
-            super::glimmer::sampler(s.temp, s.top_p, s.top_k)
-        } else {
-            SamplerConfig {
-                temperature: s.temp,
-                top_p: s.top_p,
-                repeat_penalty: s.repeat_penalty,
-                repeat_window: s.repeat_window,
-                presence_penalty: s.presence_penalty,
-                frequency_penalty: s.frequency_penalty,
-                blocked_tokens: Vec::new(),
-                top_k: s.top_k,
-                min_p: s.min_p,
-            }
-        };
+        let sampler = lane_sampler(route, &req.sampling);
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
@@ -1241,6 +1223,26 @@ fn admit_lane_budget(
             _ => fit_max_tokens_if(fit, n, used, cap),
         },
     )
+}
+
+/// The sampler of a lane request, as its singleton route samples.
+fn lane_sampler(route: GenerationRoute, s: &BatchSampling) -> SamplerConfig {
+    match route {
+        // `generate_maple` ignores the sampling fields: greedy.
+        GenerationRoute::MapleAr => SamplerConfig::greedy(),
+        GenerationRoute::GlimmerAr => super::glimmer::sampler(s.temp, s.top_p, s.top_k),
+        _ => SamplerConfig {
+            temperature: s.temp,
+            top_p: s.top_p,
+            repeat_penalty: s.repeat_penalty,
+            repeat_window: s.repeat_window,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            blocked_tokens: Vec::new(),
+            top_k: s.top_k,
+            min_p: s.min_p,
+        },
+    }
 }
 
 /// A Glimmer lane cannot serve this prompt whole: with the trailer row and
@@ -2968,6 +2970,52 @@ mod tests {
             .map(|msg| tag(&msg))
             .collect();
         assert_eq!(order, ["A", "B", "generate"]);
+    }
+
+    /// HIPF-1484 S1: each lane route samples as its singleton does: Maple
+    /// greedy, Glimmer without penalties or min_p (zero top-k is none), every
+    /// other route (DeepSeek4 included) with the request's full sampling.
+    #[test]
+    fn lane_sampler_follows_the_singleton_route() {
+        let s = BatchSampling {
+            temp: 0.7,
+            top_p: 0.9,
+            top_k: Some(0),
+            min_p: Some(0.05),
+            repeat_penalty: 1.3,
+            presence_penalty: 0.4,
+            frequency_penalty: 0.2,
+            repeat_window: 64,
+        };
+        let view = |c: SamplerConfig| {
+            (
+                c.temperature,
+                c.top_p,
+                c.top_k,
+                c.min_p,
+                c.repeat_penalty,
+                c.repeat_window,
+                c.presence_penalty,
+                c.frequency_penalty,
+            )
+        };
+        assert_eq!(
+            view(lane_sampler(GenerationRoute::MapleAr, &s)),
+            (0.0, 1.0, None, None, 1.0, 0, 0.0, 0.0)
+        );
+        assert_eq!(
+            view(lane_sampler(GenerationRoute::GlimmerAr, &s)),
+            (0.7, 0.9, None, None, 1.0, 0, 0.0, 0.0)
+        );
+        let full = (0.7, 0.9, Some(0), Some(0.05), 1.3, 64, 0.4, 0.2);
+        for route in [
+            GenerationRoute::Deepseek4Ar,
+            GenerationRoute::Qwen4Ar,
+            GenerationRoute::Gemma4Ar,
+            GenerationRoute::LlamaAr,
+        ] {
+            assert_eq!(view(lane_sampler(route, &s)), full, "{route:?}");
+        }
     }
 
     /// HIPF-1456 S2: while a handoff waits, the driver drains no arrival: an
