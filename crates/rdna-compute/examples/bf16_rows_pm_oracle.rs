@@ -1344,7 +1344,7 @@ impl HcDiagnostic {
         const FOLD: &str =
             "    float value = (quarter[0] + quarter[1]) + (quarter[2] + quarter[3]);";
         if diagnostic_sha(SOURCE.as_bytes())
-            != "8a4b2c8402369979f8432599150ad24dbbfe337490d16aa893c516608ae6831b"
+            != "b3a0a08b28001d9b42f7335f6ed56e426a4c2080f20eb109e726fb1b261ab07e"
         {
             return Err(
                 "actual C1 diagnostic source hash changed; re-anchor instrumentation".into(),

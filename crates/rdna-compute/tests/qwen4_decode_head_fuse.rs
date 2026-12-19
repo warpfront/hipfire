@@ -51,9 +51,9 @@ fn fill(seed: &mut u64, n: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// `rows` x K BF16 weights as raw little-endian bytes.
-fn bf16_rows(seed: &mut u64, rows: usize) -> Vec<u8> {
-    fill(seed, rows * K, 0.25)
+/// `rows` x `k` BF16 weights as raw little-endian bytes.
+fn bf16_rows(seed: &mut u64, rows: usize, k: usize) -> Vec<u8> {
+    fill(seed, rows * k, 0.25)
         .into_iter()
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
         .collect()
@@ -90,10 +90,10 @@ fn check_shape(gpu: &mut Gpu, (m_router, m_selector, m_shared): (usize, usize, u
     let x_data = fill(&mut seed, K, 2.0);
     let x = gpu.upload_f32(&x_data, &[K]).expect("upload x");
     let w_router = gpu
-        .upload_raw(&bf16_rows(&mut seed, m_router), &[m_router * K * 2])
+        .upload_raw(&bf16_rows(&mut seed, m_router, K), &[m_router * K * 2])
         .unwrap();
     let w_selector = gpu
-        .upload_raw(&bf16_rows(&mut seed, m_selector), &[m_selector * K * 2])
+        .upload_raw(&bf16_rows(&mut seed, m_selector, K), &[m_selector * K * 2])
         .unwrap();
     let w_gate = gpu
         .upload_raw(&q8_rows(&mut seed, m_shared), &[m_shared * Q8_ROW_BYTES])
@@ -193,6 +193,41 @@ fn qwen4_decode_head_fuse_bitwise_incumbent() {
     for round in 0..3 {
         for shape in SHAPES {
             check_shape(&mut gpu, shape, round);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an exact-gfx1151 GPU"]
+fn router_x4_k2048_matches_single_projections() {
+    let mut gpu = Gpu::init().unwrap();
+    if !gpu.arch_caps.is_gfx1151() {
+        return;
+    }
+    let mut seed = 0x1097_0009;
+    let k = 2048;
+    for rows in [[256, 1, 0, 0], [37, 3, 5, 33]] {
+        let x = gpu.upload_f32(&fill(&mut seed, k, 2.0), &[k]).unwrap();
+        let weights = rows.map(|m: usize| {
+            let data = bf16_rows(&mut seed, m.max(1), k);
+            gpu.upload_raw(&data, &[data.len()]).unwrap()
+        });
+        let out = rows.map(|m| sentinel(&mut gpu, m + 1));
+        gpu.gemv_bf16_xf32_x4(
+            std::array::from_fn(|i| (&weights[i], &out[i], rows[i])),
+            &x,
+            k,
+        )
+        .unwrap();
+        for (i, m) in rows.into_iter().enumerate() {
+            let reference = sentinel(&mut gpu, m + 1);
+            if m != 0 {
+                gpu.gemv_bf16_xf32(&weights[i], &x, &reference, m, k)
+                    .unwrap();
+            }
+            let want = bits(&gpu, &reference);
+            assert!(!want[..m].contains(&SENTINEL));
+            assert_eq!(bits(&gpu, &out[i]), want);
         }
     }
 }
