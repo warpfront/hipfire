@@ -17,6 +17,7 @@ DIR/EVIDENCE.md.
 """
 
 import argparse
+import contextlib
 import copy
 import fcntl
 import hashlib
@@ -25,6 +26,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -1249,6 +1251,7 @@ def self_test():
     conc_self_test()
     perf_self_test()
     batch_occupancy_self_test()
+    fixture_sha256_self_test()
     print("self-test ok")
 
 
@@ -4123,6 +4126,106 @@ def sha256_cached(path, out):
     return cache[key]
 
 
+def fixture_sha256(path, out):
+    """Fixture sha256 from `fixture-sha256` (one global cache; on PATH or in ~/.local/bin), else the per-`out` cache.
+    The tool's digest is taken as is (format-checked only): it keys on dev, inode, size, mtime and ctime."""
+    search = os.pathsep.join(filter(None, [os.environ.get("PATH"), os.path.expanduser("~/.local/bin")]))
+    if not (tool := shutil.which("fixture-sha256", path=search)):
+        return sha256_cached(path, out)
+    try:
+        digest = subprocess.check_output([tool, str(path)], text=True).split(maxsplit=1)[0]
+    except (OSError, subprocess.CalledProcessError, IndexError) as e:
+        raise RuntimeError(f"fixture-sha256 failed: {e}") from e
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError(f"fixture-sha256 printed {digest!r}, not a lowercase SHA-256")
+    return digest
+
+
+def fixture_sha256_self_test():
+    digest = "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"  # sha256 of b"fixture"
+    good = f"[ -f \"$1\" ] && printf '%s  %s\\n' '{digest}' \"$1\""  # the harness must pass the fixture path
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fixture = tmp / "fixture"
+        fixture.write_bytes(b"fixture")
+        home_bin, path_bin, empty = tmp / "home/.local/bin", tmp / "bin", tmp / "empty"
+        for d in (home_bin, path_bin, empty):
+            d.mkdir(parents=True)
+        if git := shutil.which("git"):  # main() runs git; `empty` has nothing else, so no real fixture-sha256 shows up
+            (empty / "git").symlink_to(git)
+
+        def shadow(d, body):  # a stand-in `fixture-sha256`, the only one the harness can see
+            for other in (home_bin, path_bin):
+                (other / "fixture-sha256").unlink(missing_ok=True)
+            if body is not None:
+                (d / "fixture-sha256").write_text(f"#!/bin/sh\n{body}\n")
+                (d / "fixture-sha256").chmod(0o755)
+
+        n = [0]
+
+        def fresh_out():
+            n[0] += 1
+            (tmp / f"out{n[0]}").mkdir()
+            return tmp / f"out{n[0]}"
+
+        saved = {k: os.environ.get(k) for k in ("HOME", "PATH")}
+        old_fns = {k: globals()[k] for k in ("run_arm", "judge", "host_state")}
+        old_argv = sys.argv
+        try:
+            os.environ["HOME"] = str(tmp / "home")
+            os.environ["PATH"] = str(empty)
+            out = fresh_out()
+            shadow(path_bin, good)  # on PATH: the harness must find it
+            os.environ["PATH"] = f"{path_bin}{os.pathsep}{empty}"
+            assert fixture_sha256(fixture, out) == digest
+            os.environ["PATH"] = str(empty)
+            shadow(home_bin, good)  # chains do not put ~/.local/bin on PATH: the harness must still find it
+            assert fixture_sha256(fixture, out) == digest
+            assert not (out / "sha256-cache.json").exists()  # `out` exists: the tool never hashes into it
+            for body in ("exit 1", ":", "echo nope", good.replace(digest, digest.upper()),
+                         good.replace(digest, digest[:-1]), good + "; exit 1"):
+                shadow(home_bin, body)  # a bad tool is loud: no fallback, no wrong digest
+                try:
+                    fixture_sha256(fixture, out)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError(f"fixture-sha256 {body!r} was accepted")
+            assert not (out / "sha256-cache.json").exists()
+            shadow(home_bin, None)  # no tool: the per-out cache hashes the file
+            assert fixture_sha256(fixture, out) == digest
+            assert (out / "sha256-cache.json").exists()
+
+            # the receipt line: main() to the receipt with stubbed arms takes the tool's digest, not the per-out cache
+            shadow(home_bin, good)
+            out = fresh_out()
+            (tmp / "daemon").write_bytes(b"x")
+            (tmp / "route.json").write_text(json.dumps({"name": "t", "model": str(fixture)}))
+            globals()["run_arm"] = lambda *a, **k: {"eos_budget": [{"done": {"tokens": 1}}], "daemon_rc": 0}
+            globals()["judge"] = lambda *a, **k: {
+                "ok": True, "scenarios": {}, "isolation": {}, "loop": {"engine": "engine"}, "loop_ok": True,
+                "g_spec": None, "sampled": dict(tvd_first8=0, legacy_reproducible=1, engine_reproducible=1,
+                                                legacy_distinct=1, engine_distinct=1)}
+            globals()["host_state"] = lambda *a, **k: {}
+            sys.argv = ["engine_loop_ab.py", "--daemon", str(tmp / "daemon"), "--route", str(tmp / "route.json"),
+                        "--out", str(out)]
+            with open(tmp / "stdout", "w") as sink, contextlib.redirect_stdout(sink):
+                try:
+                    main()
+                except SystemExit as e:
+                    assert e.code == 0, e.code
+            assert json.loads((out / "t.json").read_text())["fixture_sha256"] == digest
+            assert not (out / "sha256-cache.json").exists()
+        finally:
+            sys.argv = old_argv
+            globals().update(old_fns)
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true", help="check the diff rules, no GPU")
@@ -4247,7 +4350,7 @@ def main():
         "route": route, "verdict": verdict, "unexercised": unex, **{k: v for k, v in j.items() if k != "ok"},
         "daemon": {"path": os.path.realpath(args.daemon),
                    "md5": hashlib.md5(Path(args.daemon).read_bytes()).hexdigest()},
-        "fixture_sha256": sha256_cached(model, out),
+        "fixture_sha256": fixture_sha256(model, out),
         # identifies the harness bytes even when run from a copy outside the repo
         "harness": harness,
         "host": host_state(), "wall_s": round(time.time() - t0, 1), "arms": res,

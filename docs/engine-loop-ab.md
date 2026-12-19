@@ -20,6 +20,14 @@ flock ~/.halo-gpu.lock python3 scripts/engine_loop_ab.py \
     --out ~/mesh-validation/<KEY> [--perf] [--conc | --conc-only] [--batch | --batch-only]
 ```
 
+The harness takes the fixture digest from `fixture-sha256` (one global cache,
+HIPF-1131), found on `PATH` or in `~/.local/bin`. It writes the digest of the
+tool to the receipt as it is, after a check of the format (64 lowercase hex
+characters). A tool that fails or prints another format stops the run with
+exit `2`. Without the tool, the harness hashes the file and keeps the digest in
+a per-`--out` cache. That cache keys on path, size and mtime, so a same-size
+rewrite with the old mtime keeps the old digest.
+
 Exit code `0` means every gate passed (see Gates). `1` means a gate failed, and
 `2` means a harness or daemon failure (load error, daemon exit, event timeout).
 `--self-test` checks the diff rules and gates without a GPU. `--conc` also runs
