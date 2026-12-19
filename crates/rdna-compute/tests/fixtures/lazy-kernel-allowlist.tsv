@@ -952,6 +952,15 @@ module	indexer_top_k_buf_unrolled	non-core-family	Non-core family route: DeepSee
 module	indexer_topk_twostage	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:22083
 module	inkling2_attention_fa2	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 decode attention; rdna-compute/src/inkling2_attention.rs:347
 module	inkling2_attention_fa2_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 decode attention; rdna-compute/src/inkling2_attention.rs:627
+module	inkling2_attention_fa2_q4_kt64_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 Rows partial + merge; one-row decode route on exact gfx1100; rdna-compute/src/inkling2_attention.rs:588
+module	inkling2_attention_fa2_q4_kt64_pos_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 device-position partial + merge; rdna-compute/src/inkling2_attention.rs:591
+module	inkling2_attention_fa2_q4_kt64_relb_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 in-kernel relative-bias partial; rdna-compute/src/inkling2_attention.rs:589
+module	inkling2_attention_fa2_fwht4_kt64_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 fwht4 KT64 Rows partial + merge; one-row decode route; rdna-compute/src/inkling2_attention.rs:676
+module	inkling2_attention_fa2_fwht4_kt64_pos_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 fwht4 KT64 device-position partial + merge; rdna-compute/src/inkling2_attention.rs:680
+module	inkling2_attention_fa2_fwht4_kt64_relb_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 fwht4 KT64 in-kernel relative-bias partial; rdna-compute/src/inkling2_attention.rs:678
+module	inkling2_attention_fa2_q8_kt64_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 Q8 KT64 Rows partial + merge; no host/default caller (native Q8 FA2 stack owns production Q8 decode); rdna-compute/src/inkling2_attention.rs:630
+module	inkling2_attention_fa2_q8_kt64_pos_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 Q8 KT64 device-position partial + merge; no host/default caller; rdna-compute/src/inkling2_attention.rs:633
+module	inkling2_attention_fa2_q8_kt64_relb_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) exact gfx1100 Q8 KT64 in-kernel relative-bias partial; no host/default caller; rdna-compute/src/inkling2_attention.rs:631
 module	inkling2_attention_fa2_relb_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:631
 module	inkling2_attention_fa2_relb	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:452
 module	inkling2_attention_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:362
@@ -969,6 +978,8 @@ module	inkling2_window_attn8_gfx11	non-core-family	Non-core family route: Inklin
 module	inkling2_window_attn8_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 batched verify-window attention over a Q8_0 KV cache (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
 module	inkling2_window_journal	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), verify-window Raw8 journal gather / KV undo / argmax (explicit --spec only); hipfire-arch-inkling2/src/spec_target/verify_window/kernels.rs:139
 module	gemv_mq4g256v2_rows_x4_window_gfx1201	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 hipcc few-row MQ4G256V2 verify-window dense GEMV (explicit window-tape route only; no default route selects it); rdna-compute/src/window_rows.rs:113
+module	inkling2_attention_prefill_q4_gfx1100	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100 packed-Q4 blocked prefill attention; no default route; rdna-compute/src/inkling2_attention_prefill.rs:64
+module	inkling2_attention_prefill_fwht4_gfx1100	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100 packed-fwht4 blocked prefill attention; no default route; rdna-compute/src/inkling2_attention_prefill.rs:77
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
 module	inkling2_fuse_post_window	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 verify-window attention epilogue with device row positions (explicit --spec only); rdna-compute/src/inkling2_fuse_post.rs:719
