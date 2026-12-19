@@ -1582,7 +1582,7 @@ fn main() {
                                     let _ = stdout.flush();
                                     continue;
                                 }
-                                batch_clear_all_terminals();
+                                batch_clear_dispatched_terminals();
                                 resident_kv = None;
                             }
                         }
@@ -1829,7 +1829,7 @@ fn main() {
                                 let _ = stdout.flush();
                                 continue;
                             }
-                            batch_clear_all_terminals();
+                            batch_clear_dispatched_terminals();
                             resident_kv = None;
                         }
                     }
@@ -4645,7 +4645,7 @@ fn main() {
                     }
                     match slot.reset() {
                         Ok(()) => {
-                            batch_clear_all_terminals();
+                            batch_clear_dispatched_terminals();
                             state_epoch = state_epoch.saturating_add(1);
                             let ack = serde_json::json!({
                                 "type": "reset",
@@ -4739,7 +4739,7 @@ fn main() {
                     if let Some(sched) = batch_scheduler.as_mut() {
                         let _ = sched.fail_all_active();
                     }
-                    batch_clear_all_terminals();
+                    batch_clear_dispatched_terminals();
                     let ack = serde_json::json!({
                         "type": "reset",
                         "rolled_back": true,
@@ -4803,7 +4803,7 @@ fn main() {
                                     batch_scheduler = None;
                                     continuous_batch_size = 1;
                                     batch_poisoned = None;
-                                    batch_clear_all_terminals();
+                                    batch_clear_dispatched_terminals();
                                     resident_kv = None;
                                     let _ = writeln!(stdout, "{}", r#"{"type":"unloaded"}"#);
                                     let _ = stdout.flush();
@@ -4876,7 +4876,7 @@ fn main() {
                 }
                 batch_scheduler = None;
                 continuous_batch_size = 1;
-                batch_clear_all_terminals();
+                batch_clear_dispatched_terminals();
                 let _ = stdout.flush();
             }
             "ping" => {

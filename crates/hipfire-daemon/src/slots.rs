@@ -859,8 +859,6 @@ impl SlotBackend {
         }
         let res = self.engine.reset();
         if res.is_ok() {
-            // Clear keyed registry on successful teardown is done by daemon, but also clear here for safety.
-            hipfire_engine::terminal::batch_clear_all_terminals();
             let mut pending = self
                 .pending_tools
                 .lock()

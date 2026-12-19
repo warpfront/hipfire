@@ -674,11 +674,27 @@ pub fn batch_ready_owner_matches(
 }
 
 pub fn batch_clear_all_terminals() {
+    batch_clear_terminals(false);
+}
+
+/// Retire outgoing model state without dropping admissions the stdin reader
+/// has announced but the dispatcher has not reached yet.
+pub fn batch_clear_dispatched_terminals() {
+    batch_clear_terminals(true);
+}
+
+fn batch_clear_terminals(keep_announced: bool) {
     let terminal_cell = terminal_control();
     let _terminal = terminal_cell.mu.lock().unwrap();
     let batch_cell = batch_terminal_control();
     let mut batch = batch_cell.mu.lock().unwrap();
-    batch.entries.clear();
+    if keep_announced {
+        batch
+            .entries
+            .retain(|_, entry| matches!(entry.state, BatchRegistryState::Announced));
+    } else {
+        batch.entries.clear();
+    }
     batch.handoffs.clear();
     batch_cell.cv.notify_all();
 }
