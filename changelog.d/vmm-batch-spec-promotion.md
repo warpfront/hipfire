@@ -1,0 +1,4 @@
+### Fixes: exact VMM continuous batch (Qwen3.5 family)
+
+- **Fixed: a greedy speculative (DFlash / MTP) singleton with a think budget promotes into a lane.** `promo_shape_ok` refused any `max_think > 0`, and the global `max_think_tokens` default puts a budget on every request, so a peer arriving behind a DFlash generation waited for all of it. The singleton's think state is rebuilt for the lane by replaying the committed tokens through `ThinkCtl` (`ThinkCtl::replay`, incremental in-think scan); promotion is refused only when the budget already acted (a forced close or latch). A DFlash singleton on a load without a DFlash lane engine (`serve.batch_spec = false`) continues as an AR lane without the misleading "no MTP lane state" log.
+- **Fixed: a fresh lane whose singleton prefill chunk exceeds the free trunk rows is planned.** Exact-route forced chunks run off the trunk, so they are paced by the row budget, not by the decode rows.
