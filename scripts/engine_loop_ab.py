@@ -1286,7 +1286,11 @@ def run_perf_self_test():
         for engine, expected in (
             (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
             (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
-            # two of three reps under 98 % (97.996 and 94.0 of legacy 100 and 103): the median ratio is 97.96 %
+            # decode median ratio is 101 %: a gain under 102 % is True, not "intended"
+            (((103.0, 50.5), (104.0, 52.0), (102.0, 49.0)), True),
+            # a gain of x3 on both metrics passes
+            (((300.0, 150.0), (309.0, 154.5), (291.0, 145.5)), "intended"),
+            # all three reps under 98 % (97.996, 100.9 and 94.0 of legacy 100, 103 and 97): the median ratio is 97.96 %
             (((97.996, 53.0), (100.9, 55.0), (94.0, 54.0)), False),
             # prefill gains, decode median ratio is 97.09 %: one metric cannot offset the other
             (((103.0, 48.998), (104.0, 50.0), (102.0, 45.0)), False),
@@ -1298,6 +1302,16 @@ def run_perf_self_test():
         median = run_perf(args, route, "unused")["median"]
         assert median["g_perf"] is False, median
         assert median["prefill_tok_s_delta_pct"] == -2.0004, median
+        # one rep under 98 %, two over: the median of the paired ratios is +1.0268 %, so the gate passes. The
+        # arm medians (97.996 against 100) would fail it. The receipt keeps the paired deltas to four decimals.
+        rates["engine"] = ((97.996, 53.0), (110.0, 55.0), (97.996, 54.0))
+        median = run_perf(args, route, "unused")["median"]
+        assert median["g_perf"] == "intended", median
+        assert median["prefill_tok_s_delta_pct"] == 1.0268, median
+        assert median["paired_delta_pct"] == {"prefill_tok_s": [-2.004, 6.7961, 1.0268],
+                                              "decode_tok_s": [6.0, 6.7961, 11.3402]}, median
+        # PERF_EPS: 41.16 / 42.0 is 0.9799999999999999, one ulp under 98 %, and it passes
+        assert perf_ok({"prefill_tok_s": 1.0, "decode_tok_s": 1.0}, {"prefill_tok_s": 41.16 / 42.0, "decode_tok_s": 1.0}) is True
     finally:
         globals()["Daemon"], globals()["host_state"] = old_daemon, old_host_state
 
@@ -2749,14 +2763,15 @@ def _perf_self_test(err):
         assert close(got["reps"]["legacy"][2]["prefill_tok_s"], 6.4) and close(got["reps"]["legacy"][2]["decode_tok_s"], 1000 * 4 / 60)
         # one-sided gate: at least 98 % of legacy on each metric, a gain of any size passes, and the gate reads
         # the unrounded medians (the receipt keeps four decimals)
-        for fake, ok in (({"FAKE_PRE": "1.5"}, True), ({"FAKE_PRE": "0.98004"}, True), ({"FAKE_PRE": "0.97996"}, False),
-                         ({"FAKE_DEC": "1.5"}, True), ({"FAKE_DEC": "0.98004"}, True), ({"FAKE_DEC": "0.97996"}, False)):
+        for fake, ok in (({"FAKE_PRE": "1.5"}, True), ({"FAKE_PRE": "3"}, True), ({"FAKE_PRE": "0.98004"}, True),
+                         ({"FAKE_PRE": "0.97996"}, False), ({"FAKE_DEC": "1.5"}, True), ({"FAKE_DEC": "3"}, True),
+                         ({"FAKE_DEC": "0.98004"}, True), ({"FAKE_DEC": "0.97996"}, False)):
             assert run(**fake)["median"]["g_perf"] is ok, fake
         # 97.99996 % prints as -2.0 and still fails
         fast = run(FAKE_PRE="0.9799996")["median"]
         assert fast["prefill_tok_s_delta_pct"] == -2.0 and fast["g_perf"] is False
         # exactly 98 % passes on both rates. With 2 reps the median is the mean of two pairs, and the rate
-        # pairs 800 and 910 (prefill), 50 and 55 (decode) carry float noise (a ratio a few ulp under 0.98)
+        # pairs 800 and 910 (prefill), 50 and 55 (decode) give a ratio of exactly 0.98 (run_perf_self_test pins PERF_EPS)
         for pre, dec, ok in (("0.98", "1.0", True), ("0.97996", "1.0", False), ("1.0", "0.98", True), ("1.0", "0.97996", False)):
             assert run(reps=2, FAKE_PRE=pre, FAKE_DEC=dec)["median"]["g_perf"] is ok, (pre, dec)
         assert run(FAKE_CACHED="engine:1:147")["reps"]["engine"][1]["cached_tokens"] == 147
