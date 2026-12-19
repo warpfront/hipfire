@@ -19,12 +19,15 @@
 //! ```
 //!
 //! The backend variable is required (`hip` or `auto`). The `hip` run executes AR
-//! eagerly, with every verify window eager, and saves its AR reference bits into
-//! `HIPFIRE_SAMPLED_MTP_OUT`; the `auto` run executes AR under its retained tape and
-//! the verify windows record and replay through their retained keys, compares them
-//! with both its own AR chain and the saved eager one, and fails when the eager
-//! reference is missing. The variables are the existing harness ones; this file adds
-//! none.
+//! eagerly and saves its AR reference bits into `HIPFIRE_SAMPLED_MTP_OUT`; the `auto`
+//! run executes AR under its retained tape, compares its windows with both its own AR
+//! chain and the saved eager one, and fails when the eager reference is missing. Under
+//! both backends the verify windows record and replay through their retained keys (the
+//! keys own their PM4 controllers); the eager windows come from the `paused` pass. The
+//! rig applies the daemon's model replay default after the load
+//! (`configure_model_default`), so the `auto` arm runs the AR tape on the PM4 transport
+//! as the product does, with no `HIPFIRE_REPLAY_TRANSPORT`. The variables are the
+//! existing harness ones; this file adds none.
 //!
 //! The load runs the product single-GPU 35B path. The test runs the plan the load qualified
 //! (reported as `plan=` in SETUP); no lab override. A cell the table has not qualified takes
@@ -117,8 +120,8 @@ const LONGCTX_LEAD: &str =
 // Load and rig
 // ------------------------------------------------------------------------------------------
 
-/// The launch backend this process runs: `hip` (AR and every verify window eager) or
-/// `auto` (AR under its retained tape, verify windows through their retained keys).
+/// The launch backend this process runs: `hip` (AR eager) or `auto` (AR under its
+/// retained tape). The verify windows run through their retained keys under both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Backend {
     Hip,
@@ -296,6 +299,8 @@ struct Rig {
     vocab: usize,
     wide: usize,
     layers: usize,
+    /// Retained AR replays of `ar_step` so far, kept across tape re-arms.
+    ar_replays: u64,
     forced_plan: bool,
     /// Beta's grouped route (verify plan `Unqualified`): its AR twins prefill greedy.
     grouped: bool,
@@ -318,6 +323,9 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
     let backend = Backend::from_env();
     let (state_quant, want_gdn) = state_request();
     let (mut bundle, mut gpu, tokenizer) = load(&model, state_quant);
+    // The daemon's post-load replay default (`configure_load_replay_and_lanes`): PM4 for the
+    // retained AR tape under `auto`; an explicit backend (`hip`) keeps its own setting.
+    gpu.replay.configure_model_default(backend == Backend::Auto);
     assert_eq!(
         bundle.state_format().gdn,
         want_gdn,
@@ -387,6 +395,7 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         vocab,
         wide,
         layers,
+        ar_replays: 0,
         forced_plan,
         grouped,
         out: std::env::var(OUT_ENV).ok().map(PathBuf::from),
@@ -396,10 +405,11 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         failures: Vec::new(),
     };
     let setup = format!(
-        "SETUP test={name} arch={} gdn={:?} backend={} plan={:?} admission_bypass_unqualified_cell={} cell_qualified={} ring_rows={} layers={layers} vocab={vocab} wide={wide}",
+        "SETUP test={name} arch={} gdn={:?} backend={} transport={} plan={:?} admission_bypass_unqualified_cell={} cell_qualified={} ring_rows={} layers={layers} vocab={vocab} wide={wide}",
         rig.gpu.arch,
         rig.bundle.state_format().gdn,
         backend.name(),
+        rig.gpu.replay.transport_name(),
         rig.bundle.moe35b_verify_plan(),
         rig.forced_plan,
         rig.bundle.moe35b_cell_qualified(),
@@ -483,9 +493,14 @@ impl Rig {
     /// One AR forward of `token` through the production object: the logits row and the
     /// wide hidden row the forward left, as raw bits.
     fn ar_step(&mut self, token: u32) -> (Vec<u32>, Vec<u32>) {
+        let before = self.gpu.replay.replay_observation().count;
         self.bundle
             .forward_token(&mut self.gpu, token, &self.logits, None)
             .expect("forward_token");
+        let after = self.gpu.replay.replay_observation().count;
+        // A tape re-arm after a layout growth (`rearm_after_layout_growth`, the longctx4k QSA
+        // growth) restarts the count at 0 inside the forward; `after` then counts from there.
+        self.ar_replays += after.checked_sub(before).unwrap_or(after);
         let logits = self
             .gpu
             .download_f32(&self.logits)
@@ -682,7 +697,7 @@ enum Class {
     Record,
     /// The window replayed its retained key.
     Replay,
-    /// The window ran the eager program (keys paused, no key, or backend `hip`).
+    /// The window ran the eager program (keys paused or no key).
     Eager,
 }
 
@@ -854,14 +869,14 @@ impl Rig {
         let prefix = self.prefixes[index].tokens.clone();
         let name = self.prefixes[index].name;
         let len = WINDOWS + MAX_ROWS;
-        let replays_before = self.gpu.replay.replay_observation().count;
+        let replays_before = self.ar_replays;
         let first = self.ar_greedy(&prefix, len);
         let mut passes = vec![first.clone()];
         for _ in 0..2 {
             let again = self.ar_over(&prefix, &first.tokens);
             passes.push(again);
         }
-        let replays = self.gpu.replay.replay_observation().count - replays_before;
+        let replays = self.ar_replays - replays_before;
         for (i, pass) in passes.iter().enumerate().skip(1) {
             let bad: usize = (0..len)
                 .map(|row| {
@@ -957,8 +972,8 @@ impl Rig {
         self.bundle
             .lab_pause_verify_keys(paused)
             .unwrap_or_else(|why| {
-                // Backend hip arms no keys; the window is then the eager program anyway.
-                if self.backend == Backend::Auto && rows >= 2 {
+                // A width without a key runs the eager program.
+                if rows >= 2 {
                     println!("note: keys not armed ({why})");
                 }
             });
