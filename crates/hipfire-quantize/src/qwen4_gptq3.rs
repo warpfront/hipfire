@@ -647,9 +647,7 @@ fn gptq_solve(
                         0.0f64,
                     )
                 } else if bits == 3 {
-                    let code = ((value as f32 / scale + 7.0) * 0.5)
-                        .round()
-                        .clamp(0.0, 7.0);
+                    let code = ((value as f32 / scale + 7.0) * 0.5).round().clamp(0.0, 7.0);
                     (code as u8, f64::from((2.0 * code - 7.0) * scale))
                 } else if bits == 6 {
                     let code = (value as f32 / scale + 32.0).round().clamp(0.0, 63.0);
@@ -775,7 +773,8 @@ fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> Result
     for round in 1..=MAX_REFIT_ROUNDS {
         let proposal = refit_scales(w, &codes, &scales, rows, k, h, bits);
         let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u, bits);
-        let candidate_score = objective(&dequant_for_bits(&scales_f32(&proposal), &candidate, bits));
+        let candidate_score =
+            objective(&dequant_for_bits(&scales_f32(&proposal), &candidate, bits));
         if candidate_score >= score {
             break;
         }
@@ -984,7 +983,13 @@ pub(crate) fn rtn_record_with_bits(
         status: RecordStatus::RtnFallback,
         alpha: 0.0,
         gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, bits)?,
-        down: pack_matrix(weights.hidden, weights.inter, down_scales, &down_codes, bits)?,
+        down: pack_matrix(
+            weights.hidden,
+            weights.inter,
+            down_scales,
+            &down_codes,
+            bits,
+        )?,
     })
 }
 
@@ -1142,7 +1147,13 @@ pub(crate) fn solve_expert(
         expert,
         status: RecordStatus::Measured,
         alpha: alpha as f32,
-        gate_up: pack_matrix(gate_rows, hidden, gate_solved.scales, &gate_solved.codes, bits)?,
+        gate_up: pack_matrix(
+            gate_rows,
+            hidden,
+            gate_solved.scales,
+            &gate_solved.codes,
+            bits,
+        )?,
         down: pack_matrix(hidden, inter, down_solved.scales, &down_solved.codes, bits)?,
     };
     let report = ExpertReport {

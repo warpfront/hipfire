@@ -7379,10 +7379,7 @@ impl Qwen4MoeLayerRuntime {
             expert_gate_up_entries: gate_entries,
             expert_down_entries: down_entries,
             symmetric: false,
-            resource_gate_up_dtype: gate_up_dtypes
-                .first()
-                .copied()
-                .unwrap_or(DType::MQ4G256V2),
+            resource_gate_up_dtype: gate_up_dtypes.first().copied().unwrap_or(DType::MQ4G256V2),
             generic_a8: false,
             generic_a4: false,
             fp8: false,
@@ -14339,7 +14336,9 @@ impl Qwen4GpuForward {
                         .expert_layout_planar()
                         .map_err(|error| invalid(error.to_string()))?
                 };
-                if (w3_layers > 0 || w6_layers > 0) && (other_layers > 0 || (w3_layers > 0 && w6_layers > 0)) {
+                if (w3_layers > 0 || w6_layers > 0)
+                    && (other_layers > 0 || (w3_layers > 0 && w6_layers > 0))
+                {
                     eprintln!(
                         "  qwen4 hybrid routed experts: {other_layers} MQ4 ({}) + {w3_layers} W3 + {w6_layers} W6 layers",
                         if planar { "planar" } else { "shipped" }
@@ -14729,7 +14728,6 @@ impl Qwen4GpuForward {
                 let a4_set = gpu.flags.qwen4_moe_iu4_layers.unwrap_or_else(|| {
                     hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_IU4_LAYERS")
                         .ok()
-                        .or_else(|| std::env::var("HIPFIRE_QWEN4_MOE_IU4_LAYERS").ok())
                         .and_then(|v| rdna_compute::LayerSet::parse(v.trim()).ok())
                         .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch_caps))
                 });

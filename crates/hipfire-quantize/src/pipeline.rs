@@ -1226,28 +1226,26 @@ pub(crate) fn run() {
             }
             set
         };
-        let hybrid_mq4_layers = if args.qwen4_expert_grid
-            == Some(crate::cli::Qwen4ExpertGrid::Hybrid)
-        {
-            let spec = args.qwen4_mq4_layers.as_deref().unwrap_or_else(|| {
-                eprintln!("error: --qwen4-expert-grid hybrid requires --qwen4-mq4-layers");
-                std::process::exit(2);
-            });
-            Some(parse_layer_list(spec, "--qwen4-mq4-layers"))
-        } else {
-            None
-        };
-        let hybrid_w6_layers = if args.qwen4_expert_grid
-            == Some(crate::cli::Qwen4ExpertGrid::HybridW6)
-        {
-            let spec = args.qwen4_w6_layers.as_deref().unwrap_or_else(|| {
-                eprintln!("error: --qwen4-expert-grid hybrid-w6 requires --qwen4-w6-layers");
-                std::process::exit(2);
-            });
-            Some(parse_layer_list(spec, "--qwen4-w6-layers"))
-        } else {
-            None
-        };
+        let hybrid_mq4_layers =
+            if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Hybrid) {
+                let spec = args.qwen4_mq4_layers.as_deref().unwrap_or_else(|| {
+                    eprintln!("error: --qwen4-expert-grid hybrid requires --qwen4-mq4-layers");
+                    std::process::exit(2);
+                });
+                Some(parse_layer_list(spec, "--qwen4-mq4-layers"))
+            } else {
+                None
+            };
+        let hybrid_w6_layers =
+            if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::HybridW6) {
+                let spec = args.qwen4_w6_layers.as_deref().unwrap_or_else(|| {
+                    eprintln!("error: --qwen4-expert-grid hybrid-w6 requires --qwen4-w6-layers");
+                    std::process::exit(2);
+                });
+                Some(parse_layer_list(spec, "--qwen4-w6-layers"))
+            } else {
+                None
+            };
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {

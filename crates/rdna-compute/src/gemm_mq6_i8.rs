@@ -312,7 +312,10 @@ impl Gpu {
     ) -> HipResult<*mut c_void> {
         self.bind_thread()?;
         if self.graphs.capture_mode {
-            return Err(HipError::new(0, "mq6_i8_prepare_x: graph-capture unsupported"));
+            return Err(HipError::new(
+                0,
+                "mq6_i8_prepare_x: graph-capture unsupported",
+            ));
         }
         if x.dtype != DType::F32 {
             return Err(HipError::new(0, "mq6_i8_prepare_x: x must be F32"));

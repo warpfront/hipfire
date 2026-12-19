@@ -1582,7 +1582,6 @@ fn verify_confidence_threshold() -> f32 {
     *THRESH.get_or_init(|| {
         hipfire_config::developer_var("HIPFIRE_DFLASH2_VERIFY_CONFIDENCE")
             .ok()
-            .or_else(|| std::env::var("HIPFIRE_DFLASH2_VERIFY_CONFIDENCE").ok())
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .unwrap_or(VERIFY_CONFIDENCE)

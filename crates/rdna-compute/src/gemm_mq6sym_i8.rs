@@ -476,7 +476,10 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         if self.graphs.capture_mode {
-            return Err(HipError::new(0, "gemm_mq6sym_i8: graph-capture unsupported"));
+            return Err(HipError::new(
+                0,
+                "gemm_mq6sym_i8: graph-capture unsupported",
+            ));
         }
         if self.arch != "gfx1201" {
             return Err(HipError::new(0, "gemm_mq6sym_i8: exact gfx1201 required"));
@@ -584,7 +587,10 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         if self.graphs.capture_mode {
-            return Err(HipError::new(0, "gemm_mq6sym_i8_x4: graph-capture unsupported"));
+            return Err(HipError::new(
+                0,
+                "gemm_mq6sym_i8_x4: graph-capture unsupported",
+            ));
         }
         if self.arch != "gfx1201" {
             return Err(HipError::new(

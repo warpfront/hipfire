@@ -4637,11 +4637,20 @@ fn stream_quantized_rows(
             }
             DType::MQ6G256V2 => {
                 let sym_mq6 = matches!(
-                    env::var("HIPFIRE_QWEN4_TRUNK_TIER").as_deref(),
+                    hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_TIER").as_deref(),
                     Ok("mq6sym")
-                ) || matches!(env::var("HIPFIRE_QWEN4_TRUNK_SYM").as_deref(), Ok("1"));
+                ) || matches!(
+                    hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_SYM").as_deref(),
+                    Ok("1")
+                );
                 if sym_mq6 {
-                    quantize_mq6g256v2_symmetric(&values, count_usize, k_usize, signs1_256, signs2_256)
+                    quantize_mq6g256v2_symmetric(
+                        &values,
+                        count_usize,
+                        k_usize,
+                        signs1_256,
+                        signs2_256,
+                    )
                 } else {
                     quantize_mq6g256v2(&values, count_usize, k_usize, signs1_256, signs2_256)
                 }
@@ -4868,7 +4877,9 @@ fn plan_expert_calibration<'a>(
             continue;
         };
         let production_ok = match matrix {
-            ExpertMatrix::GateUp => matches!(dtype, DType::MQ4G256V2 | DType::W3G256 | DType::W6G256),
+            ExpertMatrix::GateUp => {
+                matches!(dtype, DType::MQ4G256V2 | DType::W3G256 | DType::W6G256)
+            }
             ExpertMatrix::Down => matches!(dtype, DType::MQ4G128V2 | DType::W3G128 | DType::W6G128),
         };
         if !production_ok {
@@ -5317,12 +5328,12 @@ mod w6_planar_tests {
                         | ((ho & 0x3000) << 16);
                     let q_e = lo_e | h_e;
                     let q_o = lo_o | h_o;
-                    let swar_e =
-                        (((q_e | 0x8080_8080u32).wrapping_sub(0x2020_2020u32)) ^ 0x8080_8080u32)
-                            .to_le_bytes();
-                    let swar_o =
-                        (((q_o | 0x8080_8080u32).wrapping_sub(0x2020_2020u32)) ^ 0x8080_8080u32)
-                            .to_le_bytes();
+                    let swar_e = (((q_e | 0x8080_8080u32).wrapping_sub(0x2020_2020u32))
+                        ^ 0x8080_8080u32)
+                        .to_le_bytes();
+                    let swar_o = (((q_o | 0x8080_8080u32).wrapping_sub(0x2020_2020u32))
+                        ^ 0x8080_8080u32)
+                        .to_le_bytes();
                     for lane in 0..4 {
                         let c_e = swar_e[lane] as i8;
                         let c_o = swar_o[lane] as i8;
@@ -5337,7 +5348,10 @@ mod w6_planar_tests {
             }
         }
         // 6-bit symmetric step for amax ~0.6 is ~0.019, half-step ~0.010
-        assert!(max_err < 0.02, "unexpectedly large W6 quant error: {max_err}");
+        assert!(
+            max_err < 0.02,
+            "unexpectedly large W6 quant error: {max_err}"
+        );
     }
 }
 

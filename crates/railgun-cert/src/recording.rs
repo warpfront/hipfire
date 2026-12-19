@@ -5150,25 +5150,25 @@ pub const SITES: &[Site] = &[
     Site {
         file: "rdna-compute/src/gemm_mq6_i8.rs",
         function: "mq6_i8_prepare_x",
-        occurrences: 2,
+        occurrences: 1,
         decisions: &["eager-only-refusals"],
     },
     Site {
         file: "rdna-compute/src/gemm_mq6sym_i8.rs",
         function: "gemm_mq6sym_i8_prequant",
-        occurrences: 2,
+        occurrences: 1,
         decisions: &["eager-only-refusals"],
     },
     Site {
         file: "rdna-compute/src/gemm_mq6sym_i8.rs",
         function: "gemm_mq6sym_i8_prequant_x4",
-        occurrences: 2,
+        occurrences: 1,
         decisions: &["eager-only-refusals"],
     },
     Site {
         file: "rdna-compute/src/gemm_mq6sym_i8.rs",
         function: "qwen4_trunk_a8_applies",
-        occurrences: 2,
+        occurrences: 3,
         decisions: &["eager-only-refusals"],
     },
     Site {
