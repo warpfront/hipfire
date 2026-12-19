@@ -9340,10 +9340,13 @@ impl Gpu {
             .ok_or_else(|| HipError::new(0, "upload_f32_host: byte size overflowed"))?;
         // Host-mapped: system RAM the kernels read over PCIe, at no device-heap
         // cost (see `alloc_host_mapped_tensor`).
-        let mut tensor = self.alloc_host_mapped_tensor(byte_size, shape, DType::F32)?;
+        let tensor = self.alloc_host_mapped_tensor(byte_size, shape, DType::F32)?;
         let bytes =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-        unsafe { self.hip.memcpy_htod(&tensor.buf, bytes)? }
+        if let Err(error) = self.hip.memcpy_htod(&tensor.buf, bytes) {
+            let _ = self.free_tensor(tensor);
+            return Err(error);
+        }
         Ok(tensor)
     }
 
@@ -9362,21 +9365,21 @@ impl Gpu {
     pub fn upload_f16_bits(&mut self, data: &[u16], shape: &[usize]) -> HipResult<GpuTensor> {
         HTOD_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bind_thread()?;
-        let tensor = self.alloc_weight_tensor(shape, DType::F16)?;
-        let want = tensor.numel();
-        if data.len() != want {
-            return Err(hip_bridge::HipError::new(
-                0,
-                &format!(
-                    "upload_f16_bits: {} words for a {want}-element {shape:?} tensor",
-                    data.len()
-                ),
-            ));
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
-        self.hip.memcpy_htod(&tensor.buf, bytes)?;
-        Ok(tensor)
+        self.alloc_weight_then_init(shape, DType::F16, |hip, _stream, tensor| {
+            let want = tensor.numel();
+            if data.len() != want {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    &format!(
+                        "upload_f16_bits: {} words for a {want}-element {shape:?} tensor",
+                        data.len()
+                    ),
+                ));
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+            hip.memcpy_htod(&tensor.buf, bytes)
+        })
     }
 
     /// Allocate an F32 tensor filled with a constant `value` (host-side fill +

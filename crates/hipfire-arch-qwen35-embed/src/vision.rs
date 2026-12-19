@@ -22,10 +22,11 @@ use crate::config::EmbedConfig;
 use crate::names::{self, TensorBytes};
 use half::f16;
 use hipfire_arch_qwen35_vl::qwen35_vl::{
-    vision_forward, TowerMats, VisionConfig, VisionLayerMats, VisionLayerWeights, VisionWeights,
+    vision_forward, TowerMats, TowerResidency, TowerStream, VisionConfig, VisionLayerMats,
+    VisionLayerWeights, VisionWeights,
 };
 use hipfire_runtime::loader_api::ModelSource;
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 /// Vision tensors are kept raw by the quantizer (F16 under
 /// `--include-vision`), but a compressed tower is decoded the same way the
@@ -84,72 +85,24 @@ fn to_f32(t: &TensorBytes<'_>, name: &str) -> Result<Vec<f32>, String> {
     }
 }
 
-/// Whether the vision tower's weights are placed in host RAM (GPU-addressable,
-/// read over PCIe) instead of device memory.
-///
-/// The tower is ~250 MB of the model's ~740 MB, and it is only touched by an
-/// image request, so on a card where the resident desktop leaves less than the
-/// full model's worth of VRAM it is the right component to spill: text-only
-/// embedding then loads and runs with the whole tower's budget free. This is
-/// the same tradeoff `HIPFIRE_OFFLOAD_EXEC=pcie` and `HIPFIRE_GPU_LAYER_BUDGET`
-/// make for the text arches (`docs/plans/partial-gpu-offload-design.md`), scoped
-/// to the one component this arch can offload whole.
-///
-/// Evaluated ONCE per load, by [`load_vision_weights`] before any tower tensor
-/// uploads: deciding per upload would flip mid-tower as the earlier resident
-/// tensors consume the very headroom being measured, and land the tower half
-/// resident, half host-mapped. Correct either way (both placements are plain
-/// readable memory to the kernels) but a placement nobody chose and nobody can
-/// reproduce from the config.
-///
-/// Unset, the decision is automatic: the tower stays device-resident only
-/// when it fits in the VRAM free at load (plus a 64 MB margin), and is
-/// host-mapped otherwise. `HIPFIRE_EMBED_VISION_OFFLOAD=1` forces the
-/// host-mapped tower, `=0` forces it resident.
-fn vision_offload(gpu: &Gpu, cfg: &EmbedConfig) -> bool {
-    // Explicit override wins.
-    if let Ok(v) = hipfire_config::developer_var("HIPFIRE_EMBED_VISION_OFFLOAD") {
+/// Auto/on stream through bounded VRAM slots. Keep the existing developer
+/// overrides for placement comparisons; an explicit resident mode wins.
+fn tower_residency(mode: &str, offload: Option<&str>) -> TowerResidency {
+    if mode == "resident" {
+        return TowerResidency::Resident;
+    }
+    if let Some(v) = offload {
         match v.to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" => return true,
-            "0" | "off" | "false" => return false,
+            "1" | "on" | "true" => return TowerResidency::HostMapped,
+            "0" | "off" | "false" => return TowerResidency::Resident,
             _ => {}
         }
     }
-    // Auto: keep the tower device-resident only when it comfortably fits in
-    // what is free right now (after the trunk is already up), so a card with a
-    // busy desktop degrades to PCIe reads instead of failing the load or
-    // OOMing on the first image. An unreadable VRAM figure assumes room — the
-    // resident path is faster and the failure mode is a clean alloc error.
-    // Capped sizing query (UMA-safe clamp, then the HIPFIRE_EMU cap).
-    let Some((free, _)) = gpu.device_mem_info().ok() else {
-        return false;
-    };
-    free < tower_resident_bytes(cfg).saturating_add(RESIDENCY_MARGIN_BYTES)
-}
-
-/// Headroom kept on top of the tower's own bytes for the forward's scratch and
-/// for anything else loading concurrently.
-const RESIDENCY_MARGIN_BYTES: usize = 64 << 20;
-
-/// Bytes the vision tower occupies device-resident (f16 weights + f32 norms),
-/// derived from `vision_config` — no checkpoint reads.
-fn tower_resident_bytes(cfg: &EmbedConfig) -> usize {
-    let Some(v) = cfg.vision.as_ref() else {
-        return 0;
-    };
-    let h = v.hidden_size;
-    let mlp = v.mlp_dim;
-    let merge = h * v.spatial_merge_size * v.spatial_merge_size;
-    let patch = 3 * v.temporal_patch_size * v.patch_size * v.patch_size;
-    let per_layer = 3 * h * h + h * h + mlp * h + h * mlp;
-    let weights = v.num_layers * per_layer + h * patch + merge * merge + v.out_hidden_size * merge;
-    // Two norm/bias vectors per block plus the merger's, f32 (upper bound).
-    let vectors = (v.num_layers * 2 + 1) * (2 * h + 3 * h + mlp) * 4;
-    weights * 2 + vectors
+    TowerResidency::Streamed
 }
 
 /// Upload f16 weight words either device-resident or host-mapped (`offload`
-/// is the load-time placement decision — see [`vision_offload`]).
+/// is the load-time placement decision).
 fn put_f16(
     gpu: &mut Gpu,
     offload: bool,
@@ -188,12 +141,18 @@ fn up_lin(
     offload: bool,
     name: &str,
 ) -> Result<rdna_compute::GpuTensor, String> {
+    let (words, shape) = linear_f16(src, name)?;
+    put_f16(gpu, offload, &words, &shape)
+        .map_err(|e| format!("qwen35-embed: upload vision `{name}`: {e:?}"))
+}
+
+/// Share the exact RNE conversion with the streamed host source. The Qwen VL
+/// HFQ loader uses a different conversion for F32, so it is not an oracle for
+/// these safetensors/F32 embedding weights.
+fn linear_f16(src: &ModelSource, name: &str) -> Result<(Vec<u16>, [usize; 2]), String> {
     let t = names::read(src, name, true)?;
     let n = t.numel();
-    let words: Vec<u16> = to_f32(&t, name)?
-        .into_iter()
-        .map(|v| f16::from_f32(v).to_bits())
-        .collect();
+    let words = f16_words(&t, name)?;
     let rows = t.shape.first().copied().unwrap_or(0);
     // N-D → 2-D row-major flatten: the 5-D conv-style patch-embed weight
     // `[out, in, T, h, w]` becomes `[out, in·T·h·w]`, which is exactly the
@@ -204,9 +163,16 @@ fn up_lin(
         1
     };
     debug_assert_eq!(words.len(), n);
+    drop(t);
     names::release(src, name, true);
-    put_f16(gpu, offload, &words, &[rows, cols])
-        .map_err(|e| format!("qwen35-embed: upload vision `{name}`: {e:?}"))
+    Ok((words, [rows, cols]))
+}
+
+fn f16_words(t: &TensorBytes<'_>, name: &str) -> Result<Vec<u16>, String> {
+    Ok(to_f32(t, name)?
+        .into_iter()
+        .map(|v| f16::from_f32(v).to_bits())
+        .collect())
 }
 
 fn up_vec(
@@ -244,21 +210,104 @@ fn host_vec(src: &ModelSource, name: &str, n: usize) -> Result<Vec<f32>, String>
     Ok(v)
 }
 
+/// Own uploads until the whole tower can be returned. Uploads complete
+/// synchronously, so an unpublished tensor can be released on any load error.
+struct VisionUploads<'a> {
+    gpu: &'a mut Gpu,
+    tensors: Vec<Option<GpuTensor>>,
+}
+
+impl VisionUploads<'_> {
+    fn load(
+        &mut self,
+        upload: impl FnOnce(&mut Gpu) -> Result<GpuTensor, String>,
+    ) -> Result<usize, String> {
+        let tensor = upload(self.gpu)?;
+        let slot = self.tensors.len();
+        self.tensors.push(Some(tensor));
+        Ok(slot)
+    }
+
+    fn take<const N: usize>(&mut self, group: [usize; N]) -> [GpuTensor; N] {
+        group.map(|slot| self.tensors[slot].take().expect("vision tensor taken once"))
+    }
+}
+
+impl Drop for VisionUploads<'_> {
+    fn drop(&mut self) {
+        for tensor in self.tensors.drain(..).rev().flatten() {
+            if let Err(error) = self.gpu.free_tensor(tensor) {
+                eprintln!("qwen35-embed: release unpublished vision tensor: {error}");
+            }
+        }
+    }
+}
+
+/// The HFQ index remains available after dropping the mmap. Its generic
+/// ModelSource::tensor_info always returns None (see names::read).
+fn has_patch_projection(src: &ModelSource) -> bool {
+    use hipfire_runtime::model_source::ModelSource as _;
+    names::vision_tensor_candidates("patch_embed.proj.weight")
+        .iter()
+        .any(|name| match src {
+            ModelSource::Dir(dir) => dir.tensor_info(name).is_some(),
+            ModelSource::Hfq(hfq) => hfq.find_tensor_info(name).is_some(),
+        })
+}
+
+pub(crate) fn has_inline_tower(src: &ModelSource, cfg: &EmbedConfig) -> bool {
+    cfg.vision.is_some() && has_patch_projection(src)
+}
+
+pub(crate) fn vision_enabled(mode: &str, present: bool) -> Result<bool, String> {
+    match mode {
+        "on" if !present => {
+            Err("qwen35-embed: vision.mode=on requires an inline vision tower".into())
+        }
+        "off" => Ok(false),
+        _ => Ok(present),
+    }
+}
+
+/// Read-only ordinary admission, before the daemon retires its active model.
+/// Check the same configuration and source index as the slot and load paths.
+pub fn admit_vision(src: &ModelSource, mode: &str) -> Result<bool, String> {
+    use hipfire_runtime::model_source::ModelSource as _;
+    if mode == "off" || !has_patch_projection(src) {
+        return vision_enabled(mode, false);
+    }
+    let metadata = match src {
+        ModelSource::Dir(dir) => dir.metadata_json(),
+        ModelSource::Hfq(hfq) => hfq.metadata_json(),
+    };
+    let meta =
+        serde_json::from_str(metadata).map_err(|e| format!("qwen35-embed: config JSON: {e}"))?;
+    let configured = crate::config::config_from_metadata(&meta)
+        .get("vision_config")
+        .and_then(crate::config::parse_vision_config)
+        .is_some();
+    vision_enabled(mode, configured)
+}
+
 /// Load the tower into the qwen35-vl weight set (see module docs for why
 /// this isn't `qwen35_vl::load_vision_weights`).
 pub fn load_vision_weights(
     gpu: &mut Gpu,
     src: &ModelSource,
     cfg: &EmbedConfig,
+    vision_mode: &str,
 ) -> Result<VisionWeights, String> {
+    if vision_mode == "off" {
+        return Err("qwen35-embed: vision.mode=off disables the tower".into());
+    }
     let vis: &VisionConfig = cfg
         .vision
         .as_ref()
         .ok_or("qwen35-embed: vision weights present but no vision_config")?;
-    // One placement decision for the whole tower, taken with the trunk
-    // already resident and none of the tower up yet — the only moment the
-    // free-VRAM reading answers the question being asked.
-    let offload = vision_offload(gpu, cfg);
+    let override_value = hipfire_config::developer_var("HIPFIRE_EMBED_VISION_OFFLOAD").ok();
+    let residency = tower_residency(vision_mode, override_value.as_deref());
+    let offload = residency == TowerResidency::HostMapped;
+    let streamed = residency == TowerResidency::Streamed;
     let side = (vis.num_position_embeddings as f64).sqrt().round() as usize;
     if side == 0 || side * side != vis.num_position_embeddings {
         return Err(format!(
@@ -267,64 +316,113 @@ pub fn load_vision_weights(
         ));
     }
     let h = vis.hidden_size;
+    let pos_embed = host_vec(src, "pos_embed.weight", vis.num_position_embeddings * h)?;
+    let mut uploads = VisionUploads {
+        gpu,
+        tensors: Vec::new(),
+    };
+    let load_vec = |uploads: &mut VisionUploads<'_>, name: &str, n| {
+        uploads.load(|gpu| up_vec(gpu, src, offload, name, n))
+    };
+    let load_lin = |uploads: &mut VisionUploads<'_>, name: &str| {
+        uploads.load(|gpu| up_lin(gpu, src, offload, name))
+    };
     let mut layers = Vec::with_capacity(vis.num_layers);
     let mut layer_mats = Vec::with_capacity(vis.num_layers);
     for i in 0..vis.num_layers {
         let p = format!("blocks.{i}");
-        let norm1_w = up_vec(gpu, src, offload, &format!("{p}.norm1.weight"), h)?;
-        let norm1_b = up_vec(gpu, src, offload, &format!("{p}.norm1.bias"), h)?;
-        let qkv_w = up_lin(gpu, src, offload, &format!("{p}.attn.qkv.weight"))?;
-        let qkv_b = up_vec(gpu, src, offload, &format!("{p}.attn.qkv.bias"), 3 * h)?;
-        let proj_w = up_lin(gpu, src, offload, &format!("{p}.attn.proj.weight"))?;
-        let proj_b = up_vec(gpu, src, offload, &format!("{p}.attn.proj.bias"), h)?;
-        let norm2_w = up_vec(gpu, src, offload, &format!("{p}.norm2.weight"), h)?;
-        let norm2_b = up_vec(gpu, src, offload, &format!("{p}.norm2.bias"), h)?;
-        let fc1_w = up_lin(gpu, src, offload, &format!("{p}.mlp.linear_fc1.weight"))?;
-        let fc1_b = up_vec(
-            gpu,
-            src,
-            offload,
-            &format!("{p}.mlp.linear_fc1.bias"),
-            vis.mlp_dim,
-        )?;
-        let fc2_w = up_lin(gpu, src, offload, &format!("{p}.mlp.linear_fc2.weight"))?;
-        let fc2_b = up_vec(gpu, src, offload, &format!("{p}.mlp.linear_fc2.bias"), h)?;
-        layers.push(VisionLayerWeights {
-            norm1_w,
-            norm1_b,
-            qkv_b,
-            proj_b,
-            norm2_w,
-            norm2_b,
-            fc1_b,
-            fc2_b,
-            // Packed (not K-padded): the shared tower routes a packed fc2
-            // with `mlp_dim % 64 != 0` through `gemm_f16_wmma_mb8`.
-            fc2_ld: vis.mlp_dim,
-        });
-        layer_mats.push(VisionLayerMats {
-            qkv_w,
-            proj_w,
-            fc1_w,
-            fc2_w,
-        });
+        layers.push([
+            load_vec(&mut uploads, &format!("{p}.norm1.weight"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm1.bias"), h)?,
+            load_vec(&mut uploads, &format!("{p}.attn.qkv.bias"), 3 * h)?,
+            load_vec(&mut uploads, &format!("{p}.attn.proj.bias"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm2.weight"), h)?,
+            load_vec(&mut uploads, &format!("{p}.norm2.bias"), h)?,
+            load_vec(
+                &mut uploads,
+                &format!("{p}.mlp.linear_fc1.bias"),
+                vis.mlp_dim,
+            )?,
+            load_vec(&mut uploads, &format!("{p}.mlp.linear_fc2.bias"), h)?,
+        ]);
+        if !streamed {
+            layer_mats.push([
+                load_lin(&mut uploads, &format!("{p}.attn.qkv.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.attn.proj.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.mlp.linear_fc1.weight"))?,
+                load_lin(&mut uploads, &format!("{p}.mlp.linear_fc2.weight"))?,
+            ]);
+        }
     }
     let merge_dim = h * vis.spatial_merge_size * vis.spatial_merge_size;
-    let patch_embed_w = up_lin(gpu, src, offload, "patch_embed.proj.weight")?;
-    let patch_embed_b = up_vec(gpu, src, offload, "patch_embed.proj.bias", h)?;
-    let pos_embed = host_vec(src, "pos_embed.weight", vis.num_position_embeddings * h)?;
-    let merger_norm_w = up_vec(gpu, src, offload, "merger.norm.weight", h)?;
-    let merger_norm_b = up_vec(gpu, src, offload, "merger.norm.bias", h)?;
-    let merger_fc1_w = up_lin(gpu, src, offload, "merger.linear_fc1.weight")?;
-    let merger_fc1_b = up_vec(gpu, src, offload, "merger.linear_fc1.bias", merge_dim)?;
-    let merger_fc2_w = up_lin(gpu, src, offload, "merger.linear_fc2.weight")?;
-    let merger_fc2_b = up_vec(
-        gpu,
-        src,
-        offload,
-        "merger.linear_fc2.bias",
-        vis.out_hidden_size,
-    )?;
+    let patch_embed_w = load_lin(&mut uploads, "patch_embed.proj.weight")?;
+    let patch_embed_b = load_vec(&mut uploads, "patch_embed.proj.bias", h)?;
+    let merger_norm_w = load_vec(&mut uploads, "merger.norm.weight", h)?;
+    let merger_norm_b = load_vec(&mut uploads, "merger.norm.bias", h)?;
+    let merger_fc1_b = load_vec(&mut uploads, "merger.linear_fc1.bias", merge_dim)?;
+    let merger_fc2_b = load_vec(&mut uploads, "merger.linear_fc2.bias", vis.out_hidden_size)?;
+    let mats = if streamed {
+        let stream = TowerStream::from_f16_loader(vis, uploads.gpu, vis.mlp_dim, |name| {
+            let bare = name.strip_prefix("model.visual.").ok_or_else(|| {
+                hip_bridge::HipError::new(1, "unexpected embedding tower matrix name")
+            })?;
+            let (words, _) = linear_f16(src, bare).map_err(|e| hip_bridge::HipError::new(1, &e))?;
+            Ok(words.into_iter().flat_map(u16::to_le_bytes).collect())
+        })
+        .map_err(|e| format!("qwen35-embed: stream vision weights: {e}"))?;
+        TowerMats::Streamed(stream)
+    } else {
+        let merger = [
+            load_lin(&mut uploads, "merger.linear_fc1.weight")?,
+            load_lin(&mut uploads, "merger.linear_fc2.weight")?,
+        ];
+        let [merger_fc1_w, merger_fc2_w] = uploads.take(merger);
+        TowerMats::Resident {
+            layers: layer_mats
+                .into_iter()
+                .map(|group| {
+                    let [qkv_w, proj_w, fc1_w, fc2_w] = uploads.take(group);
+                    VisionLayerMats {
+                        qkv_w,
+                        proj_w,
+                        fc1_w,
+                        fc2_w,
+                    }
+                })
+                .collect(),
+            merger_fc1_w,
+            merger_fc2_w,
+        }
+    };
+    let [patch_embed_w, patch_embed_b, merger_norm_w, merger_norm_b, merger_fc1_b, merger_fc2_b] =
+        uploads.take([
+            patch_embed_w,
+            patch_embed_b,
+            merger_norm_w,
+            merger_norm_b,
+            merger_fc1_b,
+            merger_fc2_b,
+        ]);
+    let layers = layers
+        .into_iter()
+        .map(|group| {
+            let [norm1_w, norm1_b, qkv_b, proj_b, norm2_w, norm2_b, fc1_b, fc2_b] =
+                uploads.take(group);
+            VisionLayerWeights {
+                norm1_w,
+                norm1_b,
+                qkv_b,
+                proj_b,
+                norm2_w,
+                norm2_b,
+                fc1_b,
+                fc2_b,
+                // The shared tower's GEMM handles the original packed K pitch.
+                fc2_ld: vis.mlp_dim,
+            }
+        })
+        .collect();
+    eprintln!("  qwen35-embed vision: {residency:?}");
     Ok(VisionWeights {
         patch_embed_w,
         patch_embed_b,
@@ -334,11 +432,7 @@ pub fn load_vision_weights(
         merger_norm_b,
         merger_fc1_b,
         merger_fc2_b,
-        mats: TowerMats::Resident {
-            layers: layer_mats,
-            merger_fc1_w,
-            merger_fc2_w,
-        },
+        mats,
     })
 }
 
@@ -426,6 +520,60 @@ mod tests {
     use super::*;
     use crate::config::{config_from_metadata, parse_config};
 
+    #[test]
+    fn f32_source_conversion_preserves_rne_not_the_vl_loaders_rtz() {
+        let values = [1.0008f32, -1.0008, 1.00048828125, 1.00146484375, -0.0];
+        let tensor = TensorBytes {
+            quant_type: 0xFF,
+            dtype: "F32".into(),
+            shape: vec![values.len()],
+            bytes: std::borrow::Cow::Owned(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        };
+        assert_eq!(
+            f16_words(&tensor, "rne").unwrap(),
+            [0x3c01, 0xbc01, 0x3c00, 0x3c02, 0x8000],
+        );
+    }
+
+    #[test]
+    fn raw_f16_source_bits_are_preserved_and_short_payloads_refuse() {
+        let mut tensor = TensorBytes {
+            quant_type: 0xFF,
+            dtype: "F16".into(),
+            shape: vec![4],
+            bytes: std::borrow::Cow::Owned(
+                [0x0001u16, 0x8000, 0x3c01, 0xfbff]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        };
+        assert_eq!(
+            f16_words(&tensor, "f16").unwrap(),
+            [0x0001, 0x8000, 0x3c01, 0xfbff]
+        );
+        tensor.shape = vec![5];
+        assert!(f16_words(&tensor, "short").unwrap_err().contains("short"));
+    }
+
+    #[test]
+    fn auto_streams_and_explicit_placement_overrides_are_preserved() {
+        use TowerResidency::{HostMapped, Resident, Streamed};
+        for mode in ["auto", "on"] {
+            assert_eq!(tower_residency(mode, None), Streamed);
+            assert_eq!(tower_residency(mode, Some("invalid")), Streamed);
+            for value in ["1", "on", "TRUE"] {
+                assert_eq!(tower_residency(mode, Some(value)), HostMapped);
+            }
+            for value in ["0", "off", "FALSE"] {
+                assert_eq!(tower_residency(mode, Some(value)), Resident);
+            }
+        }
+        for value in [None, Some("1"), Some("0")] {
+            assert_eq!(tower_residency("resident", value), Resident);
+        }
+    }
+
     fn pplx_cfg() -> crate::config::EmbedConfig {
         // The composite shape both source kinds produce (config under a
         // `config` key) — the same string the config module tests.
@@ -448,6 +596,187 @@ mod tests {
         )
         .unwrap();
         parse_config(config_from_metadata(&v)).unwrap()
+    }
+
+    fn tower_fixture(test: &str, complete: bool) -> (std::path::PathBuf, EmbedConfig) {
+        let mut cfg = pplx_cfg();
+        let vision = cfg.vision.as_mut().unwrap();
+        vision.num_layers = 1;
+        vision.hidden_size = 64;
+        vision.mlp_dim = 64;
+        vision.out_hidden_size = 64;
+        vision.num_position_embeddings = 1;
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-embed-vision-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let tensors = [
+            ("pos_embed.weight", &[1, 64][..]),
+            ("blocks.0.norm1.weight", &[64][..]),
+            ("blocks.0.norm1.bias", &[64][..]),
+            ("blocks.0.attn.qkv.bias", &[192][..]),
+            ("blocks.0.attn.proj.bias", &[64][..]),
+            ("blocks.0.norm2.weight", &[64][..]),
+            ("blocks.0.norm2.bias", &[64][..]),
+            ("blocks.0.mlp.linear_fc1.bias", &[64][..]),
+            ("blocks.0.mlp.linear_fc2.bias", &[64][..]),
+            ("blocks.0.attn.qkv.weight", &[192, 64][..]),
+            ("blocks.0.attn.proj.weight", &[64, 64][..]),
+            ("blocks.0.mlp.linear_fc1.weight", &[64, 64][..]),
+            ("blocks.0.mlp.linear_fc2.weight", &[64, 64][..]),
+            ("patch_embed.proj.weight", &[64, 1536][..]),
+            ("patch_embed.proj.bias", &[64][..]),
+            ("merger.norm.weight", &[64][..]),
+            ("merger.norm.bias", &[64][..]),
+            ("merger.linear_fc1.bias", &[256][..]),
+            ("merger.linear_fc2.bias", &[64][..]),
+            ("merger.linear_fc1.weight", &[256, 256][..]),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut offset = 0;
+        let last_matrix = complete.then_some(("merger.linear_fc2.weight", &[64, 256][..]));
+        for (name, shape) in tensors.into_iter().chain(last_matrix) {
+            let end = offset + shape.iter().product::<usize>() * size_of::<f32>();
+            header.insert(
+                format!("visual.{name}"),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, end]}),
+            );
+            offset = end;
+        }
+        let mut header = serde_json::to_vec(&header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.resize(file.len() + offset, 0);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","architectures":["Qwen3_5Model"]}"#,
+        )
+        .unwrap();
+        (dir, cfg)
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device"]
+    fn missing_merger_weight_releases_tower_uploads() {
+        let (dir, cfg) = tower_fixture("missing-merger", false);
+        let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
+        hip_bridge::registry::enable_programmatic();
+        let mut gpu = Gpu::init().expect("HIP device");
+        gpu.drain_pool();
+        let before = hip_bridge::registry::live_allocations();
+        let live_views = gpu.hip.slab_stats().live_views;
+        let host_mappings = gpu.host_mapped_count();
+        let handles = hip_bridge::registry::test_resources::snapshot();
+        assert!(gpu.upload_f16_bits(&[0], &[2]).is_err());
+        gpu.drain_pool();
+        assert_eq!(gpu.hip.slab_stats().live_views, live_views);
+        assert_eq!(hip_bridge::registry::live_allocations(), before);
+        for mode in ["resident", "auto"] {
+            for _ in 0..2 {
+                let error = load_vision_weights(&mut gpu, &src, &cfg, mode)
+                    .err()
+                    .expect("missing second merger matrix must fail");
+                assert!(error.contains("merger.linear_fc2.weight"), "{error}");
+                gpu.drain_pool();
+                assert_eq!(gpu.hip.slab_stats().live_views, live_views, "{mode}");
+                assert_eq!(hip_bridge::registry::live_allocations(), before, "{mode}");
+                assert_eq!(gpu.host_mapped_count(), host_mappings, "{mode}");
+                assert_eq!(
+                    hip_bridge::registry::test_resources::snapshot(),
+                    handles,
+                    "{mode}"
+                );
+            }
+        }
+        drop(src);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device; run serially with and without HIPFIRE_EMBED_VISION_OFFLOAD=1"]
+    fn initialized_tower_is_released_when_state_initialization_fails() {
+        use hip_bridge::registry::test_resources::snapshot;
+        let (dir, cfg) = tower_fixture("streamed-state", true);
+        let src = ModelSource::from_path(dir.to_str().unwrap()).unwrap();
+        hip_bridge::registry::enable_programmatic();
+        let mut gpu = Gpu::init().expect("HIP device");
+        gpu.drain_pool();
+        let before = hip_bridge::registry::live_allocations();
+        let live_views = gpu.hip.slab_stats().live_views;
+        let host_mappings = gpu.host_mapped_count();
+        let handles = snapshot();
+        let placement = hipfire_config::developer_var("HIPFIRE_EMBED_VISION_OFFLOAD").ok();
+        let expected = tower_residency("on", placement.as_deref());
+        for _ in 0..2 {
+            let vision = load_vision_weights(&mut gpu, &src, &cfg, "on").unwrap();
+            assert_eq!(vision.residency(), expected);
+            let live = snapshot();
+            if expected == TowerResidency::Streamed {
+                assert_eq!(live.pinned.difference(&handles.pinned).count(), 2);
+                assert_eq!(live.streams.difference(&handles.streams).count(), 1);
+                assert_eq!(live.events.difference(&handles.events).count(), 4);
+            } else {
+                assert_eq!(live, handles);
+                if expected == TowerResidency::HostMapped {
+                    assert!(gpu.host_mapped_count() > host_mappings);
+                }
+            }
+            let weights = crate::weights::EmbedWeights {
+                embed_table: Vec::new(),
+                layers: Vec::new(),
+                final_norm: gpu.upload_f32(&[0.0], &[1]).unwrap(),
+                dense: gpu.upload_f16_bits(&[0], &[1]).unwrap(),
+                vision: Some(vision),
+            };
+            let error = crate::carrier::initialize_loaded_weights(&mut gpu, weights, |gpu| {
+                assert!(hip_bridge::registry::live_allocations().len() > before.len());
+                assert!(gpu.hip.slab_stats().live_views >= live_views);
+                Err("injected encoder state initialization failure".into())
+            })
+            .err()
+            .expect("initialized tower followed by state error must fail");
+            assert_eq!(error, "injected encoder state initialization failure");
+            gpu.drain_pool();
+            assert_eq!(hip_bridge::registry::live_allocations(), before);
+            assert_eq!(gpu.hip.slab_stats().live_views, live_views);
+            assert_eq!(gpu.host_mapped_count(), host_mappings);
+            assert_eq!(snapshot(), handles, "{expected:?}");
+        }
+        drop(src);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hfq_index_detects_inline_tower_with_or_without_a_live_mmap() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+        let path =
+            std::env::temp_dir().join(format!("hipfire-embed-index-{}.hfq", std::process::id()));
+        let mut cfg = pplx_cfg();
+        for name in names::vision_tensor_candidates("patch_embed.proj.weight") {
+            let tensor = HfqMemTensor {
+                name,
+                quant_type: 1,
+                shape: vec![1],
+                group_size: 0,
+                data: vec![0; 2],
+            };
+            write_hfqm_package_mem(&path, crate::ARCH_ID, "{}", &[tensor]).unwrap();
+            let mut src = ModelSource::from_path(path.to_str().unwrap()).unwrap();
+            assert!(has_inline_tower(&src, &cfg));
+            let ModelSource::Hfq(hfq) = &mut src else {
+                unreachable!()
+            };
+            hfq.drop_mmap();
+            assert!(has_inline_tower(&src, &cfg));
+            let vision = cfg.vision.take();
+            assert!(!has_inline_tower(&src, &cfg));
+            cfg.vision = vision;
+            assert!(admit_vision(&src, "on").is_err(), "missing vision_config");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
