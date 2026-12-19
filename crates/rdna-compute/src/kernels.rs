@@ -4413,11 +4413,6 @@ pub const MOE_UNSCATTER_SILU_CLAMP_K8_SRC: &str =
 /// reuse per block vs the single-warp 16×16 kernel.
 pub const GEMM_Q8_0_WMMA_4W_SRC: &str = include_str!("../../../kernels/src/gemm_q8_0_wmma_4w.hip");
 
-/// gfx1151 hipcc twin of the grouped BF16-input down combine in the v2 lane layout (eight
-/// contiguous columns per lane), byte-identical to the v1 builder kernel.
-pub const MOE_DOWN_COMBINE_BF16IN_X8_GFX1151_SRC: &str =
-    include_str!("../../../kernels/src/moe_down_combine_grouped_bf16in_x8.gfx1151.hip");
-
 /// Dense i8-WMMA MMQ GEMM for Q8_0 weights — 4-warp 64x64 tile (gfx1151). i8
 /// port of gemm_q8_0_wmma_4w: int8 weights direct + Q8_1 activations + i8 WMMA
 /// at ~2x. Y[N,M] = X[N,K] @ W[M,K]^T. Requires M%64==0, N%64==0, K%128==0.

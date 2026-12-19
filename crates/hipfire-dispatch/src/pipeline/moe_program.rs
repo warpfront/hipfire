@@ -6625,55 +6625,20 @@ pub(super) fn wmma_chain_combine_v2_admits(
         )
 }
 
-/// The grouped BF16-input combine kernel that one WMMA-chain prefill call runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WmmaChainCombine {
-    /// PeaceMaker v2 twin (`moe_down_combine_grouped_bf16in_v2_pm`).
-    V2,
-    /// Exact-gfx1151 hipcc twin in the v2 lane layout (`moe_down_combine_grouped_bf16in_x8_gfx1151`).
-    X8,
-    /// Incumbent one-column-per-lane twin (`moe_down_combine_grouped_bf16in_pm`).
-    V1,
-}
-
-/// Pure route order of the WMMA-chain combine: v2 when admitted, else the x8 twin when its
-/// launch is admitted, else v1. An explicit `HIPFIRE_MOE_COMBINE_V2=0` selects v1, so the kill
-/// switch restores the incumbent kernel. All three twins give byte-identical outputs.
-pub(super) fn wmma_chain_combine_pick(
-    flag: Option<bool>,
-    v2_admits: bool,
-    x8_ok: bool,
-) -> WmmaChainCombine {
-    if v2_admits {
-        WmmaChainCombine::V2
-    } else if x8_ok && flag != Some(false) {
-        WmmaChainCombine::X8
-    } else {
-        WmmaChainCombine::V1
-    }
-}
-
-/// The combine kernel that the WMMA chain runs for this prefill call on `gpu`.
-pub(super) fn wmma_chain_combine_selected(
+/// Whether the WMMA-chain combine of this prefill call runs the v2 twin on `gpu`.
+pub(super) fn wmma_chain_combine_v2_selected(
     gpu: &Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
-    y: &GpuTensor,
-    target: &GpuTensor,
     grouped_rows: usize,
-) -> WmmaChainCombine {
-    let flag = *MOE_COMBINE_V2;
-    wmma_chain_combine_pick(
-        flag,
-        wmma_chain_combine_v2_admits(
-            flag,
-            &gpu.arch,
-            gpu.moe_combine_v2_available(),
-            p.down_m,
-            p.k_top,
-            p.batch_size,
-            grouped_rows,
-        ),
-        gpu.moe_combine_x8_gfx1151_ok(y, target, p.down_m, p.k_top, p.batch_size, grouped_rows),
+) -> bool {
+    wmma_chain_combine_v2_admits(
+        *MOE_COMBINE_V2,
+        &gpu.arch,
+        gpu.moe_combine_v2_available(),
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+        grouped_rows,
     )
 }
 
@@ -8638,29 +8603,6 @@ mod tests {
                 "dim {dim} k {k} rows {r}"
             );
         }
-    }
-
-    #[test]
-    fn wmma_chain_combine_runs_v2_then_x8_then_v1_and_zero_restores_v1() {
-        use WmmaChainCombine::{V1, V2, X8};
-        for flag in [None, Some(true), Some(false)] {
-            assert_eq!(wmma_chain_combine_pick(flag, true, true), V2, "{flag:?}");
-            assert_eq!(wmma_chain_combine_pick(flag, true, false), V2, "{flag:?}");
-            assert_eq!(wmma_chain_combine_pick(flag, false, false), V1, "{flag:?}");
-        }
-        assert_eq!(wmma_chain_combine_pick(None, false, true), X8);
-        assert_eq!(wmma_chain_combine_pick(Some(true), false, true), X8);
-        assert_eq!(wmma_chain_combine_pick(Some(false), false, true), V1);
-        // The production v2 admission at the flag value: `0` never reaches x8.
-        let v2 = |flag, rows: usize| {
-            wmma_chain_combine_v2_admits(flag, "gfx1151", true, 2048, 8, rows, rows * 8 + 3840)
-        };
-        assert_eq!(wmma_chain_combine_pick(None, v2(None, 1147), true), V2);
-        assert_eq!(wmma_chain_combine_pick(None, v2(None, 511), true), X8);
-        assert_eq!(
-            wmma_chain_combine_pick(Some(false), v2(Some(false), 1147), true),
-            V1
-        );
     }
 }
 
