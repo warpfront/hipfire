@@ -67,6 +67,10 @@ impl ArchModel for MiniMaxBundle {
             .commit_live_prefix(consumed, &mut self.state.n_tokens);
     }
 
+    fn record_required(&self, prompt: &[u32]) -> Option<usize> {
+        self.engine.record_required(prompt)
+    }
+
     fn engine_lanes_sampled(&self) -> Option<bool> {
         MiniMaxBundle::engine_lanes_sampled(self)
     }

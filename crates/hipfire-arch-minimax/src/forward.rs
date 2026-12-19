@@ -673,9 +673,10 @@ pub struct LaneRows<'a> {
     /// Row-major `[rows, vocab]` logits; `top1` takes each row's argmax.
     pub logits: &'a GpuTensor,
     pub top1: Option<&'a GpuTensor>,
-    /// The singleton-exact kernels (HIPF-1336): every row is byte-equal to
-    /// its one-row decode. 1 to 4 live rows on a load that
-    /// [`lane_rows_exact_supported`] admits.
+    /// The singleton-exact kernels (HIPF-1336): every live row is byte-equal
+    /// to its one-row decode. 1 to 4 rows on a load that
+    /// [`lane_rows_exact_supported`] admits; a masked row writes no KV and
+    /// its output is not defined.
     pub exact: bool,
 }
 
@@ -792,9 +793,9 @@ pub(crate) fn forward_rows(
                 lanes.row_lanes.map(<[usize]>::len)
             ));
         }
-        if lanes.exact && (b > 4 || (0..b).any(|i| !live(i))) {
+        if lanes.exact && b > 4 {
             return Err(format!(
-                "minimax forward_lane_rows: exact rows take 1 to 4 live rows, not {b}"
+                "minimax forward_lane_rows: exact rows take 1 to 4 rows, not {b}"
             ));
         }
         let lane_capacity = state.max_seq;

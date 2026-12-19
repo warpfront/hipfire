@@ -1018,7 +1018,17 @@ impl Driver {
                 continue;
             }
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
-            let record = committed_record(self.route, live.tag, live.prompt.len(), live.history);
+            let repeated = m
+                .state
+                .as_deref()
+                .and_then(|state| state.record_required(&live.prompt));
+            let record = committed_record(
+                self.route,
+                live.tag,
+                live.prompt.len(),
+                repeated,
+                live.history,
+            );
             match live.held {
                 Some(Place::Resident) => {
                     // The singleton's commit, then the conversation moves into
@@ -1362,20 +1372,18 @@ fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
     true
 }
 
+/// `repeated`: [`ArchModel::record_required`] of the turn's prompt.
 fn committed_record(
     route: GenerationRoute,
     tag: u64,
     prompt_len: usize,
+    repeated: Option<usize>,
     tokens: Vec<u32>,
 ) -> LaneRecord {
-    // These routes re-render the prior answer; only the prior prompt must match.
-    let required = if matches!(
-        route,
-        GenerationRoute::LlamaAr | GenerationRoute::MiniMaxAr | GenerationRoute::MiniMaxSpec
-    ) {
+    let required = if route == GenerationRoute::LlamaAr {
         prompt_len
     } else {
-        tokens.len()
+        repeated.unwrap_or(tokens.len())
     };
     LaneRecord {
         tag,
@@ -2810,18 +2818,21 @@ mod tests {
 
     #[test]
     fn llama_followup_reuses_only_the_matching_part_of_the_answer() {
-        let record = |route| committed_record(route, 1, 2, vec![10, 11, 12, 198, 198]);
+        let record =
+            |route, repeated| committed_record(route, 1, 2, repeated, vec![10, 11, 12, 198, 198]);
         // The text renderer encodes the two generated newlines as one token.
         let followup = [10, 11, 12, 1116, 20, 21];
-        // MiniMax re-renders the prior answer without its reasoning, as LLaMA re-renders its text.
-        for route in [GenerationRoute::LlamaAr, GenerationRoute::MiniMaxAr] {
-            let records = [record(route)];
-            assert_eq!(continued_record(&records, &followup), Some((0, 3)));
-        }
-        let records = [record(GenerationRoute::LlamaAr)];
+        let records = [record(GenerationRoute::LlamaAr, None)];
+        assert_eq!(continued_record(&records, &followup), Some((0, 3)));
+        // A family whose follow-up repeats only the first token of the turn's
+        // prompt (MiniMax's generation header) reuses the common prefix.
+        let records = [record(GenerationRoute::MiniMaxAr, Some(1))];
+        assert_eq!(continued_record(&records, &[10, 11, 99, 20]), Some((0, 2)));
+        assert_eq!(continued_record(&records, &[99, 11, 12, 20]), None);
+        let records = [record(GenerationRoute::LlamaAr, None)];
         assert_eq!(continued_record(&records, &[10, 99, 12]), None);
         assert_eq!(continued_record(&records, &[10, 11]), None);
-        let records = [record(GenerationRoute::Qwen2Ar)];
+        let records = [record(GenerationRoute::Qwen2Ar, None)];
         assert_eq!(continued_record(&records, &followup), None);
         assert_eq!(
             continued_record(&records, &[10, 11, 12, 198, 198, 20]),

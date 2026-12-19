@@ -93,6 +93,14 @@ pub trait ArchModel: Send + std::any::Any {
         false
     }
 
+    /// The leading tokens of a turn's `prompt` that the follow-up turn's
+    /// render repeats, so a parked record of the turn needs only them
+    /// ([`crate::mesh_family::LaneRecord::required`]). `None`: the follow-up
+    /// repeats the whole committed turn.
+    fn record_required(&self, _prompt: &[u32]) -> Option<usize> {
+        None
+    }
+
     /// Prompt tokens the next prefill on `route` can restore instead of
     /// computing; 0 when nothing is cached. Do not override: an arch
     /// implements only [`Self::session_plan_capped`], which this and the
