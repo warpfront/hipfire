@@ -80,9 +80,11 @@ pub fn config_from_hfq(hfq: &HfqFile) -> Result<Qwen4VisionConfig, String> {
 
 /// CPU-only source admission, also used by the sidecar exporter before download.
 pub fn config_from_json(config: &Value) -> Result<Qwen4VisionConfig, String> {
-    if config.get("model_type").and_then(Value::as_str) != Some("qwen4_exp") {
-        return Err("qwen4 vision: expected qwen4_exp source config".into());
-    }
+    let expected_hidden: u64 = match config.get("model_type").and_then(Value::as_str) {
+        Some("qwen4_exp") => 2560,
+        Some("qwen4_moe") => 2048,
+        _ => return Err("qwen4 vision: expected qwen4_exp or qwen4_moe source config".into()),
+    };
     if config.get("language_model_only").and_then(Value::as_bool) != Some(false) {
         return Err("qwen4 vision: source must declare language_model_only=false".into());
     }
@@ -96,7 +98,7 @@ pub fn config_from_json(config: &Value) -> Result<Qwen4VisionConfig, String> {
     let text = config
         .get("text_config")
         .ok_or("qwen4 vision: missing text_config")?;
-    require_number(text, "hidden_size", 2560)?;
+    require_number(text, "hidden_size", expected_hidden)?;
     let rope = text
         .get("rope_parameters")
         .ok_or("qwen4 vision: missing text mRoPE configuration")?;
@@ -116,7 +118,7 @@ pub fn config_from_json(config: &Value) -> Result<Qwen4VisionConfig, String> {
         ("intermediate_size", 4304),
         ("patch_size", 16),
         ("temporal_patch_size", 2),
-        ("out_hidden_size", 2560),
+        ("out_hidden_size", expected_hidden),
         ("spatial_merge_size", 2),
         ("num_position_embeddings", 2304),
         ("in_channels", 3),
@@ -150,7 +152,7 @@ pub fn config_from_json(config: &Value) -> Result<Qwen4VisionConfig, String> {
         mlp_dim: 4304,
         patch_size: 16,
         temporal_patch_size: 2,
-        out_hidden_size: 2560,
+        out_hidden_size: expected_hidden as usize,
         spatial_merge_size: 2,
         num_position_embeddings: 2304,
         rope_theta: 10000.0,
