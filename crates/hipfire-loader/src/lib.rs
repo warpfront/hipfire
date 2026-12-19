@@ -2434,35 +2434,41 @@ pub fn rewrite_muse_glimmer_onyx_template(template: &str) -> Result<String, Stri
             "muse_glimmer Onyx template rewrite: expected 1 `render_atem` header, found {header_count}; upstream template drift?"
         ));
     }
-    let tail = "{{- '</atem:invoke>\\n</atem:function_calls>' -}}{%- endmacro -%}";
-    let tail_count = template.matches(tail).count();
-    if tail_count != 2 {
-        return Err(format!(
-            "muse_glimmer Onyx template rewrite: expected 2 ATEM tails, found {tail_count}; upstream template drift?"
-        ));
+    // Anchor on the `render_atem` body (header to its own `endmacro`), not on an
+    // exact tail string: Glimmer 1.0 writes the closing tags and `endmacro` on one
+    // line, 1.5 on two, and `render_tool_defs` in 1.0 ends with the same tail.
+    let endmacro = "{%- endmacro -%}";
+    let body_start = template.find(header).map(|p| p + header.len()).unwrap_or(0);
+    let body_end = template[body_start..]
+        .find(endmacro)
+        .map(|p| body_start + p)
+        .ok_or_else(|| {
+            "muse_glimmer Onyx template rewrite: `render_atem` has no `endmacro`; upstream template drift?"
+                .to_string()
+        })?;
+    let close = "{{- '</atem:invoke>\\n</atem:function_calls>' -}}";
+    if !template[body_start..body_end].trim_end().ends_with(close) {
+        return Err(
+            "muse_glimmer Onyx template rewrite: `render_atem` does not end with the ATEM closing tags; upstream template drift?"
+                .into(),
+        );
     }
-
-    // Flat accessors.
-    let mut out = template
-        .replace("tc.function.name", "tc.name")
-        .replace("tc.function.arguments", "tc.arguments");
 
     // Verbatim splice branch: if a cached body was spliced as `rendered_body`,
     // emit it directly, otherwise render the ATEM XML.
-    out = out.replacen(
-        header,
-        &format!(
-            "{}{}",
-            header,
-            "{%- if tc.rendered_body is defined and tc.rendered_body -%}{{- tc.rendered_body -}}{%- else -%}"
-        ),
-        1,
+    let mut out = String::with_capacity(template.len() + 128);
+    out.push_str(&template[..body_start]);
+    out.push_str(
+        "{%- if tc.rendered_body is defined and tc.rendered_body -%}{{- tc.rendered_body -}}{%- else -%}",
     );
-    out = out.replacen(
-        tail,
-        "{{- '</atem:invoke>\\n</atem:function_calls>' -}}{%- endif -%}{%- endmacro -%}",
-        1,
-    );
+    out.push_str(&template[body_start..body_end]);
+    out.push_str("{%- endif -%}");
+    out.push_str(&template[body_end..]);
+
+    // Flat accessors.
+    let out = out
+        .replace("tc.function.name", "tc.name")
+        .replace("tc.function.arguments", "tc.arguments");
 
     // Post-condition: no leftover nested accessor, branch present.
     if out.contains("tc.function.") {
@@ -7912,6 +7918,49 @@ mod registry_tests {
         let err = rewrite_muse_glimmer_onyx_template(missing).unwrap_err();
         assert!(
             err.contains("expected 3 occurrences"),
+            "unexpected error for drifted template: {err}"
+        );
+    }
+
+    /// Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B` at `4bc2b405`) writes the
+    /// template over several lines: `render_atem` ends with the closing tags on one line
+    /// and `{%- endmacro -%}` on the next, and the other closing tags (in the tool
+    /// preamble) end with `\n\n`. The rewrite must wrap `render_atem` and nothing else.
+    #[test]
+    fn muse_glimmer_15_multiline_template_rewrite() {
+        use super::rewrite_muse_glimmer_onyx_template;
+
+        let template = r#"{%- macro render_atem(tc) -%}
+    {%- set args = tc.function.arguments -%}
+    {{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- tc.function.name -}}{{- '">\n' -}}
+    {{- '</atem:invoke>\n</atem:function_calls>' -}}
+{%- endmacro -%}
+{%- macro render_tool_defs(tools) -%}
+    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
+{%- endmacro -%}
+{%- set a = tc.function.name -%}{{- tc.function.name -}}{{- render_atem(tc) -}}"#;
+
+        let out = rewrite_muse_glimmer_onyx_template(template)
+            .expect("the 1.5 multi-line layout must rewrite");
+        assert_eq!(out.matches("tc.function.").count(), 0);
+        assert!(out.contains(
+            "{%- macro render_atem(tc) -%}{%- if tc.rendered_body is defined and tc.rendered_body -%}{{- tc.rendered_body -}}{%- else -%}"
+        ));
+        assert!(out.contains(
+            "{{- '</atem:invoke>\\n</atem:function_calls>' -}}\n{%- endif -%}{%- endmacro -%}"
+        ));
+        assert_eq!(out.matches("{%- endif -%}").count(), 1);
+        assert!(out
+            .contains("{{- '</atem:invoke>\\n</atem:function_calls>\\n\\n' -}}\n{%- endmacro -%}"));
+
+        // A `render_atem` that no longer ends with the closing tags is drift.
+        let drifted = template.replace(
+            "{{- '</atem:invoke>\\n</atem:function_calls>' -}}\n{%- endmacro -%}",
+            "{{- '</atem:invoke>' -}}\n{%- endmacro -%}",
+        );
+        let err = rewrite_muse_glimmer_onyx_template(&drifted).unwrap_err();
+        assert!(
+            err.contains("does not end with the ATEM closing tags"),
             "unexpected error for drifted template: {err}"
         );
     }
