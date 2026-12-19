@@ -204,6 +204,7 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
     let config = SolverConfig {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
+        bits: 4,
     };
     let (record, report) = solve_expert(
         4,
@@ -288,8 +289,8 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let rotated = rotate_rows(&gate, rows, HIDDEN, GATE_UP_ROTATION, GATE_UP_SEEDS);
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
-    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h);
+    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 4).unwrap();
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4);
     let q = dequant(&scales_f32(&solved.scales), &solved.codes);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
@@ -424,6 +425,7 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         awq_groups: false,
         experts: None,
         force: false,
+        bits: 4,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
     let partial = SolveArgs {
@@ -547,5 +549,57 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         awq_groups: args.awq_groups,
         experts: args.experts.clone(),
         force: args.force,
+        bits: args.bits,
+    }
+}
+
+#[test]
+fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let config = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+    };
+    let (record, report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &config,
+    )
+    .unwrap();
+    let obj = report.train.expect("train objective present");
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+    let packed_gu = record.gate_up.pack_w3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 50);
+    let packed_dn = record.down.pack_w3().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 50);
+    // Verify packed bytes decode identically through hipfire_runtime::mq_i4 (W3).
+    let decoded = hipfire_runtime::mq_i4::decode_tensor(
+        hipfire_runtime::mq_i4::MqI4Profile::MQ3_R128,
+        HIDDEN,
+        INTER,
+        &packed_dn,
+    )
+    .unwrap();
+    assert_eq!(decoded.scale_bits, record.down.scales);
+    for idx in 0..HIDDEN * INTER {
+        let want = if record.down.scales[idx / GROUP] == 0 {
+            4
+        } else {
+            record.down.code(idx)
+        };
+        assert_eq!(decoded.codes[idx], want, "mismatch at index {idx}");
     }
 }

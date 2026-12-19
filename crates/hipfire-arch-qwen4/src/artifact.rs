@@ -62,6 +62,14 @@ const QWEN4_QT_HC8E4M3ROW: u8 = 57;
 const QWEN4_QT_TQ3G256: u8 = 58;
 /// TQ3G128 (qt=59): 3.25 bpw Viterbi trellis routed down (52 B per 128 weights, group_size 128).
 const QWEN4_QT_TQ3G128: u8 = 59;
+/// W3G256 (qt=60): 3.125 bpw symmetric planar W3 routed gate/up (50 B/128 weights effective, group_size 256).
+const QWEN4_QT_W3G256: u8 = 60;
+/// W3G128 (qt=61): 3.125 bpw symmetric planar W3 routed down (50 B/128 weights effective, group_size 128).
+const QWEN4_QT_W3G128: u8 = 61;
+/// W6G256 (qt=62): 6.125 bpw symmetric planar W6 routed gate/up (98 B/128 weights effective, group_size 256).
+const QWEN4_QT_W6G256: u8 = 62;
+/// W6G128 (qt=63): 6.125 bpw symmetric planar W6 routed down (98 B/128 weights effective, group_size 128).
+const QWEN4_QT_W6G128: u8 = 63;
 /// One FWHT-256 segment: the unit the encoder rotates and the decode GEMV/GEMM
 /// assert (`assert!(k % 256 == 0)`).  A payload that only satisfied the
 /// 32-weight block size would pass every byte count here and then either panic
@@ -444,6 +452,10 @@ fn source_dtype_name(quant_type: u8) -> Option<&'static str> {
         QWEN4_QT_HC8E4M3ROW => Some("HC8E4M3Row"),
         QWEN4_QT_TQ3G256 => Some("TQ3G256"),
         QWEN4_QT_TQ3G128 => Some("TQ3G128"),
+        QWEN4_QT_W3G256 => Some("W3G256"),
+        QWEN4_QT_W3G128 => Some("W3G128"),
+        QWEN4_QT_W6G256 => Some("W6G256"),
+        QWEN4_QT_W6G128 => Some("W6G128"),
         _ => None,
     }
 }
@@ -638,6 +650,50 @@ fn validate_weight_geometry(
             let (row_stride, extent) =
                 quantized_extent(&info.shape, &entry.name, DType::TQ3G128, 128)?;
             (Some(DType::TQ3G128), extent, row_stride)
+        }
+        QWEN4_QT_W3G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt60 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W3G256, 256)?;
+            (Some(DType::W3G256), extent, row_stride)
+        }
+        QWEN4_QT_W3G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt61 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W3G128, 128)?;
+            (Some(DType::W3G128), extent, row_stride)
+        }
+        QWEN4_QT_W6G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt62 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W6G256, 256)?;
+            (Some(DType::W6G256), extent, row_stride)
+        }
+        QWEN4_QT_W6G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt63 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W6G128, 128)?;
+            (Some(DType::W6G128), extent, row_stride)
         }
         QWEN4_QT_FP8E4M3B128 => {
             if info.group_size != 128 {
@@ -1781,6 +1837,14 @@ fn routed_tensors_symmetric(hfq: &HfqFile, names: &[&str]) -> Result<bool, Qwen4
         let info = hfq.find_tensor_info(name).ok_or_else(|| {
             Qwen4ArtifactError::new(format!("qwen4: routed expert tensor {name} is missing"))
         })?;
+        if (info.quant_type == QWEN4_QT_W3G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W3G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W6G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W6G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+        {
+            // W3 and W6 are symmetric by construction and carry no zero-point header.
+            continue;
+        }
         if info.quant_type != quant_type {
             // BF16 or another tier: not the symmetric grid the route reads.
             return Ok(false);
@@ -2032,11 +2096,16 @@ pub fn apply_expert_drop_zero(
         .weights
         .iter()
         .filter(|entry| routed(entry))
-        .all(|entry| matches!(entry.policy, ShardPolicy::ExpertSharded { .. }))
+        .all(|entry| {
+            matches!(
+                entry.policy,
+                ShardPolicy::ExpertSharded { .. } | ShardPolicy::Replicate
+            )
+        })
     {
         return decline(
             manifest,
-            "the routed experts are not expert-parallel sharded".to_string(),
+            "the routed experts have an unsupported shard policy".to_string(),
         );
     }
     if !routed_headers_symmetric_verdict(hfq, &manifest)? {
@@ -2057,8 +2126,23 @@ pub fn apply_expert_drop_zero(
             "an MTP head routed stack is not a symmetric QT44/QT53 payload".to_string(),
         );
     }
+    let is_hfq_mq4 = |entry: &WeightEntry| {
+        hfq.find_tensor_info(&entry.name).is_some_and(|info| {
+            info.quant_type == QWEN4_QT_MQ4G256V2 || info.quant_type == QWEN4_QT_MQ4G128V2
+        })
+    };
+    let has_mq4_routed = manifest
+        .weights
+        .iter()
+        .any(|entry| routed(entry) && is_hfq_mq4(entry));
+    if !has_mq4_routed {
+        return decline(
+            manifest,
+            "no MQ4G256V2/MQ4G128V2 routed expert stacks to repack planar".to_string(),
+        );
+    }
     let (manifest, entries) = manifest
-        .with_expert_drop_zero(|_| true)
+        .with_expert_drop_zero(|entry| is_hfq_mq4(entry))
         .map_err(|error| Qwen4ArtifactError::new(format!("qwen4: {error}")))?;
     Ok((manifest, ExpertDropZero::Applied { entries }))
 }

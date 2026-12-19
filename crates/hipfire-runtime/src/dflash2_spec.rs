@@ -1573,8 +1573,21 @@ const FEATURE_STAGE_ROWS: usize = 128;
 /// Selector-confidence product below which a window stops verifying drafts.
 /// HIPF-135, Flash-Next on gfx1151 (verify ~36 ms + ~6 ms per row): over 6122
 /// block-8 windows, products 0.3-0.5 maximize the simulated tok/s (+18% over
-/// the best fixed depth).
+/// the best fixed depth). Override with `HIPFIRE_DFLASH2_VERIFY_CONFIDENCE`
+/// (e.g. `0.0`..`0.2` on R9700 35B where each extra verify row costs ~1 ms).
 const VERIFY_CONFIDENCE: f32 = 0.5;
+
+fn verify_confidence_threshold() -> f32 {
+    static THRESH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *THRESH.get_or_init(|| {
+        hipfire_config::developer_var("HIPFIRE_DFLASH2_VERIFY_CONFIDENCE")
+            .ok()
+            .or_else(|| std::env::var("HIPFIRE_DFLASH2_VERIFY_CONFIDENCE").ok())
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(VERIFY_CONFIDENCE)
+    })
+}
 
 /// Drafts a window verifies: the longest prefix whose running product of
 /// selector confidences stays at or above [`VERIFY_CONFIDENCE`], at least one.
@@ -1582,12 +1595,16 @@ const VERIFY_CONFIDENCE: f32 = 0.5;
 /// ([`crate::dflash::selector_row_confidence`]): the cut is then a stopping
 /// rule on the earlier drafts, which keeps sampled acceptance exact.
 fn verify_depth(confidence: &[f32]) -> usize {
+    let thresh = verify_confidence_threshold();
+    if thresh <= 0.0 {
+        return confidence.len().max(1).min(confidence.len());
+    }
     let mut product = 1.0;
     let confident = confidence
         .iter()
         .take_while(|&&c| {
             product *= c;
-            product >= VERIFY_CONFIDENCE
+            product >= thresh
         })
         .count();
     confident.max(1).min(confidence.len())

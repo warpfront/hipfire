@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
+pub(crate) const RECORD_VERSION_W6: u32 = 2;
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
 /// Provenance label of `--qwen4-expert-grid symmetric` without records.
@@ -98,20 +99,23 @@ impl RecordStatus {
     }
 }
 
-/// One solved matrix: an f16 scale per 128-weight group and a 4-bit code per
-/// weight, both row-major.
+/// One solved matrix: an f16 scale per 128-weight group and a 4-bit (or 6-bit
+/// when `hi2` is populated) code per weight, both row-major.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MatrixCodes {
     pub(crate) rows: usize,
     pub(crate) k: usize,
     /// `rows * k / 128` f16 bit patterns.
     pub(crate) scales: Vec<u16>,
-    /// `rows * k / 2` bytes, even weight index in the low nibble.
+    /// `rows * k / 2` bytes, even weight index in the low nibble (`lo4`).
     pub(crate) nibbles: Vec<u8>,
+    /// Empty for 3/4-bit (`QXC1` v1); `rows * k / 4` bytes of 2-bit upper crumbs
+    /// (`hi2`, 4 weights/byte) for 6-bit W6 (`QXC1` v2).
+    pub(crate) hi2: Vec<u8>,
 }
 
 impl MatrixCodes {
-    /// Build from unpacked codes (one `0..=15` value per weight).
+    /// Build from unpacked 3/4-bit codes (one `0..=15` value per weight).
     pub(crate) fn from_codes(
         rows: usize,
         k: usize,
@@ -144,6 +148,53 @@ impl MatrixCodes {
             k,
             scales,
             nibbles,
+            hi2: Vec::new(),
+        })
+    }
+
+    /// Build from unpacked 6-bit W6 codes (one `0..=63` value per weight).
+    pub(crate) fn from_codes_w6(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        let count = Self::checked_count(rows, k)?;
+        if scales.len() != count / GROUP {
+            return Err(format!(
+                "{} scales for a {rows}x{k} matrix, expected {}",
+                scales.len(),
+                count / GROUP
+            ));
+        }
+        if codes.len() != count {
+            return Err(format!(
+                "{} codes for a {rows}x{k} matrix, expected {count}",
+                codes.len()
+            ));
+        }
+        if let Some(bad) = codes.iter().position(|&code| code > 63) {
+            return Err(format!("code {} at index {bad} exceeds uint6", codes[bad]));
+        }
+        let nibbles = codes
+            .chunks_exact(2)
+            .map(|pair| (pair[0] & 0x0f) | ((pair[1] & 0x0f) << 4))
+            .collect();
+        let hi2 = codes
+            .chunks_exact(4)
+            .map(|quad| {
+                ((quad[0] >> 4) & 0x3)
+                    | (((quad[1] >> 4) & 0x3) << 2)
+                    | (((quad[2] >> 4) & 0x3) << 4)
+                    | (((quad[3] >> 4) & 0x3) << 6)
+            })
+            .collect();
+        Ok(Self {
+            rows,
+            k,
+            scales,
+            nibbles,
+            hi2,
         })
     }
 
@@ -179,7 +230,7 @@ impl MatrixCodes {
     }
 
     fn payload_bytes(&self) -> usize {
-        self.scales.len() * 2 + self.nibbles.len()
+        self.scales.len() * 2 + self.nibbles.len() + self.hi2.len()
     }
 
     /// Production `MQ4G256V2` (qt44) bytes: per 256 weights
@@ -224,6 +275,94 @@ impl MatrixCodes {
         }
         Ok(out)
     }
+
+    /// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 / `W3G128` qt=61; exact `MQ3I4` layout):
+    /// `[codes plane: M * K * 3 / 8 bytes][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w3(&self) -> Result<Vec<u8>, String> {
+        let groups = self.rows * self.k / GROUP;
+        let codes_bytes = self.rows * self.k * 3 / 8;
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; codes_bytes + scales_bytes];
+        let (codes_plane, scales_plane) = out.split_at_mut(codes_bytes);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W3 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            let nib = &self.nibbles[group * 64..(group + 1) * 64];
+            let dst = &mut codes_plane[group * 48..(group + 1) * 48];
+            for oct in 0..16 {
+                let mut c = [0u32; 8];
+                if scale_bits == 0 {
+                    c = [4u32; 8];
+                } else {
+                    for p in 0..4 {
+                        let byte = nib[oct * 4 + p];
+                        let lo = u32::from(byte & 0x0f);
+                        let hi = u32::from(byte >> 4);
+                        if lo > 7 || hi > 7 {
+                            return Err(format!(
+                                "W3 group {group} code exceeds 7 (lo={lo}, hi={hi}); record is not 3-bit W3"
+                            ));
+                        }
+                        c[p * 2] = lo;
+                        c[p * 2 + 1] = hi;
+                    }
+                }
+                let v = c[0]
+                    | (c[1] << 3)
+                    | (c[2] << 6)
+                    | (c[3] << 9)
+                    | (c[4] << 12)
+                    | (c[5] << 15)
+                    | (c[6] << 18)
+                    | (c[7] << 21);
+                dst[oct * 3] = (v & 0xFF) as u8;
+                dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 6.125 bpw symmetric planar W6 (`W6G256` qt=62 / `W6G128` qt=63):
+    /// `[lo4 plane: M * K / 2][hi2 plane: M * K / 4][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w6(&self) -> Result<Vec<u8>, String> {
+        let count = self.rows * self.k;
+        let groups = count / GROUP;
+        let lo_bytes = count / 2;
+        let hi_bytes = count / 4;
+        if self.hi2.len() != hi_bytes {
+            return Err(format!(
+                "record has {} hi2 bytes, expected {hi_bytes} for 6-bit W6",
+                self.hi2.len()
+            ));
+        }
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; lo_bytes + hi_bytes + scales_bytes];
+        let (lo_plane, rest) = out.split_at_mut(lo_bytes);
+        let (hi_plane, scales_plane) = rest.split_at_mut(hi_bytes);
+        lo_plane.copy_from_slice(&self.nibbles);
+        hi_plane.copy_from_slice(&self.hi2);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W6 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            if scale_bits == 0 {
+                // Canonical zero group: code 32 = (lo=0, hi=2) => 32 - 32 = 0.
+                lo_plane[group * 64..(group + 1) * 64].fill(0x00);
+                hi_plane[group * 32..(group + 1) * 32].fill(0xAA);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `(scale, zero)` bits of a symmetric group: `z = f16(-8 s)`; a zero scale is
@@ -258,12 +397,17 @@ pub(crate) struct ExpertRecord {
 
 impl ExpertRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
+        let version = if self.gate_up.hi2.is_empty() && self.down.hi2.is_empty() {
+            RECORD_VERSION
+        } else {
+            RECORD_VERSION_W6
+        };
         let mut out = Vec::with_capacity(
             HEADER_BYTES + self.gate_up.payload_bytes() + self.down.payload_bytes(),
         );
         out.extend_from_slice(&RECORD_MAGIC);
         for word in [
-            RECORD_VERSION,
+            version,
             self.layer,
             self.expert,
             self.status.code(),
@@ -280,6 +424,9 @@ impl ExpertRecord {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
+            if version == RECORD_VERSION_W6 {
+                out.extend_from_slice(&matrix.hi2);
+            }
         }
         out
     }
@@ -291,8 +438,9 @@ impl ExpertRecord {
         let word = |index: usize| {
             u32::from_le_bytes(bytes[4 + index * 4..8 + index * 4].try_into().unwrap())
         };
-        if word(0) != RECORD_VERSION {
-            return Err(format!("unsupported QXC1 version {}", word(0)));
+        let version = word(0);
+        if version != RECORD_VERSION && version != RECORD_VERSION_W6 {
+            return Err(format!("unsupported QXC1 version {version}"));
         }
         let (layer, expert) = (word(1), word(2));
         let status = RecordStatus::from_code(word(3))?;
@@ -304,20 +452,32 @@ impl ExpertRecord {
             let count = MatrixCodes::checked_count(rows, k)?;
             let scale_bytes = count / GROUP * 2;
             let nibble_bytes = count / 2;
+            let hi2_bytes = if version == RECORD_VERSION_W6 {
+                count / 4
+            } else {
+                0
+            };
             let end = position
-                .checked_add(scale_bytes + nibble_bytes)
+                .checked_add(scale_bytes + nibble_bytes + hi2_bytes)
                 .filter(|&end| end <= bytes.len())
                 .ok_or_else(|| "QXC1 record is truncated".to_string())?;
             let scales = bytes[position..position + scale_bytes]
                 .chunks_exact(2)
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
-            let nibbles = bytes[position + scale_bytes..end].to_vec();
+            let nib_end = position + scale_bytes + nibble_bytes;
+            let nibbles = bytes[position + scale_bytes..nib_end].to_vec();
+            let hi2 = if hi2_bytes > 0 {
+                bytes[nib_end..end].to_vec()
+            } else {
+                Vec::new()
+            };
             matrices.push(MatrixCodes {
                 rows,
                 k,
                 scales,
                 nibbles,
+                hi2,
             });
             position = end;
         }

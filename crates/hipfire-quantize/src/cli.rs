@@ -24,6 +24,16 @@ pub(crate) enum Qwen4ExpertGrid {
     Symmetric,
     /// Sub-4-bit Viterbi trellis quantization (`TQ3G256` qt=58 gate/up + `TQ3G128` qt=59 down, 3.25 bpw).
     Trellis3,
+    /// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 gate/up + `W3G128` qt=61 down, `d*(2*c-7)`).
+    W3,
+    /// Per-layer hybrid: layers in `--qwen4-mq4-layers` pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`),
+    /// remaining trunk layers pack symmetric planar W3 (`W3G256`/`W3G128`).
+    Hybrid,
+    /// 6.125 bpw symmetric planar W6 (`W6G256` qt=62 gate/up + `W6G128` qt=63 down, `sc*(q-32)`).
+    W6,
+    /// Per-layer hybrid: layers in `--qwen4-w6-layers` pack symmetric planar W6 (`W6G256`/`W6G128`),
+    /// remaining trunk layers pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`, calibrated via `--qwen4-expert-codes`).
+    HybridW6,
 }
 
 /// Candidate grid for the A4-aware AWQ alpha search (`--awq-a4-grid`).
@@ -98,6 +108,33 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid`: solved W3 routed-expert records
+    /// directory for the W3 layers (MQ4 layers read `--qwen4-expert-codes`).
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_w3_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid`: comma-separated layer indices or
+    /// inclusive ranges kept in MQ4 (e.g. `22,23,26,31-39`); all other trunk layers use W3.
+    #[arg(
+        long,
+        value_name = "LIST",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_mq4_layers: Option<String>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid-w6`: comma-separated layer indices or
+    /// inclusive ranges packed in 6.125 bpw W6 (e.g. `14,17,20-39`); all other trunk layers use MQ4.
+    #[arg(
+        long,
+        value_name = "LIST",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_w6_layers: Option<String>,
     /// With `--qwen4-flash-next`: the grid of the routed experts. `asymmetric`
     /// (the default) is the unchanged production encoder. `symmetric` encodes
     /// every routed expert (trunk and native MTP) with the symmetric RTN encoder
@@ -606,6 +643,9 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
     ("qwen4_expert_codes", &[Qwen4]),
+    ("qwen4_w3_expert_codes", &[Qwen4]),
+    ("qwen4_mq4_layers", &[Qwen4]),
+    ("qwen4_w6_layers", &[Qwen4]),
     ("qwen4_expert_grid", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),

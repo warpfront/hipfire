@@ -604,6 +604,21 @@ impl Model {
         .map_err(|e| format!("qwen4 PLE rows: {e}"))?;
         let mut receipt = hipfire_arch_qwen4::admit_hfqm_artifact_on(&hfq, Some(&gpu.arch))
             .map_err(|e| format!("qwen4 admission: {e}"))?;
+        if hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()) {
+            let (declared, drop_zero) = hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
+                receipt.manifest,
+                &hfq,
+                &gpu.arch,
+                true,
+            )
+            .map_err(|e| format!("qwen4 expert drop-zero: {e}"))?;
+            receipt.manifest = declared;
+            if let hipfire_arch_qwen4::artifact::ExpertDropZero::Applied { entries } = drop_zero {
+                eprintln!(
+                    "qwen4_kld: expert drop-zero (single-card): {entries} routed expert stacks repack planar"
+                );
+            }
+        }
         // `<model>.trunk-overlay` (QT44 trunk tensors + the A4 default), bound
         // to this base while it is open and applied by `attach_forward`.
         let trunk_overlay =

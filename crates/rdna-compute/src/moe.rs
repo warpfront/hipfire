@@ -4196,7 +4196,11 @@ impl Gpu {
         )?;
         // Exact gfx1201 symmetric experts, 1..=48 tokens: the int8 A8 routed down (one fold for
         // every row count, bytewise equal to the grouped A8 entry); see qwen4_moe_down_a8.rs.
-        if !self.tq3_experts && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top) {
+        if !self.tq3_experts
+            && !self.w3_experts
+            && !self.w6_experts
+            && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top)
+        {
             require_span(
                 expert_ptrs,
                 &[n_exp, 8],
@@ -4278,10 +4282,28 @@ impl Gpu {
                 1usize,
                 32u32,
             )
+        } else if self.w3_experts {
+            (
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                "gemv_w3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            )
+        } else if self.w6_experts {
+            (
+                "gemv_w6_moe_k8_gfx12",
+                kernels::GEMV_W6_MOE_K8_GFX12_SRC,
+                "gemv_w6g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            )
         } else {
             (module, src, func, rows_per_block, block_threads)
         };
         if !self.tq3_experts
+            && !self.w3_experts
+            && !self.w6_experts
             && batch_size > 8
             && !planar
             && self.row_tile_twin_enabled(crate::gemv::WideTwinFamily::Mq4, batch_size)

@@ -1955,16 +1955,12 @@ fn execute_hyper_read_hc8_decode(
         op.rows,
         Some(1.0 / op.branches as f32),
     ))?;
-    let rotated = rotate_into.filter(|r| {
-        op.branches == 4 && op.hidden.is_multiple_of(256) && r.numel() >= op.rows * op.hidden
-    });
-    if rotated.is_none()
-        && op.branches == 4
-        && op.hidden.is_multiple_of(16)
-        && upw.k.is_multiple_of(32)
-    {
+    if op.branches == 4 && op.hidden.is_multiple_of(16) && upw.k.is_multiple_of(32) {
         // One launch: the up GEMM and the product `hyper_read_projected` branch mix
-        // (`hc8_read_up_e4m3_n*`, word-equal to the two-launch pair below).
+        // (`hc8_read_up_e4m3_n*`, word-equal to the two-launch pair below). Always prefer
+        // the fused read-up over `hc8_gemm` + `hyper_read_projected_rotate`: it avoids the
+        // 8192-wide `up` VRAM round-trip, and A8 trunk / A8 MoE verify paths consume `mixed`
+        // directly without using `rotate_into`.
         return hip(gpu
             .hc8_read_up_tensor(
                 upw.buf,
@@ -1978,6 +1974,9 @@ fn execute_hyper_read_hc8_decode(
             )
             .map(|_| ()));
     }
+    let rotated = rotate_into.filter(|r| {
+        op.branches == 4 && op.hidden.is_multiple_of(256) && r.numel() >= op.rows * op.hidden
+    });
     hip(gpu.hc8_gemm_tensor(upw.buf, upw.m, upw.k, &low, &up, op.rows, None))?;
     if let Some(rotated) = rotated {
         return hip(gpu.hyper_read_projected_rotate(

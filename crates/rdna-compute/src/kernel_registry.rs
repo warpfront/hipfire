@@ -3225,6 +3225,40 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_tq3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
                 ]
             );
+            add!(
+                "qwen4_moe_ep_a8_w3_gfx12",
+                kernels::QWEN4_MOE_EP_A8_W3_SRC,
+                [
+                    "qwen4_moe_ep_a8_w3_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_w3_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_w3_gate_up_nt1",
+                    "qwen4_moe_ep_a8_w3_gate_up_nt2",
+                    "qwen4_moe_ep_a8_w3_down_nt1",
+                    "qwen4_moe_ep_a8_w3_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_w3g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_w3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_w3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_w3g128_moe_ninepath_d4_gfx1201",
+                    "gemv_w3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_w3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
+                "gemv_mq4p_moe_k8_gfx12",
+                kernels::GEMV_MQ4P_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+                    "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201",
+                    "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201",
+                ]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",

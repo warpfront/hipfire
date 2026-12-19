@@ -3276,10 +3276,45 @@ pub(super) fn produce_prefill_route<'a>(
 /// Execute a validated sealed call. The compute boundary lowers it into the
 /// typed ordered program in `pipeline::moe_program`; this chokepoint preserves
 /// the bound-call checks and prevents callers from bypassing them.
+/// Bind the device's per-layer routed expert layout flags (`tq3`, `w3`, `w6`, `mq4_planar`) from the
+/// call's own validated expert table so hybrid models (mixing MQ4/MQ4P, W3, and W6 layers) dispatch
+/// the exact kernel family for each layer, then restore the previous device state on return.
+fn with_layer_expert_layout<T>(
+    gpu: &mut Gpu,
+    call: &SealedMoeCall<'_>,
+    f: impl FnOnce(&mut Gpu) -> T,
+) -> T {
+    let prev = (
+        gpu.tq3_experts(),
+        gpu.w3_experts(),
+        gpu.w6_experts(),
+        gpu.mq4_experts_planar(),
+    );
+    if let Some(dtype) = call
+        .experts
+        .table
+        .experts
+        .first()
+        .and_then(|e| e.resources().gate_up())
+        .map(|r| r.dtype())
+    {
+        gpu.set_tq3_experts(dtype.is_tq3());
+        gpu.set_w3_experts(dtype.is_w3());
+        gpu.set_w6_experts(dtype.is_w6());
+        gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
+    }
+    let out = f(gpu);
+    gpu.set_tq3_experts(prev.0);
+    gpu.set_w3_experts(prev.1);
+    gpu.set_w6_experts(prev.2);
+    gpu.set_mq4_experts_planar(prev.3);
+    out
+}
+
 pub(crate) fn execute_sealed(gpu: &mut Gpu, call: &SealedMoeCall<'_>) -> Result<(), DispatchError> {
     call.validate_for_gpu(gpu)?;
     call.note_retained_route_identity(gpu)?;
-    moe_program::execute(gpu, call)
+    with_layer_expert_layout(gpu, call, |gpu| moe_program::execute(gpu, call))
 }
 
 /// [`execute_sealed`] for the S1 layer-major prepare half only: the same bound-call
@@ -3292,7 +3327,7 @@ pub(crate) fn execute_sealed_prepare(
 ) -> Result<(), DispatchError> {
     call.validate_for_gpu(gpu)?;
     call.note_retained_route_identity(gpu)?;
-    moe_program::execute_prepare(gpu, call)
+    with_layer_expert_layout(gpu, call, |gpu| moe_program::execute_prepare(gpu, call))
 }
 
 /// [`execute_sealed`] for a call that directly follows `Step::Clear(clear)`
@@ -3313,7 +3348,9 @@ pub(crate) fn execute_sealed_after_clear(
 ) -> Result<moe_program::AfterClear, DispatchError> {
     call.validate_for_gpu(gpu)?;
     call.note_retained_route_identity(gpu)?;
-    moe_program::execute_after_clear(gpu, call, clear, hc, next)
+    with_layer_expert_layout(gpu, call, |gpu| {
+        moe_program::execute_after_clear(gpu, call, clear, hc, next)
+    })
 }
 
 impl SealedMoeCall<'_> {

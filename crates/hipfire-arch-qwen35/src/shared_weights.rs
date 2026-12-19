@@ -200,6 +200,10 @@ dtype_table! {
     Q8G256 = 68,
     // Qwen4 3.25 bpw Viterbi trellis routed experts (qt 58/59; additive tags).
     TQ3G256 = 69, TQ3G128 = 70,
+    // Qwen4 3.125 bpw symmetric planar W3 routed experts (qt 60/61; additive tags).
+    W3G256 = 71, W3G128 = 72,
+    // Qwen4 6.125 bpw symmetric planar W6 routed experts (qt 62/63; additive tags).
+    W6G256 = 73, W6G128 = 74,
 }
 
 fn embd_tag(f: EmbeddingFormat) -> SwResult<u8> {

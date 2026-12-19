@@ -1186,9 +1186,68 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
         let symmetric_experts = args.qwen4_expert_codes.is_some()
-            || args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Symmetric);
+            || args.qwen4_w3_expert_codes.is_some()
+            || matches!(
+                args.qwen4_expert_grid,
+                Some(
+                    crate::cli::Qwen4ExpertGrid::Symmetric
+                        | crate::cli::Qwen4ExpertGrid::W3
+                        | crate::cli::Qwen4ExpertGrid::Hybrid
+                        | crate::cli::Qwen4ExpertGrid::W6
+                        | crate::cli::Qwen4ExpertGrid::HybridW6
+                )
+            );
         let trellis3_experts =
             args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Trellis3);
+        let w3_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W3);
+        let w6_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W6);
+        let parse_layer_list = |spec: &str, flag: &str| -> std::collections::BTreeSet<usize> {
+            let mut set = std::collections::BTreeSet::new();
+            for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((a, b)) = tok.split_once('-') {
+                    let lo: usize = a.parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid layer range `{tok}` in {flag}");
+                        std::process::exit(2);
+                    });
+                    let hi: usize = b.parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid layer range `{tok}` in {flag}");
+                        std::process::exit(2);
+                    });
+                    for l in lo..=hi {
+                        set.insert(l);
+                    }
+                } else {
+                    let l: usize = tok.parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid layer `{tok}` in {flag}");
+                        std::process::exit(2);
+                    });
+                    set.insert(l);
+                }
+            }
+            set
+        };
+        let hybrid_mq4_layers = if args.qwen4_expert_grid
+            == Some(crate::cli::Qwen4ExpertGrid::Hybrid)
+        {
+            let spec = args.qwen4_mq4_layers.as_deref().unwrap_or_else(|| {
+                eprintln!("error: --qwen4-expert-grid hybrid requires --qwen4-mq4-layers");
+                std::process::exit(2);
+            });
+            Some(parse_layer_list(spec, "--qwen4-mq4-layers"))
+        } else {
+            None
+        };
+        let hybrid_w6_layers = if args.qwen4_expert_grid
+            == Some(crate::cli::Qwen4ExpertGrid::HybridW6)
+        {
+            let spec = args.qwen4_w6_layers.as_deref().unwrap_or_else(|| {
+                eprintln!("error: --qwen4-expert-grid hybrid-w6 requires --qwen4-w6-layers");
+                std::process::exit(2);
+            });
+            Some(parse_layer_list(spec, "--qwen4-w6-layers"))
+        } else {
+            None
+        };
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {
@@ -1197,8 +1256,13 @@ pub(crate) fn run() {
                 Path::new(&args.output),
                 mode,
                 args.qwen4_expert_codes.as_deref(),
+                args.qwen4_w3_expert_codes.as_deref(),
+                hybrid_mq4_layers,
+                hybrid_w6_layers,
                 symmetric_experts,
                 trellis3_experts,
+                w3_experts,
+                w6_experts,
             )
         };
         match result {
