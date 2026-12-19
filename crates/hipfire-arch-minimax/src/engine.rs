@@ -8,13 +8,16 @@
 //! The lanes' Q8 K/V live in one lane-major arena
 //! ([`LaneBackingPolicy::ArenaCopy`]): lane `i` owns the `max_seq` rows from
 //! row `i * max_seq`. A park copies the resident rows into the lane, so the
-//! resident buffers never move. [`EpochRecipe::LaneRows`] runs one shared
-//! forward over every row ([`forward::forward_lane_rows`]); its rows need not
-//! match the one-row decode. [`EpochRecipe::ExactLaneRows`] runs the
-//! singleton-exact kernels of HIPF-1336 on up to 4 rows per forward. A load
+//! resident buffers never move. [`EpochRecipe::ExactLaneRows`] runs the
+//! singleton-exact kernels of HIPF-1336 on up to 4 rows per forward; a load
 //! without them runs each exact row as the one-row decode on its lane.
+//! [`EpochRecipe::LaneRows`] runs one shared forward over every row
+//! ([`forward::forward_lane_rows`]). A tile of up to 4 rows takes the exact
+//! kernels too (AR lanes never step more rows); a larger tile (a shared
+//! n-gram verify) takes the batched kernels, whose rows can drift.
 //!
-//! A finished lane stays its conversation's record. The runtime owns the
+//! A finished lane stays its conversation's record, and a park keeps the
+//! resident turn's start as the lane's rewind mark. The runtime owns the
 //! n-gram window drafters and the shared verify.
 
 use crate::forward;
@@ -41,7 +44,7 @@ use hipfire_runtime::spec::{SpecTarget, Speculator};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::{Gpu, GpuTensor};
 
-const MINIMAX_BATCH_PREFILL_CHUNK: usize = 512;
+pub(crate) const MINIMAX_BATCH_PREFILL_CHUNK: usize = 512;
 
 /// Rows of one singleton-exact lane forward (the HIPF-1336 kernels' limit).
 const EXACT_ROWS: usize = 4;
@@ -72,6 +75,10 @@ pub(crate) struct MiniMaxLanes {
 pub struct MiniMaxEngineState {
     pub mesh_state: Vec<StateEntry>,
     live_tokens: Vec<u32>,
+    /// The resident turn's reused prefix: a cancel rewinds there.
+    resident_turn_start: usize,
+    /// The token that opens each chat message; `None` without one.
+    pub(crate) role_start: Option<u32>,
     lanes: Option<MiniMaxLanes>,
     lane_store: Option<LaneStore>,
     batched_prefill: bool,
@@ -85,6 +92,8 @@ impl MiniMaxEngineState {
         Self {
             mesh_state: minimax_state_manifest(cfg),
             live_tokens: Vec::new(),
+            resident_turn_start: 0,
+            role_start: None,
             lanes: None,
             lane_store: None,
             batched_prefill,
@@ -93,18 +102,28 @@ impl MiniMaxEngineState {
 
     pub fn reset_live(&mut self) {
         self.live_tokens.clear();
+        self.resident_turn_start = 0;
     }
 
-    /// A forced advance can follow prefill. The live tokens never claim KV
-    /// past the reused rows.
+    /// A forced advance can follow prefill. Neither the live tokens nor the
+    /// cancel mark claim KV past the reused rows.
     pub(crate) fn mark_reused(&mut self, start: usize) {
         self.live_tokens.truncate(start);
+        self.resident_turn_start = self.live_tokens.len();
     }
 
     pub fn free_gpu(self, gpu: &mut Gpu) {
         if let Some(store) = self.lane_store {
             store.free_gpu(gpu);
         }
+    }
+
+    /// The follow-up's render repeats a turn's prompt up to its generation
+    /// header (`]~b]ai\n<think>\n` becomes `]~b]ai\n` + the visible answer):
+    /// the start of the last message.
+    pub fn record_required(&self, prompt: &[u32]) -> Option<usize> {
+        let role = self.role_start?;
+        prompt.iter().rposition(|&t| t == role).filter(|&at| at > 0)
     }
 
     /// Longest usable cached prefix, leaving one prompt row to produce logits.
@@ -231,7 +250,9 @@ fn run_lane_epoch(
                 active_mask: rows.active_mask,
                 logits: output.logits,
                 top1,
-                exact: false,
+                // A tile within the exact kernels' rows costs about 2% more
+                // and gives every live row the singleton's bits (no drift).
+                exact: staged.exact_rows && tokens.len() <= EXACT_ROWS,
             },
         ),
         EpochRecipe::ExactLaneRows if staged.exact_rows => {
@@ -710,6 +731,10 @@ impl LaneStateFamily for MiniMaxBundle {
         true
     }
 
+    fn turn_start(&self) -> usize {
+        self.engine.resident_turn_start
+    }
+
     /// The lane's committed rows (never a window's unrun last pick) become
     /// the live state. A window lane's n-gram state stays in the runtime's
     /// fork; the next request seeds the drafter from its prompt.
@@ -738,6 +763,7 @@ impl LaneStateFamily for MiniMaxBundle {
         self.state.n_tokens = keep;
         self.engine.live_tokens.clear();
         self.engine.live_tokens.extend_from_slice(&tokens[..keep]);
+        self.engine.resident_turn_start = 0;
         Ok(())
     }
 
@@ -931,6 +957,8 @@ mod tests {
         let mut engine = MiniMaxEngineState {
             mesh_state: vec![],
             live_tokens: vec![1, 2, 3, 4, 5],
+            resident_turn_start: 0,
+            role_start: None,
             lanes: None,
             lane_store: None,
             batched_prefill: false,
@@ -939,7 +967,34 @@ mod tests {
         engine.mark_reused(6);
         let next = [1, 2, 3, 4, 5, 6, 7];
         assert_eq!(engine.live_prefix_len(&next, 6, 8), 3);
+        // A cancel of this turn rewinds to the reused prefix, not past it.
+        assert_eq!(
+            hipfire_runtime::mesh_family::dense_turn_mark(engine.resident_turn_start, &next),
+            Some(3)
+        );
         engine.mark_reused(0);
         assert_eq!(engine.live_prefix_len(&next, 6, 8), 0);
+        assert_eq!(engine.resident_turn_start, 0);
+    }
+
+    #[test]
+    fn a_record_requires_the_prompt_before_its_generation_header() {
+        let mut engine = MiniMaxEngineState {
+            mesh_state: vec![],
+            live_tokens: vec![],
+            resident_turn_start: 0,
+            role_start: Some(9),
+            lanes: None,
+            lane_store: None,
+            batched_prefill: false,
+        };
+        // system, user, then the generation header `9 ai <think>`.
+        assert_eq!(
+            engine.record_required(&[9, 1, 2, 9, 3, 4, 9, 5, 6]),
+            Some(6)
+        );
+        assert_eq!(engine.record_required(&[9, 1, 2]), None);
+        engine.role_start = None;
+        assert_eq!(engine.record_required(&[9, 1, 2, 9, 5]), None);
     }
 }
