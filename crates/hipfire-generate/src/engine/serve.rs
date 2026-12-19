@@ -1259,6 +1259,7 @@ fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<(usize, us
     records
         .iter()
         .enumerate()
+        .filter(|(_, r)| prompt.len() > r.prompt_len)
         .filter_map(|(at, r)| {
             let rows = hipfire_runtime::prefix::continuation(&r.tokens, r.required, prompt);
             (rows > 0).then_some((at, rows))
@@ -1354,6 +1355,7 @@ fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u6
             tag,
             required: at,
             tokens: prompt[..at].to_vec(),
+            prompt_len: 0,
         }),
         _ => lanes.free_lane(tag),
     }
@@ -1389,6 +1391,7 @@ fn committed_record(
         tag,
         required,
         tokens,
+        prompt_len,
     }
 }
 
@@ -1652,6 +1655,7 @@ fn park_cancelled(
             tag,
             required: ran.len(),
             tokens: ran.to_vec(),
+            prompt_len: 0,
         });
     } else {
         cancel_lane(lanes, &mut runner.records, tag, prompt);
@@ -2829,6 +2833,9 @@ mod tests {
         let records = [record(GenerationRoute::MiniMaxAr, Some(1))];
         assert_eq!(continued_record(&records, &[10, 11, 99, 20]), Some((0, 2)));
         assert_eq!(continued_record(&records, &[99, 11, 12, 20]), None);
+        // A twin conversation whose prompt equals the turn's prompt (2 rows)
+        // is no follow-up: it does not take the record.
+        assert_eq!(continued_record(&records, &[10, 11]), None);
         let records = [record(GenerationRoute::LlamaAr, None)];
         assert_eq!(continued_record(&records, &[10, 99, 12]), None);
         assert_eq!(continued_record(&records, &[10, 11]), None);

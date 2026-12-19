@@ -472,6 +472,12 @@ pub struct LaneRecord {
     /// Tokens that must match before the lane can resume. Normally the
     /// whole record; a rewindable text-rendered turn needs its prompt.
     pub required: usize,
+    /// Only a prompt longer than this continues the record: the prompt of
+    /// the committed turn, which a follow-up extends. Without it a twin
+    /// conversation with the same prompt would take this record when its
+    /// `required` stops before the generation header (MiniMax). 0 for a
+    /// prefix record (a cancel), which a retry of its turn continues.
+    pub prompt_len: usize,
 }
 
 /// What a decode epoch leaves for choosing the next token.
