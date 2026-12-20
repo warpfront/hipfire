@@ -2097,7 +2097,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_MEM_CAP` | scripts/run-bounded.sh, scripts/serve_concurrency_gate.sh | harness |
 | `HIPFIRE_MEM_MARGIN_GIB` | scripts/run-bounded.sh | harness |
 | `HIPFIRE_MESH_TRANSPORT` | crates/hipfire-loader/src/admission.rs, scripts/fn-ep-gate.sh | developer |
-| `HIPFIRE_MINIMAX_BATCH_PREFILL` | crates/hipfire-generate/src/dense.rs | developer |
+| `HIPFIRE_MINIMAX_BATCH_PREFILL` | crates/hipfire-arch-minimax/src/engine.rs, crates/hipfire-generate/src/dense.rs | developer |
 | `HIPFIRE_MINIMAX_CAPTURE_POSTATTN` | crates/hipfire-arch-minimax/src/forward.rs | developer |
 | `HIPFIRE_MINIMAX_ENABLE_DOWN_AWQ` | crates/hipfire-arch-minimax/src/minimax.rs | developer |
 | `HIPFIRE_MINIMAX_EXPERT_MQ2L` | crates/hipfire-quantize/src/pipeline.rs | developer |

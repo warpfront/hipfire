@@ -3761,6 +3761,12 @@ pub fn generate(
             ) {
                 return;
             }
+            // A drafter capacity miss (`spec_to_ar`) falls through to the
+            // legacy loop, which writes KV without the engine's record
+            // (HIPF-1541 B1, as the MiniMaxAr arm below).
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3786,13 +3792,51 @@ pub fn generate(
             return;
         }
         GenerationRoute::MiniMaxAr => {
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::MiniMaxAr) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::plain::try_run_minimax_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                tools,
+                messages_history,
+                max_think_tokens,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+            ) {
+                return;
+            }
+            // Legacy writes the resident KV without updating the engine's
+            // token record (HIPF-1540 B1, as LLaMA in HIPF-1361).
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
                 assistant_prefix,
                 think_mode,
             );
-            let _ = (repeat_penalty, repeat_window);
             crate::dense::generate_minimax(
                 m,
                 gpu,

@@ -359,11 +359,13 @@ mod tests {
                     tag: Some(11),
                     position: 15,
                     seed: 3,
+                    mark: 0,
                 },
                 Lane {
                     tag: Some(22),
                     position: 31,
                     seed: 4,
+                    mark: 0,
                 },
             ],
             alloc: LaneAlloc {

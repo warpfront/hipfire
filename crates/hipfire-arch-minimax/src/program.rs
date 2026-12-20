@@ -89,6 +89,7 @@ impl<'a> LayerRefs<'a> {
         if cfg.use_qk_norm {
             // One RMS norm over the whole Q (and K) projection, before the
             // head split: row-complete, so a row norm, not the head-local QkNorm.
+            // Lane rows in `forward.rs` keep this whole-projection norm.
             for (x, w, k) in [
                 (&state.fa_q, &self.layer.q_norm, cfg.q_dim()),
                 (&state.fa_k, &self.layer.k_norm, cfg.kv_dim()),

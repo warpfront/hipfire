@@ -36,7 +36,8 @@ use hipfire_dispatch::pipeline::superop::{
 use hipfire_dispatch::pipeline::{execute_steps, BoundMoeExperts};
 use hipfire_dispatch::types::DispatchError;
 use hipfire_runtime::llama::{
-    fused_silu_mul_rotate_mq_batched_for, rotate_x_mq_batched_for, rotate_x_mq_for, weight_gemv,
+    fused_silu_mul_rotate_mq_batched_for, rotate_x_mq_batched_for, rotate_x_mq_for, weight_gemm,
+    weight_gemv, KvCache,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -50,11 +51,22 @@ pub fn decode_step(
     token_id: u32,
     position: u32,
 ) -> Result<Vec<f32>, String> {
-    gpu.embedding_lookup_q8(&weights.embed, &state.h, token_id, cfg.hidden_size)
-        .map_err(|e| format!("minimax: embed lookup: {e:?}"))?;
-    decode_step_body(cfg, weights, state, gpu, position, None)?;
+    decode_device(cfg, weights, state, gpu, token_id, position)?;
     gpu.download_f32(&state.logits)
         .map_err(|e| format!("minimax: download logits: {e:?}"))
+}
+
+pub(crate) fn decode_device(
+    cfg: &MiniMaxConfig,
+    weights: &MiniMaxWeights,
+    state: &mut MiniMaxState,
+    gpu: &mut Gpu,
+    token_id: u32,
+    position: u32,
+) -> Result<(), String> {
+    gpu.embedding_lookup_q8(&weights.embed, &state.h, token_id, cfg.hidden_size)
+        .map_err(|e| format!("minimax: embed lookup: {e:?}"))?;
+    decode_step_body(cfg, weights, state, gpu, position, None)
 }
 
 /// Decode one token, appending each layer's post-residual hidden state
@@ -106,6 +118,19 @@ pub fn decode_step_with_graph(
     token_id: u32,
     position: u32,
 ) -> Result<Vec<f32>, String> {
+    decode_graph_device(cfg, weights, state, gpu, token_id, position)?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("minimax graph: download logits: {e:?}"))
+}
+
+pub(crate) fn decode_graph_device(
+    cfg: &MiniMaxConfig,
+    weights: &MiniMaxWeights,
+    state: &mut MiniMaxState,
+    gpu: &mut Gpu,
+    token_id: u32,
+    position: u32,
+) -> Result<(), String> {
     use std::sync::OnceLock;
     static GRAPH_ENV: OnceLock<Option<bool>> = OnceLock::new();
     let env_override = *GRAPH_ENV.get_or_init(|| {
@@ -123,7 +148,7 @@ pub fn decode_step_with_graph(
     // hipGraph recovers ~nothing here. Opt in with HIPFIRE_MINIMAX_GRAPH=1.
     let graph_on = env_override.unwrap_or(false);
     if !graph_on {
-        return decode_step(cfg, weights, state, gpu, token_id, position);
+        return decode_device(cfg, weights, state, gpu, token_id, position);
     }
 
     // Warmup: first decode after a fresh load runs eager (JITs kernels + settles
@@ -132,7 +157,7 @@ pub fn decode_step_with_graph(
     if !state.ar_warmed_up {
         state.ar_warmed_up = true;
         gpu.graphs.graph_exec = None;
-        return decode_step(cfg, weights, state, gpu, token_id, position);
+        return decode_device(cfg, weights, state, gpu, token_id, position);
     }
 
     // Capture + replay both need an explicit (non-null) stream.
@@ -187,11 +212,7 @@ pub fn decode_step_with_graph(
             .map_err(|e| format!("minimax graph_launch (replay): {e:?}"))?;
     }
     state.n_tokens = position as usize + 1;
-
-    // Logits download is outside the captured region (sync dtoh completes after
-    // the captured kernels, which the device observes on the active stream).
-    gpu.download_f32(&state.logits)
-        .map_err(|e| format!("minimax graph: download logits: {e:?}"))
+    Ok(())
 }
 
 /// The capturable core: stage the device position scalar, run each layer's
@@ -640,6 +661,56 @@ fn large_batch_topology_supported(cfg: &MiniMaxConfig) -> bool {
         && grouped_moe_topology_supported(cfg.num_local_experts, cfg.num_experts_per_tok)
 }
 
+/// Per-row inputs for one batched decode over a lane-major Q8 KV arena. Row
+/// `r` reads and writes lane `row_lanes[r]` (lane `r` when `None`) at
+/// `positions[r]`; lanes repeat when one lane contributes several rows, as in
+/// an n-gram window. Rows outside `active_mask` write no KV and their outputs
+/// are not defined; the exact attention still reads their lane.
+pub struct LaneRows<'a> {
+    pub kv: &'a KvCache,
+    pub positions: &'a [usize],
+    pub row_lanes: Option<&'a [usize]>,
+    pub active_mask: u64,
+    /// Row-major `[rows, vocab]` logits; `top1` takes each row's argmax.
+    pub logits: &'a GpuTensor,
+    pub top1: Option<&'a GpuTensor>,
+    /// The singleton-exact kernels (HIPF-1336): every live row is byte-equal
+    /// to its one-row decode. 1 to 4 rows on a load that
+    /// [`lane_rows_exact_supported`] admits; a masked row writes no KV and
+    /// its output is not defined.
+    pub exact: bool,
+}
+
+/// Whether this load has the singleton-exact lane kernels: gfx1151, the
+/// MiniMax M2 attention and expert shape, MQ2-Lloyd gate/up, MQ2- or
+/// MQ3-Lloyd down and a Q8_0 head. `minimax_rows_oracle` proved these
+/// kernels against the one-row decode.
+pub fn lane_rows_exact_supported(
+    gfx1151: bool,
+    cfg: &MiniMaxConfig,
+    weights: &MiniMaxWeights,
+) -> bool {
+    gfx1151
+        && (
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+        ) == (48, 8, 128)
+        && (
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_experts_per_tok,
+        ) == (3072, 1536, 8)
+        && weights.lm_head.gpu_dtype == DType::Q8_0
+        && weights.layers.iter().all(|layer| {
+            layer.experts[0].gate_up.gpu_dtype == DType::MQ2G256Lloyd
+                && matches!(
+                    layer.experts[0].down.gpu_dtype,
+                    DType::MQ2G256Lloyd | DType::MQ3G256Lloyd
+                )
+        })
+}
+
 /// Batched forward over `B` tokens in ONE pass — the spec-decode VERIFY forward
 /// and fast-prefill keystone. Fills the KV cache for all B positions and returns
 /// the LAST token's logits. Reads each weight matrix ONCE for all B tokens
@@ -668,10 +739,107 @@ pub fn forward_batch(
     tokens: &[u32],
     start_pos: usize,
 ) -> Result<Vec<f32>, String> {
+    forward_rows(cfg, weights, state, gpu, tokens, start_pos, None)?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("forward_batch download logits: {e:?}"))
+}
+
+/// Run one shared forward for independent lane rows into `lanes.logits` (and
+/// `lanes.top1`). Each row writes and reads its lane at its own absolute
+/// position.
+///
+/// Without `lanes.exact` the batched projection and MoE kernels need not give
+/// the singleton decode's bits. The resident state supplies shared scratch
+/// only; its KV cursor is unchanged.
+pub fn forward_lane_rows(
+    cfg: &MiniMaxConfig,
+    weights: &MiniMaxWeights,
+    state: &mut MiniMaxState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    lanes: &LaneRows<'_>,
+) -> Result<(), String> {
+    forward_rows(cfg, weights, state, gpu, tokens, 0, Some(lanes))
+}
+
+/// Prompt chunks leave the last row in `state.logits` so mesh prefill need not
+/// download a vocabulary per chunk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_rows(
+    cfg: &MiniMaxConfig,
+    weights: &MiniMaxWeights,
+    state: &mut MiniMaxState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    start_pos: usize,
+    lanes: Option<&LaneRows<'_>>,
+) -> Result<(), String> {
     let b = tokens.len();
     if b == 0 {
         return Err("minimax forward_batch: empty token slice".to_string());
     }
+
+    if let Some(lanes) = lanes {
+        if b > 64 {
+            return Err(format!(
+                "minimax forward_lane_rows: B={b} exceeds lane kernel cap 64"
+            ));
+        }
+        let live = |i: usize| lanes.active_mask >> i & 1 == 1;
+        let lane = |i: usize| lanes.row_lanes.map_or(i, |slots| slots[i]);
+        if lanes.positions.len() != b || lanes.row_lanes.is_some_and(|slots| slots.len() != b) {
+            return Err(format!(
+                "minimax forward_lane_rows: tokens={b}, positions={}, row_lanes={:?}",
+                lanes.positions.len(),
+                lanes.row_lanes.map(<[usize]>::len)
+            ));
+        }
+        if lanes.exact && b > 4 {
+            return Err(format!(
+                "minimax forward_lane_rows: exact rows take 1 to 4 rows, not {b}"
+            ));
+        }
+        let lane_capacity = state.max_seq;
+        if lane_capacity == 0
+            || lane_capacity > i32::MAX as usize
+            || lanes.kv.physical_cap == 0
+            || lanes.kv.physical_cap % lane_capacity != 0
+            || !lanes.kv.quant_q8
+            || lanes.kv.k_gpu.len() != weights.layers.len()
+            || lanes.kv.v_gpu.len() != weights.layers.len()
+            || lanes.kv.n_kv_heads != cfg.num_key_value_heads
+            || lanes.kv.head_dim != cfg.head_dim
+        {
+            return Err("minimax forward_lane_rows: invalid lane Q8 KV arena".to_string());
+        }
+        let lane_count = lanes.kv.physical_cap / lane_capacity;
+        for i in (0..b).filter(|&i| live(i)) {
+            if lanes.positions[i] >= lane_capacity || lane(i) >= lane_count {
+                return Err(format!(
+                    "minimax forward_lane_rows: row {i} position {} or lane {} is outside capacity {lane_capacity} / {lane_count} lanes",
+                    lanes.positions[i], lane(i)
+                ));
+            }
+            if (0..i)
+                .any(|j| live(j) && lane(j) == lane(i) && lanes.positions[j] == lanes.positions[i])
+            {
+                return Err(format!(
+                    "minimax forward_lane_rows: duplicate position {} in lane {}",
+                    lanes.positions[i],
+                    lane(i)
+                ));
+            }
+        }
+        if !forward_batch_supported(weights) {
+            return Err(
+                "minimax forward_lane_rows: expert dtypes lack batched kernels".to_string(),
+            );
+        }
+    }
+
+    let full_mask = if b >= 64 { u64::MAX } else { (1u64 << b) - 1 };
+    let active_mask = lanes.map_or(full_mask, |lanes| lanes.active_mask);
+    let exact = lanes.is_some_and(|lanes| lanes.exact);
     // The attention/MoE batched kernels take B as a grid dimension and scale
     // freely; the dense projections go through `gemm_q8_0_batched_chunked`
     // (which internally tiles to the GEMM kernel's MAX_BATCH=64). So large
@@ -696,7 +864,13 @@ pub fn forward_batch(
     let n_exp = cfg.num_local_experts;
     let k_top = cfg.num_experts_per_tok;
     let eps = cfg.rms_norm_eps;
-    let max_ctx = start_pos + b; // largest seq_len across the B rows (geometry)
+    let max_ctx = lanes.map_or(start_pos + b, |lanes| {
+        (0..b)
+            .filter(|&i| active_mask >> i & 1 == 1)
+            .map(|i| lanes.positions[i] + 1)
+            .max()
+            .unwrap_or(1)
+    });
     let max_seq = state.kv.physical_cap; // KV cache stride
 
     // ── Batched scratch (allocated per call; prefill/verify is not the hot
@@ -704,6 +878,15 @@ pub fn forward_batch(
     let alloc = |g: &mut Gpu, n: usize, label: &str| -> Result<GpuTensor, String> {
         g.alloc_tensor(&[n], DType::F32)
             .map_err(|e| format!("forward_batch alloc {label}: {e:?}"))
+    };
+    let batched_q8_gemm = |g: &mut Gpu, a: &GpuTensor, x: &GpuTensor, y: &GpuTensor, m, k, rows| {
+        if exact {
+            g.gemv_q8_0_rows_exact(a, x, y, m, k, rows)
+        } else if lanes.is_some() {
+            g.gemm_q8_0_batched_f32_chunked(a, x, y, m, k, rows)
+        } else {
+            g.gemm_q8_0_batched_chunked(a, x, y, m, k, rows)
+        }
     };
     let x = alloc(gpu, b * hidden, "x")?;
     let tmp = alloc(gpu, b * hidden, "tmp")?;
@@ -722,13 +905,29 @@ pub fn forward_batch(
     let rot = alloc(gpu, b * k_top * inter, "rot")?;
     let down_exp = alloc(gpu, b * k_top * hidden, "down_exp")?;
 
-    // positions [B] i32 (stored in an f32-sized buffer; kernels read it as i32).
-    let pos_data: Vec<i32> = (0..b).map(|i| (start_pos + i) as i32).collect();
+    // Positions [B] i32; lane rows can use a different absolute position per row.
+    let pos_data: Vec<i32> = match lanes {
+        Some(lanes) => lanes.positions.iter().map(|&p| p as i32).collect(),
+        None => (0..b).map(|i| (start_pos + i) as i32).collect(),
+    };
     let pos_bytes: Vec<u8> = pos_data.iter().flat_map(|p| p.to_ne_bytes()).collect();
     let pos_array = alloc(gpu, b, "pos_array")?;
     gpu.hip
         .memcpy_htod(&pos_array.buf, &pos_bytes)
         .map_err(|e| format!("forward_batch htod pos: {e:?}"))?;
+
+    let row_lane = if let Some(lanes) = lanes {
+        let row_lane = alloc(gpu, b, "row_lane")?;
+        let bytes: Vec<u8> = (0..b)
+            .flat_map(|i| (lanes.row_lanes.map_or(i, |slots| slots[i]) as i32).to_ne_bytes())
+            .collect();
+        gpu.hip
+            .memcpy_htod(&row_lane.buf, &bytes)
+            .map_err(|e| format!("forward_lane_rows htod row_lanes: {e:?}"))?;
+        Some(row_lane)
+    } else {
+        None
+    };
 
     // Embedding: per-token lookup into x[B, hidden] (token_id is a scalar arg).
     {
@@ -797,11 +996,11 @@ pub fn forward_batch(
         // ── Attention (batched, per-row causal via positions) ──────────────
         gpu.rmsnorm_batched(&x, &layer.attn_norm, &tmp, b, hidden, eps)
             .map_err(|e| format!("minimax L{l} batch attn rmsnorm: {e:?}"))?;
-        gpu.gemm_q8_0_batched_chunked(&layer.wq.buf, &tmp, &fq, q_dim, hidden, b)
+        batched_q8_gemm(gpu, &layer.wq.buf, &tmp, &fq, q_dim, hidden, b)
             .map_err(|e| format!("minimax L{l} batch q_proj: {e:?}"))?;
-        gpu.gemm_q8_0_batched_chunked(&layer.wk.buf, &tmp, &fk, kv_dim, hidden, b)
+        batched_q8_gemm(gpu, &layer.wk.buf, &tmp, &fk, kv_dim, hidden, b)
             .map_err(|e| format!("minimax L{l} batch k_proj: {e:?}"))?;
-        gpu.gemm_q8_0_batched_chunked(&layer.wv.buf, &tmp, &fv, kv_dim, hidden, b)
+        batched_q8_gemm(gpu, &layer.wv.buf, &tmp, &fv, kv_dim, hidden, b)
             .map_err(|e| format!("minimax L{l} batch v_proj: {e:?}"))?;
         if cfg.use_qk_norm {
             // Per-row RMSNorm over the full flat q/k vector (MiniMax convention).
@@ -826,39 +1025,103 @@ pub fn forward_batch(
             0,
         )
         .map_err(|e| format!("minimax L{l} batch rope: {e:?}"))?;
-        gpu.kv_cache_write_q8_0_batched(
-            &state.kv.k_gpu[l],
-            &fk,
-            &pos_array,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            b,
-        )
-        .map_err(|e| format!("minimax L{l} batch kv write k: {e:?}"))?;
-        gpu.kv_cache_write_q8_0_batched(
-            &state.kv.v_gpu[l],
-            &fv,
-            &pos_array,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            b,
-        )
-        .map_err(|e| format!("minimax L{l} batch kv write v: {e:?}"))?;
-        gpu.attention_q8_0_kv_batched(
-            &fq,
-            &state.kv.k_gpu[l],
-            &state.kv.v_gpu[l],
-            &attn_out,
-            &pos_array,
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            max_seq,
-            max_ctx,
-            b,
-        )
-        .map_err(|e| format!("minimax L{l} batch attention: {e:?}"))?;
-        gpu.gemm_q8_0_batched_chunked(&layer.wo.buf, &attn_out, &o, hidden, q_dim, b)
+        if let Some(lanes) = lanes {
+            let row_lane = row_lane
+                .as_ref()
+                .ok_or_else(|| "minimax forward_lane_rows: missing device row map".to_string())?;
+            let lane_capacity = state.max_seq;
+            gpu.kv_cache_write_q8_0_independent_masked(
+                &lanes.kv.k_gpu[l],
+                &fk,
+                &pos_array,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                b,
+                lane_capacity,
+                active_mask,
+                Some(row_lane),
+            )
+            .map_err(|e| format!("minimax L{l} lane kv write k: {e:?}"))?;
+            gpu.kv_cache_write_q8_0_independent_masked(
+                &lanes.kv.v_gpu[l],
+                &fv,
+                &pos_array,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                b,
+                lane_capacity,
+                active_mask,
+                Some(row_lane),
+            )
+            .map_err(|e| format!("minimax L{l} lane kv write v: {e:?}"))?;
+            if exact {
+                gpu.attention_q8_0_kv_rows_exact(
+                    &fq,
+                    &lanes.kv.k_gpu[l],
+                    &lanes.kv.v_gpu[l],
+                    &attn_out,
+                    &pos_array,
+                    row_lane,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    lane_capacity,
+                    b,
+                )
+            } else {
+                gpu.attention_q8_0_kv_independent_masked_windowed(
+                    &fq,
+                    &lanes.kv.k_gpu[l],
+                    &lanes.kv.v_gpu[l],
+                    &attn_out,
+                    &pos_array,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    lane_capacity,
+                    max_ctx,
+                    b,
+                    active_mask,
+                    0,
+                    Some(row_lane),
+                )
+            }
+            .map_err(|e| format!("minimax L{l} lane attention: {e:?}"))?;
+        } else {
+            gpu.kv_cache_write_q8_0_batched(
+                &state.kv.k_gpu[l],
+                &fk,
+                &pos_array,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                b,
+            )
+            .map_err(|e| format!("minimax L{l} batch kv write k: {e:?}"))?;
+            gpu.kv_cache_write_q8_0_batched(
+                &state.kv.v_gpu[l],
+                &fv,
+                &pos_array,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                b,
+            )
+            .map_err(|e| format!("minimax L{l} batch kv write v: {e:?}"))?;
+            gpu.attention_q8_0_kv_batched(
+                &fq,
+                &state.kv.k_gpu[l],
+                &state.kv.v_gpu[l],
+                &attn_out,
+                &pos_array,
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                max_seq,
+                max_ctx,
+                b,
+            )
+            .map_err(|e| format!("minimax L{l} batch attention: {e:?}"))?;
+        }
+        batched_q8_gemm(gpu, &layer.wo.buf, &attn_out, &o, hidden, q_dim, b)
             .map_err(|e| format!("minimax L{l} batch o_proj: {e:?}"))?;
         gpu.add_inplace_f32(&x, &o)
             .map_err(|e| format!("minimax L{l} batch o residual: {e:?}"))?;
@@ -877,7 +1140,8 @@ pub fn forward_batch(
             b,
         )
         .map_err(|e| format!("minimax L{l} batch ffn rotate: {e}"))?;
-        gpu.gemm_q8_0_batched_chunked(
+        batched_q8_gemm(
+            gpu,
             &layer.router.buf,
             &ffn_tmp,
             &router_logits,
@@ -1085,6 +1349,32 @@ pub fn forward_batch(
                 gpu.moe_down_combine_k8_batched(&down_exp, &topk_w, &x, hidden, k_top, b)
                     .map_err(|e| format!("minimax L{l} batch combine: {e:?}"))?;
             }
+            DType::MQ2G256Lloyd if exact => gpu
+                .gemv_mq2g256_lloyd_down_rows_exact(
+                    &layer.expert_down_ptrs,
+                    &topk_idx,
+                    &topk_w,
+                    &rot,
+                    &x,
+                    hidden,
+                    inter,
+                    k_top,
+                    b,
+                )
+                .map_err(|e| format!("minimax L{l} exact down mq2l: {e:?}"))?,
+            DType::MQ3G256Lloyd if exact => gpu
+                .gemv_mq3g256_lloyd_down_rows_exact(
+                    &layer.expert_down_ptrs,
+                    &topk_idx,
+                    &topk_w,
+                    &rot,
+                    &x,
+                    hidden,
+                    inter,
+                    k_top,
+                    b,
+                )
+                .map_err(|e| format!("minimax L{l} exact down mq3l: {e:?}"))?,
             DType::MQ2G256Lloyd => gpu
                 .deepseek4_gemv_mq2g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
                     &layer.expert_down_ptrs,
@@ -1118,21 +1408,48 @@ pub fn forward_batch(
             }
         }
     }
-    state.n_tokens = start_pos + b;
+    if lanes.is_none() {
+        state.n_tokens = start_pos + b;
+    }
 
-    // ── Final RMSNorm + lm_head on the LAST row only (verify/prefill need the
-    //    last position's logits; per-position logits = a future all-rows head). ──
-    let x_last = alloc(gpu, hidden, "x_last")?;
-    gpu.hip
-        .memcpy_dtod_at(&x_last.buf, 0, &x.buf, (b - 1) * hidden * 4, hidden * 4)
-        .map_err(|e| format!("forward_batch last copy: {e:?}"))?;
-    gpu.rmsnorm_f32(&x_last, &weights.final_norm, &state.final_norm_buf, eps)
-        .map_err(|e| format!("minimax batch final rmsnorm: {e:?}"))?;
-    weight_gemv(gpu, &weights.lm_head, &state.final_norm_buf, &state.logits)
-        .map_err(|e| format!("minimax batch lm_head: {e}"))?;
-    let logits = gpu
-        .download_f32(&state.logits)
-        .map_err(|e| format!("forward_batch download logits: {e:?}"))?;
+    let (final_norm_rows, x_last) = if let Some(lanes) = lanes {
+        let final_norm = alloc(gpu, b * hidden, "final_norm_rows")?;
+        let head = &weights.lm_head;
+        gpu.rmsnorm_batched(&x, &weights.final_norm, &final_norm, b, hidden, eps)
+            .map_err(|e| format!("minimax lane rows final rmsnorm: {e:?}"))?;
+        if exact {
+            gpu.gemv_q8_0_rows_exact(&head.buf, &final_norm, lanes.logits, head.m, head.k, b)
+                .map_err(|e| format!("minimax exact lane rows lm_head: {e:?}"))?;
+        } else if head.gpu_dtype == DType::Q8_0 {
+            gpu.gemm_q8_0_batched_f32_chunked(
+                &head.buf,
+                &final_norm,
+                lanes.logits,
+                head.m,
+                head.k,
+                b,
+            )
+            .map_err(|e| format!("minimax lane rows lm_head: {e:?}"))?;
+        } else {
+            weight_gemm(gpu, head, &final_norm, lanes.logits, b)
+                .map_err(|e| format!("minimax lane rows lm_head: {e:?}"))?;
+        }
+        if let Some(top1) = lanes.top1 {
+            gpu.argmax_f32_batched(lanes.logits, top1, head.m, b)
+                .map_err(|e| format!("minimax lane rows argmax: {e:?}"))?;
+        }
+        (Some(final_norm), None)
+    } else {
+        let x_last = alloc(gpu, hidden, "x_last")?;
+        gpu.hip
+            .memcpy_dtod_at(&x_last.buf, 0, &x.buf, (b - 1) * hidden * 4, hidden * 4)
+            .map_err(|e| format!("forward_batch last copy: {e:?}"))?;
+        gpu.rmsnorm_f32(&x_last, &weights.final_norm, &state.final_norm_buf, eps)
+            .map_err(|e| format!("minimax batch final rmsnorm: {e:?}"))?;
+        weight_gemv(gpu, &weights.lm_head, &state.final_norm_buf, &state.logits)
+            .map_err(|e| format!("minimax batch lm_head: {e}"))?;
+        (None, Some(x_last))
+    };
 
     for t in [
         x,
@@ -1152,8 +1469,10 @@ pub fn forward_batch(
         rot,
         down_exp,
         pos_array,
-        x_last,
     ] {
+        gpu.free_tensor(t).ok();
+    }
+    for t in [row_lane, final_norm_rows, x_last].into_iter().flatten() {
         gpu.free_tensor(t).ok();
     }
     // Grouped-MoE scratch (only allocated when the grouped path ran). GpuTensor
@@ -1166,7 +1485,7 @@ pub fn forward_batch(
     {
         gpu.free_tensor(t).ok();
     }
-    Ok(logits)
+    Ok(())
 }
 
 // ───────────────────────── Ship 6 substrate-EP (MiniMax) ─────────────────────

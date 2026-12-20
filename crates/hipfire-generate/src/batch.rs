@@ -9111,8 +9111,12 @@ mod tests {
             true
         ));
 
-        // Qwen2 and dots-ocr use PlainWire (no stop sequences or min_tokens).
-        for route in [GenerationRoute::Qwen2Ar, GenerationRoute::DotsOcr] {
+        // PlainWire routes do not implement stop sequences or min_tokens.
+        for route in [
+            GenerationRoute::Qwen2Ar,
+            GenerationRoute::DotsOcr,
+            GenerationRoute::MiniMaxAr,
+        ] {
             assert!(engine_lane_policy_admits(route, &plain, 0.0, false));
             assert!(engine_lane_policy_admits(route, &plain, 0.7, true));
             assert!(!engine_lane_policy_admits(route, &plain, 0.7, false));

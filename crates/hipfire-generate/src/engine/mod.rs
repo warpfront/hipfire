@@ -58,6 +58,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::LlamaSpec,
     crate::ar::GenerationRoute::Qwen2Ar,
     crate::ar::GenerationRoute::Qwen2Spec,
+    crate::ar::GenerationRoute::MiniMaxAr,
+    crate::ar::GenerationRoute::MiniMaxSpec,
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
     crate::ar::GenerationRoute::Deepseek4Ar,
@@ -324,6 +326,7 @@ fn capabilities(
                 | GenerationRoute::RaonSpec
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
+                | GenerationRoute::MiniMaxSpec
                 | GenerationRoute::DotsOcr
         ) {
             Ok(())
@@ -483,7 +486,8 @@ pub struct RequestRun {
     finish: Option<Finish>,
     interrupted: bool,
     sampler: SamplerConfig,
-    /// G9 draws with xorshift64* and its own nucleus filter, as in singleton AR.
+    /// G9 and MiniMax draw with xorshift64* and their own nucleus filter, as
+    /// in singleton AR; `usize` is the top-k (0: none).
     deepseek4_rng: Option<(hipfire_arch_deepseek4::sampling::Xorshift, usize)>,
     /// Penalties see the generated tokens only, not the prompt (Raon).
     generated_only_penalties: bool,
@@ -532,6 +536,17 @@ impl RequestRun {
     /// which it owns until [`Self::into_drafting`].
     pub fn with_drafting(mut self, drafting: spec::Drafting) -> Self {
         self.draft = Some(drafting);
+        self
+    }
+
+    /// MiniMax AR samples as its singleton route: xorshift64* and nucleus.
+    fn with_route(mut self, route: crate::ar::GenerationRoute, seed: u32) -> Self {
+        if route == crate::ar::GenerationRoute::MiniMaxAr {
+            self.deepseek4_rng = Some((
+                hipfire_arch_deepseek4::sampling::Xorshift::new(seed.into()),
+                0,
+            ));
+        }
         self
     }
 
@@ -1537,6 +1552,27 @@ mod tests {
             let token = sample_token(&row, 0.8, 3, 0.95, &mut reference);
             assert_eq!(run.next_work(), Work::Decode { token: Some(token) });
             run.apply_decode(Next::Logits(row.to_vec()), Verdict::Continue, &[], &[]);
+        }
+    }
+
+    #[test]
+    fn minimax_preserves_the_legacy_seed_and_nucleus_stream() {
+        use hipfire_arch_deepseek4::sampling::{sample_token, Xorshift};
+        for seed in [0, 37] {
+            let config = SamplerConfig {
+                temperature: 0.8,
+                top_p: 0.9,
+                top_k: Some(1),
+                ..greedy()
+            };
+            let mut run = RequestRun::new(1, 0, 16, config, seed)
+                .with_route(crate::ar::GenerationRoute::MiniMaxAr, seed);
+            let mut legacy = Xorshift::new(seed.into());
+            for _ in 0..16 {
+                let mut row = [0.1, 0.2, 0.3, 0.4];
+                let expected = sample_token(&row, 0.8, 0, 0.9, &mut legacy);
+                assert_eq!(run.sample(&mut row, &[]), expected);
+            }
         }
     }
 

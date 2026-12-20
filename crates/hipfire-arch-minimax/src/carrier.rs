@@ -9,15 +9,23 @@ use hipfire_runtime::arch::Architecture;
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource};
 use hipfire_runtime::model_source::ModelSource as ModelSourceTrait;
 
-fn resolve_eos_tok(tokenizer: &hipfire_runtime::tokenizer::Tokenizer, candidates: &[&str]) -> u32 {
-    for s in candidates {
-        let ids = tokenizer.encode(s);
-        if ids.len() == 1 {
-            return ids[0];
-        }
+fn single_token(tokenizer: &hipfire_runtime::tokenizer::Tokenizer, text: &str) -> Option<u32> {
+    match tokenizer.encode(text)[..] {
+        [id] => Some(id),
+        _ => None,
     }
-    1
 }
+
+fn resolve_eos_tok(tokenizer: &hipfire_runtime::tokenizer::Tokenizer, candidates: &[&str]) -> u32 {
+    candidates
+        .iter()
+        .find_map(|s| single_token(tokenizer, s))
+        .unwrap_or(1)
+}
+
+/// The chat template opens every message with this token, the generation
+/// header included (`]~b]ai\n<think>\n`).
+const ROLE_START: &str = "]~b]";
 
 fn tokenizer_from_dir(
     source: &hipfire_runtime::safetensors_source::SafetensorsSource,
@@ -61,11 +69,14 @@ pub fn load_minimax_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<MiniMa
                     .map_err(|e| format!("tokenizer not found: {e}"))?;
             let eos_tok =
                 resolve_eos_tok(&tokenizer, &["[e~[", "<|im_end|>", "</s>", "<|endoftext|>"]);
+            let mut engine = crate::engine::MiniMaxEngineState::new(&config, &weights);
+            engine.role_start = single_token(&tokenizer, ROLE_START);
             Ok(MiniMaxBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                engine,
             })
         }
         ModelSource::Dir(source) => {
@@ -78,11 +89,14 @@ pub fn load_minimax_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<MiniMa
             let tokenizer = tokenizer_from_dir(&source)?;
             let eos_tok =
                 resolve_eos_tok(&tokenizer, &["[e~[", "<|im_end|>", "</s>", "<|endoftext|>"]);
+            let mut engine = crate::engine::MiniMaxEngineState::new(&config, &weights);
+            engine.role_start = single_token(&tokenizer, ROLE_START);
             Ok(MiniMaxBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                engine,
             })
         }
     }

@@ -8690,22 +8690,9 @@ pub fn bench_decode_inkling(
     }
 }
 
-/// MiniMax-M2 (arch_id=10) generate path — minimal AR bring-up.
+/// MiniMax-M2's legacy AR fallback when the engine route declines.
 ///
-/// Mirrors `generate_lfm2moe`'s shape (prefill loop / chunked batched prefill,
-/// per-token decode loop, JSONL `token` / `done` events) with two differences:
-///
-///   1. Prompt build goes through `JinjaChatFrame` when the model carries a
-///      chat_template (so MiniMax-M2's own ChatML-ish
-///      template + `tools` / `messages` reach the upstream Jinja branches),
-///      falling back to the hand-rolled `ChatFrame::Plain` scaffold otherwise.
-///   2. `minimax::forward::decode_step` returns the full logits `Vec<f32>`
-///      (the state does NOT stash a greedy next-token), so sampling runs
-///      host-side via `deepseek4::sampling::sample_token` on that vector.
-///
-/// Out of scope for the scaffold (and intentionally NOT wired): spec-decode,
-/// MTP, grammar-constrained decoding, tool-call parsing/execution, repeat
-/// penalty, multi-GPU, eviction/prefix-cache. Correctness first.
+/// It keeps the legacy batched prefill and samples from the returned logits.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_minimax(
     m: &mut LoadedModel,
@@ -8747,99 +8734,19 @@ pub fn generate_minimax(
         return;
     }
 
-    // ── Prompt build (same two-path branch as the lfm2moe AR path) ──
-    // `primed_think` records whether the rendered prompt actually ended with
-    // the MiniMax `<think>` generation-primer, so we only re-emit the opener
-    // (below) when the model truly begins inside the reasoning block. A jinja
-    // render failure that falls back to the Plain frame leaves it false.
-    let mut primed_think = false;
-    let prompt_ids: Vec<u32> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        // MiniMax-M2 (arch 10) and LFM2.5 (arch 11) REQUIRE their embedded Jinja
-        // chat_template — their structural tokens are NOT ChatML. MiniMax frames
-        // turns with `]~b]ai` / `[e~[` and primes the assistant with `<think>\n`;
-        // LFM2 needs its `<|startoftext|>` BOS. The hand-rolled Plain ChatML frame
-        // emits `<|im_start|>`/`<|im_end|>` which these models never trained on,
-        // producing an off-distribution prompt that (a) decodes incoherently and
-        // (b) never matches across turns so the LCP prompt-cache is dead. Force
-        // jinja on for both (falls back to Plain only when the .hfq carries no
-        // template).
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking: max_think_tokens != 1,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                frame.render_messages(messages_slice, tools, None)
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => {
-                    primed_think = rendered.trim_end().ends_with("<think>");
-                    tokenizer.encode(&rendered)
-                }
-                Err(e) => {
-                    eprintln!("[daemon] jinja render failed in minimax path ({e}) — falling back to Plain");
-                    hipfire_runtime::prompt_frame::ChatFrame {
-                        tokenizer,
-                        system: system_prompt,
-                        user: prompt,
-                        assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                        raw: false,
-                    }
-                    .build()
-                }
-            }
-        } else {
-            hipfire_runtime::prompt_frame::ChatFrame {
-                tokenizer,
-                system: system_prompt,
-                user: prompt,
-                assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                raw: false,
-            }
-            .build()
+    let (prompt_ids, primed_think) = match crate::engine::plain::render_minimax_prompt(
+        m,
+        prompt,
+        system_prompt,
+        tools,
+        messages_history,
+        max_think_tokens,
+    ) {
+        Ok(rendered) => rendered,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            let _ = stdout.flush();
+            return;
         }
     };
 
@@ -8912,6 +8819,7 @@ pub fn generate_minimax(
     // tail is never attended. The reused prefix GROWS with the conversation
     // (all older turns, reasoning already stripped, stay matched), so
     // steady-state per-turn prefill is just {last visible answer} + {new user}.
+    let mut cached_tokens = 0;
     let prefill_ids: Vec<u32> =
         {
             let prior_len = m.conversation_tokens.len();
@@ -8939,6 +8847,7 @@ pub fn generate_minimax(
             );
             }
             if cache_hit {
+                cached_tokens = lcp;
                 // Rewind KV + token history to the common prefix. When lcp ==
                 // prior_len this is a no-op; when lcp < prior_len it discards the
                 // stale reasoning+answer tail. The prefill loop below reads
@@ -8969,6 +8878,7 @@ pub fn generate_minimax(
     let mut prefill_fail: Option<String> = None;
     {
         let b = m.minimax_mut().unwrap();
+        let batch_prefill = b.uses_batched_prefill();
         let cfg = &b.config;
         let weights = &b.weights;
         let state = &mut b.state;
@@ -8979,9 +8889,6 @@ pub fn generate_minimax(
         // dtypes have batched kernels; the pre-check routes unsupported tiers
         // (MQ3-Lloyd etc.) to the sequential path to avoid a mid-pass error.
         // Force off with HIPFIRE_MINIMAX_BATCH_PREFILL=0.
-        let batch_prefill = hipfire_config::developer_var_os("HIPFIRE_MINIMAX_BATCH_PREFILL")
-            .map_or(true, |v| v != "0")
-            && minimax::forward::forward_batch_supported(weights);
         if batch_prefill && !prefill_ids.is_empty() {
             let mut pos = state.n_tokens;
             // 512-token prefill chunks let forward_batch's scatter-grouped MoE
@@ -9091,6 +8998,13 @@ pub fn generate_minimax(
             break;
         }
 
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         // Emit the text this token completed (multi-byte characters span tokens).
         let frag = text_stream.push(m.tokenizer.as_ref().unwrap(), next_tok);
         emit_dense_token_text(stdout, id, &frag);
@@ -9152,8 +9066,11 @@ pub fn generate_minimax(
         "type": "done",
         "id": id,
         "tokens": generated_count,
+        "prefill_tokens": prefill_ids.len(),
+        "cached_tokens": cached_tokens,
         "tok_s": (tok_s * 100.0).round() / 100.0,
         "prefill_ms": prefill_ms,
+        "prefill_tok_s": prefill_ids.len() as f64 * 1000.0 / prefill_ms.max(1) as f64,
         "decode_ms": decode_ms as f64,
         "total_ms": total_ms,
         "finish_reason": if hit_eos { "stop" } else { "length" },

@@ -135,6 +135,12 @@ pub trait LaneStateFamily: LaneEpoch {
     fn window_target(&mut self) -> Option<&mut dyn crate::spec::SpecTarget> {
         None
     }
+    /// The resident turn's start: the reused prefix of its prompt. A park
+    /// keeps it as the lane's rewind mark ([`MeshLanes::rewind_point`]), so a
+    /// cancelled turn keeps its conversation's committed prefix. 0: no mark.
+    fn turn_start(&self) -> usize {
+        0
+    }
     /// Exchange the resident and lane caches. A second swap restores the resident.
     fn swap_window_lane(
         &mut self,
@@ -267,6 +273,8 @@ struct Lane {
     position: usize,
     /// A window lane's pending seed: emitted, not in the state.
     seed: u32,
+    /// [`LaneStateFamily::turn_start`] at the park; 0 = no mark.
+    mark: usize,
 }
 
 impl LaneSlots {
@@ -434,6 +442,13 @@ impl LaneStore {
         if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.tag == Some(tag)) {
             *lane = Lane::default();
         }
+    }
+
+    /// The turn mark `tag`'s lane took at its park; `None` without one (a
+    /// cold turn's mark is 0) or without the lane.
+    fn rewind_mark(&self, tag: u64) -> Option<usize> {
+        let mark = self.lanes[self.lane_of(tag).ok()?].mark;
+        (mark > 0).then_some(mark)
     }
 
     /// Step `rows` once per lane. Resolve tags before dispatch and commit
@@ -678,6 +693,8 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
             resident_position
         )));
     }
+    // The transfer resets the resident state, its turn start included.
+    let mark = family.turn_start();
     let lane = family
         .lane_store()
         .ok_or("no engine lanes staged")?
@@ -711,6 +728,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         tag: Some(tag),
         position,
         seed,
+        mark,
     };
     Ok(())
 }
@@ -800,6 +818,14 @@ impl<F: LaneStateFamily> MeshLanes for F {
         LaneStateFamily::keeps_records(self)
     }
 
+    fn rewind_point(&self, tag: u64) -> Option<usize> {
+        self.lane_store()?.rewind_mark(tag)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        crate::mesh_family::dense_turn_mark(self.turn_start(), ran)
+    }
+
     fn windows(&self) -> bool {
         self.lane_store()
             .is_some_and(|store| store.windows.is_some())
@@ -852,6 +878,7 @@ mod tests {
                     tag,
                     position: 0,
                     seed: 0,
+                    mark: 0,
                 })
                 .collect(),
             alloc: LaneAlloc {
@@ -949,6 +976,20 @@ mod tests {
             store.park_lane_index(7),
             Err(LaneTransferError::Refused(_))
         ));
+    }
+
+    /// A lane rewinds to the turn start it took at its park; a cold turn
+    /// (mark 0), a released lane and an unknown tag have no rewind point.
+    #[test]
+    fn a_lane_rewinds_to_its_parked_turn_start_only() {
+        let mut store = store_with_tags(&[Some(7), Some(8)]);
+        store.lanes[0].mark = 3;
+        assert_eq!(store.rewind_mark(7), Some(3));
+        assert_eq!(store.rewind_mark(8), None, "cold turn");
+        assert_eq!(store.rewind_mark(9), None, "unknown tag");
+        store.release(7);
+        assert_eq!(store.lanes[0].mark, 0);
+        assert_eq!(store.rewind_mark(7), None, "released lane");
     }
 
     /// The `beta` Gemma 4 tile rule (HIPF-545, HIPF-1007 S4): sparse pairs
