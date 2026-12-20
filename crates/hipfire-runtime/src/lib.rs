@@ -119,6 +119,8 @@ pub mod sidecar;
 /// docs for the per-slot-absolute `positions[]` invariant.
 pub mod slot_batch;
 pub mod spec;
+/// EAGLE draft heads as declared programs on runtime draft rounds.
+pub mod spec_eagle;
 
 pub mod hc8_sidecar;
 pub mod ngram_mod;

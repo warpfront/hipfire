@@ -48,4 +48,4 @@ pub use drafter::{
 };
 pub use forward::forward_batch;
 pub use gemma4::{FullLayerWeights, Gemma4State, Gemma4Weights, LayerWeights, SlidingLayerWeights};
-pub use mtp::Gemma4Drafter;
+pub use mtp::load_eagle;

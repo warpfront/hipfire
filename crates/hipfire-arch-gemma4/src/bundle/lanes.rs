@@ -23,26 +23,25 @@
 //! A lane is never a conversation record: decoded rows are not reused
 //! (`bundle.rs`), so a finished lane is freed.
 //!
-//! The runtime owns the window forks and the epoch. Only the draft and
-//! singleton recipes swap a lane's caches into the resident target.
+//! The runtime owns the window forks, the draft rounds and the epoch. A
+//! shared epoch drafts every lane in one round over the arenas
+//! ([`LaneStateFamily::window_target`]); only the singleton recipe swaps a
+//! lane's caches into the resident target.
 
 use super::mesh_family::device;
 use super::{q8_row_bytes, Gemma4Bundle};
 use crate::config::Gemma4Config;
 use crate::forward;
 use crate::gemma4::{Gemma4State, Gemma4Weights};
-use crate::mtp::Gemma4Drafter;
 use hipfire_config::LaneRowExact;
-use hipfire_runtime::lane_store::{
-    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
-};
+use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
     EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots, LaneTransferError,
 };
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::spec::SpecTarget;
 use rdna_compute::{Gpu, GpuTensor};
 
 /// One lane's views of the arenas; never freed.
@@ -297,16 +296,8 @@ impl LaneStateFamily for Gemma4Bundle {
         Ok(())
     }
 
-    fn fork_drafter(
-        &self,
-        gpu: &mut Gpu,
-        spec: &mut dyn Speculator,
-    ) -> Result<Box<dyn LaneDrafter>> {
-        let drafter = spec
-            .drafter_any_mut()
-            .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
-            .ok_or("gemma4 window lanes require EAGLE or n-gram")?;
-        Ok(Box::new(drafter.fork(gpu)?))
+    fn window_target(&mut self) -> Option<&mut dyn SpecTarget> {
+        Some(self)
     }
 
     fn swap_window_lane(&mut self, lane: usize, position: usize) -> &mut dyn SpecTarget {
