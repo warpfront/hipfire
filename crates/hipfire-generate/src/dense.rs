@@ -2307,7 +2307,6 @@ pub fn generate_gemma4(
     logprobs_top_k: Option<usize>,
 ) {
     // Gemma4 thinking is explicit boolean (default off); max_think_tokens is orthogonal cap.
-    let temp = sampler_cfg.temperature;
 
     if m.tokenizer.is_none() {
         emit_error_with_id(stdout, id, "tokenizer not loaded");

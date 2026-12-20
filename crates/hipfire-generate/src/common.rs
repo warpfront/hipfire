@@ -2334,10 +2334,13 @@ pub fn emit_ds4_malformed_terminal(stdout: &mut impl std::io::Write, id: &str, d
     let _ = stdout.flush();
 }
 
-/// The OpenAI logprobs a request asks for: `Some(k)` candidates per token
-/// when `logprobs` is true and `top_logprobs` is 1 or more. The gateway has
-/// already validated the range (0..=20, requires logprobs=true) and rejects
-/// rather than clamps. The singleton and the engine route both use this rule.
+/// The OpenAI logprobs that a request asks for: `Some(k)` candidates for each
+/// token when `logprobs` is true and `top_logprobs` is 1 or more. The gateway
+/// checks the range (0..=20, requires `logprobs: true`) and rejects an invalid
+/// request rather than clamps it. The daemon singleton dispatch and the engine
+/// serve spec-decline check use this rule. The lane admission gates
+/// (`lane_request_shape_ok`, `qwen4_lane_request_supported`) and the VMM slot
+/// parser (`slots.rs`) keep their own rules.
 pub fn logprobs_top_k(msg: &serde_json::Value) -> Option<usize> {
     msg.get("logprobs")
         .and_then(serde_json::Value::as_bool)
@@ -2593,6 +2596,38 @@ mod tests {
         assert_eq!(
             super::fail_closed_wire("busy", "transient", true),
             ("transient", true)
+        );
+    }
+
+    #[test]
+    fn logprobs_top_k_requires_flag_and_positive_k() {
+        use serde_json::json;
+        assert_eq!(super::logprobs_top_k(&json!({})), None);
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": false, "top_logprobs": 5})),
+            None
+        );
+        assert_eq!(super::logprobs_top_k(&json!({"top_logprobs": 5})), None);
+        assert_eq!(super::logprobs_top_k(&json!({"logprobs": true})), None);
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": true, "top_logprobs": 0})),
+            None
+        );
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": true, "top_logprobs": -1})),
+            None
+        );
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": true, "top_logprobs": 1})),
+            Some(1)
+        );
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": true, "top_logprobs": 5})),
+            Some(5)
+        );
+        assert_eq!(
+            super::logprobs_top_k(&json!({"logprobs": "true", "top_logprobs": 5})),
+            None
         );
     }
 }

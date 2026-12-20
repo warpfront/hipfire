@@ -347,6 +347,11 @@ impl<D: BlockDrafter> ChainSpeculator<D> {
             rng_state: 0x13579BDF,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn drafter_mut(&mut self) -> &mut D {
+        &mut self.drafter
+    }
 }
 
 impl<D: BlockDrafter + 'static> Speculator for ChainSpeculator<D> {

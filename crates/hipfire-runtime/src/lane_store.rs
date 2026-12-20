@@ -1088,4 +1088,246 @@ mod tests {
         );
         assert_eq!(unparks, 2);
     }
+
+    /// Halo-only test for `park_lane` rollback on a real one-device `Gpus`
+    /// (HIPF-1547, HIPF-1519 S2):
+    /// 1. When `transfer_to_lane` refuses and `NgramLane::unpark` succeeds,
+    ///    `park_window` returns `Refused`, the lane stays free, and the
+    ///    resident `NgramDrafter` gets its state back (kills W2c).
+    /// 2. When the rollback `unpark` fails, `park_window` returns
+    ///    `Transferred` with both messages (kills C3 and W2c).
+    ///
+    /// Run with `halo-gpu-run --class short`:
+    ///   cargo test -p hipfire-runtime --lib park_lane_rolls_back_window_drafter -- --ignored
+    #[test]
+    #[ignore = "needs a real GPU; run with halo-gpu-run --class short"]
+    fn park_lane_rolls_back_window_drafter_and_reports_rollback_failure() {
+        use super::{stage_lanes, LaneDrafter, LaneEpoch, LaneStateFamily, WindowCapture};
+        use crate::batch_exact::RequestClass;
+        use crate::mesh_family::{DecodeOut, LanePick, LaneRows, LaneWindow, MeshLanes};
+        use crate::multi_gpu::executor::Result;
+        use crate::multi_gpu::Gpus;
+        use crate::spec::{SpecTarget, Speculator};
+        use crate::spec_ngram::{BlockDrafter, ChainSpeculator, NgramDrafter};
+        use hipfire_config::LaneRowExact;
+        use rdna_compute::{Gpu, GpuTensor};
+
+        struct FailingUnparkDrafter;
+
+        impl LaneDrafter for FailingUnparkDrafter {
+            fn park(
+                &mut self,
+                _gpu: &mut Gpu,
+                _from: &mut dyn Speculator,
+                _emitted: &[u32],
+            ) -> Result<()> {
+                unreachable!("park is not called on the rollback stub")
+            }
+
+            fn unpark(&mut self, _gpu: &mut Gpu, _to: &mut dyn Speculator) -> Result<()> {
+                Err("rollback copy failed".into())
+            }
+
+            fn capture(&self) -> WindowCapture {
+                WindowCapture::Picks
+            }
+
+            fn max_drafts(&self) -> usize {
+                0
+            }
+
+            fn draft(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _position: usize,
+                _seed: u32,
+                _k: usize,
+            ) -> Result<Vec<u32>> {
+                unreachable!("draft is not called during park")
+            }
+
+            fn singleton(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _position: usize,
+                _seed: u32,
+                _k: usize,
+            ) -> Result<LaneWindow> {
+                unreachable!("singleton is not called during park")
+            }
+
+            fn commit(
+                &mut self,
+                _gpu: &mut Gpu,
+                _committed: &[u32],
+                _block_len: usize,
+                _hidden: Option<&GpuTensor>,
+            ) -> Result<()> {
+                unreachable!("commit is not called during park")
+            }
+        }
+
+        struct RefusingLaneFamily {
+            store: Option<LaneStore>,
+            position: usize,
+            fail_unpark: bool,
+        }
+
+        impl LaneEpoch for RefusingLaneFamily {
+            fn resident_position(&self) -> usize {
+                self.position
+            }
+
+            fn device_head_vocab(&self) -> Option<usize> {
+                Some(4)
+            }
+
+            fn run_lane_step(
+                &mut self,
+                _store: &LaneStore,
+                _gpus: &mut Gpus,
+                _lanes: &[usize],
+                _rows: &[(u64, u32, LanePick)],
+            ) -> Result<Vec<DecodeOut>> {
+                unreachable!("run_lane_step is not called during park")
+            }
+        }
+
+        impl LaneStateFamily for RefusingLaneFamily {
+            fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
+                Ok(LaneSlots {
+                    arenas: Vec::new(),
+                    lane_capacity: 0,
+                })
+            }
+
+            fn alloc_lane_state(
+                &mut self,
+                _gpu: &mut Gpu,
+                _n: usize,
+                _slots: &LaneSlots,
+                _exact: LaneRowExact,
+            ) -> Result<LaneAlloc> {
+                Ok(LaneAlloc {
+                    policy: DescriptorSwap,
+                    shared: false,
+                })
+            }
+
+            fn free_lane_state(&mut self, _gpu: &mut Gpu) {}
+
+            fn lane_store(&self) -> Option<&LaneStore> {
+                self.store.as_ref()
+            }
+
+            fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+                &mut self.store
+            }
+
+            fn transfer_to_lane(
+                &mut self,
+                _gpus: &mut Gpus,
+                lane: usize,
+                _rows: usize,
+                _prompt: &[u32],
+                _ran: &[u32],
+            ) -> std::result::Result<(), LaneTransferError> {
+                if self.fail_unpark {
+                    let pool = self
+                        .store
+                        .as_mut()
+                        .and_then(|s| s.windows.as_mut())
+                        .expect("window pool is staged");
+                    pool.drafters[lane] = Box::new(FailingUnparkDrafter);
+                }
+                Err(LaneTransferError::Refused("no room".into()))
+            }
+
+            fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+                unreachable!("swap_window_lane is not called during park")
+            }
+
+            fn verify_lanes(
+                &mut self,
+                _gpu: &mut Gpu,
+                _tokens: &[u32],
+                _rows: &LaneRows<'_>,
+                _picks: &mut Vec<u32>,
+            ) -> Result<()> {
+                unreachable!("verify_lanes is not called during park")
+            }
+        }
+
+        let gpu = Gpu::init().expect("GPU required for park_lane rollback test");
+        let mut gpus = Gpus::single(gpu, 1);
+
+        let prompt = [10, 11, 12, 13, 14, 15];
+        let emitted = [10, 11, 12];
+        let mut drafter = NgramDrafter::new(1, 4);
+        drafter.prefill_seed(&prompt);
+        let mut spec = ChainSpeculator::new(drafter, 4, 64, false);
+        assert_eq!(spec.drafter_mut().propose(&emitted, 12, 3), [13, 14, 15]);
+
+        let mut family = RefusingLaneFamily {
+            store: None,
+            // prompt (6) + ran (emitted without its final seed = 2).
+            position: prompt.len() + emitted.len() - 1,
+            fail_unpark: false,
+        };
+        stage_lanes(&mut family, &mut gpus.devices[0], 1, false, Some(&mut spec))
+            .expect("stage n-gram window lane");
+        assert!(family.windows());
+
+        // Case 1: transfer_to_lane refuses, NgramLane::unpark restores the resident drafter.
+        let refused = family
+            .park_window(
+                &mut gpus,
+                7,
+                &prompt,
+                &emitted,
+                &mut spec,
+                8,
+                RequestClass::Greedy,
+            )
+            .expect_err("transfer refuses");
+        assert!(
+            matches!(&refused, LaneTransferError::Refused(m) if m == "no room"),
+            "expected Refused(\"no room\"), got {refused:?}"
+        );
+        assert_eq!(family.free_lanes(), 1);
+        assert_eq!(
+            spec.drafter_mut().propose(&emitted, 12, 3),
+            [13, 14, 15],
+            "rollback must restore the resident drafter"
+        );
+
+        // Case 2: transfer_to_lane refuses and rollback unpark fails -> Transferred.
+        family.fail_unpark = true;
+        let lost = family
+            .park_window(
+                &mut gpus,
+                7,
+                &prompt,
+                &emitted,
+                &mut spec,
+                8,
+                RequestClass::Greedy,
+            )
+            .expect_err("failed rollback must fail the park");
+        assert!(
+            matches!(
+                &lost,
+                LaneTransferError::Transferred(m)
+                    if m.contains("no room") && m.contains("rollback copy failed")
+            ),
+            "expected Transferred with both messages, got {lost:?}"
+        );
+        assert_eq!(family.free_lanes(), 1);
+
+        if let Some(store) = family.store.take() {
+            store.free_gpu(&mut gpus.devices[0]);
+        }
+    }
 }
