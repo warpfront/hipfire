@@ -3403,6 +3403,7 @@ mod validation_tests {
             rows,
             RopeKind::NoPe,
             windowed_q8(),
+            false,
         )
     }
 
@@ -3420,7 +3421,7 @@ mod validation_tests {
         rows: usize,
         rope: RopeKind,
     ) -> Result<(), DispatchError> {
-        check_full(route, kernels, position, rows, rope, windowed_q8())
+        check_full(route, kernels, position, rows, rope, windowed_q8(), false)
     }
 
     fn check_kv(
@@ -3430,9 +3431,31 @@ mod validation_tests {
         rows: usize,
         kv_route: KvRoute<'_>,
     ) -> Result<(), DispatchError> {
-        check_full(route, kernels, position, rows, RopeKind::NoPe, kv_route)
+        check_full(
+            route,
+            kernels,
+            position,
+            rows,
+            RopeKind::NoPe,
+            kv_route,
+            false,
+        )
     }
 
+    /// As [`check_kv`] for query-only rows: the sublayer writes no K/V.
+    fn check_query_only(rows: usize, kv_route: KvRoute<'_>) -> Result<(), DispatchError> {
+        check_full(
+            RowsRoute::Prefill,
+            STEPS,
+            0,
+            rows,
+            RopeKind::NoPe,
+            kv_route,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_full(
         route: RowsRoute,
         kernels: SandwichRoute,
@@ -3440,6 +3463,7 @@ mod validation_tests {
         rows: usize,
         rope: RopeKind,
         kv_route: KvRoute<'_>,
+        query_only: bool,
     ) -> Result<(), DispatchError> {
         let big = tensor(16 * DIM * CAP);
         let pos_buf = unsafe { DeviceBuffer::from_raw(std::ptr::dangling_mut(), 4) };
@@ -3464,7 +3488,7 @@ mod validation_tests {
             input_norm: &big,
             wq: weight(&big),
             q_norm: &big,
-            kv_proj: Some(KvProjection {
+            kv_proj: (!query_only).then(|| KvProjection {
                 wk: weight(&big),
                 wv: Some(weight(&big)),
                 k_norm: &big,
@@ -3680,6 +3704,21 @@ mod validation_tests {
             ),
             "attending through a row needs query-only rows",
         );
+        // Query-only rows attend through one last key per row.
+        let through_lanes = |through| KvRoute::Lanes {
+            lane_capacity: CAP / 4,
+            active_mask: 0b1111,
+            row_lanes: None,
+            flash_partials: None,
+            through: Some(through),
+        };
+        assert!(check_query_only(4, through_lanes(&through)).is_ok());
+        refused(
+            check_query_only(4, through_lanes(&tensor(3))),
+            "through positions holds 3 elements, needs 4",
+        );
+        // Whether the lane kernels read `through` (HIPF-1521 mutant D3)
+        // shows only on the GPU: the lane gate's rounds and tau.
     }
 
     #[test]

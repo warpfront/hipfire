@@ -1170,12 +1170,37 @@ fn upload_i32(
         .map_err(|e| format!("gemma4-drafter: lane round upload: {e:?}"))
 }
 
-/// Stage a draft round of `rows` in `scratch` (grown to fit): the rows'
-/// positions, last keys, lanes and first-step hidden halves.
+/// The last key that a lane round row attends: its query row when the
+/// lane's cache holds it, else the row before. Refuses a row outside the
+/// arenas of `lanes` lanes of `capacity` rows, as `forward_rows` does.
+fn lane_row_through(
+    lane: usize,
+    position: usize,
+    row_cached: bool,
+    lanes: usize,
+    capacity: usize,
+) -> Result<usize, String> {
+    if lane >= lanes || position >= capacity {
+        return Err(format!(
+            "gemma4-drafter: lane round row (lane {lane}, position {position}) outside {lanes} lanes of {capacity} rows"
+        ));
+    }
+    if row_cached {
+        return Ok(position);
+    }
+    position
+        .checked_sub(1)
+        .ok_or_else(|| "gemma4-drafter: a round at position 0 has no context".into())
+}
+
+/// Stage a draft round of `rows` over the lane arenas `slots` in `scratch`
+/// (grown to fit): the rows' positions, last keys, lanes and first-step
+/// hidden halves.
 pub fn begin_lane_round(
     gpu: &mut Gpu,
     dcfg: &Gemma4DrafterConfig,
     scratch: &mut Option<LaneDraftScratch>,
+    slots: &hipfire_runtime::mesh_family::LaneSlots,
     rows: &[LaneDraftRow<'_>],
 ) -> Result<(), String> {
     let b = rows.len();
@@ -1184,6 +1209,16 @@ pub fn begin_lane_round(
             "gemma4-drafter: a lane round takes 1..=64 rows, got {b}"
         ));
     }
+    let capacity = slots.lane_capacity;
+    let lanes = slots
+        .arenas
+        .first()
+        .and_then(|a| a.max_seq.checked_div(capacity))
+        .unwrap_or(0);
+    let through = rows
+        .iter()
+        .map(|r| lane_row_through(r.lane, r.position, r.row_cached, lanes, capacity))
+        .collect::<Result<Vec<_>, _>>()?;
     if scratch.as_ref().is_none_or(|s| s.rows < b) {
         if let Some(old) = scratch.take() {
             old.free_gpu(gpu);
@@ -1191,16 +1226,6 @@ pub fn begin_lane_round(
         *scratch = Some(LaneDraftScratch::new(gpu, dcfg, b)?);
     }
     let s = scratch.as_mut().expect("lane round scratch");
-    let mut through = Vec::with_capacity(b);
-    for row in rows {
-        through.push(if row.row_cached {
-            row.position
-        } else {
-            row.position
-                .checked_sub(1)
-                .ok_or("gemma4-drafter: a round at position 0 has no context")?
-        });
-    }
     upload_i32(gpu, &s.positions, rows.iter().map(|r| r.position))?;
     upload_i32(gpu, &s.through, through.into_iter())?;
     upload_i32(gpu, &s.row_lanes, rows.iter().map(|r| r.lane))?;
@@ -1509,4 +1534,29 @@ pub fn drafter_step_from_concat(
         normed_hidden: download(gpu, &ds.normed, "normed")?,
         logits: download(gpu, ds.head.logits(), "logits")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lane_row_through;
+
+    // Whether `lane_draft_step` binds the staged last keys (HIPF-1521 mutant
+    // G2) shows only on the GPU: the lane gate's rounds and tau.
+    #[test]
+    fn a_lane_row_attends_its_cached_row_or_the_row_before() {
+        assert_eq!(lane_row_through(1, 9, true, 4, 16), Ok(9));
+        assert_eq!(lane_row_through(1, 9, false, 4, 16), Ok(8));
+        assert_eq!(lane_row_through(0, 0, true, 4, 16), Ok(0));
+        let err = lane_row_through(0, 0, false, 4, 16).unwrap_err();
+        assert!(err.contains("position 0 has no context"), "{err}");
+    }
+
+    #[test]
+    fn a_lane_row_outside_the_arenas_is_refused() {
+        assert_eq!(lane_row_through(3, 15, true, 4, 16), Ok(15));
+        for (lane, position) in [(4, 9), (3, 16)] {
+            let err = lane_row_through(lane, position, true, 4, 16).unwrap_err();
+            assert!(err.contains("outside 4 lanes of 16 rows"), "{err}");
+        }
+    }
 }
