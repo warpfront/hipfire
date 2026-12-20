@@ -508,6 +508,32 @@ fn source_bundle(
             return Err(format!("source/manifest {key} mismatch"));
         }
     }
+    validate_capture_rows(&source, index)?;
+    println!("capture_source name={} source_path={:?} source_sha256={} manifest_path={:?} manifest_sha256={} model_sha256={} prompt_sha256={} retained_identity_claim=false",
+        source["name"], source_pin.path, source_pin.sha256, manifest_pin.path,
+        manifest_pin.sha256, source["model"]["sha256"], source["prompt"]["sha256"]);
+    Ok((source, source_base))
+}
+
+fn validate_capture_rows(source: &serde_json::Value, index: &serde_json::Value) -> Result<()> {
+    let threads = match source["singleton"]["symbol"].as_str() {
+        Some(
+            "gemv_q8_0_k2560_staged"
+            | "gemv_q8_0_k2560_staged_pair"
+            | "gemv_q8_0_k2560_staged_rows_x2"
+            | "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair",
+        ) => 32,
+        Some("gemv_q8_0_wide") => 64,
+        Some(
+            "gemv_q8_0_k320_staged"
+            | "gemv_q8_0_wide_k256_staged"
+            | "gemv_q8_0_wide_k512_staged"
+            | "gemv_q8_0_wide_k640_staged",
+        ) => 128,
+        Some("gemv_q8_0_k8") => 256,
+        _ => return Err("unsupported capture singleton".into()),
+    };
+    let block = serde_json::json!([threads, 1, 1]);
     let records = source["captures"]
         .as_array()
         .filter(|v| v.len() == MAXR)
@@ -534,16 +560,58 @@ fn source_bundle(
                         .any(|n| n.as_u64().is_none_or(|n| n == 0 || n > u32::MAX as u64))
             })
             || record["grid"] != records[0]["grid"]
-            || record["block"] != serde_json::json!([32, 1, 1])
+            || record["block"] != block
             || record["shared_mem"] != 0
         {
             return Err(format!("invalid actual source row {row}"));
         }
     }
-    println!("capture_source name={} source_path={:?} source_sha256={} manifest_path={:?} manifest_sha256={} model_sha256={} prompt_sha256={} retained_identity_claim=false",
-        source["name"], source_pin.path, source_pin.sha256, manifest_pin.path,
-        manifest_pin.sha256, source["model"]["sha256"], source["prompt"]["sha256"]);
-    Ok((source, source_base))
+    Ok(())
+}
+
+#[test]
+fn capture_requires_the_callers_block_on_every_row() {
+    use serde_json::json;
+    let ids: Vec<_> = (0..MAXR).collect();
+    let index = json!({"positions": ids, "tokens": ids});
+    let records: Vec<_> = ids
+        .iter()
+        .map(|row| {
+            json!({
+                "row": row, "position": row, "token": row, "occurrence": 0,
+                "grid": [1, 1, 1], "shared_mem": 0
+            })
+        })
+        .collect();
+    let mut source = json!({"singleton": {}, "captures": records});
+    for (symbol, threads) in [
+        ("gemv_q8_0_k2560_staged", 32),
+        ("gemv_q8_0_k2560_staged_pair", 32),
+        ("gemv_q8_0_k2560_staged_rows_x2", 32),
+        ("gemv_bf16_xf32_x2_q8_0_k2560_staged_pair", 32),
+        ("gemv_q8_0_wide", 64),
+        ("gemv_q8_0_k320_staged", 128),
+        ("gemv_q8_0_wide_k256_staged", 128),
+        ("gemv_q8_0_wide_k512_staged", 128),
+        ("gemv_q8_0_wide_k640_staged", 128),
+        ("gemv_q8_0_k8", 256),
+    ] {
+        source["singleton"]["symbol"] = json!(symbol);
+        for width in [32, 64, 128, 256] {
+            for record in source["captures"].as_array_mut().unwrap() {
+                record["block"] = json!([width, 1, 1]);
+            }
+            assert_eq!(
+                validate_capture_rows(&source, &index).is_ok(),
+                width == threads,
+                "{symbol} width={width}"
+            );
+            if width == threads {
+                source["captures"][MAXR - 1]["block"] = json!([width, 2, 1]);
+                assert!(validate_capture_rows(&source, &index).is_err());
+            }
+        }
+    }
 }
 
 fn same_payload(a_base: &Path, a: &CaptureFile, b_base: &Path, b: &CaptureFile) -> Result<()> {
@@ -718,6 +786,41 @@ fn captured_source(
     }
     Ok(Some((ms, bytes)))
 }
+fn q8_source(symbol: &str) -> Option<(&'static str, &'static str)> {
+    match symbol {
+        "gemv_q8_0_k320_staged"
+        | "gemv_q8_0_k2560_staged"
+        | "gemv_q8_0_k2560_staged_pair"
+        | "gemv_q8_0_k2560_staged_rows_x2"
+        | "gemv_q8_0_k8" => Some(("qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC)),
+        "gemv_q8_0_wide_k256_staged"
+        | "gemv_q8_0_wide_k512_staged"
+        | "gemv_q8_0_wide_k640_staged" => Some(("qwen4_gemv_q8_0_wide", QWEN4_GEMV_Q8_0_WIDE_SRC)),
+        "gemv_q8_0_wide" => Some(("gemv_q8_0_wide", GEMV_Q8_0_WIDE_SRC)),
+        "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair" => Some((
+            "qwen4_decode_head_fuse",
+            rdna_compute::kernels::QWEN4_DECODE_HEAD_FUSE_SRC,
+        )),
+        _ => None,
+    }
+}
+
+fn q8_caller_domain(symbol: &str, kind: Kind, k: usize) -> bool {
+    let ordinary = matches!(kind, Kind::Single);
+    let pair = matches!(kind, Kind::Single | Kind::X2) && k == 2560;
+    match symbol {
+        "gemv_q8_0_k320_staged" => ordinary && k == 320,
+        "gemv_q8_0_k2560_staged" => ordinary && k == 2560,
+        "gemv_q8_0_k2560_staged_pair" | "gemv_q8_0_k2560_staged_rows_x2" => pair,
+        "gemv_q8_0_k8" => matches!(kind, Kind::Hc(_)),
+        "gemv_q8_0_wide_k256_staged" => ordinary && k == 256,
+        "gemv_q8_0_wide_k512_staged" => ordinary && k == 512,
+        "gemv_q8_0_wide_k640_staged" => ordinary && k == 640,
+        "gemv_q8_0_wide" => ordinary && k <= 1536 && !matches!(k, 256 | 320 | 512 | 640),
+        "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair" => pair,
+        _ => false,
+    }
+}
 
 impl CaptureSpec {
     fn domain(&self) -> Result<Kind> {
@@ -774,39 +877,14 @@ impl CaptureSpec {
 
     fn caller_source(&self, kind: Kind) -> Result<&'static str> {
         let caller = &self.singleton;
-        let ordinary = matches!(kind, Kind::Single);
-        let pair = matches!(kind, Kind::Single | Kind::X2) && self.k == 2560;
-        let (module, src) = match caller.symbol.as_str() {
-            "gemv_q8_0_k320_staged" if ordinary && self.k == 320 => {
-                ("qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC)
-            }
-            "gemv_q8_0_k2560_staged" if ordinary && self.k == 2560 => {
-                ("qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC)
-            }
-            "gemv_q8_0_k2560_staged_pair" | "gemv_q8_0_k2560_staged_rows_x2" if pair => {
-                ("qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC)
-            }
-            "gemv_q8_0_k8" if matches!(kind, Kind::Hc(_)) => {
-                ("qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC)
-            }
-            "gemv_q8_0_wide_k640_staged" if ordinary && self.k == 640 => {
-                ("qwen4_gemv_q8_0_wide", QWEN4_GEMV_Q8_0_WIDE_SRC)
-            }
-            "gemv_q8_0_wide" if ordinary && self.k <= 1536 && self.k != 320 && self.k != 640 => {
-                ("gemv_q8_0_wide", GEMV_Q8_0_WIDE_SRC)
-            }
-            "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair" if pair => (
-                "qwen4_decode_head_fuse",
-                rdna_compute::kernels::QWEN4_DECODE_HEAD_FUSE_SRC,
-            ),
-            _ => {
-                return Err(format!(
-                    "{}: unsupported captured caller/domain {}",
-                    self.name, caller.symbol
-                ))
-            }
-        };
-        if caller.module != module
+        let (module, src) = q8_source(&caller.symbol).ok_or_else(|| {
+            format!(
+                "{}: unsupported captured caller/domain {}",
+                self.name, caller.symbol
+            )
+        })?;
+        if !q8_caller_domain(&caller.symbol, kind, self.k)
+            || caller.module != module
             || !valid_sha(&caller.object_sha256)
             || caller
                 .container_sha256
@@ -950,27 +1028,17 @@ impl Case {
         }
     }
 
-    fn singleton(&self) -> (&'static str, &'static str, &'static str) {
+    fn singleton(&self) -> &'static str {
         if matches!(self.kind, Kind::Hc(_)) {
-            return ("gemv_q8_0_k8", "qwen4_gemv_q8_0", QWEN4_GEMV_Q8_0_SRC);
+            return "gemv_q8_0_k8";
         }
         match self.k {
-            320 => (
-                "gemv_q8_0_k320_staged",
-                "qwen4_gemv_q8_0",
-                QWEN4_GEMV_Q8_0_SRC,
-            ),
-            640 => (
-                "gemv_q8_0_wide_k640_staged",
-                "qwen4_gemv_q8_0_wide",
-                QWEN4_GEMV_Q8_0_WIDE_SRC,
-            ),
-            2560 => (
-                "gemv_q8_0_k2560_staged",
-                "qwen4_gemv_q8_0",
-                QWEN4_GEMV_Q8_0_SRC,
-            ),
-            _ => ("gemv_q8_0_wide", "gemv_q8_0_wide", GEMV_Q8_0_WIDE_SRC),
+            256 => "gemv_q8_0_wide_k256_staged",
+            320 => "gemv_q8_0_k320_staged",
+            512 => "gemv_q8_0_wide_k512_staged",
+            640 => "gemv_q8_0_wide_k640_staged",
+            2560 => "gemv_q8_0_k2560_staged",
+            _ => "gemv_q8_0_wide",
         }
     }
 
@@ -1107,15 +1175,24 @@ impl Case {
                     .map_err(err)?;
             }
         }
-        if gpu.last_launched_kernel() != Some(caller.symbol.as_str()) {
+        let launched = gpu
+            .last_launched_kernel()
+            .ok_or("REFUSAL captured C1 launch was not recorded")?;
+        if launched != caller.symbol {
             return Err(format!(
-                "{}: actual captured C1 route differs from {}",
+                "{}: actual captured C1 route {launched} differs from {}",
                 self.name, caller.symbol
             ));
         }
-        let (module, container, object) = gpu
-            .lab_kernel_device_identity(&caller.symbol)
-            .map_err(err)?;
+        let (source_module, src) = q8_source(launched)
+            .ok_or_else(|| format!("{}: no source pin for observed {launched}", self.name))?;
+        if source_module != caller.module {
+            return Err(format!(
+                "{}: captured module {} does not match observed {} source module {source_module}",
+                self.name, caller.module, launched
+            ));
+        }
+        let (module, container, object) = gpu.lab_kernel_device_identity(launched).map_err(err)?;
         if module != caller.module
             || !object.eq_ignore_ascii_case(&caller.object_sha256)
             || caller
@@ -1128,8 +1205,8 @@ impl Case {
                 self.name
             ));
         }
-        println!("captured_c1 case={:?} row={row} symbol={} module={module} object_sha256={object} container_sha256={container}",
-            self.name, caller.symbol);
+        println!("captured_c1 case={:?} row={row} symbol={launched} module={module} source_sha256={} object_sha256={object} container_sha256={container}",
+            self.name, sha(src.as_bytes()));
         Ok(())
     }
 
@@ -1310,6 +1387,7 @@ fn run_reference(gpu: &mut Gpu, case: &Case, tally: &mut Tally) -> Result<Vec<Ve
     for o in &case.outs {
         o.reset(gpu, MAXR)?;
     }
+    let symbol = case.singleton();
     for row in 0..MAXR {
         let xr = case.x.sub_offset(row * case.k, case.k);
         for (matrix, (o, w)) in case.outs.iter().zip(&case.weights).enumerate() {
@@ -1324,14 +1402,23 @@ fn run_reference(gpu: &mut Gpu, case: &Case, tally: &mut Tally) -> Result<Vec<Ve
                     case.name
                 )
             })?;
+            let launched = gpu
+                .last_launched_kernel()
+                .ok_or("REFUSAL singleton launch was not recorded")?;
+            if launched != symbol {
+                return Err(format!(
+                    "REFUSAL {} singleton matrix={matrix} row={row}: expected {symbol}, observed {launched}",
+                    case.name
+                ));
+            }
             tally.singleton_rows += 1;
         }
     }
     case.immutable(gpu, &before, "singleton")?;
-    let (symbol, module, src) = case.singleton();
+    let (module, src) = q8_source(symbol).ok_or("REFUSAL unknown Q8 singleton source")?;
     loaded_identity(gpu, symbol, module, None)?;
     println!(
-        "singleton_source symbol={symbol} source_sha256={}",
+        "singleton_source symbol={symbol} module={module} source_sha256={}",
         sha(src.as_bytes())
     );
     case.outs

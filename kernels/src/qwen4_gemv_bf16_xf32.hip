@@ -39,7 +39,8 @@ static __device__ __forceinline__ float gemv_bf16_xf32_row(
     const unsigned short* __restrict__ w_row,
     const float*          __restrict__ x,
     int K,
-    int tid
+    int tid,
+    int unroll_span = 8 * 32 * 8
 ) {
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -55,7 +56,7 @@ static __device__ __forceinline__ float gemv_bf16_xf32_row(
         // one. Measured on gfx1151 decode shapes: +3% achieved GB/s on the
         // DRAM-bound matrices, bitwise-identical rows.
         int i = tid * 8;
-        for (; i + 8 * 32 * 8 <= K; i += 32 * 8 * 8) {
+        for (; i + unroll_span <= K; i += 32 * 8 * 8) {
             uint4 wv[8];
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
@@ -523,7 +524,13 @@ extern "C" __global__ void gemv_bf16_xf32_x4(
             }
         }
     }
-    const float sum = gemv_bf16_xf32_row(W + (size_t)row * K, x, K, threadIdx.x);
+    // At K=2048 the old bound admits only lane 0. Check the end of
+    // each lane's eighth vector, not another full wave from its start.
+    int span = 8 * 32 * 8;
+#if defined(__gfx1151__)
+    if (K == 2048) span = 7 * 32 * 8 + 8;
+#endif
+    const float sum = gemv_bf16_xf32_row(W + (size_t)row * K, x, K, threadIdx.x, span);
     if (threadIdx.x == 0) y[row] = sum;
 }
 

@@ -489,6 +489,51 @@ fn pin_artifact(
     Ok(())
 }
 
+fn validate_q8_block(form: &str, k: usize, symbol: &str, block: &serde_json::Value) -> Result<()> {
+    let threads = match (form, symbol) {
+        ("single", s) if s == q8_decode_symbol(k) => match k {
+            256 | 320 | 512 | 640 => 128,
+            2560 => 32,
+            _ => 64,
+        },
+        ("hc_k8", "gemv_q8_0_k8") => 256,
+        (
+            "x2",
+            "gemv_q8_0_k2560_staged"
+            | "gemv_q8_0_k2560_staged_pair"
+            | "gemv_q8_0_k2560_staged_rows_x2"
+            | "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair",
+        ) => 32,
+        _ => return Err(format!("unsupported Q8 {form} caller {symbol} at K={k}")),
+    };
+    if block[0] != threads || block[1] != 1 || block[2] != 1 {
+        return Err(format!(
+            "{symbol} requires block [{threads},1,1], got {block}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn q8_lane_capture_rejects_consistent_but_wrong_blocks() {
+    use serde_json::json;
+    for (form, k, symbol, expected) in [
+        ("single", 2560, "gemv_q8_0_k2560_staged", 32),
+        ("single", 288, "gemv_q8_0_wide", 64),
+        ("single", 512, "gemv_q8_0_wide_k512_staged", 128),
+        ("hc_k8", 256, "gemv_q8_0_k8", 256),
+        ("x2", 2560, "gemv_q8_0_k2560_staged_rows_x2", 32),
+    ] {
+        for width in [32, 64, 128, 256] {
+            assert_eq!(
+                validate_q8_block(form, k, symbol, &json!([width, 1, 1])).is_ok(),
+                width == expected,
+                "{symbol} width={width}"
+            );
+        }
+    }
+}
+
 fn load_capture(path: &Path, verified: &mut HashMap<PathBuf, String>) -> Result<Captured> {
     let manifest_bytes = std::fs::read(path).map_err(err)?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(err)?;
@@ -621,6 +666,16 @@ fn load_capture(path: &Path, verified: &mut HashMap<PathBuf, String>) -> Result<
             return Err("capture lacks stable singleton LDS recipe".into());
         }
     }
+    let singleton = &source["singleton"];
+    let symbol = singleton["symbol"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing actual singleton symbol")?
+        .to_string();
+    if family == "q8" {
+        // All rows have the same block, checked above.
+        validate_q8_block(&form, k, &symbol, &captures[0]["block"])?;
+    }
     let descriptors = manifest["weights"]
         .as_array()
         .filter(|a| a.len() == 4)
@@ -658,12 +713,6 @@ fn load_capture(path: &Path, verified: &mut HashMap<PathBuf, String>) -> Result<
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes(word.try_into().expect("four-byte activation")))
         .collect();
-    let singleton = &source["singleton"];
-    let symbol = singleton["symbol"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("missing actual singleton symbol")?
-        .to_string();
     let module = singleton["module"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -676,18 +725,6 @@ fn load_capture(path: &Path, verified: &mut HashMap<PathBuf, String>) -> Result<
     // Q8 = 2) instead of collapsing to a generic primitive. The ordinary
     // Q8-pair callers `gemv_q8_0_k2560_staged_pair` /
     // `gemv_q8_0_k2560_staged_rows_x2` need no extra mixed metadata.
-    if family == "q8"
-        && form == "x2"
-        && symbol != "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair"
-        && symbol != "gemv_q8_0_k2560_staged"
-        && symbol != "gemv_q8_0_k2560_staged_pair"
-        && symbol != "gemv_q8_0_k2560_staged_rows_x2"
-        && symbol != "gemv_q8_0"
-    {
-        return Err(format!(
-            "captured Q8 x2 source singleton {symbol} is not an admitted Q8-bearing caller"
-        ));
-    }
     let mixed = if family == "q8" && form == "x2" {
         let mixed_value = &source["mixed"];
         if symbol == "gemv_bf16_xf32_x2_q8_0_k2560_staged_pair" {
@@ -734,12 +771,6 @@ fn load_capture(path: &Path, verified: &mut HashMap<PathBuf, String>) -> Result<
                     "mixed caller grid M0+M1+2MQ mismatch: grid={grid0} M0={} M1={} MQ={}",
                     bf16_ms[0], bf16_ms[1], ms[0]
                 ));
-            }
-            let block = captures[0]["block"]
-                .as_array()
-                .ok_or("missing singleton launch block")?;
-            if block[0] != 32 || block[1] != 1 || block[2] != 1 {
-                return Err("mixed caller block must be [32,1,1]".into());
             }
             println!("real-capture mixed_caller module={module} symbol={symbol} object_sha256={sha} container_sha256={container_sha} bf16_ms={bf16_ms:?} bf16_weight_sha256=[{},{}] component_offset_bf16=0 component_offset_q8=2 grid=[{grid0},1,1] block=[32,1,1]",
                 weight_shas[0].as_str().unwrap_or("?"), weight_shas[1].as_str().unwrap_or("?"));
@@ -1181,6 +1212,8 @@ impl Q8Kind {
 /// The symbol `Gpu::gemv_q8_0` launches on gfx1151 at `k`.
 fn q8_decode_symbol(k: usize) -> &'static str {
     match k {
+        256 => "gemv_q8_0_wide_k256_staged",
+        512 => "gemv_q8_0_wide_k512_staged",
         320 => "gemv_q8_0_k320_staged",
         640 => "gemv_q8_0_wide_k640_staged",
         2560 => "gemv_q8_0_k2560_staged",
@@ -1332,6 +1365,12 @@ fn q8_x2_case_inputs(
                         K,
                     )
                     .map_err(err)?;
+                    if gpu.last_launched_kernel() != Some(q8_decode_symbol(K)) {
+                        return Err(format!(
+                            "Q8 x2 row {c} matrix {i}: unexpected singleton route {:?}",
+                            gpu.last_launched_kernel()
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -1473,10 +1512,7 @@ fn q8_x2_mixed_case_inputs(
     })
 }
 
-/// Captured Q8-pair caller: the reference launches the actual pair arithmetic
-/// (`gemv_q8_0_k2560_staged_pair` one-launch pair, or the per-matrix
-/// `gemv_q8_0` fallback for other admitted Q8-bearing symbols), never a
-/// metadata-only check. `caller` is the preserved source singleton symbol.
+/// Replay the captured pair as one dispatch, including rows-x2 at R=1.
 fn q8_x2_pair_case_inputs(
     gpu: &mut Gpu,
     ms: [usize; 2],
@@ -1514,7 +1550,7 @@ fn q8_x2_pair_case_inputs(
     let ref_symbol: &'static str = if pair_launch {
         "gemv_q8_0_k2560_staged_pair"
     } else {
-        "gemv_q8_0_k2560_staged"
+        "gemv_q8_0_k2560_staged_rows_x2"
     };
     Ok(Case {
         name: format!("q8 k2560 pair x2 caller={caller} ms={ms:?}"),
@@ -1541,19 +1577,17 @@ fn q8_x2_pair_case_inputs(
                 )
                 .map_err(err)?;
             } else {
-                for i in 0..2 {
-                    if ms[i] > 0 {
-                        let (m, yv) = (ms[i], &ys1[i]);
-                        gpu.gemv_q8_0(
-                            &ws1[i],
-                            &x1.sub_offset(c * K, K),
-                            &yv.sub_offset(c * m, m),
-                            m,
-                            K,
-                        )
-                        .map_err(err)?;
-                    }
-                }
+                gpu.gemv_q8_0_k2560_staged_rows_x2(
+                    &ws1[0],
+                    &ys1[0].sub_offset(c * ms[0], ms[0]),
+                    ms[0],
+                    &ws1[1],
+                    &ys1[1].sub_offset(c * ms[1], ms[1]),
+                    ms[1],
+                    &x1.sub_offset(c * K, K),
+                    1,
+                )
+                .map_err(err)?;
             }
             Ok(())
         }),
@@ -1646,6 +1680,20 @@ fn verify(
         let symbol = gpu
             .last_launched_kernel()
             .ok_or("singleton route not recorded")?;
+        if let Some(want) = case.ref_symbol {
+            if symbol != want {
+                return Err(format!(
+                    "{}: the 1-row reference launched {symbol}, not the decode object {want}",
+                    case.name
+                ));
+            }
+        }
+        if c > 0 && symbol != ref_symbol {
+            return Err(format!(
+                "{}: singleton row {c} changed route to {symbol}",
+                case.name
+            ));
+        }
         let (module, container_sha, sha) = gpu.lab_kernel_device_identity(symbol).map_err(err)?;
         if let Some((want_symbol, want_module, want_sha, want_container)) = &case.source_identity {
             if symbol != want_symbol
@@ -1671,19 +1719,6 @@ fn verify(
                 "{}: actual singleton {module}/{symbol} object_sha256={sha} container_sha256={container_sha}",
                 case.name
             );
-        } else if symbol != ref_symbol {
-            return Err(format!(
-                "{}: singleton row {c} changed route to {symbol}",
-                case.name
-            ));
-        }
-    }
-    if let Some(want) = case.ref_symbol {
-        if ref_symbol != want {
-            return Err(format!(
-                "{}: the 1-row reference launched {ref_symbol}, not the decode object {want}",
-                case.name
-            ));
         }
     }
     let reference = case.download(gpu)?;
@@ -1948,11 +1983,13 @@ fn verify_cases(gpu: &mut Gpu, mut seed: u64) -> Result<Vec<Case>> {
     for ms in [[2560, 2560], [7, 9], [17, 1], [8, 9], [7, 0], [0, 3]] {
         cases.push(q8_x2_case(gpu, ms, &mut next_rng())?);
     }
-    // Q8 four-chain small K: K = 640 (shared-expert down) and block tails.
-    for m in [2560, 17, 1, 9] {
-        cases.push(q8_case(gpu, Q8Kind::Wide, m, 640, &mut next_rng())?);
+    // Q8 staged K = 256/512/640 and generic K = 288; K = 320 remains special.
+    for k in [256, 512, 640] {
+        for m in [2560, 17, 1, 9] {
+            cases.push(q8_case(gpu, Q8Kind::Wide, m, k, &mut next_rng())?);
+        }
     }
-    for k in [96, 160, 192, 224, 352, 480, 1248, 1344] {
+    for k in [96, 160, 192, 224, 288, 352, 480, 1248, 1344] {
         for m in [13, 9] {
             cases.push(q8_case(gpu, Q8Kind::Wide, m, k, &mut next_rng())?);
         }
