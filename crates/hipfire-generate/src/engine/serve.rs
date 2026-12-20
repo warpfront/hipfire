@@ -1672,7 +1672,7 @@ fn commit_terminal(
 
 /// A driver failure's terminals: an error for every request the driver held
 /// (`held`) or queued, then the scheduler drops them all.
-fn fail_terminals(
+pub fn fail_terminals(
     route: GenerationRoute,
     sched: &mut ContinuousBatchScheduler,
     stdout: &mut dyn Write,
