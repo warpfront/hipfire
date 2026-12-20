@@ -56,6 +56,10 @@ COLD = "Write one sentence about the sea."
 CHAT_SYSTEM = "You are a concise assistant. Reference notes, not to be quoted:\n" + "".join(
     f"Note {i}: the {w} sensor on rack {i % 7} reported {i * 13 % 97} units. "
     for i, w in enumerate(["thermal", "power", "fan", "humidity"] * 6))
+# Every daemon env pins the chat date (arm_env). The render adds it to a leading system message, and a template
+# that reads it (MiniMax-M2 `Current date:`) otherwise gets a new prompt each UTC day (HIPF-1556). 2026-12-19 is
+# the date of the r6 MiniMax receipts (HIPF-1540) and of the HIPF-1556 pinned runs, so their ids stay comparable.
+CHAT_DATE = "2026-12-19"
 
 
 def chat_start(route, conv):
@@ -241,9 +245,11 @@ def greedy(prompt, max_tokens, **kw):
     return {"prompt": prompt, "temperature": 0.0, "max_tokens": max_tokens, **kw}
 
 
-def arm_env(route, arm):
-    # committed token-id events make G-tok exact on ids, not only on decoded text
-    return {**os.environ, "HIPFIRE_EMIT_TOKEN_IDS": "1", **route.get("env", {}), "HIPFIRE_ENGINE_LOOP": arm}
+def arm_env(route, arm, token_ids=True):
+    # committed token-id events make G-tok exact on ids, not only on decoded text (the perf arm emits none);
+    # the date pin replaces a caller value, and a route `env` replaces the pin
+    ids = {"HIPFIRE_EMIT_TOKEN_IDS": "1"} if token_ids else {}
+    return {**os.environ, **ids, "HIPFIRE_CHAT_CURRENT_DATE": CHAT_DATE, **route.get("env", {}), "HIPFIRE_ENGINE_LOOP": arm}
 
 
 def run_arm(args, route, arm, out, eos_n=None):
@@ -1237,6 +1243,7 @@ def self_test():
     assert not ok(arm(), perf={"median": {"g_perf": False}})
     assert ok(arm(), perf={"median": {"g_perf": True}})
     assert ok(arm(), perf={"median": {"g_perf": "intended"}})
+    chat_date_self_test()
     run_perf_self_test()
     assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
     part = arm(iso="ax")
@@ -1252,6 +1259,16 @@ def self_test():
     print("self-test ok")
 
 
+def chat_date_self_test():
+    """Each daemon env pins the chat date over a caller value, and a route `env` replaces the pin (HIPF-1557).
+    run_perf_self_test and conc_phases_self_test check the env that reaches the perf daemons and the bench."""
+    from unittest import mock
+    date = lambda route, arm, ids=True: arm_env(route, arm, ids)["HIPFIRE_CHAT_CURRENT_DATE"]
+    with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):
+        assert {date({}, arm, ids) for arm in ARMS for ids in (True, False)} == {CHAT_DATE}
+        assert {date({"env": {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}}, arm) for arm in ARMS} == {"2026-12-21"}
+
+
 def run_perf_self_test():
     """Exercise the G-perf decision through run_perf with fake daemon data. Rep N of both arms gets the
     same prompt, so the gate pairs the reps: the median of the per-rep engine/legacy ratios must be at
@@ -1260,6 +1277,7 @@ def run_perf_self_test():
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
+            assert env.get("HIPFIRE_CHAT_CURRENT_DATE") == CHAT_DATE, "the perf daemon env has no chat date pin"
             self.arm = env["HIPFIRE_ENGINE_LOOP"]
             self.p = argparse.Namespace(pid=0, returncode=0)
             self.unload_problem = None
@@ -2455,14 +2473,16 @@ def run_timed(cmd, env, stdout, stderr, period=1.0):
 
 
 def conc_phases_self_test():
-    """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only."""
+    """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only. The env
+    of each bench pins the chat date (HIPF-1557)."""
     global foreign_build_running, wait_gpu_released
     saved = foreign_build_running, wait_gpu_released
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         fake = tmp / "hipfire"
         fake.write_text('#!/bin/sh\nk=""; while [ $# -gt 0 ]; do [ "$1" = --concurrency ] && k=$2; shift; done\n'
-                        f'[ "$k" = 2 ] && touch {tmp}/busy\nsleep 2.5; rm -f {tmp}/busy; exit 1\n')
+                        f'echo "$HIPFIRE_CHAT_CURRENT_DATE" >> {tmp}/date; [ "$k" = 2 ] && touch {tmp}/busy\n'
+                        f'sleep 2.5; rm -f {tmp}/busy; exit 1\n')
         fake.chmod(0o755)
         foreign_build_running, wait_gpu_released = (lambda: (tmp / "busy").exists()), (lambda *a, **k: None)
         try:
@@ -2472,8 +2492,10 @@ def conc_phases_self_test():
             arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
         finally:
             foreign_build_running, wait_gpu_released = saved
+        dates = (tmp / "date").read_text().split()
     phases = arms["engine-batch"]["phases"]
     assert phases["k1"]["foreign_build_s"] == 0.0 and 2.0 <= phases["k2"]["foreign_build_s"] <= 3.0, phases
+    assert dates == [CHAT_DATE] * 2, dates  # one bench per k (chat_system)
 
 
 def host_state(own_pid=None):
@@ -2566,7 +2588,7 @@ def run_perf(args, route, out):
     median of the per-rep deltas, not the delta of the arm medians."""
     rows = {arm: [] for arm in ARMS}
     for arm in ARMS:
-        env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
+        env = arm_env(route, arm, token_ids=False)
         d = Daemon(args.daemon, env, f"{out}/{route['name']}.perf.{arm}", args.timeout)
         try:
             cache_capable = bool(d.load(route["model"], route.get("load", {})).get("cache_capable"))
