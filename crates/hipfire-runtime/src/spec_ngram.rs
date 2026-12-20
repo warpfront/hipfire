@@ -175,6 +175,11 @@ impl NgramLane {
     fn unpark_state(&mut self, to: &mut NgramDrafter) {
         std::mem::swap(&mut self.drafter, to);
     }
+
+    fn commit_state(&mut self, committed: &[u32]) {
+        self.drafter.observe(&self.history, committed);
+        self.history.extend_from_slice(committed);
+    }
 }
 
 fn chain(spec: &mut dyn Speculator) -> Option<&mut ChainSpeculator<NgramDrafter>> {
@@ -268,8 +273,7 @@ impl LaneDrafter for NgramLane {
         _block_len: usize,
         _hidden: Option<&GpuTensor>,
     ) -> Result<(), String> {
-        self.drafter.observe(&self.history, committed);
-        self.history.extend_from_slice(committed);
+        self.commit_state(committed);
         Ok(())
     }
 }
@@ -679,6 +683,10 @@ mod tests {
         lane.park_state(&mut singleton.drafter, &emitted);
         let proposal = lane.drafter.propose(&lane.history, 8, 3);
         assert_eq!(proposal, [99]);
+        // A committed window extends the history: the next draft continues
+        // after `.. 99, 4, 5`, not after the parked `.. 8` (which drafts 99).
+        lane.commit_state(&[99, 4, 5]);
+        assert_eq!(lane.drafter.propose(&lane.history, 5, 3), [6]);
 
         let mut restored = NgramDrafter::new(9, 2);
         lane.unpark_state(&mut restored);

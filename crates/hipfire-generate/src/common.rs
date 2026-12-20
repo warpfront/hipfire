@@ -2334,6 +2334,22 @@ pub fn emit_ds4_malformed_terminal(stdout: &mut impl std::io::Write, id: &str, d
     let _ = stdout.flush();
 }
 
+/// The OpenAI logprobs a request asks for: `Some(k)` candidates per token
+/// when `logprobs` is true and `top_logprobs` is 1 or more. The gateway has
+/// already validated the range (0..=20, requires logprobs=true) and rejects
+/// rather than clamps. The singleton and the engine route both use this rule.
+pub fn logprobs_top_k(msg: &serde_json::Value) -> Option<usize> {
+    msg.get("logprobs")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        .then(|| {
+            msg.get("top_logprobs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize
+        })
+        .filter(|k| *k > 0)
+}
+
 /// Build the `logprob` / `top_logprobs` fields for one token event.
 ///
 /// Returns `None` when logprobs were not requested, so a caller can attach
