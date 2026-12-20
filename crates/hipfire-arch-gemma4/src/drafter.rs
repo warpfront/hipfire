@@ -1172,7 +1172,8 @@ fn upload_i32(
 
 /// The last key that a lane round row attends: its query row when the
 /// lane's cache holds it, else the row before. Refuses a row outside the
-/// arenas of `lanes` lanes of `capacity` rows, as `forward_rows` does.
+/// arenas of `lanes` lanes of `capacity` rows, as `forward_rows` does for
+/// mapped lane rows.
 fn lane_row_through(
     lane: usize,
     position: usize,
@@ -1210,11 +1211,11 @@ pub fn begin_lane_round(
         ));
     }
     let capacity = slots.lane_capacity;
-    let lanes = slots
-        .arenas
-        .first()
-        .and_then(|a| a.max_seq.checked_div(capacity))
-        .unwrap_or(0);
+    // The sliding arena sets the lane count, as in `lane_draft_step`.
+    let [kv_sliding, _] = slots.arenas.as_slice() else {
+        return Err("gemma4-drafter: lane rounds need the sliding and full arenas".into());
+    };
+    let lanes = kv_sliding.max_seq.checked_div(capacity).unwrap_or(0);
     let through = rows
         .iter()
         .map(|r| lane_row_through(r.lane, r.position, r.row_cached, lanes, capacity))
@@ -1554,8 +1555,10 @@ mod tests {
     #[test]
     fn a_lane_row_outside_the_arenas_is_refused() {
         assert_eq!(lane_row_through(3, 15, true, 4, 16), Ok(15));
-        for (lane, position) in [(4, 9), (3, 16)] {
-            let err = lane_row_through(lane, position, true, 4, 16).unwrap_err();
+        for (lane, position, row_cached) in
+            [(4, 9, true), (3, 16, true), (4, 9, false), (3, 16, false)]
+        {
+            let err = lane_row_through(lane, position, row_cached, 4, 16).unwrap_err();
             assert!(err.contains("outside 4 lanes of 16 rows"), "{err}");
         }
     }

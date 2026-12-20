@@ -786,11 +786,15 @@ mod tests {
         let core = Arc::new(0u8);
         let lanes = [(core.clone(), 1), (core.clone(), 3), (core, 0)];
         assert_eq!(plan(&lanes), Ok((3, vec![2, 4, 1])));
+        let none: &[(Arc<u8>, usize)] = &[];
+        let blocks = plan_lane_round(none, |l| (&l.0, l.1), |_| unreachable!("no round"));
+        assert_eq!(blocks, Ok(Vec::new()));
     }
 
     #[test]
     fn a_lane_round_refuses_lanes_of_different_drafters() {
-        let lanes = [(Arc::new(0u8), 2), (Arc::new(0u8), 2)];
+        let core = Arc::new(0u8);
+        let lanes = [(core.clone(), 2), (core, 2), (Arc::new(0u8), 2)];
         let err = plan(&lanes).unwrap_err();
         assert!(err.contains("different drafters"), "{err}");
     }
