@@ -40,6 +40,7 @@ impl ArchModel for Lfm2MoeBundle {
             session.forget_live();
         }
         self.engine.spec_prompt.clear();
+        self.engine.resident_turn_start = 0;
         Ok(())
     }
 
@@ -78,15 +79,14 @@ impl ArchModel for Lfm2MoeBundle {
     }
 
     fn session_commit_live(&mut self, consumed: &[u32]) {
-        if consumed.is_empty() {
-            if let Some(session) = self.engine.session.as_mut() {
-                session.forget_live();
-            }
-            self.engine.spec_prompt.clear();
-            return;
+        if let Some(mut session) = self.engine.session.take() {
+            session.commit_live(self, consumed);
+            self.engine.session = Some(session);
         }
-        let _ = self.with_session(|session, bundle| session.commit_live(bundle, consumed));
         self.engine.spec_prompt.clear();
+        if consumed.is_empty() {
+            self.engine.resident_turn_start = 0;
+        }
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {

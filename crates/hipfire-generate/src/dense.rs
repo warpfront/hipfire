@@ -6485,6 +6485,13 @@ pub fn generate_lfm2moe(
             tool_span_tokens.push(next_tok);
             tool_body_tokens.clear();
             m.conversation_tokens.push(next_tok);
+            crate::common::emit_committed_event(
+                stdout,
+                id,
+                next_tok,
+                generated_count,
+                t0.elapsed().as_millis() as u64,
+            );
             generated_count += 1;
             if check_abort(id) {
                 let ep = production_fail_closed_rollback(m, gpu, None, None);
@@ -6526,6 +6533,13 @@ pub fn generate_lfm2moe(
                 tool_body_tokens.push(next_tok);
             }
             m.conversation_tokens.push(next_tok);
+            crate::common::emit_committed_event(
+                stdout,
+                id,
+                next_tok,
+                generated_count,
+                t0.elapsed().as_millis() as u64,
+            );
             generated_count += 1;
             if check_abort(id) {
                 let ep = production_fail_closed_rollback(m, gpu, None, None);
@@ -6571,6 +6585,13 @@ pub fn generate_lfm2moe(
             break;
         }
         m.conversation_tokens.push(next_tok);
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         generated_count += 1;
 
         // Check abort before the next GPU decode_step to avoid launching

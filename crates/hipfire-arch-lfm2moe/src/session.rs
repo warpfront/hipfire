@@ -23,7 +23,7 @@ use hipfire_runtime::session_cache::{
 use rdna_compute::Gpu;
 
 /// Rows between periodic stride snapshots of a long prompt.
-pub const SESSION_STRIDE: usize = 512;
+pub const SESSION_STRIDE: usize = 256;
 
 fn meta_position(meta: &[u8]) -> Result<usize, String> {
     let bytes: [u8; 8] = meta
@@ -111,7 +111,7 @@ impl SessionState for Lfm2MoeBundle {
     }
 
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
-        stride_boundaries(SESSION_STRIDE, prompt, Some(self.eos_tok), after, up_to)
+        stride_boundaries(SESSION_STRIDE, prompt, None, after, up_to)
     }
 
     fn snapshot_parts(

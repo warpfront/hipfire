@@ -164,6 +164,7 @@ impl SpecTarget for Lfm2MoeBundle {
             return Ok(false);
         };
         result?;
+        self.save_resident_turn_mark(gpu, reused)?;
         self.engine.spec_prompt.clear();
         self.engine.spec_prompt.extend_from_slice(prompt);
         Ok(true)
@@ -182,6 +183,7 @@ impl SpecTarget for Lfm2MoeBundle {
             session.forget_live();
         }
         self.engine.spec_prompt.clear();
+        self.engine.resident_turn_start = 0;
         Ok(())
     }
 
@@ -230,9 +232,11 @@ impl SpecTarget for Lfm2MoeBundle {
                 let _ = self.state.reset(gpu);
                 self.state.kv.compact_offset = 0;
                 if let Some(session) = self.engine.session.as_mut() {
+                    session.commit();
                     session.forget_live();
                 }
                 self.engine.spec_prompt.clear();
+                self.engine.resident_turn_start = 0;
                 return Ok(SpecAdvance::Aborted);
             }
             let pos = (start_pos + i) as u32;

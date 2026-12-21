@@ -510,6 +510,12 @@ pub(crate) struct Lfm2Lanes {
     live_slabs: Vec<GpuTensor>,
     /// Per-lane pre-verify snapshot slabs (same geometry as `live_slabs`).
     snap_slabs: Vec<GpuTensor>,
+    /// Per-lane turn-start conv rewind slabs (same geometry as `live_slabs`).
+    mark_slabs: Vec<GpuTensor>,
+    /// Per-lane turn-start rewind position (`0` when the lane has no mark).
+    mark_pos: Vec<usize>,
+    /// Resident turn-start conv slab captured in `save_resident_turn_mark`.
+    resident_mark_slab: GpuTensor,
     /// Per-lane channel-major shadow conv buffers (`[hidden, K - 1]` per conv
     /// layer) for zero-copy swap with `state.conv_states` during `step_one`
     /// and singleton `swap_window_lane`.
@@ -530,6 +536,10 @@ impl Lfm2Lanes {
         for t in self.snap_slabs {
             let _ = gpu.free_tensor(t);
         }
+        for t in self.mark_slabs {
+            let _ = gpu.free_tensor(t);
+        }
+        let _ = gpu.free_tensor(self.resident_mark_slab);
         for lane_cm in self.conv_cm {
             for t in lane_cm {
                 let _ = gpu.free_tensor(t);
@@ -546,6 +556,8 @@ pub struct Lfm2EngineState {
     /// Active prompt tokens stashed during `SpecTarget::session_begin` so
     /// `spec_advance` can capture snapshots at planned boundaries.
     pub(crate) spec_prompt: Vec<u32>,
+    /// Reused prefix length of the current resident turn (`0` for a cold turn).
+    pub(crate) resident_turn_start: usize,
     lanes: Option<Lfm2Lanes>,
     lane_store: Option<LaneStore>,
 }
@@ -556,6 +568,7 @@ impl Lfm2EngineState {
             mesh_state: lfm2_state_manifest(cfg),
             session: None,
             spec_prompt: Vec::new(),
+            resident_turn_start: 0,
             lanes: None,
             lane_store: None,
         }
@@ -1212,7 +1225,9 @@ impl LaneStateFamily for Lfm2MoeBundle {
 
         let mut live_slabs = Vec::with_capacity(n);
         let mut snap_slabs = Vec::with_capacity(n);
+        let mut mark_slabs = Vec::with_capacity(n);
         let mut conv_cm: Vec<Vec<GpuTensor>> = Vec::with_capacity(n);
+        let mut resident_mark_slab: Option<GpuTensor> = None;
 
         let alloc_result = (|| -> Result<Lfm2LaneScratch> {
             for lane in 0..n {
@@ -1224,6 +1239,10 @@ impl LaneStateFamily for Lfm2MoeBundle {
                     gpu.zeros(&[slab_elems], DType::F32)
                         .map_err(|e| format!("lfm2 lane {lane} snap conv slab: {e:?}"))?,
                 );
+                mark_slabs.push(
+                    gpu.zeros(&[slab_elems], DType::F32)
+                        .map_err(|e| format!("lfm2 lane {lane} mark conv slab: {e:?}"))?,
+                );
                 let mut cm = Vec::with_capacity(n_conv);
                 for ci in 0..n_conv {
                     cm.push(
@@ -1233,6 +1252,10 @@ impl LaneStateFamily for Lfm2MoeBundle {
                 }
                 conv_cm.push(cm);
             }
+            resident_mark_slab = Some(
+                gpu.zeros(&[slab_elems], DType::F32)
+                    .map_err(|e| format!("lfm2 resident mark conv slab: {e:?}"))?,
+            );
             Lfm2LaneScratch::new(gpu, &self.config, MAX_LANE_EPOCH_ROWS)
         })();
 
@@ -1243,6 +1266,12 @@ impl LaneStateFamily for Lfm2MoeBundle {
                     let _ = gpu.free_tensor(t);
                 }
                 for t in snap_slabs {
+                    let _ = gpu.free_tensor(t);
+                }
+                for t in mark_slabs {
+                    let _ = gpu.free_tensor(t);
+                }
+                if let Some(t) = resident_mark_slab {
                     let _ = gpu.free_tensor(t);
                 }
                 for lane_cm in conv_cm {
@@ -1258,6 +1287,9 @@ impl LaneStateFamily for Lfm2MoeBundle {
             kv_lanes,
             live_slabs,
             snap_slabs,
+            mark_slabs,
+            mark_pos: vec![0; n],
+            resident_mark_slab: resident_mark_slab.expect("allocated resident mark slab"),
             conv_cm,
             conv_hist_bytes,
             scratch,
@@ -1291,10 +1323,11 @@ impl LaneStateFamily for Lfm2MoeBundle {
         _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
+        let mark = self.engine.resident_turn_start;
         let staged = self
             .engine
             .lanes
-            .as_ref()
+            .as_mut()
             .ok_or("no LFM2 engine lanes staged")?;
         if lane >= staged.kv_lanes.len() {
             return Err(LaneTransferError::Refused(format!(
@@ -1310,7 +1343,16 @@ impl LaneStateFamily for Lfm2MoeBundle {
                 self.config.hidden_size,
                 self.config.conv_kernel_size - 1,
             )?;
+            if mark > 0 {
+                gpu.memcpy_dtod_auto(
+                    &staged.mark_slabs[lane].buf,
+                    &staged.resident_mark_slab.buf,
+                    staged.resident_mark_slab.buf.size(),
+                )
+                .map_err(|e| format!("lfm2 lane {lane} mark conv copy: {e:?}"))?;
+            }
         }
+        staged.mark_pos[lane] = mark;
         if let Some(session) = self.engine.session.as_mut() {
             session.publish_captures();
             session.forget_live();
@@ -1319,11 +1361,16 @@ impl LaneStateFamily for Lfm2MoeBundle {
             .reset(gpu)
             .map_err(LaneTransferError::Transferred)?;
         self.state.kv.compact_offset = 0;
+        self.engine.resident_turn_start = 0;
         Ok(())
     }
 
     fn keeps_records(&self) -> bool {
         true
+    }
+
+    fn turn_start(&self) -> usize {
+        self.engine.resident_turn_start
     }
 
     fn transfer_to_resident(
@@ -1340,25 +1387,33 @@ impl LaneStateFamily for Lfm2MoeBundle {
             .as_ref()
             .ok_or("no LFM2 engine lanes staged")?;
         let lane_pos = store.position(lane);
-        if tokens.len() < lane_pos {
-            // Conv state cannot rewind without a snapshot; refuse partial record adoption.
-            return Err(LaneTransferError::Refused(format!(
-                "lfm2 lane {lane} at {lane_pos} cannot rewind to {} tokens",
-                tokens.len()
-            )));
-        }
-        let keep = lane_pos;
         let staged = self
             .engine
             .lanes
             .as_ref()
             .ok_or("no LFM2 engine lanes staged")?;
+        let mark_pos = staged.mark_pos[lane];
+        let (keep, use_mark) = if tokens.len() >= lane_pos {
+            (lane_pos, false)
+        } else if mark_pos > 0 && tokens.len() == mark_pos && mark_pos <= lane_pos {
+            (mark_pos, true)
+        } else {
+            return Err(LaneTransferError::Refused(format!(
+                "lfm2 lane {lane} at {lane_pos} (mark {mark_pos}) cannot rewind to {} tokens",
+                tokens.len()
+            )));
+        };
         copy_kv_rows(gpu, &self.state.kv, &staged.kv_lanes[lane], keep)
             .map_err(LaneTransferError::Transferred)?;
         if self.config.num_conv_layers() > 0 {
+            let slab = if use_mark {
+                &staged.mark_slabs[lane]
+            } else {
+                &staged.live_slabs[lane]
+            };
             transpose_slab_to_cm(
                 gpu,
-                &staged.live_slabs[lane],
+                slab,
                 &self.state.conv_states,
                 self.config.hidden_size,
                 self.config.conv_kernel_size - 1,
@@ -1573,7 +1628,20 @@ impl LaneStateFamily for Lfm2MoeBundle {
                 ));
             }
         }
-        // Zero each lane's tap-major conv slab for a cold start.
+        // Zero each lane's tap-major conv slab and clear any prior rewind mark for a cold start.
+        let staged = self
+            .engine
+            .lanes
+            .as_mut()
+            .ok_or_else(|| LaneTransferError::Refused("no LFM2 engine lanes staged".into()))?;
+        for &(slot, _) in lanes {
+            staged.mark_pos[slot] = 0;
+        }
+        let staged = self
+            .engine
+            .lanes
+            .as_ref()
+            .ok_or_else(|| LaneTransferError::Refused("no LFM2 engine lanes staged".into()))?;
         if self.config.num_conv_layers() > 0 {
             for &(slot, _) in lanes {
                 let slab = &staged.live_slabs[slot];
@@ -1713,6 +1781,26 @@ impl LaneStateFamily for Lfm2MoeBundle {
     }
 }
 
+impl Lfm2MoeBundle {
+    /// Save the resident turn-start position and conv state so a lane that later
+    /// parks this turn can rewind to `reused` on client cancel.
+    pub(crate) fn save_resident_turn_mark(&mut self, gpu: &mut Gpu, reused: usize) -> Result<()> {
+        self.engine.resident_turn_start = reused;
+        if reused > 0 && self.config.num_conv_layers() > 0 {
+            if let Some(staged) = self.engine.lanes.as_ref() {
+                transpose_cm_to_slab(
+                    gpu,
+                    &self.state.conv_states,
+                    &staged.resident_mark_slab,
+                    self.config.hidden_size,
+                    self.config.conv_kernel_size - 1,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MeshFamily for Lfm2MoeBundle {
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
         lfm2_step_graph(&self.config, head, top1)
@@ -1754,16 +1842,18 @@ impl MeshFamily for Lfm2MoeBundle {
         match self.with_session(|session, bundle| {
             session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
         }) {
-            Some(result) => result.map(drop),
+            Some(result) => result.map(drop)?,
             None if reused == 0 => {
                 self.state.reset(gpu)?;
                 self.state.kv.compact_offset = 0;
-                Ok(())
             }
-            None => Err(format!(
-                "lfm2 session cache is not attached; cannot reuse {reused} tokens"
-            )),
+            None => {
+                return Err(format!(
+                    "lfm2 session cache is not attached; cannot reuse {reused} tokens"
+                ));
+            }
         }
+        self.save_resident_turn_mark(gpu, reused)
     }
 
     fn next_prompt_rows(
