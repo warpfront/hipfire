@@ -6650,6 +6650,12 @@ pub fn generate_lfm2moe(
 
     let decode_ms = decode_t0.elapsed().as_millis().max(1);
     let total_ms = t0.elapsed().as_millis().max(1);
+    let prefill_tokens = prompt_ids.len();
+    let prefill_tok_s = if prefill_ms > 0 {
+        (prefill_tokens as f64 * 1000.0) / prefill_ms as f64
+    } else {
+        0.0
+    };
     let tok_s = if generated_count > 0 {
         (generated_count as f64 * 1000.0) / decode_ms as f64
     } else {
@@ -6671,9 +6677,14 @@ pub fn generate_lfm2moe(
         "id": id,
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
+        "prefill_tokens": prefill_tokens,
         "prefill_ms": prefill_ms,
+        "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
+        "decode_tok_s": (tok_s * 10.0).round() / 10.0,
         "decode_ms": decode_ms as f64,
+        "ttft_ms": prefill_ms as f64,
         "total_ms": total_ms,
+        "cached_tokens": 0,
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
