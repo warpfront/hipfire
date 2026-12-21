@@ -241,16 +241,13 @@ impl Lfm2Stream {
         }
     }
 
+    /// EOS is terminal and is never committed, counted or forwarded.
     pub fn emit(
         &mut self,
         eos: &[u32],
         host: &mut Host<'_>,
         token: u32,
     ) -> Result<(Verdict, Vec<u32>), String> {
-        // Push before checking EOS so `host.conversation` matches the KV/conv
-        // state produced by the engine decode epoch (enabling live reuse).
-        host.conversation.push(token);
-        *host.seq_pos += 1;
         if eos.contains(&token) {
             return Ok((Verdict::Eos, Vec::new()));
         }
@@ -260,6 +257,8 @@ impl Lfm2Stream {
         ) {
             return Ok((Verdict::Eos, Vec::new()));
         }
+        host.conversation.push(token);
+        *host.seq_pos += 1;
         crate::common::emit_committed_event(
             host.out,
             host.id,
@@ -532,11 +531,11 @@ mod tests {
             t0: Instant::now(),
         };
 
-        // EOS id stops and still records token in conversation for live state alignment.
+        // EOS id stops uncommitted so the engine skips an extra EOS decode forward.
         let mut s = Lfm2Stream::new(false, &[], Some(12), Some(13));
         s.commit_prompt(&mut host);
         assert_eq!(s.emit(&eos, &mut host, 10).unwrap().0, Verdict::Eos);
-        assert_eq!(*host.seq_pos, 2);
+        assert_eq!(*host.seq_pos, 1);
 
         // Non-special string backstop (`</s>`, id 5 not in `eos`).
         assert_eq!(s.emit(&eos, &mut host, 5).unwrap().0, Verdict::Eos);
