@@ -7911,10 +7911,232 @@ pub fn execute_gated_short_conv(
     ))
 }
 
+/// Multi-row, lane-addressed double-gated causal short convolution over slab
+/// conv histories (`[K - 1, channels]` at `hist_offset` in each lane's slab).
+///
+/// Deinterleaves `bcx [rows, 3 * channels]` into `b_buf`, `c_buf`, `x_buf`,
+/// computes `bx_buf = b_buf * x_buf` (which is also the verify tape plane when
+/// `bx_buf` points to the layer's tape), runs `causal_conv_depthwise_rows_lanes_f32`
+/// across `lanes`, and computes `output = c_buf * conv_out`.
+#[cfg(feature = "deltanet")]
+pub struct GatedShortConvLanesOp<'a> {
+    pub bcx: &'a GpuTensor,
+    pub weight: &'a GpuTensor,
+    pub output: &'a GpuTensor,
+    pub b_buf: &'a GpuTensor,
+    pub c_buf: &'a GpuTensor,
+    pub x_buf: &'a GpuTensor,
+    pub bx_buf: &'a GpuTensor,
+    pub conv_out: &'a GpuTensor,
+    pub lanes: &'a [rdna_compute::recurrent_lanes::RecLane<'a>],
+    pub hist_offset: usize,
+    pub rows: usize,
+    pub channels: usize,
+    pub kernel_size: usize,
+}
+
+#[cfg(feature = "deltanet")]
+impl GatedShortConvLanesOp<'_> {
+    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
+        if self.rows == 0 || self.channels == 0 || self.lanes.is_empty() {
+            return Err(DispatchError::Hip(
+                "gated short conv lanes has empty geometry".into(),
+            ));
+        }
+        if !(2..=GATED_SHORT_CONV_MAX_KERNEL).contains(&self.kernel_size) {
+            return Err(DispatchError::Hip(format!(
+                "gated short conv lanes kernel size {} outside 2..={GATED_SHORT_CONV_MAX_KERNEL}",
+                self.kernel_size
+            )));
+        }
+        let plane = checked_mul(self.rows, self.channels, "gated short conv lanes plane")?;
+        require_tensor(
+            self.bcx,
+            checked_mul(plane, 3, "gated short conv lanes bcx")?,
+            DType::F32,
+            "gated short conv lanes bcx",
+        )?;
+        require_tensor(
+            self.weight,
+            checked_mul(
+                self.channels,
+                self.kernel_size,
+                "gated short conv lanes weight",
+            )?,
+            DType::F32,
+            "gated short conv lanes weight",
+        )?;
+        require_tensor(
+            self.output,
+            plane,
+            DType::F32,
+            "gated short conv lanes output",
+        )?;
+        require_tensor(
+            self.b_buf,
+            plane,
+            DType::F32,
+            "gated short conv lanes b_buf",
+        )?;
+        require_tensor(
+            self.c_buf,
+            plane,
+            DType::F32,
+            "gated short conv lanes c_buf",
+        )?;
+        require_tensor(
+            self.x_buf,
+            plane,
+            DType::F32,
+            "gated short conv lanes x_buf",
+        )?;
+        require_tensor(
+            self.bx_buf,
+            plane,
+            DType::F32,
+            "gated short conv lanes bx_buf",
+        )?;
+        require_tensor(
+            self.conv_out,
+            plane,
+            DType::F32,
+            "gated short conv lanes conv_out",
+        )?;
+        for (i, lane) in self.lanes.iter().enumerate() {
+            if lane.rows == 0
+                || lane
+                    .row0
+                    .checked_add(lane.rows)
+                    .is_none_or(|end| end > self.rows)
+            {
+                return Err(DispatchError::Hip(format!(
+                    "gated short conv lanes: lane {i} span {}..+{} exceeds {} rows",
+                    lane.row0, lane.rows, self.rows
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "deltanet")]
+pub fn execute_gated_short_conv_lanes(
+    gpu: &mut Gpu,
+    op: &GatedShortConvLanesOp<'_>,
+) -> Result<(), DispatchError> {
+    let plane = op.rows * op.channels;
+    let row_bytes = op.channels * 4;
+    let bcx_stride = row_bytes * 3;
+    let mut regions = Vec::with_capacity(op.rows * 3);
+    for r in 0..op.rows {
+        let src_row = r * bcx_stride;
+        let dst_row = r * row_bytes;
+        regions.push(rdna_compute::tensor_ops::CopyRegion {
+            dst: &op.b_buf.buf,
+            dst_offset: dst_row,
+            src: &op.bcx.buf,
+            src_offset: src_row,
+            bytes: row_bytes,
+        });
+        regions.push(rdna_compute::tensor_ops::CopyRegion {
+            dst: &op.c_buf.buf,
+            dst_offset: dst_row,
+            src: &op.bcx.buf,
+            src_offset: src_row + row_bytes,
+            bytes: row_bytes,
+        });
+        regions.push(rdna_compute::tensor_ops::CopyRegion {
+            dst: &op.x_buf.buf,
+            dst_offset: dst_row,
+            src: &op.bcx.buf,
+            src_offset: src_row + 2 * row_bytes,
+            bytes: row_bytes,
+        });
+    }
+    hip(rdna_compute::tensor_ops::copy_regions(gpu, &regions))?;
+
+    let b_view = op
+        .b_buf
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+    let c_view = op
+        .c_buf
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+    let x_view = op
+        .x_buf
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+    let bx_view = op
+        .bx_buf
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+    let conv_view = op
+        .conv_out
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+    let out_view = op
+        .output
+        .try_sub_offset(0, plane)
+        .map_err(DispatchError::Hip)?;
+
+    hip(gpu.mul_f32(&b_view, &x_view, &bx_view))?;
+    hip(gpu.causal_conv_depthwise_rows_lanes_f32(
+        &rdna_compute::recurrent_lanes::CausalConvLanes {
+            entries: &[rdna_compute::recurrent_lanes::CausalConvLanesEntry {
+                input: &bx_view,
+                output: Some((&conv_view, op.weight)),
+                hist: op.hist_offset,
+            }],
+            lanes: op.lanes,
+            n_channels: op.channels,
+            ksize: op.kernel_size,
+            in_row_stride: op.channels,
+            out_row_stride: op.channels,
+            w_ch_stride: op.kernel_size,
+            w_tap_stride: 1,
+            hist_tap_stride: op.channels,
+            apply_silu: false,
+            round_bf16: false,
+        },
+    ))?;
+    hip(gpu.mul_f32(&c_view, &conv_view, &out_view))
+}
+
+/// Multi-layer, multi-lane causal short-conv rollback: rebuild each lane's
+/// `[K - 1, channels]` conv histories from its pre-verify snapshot slab plus
+/// the first `lane.rows` rows of each layer's verify tape (`entries[e].output == None`).
+#[cfg(feature = "deltanet")]
+pub fn execute_causal_conv_rollback_lanes(
+    gpu: &mut Gpu,
+    entries: &[rdna_compute::recurrent_lanes::CausalConvLanesEntry<'_>],
+    lanes: &[rdna_compute::recurrent_lanes::RecLane<'_>],
+    channels: usize,
+    kernel_size: usize,
+) -> Result<(), DispatchError> {
+    if entries.is_empty() || lanes.is_empty() {
+        return Ok(());
+    }
+    hip(
+        gpu.causal_conv_depthwise_rows_lanes_f32(&rdna_compute::recurrent_lanes::CausalConvLanes {
+            entries,
+            lanes,
+            n_channels: channels,
+            ksize: kernel_size,
+            in_row_stride: channels,
+            out_row_stride: channels,
+            w_ch_stride: kernel_size,
+            w_tap_stride: 1,
+            hist_tap_stride: channels,
+            apply_silu: false,
+            round_bf16: false,
+        }),
+    )
+}
+
 /// Lane-isolated Q8 attention for `rows` independent decode lanes: row `r`
-/// writes its K/V at `positions[r]` into lane `r`'s slice
-/// (`[r * lane_capacity, (r + 1) * lane_capacity)` positions) of the Q8 caches,
-/// then attends over that slice only.
+/// writes its K/V at `positions[r]` into lane `r`'s slice (or `row_lanes[r]`'s
+/// slice when mapped) of the Q8 caches, then attends over that slice only.
 pub struct LaneAttentionOp<'a> {
     /// F32 `[rows, n_heads * head_dim]`, RoPE'd.
     pub q: &'a GpuTensor,
@@ -7933,6 +8155,10 @@ pub struct LaneAttentionOp<'a> {
     pub head_dim: usize,
     pub lane_capacity: usize,
     pub max_ctx_len: usize,
+    /// Optional bitmask of live rows (`bit r` = row `r` writes KV and attends).
+    pub active_mask: Option<u64>,
+    /// Optional `rows` I32 lane index per row (supports multi-row-per-lane verify).
+    pub row_lanes: Option<&'a GpuTensor>,
 }
 
 impl LaneAttentionOp<'_> {
@@ -7959,6 +8185,21 @@ impl LaneAttentionOp<'_> {
                 self.rows
             )));
         }
+        if let Some(rl) = self.row_lanes {
+            if rl.numel() < self.rows {
+                return Err(DispatchError::Hip(format!(
+                    "lane attention: {} row_lanes for {} rows",
+                    rl.numel(),
+                    self.rows
+                )));
+            }
+        }
+        if (self.active_mask.is_some() || self.row_lanes.is_some()) && self.rows > 64 {
+            return Err(DispatchError::Hip(format!(
+                "lane attention: masked/mapped rows {} exceeds 64",
+                self.rows
+            )));
+        }
         Ok(())
     }
 }
@@ -7967,6 +8208,44 @@ pub fn execute_lane_attention(
     gpu: &mut Gpu,
     op: &LaneAttentionOp<'_>,
 ) -> Result<(), DispatchError> {
+    if op.active_mask.is_some() || op.row_lanes.is_some() {
+        let mask = op.active_mask.unwrap_or_else(|| {
+            if op.rows >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << op.rows) - 1
+            }
+        });
+        for (cache, src) in [(op.k_cache, op.k), (op.v_cache, op.v)] {
+            hip(gpu.kv_cache_write_q8_0_independent_masked(
+                cache,
+                src,
+                op.positions,
+                op.n_kv_heads,
+                op.head_dim,
+                op.rows,
+                op.lane_capacity,
+                mask,
+                op.row_lanes,
+            ))?;
+        }
+        return hip(gpu.attention_q8_0_kv_independent_masked_windowed(
+            op.q,
+            op.k_cache,
+            op.v_cache,
+            op.output,
+            op.positions,
+            op.n_heads,
+            op.n_kv_heads,
+            op.head_dim,
+            op.lane_capacity,
+            op.max_ctx_len,
+            op.rows,
+            mask,
+            0,
+            op.row_lanes,
+        ));
+    }
     for (cache, src) in [(op.k_cache, op.k), (op.v_cache, op.v)] {
         hip(gpu.kv_cache_write_q8_0_independent(
             cache,

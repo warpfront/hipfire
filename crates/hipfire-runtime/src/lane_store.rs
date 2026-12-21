@@ -156,6 +156,16 @@ pub trait LaneStateFamily: LaneEpoch {
     fn turn_start(&self) -> usize {
         0
     }
+    /// Prepare lane `lane` before [`Self::swap_window_lane`] on a singleton
+    /// window step (e.g. transpose conv state from lane slab into swap layout).
+    fn prepare_window_lane(&mut self, _gpu: &mut Gpu, _lane: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Finish lane `lane` after the restoring [`Self::swap_window_lane`] on a
+    /// singleton window step (e.g. transpose updated conv state back into lane slab).
+    fn finish_window_lane(&mut self, _gpu: &mut Gpu, _lane: usize) -> Result<()> {
+        Ok(())
+    }
     /// Exchange the resident and lane caches. A second swap restores the resident.
     fn swap_window_lane(
         &mut self,
@@ -170,6 +180,16 @@ pub trait LaneStateFamily: LaneEpoch {
         rows: &LaneRows<'_>,
         picks: &mut Vec<u32>,
     ) -> Result<()>;
+    /// Finalize recurrent or convolution lane state after a shared verify
+    /// epoch. Each entry is `(lane, row0, block_len, keep)` where `keep` is the
+    /// number of committed rows (`<= block_len`). Pure-KV families ignore this.
+    fn commit_verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _kept: &[(usize, usize, usize, usize)],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Stage `n` lanes of `family`: its lane state and the runtime's store.

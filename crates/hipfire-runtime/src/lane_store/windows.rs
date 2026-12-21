@@ -205,20 +205,22 @@ impl LaneStore {
                 drafted.next().ok_or("missing lane draft")?
             } else {
                 let drafter = &mut pool.drafters[index];
-                let target = family.swap_window_lane(index, state.position);
-                if shared
-                    && target_eos.is_none()
-                    && matches!(drafter.capture(), WindowCapture::Hidden { .. })
-                {
-                    target_eos = Some(target.eos_token());
-                }
                 if !shared {
+                    family.prepare_window_lane(gpu, index)?;
+                    let target = family.swap_window_lane(index, state.position);
                     let result = drafter.singleton(gpu, target, state.position, state.seed, *size);
                     family.swap_window_lane(index, resident);
+                    let finish = family.finish_window_lane(gpu, index);
                     let window = result?;
+                    finish?;
                     self.commit(index, &window.committed)?;
                     windows.push(window);
                     continue;
+                }
+                let target = family.swap_window_lane(index, state.position);
+                if target_eos.is_none() && matches!(drafter.capture(), WindowCapture::Hidden { .. })
+                {
+                    target_eos = Some(target.eos_token());
                 }
                 let result = drafter.draft(gpu, target, state.position, state.seed, *size);
                 family.swap_window_lane(index, resident);
@@ -282,6 +284,7 @@ impl LaneStore {
             return Err("lane verify needs one pick per row".into());
         }
         let mut start = 0;
+        let mut kept = Vec::with_capacity(blocks.len());
         for (lane, len) in blocks {
             let end = start + len;
             let hidden = match output {
@@ -290,7 +293,9 @@ impl LaneStore {
             };
             let accept =
                 self.accept_block(lane, &tokens[start..end], &picks[start..end], target_eos)?;
+            let keep = accept.committed.len();
             pool.drafters[lane].commit(gpu, &accept.committed, len, hidden.as_ref())?;
+            kept.push((lane, start, len, keep));
             windows.push(LaneWindow {
                 committed: accept.committed,
                 accepted: accept.accepted,
@@ -298,6 +303,7 @@ impl LaneStore {
             });
             start = end;
         }
+        family.commit_verify_lanes(gpu, &kept)?;
         Ok(windows)
     }
 

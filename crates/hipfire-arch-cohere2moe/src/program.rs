@@ -414,6 +414,7 @@ impl<'a> LayerRefs<'a> {
                         // router-logits allocation, not a reshaped copy.
                         router_scores: moe.router_logits,
                         norm_topk_prob: cfg.norm_topk_prob,
+                        selection_bias: None,
                         route: PrefillRouteMode::Replicated,
                         shared: None,
                         q8_router_policy: MoeQ8RouterPolicy::FreshFp16Wmma { scratch },

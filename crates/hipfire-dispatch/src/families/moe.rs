@@ -868,6 +868,7 @@ pub struct MoePrefillPrelude<'a> {
     pub router_logits: &'a GpuTensor,
     pub router_scores: &'a GpuTensor,
     pub norm_topk_prob: bool,
+    pub selection_bias: Option<MoeSelectionBias<'a>>,
     pub route: PrefillRouteMode<'a>,
     pub shared: Option<MoeSharedPrefill<'a>>,
     pub q8_router_policy: MoeQ8RouterPolicy<'a>,

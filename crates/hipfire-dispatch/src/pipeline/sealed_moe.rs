@@ -3233,23 +3233,45 @@ pub(super) fn produce_prefill_route<'a>(
         MoeRouterInput::SigmoidTopK | MoeRouterInput::PrecomputedSigmoidTopK => {
             #[cfg(feature = "deltanet")]
             {
-                #[cfg(feature = "moe-oracle")]
-                super::router_observer::record(
-                    "prefill-sigmoid-topk-k8",
-                    super::router_observer::RouterScoresAfterRoute::Sigmoid,
-                    false,
-                );
-                gpu.sigmoid_f32(scores)
+                if let Some(bias) = params.prelude.selection_bias {
+                    #[cfg(feature = "moe-oracle")]
+                    super::router_observer::record(
+                        "prefill-sigmoid-topk-biased",
+                        super::router_observer::RouterScoresAfterRoute::Sigmoid,
+                        false,
+                    );
+                    gpu.sigmoid_f32(scores)
+                        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    gpu.deepseek4_moe_topk_bias_aware_batched_f32(
+                        scores,
+                        bias.bias,
+                        topk_indices,
+                        params.topk_weights,
+                        params.n_exp as i32,
+                        params.k_top as i32,
+                        bias.route_scale,
+                        params.batch_size as i32,
+                    )
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
-                gpu.moe_topk_renorm_k8_batched(
-                    scores,
-                    topk_indices,
-                    params.topk_weights,
-                    params.n_exp,
-                    normalize,
-                    params.batch_size,
-                )
-                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                } else {
+                    #[cfg(feature = "moe-oracle")]
+                    super::router_observer::record(
+                        "prefill-sigmoid-topk-k8",
+                        super::router_observer::RouterScoresAfterRoute::Sigmoid,
+                        false,
+                    );
+                    gpu.sigmoid_f32(scores)
+                        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    gpu.moe_topk_renorm_k8_batched(
+                        scores,
+                        topk_indices,
+                        params.topk_weights,
+                        params.n_exp,
+                        normalize,
+                        params.batch_size,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                }
             }
             #[cfg(not(feature = "deltanet"))]
             {
@@ -3575,16 +3597,21 @@ pub(super) fn sigmoid_decode_width_ok(params: &MoeParams<'_>) -> bool {
 
 /// A selection bias belongs to the sigmoid recipe, always normalizes over the
 /// selection, and covers every expert.
-fn validate_selection_bias(params: &MoeParams<'_>) -> Result<(), DispatchError> {
-    let Some(bias) = params.selection_bias else {
+fn validate_selection_bias_fields(
+    recipe: MoeRecipe,
+    norm_topk_prob: bool,
+    n_exp: usize,
+    selection_bias: Option<crate::families::moe::MoeSelectionBias<'_>>,
+) -> Result<(), DispatchError> {
+    let Some(bias) = selection_bias else {
         return Ok(());
     };
-    if params.recipe != MoeRecipe::SigmoidRoutedNoShared {
+    if recipe != MoeRecipe::SigmoidRoutedNoShared {
         return Err(invalid(
             "a selection bias requires the sigmoid routed recipe",
         ));
     }
-    if !params.norm_topk_prob {
+    if !norm_topk_prob {
         return Err(invalid(
             "the biased sigmoid router always normalizes; norm_topk_prob must be true",
         ));
@@ -3595,7 +3622,16 @@ fn validate_selection_bias(params: &MoeParams<'_>) -> Result<(), DispatchError> 
     if bias.bias.dtype != DType::F32 {
         return Err(invalid("selection bias must be F32"));
     }
-    require_elements(bias.bias, params.n_exp, "selection bias")
+    require_elements(bias.bias, n_exp, "selection bias")
+}
+
+fn validate_selection_bias(params: &MoeParams<'_>) -> Result<(), DispatchError> {
+    validate_selection_bias_fields(
+        params.recipe,
+        params.norm_topk_prob,
+        params.n_exp,
+        params.selection_bias,
+    )
 }
 
 fn require_recipe_feature(recipe: MoeRecipe) -> Result<(), DispatchError> {
@@ -4597,8 +4633,32 @@ fn validate_prefill(
             params.k_top, params.n_exp
         )));
     }
+    validate_selection_bias_fields(
+        params.recipe,
+        params.prelude.norm_topk_prob,
+        params.n_exp,
+        params.prelude.selection_bias,
+    )?;
     if params.recipe.routed_only() {
-        if params.k_top != 8 {
+        if let Some(bias) = params.prelude.selection_bias {
+            if bias.scores != crate::families::moe::MoeScores::Sigmoid {
+                return Err(invalid(
+                    "biased prefill sigmoid router requires MoeScores::Sigmoid",
+                ));
+            }
+            if !(1..=MOE_BIASED_SIGMOID_MAX_K).contains(&params.k_top) {
+                return Err(invalid(format!(
+                    "biased sigmoid MoE prefill requires k_top in 1..={MOE_BIASED_SIGMOID_MAX_K}, got {}",
+                    params.k_top
+                )));
+            }
+            if params.n_exp > 256 {
+                return Err(invalid(format!(
+                    "biased sigmoid MoE prefill requires n_exp <= 256, got {}",
+                    params.n_exp
+                )));
+            }
+        } else if params.k_top != 8 {
             return Err(invalid(format!(
                 "routed-only MoE prefill requires k_top=8, got {}",
                 params.k_top
@@ -9403,6 +9463,7 @@ mod tests {
                 router_logits: &s.router_logits,
                 router_scores: &s.router_scores,
                 norm_topk_prob: true,
+                selection_bias: None,
                 route: PrefillRouteMode::Replicated,
                 shared: None,
                 q8_router_policy: crate::families::moe::MoeQ8RouterPolicy::DispatcherEntry,
@@ -9594,6 +9655,64 @@ mod tests {
         assert!(
             format!("{error:?}").contains("sigmoid-recipe-requires-deltanet"),
             "{error:?}"
+        );
+    }
+
+    #[cfg(feature = "deltanet")]
+    #[test]
+    fn biased_sigmoid_prefill_admits_k4_and_refuses_bad_bias() {
+        let table = table(8, DType::MQ4G256);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0x95_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let s = lloyd_prefill_scratch(0x96_0000, false);
+        let bias_buf = f32_elems(0x97_0000, 8);
+        let bias = crate::families::moe::MoeSelectionBias {
+            bias: &bias_buf,
+            route_scale: 1.0,
+            scores: crate::families::moe::MoeScores::Sigmoid,
+        };
+        let mut base = lloyd_prefill_params(
+            &s,
+            &fixture.routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            DType::MQ4G256,
+            false,
+        );
+        base.dtypes.router = DType::Q8_0;
+        base.dtypes.experts_all_gate_up_mq4 = true;
+        base.recipe = MoeRecipe::SigmoidRoutedNoShared;
+        base.k_top = 4;
+        base.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::Q8_0, 8, 4);
+        base.prelude.router_scores = base.prelude.router_logits;
+        base.prelude.selection_bias = Some(bias);
+
+        let call = seal_prefill(experts, &ctx, base).expect("k_top=4 biased sigmoid prefill seals");
+        assert_eq!(call.router_input(), MoeRouterInput::SigmoidTopK);
+
+        let mut no_norm = base;
+        no_norm.prelude.norm_topk_prob = false;
+        assert!(
+            seal_prefill(experts, &ctx, no_norm).is_err(),
+            "norm_topk_prob=false must be refused"
+        );
+
+        let mut wrong_recipe = base;
+        wrong_recipe.recipe = MoeRecipe::SoftmaxRoutedNoShared;
+        wrong_recipe.prelude.router_scores = &s.router_scores;
+        assert!(
+            seal_prefill(experts, &ctx, wrong_recipe).is_err(),
+            "selection_bias on softmax must be refused"
+        );
+
+        let mut no_bias_k4 = base;
+        no_bias_k4.prelude.selection_bias = None;
+        assert!(
+            seal_prefill(experts, &ctx, no_bias_k4).is_err(),
+            "unbiased routed-only k_top=4 must remain refused"
         );
     }
     /// Rank-0/root fixtures for the routed-contrib tests: plan-bound table
@@ -9951,6 +10070,7 @@ mod tests {
                 router_logits: &s.router_logits,
                 router_scores: &s.router_scores,
                 norm_topk_prob: false,
+                selection_bias: None,
                 route: PrefillRouteMode::ProduceRoot {
                     slot: &s.route_slot,
                 },

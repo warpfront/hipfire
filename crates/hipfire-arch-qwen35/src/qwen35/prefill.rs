@@ -5443,6 +5443,7 @@ fn build_moe_prefill_params<'a>(
         router_logits,
         router_scores,
         norm_topk_prob: config.norm_topk_prob,
+        selection_bias: None,
         route,
         shared: Some(hipfire_dispatch::families::moe::MoeSharedPrefill {
             weights: hipfire_dispatch::families::moe::MoeSharedWeights {
