@@ -42,13 +42,14 @@ LOAD_ACK_FIELDS = ("arch", "continuous_batch_route", "continuous_batch_exact",
                    "continuous_batch_exact_greedy", "continuous_batch_nonexact")
 NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
-TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed)$")
+# `dflash_profit_ratio` is the Glimmer profit guard's spec/AR wall-time ratio.
+TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed|profit_ratio)$")
 # Speculation bookkeeping. Compared exactly unless the route sets "spec_noise": true
 # (Qwen4 MTP: these counters differ between two legacy processes with identical
 # tokens, HIPF-474); then judged by G-spec only. A field present on one arm only
 # is always a diff.
 SPEC = re.compile(r"^(tau|cycles|rounds|accepted|mtp_windows|floor_ar_windows|ar_windows|mtp_retired"
-                  r"|ngram_mod_.*|dflash_profit_ratio|dflash_retired|dflash_retire_cycle)$")
+                  r"|ngram_mod_.*|dflash_retired|dflash_retire_cycle)$")
 # Greedy scenarios whose done envelopes feed G-spec (aborted requests excluded).
 GREEDY = ("cold", "multi_turn", "interleaved", "abort_prefill", "abort_decode", "eos_budget", "isolation")
 COLD = "Write one sentence about the sea."
@@ -809,14 +810,16 @@ def miscounted(rows, eos_ids):
 
 
 def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False,
-            eos_row=False):
+            eos_row=False, spec_eos=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
     the legacy loop restarts every turn cold (route key `legacy_cold`), so the
     multi_turn reuse is judged on the engine arm, as MORE_REUSE. eos_row (route
     key `multi_turn_eos_row`): after a turn that stopped on EOS the legacy loop
     keeps one more row of the next prompt than the engine (the template's row
-    after the EOS), so the engine reuses exactly one token fewer."""
+    after the EOS), so the engine reuses exactly one token fewer. spec_eos (route
+    key `legacy_spec_eos`, intended diff 8): the legacy speculative window commits
+    and counts the terminal EOS; the engine ends on it uncommitted."""
     notes = []
     more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
 
@@ -878,8 +881,13 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             continue
         if x["events"] != y["events"]:
             note(DIFF, f"[{i}] tokens differ ({x['sha']} vs {y['sha']})")
+        # Intended diff 8: legacy ids = engine ids + the terminal EOS of a spec
+        # window, and each count follows its ids (legacy counts the EOS).
+        spec_eos_drop = (spec_eos and terminal_eos(x, eos_ids) and x["ids"][:-1] == y.get("ids", [])
+                         and (dx.get("tokens"), dy.get("tokens")) == (len(x["ids"]), len(x["ids"]) - 1))
         if toks(x) != toks(y):
-            note(DIFF, f"[{i}] token ids differ")
+            note(INTENDED if spec_eos_drop else DIFF,
+                 f"[{i}] token ids differ" + (f" (legacy commits EOS {toks(x)[-1]})" if spec_eos_drop else ""))
         elif x.get("ids", []) != y.get("ids", []):
             # Intended diff 6 (`positions`, Gemma 4 EAGLE only): the engine
             # stamps every committed token with its conversation position;
@@ -897,6 +905,8 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             if (key == "tokens" and ids == toks(y) and terminal_eos(x, eos_ids)
                     and (vx, vy) == (len(ids), len(ids) - 1)):
                 note(INTENDED, f"[{i}] tokens {vx}->{vy} (terminal EOS {ids[-1]} not counted)")
+            elif key == "tokens" and spec_eos_drop and (vx, vy) == (len(ids), len(ids) - 1):
+                note(INTENDED, f"[{i}] tokens {vx}->{vy} (legacy spec window counts EOS {ids[-1]})")
             # Intended diff 3: a stop on the last budget token is `stop`.
             elif key == "finish_reason" and sc == "eos_budget" and (vx, vy) == ("length", "stop"):
                 note(INTENDED, f"[{i}] finish_reason length->stop on last budget token")
@@ -974,7 +984,8 @@ def judge(res, route, tvd_max, perf=None):
             continue
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
                                 "drafter" in route.get("load", {}), route.get("eos_ids", ()),
-                                route.get("legacy_cold", False), route.get("multi_turn_eos_row", False))
+                                route.get("legacy_cold", False), route.get("multi_turn_eos_row", False),
+                                route.get("legacy_spec_eos", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1186,6 +1197,26 @@ def self_test():
     assert st("cold", sx, sy) == "diff"
     assert st("cold", sx, sy, spec_noise=True) == "equal"
     assert st("cold", sx, [r("ab", cycles=5)], spec_noise=True) == "diff"
+    # the Glimmer profit ratio is a wall-time ratio; the guard decision stays exact
+    assert st("cold", [r("ab", dflash_profit_ratio=0.83)], [r("ab", dflash_profit_ratio=0.82)]) == "equal"
+    assert st("cold", [r("ab", dflash_retired=False)], [r("ab", dflash_retired=True)]) == "diff"
+    # intended diff 8 (legacy_spec_eos): legacy commits and counts the spec window's terminal EOS
+    leg = [{**r("ab", tokens=3, finish_reason="stop"), "ids": ids(1, 2, 9)}]
+    eng = [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2)}]
+    assert st("cold", leg, eng, spec_eos=True, **eos) == "intended"
+    assert st("cold", leg, eng, **eos) == "diff"
+    assert st("cold", leg, [{**eng[0], "ids": ids(1, 5)}], spec_eos=True, **eos) == "diff"
+    assert st("cold", leg, [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(1, 2)}],
+              spec_eos=True, **eos) == "diff"
+    assert st("cold", [{**leg[0], "ids": ids(1, 2, 3)}], eng, spec_eos=True, **eos) == "diff"
+    # ... only when each count follows its ids: equal, missing or wrong counts are diffs
+    assert st("cold", leg, [{**eng[0], "done": {"tokens": 3, "finish_reason": "stop"}}],
+              spec_eos=True, **eos) == "diff"
+    no_count = [{**leg[0], "done": {"finish_reason": "stop"}}]
+    assert st("cold", no_count, [{**eng[0], "done": {"finish_reason": "stop"}}], spec_eos=True, **eos) == "diff"
+    lone = [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(9)}]
+    assert st("cold", lone, [{**r("ab", tokens=0, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "intended"
+    assert st("cold", lone, [{**r("ab", tokens=1, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "diff"
     # aborts
     fx = r("x", cached_tokens=3)  # a follow-up that reused the prompt prefix
     ab = [r("abcd", finish_reason="aborted"), fx]

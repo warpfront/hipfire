@@ -19,6 +19,7 @@
 
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
+use super::glimmer::{GlimmerStream, GlimmerWire};
 use super::inkling::{InklingStream, InklingWire};
 use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
@@ -26,7 +27,10 @@ use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
-use crate::batch::{drain_qwen_batch_inbox, is_vmm_batch_request_eligible, publish_terminal};
+use crate::batch::{
+    drain_qwen_batch_inbox, handoff_started_in_think, is_vmm_batch_request_eligible,
+    publish_terminal,
+};
 use crate::common::{
     emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
@@ -64,6 +68,9 @@ pub fn drive(
     let _serving = m.ple_serving_guard();
     // Every RequestRun samples with its own config and RNG: no cohort gate.
     sched.per_lane_sampling = true;
+    if route == GenerationRoute::GlimmerAr {
+        super::glimmer::clear_handoffs();
+    }
     let state = m
         .state
         .as_deref_mut()
@@ -86,6 +93,7 @@ pub fn drive(
         route,
         gpu_arch: gpu.arch.clone(),
         poisoned: false,
+        handoffs: Vec::new(),
     };
     let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
@@ -95,11 +103,23 @@ pub fn drive(
         result
     })
     .and_then(|result| result);
+    // Requests handed to the singleton at assignment, whatever the result:
+    // each owns its singleton transfer.
+    publish_handoffs(inbox, &mut driver.handoffs);
     // An unattested rollback poisons the batch: the daemon drops the scheduler.
     result.map_err(|error| match driver.poisoned {
         true => BatchDriveError::Poisoned(error),
         false => BatchDriveError::Gpu(error),
     })
+}
+
+/// The singleton serves the handed-off requests after the batch, first
+/// handed off first: a later one (whose overflow reset clears the turn
+/// cache) must not run before an earlier one renders its replay.
+fn publish_handoffs(inbox: &mut DaemonInbox, handoffs: &mut Vec<DaemonMsg>) {
+    for handoff in handoffs.drain(..).rev() {
+        inbox.push_front(handoff);
+    }
 }
 
 /// One admitted request's host side.
@@ -215,6 +235,11 @@ enum Wire {
     },
     /// MiniMax-M2 AR and n-gram streams.
     MiniMax { eos: Vec<u32>, stream: PlainStream },
+    /// Muse Glimmer AR (its Harmony router forces no token).
+    Glimmer {
+        spec: GlimmerWire,
+        stream: GlimmerStream,
+    },
 }
 
 impl Wire {
@@ -234,7 +259,8 @@ impl Wire {
             | Wire::Plain { .. }
             | Wire::Maple { .. }
             | Wire::Deepseek4 { .. }
-            | Wire::MiniMax { .. } => false,
+            | Wire::MiniMax { .. }
+            | Wire::Glimmer { .. } => false,
         }
     }
 
@@ -305,6 +331,13 @@ impl Wire {
                 Ok(out)
             }
             Wire::Deepseek4 { stream } => stream.emit(host, streamed, token),
+            Wire::Glimmer { spec, stream } => {
+                let out = stream.emit(spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -326,7 +359,8 @@ impl Wire {
             | Wire::Plain { .. }
             | Wire::Maple { .. }
             | Wire::Deepseek4 { .. }
-            | Wire::MiniMax { .. } => None,
+            | Wire::MiniMax { .. }
+            | Wire::Glimmer { .. } => None,
         }
     }
 
@@ -345,8 +379,10 @@ impl Wire {
             }
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
+            Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
         }
     }
+
     fn malformed_action(&self) -> Option<&crate::common::Ds4MalformedTerminalAction> {
         match self {
             Wire::Deepseek4 { stream } => stream.malformed_action(),
@@ -354,31 +390,34 @@ impl Wire {
         }
     }
 
-    /// After the client commits, keep the ChatML or DSML turn for reuse (not
-    /// LLaMA's `relative_pos` wire, whose history renders from text, see
-    /// [`super::plain::render_llama_prompt`]).
-    fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
-        if let Wire::ChatMl {
-            started_in_think,
-            tools,
-            stop,
-            min_tokens,
-            max_think_tokens,
-            eos,
-            stream,
-            relative_pos: false,
-            ..
-        } = self
-        {
-            let spec = ChatMl {
-                started_in_think: *started_in_think,
-                tools: *tools,
+    /// After the client committed: store the turn for reuse (ChatML, DSML and
+    /// Glimmer; not LLaMA's `relative_pos` wire, whose history renders from
+    /// text, see [`super::plain::render_llama_prompt`]).
+    fn commit_turn(&mut self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
+        match self {
+            Wire::ChatMl {
+                started_in_think,
+                tools,
                 stop,
-                min_tokens: *min_tokens,
-                max_think_tokens: *max_think_tokens,
+                min_tokens,
+                max_think_tokens,
                 eos,
-            };
-            stream.commit_turn(&spec, tokenizer, streamed, cache);
+                stream,
+                relative_pos: false,
+                ..
+            } => {
+                let spec = ChatMl {
+                    started_in_think: *started_in_think,
+                    tools: *tools,
+                    stop,
+                    min_tokens: *min_tokens,
+                    max_think_tokens: *max_think_tokens,
+                    eos,
+                };
+                stream.commit_turn(&spec, tokenizer, streamed, cache);
+            }
+            Wire::Glimmer { spec, stream } => stream.commit_turn(spec, cache),
+            _ => {}
         }
         if let Wire::Deepseek4 { stream } = self {
             stream.commit_turn(streamed, cache);
@@ -389,6 +428,7 @@ impl Wire {
         match self {
             Wire::Inkling { spec, .. } => spec.stamp_done(done, metrics),
             Wire::Maple { spec, .. } => spec.stamp_done(done, metrics),
+            Wire::Glimmer { spec, .. } => spec.stamp_done(done, metrics),
             Wire::Gemma {
                 enable_thinking,
                 max_think_tokens,
@@ -430,6 +470,9 @@ struct Driver {
     gpu_arch: String,
     /// A rollback was not attested: the resident state must never serve again.
     poisoned: bool,
+    /// Requests handed to the singleton at assignment, in assignment order;
+    /// published to the inbox front when the batch drains ([`publish_handoffs`]).
+    handoffs: Vec<DaemonMsg>,
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -568,18 +611,24 @@ impl Driver {
         self.cancel_queued(sched, stdout);
         let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer missing")?;
         let batch_size = sched.max_batch;
-        let barrier = drain_qwen_batch_inbox(
-            sched,
-            m,
-            batch_size,
-            is_vmm_batch_request_eligible,
-            tokenizer,
-            m.chat_template.as_ref(),
-            self.route,
-            stdout,
-            inbox,
-            true,
-        )?;
+        // A pending handoff takes no new arrival behind it: the batch drains
+        // and the singleton serves it first; the inbox keeps the arrivals.
+        let barrier = if !self.handoffs.is_empty() {
+            None
+        } else {
+            drain_qwen_batch_inbox(
+                sched,
+                m,
+                batch_size,
+                is_vmm_batch_request_eligible,
+                tokenizer,
+                m.chat_template.as_ref(),
+                self.route,
+                stdout,
+                inbox,
+                true,
+            )?
+        };
         if let Some(barrier) = barrier {
             inbox.push_front(barrier);
         }
@@ -588,6 +637,7 @@ impl Driver {
             self.admit(sched, m, stdout, key, ticket)?;
             admitted = true;
         }
+        // The handoffs wait in `self.handoffs` until the batch drains.
         Ok(admitted)
     }
 
@@ -655,6 +705,9 @@ impl Driver {
             GenerationRoute::MiniMaxAr | GenerationRoute::MiniMaxSpec => {
                 super::plain::render_minimax_request(m, &req)
             }
+            GenerationRoute::GlimmerAr => {
+                super::glimmer::render_request(m, &req).map(|ids| (ids, false))
+            }
             GenerationRoute::Qwen2Ar => {
                 super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
             }
@@ -676,6 +729,19 @@ impl Driver {
         if prompt.is_empty() {
             let message = format!("{} prompt rendered to zero tokens", route.name());
             refuse(sched, stdout, &message, "validation");
+            return Ok(());
+        }
+        // A Glimmer prompt (with its assistant-turn replay) that may reach the
+        // last rows goes to the singleton, which serves it whole, as legacy
+        // does: a lane would refuse it or cut its budget.
+        if route == GenerationRoute::GlimmerAr
+            && glimmer_near_cap(prompt.len(), req.max_tokens, m.max_seq)
+        {
+            drop(_scope);
+            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            // The singleton prefills this render: its replay is resolved now.
+            super::glimmer::note_handoff(&key, &req.original_msg, &prompt);
+            self.handoffs.push(handoff);
             return Ok(());
         }
         // A running speculative request holds the load's drafter.
@@ -720,6 +786,18 @@ impl Driver {
             };
             Wire::Deepseek4 {
                 stream: super::deepseek4::Deepseek4Stream::new(started_in_think, eos_tok),
+            }
+        } else if route == GenerationRoute::GlimmerAr {
+            let spec = match super::glimmer::lane_wire(m, &req) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    refuse(sched, stdout, &message, "validation");
+                    return Ok(());
+                }
+            };
+            Wire::Glimmer {
+                stream: GlimmerStream::new(&spec),
+                spec,
             }
         } else if route == GenerationRoute::InklingAr {
             let spec = match super::inkling::lane_wire(m) {
@@ -828,23 +906,7 @@ impl Driver {
                 stream: Box::new(stream),
             }
         };
-        let s = &req.sampling;
-        let sampler = if route == GenerationRoute::MapleAr {
-            // `generate_maple` ignores the sampling fields: greedy.
-            SamplerConfig::greedy()
-        } else {
-            SamplerConfig {
-                temperature: s.temp,
-                top_p: s.top_p,
-                repeat_penalty: s.repeat_penalty,
-                repeat_window: s.repeat_window,
-                presence_penalty: s.presence_penalty,
-                frequency_penalty: s.frequency_penalty,
-                blocked_tokens: Vec::new(),
-                top_k: s.top_k,
-                min_p: s.min_p,
-            }
-        };
+        let sampler = lane_sampler(route, &req.sampling);
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
@@ -953,7 +1015,7 @@ impl Driver {
             } else {
                 commit
             };
-            let live = self.lives[idx]
+            let mut live = self.lives[idx]
                 .take()
                 .ok_or("awaiting terminal has no request")?;
             // A cancel's `done` carries the request's fallbacks too.
@@ -1161,6 +1223,36 @@ fn admit_lane_budget(
             _ => fit_max_tokens_if(fit, n, used, cap),
         },
     )
+}
+
+/// The sampler of a lane request, as its singleton route samples.
+fn lane_sampler(route: GenerationRoute, s: &BatchSampling) -> SamplerConfig {
+    match route {
+        // `generate_maple` ignores the sampling fields: greedy.
+        GenerationRoute::MapleAr => SamplerConfig::greedy(),
+        GenerationRoute::GlimmerAr => super::glimmer::sampler(s.temp, s.top_p, s.top_k),
+        _ => SamplerConfig {
+            temperature: s.temp,
+            top_p: s.top_p,
+            repeat_penalty: s.repeat_penalty,
+            repeat_window: s.repeat_window,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            blocked_tokens: Vec::new(),
+            top_k: s.top_k,
+            min_p: s.min_p,
+        },
+    }
+}
+
+/// A Glimmer lane cannot serve this prompt whole: with the trailer row and
+/// the `max_tokens_fit` margin it may reach the last rows, where the legacy
+/// loop admits the whole budget.
+fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> bool {
+    prompt_len
+        .saturating_add(max_tokens)
+        .saturating_add(crate::common::FIT_MAX_TOKENS_MARGIN)
+        >= max_seq
 }
 
 /// The speculative route a batched request takes on this load, as its
@@ -2508,6 +2600,7 @@ impl Batch for Ctx<'_> {
                         tally: Default::default(),
                         block,
                         stats: None,
+                        fields: None,
                     });
                     Next::Top1(seed)
                 }
@@ -2836,6 +2929,178 @@ mod tests {
         );
     }
 
+    /// HIPF-1404 S1: handoffs of two assignment passes reach the singleton
+    /// first handed off first, ahead of the inbox; while one is pending the
+    /// driver takes no arrival behind it.
+    #[test]
+    fn singleton_handoffs_keep_their_order_across_passes() {
+        let tag = |msg: &DaemonMsg| match msg {
+            DaemonMsg::ParseError(tag) => tag.clone(),
+            _ => "generate".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let arrival = serde_json::json!({"type": "generate", "id": "later", "attempt_id": 1});
+        tx.send(DaemonMsg::Regular(arrival)).unwrap();
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        let mut driver = qwen_driver();
+        let mut out = std::io::stdout();
+        // Pass 1 handed A off; pass 2 (a slot freed) hands B off.
+        driver.handoffs.push(DaemonMsg::ParseError("A".into()));
+        driver.handoffs.push(DaemonMsg::ParseError("B".into()));
+        assert!(!driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap());
+        assert!(
+            sched.inbox.is_empty(),
+            "an arrival was drained behind a handoff"
+        );
+        assert_eq!(
+            driver.handoffs.len(),
+            2,
+            "handoffs publish when the batch drains"
+        );
+        publish_handoffs(&mut inbox, &mut driver.handoffs);
+        let order: Vec<String> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|msg| tag(&msg))
+            .collect();
+        assert_eq!(order, ["A", "B", "generate"]);
+    }
+
+    /// HIPF-1484 S1: each lane route samples as its singleton does: Maple
+    /// greedy, Glimmer without penalties or min_p (zero top-k is none), every
+    /// other route (DeepSeek4 included) with the request's full sampling.
+    #[test]
+    fn lane_sampler_follows_the_singleton_route() {
+        let s = BatchSampling {
+            temp: 0.7,
+            top_p: 0.9,
+            top_k: Some(0),
+            min_p: Some(0.05),
+            repeat_penalty: 1.3,
+            presence_penalty: 0.4,
+            frequency_penalty: 0.2,
+            repeat_window: 64,
+        };
+        let view = |c: SamplerConfig| {
+            (
+                c.temperature,
+                c.top_p,
+                c.top_k,
+                c.min_p,
+                c.repeat_penalty,
+                c.repeat_window,
+                c.presence_penalty,
+                c.frequency_penalty,
+            )
+        };
+        assert_eq!(
+            view(lane_sampler(GenerationRoute::MapleAr, &s)),
+            (0.0, 1.0, None, None, 1.0, 0, 0.0, 0.0)
+        );
+        assert_eq!(
+            view(lane_sampler(GenerationRoute::GlimmerAr, &s)),
+            (0.7, 0.9, None, None, 1.0, 0, 0.0, 0.0)
+        );
+        let full = (0.7, 0.9, Some(0), Some(0.05), 1.3, 64, 0.4, 0.2);
+        for route in [
+            GenerationRoute::Deepseek4Ar,
+            GenerationRoute::Qwen4Ar,
+            GenerationRoute::Gemma4Ar,
+            GenerationRoute::LlamaAr,
+        ] {
+            assert_eq!(view(lane_sampler(route, &s)), full, "{route:?}");
+        }
+    }
+
+    /// HIPF-1456 S2: while a handoff waits, the driver drains no arrival: an
+    /// arrival the drain would consume (an invalid line) stays in the inbox,
+    /// behind the handoff.
+    #[test]
+    fn drain_gate_keeps_arrivals_behind_a_pending_handoff() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(DaemonMsg::ParseError("later".into())).unwrap();
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        let mut driver = qwen_driver();
+        let mut out = std::io::stdout();
+        let tags = |inbox: &mut DaemonInbox| -> Vec<String> {
+            std::iter::from_fn(|| inbox.try_recv().ok())
+                .map(|msg| match msg {
+                    DaemonMsg::ParseError(tag) => tag,
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        driver.handoffs.push(DaemonMsg::ParseError("A".into()));
+        driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap();
+        publish_handoffs(&mut inbox, &mut driver.handoffs);
+        assert_eq!(tags(&mut inbox), ["A", "later"]);
+        // Without a pending handoff the drain consumes it (the gate is not inverted).
+        tx.send(DaemonMsg::ParseError("later".into())).unwrap();
+        driver
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .unwrap();
+        assert!(tags(&mut inbox).is_empty());
+    }
+
+    /// HIPF-1377 B1 / HIPF-1385: a Glimmer prompt (as rendered at
+    /// assignment, with its replay) that stays on a lane gets its whole
+    /// budget, fit or not (legacy admits it); one that may reach the last
+    /// rows goes to the singleton instead of a `context_length` or a cut.
+    #[test]
+    fn glimmer_lanes_keep_only_requests_they_serve_whole() {
+        let cap = 4096;
+        let margin = crate::common::FIT_MAX_TOKENS_MARGIN;
+        for prompt in [1, 53, 77, 163, 2000, 4000] {
+            for max_tokens in 1..=cap {
+                if glimmer_near_cap(prompt, max_tokens, cap) {
+                    continue;
+                }
+                for fit in [false, true] {
+                    assert_eq!(
+                        admit_lane_budget(
+                            GenerationRoute::GlimmerAr,
+                            fit,
+                            prompt,
+                            max_tokens,
+                            cap,
+                            cap
+                        ),
+                        Ok(max_tokens),
+                        "prompt {prompt} max_tokens {max_tokens} fit {fit}"
+                    );
+                }
+            }
+            // The threshold itself (not the render it is given: the GPU replay
+            // receipt covers the call site): lanes keep everything below it.
+            let last_lane = cap - prompt - margin - 1;
+            assert!(!glimmer_near_cap(prompt, last_lane, cap), "prompt {prompt}");
+            assert!(
+                glimmer_near_cap(prompt, last_lane + 1, cap),
+                "prompt {prompt}"
+            );
+            // The legacy boundary never stays on the lanes.
+            assert!(glimmer_near_cap(prompt, cap - prompt, cap));
+        }
+        // Threshold at the HIPF-1385 repro lengths (replayed 163 rows, bare 82).
+        assert!(!glimmer_near_cap(82, 3949, cap));
+        assert!(glimmer_near_cap(163, 3949, cap));
+        assert!(glimmer_near_cap(77, usize::MAX, cap));
+    }
+
     /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
     /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
     #[test]
@@ -3043,6 +3308,7 @@ mod tests {
             route: GenerationRoute::Qwen4Ar,
             gpu_arch: String::new(),
             poisoned: false,
+            handoffs: Vec::new(),
         }
     }
 

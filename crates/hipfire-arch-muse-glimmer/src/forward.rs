@@ -101,6 +101,40 @@ pub fn decode_step(
     gpu.download_f32(&state.logits)
         .map_err(|e| format!("glimmer: download logits: {e:?}"))
 }
+
+/// [`decode_step`] with the logits left in `state.logits` (the engine loop's
+/// decode epoch).
+pub fn decode_step_device(
+    cfg: &GlimmerConfig,
+    weights: &GlimmerWeights,
+    state: &mut GlimmerState,
+    gpu: &mut Gpu,
+    token_id: u32,
+    position: u32,
+) -> Result<(), String> {
+    embed_lookup(cfg, weights, state, gpu, token_id)?;
+    decode_step_body(cfg, weights, state, gpu, position)
+}
+
+/// One chunk of [`prefill_with_capture`] without capture at `position`; with
+/// `head`, the last row's logits are left in `state.logits` (the engine
+/// loop's prompt epoch).
+pub fn prefill_chunk(
+    cfg: &GlimmerConfig,
+    weights: &GlimmerWeights,
+    state: &mut GlimmerState,
+    gpu: &mut Gpu,
+    chunk: &[u32],
+    position: u32,
+    head: bool,
+) -> Result<(), String> {
+    let mut no_capture = Vec::new();
+    let capture = CaptureBackend::Host {
+        layers: &[],
+        hidden_out: &mut no_capture,
+    };
+    prefill_chunk_batched(cfg, weights, state, gpu, chunk, position, capture, head).map(|_| ())
+}
 /// On-device sampled decode: same pipeline as [`decode_step`] but samples on
 /// the GPU and returns `(token, new_rng)` with only an 8-byte D2H.
 ///

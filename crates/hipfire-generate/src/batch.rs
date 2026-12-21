@@ -416,6 +416,7 @@ fn renders_at_assignment(route: GenerationRoute) -> bool {
             | GenerationRoute::Gemma4Ar
             | GenerationRoute::InklingAr
             | GenerationRoute::MapleAr
+            | GenerationRoute::GlimmerAr
     )
 }
 
@@ -9024,6 +9025,7 @@ mod tests {
     #[test]
     fn maple_renders_its_prompt_at_lane_assignment() {
         assert!(renders_at_assignment(GenerationRoute::MapleAr));
+        assert!(renders_at_assignment(GenerationRoute::GlimmerAr));
         assert!(!renders_at_assignment(GenerationRoute::QwenAr));
     }
 

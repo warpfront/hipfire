@@ -108,6 +108,8 @@ pub struct SpecDone {
     /// a window lane: the drafter saw only its resident part, and the lane
     /// counts windows by other rules (HIPF-605).
     pub stats: Option<MtpRequestStats>,
+    /// The drafter's own done fields ([`Speculator::done_fields`]).
+    pub fields: Option<serde_json::Value>,
 }
 
 impl SpecDone {
@@ -120,6 +122,7 @@ impl SpecDone {
             },
             block: d.drafter.block_size(),
             stats: Some(d.drafter.request_stats()),
+            fields: d.drafter.done_fields(),
         }
     }
 }
