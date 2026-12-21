@@ -4298,6 +4298,14 @@ impl Gpu {
                 1usize,
                 32u32,
             )
+        } else if self.w5_experts {
+            (
+                "gemv_w5_moe_k8_gfx12",
+                kernels::GEMV_W5_MOE_K8_GFX12_SRC,
+                "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            )
         } else {
             (module, src, func, rows_per_block, block_threads)
         };

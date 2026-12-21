@@ -1194,6 +1194,7 @@ pub(crate) fn run() {
                         | crate::cli::Qwen4ExpertGrid::W3
                         | crate::cli::Qwen4ExpertGrid::Hybrid
                         | crate::cli::Qwen4ExpertGrid::W6
+                        | crate::cli::Qwen4ExpertGrid::W5
                         | crate::cli::Qwen4ExpertGrid::HybridW6
                 )
             );
@@ -1201,6 +1202,7 @@ pub(crate) fn run() {
             args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Trellis3);
         let w3_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W3);
         let w6_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W6);
+        let w5_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W5);
         let parse_layer_list = |spec: &str, flag: &str| -> std::collections::BTreeSet<usize> {
             let mut set = std::collections::BTreeSet::new();
             for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1261,6 +1263,7 @@ pub(crate) fn run() {
                 trellis3_experts,
                 w3_experts,
                 w6_experts,
+                w5_experts,
             )
         };
         match result {

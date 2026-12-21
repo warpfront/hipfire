@@ -46,6 +46,7 @@ use sha2::{Digest, Sha256};
 pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 pub(crate) const RECORD_VERSION_W6: u32 = 2;
+pub(crate) const RECORD_VERSION_W5: u32 = 3;
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
 /// Provenance label of `--qwen4-expert-grid symmetric` without records.
@@ -195,6 +196,53 @@ impl MatrixCodes {
             scales,
             nibbles,
             hi2,
+        })
+    }
+
+    /// Build from unpacked 5-bit W5 codes (one `0..=31` value per weight).
+    pub(crate) fn from_codes_w5(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        let count = Self::checked_count(rows, k)?;
+        if scales.len() != count / GROUP {
+            return Err(format!(
+                "{} scales for a {rows}x{k} matrix, expected {}",
+                scales.len(),
+                count / GROUP
+            ));
+        }
+        if codes.len() != count {
+            return Err(format!(
+                "{} codes for a {rows}x{k} matrix, expected {count}",
+                codes.len()
+            ));
+        }
+        if let Some(bad) = codes.iter().position(|&code| code > 31) {
+            return Err(format!("code {} at index {bad} exceeds uint5", codes[bad]));
+        }
+        let nibbles = codes
+            .chunks_exact(2)
+            .map(|pair| (pair[0] & 0x0f) | ((pair[1] & 0x0f) << 4))
+            .collect();
+        let hi1 = codes
+            .chunks_exact(8)
+            .map(|oct| {
+                let mut byte = 0u8;
+                for (i, &c) in oct.iter().enumerate() {
+                    byte |= ((c >> 4) & 0x1) << i;
+                }
+                byte
+            })
+            .collect();
+        Ok(Self {
+            rows,
+            k,
+            scales,
+            nibbles,
+            hi2: hi1,
         })
     }
 
@@ -363,6 +411,42 @@ impl MatrixCodes {
         }
         Ok(out)
     }
+
+    /// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 / `W5G128` qt=65):
+    /// `[lo4 plane: M * K / 2][hi1 plane: M * K / 8][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w5(&self) -> Result<Vec<u8>, String> {
+        let count = self.rows * self.k;
+        let groups = count / GROUP;
+        let lo_bytes = count / 2;
+        let hi_bytes = count / 8;
+        if self.hi2.len() != hi_bytes {
+            return Err(format!(
+                "record has {} hi1 bytes, expected {hi_bytes} for 5-bit W5",
+                self.hi2.len()
+            ));
+        }
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; lo_bytes + hi_bytes + scales_bytes];
+        let (lo_plane, rest) = out.split_at_mut(lo_bytes);
+        let (hi_plane, scales_plane) = rest.split_at_mut(hi_bytes);
+        lo_plane.copy_from_slice(&self.nibbles);
+        hi_plane.copy_from_slice(&self.hi2);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W5 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            if scale_bits == 0 {
+                // Canonical zero group: code 16 = (lo=0, hi=1) => 16 - 16 = 0.
+                lo_plane[group * 64..(group + 1) * 64].fill(0x00);
+                hi_plane[group * 16..(group + 1) * 16].fill(0xFF);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `(scale, zero)` bits of a symmetric group: `z = f16(-8 s)`; a zero scale is
@@ -399,6 +483,8 @@ impl ExpertRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let version = if self.gate_up.hi2.is_empty() && self.down.hi2.is_empty() {
             RECORD_VERSION
+        } else if self.gate_up.hi2.len() == (self.gate_up.rows * self.gate_up.k) / 8 {
+            RECORD_VERSION_W5
         } else {
             RECORD_VERSION_W6
         };
@@ -424,7 +510,7 @@ impl ExpertRecord {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
-            if version == RECORD_VERSION_W6 {
+            if version == RECORD_VERSION_W6 || version == RECORD_VERSION_W5 {
                 out.extend_from_slice(&matrix.hi2);
             }
         }
@@ -439,7 +525,8 @@ impl ExpertRecord {
             u32::from_le_bytes(bytes[4 + index * 4..8 + index * 4].try_into().unwrap())
         };
         let version = word(0);
-        if version != RECORD_VERSION && version != RECORD_VERSION_W6 {
+        if version != RECORD_VERSION && version != RECORD_VERSION_W6 && version != RECORD_VERSION_W5
+        {
             return Err(format!("unsupported QXC1 version {version}"));
         }
         let (layer, expert) = (word(1), word(2));
@@ -454,6 +541,8 @@ impl ExpertRecord {
             let nibble_bytes = count / 2;
             let hi2_bytes = if version == RECORD_VERSION_W6 {
                 count / 4
+            } else if version == RECORD_VERSION_W5 {
+                count / 8
             } else {
                 0
             };

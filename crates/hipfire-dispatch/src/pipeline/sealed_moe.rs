@@ -3288,6 +3288,7 @@ fn with_layer_expert_layout<T>(
         gpu.tq3_experts(),
         gpu.w3_experts(),
         gpu.w6_experts(),
+        gpu.w5_experts(),
         gpu.mq4_experts_planar(),
     );
     if let Some(dtype) = call
@@ -3301,13 +3302,15 @@ fn with_layer_expert_layout<T>(
         gpu.set_tq3_experts(dtype.is_tq3());
         gpu.set_w3_experts(dtype.is_w3());
         gpu.set_w6_experts(dtype.is_w6());
+        gpu.set_w5_experts(dtype.is_w5());
         gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
     }
     let out = f(gpu);
     gpu.set_tq3_experts(prev.0);
     gpu.set_w3_experts(prev.1);
     gpu.set_w6_experts(prev.2);
-    gpu.set_mq4_experts_planar(prev.3);
+    gpu.set_w5_experts(prev.3);
+    gpu.set_mq4_experts_planar(prev.4);
     out
 }
 

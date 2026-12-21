@@ -70,6 +70,10 @@ const QWEN4_QT_W3G128: u8 = 61;
 const QWEN4_QT_W6G256: u8 = 62;
 /// W6G128 (qt=63): 6.125 bpw symmetric planar W6 routed down (98 B/128 weights effective, group_size 128).
 const QWEN4_QT_W6G128: u8 = 63;
+/// W5G256 (qt=64): 5.125 bpw symmetric planar W5 routed gate/up (82 B/128 weights effective, group_size 256).
+const QWEN4_QT_W5G256: u8 = 64;
+/// W5G128 (qt=65): 5.125 bpw symmetric planar W5 routed down (82 B/128 weights effective, group_size 128).
+const QWEN4_QT_W5G128: u8 = 65;
 /// One FWHT-256 segment: the unit the encoder rotates and the decode GEMV/GEMM
 /// assert (`assert!(k % 256 == 0)`).  A payload that only satisfied the
 /// 32-weight block size would pass every byte count here and then either panic
@@ -456,6 +460,8 @@ fn source_dtype_name(quant_type: u8) -> Option<&'static str> {
         QWEN4_QT_W3G128 => Some("W3G128"),
         QWEN4_QT_W6G256 => Some("W6G256"),
         QWEN4_QT_W6G128 => Some("W6G128"),
+        QWEN4_QT_W5G256 => Some("W5G256"),
+        QWEN4_QT_W5G128 => Some("W5G128"),
         _ => None,
     }
 }
@@ -694,6 +700,28 @@ fn validate_weight_geometry(
             let (row_stride, extent) =
                 quantized_extent(&info.shape, &entry.name, DType::W6G128, 128)?;
             (Some(DType::W6G128), extent, row_stride)
+        }
+        QWEN4_QT_W5G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt64 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W5G256, 256)?;
+            (Some(DType::W5G256), extent, row_stride)
+        }
+        QWEN4_QT_W5G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt65 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W5G128, 128)?;
+            (Some(DType::W5G128), extent, row_stride)
         }
         QWEN4_QT_FP8E4M3B128 => {
             if info.group_size != 128 {
@@ -1841,6 +1869,8 @@ fn routed_tensors_symmetric(hfq: &HfqFile, names: &[&str]) -> Result<bool, Qwen4
             || (info.quant_type == QWEN4_QT_W3G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
             || (info.quant_type == QWEN4_QT_W6G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
             || (info.quant_type == QWEN4_QT_W6G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W5G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W5G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
         {
             // W3 and W6 are symmetric by construction and carry no zero-point header.
             continue;

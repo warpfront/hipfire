@@ -6215,6 +6215,8 @@ impl Qwen4MoeLayerRuntime {
             || down_dtype.is_w3()
             || gate_up_dtype.is_w6()
             || down_dtype.is_w6()
+            || gate_up_dtype.is_w5()
+            || down_dtype.is_w5()
             || gate_up_dtype.is_tq3()
             || down_dtype.is_tq3();
         if planar {
@@ -7614,7 +7616,8 @@ impl Qwen4MoeLayerRuntime {
         let layer_auto_sym = self.resource_gate_up_dtype.is_mq4_planar()
             || self.resource_gate_up_dtype.is_tq3()
             || self.resource_gate_up_dtype.is_w3()
-            || self.resource_gate_up_dtype.is_w6();
+            || self.resource_gate_up_dtype.is_w6()
+            || self.resource_gate_up_dtype.is_w5();
         if layer_auto_sym {
             // DESIGN F1 (planar), TQ3 (3.25 bpw trellis), and W3 (3.125 bpw planar) are symmetric
             // by construction and do not carry QT44/QT53 zero-point headers.
@@ -14286,6 +14289,7 @@ impl Qwen4GpuForward {
                 let mut tq3_layers = 0usize;
                 let mut w3_layers = 0usize;
                 let mut w6_layers = 0usize;
+                let mut w5_layers = 0usize;
                 let mut other_layers = 0usize;
                 for layer_ref in &bundle.weights.layer_refs {
                     if let Some(moe_w) = layer_ref.ffn.moe() {
@@ -14314,20 +14318,36 @@ impl Qwen4GpuForward {
                                     "layer has mismatched W6 expert dtypes {:?}/{:?}",
                                     gu.dtype, dn.dtype
                                 )));
+                            } else if gu.dtype == DType::W5G256 && dn.dtype == DType::W5G128 {
+                                w5_layers += 1;
+                            } else if gu.dtype.is_w5() || dn.dtype.is_w5() {
+                                return Err(invalid(format!(
+                                    "layer has mismatched W5 expert dtypes {:?}/{:?}",
+                                    gu.dtype, dn.dtype
+                                )));
                             } else {
                                 other_layers += 1;
                             }
                         }
                     }
                 }
-                if tq3_layers > 0 && (w3_layers > 0 || w6_layers > 0 || other_layers > 0) {
+                if tq3_layers > 0
+                    && (w3_layers > 0 || w6_layers > 0 || w5_layers > 0 || other_layers > 0)
+                {
                     return Err(invalid(format!(
-                        "mixed TQ3 routed expert families (tq3={tq3_layers}, w3={w3_layers}, w6={w6_layers}, other={other_layers}) are not supported"
+                        "mixed TQ3 routed expert families (tq3={tq3_layers}, w3={w3_layers}, w5={w5_layers}, w6={w6_layers}, other={other_layers}) are not supported"
                     )));
                 }
                 gpu.set_tq3_experts(tq3_layers > 0);
-                gpu.set_w3_experts(w3_layers > 0 && w6_layers == 0 && other_layers == 0);
-                gpu.set_w6_experts(w6_layers > 0 && w3_layers == 0 && other_layers == 0);
+                gpu.set_w3_experts(
+                    w3_layers > 0 && w5_layers == 0 && w6_layers == 0 && other_layers == 0,
+                );
+                gpu.set_w6_experts(
+                    w6_layers > 0 && w3_layers == 0 && w5_layers == 0 && other_layers == 0,
+                );
+                gpu.set_w5_experts(
+                    w5_layers > 0 && w3_layers == 0 && w6_layers == 0 && other_layers == 0,
+                );
                 let planar = if other_layers == 0 {
                     false
                 } else {
@@ -14336,11 +14356,16 @@ impl Qwen4GpuForward {
                         .expert_layout_planar()
                         .map_err(|error| invalid(error.to_string()))?
                 };
-                if (w3_layers > 0 || w6_layers > 0)
-                    && (other_layers > 0 || (w3_layers > 0 && w6_layers > 0))
+                if (w3_layers > 0 || w5_layers > 0 || w6_layers > 0)
+                    && (other_layers > 0
+                        || [w3_layers > 0, w5_layers > 0, w6_layers > 0]
+                            .into_iter()
+                            .filter(|&x| x)
+                            .count()
+                            > 1)
                 {
                     eprintln!(
-                        "  qwen4 hybrid routed experts: {other_layers} MQ4 ({}) + {w3_layers} W3 + {w6_layers} W6 layers",
+                        "  qwen4 hybrid routed experts: {other_layers} MQ4 ({}) + {w3_layers} W3 + {w5_layers} W5 + {w6_layers} W6 layers",
                         if planar { "planar" } else { "shipped" }
                     );
                 }
@@ -14738,6 +14763,7 @@ impl Qwen4GpuForward {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
                     let layer_is_a8_only = layer.resource_gate_up_dtype.is_tq3()
                         || layer.resource_gate_up_dtype.is_w3()
+                        || layer.resource_gate_up_dtype.is_w5()
                         || layer.resource_gate_up_dtype.is_w6();
                     layer.generic_a8 = a8_wanted && layer.symmetric;
                     layer.generic_a4 = !layer_is_a8_only

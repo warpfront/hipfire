@@ -1059,6 +1059,12 @@ pub enum DType {
     /// W6-G128 (qt=63): FWHT-128 rotated 6.125 bpw symmetric planar W6 routed down
     /// (`[lo4: M*K/2][hi2: M*K/4][scales: M*(K/128)*2]`, `w = sc * (q - 32)`, 98 B/128 weights).
     W6G128,
+    /// W5-G256 (qt=64): FWHT-256 rotated 5.125 bpw symmetric planar W5 routed gate/up
+    /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
+    W5G256,
+    /// W5-G128 (qt=65): FWHT-128 rotated 5.125 bpw symmetric planar W5 routed down
+    /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
+    W5G128,
 }
 
 impl DType {
@@ -1134,7 +1140,9 @@ impl DType {
             | DType::W3G256
             | DType::W3G128
             | DType::W6G256
-            | DType::W6G128 => 1, // byte-level
+            | DType::W6G128
+            | DType::W5G256
+            | DType::W5G128 => 1, // byte-level
         }
     }
 
@@ -1159,6 +1167,7 @@ impl DType {
             DType::TQ3G256 | DType::TQ3G128 => grouped(128, 52),
             DType::W3G256 | DType::W3G128 => grouped(128, 50),
             DType::W6G256 | DType::W6G128 => grouped(128, 98),
+            DType::W5G256 | DType::W5G128 => grouped(128, 82),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1247,14 +1256,24 @@ impl DType {
         matches!(self, DType::W6G256 | DType::W6G128)
     }
 
+    /// Whether this is one of the 5.125 bpw symmetric planar W5 routed-expert formats
+    /// (`W5G256` qt=64 gate/up, `W5G128` qt=65 down; 82 B per 128 weights effective).
+    pub fn is_w5(self) -> bool {
+        matches!(self, DType::W5G256 | DType::W5G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P | DType::TQ3G256 | DType::W3G256 | DType::W6G256 => DType::MQ4G256V2,
-            DType::MQ4G128V2P | DType::TQ3G128 | DType::W3G128 | DType::W6G128 => DType::MQ4G128V2,
+            DType::MQ4G256V2P | DType::TQ3G256 | DType::W3G256 | DType::W6G256 | DType::W5G256 => {
+                DType::MQ4G256V2
+            }
+            DType::MQ4G128V2P | DType::TQ3G128 | DType::W3G128 | DType::W6G128 | DType::W5G128 => {
+                DType::MQ4G128V2
+            }
             other => other,
         }
     }
@@ -1822,6 +1841,7 @@ pub struct Gpu {
     pub(crate) tq3_experts: bool,
     pub(crate) w3_experts: bool,
     pub(crate) w6_experts: bool,
+    pub(crate) w5_experts: bool,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3527,6 +3547,7 @@ impl Gpu {
             tq3_experts: false,
             w3_experts: false,
             w6_experts: false,
+            w5_experts: false,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

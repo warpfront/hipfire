@@ -149,7 +149,7 @@ struct SolveArgs {
     #[arg(long)]
     force: bool,
     /// Quantization bit-width: 4 = MQ4 symmetric (`s*(q-8)`), 3 = W3 MQ3-I4 symmetric (`d*(2*q-7)`),
-    /// 6 = W6 planar symmetric (`s*(q-32)`).
+    /// 5 = W5 planar symmetric (`s*(q-16)`), 6 = W6 planar symmetric (`s*(q-32)`).
     #[arg(long, default_value_t = 4)]
     bits: u8,
 }
@@ -464,9 +464,65 @@ fn sym_grid_w6(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
     (scales, codes)
 }
 
+/// 5-bit symmetric W5 grid (`s * (q - 16)`, `q in 0..=31`) with per-128-group clipped MSE scale.
+fn sym_grid_w5(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    const CLIPS: [f32; 5] = [0.84, 0.88, 0.92, 0.96, 1.00];
+    let groups = rows * k / GROUP;
+    let mut scales = Vec::with_capacity(groups);
+    let mut codes = vec![0u8; rows * k];
+    for (values, out_codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
+        let mut amax = 0.0f32;
+        for &v in values {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            scales.push(0u16);
+            out_codes.fill(16u8);
+            continue;
+        }
+        let mut best_bits = 0u16;
+        let mut best_err = f64::INFINITY;
+        for &clip in &CLIPS {
+            let bits = f32_to_f16((amax * clip) / 15.5);
+            let sc = f16_to_f32(bits);
+            if !(sc.is_finite() && sc > 0.0) {
+                continue;
+            }
+            let inv = 1.0 / sc;
+            let mut err = 0.0f64;
+            for &v in values {
+                let c = (v * inv + 16.0).round().clamp(0.0, 31.0);
+                let q = (c - 16.0) * sc;
+                let diff = f64::from(v - q);
+                err += diff * diff;
+            }
+            if err < best_err {
+                best_err = err;
+                best_bits = bits;
+            }
+        }
+        let sc = f16_to_f32(best_bits);
+        if !(sc.is_finite() && sc > 0.0) {
+            scales.push(0u16);
+            out_codes.fill(16u8);
+            continue;
+        }
+        scales.push(best_bits);
+        let inv = 1.0 / sc;
+        for (dst, &v) in out_codes.iter_mut().zip(values) {
+            *dst = (v * inv + 16.0).round().clamp(0.0, 31.0) as u8;
+        }
+    }
+    (scales, codes)
+}
+
 fn sym_grid_for_bits(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u8>) {
     match bits {
         3 => sym_grid_w3(w, rows, k),
+        5 => sym_grid_w5(w, rows, k),
         6 => sym_grid_w6(w, rows, k),
         _ => sym_grid(w, rows, k),
     }
@@ -487,6 +543,10 @@ fn dequant_for_bits(scales: &[f32], codes: &[u8], bits: u8) -> Vec<f32> {
         if bits == 3 {
             for (value, &code) in out.iter_mut().zip(codes) {
                 *value = (2.0 * f32::from(code) - 7.0) * scale;
+            }
+        } else if bits == 5 {
+            for (value, &code) in out.iter_mut().zip(codes) {
+                *value = (f32::from(code) - 16.0) * scale;
             }
         } else if bits == 6 {
             for (value, &code) in out.iter_mut().zip(codes) {
@@ -641,6 +701,7 @@ fn gptq_solve(
                     (
                         match bits {
                             3 => 4u8,
+                            5 => 16u8,
                             6 => 32u8,
                             _ => 8u8,
                         },
@@ -649,6 +710,9 @@ fn gptq_solve(
                 } else if bits == 3 {
                     let code = ((value as f32 / scale + 7.0) * 0.5).round().clamp(0.0, 7.0);
                     (code as u8, f64::from((2.0 * code - 7.0) * scale))
+                } else if bits == 5 {
+                    let code = (value as f32 / scale + 16.0).round().clamp(0.0, 31.0);
+                    (code as u8, f64::from((code - 16.0) * scale))
                 } else if bits == 6 {
                     let code = (value as f32 / scale + 32.0).round().clamp(0.0, 63.0);
                     (code as u8, f64::from((code - 32.0) * scale))
@@ -716,6 +780,7 @@ fn refit_scales(
                 let code = f64::from(codes[r * k + b * GROUP + c]);
                 centered[r * GROUP + c] = match bits {
                     3 => 2.0 * code - 7.0,
+                    5 => code - 16.0,
                     6 => code - 32.0,
                     _ => code - 8.0,
                 };
@@ -938,6 +1003,8 @@ fn pack_matrix(
 ) -> Result<MatrixCodes, String> {
     if bits == 6 {
         MatrixCodes::from_codes_w6(rows, k, scales, codes)
+    } else if bits == 5 {
+        MatrixCodes::from_codes_w5(rows, k, scales, codes)
     } else {
         MatrixCodes::from_codes(rows, k, scales, codes)
     }
@@ -1516,8 +1583,8 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     if args.workers == 0 {
         return Err("--workers must be at least 1".to_string());
     }
-    if !matches!(args.bits, 3 | 4 | 6) {
-        return Err(format!("--bits must be 3, 4, or 6, got {}", args.bits));
+    if !matches!(args.bits, 3 | 4 | 5 | 6) {
+        return Err(format!("--bits must be 3, 4, 5, or 6, got {}", args.bits));
     }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
         return Err("--alphas must be non-negative finite numbers".to_string());

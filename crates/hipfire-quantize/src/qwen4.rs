@@ -118,6 +118,13 @@ const W6G128_GROUP_SIZE: u64 = 128;
 const W6G128_GROUP_BYTES: u64 = 98;
 const W6G256_QUANT_TYPE: u8 = 62;
 const W6G128_QUANT_TYPE: u8 = 63;
+/// W5G256 (qt=64) / W5G128 (qt=65): 5.125 bpw symmetric planar W5 (82 B/128 weights effective).
+const W5G256_GROUP_SIZE: u64 = 256;
+const W5G256_GROUP_BYTES: u64 = 164;
+const W5G128_GROUP_SIZE: u64 = 128;
+const W5G128_GROUP_BYTES: u64 = 82;
+const W5G256_QUANT_TYPE: u8 = 64;
+const W5G128_QUANT_TYPE: u8 = 65;
 /// MQ6G256V2 (qt=47) shares the aligned-K 256 group with MQ4G256V2 but carries
 /// four more bits per weight (200 B/group instead of 136 B/group).
 const MQ6G256V2_GROUP_SIZE: u64 = 256;
@@ -265,6 +272,8 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::W3G128
             | DType::W6G256
             | DType::W6G128
+            | DType::W5G256
+            | DType::W5G128
     )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +311,9 @@ pub(crate) struct Qwen4Options<'a> {
     /// `--qwen4-expert-grid w6`: encode/pack every routed expert in the 6.125 bpw
     /// symmetric planar W6 format (`W6G256` gate/up, `W6G128` down).
     pub(crate) w6_experts: bool,
+    /// `--qwen4-expert-grid w5`: encode/pack every routed expert in the 5.125 bpw
+    /// symmetric planar W5 format (`W5G256` gate/up, `W5G128` down).
+    pub(crate) w5_experts: bool,
 }
 
 impl<'a> Qwen4Options<'a> {
@@ -319,6 +331,7 @@ impl<'a> Qwen4Options<'a> {
             trellis3_experts: false,
             w3_experts: false,
             w6_experts: false,
+            w5_experts: false,
         }
     }
 
@@ -337,6 +350,7 @@ impl<'a> Qwen4Options<'a> {
             trellis3_experts: false,
             w3_experts: false,
             w6_experts: false,
+            w5_experts: false,
         }
     }
 }
@@ -439,6 +453,7 @@ pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -455,6 +470,7 @@ pub(crate) fn run_cli_with_mode(
     trellis3_experts: bool,
     w3_experts: bool,
     w6_experts: bool,
+    w5_experts: bool,
 ) -> Result<Qwen4Summary, Qwen4Error> {
     let mut options = Qwen4Options::new(input, output);
     options.mode = mode;
@@ -466,6 +482,7 @@ pub(crate) fn run_cli_with_mode(
     options.trellis3_experts = trellis3_experts;
     options.w3_experts = w3_experts;
     options.w6_experts = w6_experts;
+    options.w5_experts = w5_experts;
     write_qwen4_artifact(&options)
 }
 
@@ -523,6 +540,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         options.trellis3_experts,
         options.w3_experts,
         options.w6_experts,
+        options.w5_experts,
         options.hybrid_mq4_layers.as_ref(),
         options.hybrid_w6_layers.as_ref(),
     )?;
@@ -3547,6 +3565,8 @@ fn matrix_quant_type(dtype: DType) -> Result<(u8, u32), Qwen4Error> {
         DType::W3G128 => Ok((W3G128_QUANT_TYPE, W3G128_GROUP_SIZE as u32)),
         DType::W6G256 => Ok((W6G256_QUANT_TYPE, W6G256_GROUP_SIZE as u32)),
         DType::W6G128 => Ok((W6G128_QUANT_TYPE, W6G128_GROUP_SIZE as u32)),
+        DType::W5G256 => Ok((W5G256_QUANT_TYPE, W5G256_GROUP_SIZE as u32)),
+        DType::W5G128 => Ok((W5G128_QUANT_TYPE, W5G128_GROUP_SIZE as u32)),
         other => Err(Qwen4Error::Invalid(format!(
             "Qwen4 matrix quant dtype {other:?} has no wire tag; add it to matrix_quant_type"
         ))),
@@ -3568,6 +3588,8 @@ fn quantized_data_len_for_dtype(dtype: DType, rows: u64, k: u64) -> Result<u64, 
         DType::W3G128 => (W3G128_GROUP_SIZE, W3G128_GROUP_BYTES, true),
         DType::W6G256 => (W6G256_GROUP_SIZE, W6G256_GROUP_BYTES, true),
         DType::W6G128 => (W6G128_GROUP_SIZE, W6G128_GROUP_BYTES, true),
+        DType::W5G256 => (W5G256_GROUP_SIZE, W5G256_GROUP_BYTES, true),
+        DType::W5G128 => (W5G128_GROUP_SIZE, W5G128_GROUP_BYTES, true),
         _ => {
             return Err(Qwen4Error::Invalid(format!(
                 "unsupported Qwen4 matrix quant dtype {dtype:?}"
@@ -3878,6 +3900,7 @@ fn plan_entries(
     trellis3_experts: bool,
     w3_experts: bool,
     w6_experts: bool,
+    w5_experts: bool,
     hybrid_mq4_layers: Option<&BTreeSet<usize>>,
     hybrid_w6_layers: Option<&BTreeSet<usize>>,
 ) -> Result<EntryPlan, Qwen4Error> {
@@ -3988,6 +4011,11 @@ fn plan_entries(
                         match kind {
                             ExpertKind::GateUp => DType::W6G256,
                             ExpertKind::Down => DType::W6G128,
+                        }
+                    } else if w5_experts {
+                        match kind {
+                            ExpertKind::GateUp => DType::W5G256,
+                            ExpertKind::Down => DType::W5G128,
                         }
                     } else if layer_is_w3 {
                         match kind {
@@ -4284,6 +4312,8 @@ fn plan_matrix_recipe(plan: &EntryPlan) -> Value {
             W3G128_QUANT_TYPE => "W3G128",
             W6G256_QUANT_TYPE => "W6G256",
             W6G128_QUANT_TYPE => "W6G128",
+            W5G256_QUANT_TYPE => "W5G256",
+            W5G128_QUANT_TYPE => "W5G128",
             Q8F16_QUANT_TYPE => "Q8F16",
             _ => "unknown",
         };
@@ -4320,6 +4350,10 @@ fn build_metadata(
         .entries
         .iter()
         .any(|e| matches!(e.kind, EntryKind::Quant(DType::W6G256 | DType::W6G128)));
+    let is_w5 = plan
+        .entries
+        .iter()
+        .any(|e| matches!(e.kind, EntryKind::Quant(DType::W5G256 | DType::W5G128)));
     let (gu_qt, gu_fmt, gu_gs, dn_qt, dn_fmt, dn_gs) = if is_tq3 {
         (
             TQ3G256_QUANT_TYPE,
@@ -4337,6 +4371,15 @@ fn build_metadata(
             W6G128_QUANT_TYPE,
             "W6G128",
             W6G128_GROUP_SIZE,
+        )
+    } else if is_w5 {
+        (
+            W5G256_QUANT_TYPE,
+            "W5G256",
+            W5G256_GROUP_SIZE,
+            W5G128_QUANT_TYPE,
+            "W5G128",
+            W5G128_GROUP_SIZE,
         )
     } else if is_w3 {
         (
@@ -4878,18 +4921,27 @@ fn plan_expert_calibration<'a>(
         };
         let production_ok = match matrix {
             ExpertMatrix::GateUp => {
-                matches!(dtype, DType::MQ4G256V2 | DType::W3G256 | DType::W6G256)
+                matches!(
+                    dtype,
+                    DType::MQ4G256V2 | DType::W3G256 | DType::W5G256 | DType::W6G256
+                )
             }
-            ExpertMatrix::Down => matches!(dtype, DType::MQ4G128V2 | DType::W3G128 | DType::W6G128),
+            ExpertMatrix::Down => {
+                matches!(
+                    dtype,
+                    DType::MQ4G128V2 | DType::W3G128 | DType::W5G128 | DType::W6G128
+                )
+            }
         };
         if !production_ok {
             return Err(Qwen4Error::Invalid(format!(
-                "{} is planned as {dtype:?}; --qwen4-expert-codes packs MQ4/W3/W6 routed experts",
+                "{} is planned as {dtype:?}; --qwen4-expert-codes packs MQ4/W3/W5/W6 routed experts",
                 entry.name
             )));
         }
         let is_w6 = matches!(dtype, DType::W6G256 | DType::W6G128);
-        let active_set = if is_w6 {
+        let is_w5 = matches!(dtype, DType::W5G256 | DType::W5G128);
+        let active_set = if is_w6 || is_w5 {
             set
         } else if matches!(dtype, DType::W3G256 | DType::W3G128) {
             w3_set.or(set)
@@ -4900,11 +4952,16 @@ fn plan_expert_calibration<'a>(
             active_set
                 .and_then(|s| {
                     if is_w6
-                        && !s
-                            .load(layer, 0)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|r| !r.gate_up.hi2.is_empty())
+                        && !s.load(layer, 0).ok().flatten().is_some_and(|r| {
+                            r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 4
+                        })
+                    {
+                        return None;
+                    }
+                    if is_w5
+                        && !s.load(layer, 0).ok().flatten().is_some_and(|r| {
+                            r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 8
+                        })
                     {
                         return None;
                     }
@@ -4934,10 +4991,13 @@ fn plan_expert_calibration<'a>(
             None => expected.no_record_matrices += experts as usize,
         }
     }
-    let has_w6 = entries
-        .iter()
-        .any(|e| matches!(e.kind, EntryKind::Quant(DType::W6G256 | DType::W6G128)));
-    if w3_set.is_none() && !has_w6 {
+    let has_w6_or_w5 = entries.iter().any(|e| {
+        matches!(
+            e.kind,
+            EntryKind::Quant(DType::W6G256 | DType::W6G128 | DType::W5G256 | DType::W5G128)
+        )
+    });
+    if w3_set.is_none() && !has_w6_or_w5 {
         if let Some((layer, _)) = set
             .into_iter()
             .flat_map(|set| set.layers())
@@ -5014,13 +5074,15 @@ fn stream_calibrated_experts(
         )));
     };
     let invalid = |message: String| Qwen4Error::Invalid(format!("{}: {message}", entry.name));
-    let (matrix, is_w3, is_w6) = match dtype {
-        DType::MQ4G256V2 => (ExpertMatrix::GateUp, false, false),
-        DType::MQ4G128V2 => (ExpertMatrix::Down, false, false),
-        DType::W3G256 => (ExpertMatrix::GateUp, true, false),
-        DType::W3G128 => (ExpertMatrix::Down, true, false),
-        DType::W6G256 => (ExpertMatrix::GateUp, false, true),
-        DType::W6G128 => (ExpertMatrix::Down, false, true),
+    let (matrix, is_w3, is_w6, is_w5) = match dtype {
+        DType::MQ4G256V2 => (ExpertMatrix::GateUp, false, false, false),
+        DType::MQ4G128V2 => (ExpertMatrix::Down, false, false, false),
+        DType::W3G256 => (ExpertMatrix::GateUp, true, false, false),
+        DType::W3G128 => (ExpertMatrix::Down, true, false, false),
+        DType::W6G256 => (ExpertMatrix::GateUp, false, true, false),
+        DType::W6G128 => (ExpertMatrix::Down, false, true, false),
+        DType::W5G256 => (ExpertMatrix::GateUp, false, false, true),
+        DType::W5G128 => (ExpertMatrix::Down, false, false, true),
         other => {
             return Err(invalid(format!(
                 "{other:?} routed experts cannot be written from expert records"
@@ -5041,11 +5103,18 @@ fn stream_calibrated_experts(
     } else {
         calibration.set
     };
-    let layer_has_records = is_w6
-        && layer
+    let layer_has_records = if is_w6 {
+        layer
             .and_then(|l| active_set.and_then(|s| s.load(l, 0).ok().flatten()))
-            .is_some_and(|r| !r.gate_up.hi2.is_empty());
-    if is_w6 && !layer_has_records {
+            .is_some_and(|r| r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 4)
+    } else if is_w5 {
+        layer
+            .and_then(|l| active_set.and_then(|s| s.load(l, 0).ok().flatten()))
+            .is_some_and(|r| r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 8)
+    } else {
+        false
+    };
+    if (is_w6 || is_w5) && !layer_has_records {
         // Parallel clipped symmetric planar W6 RTN encoding across experts in chunks of 32.
         use rayon::prelude::*;
         let chunk_experts = 32u64;
@@ -5076,7 +5145,11 @@ fn stream_calibrated_experts(
                             }
                         }
                     }
-                    quantize_w6_planar_rotated(&vals, rows_usize, k_usize)
+                    if is_w5 {
+                        quantize_w5_planar_rotated(&vals, rows_usize, k_usize)
+                    } else {
+                        quantize_w6_planar_rotated(&vals, rows_usize, k_usize)
+                    }
                 })
                 .collect();
             for (i, packed) in encoded.into_iter().enumerate() {
@@ -5126,6 +5199,8 @@ fn stream_calibrated_experts(
                     solved.pack_w3()
                 } else if is_w6 {
                     solved.pack_w6()
+                } else if is_w5 {
+                    solved.pack_w5()
                 } else {
                     match matrix {
                         ExpertMatrix::GateUp => solved.pack_mq4g256v2(),
@@ -5273,6 +5348,95 @@ fn quantize_w6_planar_rotated(rotated: &[f32], rows: usize, k: usize) -> Vec<u8>
                     | (((q_buf[4 * j + 1] >> 4) & 0x03) << 2)
                     | (((q_buf[4 * j + 2] >> 4) & 0x03) << 4)
                     | (((q_buf[4 * j + 3] >> 4) & 0x03) << 6);
+            }
+            row_sc[g * 2..g * 2 + 2].copy_from_slice(&best_bits.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Encode already-FWHT-rotated weights (`[rows, k]`, `k % 128 == 0`) into the 5.125 bpw
+/// symmetric planar W5 wire layout:
+///   `[lo4 plane: rows * (k / 2)][hi1 plane: rows * (k / 8)][scales plane: rows * (k / 128) * 2]`
+/// Dequantized value: `sc * (q - 16)` for 5-bit unsigned code `q = lo4 | (hi1 << 4)` in `0..=31`.
+fn quantize_w5_planar_rotated(rotated: &[f32], rows: usize, k: usize) -> Vec<u8> {
+    use hipfire_quantize::float16::{f16_to_f32, f32_to_f16};
+    const CLIPS: [f32; 5] = [0.84, 0.88, 0.92, 0.96, 1.00];
+    debug_assert_eq!(rotated.len(), rows * k);
+    debug_assert_eq!(k % 128, 0);
+
+    let groups_per_row = k / 128;
+    let lo_plane_bytes = rows * (k / 2);
+    let hi_plane_bytes = rows * (k / 8);
+    let sc_plane_bytes = rows * groups_per_row * 2;
+    let mut out = vec![0u8; lo_plane_bytes + hi_plane_bytes + sc_plane_bytes];
+    let (lo_plane, rest) = out.split_at_mut(lo_plane_bytes);
+    let (hi_plane, sc_plane) = rest.split_at_mut(hi_plane_bytes);
+
+    let mut q_buf = [16u8; 128];
+    for r in 0..rows {
+        let row_src = &rotated[r * k..(r + 1) * k];
+        let row_lo = &mut lo_plane[r * (k / 2)..(r + 1) * (k / 2)];
+        let row_hi = &mut hi_plane[r * (k / 8)..(r + 1) * (k / 8)];
+        let row_sc = &mut sc_plane[r * groups_per_row * 2..(r + 1) * groups_per_row * 2];
+
+        for g in 0..groups_per_row {
+            let grp = &row_src[g * 128..(g + 1) * 128];
+            let mut amax = 0.0f32;
+            for &v in grp {
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let best_bits = if amax == 0.0 || !amax.is_finite() {
+                q_buf.fill(16u8);
+                0u16
+            } else {
+                let mut best_bits = f32_to_f16(amax / 15.5);
+                let mut best_err = f64::INFINITY;
+                for &clip in &CLIPS {
+                    let bits = f32_to_f16((amax * clip) / 15.5);
+                    let sc = f16_to_f32(bits);
+                    if !(sc.is_finite() && sc > 0.0) {
+                        continue;
+                    }
+                    let inv = 1.0 / sc;
+                    let mut err = 0.0f64;
+                    for &v in grp {
+                        let q = (v * inv + 16.0).round().clamp(0.0, 31.0);
+                        let diff = f64::from(v - (q - 16.0) * sc);
+                        err += diff * diff;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_bits = bits;
+                    }
+                }
+                let sc = f16_to_f32(best_bits);
+                if !(sc.is_finite() && sc > 0.0) {
+                    q_buf.fill(16u8);
+                    0u16
+                } else {
+                    let inv = 1.0 / sc;
+                    for (dst, &v) in q_buf.iter_mut().zip(grp) {
+                        *dst = (v * inv + 16.0).round().clamp(0.0, 31.0) as u8;
+                    }
+                    best_bits
+                }
+            };
+
+            let glo = &mut row_lo[g * 64..(g + 1) * 64];
+            for j in 0..64 {
+                glo[j] = (q_buf[2 * j] & 0x0F) | ((q_buf[2 * j + 1] & 0x0F) << 4);
+            }
+            let ghi = &mut row_hi[g * 16..(g + 1) * 16];
+            for j in 0..16 {
+                let mut byte = 0u8;
+                for bit in 0..8 {
+                    byte |= ((q_buf[8 * j + bit] >> 4) & 0x01) << bit;
+                }
+                ghi[j] = byte;
             }
             row_sc[g * 2..g * 2 + 2].copy_from_slice(&best_bits.to_le_bytes());
         }
@@ -5551,6 +5715,8 @@ impl Qwen4ReopenPlan {
                     | W3G128_QUANT_TYPE
                     | W6G256_QUANT_TYPE
                     | W6G128_QUANT_TYPE
+                    | W5G256_QUANT_TYPE
+                    | W5G128_QUANT_TYPE
                     | QWEN4_I64_QUANT_TYPE
             ) {
                 return Err(Qwen4Error::Invalid(format!(
@@ -5788,6 +5954,12 @@ fn validate_non_i64_output_entry_len(
         }
         W6G128_QUANT_TYPE => {
             validate_quantized_output_len(name, shape, data_len, DType::W6G128)?;
+        }
+        W5G256_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::W5G256)?;
+        }
+        W5G128_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::W5G128)?;
         }
         other => {
             return Err(Qwen4Error::Invalid(format!(

@@ -12625,3 +12625,13 @@ pub const QWEN4_MOE_EP_A8_W6_SRC: &str = concat!(
 /// Single-row and batched MoE GEMV kernels for `W6G256` / `W6G128` (6.125 bpw planar W6) on gfx1201.
 pub const GEMV_W6_MOE_K8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemv_w6_moe_k8.gfx12.hip");
+/// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 / `W5G128` qt=65) A8 grouped MoE WMMA
+/// kernels on gfx1201: zero-LDS branchless SWAR 5-bit unpack.
+pub const QWEN4_MOE_EP_A8_W5_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_w5.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `W5G256` / `W5G128` (5.125 bpw planar W5) on gfx1201.
+pub const GEMV_W5_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_w5_moe_k8.gfx12.hip");

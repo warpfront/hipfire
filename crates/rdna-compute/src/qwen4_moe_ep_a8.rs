@@ -58,6 +58,8 @@ pub const EP_A8_TQ3_MODULE: &str = "qwen4_moe_ep_a8_tq3_gfx12";
 pub const EP_A8_W3_MODULE: &str = "qwen4_moe_ep_a8_w3_gfx12";
 /// Module of the 6.125 bpw symmetric planar W6 (`W6G256` / `W6G128`) A8 MoE WMMA entries.
 pub const EP_A8_W6_MODULE: &str = "qwen4_moe_ep_a8_w6_gfx12";
+/// Module of the 5.125 bpw symmetric planar W5 (`W5G256` / `W5G128`) A8 MoE WMMA entries.
+pub const EP_A8_W5_MODULE: &str = "qwen4_moe_ep_a8_w5_gfx12";
 
 /// Developer kill switch for the optimized fused gate/up + rotate128 + b128 down A8 route
 /// (`=0` disables for A/B comparison against the legacy unfused A8 chain; default on).
@@ -228,6 +230,33 @@ pub fn ep_a8_w6_down_symbol(nt: usize) -> Option<&'static str> {
     Some(match nt {
         1 => "qwen4_moe_ep_a8_w6_down_nt1",
         2 => "qwen4_moe_ep_a8_w6_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_w5_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_w5_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar unfused gate/up entry.
+pub fn ep_a8_w5_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_w5_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar down entry.
+pub fn ep_a8_w5_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_down_nt1",
+        2 => "qwen4_moe_ep_a8_w5_down_nt2",
         _ => return None,
     })
 }
@@ -698,6 +727,35 @@ impl Gpu {
                 )?;
             }
         }
+        if self.w5_experts {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_w5_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_rot)?;
+                let f_gu = ep_a8_w5_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_w5_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_w5g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_w5g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_w5g128_moe_ninepath_d4_gfx1201",
+                "gemv_w5g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_w5_moe_k8_gfx12",
+                    kernels::GEMV_W5_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
         self.prewarm_moe_down_combine()
     }
 
@@ -979,6 +1037,7 @@ impl Gpu {
         let tq3 = self.tq3_experts;
         let w3 = self.w3_experts;
         let w6 = self.w6_experts;
+        let w5 = self.w5_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(false, grouped_rows));
         let (module, src, func) = if tq3 {
             let f = ep_a8_tq3_gate_up_rot_symbol(nt)
@@ -992,6 +1051,10 @@ impl Gpu {
             let f = ep_a8_w6_gate_up_rot_symbol(nt)
                 .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
             (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+        } else if w5 {
+            let f = ep_a8_w5_gate_up_rot_symbol(nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
         } else {
             let f = ep_a8_opt_gate_up_rot_symbol(planar, nt)
                 .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
@@ -1115,6 +1178,7 @@ impl Gpu {
         let tq3 = self.tq3_experts;
         let w3 = self.w3_experts;
         let w6 = self.w6_experts;
+        let w5 = self.w5_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(true, grouped_rows));
         let (module, src, func) = if tq3 {
             let f = ep_a8_tq3_down_symbol(nt)
@@ -1128,6 +1192,10 @@ impl Gpu {
             let f = ep_a8_w6_down_symbol(nt)
                 .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
             (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+        } else if w5 {
+            let f = ep_a8_w5_down_symbol(nt)
+                .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+            (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
         } else {
             let f = ep_a8_opt_down_symbol(planar, nt)
                 .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
@@ -1388,6 +1456,7 @@ impl Gpu {
         let tq3 = self.tq3_experts;
         let w3 = self.w3_experts;
         let w6 = self.w6_experts;
+        let w5 = self.w5_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(down, grouped_rows));
         let (module, src, func) = if tq3 {
             let f = if down {
@@ -1413,6 +1482,14 @@ impl Gpu {
             }
             .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
             (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+        } else if w5 {
+            let f = if down {
+                ep_a8_w5_down_symbol(nt)
+            } else {
+                ep_a8_w5_gate_up_symbol(nt)
+            }
+            .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+            (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
         } else {
             let f = if down {
                 ep_a8_down_symbol(planar, nt)
