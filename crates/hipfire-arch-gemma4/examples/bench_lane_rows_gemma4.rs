@@ -257,7 +257,7 @@ fn main() {
             })
             .collect();
         let ms = time(&mut gpu, &mut |gpu| {
-            begin_lane_round(gpu, &dcfg, &mut lane_scratch, &lane_rows).unwrap();
+            begin_lane_round(gpu, &dcfg, &mut lane_scratch, &slots, &lane_rows).unwrap();
             let mut prev = vec![token; n];
             for _ in 0..draft {
                 let s = lane_scratch.as_ref().unwrap();

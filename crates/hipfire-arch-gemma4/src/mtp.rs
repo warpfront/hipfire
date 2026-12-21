@@ -117,7 +117,7 @@ impl EagleProgram for Gemma4Eagle {
                     .begin_round(gpu, row.hidden, row.position, row.row_cached)
             }
             (EagleKv::Resident, _) => Err("gemma4 drafter: a resident round has one row".into()),
-            (EagleKv::Lanes(_), rows) => {
+            (EagleKv::Lanes(slots), rows) => {
                 let rows: Vec<LaneDraftRow<'_>> = rows
                     .iter()
                     .map(|r| LaneDraftRow {
@@ -127,7 +127,7 @@ impl EagleProgram for Gemma4Eagle {
                         hidden: r.hidden,
                     })
                     .collect();
-                begin_lane_round(gpu, &self.config, &mut self.lanes, &rows)
+                begin_lane_round(gpu, &self.config, &mut self.lanes, slots, &rows)
             }
         }
     }

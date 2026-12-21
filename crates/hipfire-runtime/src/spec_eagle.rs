@@ -431,33 +431,49 @@ pub fn draft_lanes(
     slots: &LaneSlots,
     lanes: &[EagleLane<'_>],
 ) -> Result<Vec<Vec<u32>>, String> {
+    plan_lane_round(
+        lanes,
+        |l| (&l.drafter.core, l.k),
+        |k| {
+            let rows: Vec<EagleRow<'_>> = lanes
+                .iter()
+                .map(|l| l.drafter.row(l.lane, l.position))
+                .collect();
+            let seeds: Vec<u32> = lanes.iter().map(|l| l.seed).collect();
+            let mut core = lock(&lanes[0].drafter.core)?;
+            draft_round(
+                &mut *core.program,
+                gpu,
+                target,
+                EagleKv::Lanes(slots),
+                &rows,
+                &seeds,
+                k,
+            )
+        },
+    )
+}
+
+/// The plan of a shared round over `lanes` (`lane` gives each lane's core
+/// and `k`): every lane forks one core, `round` drafts the largest `k`, and
+/// each block keeps its lane's `k + 1` tokens. `round` runs only for a
+/// non-empty set of lanes.
+fn plan_lane_round<L, C>(
+    lanes: &[L],
+    lane: impl Fn(&L) -> (&Arc<C>, usize),
+    round: impl FnOnce(usize) -> Result<Vec<Vec<u32>>, String>,
+) -> Result<Vec<Vec<u32>>, String> {
     let Some(first) = lanes.first() else {
         return Ok(Vec::new());
     };
-    if lanes
-        .iter()
-        .any(|l| !Arc::ptr_eq(&l.drafter.core, &first.drafter.core))
-    {
+    let core = lane(first).0;
+    if lanes.iter().any(|l| !Arc::ptr_eq(lane(l).0, core)) {
         return Err("eagle drafter: the lanes fork different drafters".into());
     }
-    let rows: Vec<EagleRow<'_>> = lanes
-        .iter()
-        .map(|l| l.drafter.row(l.lane, l.position))
-        .collect();
-    let seeds: Vec<u32> = lanes.iter().map(|l| l.seed).collect();
-    let k = lanes.iter().map(|l| l.k).max().unwrap_or(0);
-    let mut core = lock(&first.drafter.core)?;
-    let mut blocks = draft_round(
-        &mut *core.program,
-        gpu,
-        target,
-        EagleKv::Lanes(slots),
-        &rows,
-        &seeds,
-        k,
-    )?;
-    for (block, lane) in blocks.iter_mut().zip(lanes) {
-        block.truncate(lane.k + 1);
+    let k = lanes.iter().map(|l| lane(l).1).max().unwrap_or(0);
+    let mut blocks = round(k)?;
+    for (block, l) in blocks.iter_mut().zip(lanes) {
+        block.truncate(lane(l).1 + 1);
     }
     Ok(blocks)
 }
@@ -736,5 +752,50 @@ impl MtpDrafter for EagleDrafter {
 
     fn name(&self) -> &'static str {
         "eagle"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plan a round over `lanes` (core, `k`) with a round that drafts `k`
+    /// tokens for every lane. Returns the round's `k` and each block's length.
+    fn plan(lanes: &[(Arc<u8>, usize)]) -> Result<(usize, Vec<usize>), String> {
+        let mut ran = None;
+        let blocks = plan_lane_round(
+            lanes,
+            |l| (&l.0, l.1),
+            |k| {
+                ran = Some(k);
+                Ok(vec![vec![0; k + 1]; lanes.len()])
+            },
+        )?;
+        Ok((
+            ran.expect("round ran"),
+            blocks.iter().map(Vec::len).collect(),
+        ))
+    }
+
+    // The GPU half of a shared round stays outside the CPU tests: whether the
+    // lane store takes the shared round at all (`LaneStore::draft_all`
+    // returns `None` for per-lane rounds, HIPF-1521 mutant R4) shows only in
+    // the speed ABBA of the lane gate.
+    #[test]
+    fn a_lane_round_drafts_the_largest_k_and_trims_each_lane() {
+        let core = Arc::new(0u8);
+        let lanes = [(core.clone(), 1), (core.clone(), 3), (core, 0)];
+        assert_eq!(plan(&lanes), Ok((3, vec![2, 4, 1])));
+        let none: &[(Arc<u8>, usize)] = &[];
+        let blocks = plan_lane_round(none, |l| (&l.0, l.1), |_| unreachable!("no round"));
+        assert_eq!(blocks, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_lane_round_refuses_lanes_of_different_drafters() {
+        let core = Arc::new(0u8);
+        let lanes = [(core.clone(), 2), (core, 2), (Arc::new(0u8), 2)];
+        let err = plan(&lanes).unwrap_err();
+        assert!(err.contains("different drafters"), "{err}");
     }
 }
