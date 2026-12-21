@@ -21,7 +21,7 @@
 
 use crate::carrier::Qwen35Bundle;
 use crate::forward_slots::vmm::{
-    mode_of, vmm_executor_supports, vmm_format_of, vmm_map_room, VmmLayerKv, VmmRoute,
+    mode_of, vmm_executor_supports_weights, vmm_format_of, vmm_map_room, VmmLayerKv,
 };
 use crate::forward_slots::{
     embed_lookup_slots, final_logits_per_slot, run_layers_slots, LayerKvAddr, SlotKvTier,
@@ -145,7 +145,7 @@ impl SharedLaneScratch {
             .map(|(i, _)| i)
             .collect();
         let worst = gpu
-            .vmm_flash_decode_plan(
+            .vmm_flash_decode_plan_nonexact(
                 format,
                 config.n_heads,
                 config.n_kv_heads,
@@ -666,7 +666,7 @@ fn run_lane_epoch(
             let max_ctx_len = (rows.positions.iter().copied().max().unwrap_or(0) + 1).max(1);
             let format = shared.format;
             let flash = gpu
-                .vmm_flash_decode_plan(
+                .vmm_flash_decode_plan_nonexact(
                     format,
                     cfg.n_heads,
                     cfg.n_kv_heads,
@@ -1143,14 +1143,28 @@ impl LaneStateFamily for Qwen35Bundle {
             return Err("qwen35 engine lanes require VMM KV".into());
         }
         let format = vmm_format_of(&self.kv_cache)?;
-        let shared_supported = vmm_executor_supports(
-            gpu,
-            &self.weights,
-            &self.config,
-            &self.kv_cache,
-            VmmRoute::Nonexact,
-        )
-        .is_ok();
+        let shared_check = vmm_executor_supports_weights(gpu, &self.weights, &self.config)
+            .and_then(|()| {
+                gpu.vmm_flash_decode_plan_nonexact(
+                    format,
+                    self.config.n_heads,
+                    self.config.n_kv_heads,
+                    self.config.head_dim,
+                    self.kv_cache.max_seq,
+                    self.kv_cache.vmm_logical_bound(),
+                )
+                .map(drop)
+                .map_err(|e| format!("VMM executor: {e}"))
+            });
+        let shared_supported = match shared_check {
+            Ok(()) => true,
+            Err(why) => {
+                eprintln!(
+                    "[daemon] qwen35 engine lanes shared epoch unsupported ({why}); exact-only"
+                );
+                false
+            }
+        };
         let is_kv_layer: Vec<bool> = self
             .config
             .layer_types
