@@ -28,6 +28,7 @@ pub mod gemma;
 pub mod glimmer;
 pub mod glimmer_spec;
 pub mod inkling;
+pub mod lfm2;
 pub mod maple;
 pub mod mesh;
 pub mod plain;
@@ -80,6 +81,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::MiniMaxAr,
     crate::ar::GenerationRoute::MiniMaxSpec,
+    crate::ar::GenerationRoute::LfmAr,
+    crate::ar::GenerationRoute::LfmSpec,
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
     crate::ar::GenerationRoute::Deepseek4Ar,
@@ -221,6 +224,7 @@ struct AutoLoopLoad<'a> {
     is_gemma4: bool,
     is_maple: bool,
     is_dots_ocr: bool,
+    lfm2_text: bool,
     qwen4_profile: Option<&'a hipfire_arch_qwen4::config::Qwen4Profile>,
     /// `Some((engine_auto_supported, deepseek4_admits_ok))` when a
     /// single-device DeepSeek4 bundle is loaded.
@@ -251,6 +255,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             deepseek4_ar,
             qwen2_ar,
             dots_ocr_text_ar,
+            load.lfm2_text,
         )
     })
 }
@@ -263,6 +268,13 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
             is_gemma4: m.gemma4().is_some(),
             is_maple: m.maple().is_some(),
             is_dots_ocr: m.dots_ocr().is_some(),
+            lfm2_text: m.lfm2moe().is_some_and(|b| {
+                b.vision_weights.is_none()
+                    && m.pp == 1
+                    && m.ep.is_none()
+                    && hipfire_arch_lfm2moe::engine_lane_formats_supported(&b.config, &b.weights)
+                        .is_ok()
+            }),
             qwen4_profile: m.qwen4().map(|b| &b.config.profile),
             deepseek4: m
                 .deepseek4()
@@ -320,12 +332,13 @@ fn auto_runs_engine(
     deepseek4_ar: bool,
     qwen2_ar: bool,
     dots_ocr_text_ar: bool,
+    lfm2_text: bool,
 ) -> bool {
     gemma4
         || deepseek4_ar
         || qwen2_ar
         || dots_ocr_text_ar
-        || (maple && gpu_arch == "gfx1151")
+        || ((maple || lfm2_text) && gpu_arch == "gfx1151")
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
@@ -418,6 +431,7 @@ fn capabilities(
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
                 | GenerationRoute::MiniMaxSpec
+                | GenerationRoute::LfmSpec
                 | GenerationRoute::DotsOcr
                 | GenerationRoute::GlimmerSpec
         ) {
@@ -631,9 +645,12 @@ impl RequestRun {
         self
     }
 
-    /// MiniMax AR samples as its singleton route: xorshift64* and nucleus.
+    /// MiniMax AR and LFM2 AR sample as their singleton routes: xorshift64* and nucleus.
     fn with_route(mut self, route: crate::ar::GenerationRoute, seed: u32) -> Self {
-        if route == crate::ar::GenerationRoute::MiniMaxAr {
+        if matches!(
+            route,
+            crate::ar::GenerationRoute::MiniMaxAr | crate::ar::GenerationRoute::LfmAr
+        ) {
             self.deepseek4_rng = Some((
                 hipfire_arch_deepseek4::sampling::Xorshift::new(seed.into()),
                 0,
@@ -1488,7 +1505,7 @@ mod tests {
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch, false, false, false),
+                    auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1498,33 +1515,38 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false),
+                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false),
+                auto_runs_engine(true, false, None, arch, false, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false),
+                auto_runs_engine(false, true, None, arch, false, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
+            assert_eq!(
+                auto_runs_engine(false, false, None, arch, false, false, false, true),
+                arch == "gfx1151",
+                "LFM2 text {arch}"
+            );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false),
+                auto_runs_engine(false, false, None, arch, true, false, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false),
+                auto_runs_engine(false, false, None, arch, false, true, false, false),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true),
+                auto_runs_engine(false, false, None, arch, false, false, true, false),
                 "dots-ocr {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false, false, false),
+                !auto_runs_engine(false, false, None, arch, false, false, false, false),
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
@@ -1571,6 +1593,7 @@ mod tests {
             is_gemma4: false,
             is_maple: false,
             is_dots_ocr: false,
+            lfm2_text: false,
             qwen4_profile: None,
             deepseek4: None,
         };
@@ -2292,7 +2315,7 @@ mod tests {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
         // Slice 1 keeps `auto` on legacy for Qwen3.5: no family condition holds for it.
         assert!(!auto_runs_engine(
-            false, false, None, "gfx1151", false, false, false
+            false, false, None, "gfx1151", false, false, false, false
         ));
     }
 }

@@ -3066,6 +3066,9 @@ fn engine_lane_policy_admits(
     if matches!(route, GenerationRoute::LlamaAr | GenerationRoute::QwenAr) {
         return temp <= 0.0 || sampled;
     }
+    if route == GenerationRoute::LfmAr {
+        return !request_sets_min_tokens(msg) && (temp <= 0.0 || sampled);
+    }
     // Maple decodes greedy on both loops, so a sampled request takes a lane too.
     !request_sets_min_tokens(msg)
         && (temp <= 0.0 || sampled || route == GenerationRoute::MapleAr)
@@ -9226,6 +9229,38 @@ mod tests {
             assert!(!engine_lane_policy_admits(route, &with_stop, 0.0, true));
             assert!(!engine_lane_policy_admits(route, &with_min, 0.0, true));
         }
+
+        // LfmAr supports stop sequences and staged sampling, but not min_tokens.
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.0,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &with_stop,
+            0.0,
+            false
+        ));
+        assert!(!engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &with_min,
+            0.0,
+            true
+        ));
+        assert!(!engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.7,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.7,
+            true
+        ));
     }
 
     #[test]

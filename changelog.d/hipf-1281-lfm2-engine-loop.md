@@ -1,0 +1,4 @@
+### Engine loop: LFM2.5 dense and MoE text routes
+
+- **Added: LFM2.5 (arch 11) dense and MoE text AR (`lfm_ar`) and n-gram speculation (`lfm_spec`) run on the shared G12 engine loop (HIPF-1281).** Both variants reuse the declarative step program of `hipfire-arch-lfm2moe` and preserve KV and convolution state across turns. Concurrent requests decode in one forward per lane epoch via `Step::GatedShortConvLanes`, masked `LaneAttention`, and batched bias-aware MoE routes. Partial n-gram accepts roll back convolution state in one multi-layer launch.
+- **Changed: `generation.engine_loop = "auto"` selects the engine loop for gated LFM2.5 text loads on `gfx1151` (HIPF-1281).** Explicit `legacy` stays available, non-`gfx1151` targets stay on legacy, LFM2-VL keeps its vision route, and LFM3 (arch 26) stays untouched.

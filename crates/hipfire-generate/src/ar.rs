@@ -3594,6 +3594,11 @@ pub fn generate(
             ) {
                 return;
             }
+            // A drafter capacity miss (`spec_to_ar`) falls through to the
+            // legacy loop, which writes KV/conv without the engine's record.
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
@@ -3638,6 +3643,45 @@ pub fn generate(
                     stop,
                 );
                 return;
+            }
+            if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(GenerationRoute::LfmAr) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::lfm2::try_run_lfm2_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                tools,
+                messages_history,
+                max_think_tokens,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+                stop,
+            ) {
+                return;
+            }
+            // Invalidate engine live state before falling through to legacy.
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
             }
             let _ = (
                 budget_alert_at_tok,

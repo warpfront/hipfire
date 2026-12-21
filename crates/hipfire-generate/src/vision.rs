@@ -3921,6 +3921,9 @@ pub fn generate_lfm2_vl(
     }
 
     // Cross-conversation cold reset (mirrors dense::generate_lfm2moe).
+    if let Some(state) = m.state.as_deref_mut() {
+        state.session_commit_live(&[]);
+    }
     let _ = m.lfm2moe_mut().unwrap().state.reset(gpu);
     m.seq_pos = 0;
     m.conversation_tokens.clear();
