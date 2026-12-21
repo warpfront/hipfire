@@ -46,8 +46,9 @@
 //! each, the AR chain is `forward_token` teacher-forced on the greedy continuation
 //! (three fresh passes, bit-equal to each other). The retained AR replay count of the
 //! three passes is 0 under `hip` and exactly `3 x rows - 1` under `auto`: the first
-//! forward records the tape, and each later forward replays it. One forward that adds
-//! more than one replay fails. Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
+//! forward records the tape, and each later forward replays it. One forward with a clean
+//! observation window that adds more than one replay fails (see `ar_step` for the limit
+//! after a tape swap). Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
 //! of R rows (intent `NativeExact`, verify keys armed: the first of each ring half
 //! records, later ones replay), each committed at keep 1 (the shape of the RCA
 //! history), compare every raw `f32::to_bits` of R x vocab logits and every wide
@@ -503,9 +504,14 @@ impl Rig {
         // One observation window per forward, opened before it and closed after it. A re-arm
         // (`rearm_after_layout_growth`, the longctx4k QSA growth) inside the forward starts
         // at 0 too. A tape that `select_retained_tape` swaps in keeps its own window, which
-        // can hold replays of forwards outside `ar_step` (the G2 terminal repair). Each
-        // replay records the position of its forward, so only replays at `position` count.
-        // A one-row forward replays at most once, so a count above 1 is a miscount.
+        // can hold replays of forwards outside `ar_step` (a G2 window). Each replay records
+        // the position of its forward, so only replays at `position` count. A one-row
+        // forward replays at most once, so a count above 1 is a miscount.
+        // ponytail: after a swap the window is per controller, so the filter cannot tell a
+        // double replay at `position` that follows a stale replay (`[Q, P, P]`) from one
+        // replay; it counts 1. G1 has no stale window and its exact total catches a miscount;
+        // G2 checks no total. Drop the filter when the swap moves the open window to the
+        // incoming controller (HIPF-1572).
         let position = self.position();
         self.gpu.replay.begin_replay_observation_window();
         self.bundle
@@ -927,7 +933,8 @@ impl Rig {
             first.tokens
         ));
         // Under `auto` the first forward of the three passes records the tape (or re-arms and
-        // records it, longctx4k) and each later forward replays it.
+        // records it, longctx4k) and each later forward replays it. A later prefix that does
+        // not grow the QSA context would replay its first forward too (`3 x len`).
         let want = match self.backend {
             Backend::Hip => 0,
             Backend::Auto => 3 * len as u64 - 1,
