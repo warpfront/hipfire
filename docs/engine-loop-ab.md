@@ -57,6 +57,21 @@ request also records its committed token ids and positions; tokens are then
 compared on ids as well as text. A family that emits no ids is compared on text
 only.
 
+Every daemon that the harness starts (A/B, perf, `--batch` and `--conc`), and
+the `hipfire` CLI of `--conc`, runs with `HIPFIRE_CHAT_CURRENT_DATE=2026-12-19`
+(`CHAT_DATE` in the script). This value replaces a value in the caller env. To
+use a different date, set it in the route `env`. The chat render adds the date
+to a leading system message (`JinjaChatFrame::render_messages`). A template
+that reads it puts it in the prompt. For example, MiniMax-M2 renders
+`Current date: 2026-12-19`.
+
+Without the pin, each request with a system turn gets a new prompt on each UTC
+day, and its ids can change (HIPF-1556). Thus the receipts of a template that
+reads the date compare across days only with the pin. A receipt from a harness
+without the pin (before HIPF-1557) holds the UTC date of its run day. Compare
+its ids only with a run on that day, or with a run that sets that date in the
+route `env`.
+
 ## Route file
 
 ```json
@@ -76,7 +91,8 @@ only.
 `load` is passed verbatim as the daemon `load` params. Spec variants are their
 own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 `"draft": "<path>"`. `env` is applied to both arms. Never put
-`HIPFIRE_ENGINE_LOOP` in it, because the harness sets that per arm.
+`HIPFIRE_ENGINE_LOOP` in it, because the harness sets that per arm. A
+`HIPFIRE_CHAT_CURRENT_DATE` in it replaces the date pin (see Run).
 
 - `spec_noise` (default false): compare the speculation counters loosely (see
   below). Set it only for a route whose legacy counters are nondeterministic
