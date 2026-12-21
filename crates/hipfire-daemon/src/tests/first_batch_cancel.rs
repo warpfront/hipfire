@@ -61,7 +61,7 @@ impl Write for RetryAtTerminal<'_> {
 
 #[test]
 fn first_batch_cancel_allows_retry_on_aborted_line() {
-    let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+    let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let routes = [
         ("hipf842-qwen4", GenerationRoute::Qwen4Ar),
         ("hipf842-gemma4", GenerationRoute::Gemma4Ar),
@@ -131,7 +131,7 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
 
 #[test]
 fn batch_seed_refusal_allows_retry_on_error_line() {
-    let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+    let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (id, attempt) = ("hipf863-seed-refusal", 863);
     let mut valid = Vec::new();
     let seed = serde_json::json!(7);

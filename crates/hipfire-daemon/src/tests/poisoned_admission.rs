@@ -35,7 +35,7 @@ fn poisoned_generate_refusals_retire_reader_and_singleton_owners() {
         }
     }
 
-    let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+    let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_terminal_control();
     batch_clear_all_terminals();
     for (id, attempt, singleton) in [("reader", 101, false), ("singleton", 102, true)] {
