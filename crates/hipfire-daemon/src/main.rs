@@ -571,30 +571,6 @@ fn write_typed_error(
 /// The request's wire `seed`, or `None` after refusing an out-of-domain one
 /// (negative, fractional, non-numeric) with a typed `validation` error — a
 /// client fault, never an `internal` one.
-/// Retire the poisoned scheduler until unload/reload. Its driver has already
-/// retired the admissions it owned. Preserve the daemon inbox admissions so
-/// the generate handler can claim each request's poison refusal.
-fn apply_batch_drive_result(
-    res: Result<(), BatchDriveError>,
-    tag: &str,
-    batch_scheduler: &mut Option<ContinuousBatchScheduler>,
-    continuous_batch_size: &mut usize,
-    batch_poisoned: &mut Option<String>,
-) {
-    match res {
-        Ok(()) => {}
-        Err(BatchDriveError::Gpu(e)) => eprintln!("{tag} drive failed (attested): {e}"),
-        Err(BatchDriveError::Poisoned(e)) => {
-            eprintln!(
-                "{tag} drive poisoned (unattested): {e} — generation poisoned until unload/reload"
-            );
-            *batch_scheduler = None;
-            *continuous_batch_size = 1;
-            *batch_poisoned = Some(e);
-        }
-    }
-}
-
 fn client_seed_or_refuse(
     stdout: &mut impl std::io::Write,
     id: &str,
@@ -4163,9 +4139,11 @@ fn main() {
                                     &mut stdout,
                                     &mut inbox,
                                 );
-                                apply_batch_drive_result(
+                                request_guards::apply_batch_drive_result(
                                     drive_res,
                                     "[batch][EP]",
+                                    hipfire_generate::ar::GenerationRoute::QwenAr,
+                                    &mut stdout,
                                     &mut batch_scheduler,
                                     &mut continuous_batch_size,
                                     &mut batch_poisoned,
@@ -4193,6 +4171,13 @@ fn main() {
                             Some(route) => (true, route),
                             None => (false, hipfire_generate::ar::GenerationRoute::QwenAr),
                         };
+                    let batch_route = if qwen4_lanes {
+                        engine_route.unwrap_or(hipfire_generate::ar::GenerationRoute::Qwen4Ar)
+                    } else if lane_family {
+                        lane_route
+                    } else {
+                        hipfire_generate::ar::GenerationRoute::QwenAr
+                    };
                     let batch_eligible = if !singleton_handoff
                         && batch_scheduler.is_some()
                         && (!qwen4_batch || qwen4_lanes)
@@ -4219,14 +4204,7 @@ fn main() {
                         if batch_check_abort(id, gen_attempt_id, admission) {
                             request_guards::emit_first_batch_cancel(
                                 &mut stdout,
-                                if qwen4_lanes {
-                                    engine_route
-                                        .unwrap_or(hipfire_generate::ar::GenerationRoute::Qwen4Ar)
-                                } else if lane_family {
-                                    lane_route
-                                } else {
-                                    hipfire_generate::ar::GenerationRoute::QwenAr
-                                },
+                                batch_route,
                                 id,
                                 gen_attempt_id,
                                 admission,
@@ -4391,9 +4369,11 @@ fn main() {
                                         &mut stdout,
                                         &mut inbox,
                                     );
-                                    apply_batch_drive_result(
+                                    request_guards::apply_batch_drive_result(
                                         drive_res,
                                         "[batch]",
+                                        lane_route,
+                                        &mut stdout,
                                         &mut batch_scheduler,
                                         &mut continuous_batch_size,
                                         &mut batch_poisoned,
@@ -4431,9 +4411,11 @@ fn main() {
                                             &mut stdout,
                                             &mut inbox,
                                         );
-                                    apply_batch_drive_result(
+                                    request_guards::apply_batch_drive_result(
                                         drive_res,
                                         "[batch]",
+                                        batch_route,
+                                        &mut stdout,
                                         &mut batch_scheduler,
                                         &mut continuous_batch_size,
                                         &mut batch_poisoned,
@@ -4566,9 +4548,16 @@ fn main() {
                         &mut stdout,
                         &mut inbox,
                     ) {
-                        apply_batch_drive_result(
+                        // The promoted drive serves Qwen4 lanes or the Qwen35 VMM batch.
+                        let route = match m.qwen4() {
+                            Some(_) => hipfire_generate::ar::GenerationRoute::Qwen4Ar,
+                            None => hipfire_generate::ar::GenerationRoute::QwenAr,
+                        };
+                        request_guards::apply_batch_drive_result(
                             drive_res,
                             "[batch]",
+                            route,
+                            &mut stdout,
                             &mut batch_scheduler,
                             &mut continuous_batch_size,
                             &mut batch_poisoned,

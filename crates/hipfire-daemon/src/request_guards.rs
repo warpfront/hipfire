@@ -1,6 +1,7 @@
 //! Daemon-loop helpers kept out of main.rs: guards that answer or end the
 //! process before a request runs, and small load/generate message readers.
 
+use hipfire_engine::scheduler::{BatchDriveError, ContinuousBatchScheduler};
 use hipfire_engine::terminal::{
     batch_clear_terminal_at_generation, BatchAttemptScope, BatchGeneration,
 };
@@ -198,6 +199,46 @@ pub(crate) fn refuse_ep_request(
     true
 }
 
+/// Retire the poisoned scheduler until unload/reload. Its driver has already
+/// retired the admissions it owned. Preserve the daemon inbox admissions so
+/// the generate handler can claim each request's poison refusal.
+/// An attested failure ends every request the scheduler still holds: a drive
+/// setup error returns before its driver serves (or fails) the queue.
+pub(crate) fn apply_batch_drive_result(
+    res: Result<(), BatchDriveError>,
+    tag: &str,
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    batch_scheduler: &mut Option<ContinuousBatchScheduler>,
+    continuous_batch_size: &mut usize,
+    batch_poisoned: &mut Option<String>,
+) {
+    match res {
+        Ok(()) => {}
+        Err(BatchDriveError::Gpu(e)) => {
+            eprintln!("{tag} drive failed (attested): {e}");
+            if let Some(sched) = batch_scheduler.as_mut() {
+                let error = format!("batch GPU error: {e}");
+                hipfire_generate::engine::serve::fail_terminals(
+                    route,
+                    sched,
+                    stdout,
+                    Vec::new(),
+                    &error,
+                );
+            }
+        }
+        Err(BatchDriveError::Poisoned(e)) => {
+            eprintln!(
+                "{tag} drive poisoned (unattested): {e} — generation poisoned until unload/reload"
+            );
+            *batch_scheduler = None;
+            *continuous_batch_size = 1;
+            *batch_poisoned = Some(e);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ep_refusal;
@@ -227,5 +268,87 @@ mod tests {
         assert!(ep_refusal(&json!({}), true, true)
             .expect("image refused")
             .starts_with("images are not supported at tp>1"));
+    }
+
+    /// HIPF-1495: a drive setup error (`BatchDriveError::Gpu` before the
+    /// serve loop) must still give each queued request one terminal.
+    #[test]
+    fn attested_drive_failure_ends_every_queued_request() {
+        use crate::TERMINAL_TEST_LOCK;
+        use hipfire_engine::scheduler::{
+            BatchDriveError, BatchPendingRequest, BatchSampling, ContinuousBatchScheduler,
+        };
+        use hipfire_engine::terminal::{
+            batch_announce_terminal, batch_clear_all_terminals, clear_terminal_control,
+            set_active_attempt_id, AttemptKey,
+        };
+        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+        clear_terminal_control();
+        batch_clear_all_terminals();
+        set_active_attempt_id(0);
+
+        let key = AttemptKey::new("hipf1495-queued", 1495);
+        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+        let mut sched = ContinuousBatchScheduler::new(1, 128);
+        assert!(sched.enqueue(BatchPendingRequest {
+            key: key.clone(),
+            admission,
+            original_msg: serde_json::json!({}),
+            prompt: String::new(),
+            prompt_tokens: vec![1],
+            started_in_think: false,
+            system: None,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            max_think_tokens: 0,
+            max_tokens: 1,
+            client_seed: None,
+            sampling: BatchSampling {
+                temp: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                repeat_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repeat_window: 0,
+            },
+        }));
+        let mut batch_scheduler = Some(sched);
+        let mut continuous_batch_size = 4;
+        let mut batch_poisoned = None;
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            super::apply_batch_drive_result(
+                Err(BatchDriveError::Gpu("qwen4 lanes not staged".into())),
+                "[test]",
+                super::GenerationRoute::Qwen4Ar,
+                &mut out,
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
+        }
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["id"], key.id);
+        assert_eq!(events[0]["attempt_id"], key.attempt_id);
+        let sched = batch_scheduler
+            .as_ref()
+            .expect("attested failure keeps the scheduler");
+        assert!(sched.inbox.is_empty() && sched.pending.is_empty());
+        assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
+        assert!(
+            batch_announce_terminal(&key.id, key.attempt_id).is_some(),
+            "the terminal retires the admission, so a same-key retry is admitted"
+        );
+
+        batch_clear_all_terminals();
+        clear_terminal_control();
+        set_active_attempt_id(0);
     }
 }
