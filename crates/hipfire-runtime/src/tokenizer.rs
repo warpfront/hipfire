@@ -1422,6 +1422,22 @@ impl Tokenizer {
         id == self.eos_id || self.eot_id == Some(id) || self.gen_eos_ids.contains(&id)
     }
 
+    /// All end-of-generation terminator IDs accepted by [`Self::is_terminator`].
+    pub fn terminator_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.eos_id];
+        if let Some(eot) = self.eot_id {
+            if !ids.contains(&eot) {
+                ids.push(eot);
+            }
+        }
+        for &id in &self.gen_eos_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// Keep `<|im_end|>` in the terminator set whenever this vocab carries it.
     ///
     /// Qwen ChatML templates close assistant turns with `<|im_end|>`. The

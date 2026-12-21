@@ -42,8 +42,9 @@ LOAD_ACK_FIELDS = ("arch", "continuous_batch_route", "continuous_batch_exact",
                    "continuous_batch_exact_greedy", "continuous_batch_nonexact")
 NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
-# `dflash_profit_ratio` is the Glimmer profit guard's spec/AR wall-time ratio.
-TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed|profit_ratio)$")
+# `dflash_profit_ratio` is the Glimmer profit guard's spec/AR wall-time ratio;
+# `spec_us_per_token` is the Qwen3.5/Qwen4 driver floor's observed wall-time rate.
+TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|_us_per_token|wall|time|timings?|elapsed|profit_ratio)$")
 # Speculation bookkeeping. Compared exactly unless the route sets "spec_noise": true
 # (Qwen4 MTP: these counters differ between two legacy processes with identical
 # tokens, HIPF-474); then judged by G-spec only. A field present on one arm only
@@ -770,7 +771,34 @@ ROUTE_KEYS = ("loop", "fallback", "engine")
 
 
 def done_view(done):
-    return {k: v for k, v in strip_timing(done).items() if k not in ROUTE_KEYS}
+    v = {k: v for k, v in strip_timing(done).items() if k not in ROUTE_KEYS}
+    # On a cold price cache, the first daemon calibrates and writes the snapshot
+    # (`source: "load-calibrated"`) and the second reads the identical snapshot
+    # (`source: "cache"`). `cold_windows` counts windows with a first-use
+    # event (graph capture, lazy JIT, or VMM page map), which varies with
+    # asynchronous abort timing and never changes decisions. Every numeric and
+    # decision field of `floor` stays strictly compared.
+    if isinstance(v.get("floor"), dict):
+        v["floor"] = {k: x for k, x in v["floor"].items() if k not in ("source", "cold_windows")}
+    return v
+
+
+# Unified-memory hosts compute `card_cap` from live free host RAM at load time,
+# so two back-to-back daemon processes can differ by a few pages even when every
+# static load parameter and `max_seq` match (HIPF-1286).
+CARD_CAP_TEXT = re.compile(r"\bcard \d+\b")
+
+
+def load_view(done):
+    v = {k: v for k, v in done_view(done).items() if k != "card_cap"}
+    summary = v.get("load_summary")
+    if isinstance(summary, dict):
+        s = dict(summary)
+        for key in ("context", "line"):
+            if isinstance(s.get(key), str):
+                s[key] = CARD_CAP_TEXT.sub("card <live>", s[key])
+        v["load_summary"] = s
+    return v
 
 
 # Note kinds. Only DIFF fails a scenario; UNEXERCISED marks a scenario that did not
@@ -834,7 +862,7 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(DIFF, f"[{i}] {name} error: {r['done'].get('message')}")
         dx, dy = done_view(x["done"]), done_view(y["done"])
         if sc == "load":
-            if dx != dy:
+            if load_view(x["done"]) != load_view(y["done"]):
                 note(DIFF, "loaded envelope differs")
             continue
         if sc.startswith("seeded"):
@@ -1121,8 +1149,17 @@ def self_test():
         return compare(sc, a, b, **kw)[0]
     same = [r("ab", tokens=3, finish_reason="stop", prefill_ms=1.0)]
     assert st("cold", same, [r("ab", tokens=3, finish_reason="stop", prefill_ms=9.0, loop="engine")]) == "equal"
-    assert st("cold", [r("ab", floor={"x_ms": 1, "k": 2})], [r("ab", floor={"x_ms": 5, "k": 2})]) == "equal"
+    assert st("cold", [r("ab", floor={"x_ms": 1, "spec_us_per_token": 12.3, "source": "load-calibrated", "cold_windows": 2, "k": 2})],
+              [r("ab", floor={"x_ms": 5, "spec_us_per_token": 14.7, "source": "cache", "cold_windows": 3, "k": 2})]) == "equal"
     assert st("cold", [r("ab", floor={"x_ms": 1, "k": 2})], [r("ab", floor={"x_ms": 1, "k": 3})]) == "diff"
+    # Live free-RAM `card_cap` moves between unified-memory processes, while
+    # `max_seq` and every static load field stay strictly compared (HIPF-1286).
+    assert st("load", [r("", typ="loaded", max_seq=8192, card_cap=16287584,
+                         load_summary={"context": "8192 (model 262144, card 16287584)", "line": "card 16287584"})],
+              [r("", typ="loaded", max_seq=8192, card_cap=16287429,
+                 load_summary={"context": "8192 (model 262144, card 16287429)", "line": "card 16287429"})]) == "equal"
+    assert st("load", [r("", typ="loaded", max_seq=8192, card_cap=16287584)],
+              [r("", typ="loaded", max_seq=4096, card_cap=16287429)]) == "diff"
     assert st("cold", [r("ab", w=[{"t_ms": 1}])], [r("ab", w=[{"t_ms": 2}])]) == "equal"
     assert st("cold", same, [r("ac", tokens=3, finish_reason="stop")]) == "diff"
     # Intended diff 2 needs the terminal id (HIPF-666 repro): a counted EOS

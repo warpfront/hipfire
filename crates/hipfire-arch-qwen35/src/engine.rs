@@ -1,0 +1,1871 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Björn Bösel
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! Qwen3.5 bindings for the G12 shared engine loop and runtime lane store
+//! ([`hipfire_runtime::lane_store`], [`LaneStateFamily`]).
+//!
+//! Single-stream text AR drives [`qwen35::forward_prefill_batch_ordinary`] on
+//! exact ordinary chunk boundaries (DeltaNet Q8 requant cadence depends on
+//! chunk cuts) and [`qwen35::forward_scratch`] for decode, preserving DeltaNet
+//! resume checkpoints and adaptive KV downshift.
+//!
+//! Concurrent AR lanes use [`LaneBackingPolicy::DescriptorSwap`]: each lane
+//! owns its own VMM [`KvCache`] and [`DeltaNetState`] (identical owner types
+//! to the resident bundle). Parking and unparking swap owners with zero GPU
+//! copies and invalidate captured decode graphs. [`EpochRecipe::LaneRows`]
+//! executes one shared [`run_layers_slots`] pass over all active rows (weights
+//! read once per epoch); [`EpochRecipe::ExactLaneRows`] runs each row on its
+//! own swapped-in state through [`qwen35::forward_scratch`] for singleton-exact
+//! bits.
+
+use crate::carrier::Qwen35Bundle;
+use crate::forward_slots::vmm::{
+    mode_of, vmm_executor_supports, vmm_format_of, vmm_map_room, VmmLayerKv, VmmRoute,
+};
+use crate::forward_slots::{
+    embed_lookup_slots, final_logits_per_slot, run_layers_slots, LayerKvAddr, SlotKvTier,
+};
+use crate::qwen35::{
+    self, DeltaNetState, LayerType, PrefillBatchScratch, Qwen35Config, Qwen35Scratch, Qwen35Weights,
+};
+use crate::speculative::{self, DeltaNetSnapshot, TurnCheckpoint};
+use hipfire_config::LaneRowExact;
+use hipfire_dispatch::pipeline::batched::q8_prefill_wmma_enabled;
+use hipfire_dispatch::pipeline::step_graph::{OpKind, StepGraph};
+use hipfire_runtime::batch_exact::ExactAck;
+use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
+use hipfire_runtime::kv_adaptive::KvAdaptive;
+use hipfire_runtime::kv_backend::KvBackend;
+use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
+use hipfire_runtime::llama::{KvCache, KvCacheExt, KvDims, KvLayers, KvTarget};
+use hipfire_runtime::mesh_family::{
+    EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
+    LaneTransferError, MeshFamily, MeshLanes,
+};
+use hipfire_runtime::mesh_split::PlannedCollective;
+use hipfire_runtime::multi_gpu::executor::{
+    BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
+    Result,
+};
+use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::slot_batch::SlotBatch;
+use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
+use rdna_compute::attention::VmmKvFormat;
+use rdna_compute::kv_slots::{validate_vmm_rows, VmmKvSlotDesc};
+use rdna_compute::{DType, Gpu, GpuTensor};
+
+/// Device budget of the flash-decode partials buffer for shared lane steps.
+const ENGINE_FLASH_PARTIALS_BYTES: usize = 256 << 20;
+
+/// The one band of a one-owner Qwen3.5 mesh: device 0.
+pub fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
+    match gpus.devices.as_mut_slice() {
+        [gpu] => Ok(gpu),
+        _ => Err("a Qwen3.5 engine mesh runs on one device".into()),
+    }
+}
+
+/// Hybrid KV + recurrent state manifest for a Qwen3.5 model.
+pub fn qwen35_state_manifest(cfg: &Qwen35Config) -> Vec<StateEntry> {
+    cfg.layer_types
+        .iter()
+        .enumerate()
+        .map(|(layer, lt)| match lt {
+            LayerType::FullAttention => {
+                StateEntry::new(StateKind::Kv { quant: "q8".into() }, layer)
+            }
+            LayerType::LinearAttention => StateEntry::new(StateKind::Recurrent, layer),
+        })
+        .collect()
+}
+
+/// Default DeltaNet checkpoint stride (matches legacy `ar.rs`).
+const DEFAULT_CKPT_INTERVAL: usize = 2048;
+
+/// Default DeltaNet checkpoint ring cap (matches legacy `ar.rs`).
+const DEFAULT_CKPT_MAX: usize = 8;
+
+/// Per-lane owner for `DescriptorSwap` concurrent AR serving.
+struct Qwen35LaneOwner {
+    kv: KvCache,
+    dn: DeltaNetState,
+    checkpoints: Vec<(usize, DeltaNetSnapshot)>,
+    user_turn_ckpt: Option<usize>,
+    /// Dedicated turn-start DeltaNet snapshot so an aborted lane can always
+    /// rewind to its `turn_start` prefix even after suffix prefill/decode.
+    turn_start_ckpt: Option<(usize, DeltaNetSnapshot)>,
+}
+
+impl Qwen35LaneOwner {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        if let Some((_, snap)) = self.turn_start_ckpt {
+            snap.free_gpu(gpu);
+        }
+        for (_, snap) in self.checkpoints {
+            snap.free_gpu(gpu);
+        }
+        let _ = self.kv.release_vmm_after(gpu, None);
+        self.dn.free_gpu(gpu);
+    }
+}
+
+/// Shared-step VMM scratch allocated only when `EpochRecipe::LaneRows` is
+/// admitted on this load.
+struct SharedLaneScratch {
+    format: VmmKvFormat,
+    kv_layer_ids: Vec<usize>,
+    descs_dev: Vec<GpuTensor>,
+    descs_host: Vec<VmmKvSlotDesc>,
+    descs_uploaded: Vec<Option<Vec<u8>>>,
+    row_slot_dev: GpuTensor,
+    flash_partials: GpuTensor,
+    model_max_seq: usize,
+    pbs: PrefillBatchScratch,
+    tokens_i32: Vec<i32>,
+    positions_i32: Vec<i32>,
+    row_slot_i32: Vec<i32>,
+    row_gen: Vec<u64>,
+}
+
+impl SharedLaneScratch {
+    fn new(
+        gpu: &mut Gpu,
+        config: &Qwen35Config,
+        template_kv: &KvCache,
+        max_slots: usize,
+    ) -> Result<Self> {
+        let format = vmm_format_of(template_kv)?;
+        let kv_layer_ids: Vec<usize> = config
+            .layer_types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == LayerType::FullAttention)
+            .map(|(i, _)| i)
+            .collect();
+        let worst = gpu
+            .vmm_flash_decode_plan(
+                format,
+                config.n_heads,
+                config.n_kv_heads,
+                config.head_dim,
+                template_kv.max_seq,
+                template_kv.vmm_logical_bound(),
+            )
+            .map_err(|e| format!("qwen35 engine lanes flash plan: {e}"))?;
+        let mut descs_dev = Vec::with_capacity(kv_layer_ids.len());
+        for _ in &kv_layer_ids {
+            match gpu.zeros(&[max_slots * 32], DType::Raw) {
+                Ok(t) => descs_dev.push(t),
+                Err(e) => {
+                    for t in descs_dev {
+                        let _ = gpu.free_tensor(t);
+                    }
+                    return Err(format!("qwen35 engine lanes descs: {e}"));
+                }
+            }
+        }
+        let row_slot_dev = match gpu.zeros(&[max_slots], DType::F32) {
+            Ok(t) => t,
+            Err(e) => {
+                for t in descs_dev {
+                    let _ = gpu.free_tensor(t);
+                }
+                return Err(format!("qwen35 engine lanes row_slot: {e}"));
+            }
+        };
+        let floats = (ENGINE_FLASH_PARTIALS_BYTES / 4)
+            .min(max_slots * worst.partial_floats_per_row)
+            .max(worst.partial_floats_per_row);
+        let flash_partials = match gpu.zeros(&[floats], DType::F32) {
+            Ok(t) => t,
+            Err(e) => {
+                for t in descs_dev {
+                    let _ = gpu.free_tensor(t);
+                }
+                let _ = gpu.free_tensor(row_slot_dev);
+                return Err(format!("qwen35 engine lanes partials: {e}"));
+            }
+        };
+        let pbs = match PrefillBatchScratch::new(gpu, config, max_slots) {
+            Ok(p) => p,
+            Err(e) => {
+                for t in descs_dev {
+                    let _ = gpu.free_tensor(t);
+                }
+                let _ = gpu.free_tensor(row_slot_dev);
+                let _ = gpu.free_tensor(flash_partials);
+                return Err(format!("qwen35 engine lanes pbs: {e}"));
+            }
+        };
+        let n_kv = kv_layer_ids.len();
+        Ok(Self {
+            format,
+            kv_layer_ids,
+            descs_dev,
+            descs_host: vec![VmmKvSlotDesc::MASKED; n_kv * max_slots],
+            descs_uploaded: vec![None; n_kv],
+            row_slot_dev,
+            flash_partials,
+            model_max_seq: template_kv.max_seq,
+            pbs,
+            tokens_i32: Vec::with_capacity(max_slots),
+            positions_i32: Vec::with_capacity(max_slots),
+            row_slot_i32: Vec::with_capacity(max_slots),
+            row_gen: Vec::with_capacity(max_slots),
+        })
+    }
+
+    fn free_gpu(self, gpu: &mut Gpu) {
+        for t in self.descs_dev {
+            let _ = gpu.free_tensor(t);
+        }
+        let _ = gpu.free_tensor(self.row_slot_dev);
+        let _ = gpu.free_tensor(self.flash_partials);
+        let _ = self.pbs.free_gpu(gpu);
+    }
+}
+
+/// Staged concurrent AR lanes for Qwen3.5.
+struct Qwen35EngineLanes {
+    lanes: Vec<Qwen35LaneOwner>,
+    shared: Option<SharedLaneScratch>,
+}
+
+impl Qwen35EngineLanes {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        for lane in self.lanes {
+            lane.free_gpu(gpu);
+        }
+        if let Some(shared) = self.shared {
+            shared.free_gpu(gpu);
+        }
+    }
+}
+
+/// Slot-indexed DeltaNet view for `run_layers_slots`.
+struct DnTable<'a>(Vec<Option<&'a DeltaNetState>>);
+
+impl std::ops::Index<usize> for DnTable<'_> {
+    type Output = DeltaNetState;
+    fn index(&self, s: usize) -> &DeltaNetState {
+        self.0[s].expect("qwen35 engine lanes: row addresses a slot with no DeltaNet state")
+    }
+}
+
+/// Shared engine state embedded in [`Qwen35Bundle`].
+pub struct Qwen35EngineState {
+    pub mesh_state: Vec<StateEntry>,
+    /// Current resident position (advances across prefill chunks and decode).
+    pub position: usize,
+    /// Live resident conversation tokens committed into KV + DeltaNet.
+    pub live_tokens: Vec<u32>,
+    /// Reused prefix of the active turn (0 if cold).
+    pub resident_turn_start: usize,
+    /// DeltaNet resume checkpoint ring for resident AR turns.
+    pub checkpoints: Vec<(usize, DeltaNetSnapshot)>,
+    /// Pinned user-turn checkpoint position in `checkpoints`.
+    pub user_turn_ckpt: Option<usize>,
+    /// Dedicated turn-start DeltaNet snapshot captured when a staged-lanes
+    /// turn continues from `resident_turn_start > 0`, ensuring cancelled lane
+    /// records can always rewind to their committed prior turn.
+    pub turn_start_ckpt: Option<(usize, DeltaNetSnapshot)>,
+    /// One-shot user-turn boundary for the upcoming AR prompt prefill.
+    pub turn_boundary: Option<usize>,
+    /// DeltaNet checkpoint interval and ring cap (configured from `ar.rs`).
+    pub ckpt_interval: usize,
+    pub ckpt_max: usize,
+    /// Outer prefill chunk ceiling computed in `begin_prompt`.
+    chunk_max: Option<usize>,
+    /// Adaptive KV controller lent from `LoadedModel::kv_adaptive` during an
+    /// engine AR run.
+    pub kv_adaptive: Option<KvAdaptive>,
+    /// DSpark residual-hidden extract layers (mirrors `ModelSlot`).
+    pub dspark_extract_layers: Vec<usize>,
+    lanes: Option<Qwen35EngineLanes>,
+    lane_store: Option<LaneStore>,
+}
+
+impl Qwen35EngineState {
+    pub fn new(cfg: &Qwen35Config) -> Self {
+        Self {
+            mesh_state: qwen35_state_manifest(cfg),
+            position: 0,
+            live_tokens: Vec::new(),
+            resident_turn_start: 0,
+            checkpoints: Vec::new(),
+            user_turn_ckpt: None,
+            turn_start_ckpt: None,
+            turn_boundary: None,
+            ckpt_interval: DEFAULT_CKPT_INTERVAL,
+            ckpt_max: DEFAULT_CKPT_MAX,
+            chunk_max: None,
+            kv_adaptive: None,
+            dspark_extract_layers: Vec::new(),
+            lanes: None,
+            lane_store: None,
+        }
+    }
+
+    pub fn has_lanes(&self) -> bool {
+        self.lane_store.is_some()
+    }
+
+    pub fn clear_checkpoints(&mut self, gpu: &mut Gpu) {
+        if let Some((_, snap)) = self.turn_start_ckpt.take() {
+            snap.free_gpu(gpu);
+        }
+        for (_, snap) in self.checkpoints.drain(..) {
+            snap.free_gpu(gpu);
+        }
+        self.user_turn_ckpt = None;
+    }
+
+    pub fn reset_host_live(&mut self) {
+        self.position = 0;
+        self.live_tokens.clear();
+        self.resident_turn_start = 0;
+        self.chunk_max = None;
+        self.turn_boundary = None;
+    }
+
+    /// Free every device owner held by the engine state (lanes, store,
+    /// checkpoints). Must run before resident KV/weights are freed.
+    pub fn free_gpu(mut self, gpu: &mut Gpu) {
+        self.clear_checkpoints(gpu);
+        if let Some(lanes) = self.lanes.take() {
+            lanes.free_gpu(gpu);
+        }
+        if let Some(store) = self.lane_store.take() {
+            store.free_gpu(gpu);
+        }
+    }
+
+    /// Plan AR prefix reuse for `prompt` against resident live state and
+    /// DeltaNet resume checkpoints. Pure forward continuation returns `lcp`
+    /// when `lcp == live_tokens.len() && lcp < prompt.len()`; a divergent
+    /// render returns the highest verified checkpoint `<= lcp` (and `< prompt.len()`).
+    pub fn plan_ar_reuse(&self, prompt: &[u32], kv_compact_offset: usize) -> usize {
+        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+            return 0;
+        }
+        let lcp = hipfire_runtime::prefix::lcp(&self.live_tokens, prompt);
+        if lcp == 0 {
+            return 0;
+        }
+        if lcp == self.live_tokens.len() && lcp < prompt.len() && lcp == self.position {
+            return lcp;
+        }
+        let max_pos = lcp.min(prompt.len().saturating_sub(1));
+        if max_pos == 0 {
+            return 0;
+        }
+        self.find_resume_checkpoint(prompt, max_pos)
+            .map(|idx| self.checkpoints[idx].0)
+            .unwrap_or(0)
+    }
+
+    /// Highest checkpoint index in `self.checkpoints` with `pos <= max_pos`
+    /// whose stored prefix fingerprint matches `prompt[..pos]`.
+    fn find_resume_checkpoint(&self, prompt: &[u32], max_pos: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, (pos, snap)) in self.checkpoints.iter().enumerate() {
+            if *pos == 0 || *pos > max_pos || *pos > prompt.len() {
+                continue;
+            }
+            if snap.prefix_hash != 0 && snap.prefix_hash != prefix_fingerprint(&prompt[..*pos]) {
+                continue;
+            }
+            if best.is_none_or(|b| *pos > self.checkpoints[b].0) {
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    /// Plan Qwen3.5 speculative reuse against `self.live_tokens` and the
+    /// drafter's prompt-end payload / DeltaNet checkpoints.
+    pub fn plan_spec_reuse(
+        &self,
+        prompt: &[u32],
+        drafter: &dyn Speculator,
+        kv_compact_offset: usize,
+    ) -> (usize, Option<usize>) {
+        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+            return (0, None);
+        }
+        let live = &self.live_tokens;
+        let lcp = hipfire_runtime::prefix::lcp(live, prompt);
+        if lcp == 0 {
+            return (0, None);
+        }
+        // Whole-prompt exact reuse (prompt-end payload matches this exact prompt).
+        if lcp == prompt.len() {
+            let fp = prefix_fingerprint(prompt);
+            if drafter.prompt_end_checkpoint() == Some((prompt.len(), fp)) {
+                return (prompt.len(), None);
+            }
+        }
+        // Pure forward continuation: resident state sits at `live.len() < prompt.len()`.
+        if lcp == live.len() && lcp < prompt.len() {
+            return (lcp, None);
+        }
+        // Divergent render (or exact repeat without prompt-end payload): rewind to
+        // the highest verified DeltaNet checkpoint strictly below `prompt.len()`.
+        let max_pos = lcp.min(prompt.len().saturating_sub(1));
+        if max_pos == 0 {
+            return (0, None);
+        }
+        let mut best: Option<usize> = None;
+        for (pos, hash) in drafter.checkpoint_prefix_hashes() {
+            if pos == 0 || pos > max_pos || pos > prompt.len() {
+                continue;
+            }
+            if hash != 0 && hash != prefix_fingerprint(&prompt[..pos]) {
+                continue;
+            }
+            if best.is_none_or(|b| pos > b) {
+                best = Some(pos);
+            }
+        }
+        match best {
+            Some(pos) => (pos, Some(pos)),
+            None => (0, None),
+        }
+    }
+
+    /// Commit live conversation tokens after a turn finishes (or clear when
+    /// `consumed` is empty after a cancel/invalidation). Keeps checkpoints on
+    /// empty commit so abort-resume can reuse prompt snapshots captured before
+    /// the cancel.
+    pub fn commit_live(&mut self, consumed: &[u32]) {
+        self.live_tokens.clear();
+        self.live_tokens.extend_from_slice(consumed);
+        self.position = consumed.len();
+        self.resident_turn_start = 0;
+        self.chunk_max = None;
+        self.turn_boundary = None;
+    }
+}
+
+impl Qwen35Bundle {
+    /// Stage `n` concurrent AR lanes on the runtime lane store.
+    /// Slice 1 supports AR lanes only (`runs_windows() == false`).
+    pub fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<()> {
+        hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, drafter)
+    }
+
+    pub fn engine_lanes_sampled(&self) -> Option<bool> {
+        self.engine.lane_store.as_ref().map(LaneStore::sampled)
+    }
+
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        self.engine
+            .lane_store
+            .as_ref()
+            .map(|store| store.rows_exact(row_budget))
+    }
+
+    /// Set the one-shot user-turn checkpoint boundary for the next engine AR
+    /// prompt prefill.
+    pub fn set_engine_turn_boundary(&mut self, boundary: Option<usize>) {
+        self.engine.turn_boundary = boundary;
+    }
+
+    /// Sync live conversation state for an upcoming speculative reuse check.
+    pub fn live_tokens(&self) -> &[u32] {
+        &self.engine.live_tokens
+    }
+}
+
+fn invalidate_resident_graphs(gpu: &mut Gpu) {
+    gpu.invalidate_graph_state();
+    gpu.replay.rearm_after_layout_growth();
+}
+
+fn provision_lane_kv(gpu: &mut Gpu, kv: &mut KvCache, end: usize) -> Result<()> {
+    if !kv.uses_vmm_backend() {
+        return Ok(());
+    }
+    let free = gpu
+        .device_mem_info()
+        .map_err(|e| format!("qwen35 engine lanes VRAM query: {e}"))?
+        .0;
+    let room = vmm_map_room(free, gpu.pool_parked_bytes());
+    kv.provision_vmm_positions(gpu, end, room)
+        .map(|_| ())
+        .map_err(|e| format!("qwen35 engine lanes VMM provision to {end}: {e}"))
+}
+
+fn i32_slice_as_bytes(v: &[i32]) -> &[u8] {
+    // SAFETY: `i32` has no padding and any bit pattern is valid as `u8`.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn descs_as_bytes(v: &[VmmKvSlotDesc]) -> &[u8] {
+    // SAFETY: `VmmKvSlotDesc` is `#[repr(C)]` plain old data (32 bytes, no padding).
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+/// Run one lane epoch over the staged `DescriptorSwap` lanes.
+fn run_lane_epoch(
+    cfg: &Qwen35Config,
+    weights: &Qwen35Weights,
+    scratch: &Qwen35Scratch,
+    resident_kv: &mut KvCache,
+    resident_dn: &mut DeltaNetState,
+    staged: &mut Qwen35EngineLanes,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    rows: &LaneRows<'_>,
+) -> Result<()> {
+    let LaneCapture::Head { output, picks } = rows.capture else {
+        return Err("qwen35 engine lanes capture the one-row head".into());
+    };
+    let n = tokens.len();
+    if n == 0 || picks.len() < n || rows.positions.len() != n {
+        return Err("qwen35 engine lane epoch needs one pick and position per row".into());
+    }
+    let slots = rows
+        .row_slot
+        .ok_or("qwen35 DescriptorSwap lane epoch requires row_slot")?;
+    if slots.len() != n {
+        return Err("qwen35 engine lane epoch row_slot length mismatch".into());
+    }
+    let top1 = picks[..n]
+        .contains(&LanePick::Top1)
+        .then_some(output.top1)
+        .flatten();
+    match rows.recipe {
+        EpochRecipe::LaneRows => {
+            let shared = staged
+                .shared
+                .as_mut()
+                .ok_or("qwen35 shared lane scratch is not staged")?;
+            let max_slots = staged.lanes.len();
+            if n > max_slots {
+                return Err(format!(
+                    "qwen35 engine lane epoch rows {n} exceed staged lanes {max_slots}"
+                ));
+            }
+            // Provision VMM positions for every active lane before launching.
+            for (&lane_idx, &pos) in slots.iter().zip(rows.positions.iter()) {
+                let lane = staged
+                    .lanes
+                    .get_mut(lane_idx)
+                    .ok_or_else(|| format!("qwen35 lane {lane_idx} out of range"))?;
+                provision_lane_kv(gpu, &mut lane.kv, pos + 1)?;
+            }
+            // Populate compact 0..n descriptors into `descs_host` (slot r -> active lane `slots[r]`).
+            // This lets `final_logits_per_slot` write directly into `output.logits` in row order!
+            for d in shared.descs_host.iter_mut() {
+                *d = VmmKvSlotDesc::MASKED;
+            }
+            shared.row_gen.clear();
+            shared.tokens_i32.clear();
+            shared.positions_i32.clear();
+            shared.row_slot_i32.clear();
+            for (r, ((&lane_idx, &tok), &pos)) in slots
+                .iter()
+                .zip(tokens.iter())
+                .zip(rows.positions.iter())
+                .enumerate()
+            {
+                let lane = &staged.lanes[lane_idx];
+                let generation = lane
+                    .kv
+                    .vmm_owner_generation(gpu)
+                    .map_err(|e| format!("qwen35 lane {lane_idx} generation: {e}"))?;
+                shared.row_gen.push(generation);
+                shared.tokens_i32.push(tok as i32);
+                shared.positions_i32.push(pos as i32);
+                shared.row_slot_i32.push(r as i32);
+                let descs = lane
+                    .kv
+                    .vmm_slot_descs(gpu)
+                    .map_err(|e| format!("qwen35 lane {lane_idx} descs: {e}"))?;
+                for (l, &layer_id) in shared.kv_layer_ids.iter().enumerate() {
+                    shared.descs_host[l * max_slots + r] = descs[layer_id];
+                }
+            }
+            for l in 0..shared.kv_layer_ids.len() {
+                let table = &shared.descs_host[l * max_slots..(l + 1) * max_slots];
+                validate_vmm_rows(
+                    table,
+                    &shared.row_slot_i32,
+                    &shared.positions_i32,
+                    &shared.row_gen,
+                )
+                .map_err(|e| {
+                    format!(
+                        "qwen35 lane epoch validate layer {}: {e}",
+                        shared.kv_layer_ids[l]
+                    )
+                })?;
+                let bytes = descs_as_bytes(table);
+                let needs_upload = shared.descs_uploaded[l]
+                    .as_deref()
+                    .is_none_or(|prev| prev != bytes);
+                if needs_upload {
+                    shared.descs_uploaded[l] = None;
+                    gpu.hip
+                        .memcpy_htod(&shared.descs_dev[l].buf, bytes)
+                        .map_err(|e| format!("qwen35 lane descs upload layer {l}: {e}"))?;
+                    shared.descs_uploaded[l] = Some(bytes.to_vec());
+                }
+            }
+            gpu.hip
+                .memcpy_htod(
+                    &shared.pbs.tokens.buf,
+                    i32_slice_as_bytes(&shared.tokens_i32),
+                )
+                .map_err(|e| format!("qwen35 lane tokens upload: {e}"))?;
+            gpu.hip
+                .memcpy_htod(
+                    &shared.pbs.positions.buf,
+                    i32_slice_as_bytes(&shared.positions_i32),
+                )
+                .map_err(|e| format!("qwen35 lane positions upload: {e}"))?;
+            gpu.hip
+                .memcpy_htod(
+                    &shared.row_slot_dev.buf,
+                    i32_slice_as_bytes(&shared.row_slot_i32),
+                )
+                .map_err(|e| format!("qwen35 lane row_slot upload: {e}"))?;
+            embed_lookup_slots(
+                gpu,
+                weights.embd_format,
+                &weights.token_embd,
+                &shared.pbs.x_batch,
+                &shared.pbs.tokens,
+                n,
+                cfg.dim,
+            )
+            .map_err(|e| format!("qwen35 lane embed: {e}"))?;
+
+            let mut dn_ptrs: Vec<Option<&DeltaNetState>> = Vec::with_capacity(n);
+            for &lane_idx in slots {
+                dn_ptrs.push(Some(&staged.lanes[lane_idx].dn));
+            }
+            let dn_table = DnTable(dn_ptrs);
+            let batch = SlotBatch {
+                m_per_slot: vec![1; n],
+                tokens: tokens.to_vec(),
+                positions: shared.positions_i32.clone(),
+                row_slot: shared.row_slot_i32.clone(),
+                pos3: Vec::new(),
+                ext_emb: Vec::new(),
+            };
+            let max_ctx_len = (rows.positions.iter().copied().max().unwrap_or(0) + 1).max(1);
+            let format = shared.format;
+            let flash = gpu
+                .vmm_flash_decode_plan(
+                    format,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    shared.model_max_seq,
+                    max_ctx_len,
+                )
+                .map_err(|e| format!("qwen35 lane flash decode plan: {e}"))?;
+            if flash.partial_floats_per_row > shared.flash_partials.numel() {
+                return Err("qwen35 lane flash partials undersized for this step".into());
+            }
+            let tier = SlotKvTier {
+                mode: mode_of(format),
+                fwht_signs1: None,
+                fwht_signs2: None,
+            };
+            let q8_wmma_arch = q8_prefill_wmma_enabled(gpu);
+            {
+                let partials = &shared.flash_partials;
+                let descs_dev = &shared.descs_dev;
+                let row_slot_dev = &shared.row_slot_dev;
+                run_layers_slots(
+                    gpu,
+                    weights,
+                    cfg,
+                    &batch,
+                    &dn_table,
+                    |kv_layer_idx| {
+                        LayerKvAddr::Vmm(VmmLayerKv {
+                            format,
+                            descs: &descs_dev[kv_layer_idx],
+                            row_slot: row_slot_dev,
+                            flash: &flash,
+                            partials,
+                        })
+                    },
+                    &tier,
+                    &shared.pbs,
+                    scratch,
+                    q8_wmma_arch,
+                    n,
+                    max_ctx_len,
+                    max_ctx_len,
+                    false,
+                    cfg.n_layers,
+                    None,
+                )
+                .map_err(|e| format!("qwen35 lane run_layers_slots: {e}"))?;
+            }
+            let skip = vec![false; n];
+            final_logits_per_slot(
+                gpu,
+                weights,
+                cfg,
+                &batch,
+                &shared.pbs,
+                scratch,
+                output.logits,
+                &skip,
+            )
+            .map_err(|e| format!("qwen35 lane final_logits: {e}"))?;
+            if let Some(top1) = top1 {
+                let logits_view = output
+                    .logits
+                    .try_sub_offset(0, n * cfg.vocab_size)
+                    .map_err(|e| format!("qwen35 lane top1 view: {e}"))?;
+                let top1_view = top1
+                    .try_sub_offset(0, n)
+                    .map_err(|e| format!("qwen35 lane top1 out: {e}"))?;
+                gpu.argmax_f32_batched(&logits_view, &top1_view, cfg.vocab_size, n)
+                    .map_err(|e| format!("qwen35 lane argmax: {e:?}"))?;
+            }
+            Ok(())
+        }
+        EpochRecipe::ExactLaneRows => hipfire_dispatch::pipeline::singleton::run(
+            tokens,
+            rows.positions,
+            rows.row_slot,
+            |row, lane_idx, token, position| {
+                let lane = staged
+                    .lanes
+                    .get_mut(lane_idx)
+                    .ok_or_else(|| format!("qwen35 lane {lane_idx} is not staged"))?;
+                step_one_exact(
+                    cfg,
+                    weights,
+                    scratch,
+                    resident_kv,
+                    resident_dn,
+                    lane,
+                    gpu,
+                    token,
+                    position,
+                    &output,
+                    row,
+                    picks[row],
+                )
+            },
+        ),
+    }
+}
+
+/// Run one singleton-exact decode step on `lane` by swapping its owners into
+/// the resident bundle for the duration of the call.
+#[allow(clippy::too_many_arguments)]
+fn step_one_exact(
+    cfg: &Qwen35Config,
+    weights: &Qwen35Weights,
+    scratch: &Qwen35Scratch,
+    resident_kv: &mut KvCache,
+    resident_dn: &mut DeltaNetState,
+    lane: &mut Qwen35LaneOwner,
+    gpu: &mut Gpu,
+    token: u32,
+    position: usize,
+    head: &EpochHead<'_>,
+    row: usize,
+    pick: LanePick,
+) -> Result<()> {
+    provision_lane_kv(gpu, &mut lane.kv, position + 1)?;
+    let vocab = cfg.vocab_size;
+    std::mem::swap(resident_kv, &mut lane.kv);
+    std::mem::swap(resident_dn, &mut lane.dn);
+    let prev_graph_eligible = gpu.graphs.ar_graph_eligible;
+    gpu.graphs.ar_graph_eligible = false;
+    let out = qwen35::forward_scratch(
+        gpu,
+        weights,
+        cfg,
+        token,
+        position,
+        resident_kv,
+        resident_dn,
+        scratch,
+    )
+    .map_err(|e| format!("qwen35 exact lane decode: {e}"))
+    .and_then(|()| {
+        if pick == LanePick::Top1 {
+            let top1 = head.top1.ok_or("qwen35 exact row has no argmax buffer")?;
+            gpu.argmax_f32_batched(&scratch.logits, &top1.try_sub_offset(row, 1)?, vocab, 1)
+                .map_err(|e| format!("qwen35 exact lane argmax: {e:?}"))
+        } else {
+            let logits = head.logits.try_sub_offset(row * vocab, vocab)?;
+            gpu.memcpy_dtod_auto(&logits.buf, &scratch.logits.buf, vocab * 4)
+                .map_err(|e| format!("qwen35 exact lane logits: {e:?}"))
+        }
+    });
+    gpu.graphs.ar_graph_eligible = prev_graph_eligible;
+    std::mem::swap(resident_kv, &mut lane.kv);
+    std::mem::swap(resident_dn, &mut lane.dn);
+    out
+}
+
+const NO_MESH: &str = "the Qwen3.5 one-owner mesh keeps its session and rollback on the bundle";
+
+struct Qwen35EngineBindings<'a> {
+    cfg: &'a Qwen35Config,
+    weights: &'a Qwen35Weights,
+    scratch: &'a Qwen35Scratch,
+    kv_cache: &'a mut KvCache,
+    dn_state: &'a mut DeltaNetState,
+    engine: &'a mut Qwen35EngineState,
+    tokens: &'a [u32],
+    head: Option<EpochHead<'a>>,
+    lanes: Option<LaneRows<'a>>,
+    prepared: Option<ForwardEpoch>,
+    ran: bool,
+}
+
+impl Qwen35EngineBindings<'_> {
+    fn require_prepared(&self, epoch: &ForwardEpoch) -> Result<()> {
+        if self.prepared != Some(*epoch) {
+            return Err("Qwen3.5 mesh epoch has not been prepared".into());
+        }
+        Ok(())
+    }
+}
+
+impl MeshStepBindings for Qwen35EngineBindings<'_> {
+    fn prepare_epoch(&mut self, epoch: &ForwardEpoch) -> Result<()> {
+        self.prepared = None;
+        let rows = epoch.actual_rows;
+        let at = self.engine.position;
+        let cap = self.kv_cache.context_capacity();
+        let valid = match &self.lanes {
+            Some(lanes) => {
+                rows > 0
+                    && epoch.route == MeshRoute::Decode
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && lanes.positions.len() == rows
+                    && lanes.row_slot.is_some_and(|slots| slots.len() == rows)
+                    && self.head.is_none()
+                    && self.engine.lanes.is_some()
+            }
+            None => {
+                rows > 0
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && epoch.route != MeshRoute::Verify
+                    && (epoch.route != MeshRoute::Decode || rows == 1)
+                    && epoch.start_position == at
+                    && at.checked_add(rows).is_some_and(|end| end <= cap)
+            }
+        };
+        if !valid {
+            return Err(format!(
+                "invalid Qwen3.5 mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {cap}, lanes {})",
+                epoch.route,
+                epoch.start_position,
+                self.lanes.is_some()
+            ));
+        }
+        if self
+            .tokens
+            .iter()
+            .any(|&token| token as usize >= self.cfg.vocab_size)
+        {
+            return Err("Qwen3.5 mesh token is outside the vocabulary".into());
+        }
+        self.ran = false;
+        self.prepared = Some(*epoch);
+        Ok(())
+    }
+
+    fn run_ops(
+        &mut self,
+        owner: usize,
+        gpu: &mut Gpu,
+        epoch: &ForwardEpoch,
+        _ops: &[hipfire_dispatch::pipeline::step_graph::OpId],
+    ) -> Result<()> {
+        self.require_prepared(epoch)?;
+        if owner != 0 || self.ran {
+            return Err("the Qwen3.5 trunk runs once, on owner 0".into());
+        }
+        self.ran = true;
+        if let Some(rows) = &self.lanes {
+            let staged = self
+                .engine
+                .lanes
+                .as_mut()
+                .ok_or("no Qwen3.5 engine lanes staged")?;
+            return run_lane_epoch(
+                self.cfg,
+                self.weights,
+                self.scratch,
+                self.kv_cache,
+                self.dn_state,
+                staged,
+                gpu,
+                self.tokens,
+                rows,
+            );
+        }
+        match epoch.route {
+            MeshRoute::Decode => {
+                let token = self.tokens[0];
+                qwen35::forward_scratch(
+                    gpu,
+                    self.weights,
+                    self.cfg,
+                    token,
+                    epoch.start_position,
+                    self.kv_cache,
+                    self.dn_state,
+                    self.scratch,
+                )
+                .map_err(|e| format!("qwen35 decode forward: {e}"))?;
+                self.engine.position = epoch.start_position + 1;
+                if let Some(ad) = self.engine.kv_adaptive.as_mut() {
+                    match ad.maybe_downshift(gpu, self.kv_cache, self.engine.position) {
+                        Ok(steps) => {
+                            for step in steps {
+                                eprintln!(
+                                    "[adaptive-kv] downshift @ pos {} (engine decode): {:?} (K={:?} V={:?})",
+                                    self.engine.position, step, ad.cur_k, ad.cur_v
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "adaptive KV transition failed during decode: {e}"
+                            ));
+                        }
+                    }
+                }
+            }
+            MeshRoute::Prefill => {
+                qwen35::forward_prefill_batch_ordinary(
+                    gpu,
+                    self.weights,
+                    self.cfg,
+                    self.tokens,
+                    epoch.start_position,
+                    self.kv_cache,
+                    self.dn_state,
+                    self.scratch,
+                )
+                .map_err(|e| format!("qwen35 batch prefill: {e}"))?;
+                self.engine.position = epoch.start_position + self.tokens.len();
+            }
+            MeshRoute::Verify => {
+                return Err("Qwen3.5 mesh bindings do not run verify epochs".into())
+            }
+        }
+        if let Some(head) = self.head {
+            if let Some(top1) = head.top1 {
+                gpu.argmax_f32_batched(&self.scratch.logits, top1, self.cfg.vocab_size, 1)
+                    .map_err(|e| format!("qwen35 mesh head argmax: {e:?}"))?;
+            } else {
+                gpu.memcpy_dtod_auto(
+                    &head.logits.buf,
+                    &self.scratch.logits.buf,
+                    self.cfg.vocab_size * 4,
+                )
+                .map_err(|e| format!("qwen35 mesh head logits: {e:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn boundary(
+        &self,
+        _owner: usize,
+        _collective: &PlannedCollective,
+        _epoch: &ForwardEpoch,
+    ) -> Result<BoundaryIo<'_>> {
+        Err("a Qwen3.5 one-owner mesh has no band boundary".into())
+    }
+
+    fn apply_rank_marks(&mut self, owner: usize, epoch: &ForwardEpoch) -> Result<()> {
+        self.require_prepared(epoch)?;
+        if owner != 0 || !self.ran {
+            return Err("Qwen3.5 mesh marks before its trunk ran".into());
+        }
+        if self.lanes.is_none() && self.engine.position != epoch.start_position + epoch.actual_rows
+        {
+            return Err("Qwen3.5 mesh state did not advance by the epoch's rows".into());
+        }
+        Ok(())
+    }
+
+    fn admits_prefix_repair(&self) -> bool {
+        false
+    }
+
+    fn repair_prefix_rank(
+        &mut self,
+        _owner: usize,
+        _gpu: &mut Gpu,
+        _epoch: &ForwardEpoch,
+        _keep: usize,
+        _tokens: &[u32],
+    ) -> Result<()> {
+        Err(format!("prefix repair: {NO_MESH}"))
+    }
+
+    fn capture_session_rank(
+        &mut self,
+        _owner: usize,
+        _gpu: &mut Gpu,
+        _epoch: &ForwardEpoch,
+    ) -> Result<MeshCheckpointId> {
+        Err(format!("session capture: {NO_MESH}"))
+    }
+
+    fn probe_session_rank(
+        &mut self,
+        _owner: usize,
+        _epoch: &ForwardEpoch,
+        _piece: MeshCheckpointId,
+    ) -> Result<()> {
+        Err(format!("session restore: {NO_MESH}"))
+    }
+
+    fn restore_session_rank(
+        &mut self,
+        _owner: usize,
+        _gpu: &mut Gpu,
+        _epoch: &ForwardEpoch,
+        _checkpoint: MeshCheckpointId,
+    ) -> Result<()> {
+        Err(format!("session restore: {NO_MESH}"))
+    }
+
+    fn reset_rank(&mut self, owner: usize, gpu: &mut Gpu, _epoch: &ForwardEpoch) -> Result<()> {
+        if owner != 0 {
+            return Err("unknown Qwen3.5 mesh rank".into());
+        }
+        self.prepared = None;
+        self.dn_state
+            .reset(gpu)
+            .map_err(|e| format!("qwen35 reset_rank dn: {e}"))?;
+        self.kv_cache.compact_offset = 0;
+        if let Some(ad) = self.engine.kv_adaptive.as_mut() {
+            if !ad.is_poisoned() {
+                ad.reset_with_cache(gpu, self.kv_cache);
+            }
+        }
+        self.engine.clear_checkpoints(gpu);
+        self.engine.reset_host_live();
+        Ok(())
+    }
+
+    fn checkpoint_rank(
+        &mut self,
+        _owner: usize,
+        _gpu: &mut Gpu,
+        _key: &MeshCheckpointKey,
+    ) -> Result<MeshCheckpointId> {
+        Err(format!("checkpoint: {NO_MESH}"))
+    }
+
+    fn restore_rank(
+        &mut self,
+        _owner: usize,
+        _gpu: &mut Gpu,
+        _key: &MeshCheckpointKey,
+        _ticket: MeshCheckpointId,
+    ) -> Result<()> {
+        Err(format!("checkpoint restore: {NO_MESH}"))
+    }
+
+    fn validate_finalize_rank(
+        &mut self,
+        _owner: usize,
+        _key: &MeshCheckpointKey,
+        _ticket: MeshCheckpointId,
+    ) -> Result<()> {
+        Err(format!("checkpoint finalize: {NO_MESH}"))
+    }
+
+    fn finalize_rank(
+        &mut self,
+        _owner: usize,
+        _key: &MeshCheckpointKey,
+        _ticket: MeshCheckpointId,
+    ) {
+    }
+}
+
+impl LaneStateFamily for Qwen35Bundle {
+    fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
+        // DescriptorSwap: each lane allocates its own VMM KvCache and DeltaNetState.
+        Ok(LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: self.kv_cache.context_capacity(),
+        })
+    }
+
+    fn alloc_lane_state(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        _slots: &LaneSlots,
+        _exact: LaneRowExact,
+    ) -> Result<LaneAlloc> {
+        if !(2..=64).contains(&n) {
+            return Err(format!(
+                "qwen35 engine lanes: lane count {n} outside 2..=64"
+            ));
+        }
+        if self.pp_scratch_set.is_some() {
+            return Err("qwen35 engine lanes require single-GPU loads".into());
+        }
+        if self.engine.kv_adaptive.is_some() || self.kv_adaptive.is_some() {
+            return Err("qwen35 engine lanes do not support adaptive KV".into());
+        }
+        if self.weight_lease.is_some() {
+            return Err("qwen35 engine lanes do not support shared weight leases".into());
+        }
+        if !self.kv_cache.uses_vmm_backend() {
+            return Err("qwen35 engine lanes require VMM KV".into());
+        }
+        let format = vmm_format_of(&self.kv_cache)?;
+        let shared_supported = vmm_executor_supports(
+            gpu,
+            &self.weights,
+            &self.config,
+            &self.kv_cache,
+            VmmRoute::Nonexact,
+        )
+        .is_ok();
+        let is_kv_layer: Vec<bool> = self
+            .config
+            .layer_types
+            .iter()
+            .map(|t| *t == LayerType::FullAttention)
+            .collect();
+        let dims = KvDims {
+            layers: KvLayers::Mask(is_kv_layer),
+            n_kv_heads: self.config.n_kv_heads,
+            head_dim: self.config.head_dim,
+            max_seq: self.kv_cache.max_seq,
+            physical_cap: Some(self.kv_cache.physical_cap),
+        };
+        let mut lanes: Vec<Qwen35LaneOwner> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut kv = match <KvCache as KvCacheExt>::from_mode_with_backend(
+                mode_of(format),
+                KvBackend::Vmm,
+                KvTarget::Single(gpu),
+                &dims,
+            ) {
+                Ok(kv) => kv,
+                Err(e) => {
+                    for l in lanes {
+                        l.free_gpu(gpu);
+                    }
+                    return Err(format!("qwen35 engine lane KV alloc: {e}"));
+                }
+            };
+            kv.admitted_tokens = self.kv_cache.admitted_tokens;
+            let dn = match DeltaNetState::new_batched_with_carry(
+                gpu,
+                &self.config,
+                self.dn_state.quant,
+                1,
+                self.dn_state.stream.carry.as_ref().map(|c| c.geometry),
+            ) {
+                Ok(mut dn) => match dn.stream.bind_recipe(self.dn_state.stream.recipe_id) {
+                    Ok(()) => dn,
+                    Err(e) => {
+                        dn.free_gpu(gpu);
+                        let _ = kv.release_vmm_after(gpu, None);
+                        for l in lanes {
+                            l.free_gpu(gpu);
+                        }
+                        return Err(format!("qwen35 engine lane DeltaNet recipe: {e}"));
+                    }
+                },
+                Err(e) => {
+                    let _ = kv.release_vmm_after(gpu, None);
+                    for l in lanes {
+                        l.free_gpu(gpu);
+                    }
+                    return Err(format!("qwen35 engine lane DeltaNet alloc: {e}"));
+                }
+            };
+            lanes.push(Qwen35LaneOwner {
+                kv,
+                dn,
+                checkpoints: Vec::new(),
+                user_turn_ckpt: None,
+                turn_start_ckpt: None,
+            });
+        }
+        let shared = if shared_supported {
+            match SharedLaneScratch::new(gpu, &self.config, &self.kv_cache, n) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    for l in lanes {
+                        l.free_gpu(gpu);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        self.engine.lanes = Some(Qwen35EngineLanes { lanes, shared });
+        Ok(LaneAlloc {
+            policy: LaneBackingPolicy::DescriptorSwap,
+            shared: shared_supported,
+        })
+    }
+
+    fn free_lane_state(&mut self, gpu: &mut Gpu) {
+        if let Some(lanes) = self.engine.lanes.take() {
+            lanes.free_gpu(gpu);
+        }
+    }
+
+    fn lane_store(&self) -> Option<&LaneStore> {
+        self.engine.lane_store.as_ref()
+    }
+
+    fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+        &mut self.engine.lane_store
+    }
+
+    fn transfer_to_lane(
+        &mut self,
+        gpus: &mut Gpus,
+        lane: usize,
+        _rows: usize,
+        _prompt: &[u32],
+        _ran: &[u32],
+    ) -> std::result::Result<(), LaneTransferError> {
+        let gpu = device(gpus)?;
+        let staged = self
+            .engine
+            .lanes
+            .as_mut()
+            .ok_or("no Qwen3.5 engine lanes staged")?;
+        let target = staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("qwen35 lane {lane} out of range"))?;
+        // Drain resident work before swapping device owners.
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| LaneTransferError::Refused(format!("qwen35 park sync: {e}")))?;
+        // Free any stale checkpoints held by the free lane before swapping.
+        if let Some((_, snap)) = target.turn_start_ckpt.take() {
+            snap.free_gpu(gpu);
+        }
+        for (_, snap) in target.checkpoints.drain(..) {
+            snap.free_gpu(gpu);
+        }
+        target.user_turn_ckpt = None;
+        // Zero-copy swap of KV + DeltaNet owners between resident and lane.
+        std::mem::swap(&mut self.kv_cache, &mut target.kv);
+        std::mem::swap(&mut self.dn_state, &mut target.dn);
+        target.checkpoints = std::mem::take(&mut self.engine.checkpoints);
+        target.user_turn_ckpt = self.engine.user_turn_ckpt.take();
+        target.turn_start_ckpt = self.engine.turn_start_ckpt.take();
+        // Reset the newly resident (previously free lane's) state.
+        self.kv_cache.compact_offset = 0;
+        self.dn_state
+            .reset(gpu)
+            .map_err(|e| LaneTransferError::Transferred(format!("qwen35 park reset: {e}")))?;
+        invalidate_resident_graphs(gpu);
+        if let Some(shared) = staged.shared.as_mut() {
+            for slot in &mut shared.descs_uploaded {
+                *slot = None;
+            }
+        }
+        self.engine.reset_host_live();
+        Ok(())
+    }
+
+    fn keeps_records(&self) -> bool {
+        true
+    }
+
+    fn runs_windows(&self) -> bool {
+        false
+    }
+
+    fn turn_start(&self) -> usize {
+        self.engine.resident_turn_start
+    }
+
+    fn transfer_to_resident(
+        &mut self,
+        gpus: &mut Gpus,
+        lane: usize,
+        tokens: &[u32],
+        _drafter: Option<&mut dyn Speculator>,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let gpu = device(gpus)?;
+        let lane_pos = self
+            .engine
+            .lane_store
+            .as_ref()
+            .ok_or("no Qwen3.5 engine lanes staged")?
+            .position(lane);
+        let staged = self
+            .engine
+            .lanes
+            .as_mut()
+            .ok_or("no Qwen3.5 engine lanes staged")?;
+        let src = staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("qwen35 lane {lane} out of range"))?;
+        if src.kv.compact_offset != 0 {
+            return Err(LaneTransferError::Refused(
+                "compacted lane KV cannot unpark".into(),
+            ));
+        }
+        enum UnparkRestore {
+            None,
+            TurnStart,
+            Ring(usize),
+        }
+        let keep = tokens.len().min(lane_pos);
+        // DeltaNet is non-reversible: if the caller asks for fewer tokens than
+        // the lane's committed position, we can only unpark if the lane has a
+        // verified checkpoint at `keep`. Check BEFORE swapping so a refusal
+        // leaves the resident state intact.
+        let restore = if keep < lane_pos {
+            let expected_hash = prefix_fingerprint(&tokens[..keep]);
+            if src.turn_start_ckpt.as_ref().is_some_and(|(pos, snap)| {
+                *pos == keep && (snap.prefix_hash == 0 || snap.prefix_hash == expected_hash)
+            }) {
+                UnparkRestore::TurnStart
+            } else if let Some(idx) = src.checkpoints.iter().rposition(|(pos, snap)| {
+                *pos == keep && (snap.prefix_hash == 0 || snap.prefix_hash == expected_hash)
+            }) {
+                UnparkRestore::Ring(idx)
+            } else {
+                return Err(LaneTransferError::Refused(format!(
+                    "qwen35 lane {lane} at {lane_pos} has no DeltaNet checkpoint at {keep}"
+                )));
+            }
+        } else {
+            UnparkRestore::None
+        };
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| LaneTransferError::Refused(format!("qwen35 unpark sync: {e}")))?;
+        // Free resident checkpoints before swapping (disjoint field borrows from `src`).
+        if let Some((_, snap)) = self.engine.turn_start_ckpt.take() {
+            snap.free_gpu(gpu);
+        }
+        for (_, snap) in self.engine.checkpoints.drain(..) {
+            snap.free_gpu(gpu);
+        }
+        self.engine.user_turn_ckpt = None;
+        std::mem::swap(&mut self.kv_cache, &mut src.kv);
+        std::mem::swap(&mut self.dn_state, &mut src.dn);
+        self.engine.checkpoints = std::mem::take(&mut src.checkpoints);
+        self.engine.user_turn_ckpt = src.user_turn_ckpt.take();
+        self.engine.turn_start_ckpt = src.turn_start_ckpt.take();
+        match restore {
+            UnparkRestore::None => {}
+            UnparkRestore::TurnStart => {
+                if let Some((_, snap)) = self.engine.turn_start_ckpt.take() {
+                    let res = snap.restore_to(&mut self.dn_state, gpu);
+                    snap.free_gpu(gpu);
+                    res.map_err(|e| {
+                        LaneTransferError::Transferred(format!(
+                            "qwen35 unpark turn-start checkpoint restore: {e}"
+                        ))
+                    })?;
+                }
+                let mut kept = Vec::new();
+                for (pos, snap) in self.engine.checkpoints.drain(..) {
+                    if pos <= keep {
+                        kept.push((pos, snap));
+                    } else {
+                        snap.free_gpu(gpu);
+                    }
+                }
+                self.engine.checkpoints = kept;
+                if self
+                    .engine
+                    .user_turn_ckpt
+                    .is_some_and(|pin| self.engine.checkpoints.iter().all(|(p, _)| *p != pin))
+                {
+                    self.engine.user_turn_ckpt = None;
+                }
+            }
+            UnparkRestore::Ring(idx) => {
+                self.engine.checkpoints[idx]
+                    .1
+                    .restore_to(&mut self.dn_state, gpu)
+                    .map_err(|e| {
+                        LaneTransferError::Transferred(format!(
+                            "qwen35 unpark checkpoint restore: {e}"
+                        ))
+                    })?;
+                for (_, snap) in self.engine.checkpoints.drain(idx + 1..) {
+                    snap.free_gpu(gpu);
+                }
+                if let Some((_, snap)) = self.engine.turn_start_ckpt.take() {
+                    snap.free_gpu(gpu);
+                }
+                if self
+                    .engine
+                    .user_turn_ckpt
+                    .is_some_and(|pin| self.engine.checkpoints.iter().all(|(p, _)| *p != pin))
+                {
+                    self.engine.user_turn_ckpt = None;
+                }
+            }
+        }
+        // Reset the swapped-out lane so it is clean when freed.
+        src.kv.compact_offset = 0;
+        src.dn.reset(gpu).map_err(|e| {
+            LaneTransferError::Transferred(format!("qwen35 unpark lane reset: {e}"))
+        })?;
+        self.engine.position = keep;
+        self.engine.live_tokens.clear();
+        self.engine.live_tokens.extend_from_slice(&tokens[..keep]);
+        self.engine.resident_turn_start = 0;
+        self.engine.chunk_max = None;
+        invalidate_resident_graphs(gpu);
+        if let Some(shared) = staged.shared.as_mut() {
+            for slot in &mut shared.descs_uploaded {
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+        unreachable!("qwen35 Slice 1 engine lanes do not run speculative windows")
+    }
+
+    fn verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _rows: &LaneRows<'_>,
+        _picks: &mut Vec<u32>,
+    ) -> Result<()> {
+        Err("qwen35 Slice 1 engine lanes do not run speculative windows".into())
+    }
+}
+
+impl MeshFamily for Qwen35Bundle {
+    fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
+        let ffn_kind = if self.config.num_experts > 0 {
+            OpKind::Moe
+        } else {
+            OpKind::GatedMlp
+        };
+        hipfire_runtime::mesh_family::dense_kv_step_graph(
+            "Qwen35",
+            self.config.n_layers,
+            self.config.dim,
+            self.config.n_kv_heads * self.config.head_dim,
+            self.config.vocab_size,
+            ffn_kind,
+            head,
+            top1,
+        )
+    }
+
+    fn manifest(&self) -> (&[WeightEntry], &[StateEntry]) {
+        (&[], &self.engine.mesh_state)
+    }
+
+    fn n_layers(&self) -> usize {
+        self.config.n_layers
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.config.vocab_size
+    }
+
+    fn admit(&self, gpus: &Gpus) -> Result<()> {
+        if self.pp_scratch_set.is_some() {
+            return Err("Qwen3.5 pipeline parallel keeps the legacy loop".into());
+        }
+        match gpus.devices.len() {
+            1 => Ok(()),
+            n => Err(format!(
+                "a Qwen3.5 engine load runs on one device, not {n} devices"
+            )),
+        }
+    }
+
+    fn position(&self) -> usize {
+        self.engine.position
+    }
+
+    fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        if prompt.is_empty() || reused >= prompt.len() {
+            return Err(format!(
+                "qwen35 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
+                prompt.len()
+            ));
+        }
+        let gpu = device(gpus)?;
+        if reused == 0 {
+            self.dn_state
+                .reset(gpu)
+                .map_err(|e| format!("qwen35 cold DeltaNet reset: {e}"))?;
+            self.kv_cache.compact_offset = 0;
+            if let Some(ad) = self.engine.kv_adaptive.as_mut() {
+                if !ad.is_poisoned() {
+                    ad.reset_with_cache(gpu, &mut self.kv_cache);
+                }
+            }
+            self.engine.clear_checkpoints(gpu);
+            self.engine.position = 0;
+            self.engine.live_tokens.clear();
+            self.engine.resident_turn_start = 0;
+        } else if self.kv_cache.compact_offset != 0 {
+            return Err("qwen35 prefill: cannot reuse compacted KV".into());
+        } else if reused == self.engine.live_tokens.len()
+            && reused == self.engine.position
+            && self.engine.live_tokens[..reused] == prompt[..reused]
+        {
+            self.engine.resident_turn_start = reused;
+        } else if let Some(idx) = self.engine.checkpoints.iter().rposition(|(pos, snap)| {
+            *pos == reused
+                && (snap.prefix_hash == 0
+                    || snap.prefix_hash == prefix_fingerprint(&prompt[..reused]))
+        }) {
+            self.engine.checkpoints[idx]
+                .1
+                .restore_to(&mut self.dn_state, gpu)
+                .map_err(|e| format!("qwen35 checkpoint restore at {reused}: {e}"))?;
+            for (_, snap) in self.engine.checkpoints.drain(idx + 1..) {
+                snap.free_gpu(gpu);
+            }
+            if self
+                .engine
+                .user_turn_ckpt
+                .is_some_and(|pin| self.engine.checkpoints.iter().all(|(p, _)| *p != pin))
+            {
+                self.engine.user_turn_ckpt = None;
+            }
+            self.engine.live_tokens.truncate(reused);
+            self.engine.position = reused;
+            self.engine.resident_turn_start = reused;
+            eprintln!(
+                "[qwen-cache resume] engine rewound to checkpoint pos={reused} (rendered_len={}) — replaying {} tokens",
+                prompt.len(),
+                prompt.len() - reused,
+            );
+        } else {
+            return Err(format!(
+                "qwen35 prefill: cannot reuse {reused} tokens from resident state at {}",
+                self.engine.position
+            ));
+        }
+
+        // When concurrent lanes are staged and this turn continues from a
+        // committed prefix, snapshot DeltaNet at `resident_turn_start` before
+        // advancing so a mid-prefill or mid-decode cancel can rewind cleanly
+        // back to the prior turn when the lane record is unparked.
+        if let Some((_, old)) = self.engine.turn_start_ckpt.take() {
+            old.free_gpu(gpu);
+        }
+        if self.engine.lanes.is_some() && self.engine.resident_turn_start > 0 {
+            let mark = self.engine.resident_turn_start;
+            let mut snap = DeltaNetSnapshot::new_for(gpu, &self.dn_state)
+                .map_err(|e| format!("qwen35 turn-start snapshot alloc at {mark}: {e}"))?;
+            if let Err(e) = snap.save_from(&self.dn_state, gpu) {
+                snap.free_gpu(gpu);
+                return Err(format!("qwen35 turn-start snapshot save at {mark}: {e}"));
+            }
+            snap.prefix_hash = prefix_fingerprint(&prompt[..mark]);
+            self.engine.turn_start_ckpt = Some((mark, snap));
+        }
+
+        // Compute the prompt's outer chunk ceiling once, identical to legacy `ar.rs`.
+        let chunk_max = if self.engine.kv_adaptive.is_some() {
+            qwen35::PREFILL_MAX_BATCH
+        } else {
+            let deduction =
+                qwen35::prefill::request_kv_growth_deduction(gpu, &self.kv_cache, prompt.len());
+            match qwen35::prefill::ordinary_prefill_chunk_limit_deducting(
+                gpu,
+                &self.weights,
+                &self.config,
+                &self.dn_state,
+                &self.kv_cache,
+                Some(&self.scratch),
+                deduction,
+            ) {
+                Ok(limit) => limit,
+                Err(e) => {
+                    eprintln!(
+                        "qwen35 engine prefill: chunk-limit query failed ({e}); keeping legacy ceiling"
+                    );
+                    qwen35::prefill_max_batch(gpu)
+                }
+            }
+        };
+        self.engine.chunk_max = Some(chunk_max);
+        Ok(())
+    }
+
+    fn next_prompt_rows(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize> {
+        let gpu = device(gpus)?;
+        let pos = self.engine.position;
+        let remaining = prompt.len().saturating_sub(pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let chunk_max = self
+            .engine
+            .chunk_max
+            .unwrap_or_else(|| qwen35::prefill_max_batch(gpu));
+        // Ignore scheduler row limits: DeltaNet Q8 requant cadence depends on
+        // the exact ordinary chunk cuts (same invariant as legacy `ar.rs`).
+        let first = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, chunk_max)
+            .unwrap_or(remaining.min(chunk_max).max(1));
+        let ceiling = crate::npu_trunk::outer_chunk_rows(&self.scratch, chunk_max, pos, remaining);
+        let outer = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, ceiling)
+            .unwrap_or(remaining.min(ceiling).max(1));
+        let mut turn = TurnCheckpoint {
+            boundary: self.engine.turn_boundary,
+            pin: self.engine.user_turn_ckpt,
+        };
+        let ckpt_max = self.engine.ckpt_max.max(1);
+        speculative::take_turn_checkpoint_before_chunk(
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            pos,
+            first,
+            ckpt_max,
+            &mut turn,
+            (&prompt[..pos], &[][..]),
+        );
+        self.engine.user_turn_ckpt = turn.pin;
+        Ok(outer)
+    }
+
+    fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
+        let gpu = device(gpus)?;
+        if let Some(ad) = self.engine.kv_adaptive.as_mut() {
+            match ad.maybe_downshift(gpu, &mut self.kv_cache, end) {
+                Ok(steps) => {
+                    for step in steps {
+                        eprintln!(
+                            "[adaptive-kv] downshift @ pos {} (engine prefill): {:?} (K={:?} V={:?})",
+                            end, step, ad.cur_k, ad.cur_v
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("adaptive KV transition failed during prefill: {e}"));
+                }
+            }
+        }
+        let mut turn = TurnCheckpoint {
+            boundary: self.engine.turn_boundary,
+            pin: self.engine.user_turn_ckpt,
+        };
+        let ckpt_interval = self.engine.ckpt_interval.max(1);
+        let ckpt_max = self.engine.ckpt_max.max(1);
+        crate::npu_trunk::take_pair_checkpoint(
+            &self.scratch,
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            ckpt_interval,
+            ckpt_max,
+            &mut turn,
+            end,
+            (&prompt[..end], &[][..]),
+        );
+        self.engine.user_turn_ckpt = turn.pin;
+        speculative::take_turn_checkpoint(
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            end,
+            ckpt_interval,
+            ckpt_max,
+            turn,
+            (&prompt[..end], &[][..]),
+        );
+        if end == prompt.len() {
+            // Single prefill -> decode fence at actual prompt end (never per chunk).
+            self.dn_state
+                .seal_streams(gpu, end)
+                .map_err(|e| format!("qwen35 engine prefill seal: {e}"))?;
+            self.engine.chunk_max = None;
+            self.engine.turn_boundary = None;
+        }
+        Ok(())
+    }
+
+    fn prompt_epoch_drains(&self, _end: usize) -> bool {
+        false
+    }
+
+    fn prepare_epoch(&mut self, _gpus: &mut Gpus, _route: MeshRoute, rows: usize) -> Result<usize> {
+        Ok(rows)
+    }
+
+    fn with_bindings(
+        &mut self,
+        input: EpochInput<'_>,
+        run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
+    ) -> Result<()> {
+        if input.device_token.is_some() {
+            return Err("a Qwen3.5 decode epoch takes its token from the host".into());
+        }
+        run(&mut Qwen35EngineBindings {
+            cfg: &self.config,
+            weights: &self.weights,
+            scratch: &self.scratch,
+            kv_cache: &mut self.kv_cache,
+            dn_state: &mut self.dn_state,
+            engine: &mut self.engine,
+            tokens: input.tokens,
+            head: input.head,
+            lanes: input.lanes,
+            prepared: None,
+            ran: false,
+        })
+    }
+
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        self.engine
+            .lane_store
+            .is_some()
+            .then_some(self as &mut dyn MeshLanes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(is_moe: bool) -> Qwen35Config {
+        Qwen35Config {
+            dim: 1024,
+            n_layers: 4,
+            vocab_size: 151936,
+            norm_eps: 1e-6,
+            eos_token: 151645,
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 128,
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            is_vl_text: false,
+            mrope_interleaved: false,
+            mrope_section: [0, 0, 0],
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 16,
+            linear_key_head_dim: 64,
+            linear_value_head_dim: 64,
+            conv_kernel_dim: 4,
+            hidden_dim: 3584,
+            num_experts: if is_moe { 64 } else { 0 },
+            num_experts_per_tok: if is_moe { 8 } else { 0 },
+            moe_intermediate_size: if is_moe { 512 } else { 0 },
+            shared_expert_intermediate_size: if is_moe { 512 } else { 0 },
+            has_shared_expert: is_moe,
+            norm_topk_prob: true,
+            paged_experts: false,
+            vram_budget_bytes: u64::MAX,
+            reap_keep: None,
+            layer_types: vec![
+                LayerType::LinearAttention,
+                LayerType::LinearAttention,
+                LayerType::LinearAttention,
+                LayerType::FullAttention,
+            ],
+        }
+    }
+
+    #[test]
+    fn state_manifest_matches_hybrid_layer_types() {
+        let cfg = test_config(false);
+        let manifest = qwen35_state_manifest(&cfg);
+        assert_eq!(manifest.len(), 4);
+        assert_eq!(manifest[0].kind, StateKind::Recurrent);
+        assert_eq!(manifest[1].kind, StateKind::Recurrent);
+        assert_eq!(manifest[2].kind, StateKind::Recurrent);
+        assert_eq!(manifest[3].kind, StateKind::Kv { quant: "q8".into() });
+    }
+
+    #[test]
+    fn ar_reuse_plan_distinguishes_continuation_from_cold_and_compacted() {
+        let cfg = test_config(false);
+        let mut engine = Qwen35EngineState::new(&cfg);
+        engine.commit_live(&[10, 20, 30, 40]);
+
+        // Pure forward continuation reuses the exact committed prefix.
+        assert_eq!(engine.plan_ar_reuse(&[10, 20, 30, 40, 50, 60], 0), 4);
+        // Exact same prompt leaves nothing to compute, so cold (no checkpoints).
+        assert_eq!(engine.plan_ar_reuse(&[10, 20, 30, 40], 0), 0);
+        // Divergent prompt without checkpoints falls back to cold.
+        assert_eq!(engine.plan_ar_reuse(&[10, 20, 99, 100], 0), 0);
+        // Compacted KV disables reuse.
+        assert_eq!(engine.plan_ar_reuse(&[10, 20, 30, 40, 50], 1), 0);
+    }
+
+    #[test]
+    fn step_graph_uses_gated_mlp_for_dense_and_moe_for_moe() {
+        let dense = test_config(false);
+        let g_dense = hipfire_runtime::mesh_family::dense_kv_step_graph(
+            "Qwen35",
+            dense.n_layers,
+            dense.dim,
+            dense.n_kv_heads * dense.head_dim,
+            dense.vocab_size,
+            OpKind::GatedMlp,
+            true,
+            false,
+        )
+        .expect("dense step graph");
+        assert!(g_dense.ops().iter().any(|op| op.kind == OpKind::GatedMlp));
+
+        let moe = test_config(true);
+        let g_moe = hipfire_runtime::mesh_family::dense_kv_step_graph(
+            "Qwen35",
+            moe.n_layers,
+            moe.dim,
+            moe.n_kv_heads * moe.head_dim,
+            moe.vocab_size,
+            OpKind::Moe,
+            true,
+            true,
+        )
+        .expect("moe step graph");
+        assert!(g_moe.ops().iter().any(|op| op.kind == OpKind::Moe));
+    }
+}

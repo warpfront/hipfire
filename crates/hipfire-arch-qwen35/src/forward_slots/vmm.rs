@@ -389,12 +389,12 @@ pub(super) fn vmm_kv_write_attend_out(
 
 /// Map a resolved KV owner to its validated `_vmm` format, or refuse
 /// (legacy arena, rotated/bf16 modes and compacted owners have none).
-fn vmm_format_of(kv: &KvCache) -> Result<VmmKvFormat, String> {
+pub(crate) fn vmm_format_of(kv: &KvCache) -> Result<VmmKvFormat, String> {
     kv.vmm_kv_format()
         .map_err(|e| format!("VMM executor: request KV has no _vmm route: {e}"))
 }
 
-fn mode_of(format: VmmKvFormat) -> KvMode {
+pub(crate) fn mode_of(format: VmmKvFormat) -> KvMode {
     match format {
         VmmKvFormat::Fp8E4M3 => KvMode::Fp8,
         VmmKvFormat::Q8 => KvMode::Q8,

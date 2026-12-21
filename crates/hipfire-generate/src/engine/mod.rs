@@ -51,6 +51,8 @@ pub fn runs_on_engine(route: crate::ar::GenerationRoute) -> bool {
 }
 
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
+    crate::ar::GenerationRoute::QwenAr,
+    crate::ar::GenerationRoute::QwenDflash,
     crate::ar::GenerationRoute::Qwen4Ar,
     crate::ar::GenerationRoute::Qwen4Spec,
     crate::ar::GenerationRoute::Gemma4Ar,
@@ -273,7 +275,7 @@ pub fn configure_load_replay_and_lanes(
     if hipfire_runtime::config::engine_loop() {
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
-            if matches!(arch, "qwen4" | "gemma4" | "inkling2") {
+            if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35") {
                 eprintln!("[engine] engine lanes declined: {reason}; keeping legacy batch driver");
             }
         }
@@ -329,7 +331,8 @@ fn capabilities(
             }
         } else if matches!(
             spec_route,
-            GenerationRoute::Qwen4Spec
+            GenerationRoute::QwenDflash
+                | GenerationRoute::Qwen4Spec
                 | GenerationRoute::RaonSpec
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
@@ -961,6 +964,10 @@ pub trait Forwards {
     ) -> Result<spec::Trim, String> {
         Err(NO_DRAFTER.into())
     }
+    /// First-use cost marker for driver-owned spec-floor price cells.
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        None
+    }
 }
 
 const NO_DRAFTER: &str = "these forwards run no drafter";
@@ -1175,7 +1182,43 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
         Work::Verify { seed, max_emit, ar } => {
             let max_emit = io.window_cap().map_or(max_emit, |cap| max_emit.min(cap));
             let start = run.position;
+            let generated_before = run.generated;
+            let now = Instant::now();
+            let first_use = io.first_use_marker();
             let d = run.draft.as_mut().expect("a speculative request");
+            let (ar, floor_action) = if d.floor_policy.driver() {
+                let (retired_at, rearm) = match (d.drafter.floor_control(), first_use) {
+                    (hipfire_runtime::spec::FloorControl::Driver(df), Some(marker)) => {
+                        d.floor_run.mark(df, now, marker)
+                    }
+                    _ => (None, false),
+                };
+                if rearm {
+                    d.drafter.rearm_spec_epoch();
+                }
+                if let Some(at) = retired_at {
+                    eprintln!(
+                        "[spec-retire] drafter={} retired to AR at position {at} (generated {generated_before}, {} cycles, tau {:.2}, policy {})",
+                        d.drafter.name(),
+                        d.tally.windows,
+                        d.tally.accepted as f64 / d.tally.windows.max(1) as f64,
+                        d.floor_run.policy.name(),
+                    );
+                }
+                let width = d.drafter.block_size().saturating_sub(1);
+                let action = match d.drafter.floor_control() {
+                    hipfire_runtime::spec::FloorControl::Driver(df) => d.floor_run.plan(df, width),
+                    _ => hipfire_runtime::spec_economics::Action::Native(width),
+                };
+                let ar_step = matches!(
+                    action,
+                    hipfire_runtime::spec_economics::Action::ArSynced
+                        | hipfire_runtime::spec_economics::Action::ArHeadFree
+                );
+                (ar_step, Some(action))
+            } else {
+                (ar, None)
+            };
             let window = io.verify(&mut *d.drafter, start, seed, &d.emitted, max_emit, ar)?;
             if window.emit.is_empty() || window.emit.len() > max_emit {
                 return Err(format!(
@@ -1212,7 +1255,22 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
             if run.interrupted {
                 return Ok(());
             }
-            spec_emit_forced(run, io)
+            let had_forced = !run.forced.is_empty();
+            spec_emit_forced(run, io)?;
+            if let Some(action) = floor_action {
+                let end = run.position;
+                let d = run.draft.as_mut().expect("a speculative request");
+                d.floor_run.window_done(
+                    action,
+                    kept,
+                    crate::qwen::spec_floor_rows(ar, window.proposed),
+                    start,
+                    end,
+                    trim.is_none() && !had_forced,
+                    &window.emit[..kept],
+                );
+            }
+            Ok(())
         }
         Work::Advance { tokens } => {
             let d = run.draft.as_mut().expect("a speculative request");
@@ -1304,6 +1362,10 @@ impl<F: Forwards, E: ?Sized> Forwards for Both<'_, F, E> {
         replay: Option<&[u32]>,
     ) -> Result<spec::Trim, String> {
         self.0.trim(d, start, seed, kept, ar, replay)
+    }
+
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        self.0.first_use_marker()
     }
 }
 
@@ -1862,5 +1924,13 @@ mod tests {
         let mut run = RequestRun::new(4, 0, 2, greedy(), 1);
         run.apply_prefill(4, Some(row(1)), &[]).unwrap();
         assert!(run.restart_prefill(0).is_err());
+    }
+
+    #[test]
+    fn qwen35_routes_are_opt_in_only_and_do_not_flip_auto() {
+        assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenAr));
+        assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
+        // Slice 1 keeps `auto` on legacy for Qwen3.5 (gemma4=false, maple=false, qwen4=None, ds4=false).
+        assert!(!auto_runs_engine(false, false, None, "gfx1151", false));
     }
 }

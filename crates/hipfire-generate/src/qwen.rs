@@ -3857,6 +3857,8 @@ pub fn generate_dflash(
     // a decline (nothing emitted) keeps the loop below.
     let engine_route = if is_qwen4 {
         Some(crate::ar::GenerationRoute::Qwen4Spec)
+    } else if m.qwen35().is_some() && m.pp <= 1 && m.ep.is_none() {
+        Some(crate::ar::GenerationRoute::QwenDflash)
     } else if m.raon().is_some() {
         Some(crate::ar::GenerationRoute::RaonSpec)
     } else if m.llama().is_some() {
@@ -3871,19 +3873,46 @@ pub fn generate_dflash(
     }
     .filter(|&route| crate::engine::runs_on_engine(route));
     if let (Some(config), Some(route)) = (spec_config, engine_route) {
+        if route == crate::ar::GenerationRoute::QwenDflash {
+            // Settle or drop any deferred terminal seed from a prior legacy
+            // turn before the engine loop plans reuse against resident state.
+            let _ = settle_deferred_spec_seed(m, gpu);
+            let turn_boundary = m.tokenizer.as_ref().and_then(|tok| {
+                hipfire_runtime::prompt_frame::user_turn_resume_boundary(
+                    tok,
+                    messages_history,
+                    &prompt_tokens,
+                )
+            });
+            if let Some(spec) = m.speculator.as_mut() {
+                spec.set_turn_boundary(turn_boundary);
+            }
+        }
         let keep_all_eos = matches!(
             route,
             crate::ar::GenerationRoute::RaonSpec
                 | crate::ar::GenerationRoute::LlamaSpec
                 | crate::ar::GenerationRoute::Qwen2Spec
                 | crate::ar::GenerationRoute::MiniMaxSpec
+                | crate::ar::GenerationRoute::QwenDflash
         );
         let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
         if !keep_all_eos {
             eos = vec![eos.first().copied().unwrap_or(0)];
-        } else if let Some(im_end) = im_end_token {
-            if !eos.contains(&im_end) {
-                eos.push(im_end);
+        } else {
+            if let Some(im_end) = im_end_token {
+                if !eos.contains(&im_end) {
+                    eos.push(im_end);
+                }
+            }
+            if route == crate::ar::GenerationRoute::QwenDflash {
+                if let Some(tok) = m.tokenizer.as_ref() {
+                    for id in tok.terminator_ids() {
+                        if !eos.contains(&id) {
+                            eos.push(id);
+                        }
+                    }
+                }
             }
         }
         let protocol = crate::engine::chatml::ChatMl {
@@ -4554,6 +4583,9 @@ pub(crate) fn qwen_spec_engine_done(
     if s.drafter == "mtp" {
         qwen_mtp_done_fields(done, t.accepted, s.stats);
     }
+    if let Some(floor) = &s.floor {
+        done["floor"] = floor.clone();
+    }
 }
 
 /// Break-even line of the spec → AR retirement policy: `HIPFIRE_SPEC_RETIRE`
@@ -4577,7 +4609,7 @@ pub(crate) fn spec_retire_break_even(
 /// Who decides speculate-vs-AR, as the driver reads
 /// [`hipfire_runtime::spec::FloorControl`] at request start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FloorOwner {
+pub(crate) enum FloorOwner {
     Unsupported,
     Producer,
     Driver,
@@ -4585,7 +4617,7 @@ enum FloorOwner {
 
 /// The speculate-vs-AR policy of one request (the `done` object's `policy`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum SpecFloorPolicy {
+pub(crate) enum SpecFloorPolicy {
     /// Never retires.
     Off,
     /// The count-based [`hipfire_runtime::spec_retire::SpecRetire`] line.
@@ -4597,7 +4629,7 @@ enum SpecFloorPolicy {
 }
 
 impl SpecFloorPolicy {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::CountsLine(_) => "counts-line",
@@ -4606,7 +4638,7 @@ impl SpecFloorPolicy {
     }
 
     /// The driver-owned floor decides.
-    fn driver(&self) -> bool {
+    pub(crate) fn driver(&self) -> bool {
         matches!(self, Self::Floor(_))
     }
 }
@@ -4618,7 +4650,7 @@ impl SpecFloorPolicy {
 /// `HIPFIRE_SPEC_RETIRE` is set (today's count path, verbatim). `snapshot`:
 /// the driver floor's frozen load prices. A wire seed is not an input: a
 /// seeded and an unseeded request take the same path in every load state.
-fn select_spec_floor_policy(
+pub(crate) fn select_spec_floor_policy(
     owner: FloorOwner,
     armed: bool,
     retire_env: bool,
@@ -4714,8 +4746,8 @@ struct SpecFloorPending {
 ///
 /// [`DriverFloor`]: hipfire_runtime::spec::DriverFloor
 #[derive(Debug)]
-struct SpecFloorRun {
-    policy: SpecFloorPolicy,
+pub(crate) struct SpecFloorRun {
+    pub(crate) policy: SpecFloorPolicy,
     think_close: Option<u32>,
     rearm_due: bool,
     rearmed: bool,
@@ -4734,7 +4766,7 @@ struct SpecFloorRun {
     observed_priced_us: f64,
     spec_wall_us: f64,
     spec_settled: usize,
-    retired_at: Option<usize>,
+    pub(crate) retired_at: Option<usize>,
     /// Planned actions, run-length: (speculative, count).
     schedule: Vec<(bool, usize)>,
     /// Judged checkpoints with the position after their window.
@@ -4742,7 +4774,7 @@ struct SpecFloorRun {
 }
 
 impl SpecFloorRun {
-    fn new(policy: SpecFloorPolicy, think_close: Option<u32>) -> Self {
+    pub(crate) fn new(policy: SpecFloorPolicy, think_close: Option<u32>) -> Self {
         Self {
             policy,
             think_close,
@@ -4770,7 +4802,7 @@ impl SpecFloorRun {
     /// Request start: reset the floor and pin it from the load's frozen
     /// snapshot. The schedule and checkpoint storage is reserved here, never
     /// per token.
-    fn start(&mut self, df: &mut hipfire_runtime::spec::DriverFloor) {
+    pub(crate) fn start(&mut self, df: &mut hipfire_runtime::spec::DriverFloor) {
         let SpecFloorPolicy::Floor(pinned) = self.policy else {
             return;
         };
@@ -4788,7 +4820,7 @@ impl SpecFloorRun {
     /// load's first window at its row count. Returns the position of a
     /// retirement this observation caused, and whether the speculator's
     /// epoch must re-arm.
-    fn mark(
+    pub(crate) fn mark(
         &mut self,
         df: &mut hipfire_runtime::spec::DriverFloor,
         now: Instant,
@@ -4859,7 +4891,7 @@ impl SpecFloorRun {
     }
 
     /// The next window's action, extending the schedule.
-    fn plan(
+    pub(crate) fn plan(
         &mut self,
         df: &mut hipfire_runtime::spec::DriverFloor,
         width: usize,
@@ -4879,7 +4911,7 @@ impl SpecFloorRun {
     /// `end`. A newly emitted think-close among the consumed tokens re-arms
     /// the floor once per request, after this window is observed.
     #[allow(clippy::too_many_arguments)]
-    fn window_done(
+    pub(crate) fn window_done(
         &mut self,
         action: hipfire_runtime::spec_economics::Action,
         settled: usize,
@@ -4927,7 +4959,10 @@ impl SpecFloorRun {
     /// driver-owned speculator's (`df`) also names where its load's prices
     /// came from: `load-calibrated`, `cache` (the install's snapshot store),
     /// or `count-line` for a load without a snapshot.
-    fn report(&self, df: Option<&hipfire_runtime::spec::DriverFloor>) -> serde_json::Value {
+    pub(crate) fn report(
+        &self,
+        df: Option<&hipfire_runtime::spec::DriverFloor>,
+    ) -> serde_json::Value {
         let mut report = serde_json::json!({ "policy": self.policy.name() });
         if let Some(df) = df {
             report["source"] = serde_json::json!(df

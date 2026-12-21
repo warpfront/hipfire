@@ -3035,7 +3035,7 @@ fn engine_lane_policy_admits(
     temp: f32,
     sampled: bool,
 ) -> bool {
-    if route == GenerationRoute::LlamaAr {
+    if matches!(route, GenerationRoute::LlamaAr | GenerationRoute::QwenAr) {
         return temp <= 0.0 || sampled;
     }
     // Maple decodes greedy on both loops, so a sampled request takes a lane too.
@@ -9080,38 +9080,15 @@ mod tests {
         let with_stop = serde_json::json!({"stop": ["END"]});
         let with_min = serde_json::json!({"min_tokens": 4});
 
-        // LLaMA lanes honor stop sequences and min_tokens (ChatML wire), while
-        // still enforcing sampled gate when temp > 0.
-        assert!(engine_lane_policy_admits(
-            GenerationRoute::LlamaAr,
-            &plain,
-            0.0,
-            false
-        ));
-        assert!(engine_lane_policy_admits(
-            GenerationRoute::LlamaAr,
-            &with_stop,
-            0.0,
-            false
-        ));
-        assert!(engine_lane_policy_admits(
-            GenerationRoute::LlamaAr,
-            &with_min,
-            0.0,
-            false
-        ));
-        assert!(!engine_lane_policy_admits(
-            GenerationRoute::LlamaAr,
-            &plain,
-            0.7,
-            false
-        ));
-        assert!(engine_lane_policy_admits(
-            GenerationRoute::LlamaAr,
-            &plain,
-            0.7,
-            true
-        ));
+        // LLaMA and Qwen3.5 lanes honor stop sequences and min_tokens (ChatML wire),
+        // while still enforcing sampled gate when temp > 0.
+        for route in [GenerationRoute::LlamaAr, GenerationRoute::QwenAr] {
+            assert!(engine_lane_policy_admits(route, &plain, 0.0, false));
+            assert!(engine_lane_policy_admits(route, &with_stop, 0.0, false));
+            assert!(engine_lane_policy_admits(route, &with_min, 0.0, false));
+            assert!(!engine_lane_policy_admits(route, &plain, 0.7, false));
+            assert!(engine_lane_policy_admits(route, &plain, 0.7, true));
+        }
 
         // PlainWire routes do not implement stop sequences or min_tokens.
         for route in [

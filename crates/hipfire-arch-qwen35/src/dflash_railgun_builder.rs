@@ -75,7 +75,7 @@ use crate::dflash_draft_emit::{
 use crate::dflash_railgun::{
     PreparedInputs, WindowBuilder, WindowRequest, WindowResults, SKELETON_BUILDING,
 };
-use crate::dflash_verify_emit::plan_dflash_verify_full;
+use crate::dflash_verify_emit::plan_dflash_verify_full_parts;
 use crate::dflash_window_build::{
     build_window, window_sequence, BuildInput, SealedRetarget, SequenceNode, TransportCopy,
     TransportDigests, WindowFactsSource, SCALAR_RING_WRITTEN,
@@ -296,7 +296,7 @@ fn stale_resources(gpu: &Gpu, program: &KernelProgram) -> Vec<String> {
 /// `(name, base, bytes)` of the owner tensors and `Gpu` scratch slots a window
 /// binds pointers into, for the debug resource table. Best effort: weights,
 /// KV and anything not listed stay unnamed.
-fn named_allocations(gpu: &Gpu, request: &WindowRequest<'_>) -> Vec<(String, u64, u64)> {
+fn named_allocations(gpu: &Gpu, request: &WindowRequest<'_, '_>) -> Vec<(String, u64, u64)> {
     let mut v: Vec<(String, u64, u64)> = Vec::new();
     let mut add = |name: String, t: &GpuTensor| {
         v.push((name, t.buf.as_ptr() as usize as u64, t.buf.size() as u64));
@@ -391,7 +391,7 @@ fn named_allocations(gpu: &Gpu, request: &WindowRequest<'_>) -> Vec<(String, u64
 /// owner state (see the module docs).
 fn fingerprint(
     gpu: &Gpu,
-    request: &WindowRequest<'_>,
+    request: &WindowRequest<'_, '_>,
     vmm: &[Alloc],
     positions: Option<PositionsIdentity>,
 ) -> Vec<Alloc> {
@@ -927,7 +927,7 @@ impl RailgunWindowBuilder {
         }
     }
 
-    fn ensure_ready(&mut self, request: &mut WindowRequest<'_>) -> Result<(), Refusal> {
+    fn ensure_ready(&mut self, request: &mut WindowRequest<'_, '_>) -> Result<(), Refusal> {
         if request.gpu.arch != "gfx1201" {
             return Err(refuse(format!(
                 "railgun window: arch {} is not gfx1201",
@@ -956,7 +956,7 @@ impl RailgunWindowBuilder {
         Ok(())
     }
 
-    fn create_resources(request: &mut WindowRequest<'_>) -> Result<Resources, Refusal> {
+    fn create_resources(request: &mut WindowRequest<'_, '_>) -> Result<Resources, Refusal> {
         let gpu = &mut *request.gpu;
         let transport = gpu.railgun_transport_digests().map_err(refuse)?;
         let words = staging_words(request.shape.full_w as usize);
@@ -1003,7 +1003,7 @@ impl RailgunWindowBuilder {
     /// and the owners. The returned [`Front`]'s job lowers it.
     fn build_front(
         &mut self,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
         vmm: &[Alloc],
         scratch_epoch: u64,
     ) -> Result<Front, Refusal> {
@@ -1071,7 +1071,7 @@ impl RailgunWindowBuilder {
         let verify = if whole16 {
             let tokens = vec![request.seed; ROWS];
             Some(
-                plan_dflash_verify_full(
+                plan_dflash_verify_full_parts(
                     &mut *request.gpu,
                     &mut *request.target,
                     &tokens,
@@ -1260,7 +1260,7 @@ impl RailgunWindowBuilder {
     /// still happens here (it needs the `Gpu` and the owners).
     fn miss(
         &mut self,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
         vmm: &[Alloc],
         builder_key: &BuilderKey,
         epoch: u64,
@@ -1538,7 +1538,7 @@ fn context_mode(swa_w: u64, full_w: u64, l_domain: &std::ops::RangeInclusive<u64
 #[allow(clippy::too_many_arguments)]
 fn binding_key(
     gpu: &Gpu,
-    request: &WindowRequest<'_>,
+    request: &WindowRequest<'_, '_>,
     positions: Option<PositionsIdentity>,
     program: &KernelProgram,
     toolchain_pin: &str,
@@ -1893,7 +1893,7 @@ impl WindowBuilder for RailgunWindowBuilder {
     fn prepare<'c>(
         &mut self,
         cache: &'c mut WindowCache,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
     ) -> Result<(&'c mut PreparedWindow, PreparedInputs), Refusal> {
         self.ensure_ready(request)?;
         let execution = request.execution;
@@ -2207,7 +2207,7 @@ impl WindowBuilder for RailgunWindowBuilder {
 
     fn seal_positions(
         &mut self,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
         prepared: &PreparedWindow,
         bound: &mut BoundWindow,
         inputs: &WindowInputs,

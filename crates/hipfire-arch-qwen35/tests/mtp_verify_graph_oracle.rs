@@ -278,6 +278,7 @@ host_cpu_weights={} cpu_offload_active={}",
         dspark_extract_layers: Vec::new(),
         vision_config: None,
         vision_weights: None,
+        engine: None,
     }
 }
 

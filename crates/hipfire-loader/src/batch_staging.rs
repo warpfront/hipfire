@@ -129,9 +129,14 @@ pub fn stage_continuous_batch(
                 let max_seq = m.max_seq;
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();
+                let qwen35 = m.qwen35().is_some();
                 let drafter = speculator
                     .as_deref_mut()
-                    .filter(|_| req.spec)
+                    // Qwen3.5 Slice 1 stages AR lanes only; pass any attached
+                    // speculator through so `stage_engine_lanes` refuses
+                    // cleanly (mirroring Glimmer/Inkling-2) rather than staging
+                    // AR lanes beside an unmanaged drafter.
+                    .filter(|_| req.spec || qwen35)
                     .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
                 let staged = m.state.as_deref_mut().and_then(|state| {
                     state.stage_engine_lanes(gpu, requested, req.sampled, drafter)

@@ -6,7 +6,12 @@
 
 use crate::carrier::Qwen35Bundle;
 use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::batch_exact::ExactAck;
 use hipfire_runtime::llama::KvCache;
+use hipfire_runtime::mesh_family::{MeshFamily, MeshLanes};
+use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::session_cache::SessionRoute;
+use hipfire_runtime::spec::{SpecTarget, Speculator};
 use rdna_compute::Gpu;
 
 impl ArchModel for Qwen35Bundle {
@@ -26,6 +31,10 @@ impl ArchModel for Qwen35Bundle {
         "qwen35"
     }
 
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![self.config.eos_token]
+    }
+
     fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
         Some(&mut self.kv_cache)
     }
@@ -39,32 +48,78 @@ impl ArchModel for Qwen35Bundle {
             .reset(gpu)
             .map_err(|e| format!("qwen35 reset_session_state: {e}"))?;
         self.kv_cache.compact_offset = 0;
+        self.engine.clear_checkpoints(gpu);
+        self.engine.reset_host_live();
         Ok(())
     }
 
+    fn session_cache_attached(&self) -> bool {
+        true
+    }
+
+    fn session_plan_capped(&self, prompt: &[u32], _route: SessionRoute, cap: usize) -> usize {
+        let planned = self
+            .engine
+            .plan_ar_reuse(prompt, self.kv_cache.compact_offset);
+        planned.min(cap)
+    }
+
+    fn session_commit_live(&mut self, consumed: &[u32]) {
+        self.engine.commit_live(consumed);
+    }
+
+    fn session_commit_live_mesh(&mut self, _gpus: &mut Gpus, consumed: &[u32]) {
+        self.engine.commit_live(consumed);
+    }
+
+    fn spec_target(&mut self) -> Option<&mut dyn SpecTarget> {
+        Some(self)
+    }
+
+    fn spec_reuse_plan(
+        &self,
+        prompt: &[u32],
+        drafter: &dyn Speculator,
+    ) -> Option<(usize, Option<usize>)> {
+        Some(
+            self.engine
+                .plan_spec_reuse(prompt, drafter, self.kv_cache.compact_offset),
+        )
+    }
+
+    fn keeps_spec_abort_session(&self) -> bool {
+        true
+    }
+
+    fn mesh_family(&mut self) -> Option<&mut dyn MeshFamily> {
+        Some(self)
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Qwen35Bundle::engine_lanes_sampled(self)
+    }
+
+    fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        Qwen35Bundle::engine_lanes_exact(self, row_budget)
+    }
+
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(Qwen35Bundle::stage_engine_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
+
+    fn engine_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        <Self as MeshFamily>::mesh_lanes(self)
+    }
+
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
-        // Mirrors unload_model single-GPU arm for ModelState::Qwen35 in
-        // crates/hipfire-loader/src/lib.rs (lines ~3035-3040):
-        //   note(b.kv_cache.free_gpu(gpu));
-        //   b.scratch.free_gpu(gpu);
-        //   b.weights.free_gpu(gpu);
-        //   b.dn_state.free_gpu(gpu);
-        //   plus optional vision tower (one-shot; freed after prefill in
-        //   non-persistent paths, but persistent VL keeps it here).
-        // Order is kv → scratch → weights → dn → vision. Errors are aggregated via
-        // `note` in the loader but `ArchModel::free_gpu` is infallible, so
-        // failures here are dropped (same as weight/dn frees which already
-        // ignore errors).
-        //
-        // `pp_scratch_set` is NOT freed here: it is `None` for every
-        // single-GPU load (constructed as `None` in `load_bundle`) and for
-        // pp>1 the set is freed via `free_gpu_multi(&mut Gpus)` in the
-        // `if m.pp > 1` branch of `unload_model` BEFORE this single-GPU
-        // `Box::new(state).free_gpu(gpu)` path is ever reached
-        // (`if m.pp > 1 { return Ok(()) }` guards it). Double-free is
-        // impossible because a bundle that took the pp>1 path never reaches
-        // this `&mut Gpu` free; a leak is impossible because the pp>1 path
-        // explicitly frees the set via `b.pp_scratch_set`.
         let Qwen35Bundle {
             config: _,
             weights,
@@ -77,23 +132,17 @@ impl ArchModel for Qwen35Bundle {
             vision_weights,
             qwen35_decode_batch,
             vmm_store,
-            // Infallible free cannot prove a clean teardown: drop the lease
-            // unacknowledged (the loader's unload_model takes it out first
-            // and releases it after a verified clean unload).
             weight_lease: _,
+            engine,
         } = *self;
         debug_assert!(
             pp_scratch_set.is_none(),
             "Qwen35Bundle::free_gpu: pp_scratch_set must be None on single-GPU free (pp>1 sets are freed via free_gpu_multi)"
         );
-        // Drop without freeing: the per-device set requires `&mut Gpus`
-        // and this method only has `&mut Gpu`. The debug_assert above
-        // guarantees this is `None` for every single-GPU bundle; a
-        // pp>1 bundle that incorrectly reaches here would leak, not
-        // double-free, and the assert surfaces the bug.
         let _ = pp_scratch_set;
-        // Request owners and executor scratch go first: they reference no
-        // weights, and their VMM leases must not outlive the device.
+        // Engine lanes/checkpoints and batch stores go first: they reference
+        // no weights, and their VMM leases must not outlive the device.
+        engine.free_gpu(gpu);
         if let Some(store) = vmm_store {
             let _ = store.free_gpu(gpu);
         }

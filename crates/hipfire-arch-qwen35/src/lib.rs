@@ -80,6 +80,10 @@ pub mod dflash_verify_emit;
 pub mod dflash_window_build;
 /// Compressed MTP draft vocabulary sliced from the trunk lm_head (exact gfx1100 default).
 pub mod draft_vocab;
+/// G12 engine loop bindings (`MeshFamily`, `LaneStateFamily`, `DescriptorSwap`
+/// concurrent AR lanes) for [`carrier::Qwen35Bundle`].
+#[cfg(feature = "deltanet")]
+pub mod engine;
 /// Device footprint of a Qwen3.5 load's weights, DeltaNet state, flash
 /// partials and paired DFlash draft, derived from config and file headers: the
 /// one set of terms the capacity projection, `hipfire fit` and the carrier's
