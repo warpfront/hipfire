@@ -284,22 +284,34 @@ impl SpecTarget for Lfm2MoeBundle {
             .as_any_mut()
             .downcast_mut::<Lfm2MoeSpecScratch>()
             .ok_or("verify_block: scratch is not Lfm2MoeSpecScratch")?;
-        // CONTRACT: snapshot the recurrent conv-state FIRST, before the forward
-        // advances it, so commit_prefix can rewind on a partial accept. (The
-        // attention KV is written at absolute positions and needs no snapshot.)
-        // `self`, `scratch`/`s`, and `gpu` are three disjoint objects — no
-        // aliasing — so the snapshot read borrow coexists with `&mut self.state`.
-        self.save_conv(&s.conv_snap, gpu)?;
+        // CONTRACT: snapshot the recurrent conv-state FIRST, before a multi-token
+        // verify advances it, so commit_prefix can rewind on a partial accept.
+        // A 1-token block (draft_len == 0) always full-accepts and never rewinds.
+        if block.len() > 1 {
+            self.save_conv(&s.conv_snap, gpu)?;
+        }
 
-        // Sequential per-token verify: decode_step(block[i]) predicts the token
+        // Sequential per-token verify: decode_device(block[i]) predicts the token
         // AFTER block[i] (with block[0..i] already consumed into KV + conv-state),
         // which is exactly argmax[i] — the verifier's pick at slot i. Each step's
         // attention reads the full KV history; each conv layer rolls its state.
+        let vocab = self.config.vocab_size;
         let mut out = Vec::with_capacity(block.len());
         for (i, &tok) in block.iter().enumerate() {
             let pos = (position + i) as u32;
-            let logits = decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)?;
-            out.push(argmax(&logits));
+            decode_device(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                tok,
+                pos,
+                true,
+            )?;
+            let pick = gpu
+                .argmax_f32(&self.state.logits, vocab)
+                .map_err(|e| format!("lfm2moe: verify_block argmax: {e:?}"))?;
+            out.push(pick);
         }
         Ok(out)
     }

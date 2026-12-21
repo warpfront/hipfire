@@ -61,6 +61,10 @@ pub struct ChatMl<'a> {
     pub max_think_tokens: usize,
     /// Ids that end the turn besides the tokenizer's terminators.
     pub eos: &'a [u32],
+    /// When true, a terminal EOS id returns `Verdict::Eos` without committing
+    /// to `conversation`/`streamed` or emitting a `committed` event, matching
+    /// routes whose engine loop leaves EOS uncommitted (`LfmSpec`).
+    pub skip_eos_commit: bool,
 }
 
 impl WireProtocol for ChatMl<'_> {
@@ -142,6 +146,15 @@ impl ChatMlStream {
             ..
         } = host;
         let semantic = self.semantic.as_mut().ok_or("emit after finish")?;
+        if spec.skip_eos_commit
+            && semantic
+                .min_tokens
+                .stops_active(semantic.committed_base + semantic.raw_committed.len())
+            && (spec.eos.contains(&token) || tokenizer.is_terminator(token))
+        {
+            self.stream_bytes.truncate(fed);
+            return Ok((Verdict::Eos, Vec::new()));
+        }
         let filter_stop = semantic
             .commit_and_classify(
                 *out,

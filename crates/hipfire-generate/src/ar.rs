@@ -4243,6 +4243,7 @@ pub fn generate(
                         min_tokens,
                         max_think_tokens,
                         eos: &eos,
+                        skip_eos_commit: false,
                     };
                     let request = crate::engine::run::Request {
                         sampler: hipfire_runtime::sampler::SamplerConfig {

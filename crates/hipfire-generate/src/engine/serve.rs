@@ -205,6 +205,7 @@ enum Wire {
         max_think_tokens: usize,
         eos: Vec<u32>,
         relative_pos: bool,
+        skip_eos_commit: bool,
         stream: Box<ChatMlStream>,
     },
     /// Gemma 4 AR.
@@ -286,6 +287,7 @@ impl Wire {
                 max_think_tokens,
                 eos,
                 relative_pos,
+                skip_eos_commit,
                 stream,
             } => {
                 let spec = ChatMl {
@@ -295,6 +297,7 @@ impl Wire {
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
                     eos,
+                    skip_eos_commit: *skip_eos_commit,
                 };
                 stream.emit_with_pos(&spec, host, streamed, token, *relative_pos)
             }
@@ -420,6 +423,7 @@ impl Wire {
                 min_tokens,
                 max_think_tokens,
                 eos,
+                skip_eos_commit,
                 stream,
                 relative_pos: false,
                 ..
@@ -431,6 +435,7 @@ impl Wire {
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
                     eos,
+                    skip_eos_commit: *skip_eos_commit,
                 };
                 stream.commit_turn(&spec, tokenizer, streamed, cache);
             }
@@ -971,6 +976,7 @@ impl Driver {
                 request_route,
                 GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
             ) && req.original_msg.get("tools").is_some();
+            let skip_eos_commit = request_route == GenerationRoute::LfmSpec;
             let stream = ChatMlStream::new(
                 &ChatMl {
                     started_in_think,
@@ -979,6 +985,7 @@ impl Driver {
                     min_tokens,
                     max_think_tokens: req.max_think_tokens,
                     eos: &eos,
+                    skip_eos_commit,
                 },
                 &key.id,
             );
@@ -990,6 +997,7 @@ impl Driver {
                 max_think_tokens: req.max_think_tokens,
                 eos,
                 relative_pos,
+                skip_eos_commit,
                 stream: Box::new(stream),
             }
         };

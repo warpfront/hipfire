@@ -815,12 +815,21 @@ impl RequestRun {
 
     /// A speculative request committed and emitted `token` as `verdict`;
     /// `close` are template tokens forced next. It is owed to the target
-    /// until a forward runs it. Whether the request continues without a
-    /// forced token.
-    fn spec_commit(&mut self, token: u32, verdict: Verdict, close: &[u32]) -> bool {
+    /// until a forward runs it, except an uncommitted terminal EOS
+    /// (`!committed`) which leaves target state aligned with `history`.
+    /// Whether the request continues without a forced token.
+    fn spec_commit(
+        &mut self,
+        token: u32,
+        verdict: Verdict,
+        close: &[u32],
+        committed: bool,
+    ) -> bool {
         let d = self.draft.as_mut().expect("a speculative request");
-        d.owed.push(token);
-        d.emitted.push(token);
+        if verdict != Verdict::Eos || committed {
+            d.owed.push(token);
+            d.emitted.push(token);
+        }
         if verdict != Verdict::Eos {
             self.generated += 1;
         }
@@ -1271,8 +1280,10 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                 d.emitted.push(first);
                 return io.finish_prefill(&mut *d.drafter);
             }
+            let before = io.history().len();
             let (verdict, close) = io.emit(first)?;
-            run.spec_commit(first, verdict, &close);
+            let committed = io.history().len() > before;
+            run.spec_commit(first, verdict, &close, committed);
             let d = run.draft.as_mut().expect("a speculative request");
             io.finish_prefill(&mut *d.drafter)?;
             spec_emit_forced(run, io)
@@ -1326,9 +1337,11 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
             }
             let mut kept = 0;
             for &token in &window.emit {
+                let before = io.history().len();
                 let (verdict, close) = io.emit(token)?;
+                let committed = io.history().len() > before;
                 kept += 1;
-                if !run.spec_commit(token, verdict, &close) {
+                if !run.spec_commit(token, verdict, &close, committed) {
                     break;
                 }
             }
@@ -1395,8 +1408,10 @@ fn spec_emit_forced(run: &mut RequestRun, io: &mut (impl Emit + ?Sized)) -> Resu
         let Some(token) = run.forced.pop_front() else {
             break;
         };
+        let before = io.history().len();
         let (verdict, close) = io.emit(token)?;
-        run.spec_commit(token, verdict, &close);
+        let committed = io.history().len() > before;
+        run.spec_commit(token, verdict, &close, committed);
     }
     Ok(())
 }

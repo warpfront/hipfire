@@ -609,7 +609,7 @@ impl<'a> LayerRefs<'a> {
                     k_top: cfg.num_experts_per_tok,
                     n_exp: cfg.num_experts,
                     m_total_max: moe.m_total_max,
-                    force_mq4_grouped_fp16: false,
+                    force_mq4_grouped_fp16: true,
                     cpu_deferred_experts: false,
                     topk_indices: moe.topk_indices,
                     topk_weights: moe.topk_weights,

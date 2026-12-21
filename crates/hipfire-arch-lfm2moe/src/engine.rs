@@ -553,6 +553,8 @@ impl Lfm2Lanes {
 pub struct Lfm2EngineState {
     pub mesh_state: Vec<StateEntry>,
     pub(crate) session: Option<SessionDriver>,
+    /// Tokenizer `<|im_end|>` id for message-boundary session snapshots.
+    pub(crate) turn_end_token: Option<u32>,
     /// Active prompt tokens stashed during `SpecTarget::session_begin` so
     /// `spec_advance` can capture snapshots at planned boundaries.
     pub(crate) spec_prompt: Vec<u32>,
@@ -567,6 +569,7 @@ impl Lfm2EngineState {
         Self {
             mesh_state: lfm2_state_manifest(cfg),
             session: None,
+            turn_end_token: None,
             spec_prompt: Vec::new(),
             resident_turn_start: 0,
             lanes: None,
@@ -1423,11 +1426,9 @@ impl LaneStateFamily for Lfm2MoeBundle {
         self.state.n_tokens = keep;
         self.state.kv.compact_offset = 0;
         if let Some(session) = self.engine.session.as_mut() {
-            let route = if drafter.is_some() {
-                SessionRoute::Mtp
-            } else {
-                SessionRoute::Ar
-            };
+            let route = drafter
+                .and_then(|d| d.session_route())
+                .unwrap_or(SessionRoute::Ar);
             session.adopt_live(&tokens[..keep], route);
         }
         Ok(())

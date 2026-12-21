@@ -9692,6 +9692,65 @@ mod tests {
 
         let call = seal_prefill(experts, &ctx, base).expect("k_top=4 biased sigmoid prefill seals");
         assert_eq!(call.router_input(), MoeRouterInput::SigmoidTopK);
+        match call.kernel_selection() {
+            MoeKernelSelection::Prefill(sel) => {
+                assert!(
+                    !sel.resolution.use_path2,
+                    "few-row (<=4) biased sigmoid MQ4 must use Path 1 indexed batched GEMV"
+                );
+            }
+            _ => panic!("expected prefill selection"),
+        }
+
+        // Wide batch (>4) keeps Path 2 grouped WMMA.
+        let mut wide = base;
+        let wn = 8usize;
+        let wslots = wn * 4;
+        let wm_total = checked_grouped_m_total_bound(wslots, 8, GROUPED_BLOCK_M).unwrap();
+        let xb_wide = f32_elems(0x98_0000, wn * 4);
+        let xn_wide = f32_elems(0x98_1000, wn * 4);
+        let xr_wide = f32_elems(0x98_2000, wn * 4);
+        let rl_wide = f32_matrix(0x99_0000, wn, 8);
+        let ti_wide = f32_elems(0x99_1000, wslots);
+        let tw_wide = f32_elems(0x99_2000, wslots);
+        let gb_wide = f32_elems(0x99_3000, wslots * 4);
+        let ub_wide = f32_elems(0x99_4000, wslots * 4);
+        let rb_wide = f32_elems(0x99_5000, wslots * 4);
+        let de_wide = f32_elems(0x99_6000, wslots * 4);
+        let ip_wide = f32_elems(0x99_7000, wslots);
+        let ssi_wide = f32_elems(0x99_8000, wm_total);
+        let etid_wide = f32_elems(0x99_9000, wm_total / GROUPED_BLOCK_M * 4);
+        let ygu_wide = f32_elems(0x9A_0000, wm_total * 8);
+        let ydn_wide = f32_elems(0x9B_0000, wm_total * 4);
+        wide.batch_size = wn;
+        wide.m_total_max = wm_total;
+        wide.x_batch = &xb_wide;
+        wide.x_norm_batch = &xn_wide;
+        wide.x_rot_batch = &xr_wide;
+        wide.prelude.router_logits = &rl_wide;
+        wide.prelude.router_scores = &rl_wide;
+        wide.topk_indices = &ti_wide;
+        wide.topk_weights = &tw_wide;
+        wide.gate_batch = &gb_wide;
+        wide.up_batch = &ub_wide;
+        wide.rot_batch = &rb_wide;
+        wide.down_expanded = &de_wide;
+        wide.inverse_perm = &ip_wide;
+        wide.sorted_slot_index = &ssi_wide;
+        wide.expert_tile_ids = &etid_wide;
+        wide.y_gate_up_grouped = &ygu_wide;
+        wide.y_down_grouped = &ydn_wide;
+        let wide_call =
+            seal_prefill(experts, &ctx, wide).expect("wide biased sigmoid prefill seals");
+        match wide_call.kernel_selection() {
+            MoeKernelSelection::Prefill(sel) => {
+                assert!(
+                    sel.resolution.use_path2,
+                    "wide (>4) biased sigmoid MQ4 must keep Path 2 grouped WMMA"
+                );
+            }
+            _ => panic!("expected prefill selection"),
+        }
 
         let mut no_norm = base;
         no_norm.prelude.norm_topk_prob = false;

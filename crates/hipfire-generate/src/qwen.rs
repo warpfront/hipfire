@@ -3523,6 +3523,27 @@ pub fn generate_dflash(
                 return true;
             }
         }
+    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::LfmSpec) {
+        // LFM2.5 spec shares the canonical LFM2 render so echoed assistant
+        // turns splice cached verbatim token ids even with session_reuse on.
+        match crate::engine::lfm2::render_lfm2_prompt(
+            m,
+            prompt,
+            system_prompt,
+            tools,
+            messages_history,
+            max_think_tokens,
+        ) {
+            Ok((tokens, opens_think)) => {
+                started_in_think |= opens_think;
+                tokens
+            }
+            Err(message) => {
+                emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+                let _ = stdout.flush();
+                return true;
+            }
+        }
     } else if try_jinja {
         let tokenizer = m.tokenizer.as_ref().unwrap();
         let template = m.chat_template.as_ref().unwrap();
@@ -3925,6 +3946,7 @@ pub fn generate_dflash(
             min_tokens,
             max_think_tokens,
             eos: &eos,
+            skip_eos_commit: route == crate::ar::GenerationRoute::LfmSpec,
         };
         let request = crate::engine::run::Request {
             sampler,
@@ -12070,6 +12092,7 @@ pub fn generate_qwen4_ar(
             min_tokens,
             max_think_tokens,
             eos: &[eos_token],
+            skip_eos_commit: false,
         };
         let request = crate::engine::run::Request {
             sampler: hipfire_runtime::sampler::SamplerConfig {

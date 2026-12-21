@@ -5048,7 +5048,7 @@ pub(super) fn select_prefill(
     }
     let (host_gate_up, host_down) =
         crate::families::moe::routed_host_mapped_projections(params.routed_experts);
-    let resolution = MoePrefillResolution::resolve_with_batch_ctx(
+    let mut resolution = MoePrefillResolution::resolve_with_batch_ctx(
         &params.dtypes,
         &ctx.arch,
         &ctx.flags,
@@ -5056,6 +5056,26 @@ pub(super) fn select_prefill(
         ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify,
         host_gate_up || host_down,
     );
+    // Few-row biased sigmoid MoE epochs (<= 4 active decode/verify lanes on
+    // uniform MQ4 experts): keep Path 1 indexed batched GEMV instead of Path 2
+    // 16-row grouped WMMA/MMQ. That avoids 16-row tile padding at 2..4 rows
+    // and matches `seal_decode`'s exact FP32 GEMV kernels row-for-row.
+    if params.recipe == MoeRecipe::SigmoidRoutedNoShared
+        && params.prelude.selection_bias.is_some()
+        && params.batch_size <= 4
+        && route.is_none()
+        && !params.dtypes.routed_has_mixed_experts
+        && matches!(
+            params.dtypes.routed_gate_up,
+            rdna_compute::DType::MQ4G256 | rdna_compute::DType::MQ4G256V2
+        )
+        && matches!(
+            params.dtypes.routed_down,
+            rdna_compute::DType::MQ4G256 | rdna_compute::DType::MQ4G256V2
+        )
+    {
+        resolution.use_path2 = false;
+    }
     resolution.check_generic_route(route)?;
     if route.is_some_and(MoeRouteCapability::is_slab) {
         // The slab route is a replicated, single-device lowering (resident or staged experts)
