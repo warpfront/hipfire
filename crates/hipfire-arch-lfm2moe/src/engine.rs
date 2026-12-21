@@ -34,7 +34,7 @@ use hipfire_runtime::batch_exact::ExactAck;
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
-    EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
+    DecodeOut, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
     LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
@@ -792,6 +792,7 @@ fn run_lane_epoch(
                     conv_lanes: &conv_lanes,
                     conv_hist_bytes: staged.conv_hist_bytes,
                     record_tape,
+                    run_head: true,
                     logits: output.logits,
                     top1,
                 },
@@ -1524,6 +1525,191 @@ impl LaneStateFamily for Lfm2MoeBundle {
             .map_err(|e| format!("lfm2 verify conv rollback: {e}"))?;
         }
         Ok(())
+    }
+
+    fn joint_prompt_rows(&self) -> usize {
+        self.state.max_seq.saturating_sub(1)
+    }
+
+    fn prefill_joint_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        slots: &LaneSlots,
+        lanes: &[(usize, &[u32])],
+        top1: bool,
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        let [arena] = slots.arenas.as_slice() else {
+            return Err(LaneTransferError::Refused(
+                "lfm2 joint prefill expects one Q8 KV arena".into(),
+            ));
+        };
+        let staged = self
+            .engine
+            .lanes
+            .as_ref()
+            .ok_or_else(|| LaneTransferError::Refused("no LFM2 engine lanes staged".into()))?;
+        let n_lanes = lanes.len();
+        if n_lanes == 0 {
+            return Err(LaneTransferError::Refused("empty joint prefill".into()));
+        }
+        // Validate every slot and token id before mutating GPU state.
+        for &(slot, prompt) in lanes {
+            if slot >= staged.live_slabs.len() {
+                return Err(LaneTransferError::Refused(format!(
+                    "lfm2 joint prefill slot {slot} out of range {}",
+                    staged.live_slabs.len()
+                )));
+            }
+            if prompt.is_empty() || prompt.len() > slots.lane_capacity {
+                return Err(LaneTransferError::Refused(format!(
+                    "lfm2 joint prefill prompt length {} outside 1..={}",
+                    prompt.len(),
+                    slots.lane_capacity
+                )));
+            }
+            if prompt.iter().any(|&t| t as usize >= self.config.vocab_size) {
+                return Err(LaneTransferError::Refused(
+                    "lfm2 joint prefill token outside vocabulary".into(),
+                ));
+            }
+        }
+        // Zero each lane's tap-major conv slab for a cold start.
+        if self.config.num_conv_layers() > 0 {
+            for &(slot, _) in lanes {
+                let slab = &staged.live_slabs[slot];
+                gpu.hip.memset(&slab.buf, 0, slab.buf.size()).map_err(|e| {
+                    LaneTransferError::Transferred(format!(
+                        "lfm2 joint prefill zero conv lane {slot}: {e:?}"
+                    ))
+                })?;
+            }
+        }
+
+        let mut cursors = vec![0usize; n_lanes];
+        let mut outs: Vec<Option<DecodeOut>> = (0..n_lanes).map(|_| None).collect();
+        let mut tokens: Vec<u32> = Vec::with_capacity(MAX_LANE_EPOCH_ROWS);
+        let mut positions: Vec<usize> = Vec::with_capacity(MAX_LANE_EPOCH_ROWS);
+        let mut row_lanes: Vec<usize> = Vec::with_capacity(MAX_LANE_EPOCH_ROWS);
+        let mut finished: Vec<(usize, usize)> = Vec::with_capacity(n_lanes);
+
+        loop {
+            let active_count = lanes
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(_, p))| cursors[i] < p.len())
+                .count();
+            if active_count == 0 {
+                break;
+            }
+            let per_lane = (MAX_LANE_EPOCH_ROWS / active_count).max(1);
+            tokens.clear();
+            positions.clear();
+            row_lanes.clear();
+            finished.clear();
+
+            for (i, &(slot, prompt)) in lanes.iter().enumerate() {
+                let rem = prompt.len().saturating_sub(cursors[i]);
+                if rem == 0 {
+                    continue;
+                }
+                let budget_left = MAX_LANE_EPOCH_ROWS.saturating_sub(tokens.len());
+                if budget_left == 0 {
+                    break;
+                }
+                let take = rem.min(per_lane).min(budget_left);
+                let start = cursors[i];
+                for offset in 0..take {
+                    tokens.push(prompt[start + offset]);
+                    positions.push(start + offset);
+                    row_lanes.push(slot);
+                }
+                cursors[i] += take;
+                if cursors[i] == prompt.len() {
+                    finished.push((i, tokens.len() - 1));
+                }
+            }
+
+            let n_rows = tokens.len();
+            let active_mask = if n_rows == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n_rows) - 1
+            };
+            let spans = build_conv_lane_spans(n_rows, active_mask, Some(&row_lanes))
+                .map_err(LaneTransferError::Transferred)?;
+            let conv_lanes: Vec<RecLane<'_>> = spans
+                .iter()
+                .map(|&(slot, row0, count)| {
+                    let slab = &staged.live_slabs[slot];
+                    RecLane {
+                        src: slab,
+                        dst: slab,
+                        row0,
+                        rows: count,
+                    }
+                })
+                .collect();
+
+            forward::forward_engine_lane_rows(
+                &self.config,
+                &self.weights,
+                &staged.scratch,
+                gpu,
+                &tokens,
+                &EngineLaneForward {
+                    kv: arena,
+                    lane_capacity: slots.lane_capacity,
+                    positions: &positions,
+                    row_lanes: Some(&row_lanes),
+                    active_mask,
+                    conv_lanes: &conv_lanes,
+                    conv_hist_bytes: staged.conv_hist_bytes,
+                    record_tape: false,
+                    run_head: false,
+                    logits: &self.state.logits,
+                    top1: None,
+                },
+            )
+            .map_err(LaneTransferError::Transferred)?;
+
+            for &(lane_idx, row_idx) in &finished {
+                forward::forward_engine_lane_row_head(
+                    &self.config,
+                    &self.weights,
+                    &staged.scratch,
+                    &self.state,
+                    gpu,
+                    row_idx,
+                )
+                .map_err(LaneTransferError::Transferred)?;
+                let out = if top1 {
+                    let tok = gpu
+                        .argmax_f32(&self.state.logits, self.config.vocab_size)
+                        .map_err(|e| {
+                            LaneTransferError::Transferred(format!(
+                                "lfm2 joint prefill argmax: {e:?}"
+                            ))
+                        })?;
+                    DecodeOut::Top1(tok)
+                } else {
+                    let logits = gpu.download_f32(&self.state.logits).map_err(|e| {
+                        LaneTransferError::Transferred(format!(
+                            "lfm2 joint prefill logits dtoh: {e:?}"
+                        ))
+                    })?;
+                    DecodeOut::Logits(logits)
+                };
+                outs[lane_idx] = Some(out);
+            }
+        }
+
+        outs.into_iter()
+            .map(|o| {
+                o.ok_or_else(|| {
+                    LaneTransferError::Transferred("lfm2 joint prefill missed lane output".into())
+                })
+            })
+            .collect()
     }
 }
 

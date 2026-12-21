@@ -534,6 +534,7 @@ pub(crate) struct EngineLaneForward<'a> {
     pub conv_lanes: &'a [RecLane<'a>],
     pub conv_hist_bytes: usize,
     pub record_tape: bool,
+    pub run_head: bool,
     pub logits: &'a GpuTensor,
     pub top1: Option<&'a GpuTensor>,
 }
@@ -641,7 +642,11 @@ pub(crate) fn forward_engine_lane_rows(
     let dense_up = slice(&scratch.dense_up, inter)?;
     let dense_act = slice(&scratch.dense_act, inter)?;
     let lm_rotation = slice(&scratch.lm_rot, hidden)?;
-    let logits = req.logits.try_sub_offset(0, n * cfg.vocab_size)?;
+    let logits = if req.run_head {
+        req.logits.try_sub_offset(0, n * cfg.vocab_size)?
+    } else {
+        req.logits.try_sub_offset(0, cfg.vocab_size)?
+    };
 
     let ctx = DispatchCtx::new(gpu);
 
@@ -805,14 +810,68 @@ pub(crate) fn forward_engine_lane_rows(
         execute_steps(gpu, &ctx, &ffn).map_err(|e| format!("lfm2 engine lanes L{l}: ffn: {e}"))?;
     }
 
-    let lm_head = weights.lm_head.dispatch_ref();
-    execute_steps(gpu, &ctx, &head_steps(cfg, weights, &lm_head, &bufs))
-        .map_err(|e| format!("lfm2 engine lanes head: {e}"))?;
+    if req.run_head {
+        let lm_head = weights.lm_head.dispatch_ref();
+        execute_steps(gpu, &ctx, &head_steps(cfg, weights, &lm_head, &bufs))
+            .map_err(|e| format!("lfm2 engine lanes head: {e}"))?;
 
-    if let Some(top1) = req.top1 {
-        let top1_view = top1.try_sub_offset(0, n)?;
-        gpu.argmax_f32_batched(&logits, &top1_view, cfg.vocab_size, n)
-            .map_err(|e| format!("lfm2 engine lanes argmax: {e:?}"))?;
+        if let Some(top1) = req.top1 {
+            let top1_view = top1.try_sub_offset(0, n)?;
+            gpu.argmax_f32_batched(&logits, &top1_view, cfg.vocab_size, n)
+                .map_err(|e| format!("lfm2 engine lanes argmax: {e:?}"))?;
+        }
     }
     Ok(())
+}
+
+/// Run the 1-row final norm and LM head on row `row_idx` of `scratch.h`,
+/// writing `[vocab_size]` F32 logits into `state.logits`.
+pub(crate) fn forward_engine_lane_row_head(
+    cfg: &Lfm2MoeConfig,
+    weights: &Lfm2MoeWeights,
+    scratch: &crate::engine::Lfm2LaneScratch,
+    state: &Lfm2MoeState,
+    gpu: &mut Gpu,
+    row_idx: usize,
+) -> Result<(), String> {
+    let hidden = cfg.hidden_size;
+    let h = scratch.h.try_sub_offset(row_idx * hidden, hidden)?;
+    let head_in = scratch.head_in.try_sub_offset(0, hidden)?;
+    let tmp = scratch.tmp.try_sub_offset(0, hidden)?;
+    let ffn_in = scratch.ffn_in.try_sub_offset(0, hidden)?;
+    let conv_bcx = scratch.conv_bcx.try_sub_offset(0, 3 * hidden)?;
+    let conv_y = scratch.conv_y.try_sub_offset(0, hidden)?;
+    let fa_q = scratch.fa_q.try_sub_offset(0, cfg.q_dim())?;
+    let fa_k = scratch.fa_k.try_sub_offset(0, cfg.kv_dim())?;
+    let fa_v = scratch.fa_v.try_sub_offset(0, cfg.kv_dim())?;
+    let fa_attn_out = scratch.fa_attn_out.try_sub_offset(0, cfg.q_dim())?;
+    let dense_gate = scratch
+        .dense_gate
+        .try_sub_offset(0, cfg.intermediate_size)?;
+    let dense_up = scratch.dense_up.try_sub_offset(0, cfg.intermediate_size)?;
+    let dense_act = scratch.dense_act.try_sub_offset(0, cfg.intermediate_size)?;
+    let logits = state.logits.try_sub_offset(0, cfg.vocab_size)?;
+
+    let bufs = Bufs {
+        h: &h,
+        tmp: &tmp,
+        ffn_in: &ffn_in,
+        head_in: &head_in,
+        conv_bcx: &conv_bcx,
+        conv_y: &conv_y,
+        fa_q: &fa_q,
+        fa_k: &fa_k,
+        fa_v: &fa_v,
+        fa_attn_out: &fa_attn_out,
+        dense_gate: &dense_gate,
+        dense_up: &dense_up,
+        dense_act: &dense_act,
+        logits: &logits,
+        conv_states: &[],
+        lanes: Lanes::Single { position: 0, state },
+    };
+    let ctx = DispatchCtx::new(gpu);
+    let lm_head = weights.lm_head.dispatch_ref();
+    execute_steps(gpu, &ctx, &head_steps(cfg, weights, &lm_head, &bufs))
+        .map_err(|e| format!("lfm2 engine lanes row head: {e}"))
 }

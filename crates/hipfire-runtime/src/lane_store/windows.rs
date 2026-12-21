@@ -57,6 +57,16 @@ pub trait LaneDrafter: Send {
     fn eagle(&self) -> Option<&EagleDrafter> {
         None
     }
+    /// Whether this lane drafter can seed directly from a cold prompt in joint
+    /// lane prefill without touching the resident drafter.
+    fn supports_joint_prefill(&self) -> bool {
+        false
+    }
+    /// Seed this lane drafter directly from `prompt` and its initial `seed`
+    /// token after a joint cold prefill.
+    fn seed_prompt(&mut self, _prompt: &[u32], _seed: u32) -> Result<()> {
+        Err("drafter does not support joint prefill".into())
+    }
 }
 
 /// HIPF-700: two four-row windows cost 71.7 ms together vs 92.5 ms apart.
@@ -76,6 +86,10 @@ pub(super) struct WindowPool {
 }
 
 impl WindowPool {
+    pub(super) fn supports_joint_prefill(&self) -> bool {
+        !self.drafters.is_empty() && self.drafters.iter().all(|d| d.supports_joint_prefill())
+    }
+
     pub(super) fn new(
         family: &impl LaneStateFamily,
         gpu: &mut Gpu,
