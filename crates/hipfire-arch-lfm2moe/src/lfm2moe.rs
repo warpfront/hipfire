@@ -2296,6 +2296,151 @@ pub fn batch_weight_formats_supported(weights: &Lfm2MoeWeights) -> Result<(), St
     Ok(())
 }
 
+/// Admissibility predicate for G12 engine lanes (both dense and MoE LFM2 text loads).
+pub fn engine_lane_formats_supported(
+    cfg: &Lfm2MoeConfig,
+    weights: &Lfm2MoeWeights,
+) -> Result<(), String> {
+    use hipfire_runtime::llama::EmbeddingFormat;
+    if cfg.hidden_size == 0
+        || cfg.vocab_size == 0
+        || cfg.num_hidden_layers == 0
+        || cfg.head_dim == 0
+        || cfg.num_attention_heads == 0
+        || cfg.num_key_value_heads == 0
+        || !(2..=8).contains(&cfg.conv_kernel_size)
+    {
+        return Err("lfm2 engine lanes: invalid model geometry".to_string());
+    }
+    match weights.embd_format {
+        EmbeddingFormat::Q8_0 | EmbeddingFormat::HFQ4G256 | EmbeddingFormat::F32 => {}
+        _ => return Err("lfm2 engine lanes: unsupported embedding format".to_string()),
+    }
+    match weights.lm_head.gpu_dtype {
+        DType::Q8_0
+        | DType::HFQ4G256
+        | DType::MQ4G256
+        | DType::MQ4G256V2
+        | DType::HFQ6G256
+        | DType::MQ6G256
+        | DType::MQ3G256
+        | DType::F32
+        | DType::BF16 => {}
+        other => {
+            return Err(format!(
+                "lfm2 engine lanes: unsupported lm_head dtype {other:?}"
+            ))
+        }
+    }
+    for layer in &weights.layers {
+        match &layer.mixer {
+            crate::lfm2moe::Mixer::Conv(c) => {
+                for w in [&c.in_proj, &c.out_proj] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported conv projection dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+            }
+            crate::lfm2moe::Mixer::Attention(a) => {
+                for w in [&a.wq, &a.wk, &a.wv, &a.wo] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                            "lfm2 engine lanes: unsupported attention projection dtype {other:?}"
+                        ))
+                        }
+                    }
+                }
+            }
+        }
+        match &layer.ffn {
+            crate::lfm2moe::Ffn::Dense(d) => {
+                for w in [&d.w1, &d.w3, &d.w2] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported dense FFN dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+            }
+            crate::lfm2moe::Ffn::Moe(m) => {
+                if !cfg.norm_topk_prob {
+                    return Err("lfm2 engine lanes: MoE requires norm_topk_prob=true".to_string());
+                }
+                if cfg.num_experts == 0 || cfg.num_experts > 256 {
+                    return Err(format!(
+                        "lfm2 engine lanes: MoE n_exp={} outside 1..=256",
+                        cfg.num_experts
+                    ));
+                }
+                if !(1..=32).contains(&cfg.num_experts_per_tok) {
+                    return Err(format!(
+                        "lfm2 engine lanes: MoE k_top={} outside 1..=32",
+                        cfg.num_experts_per_tok
+                    ));
+                }
+                match m.router.gpu_dtype {
+                    DType::Q8_0 | DType::MQ4G256 | DType::MQ4G256V2 | DType::F32 | DType::BF16 => {}
+                    other => {
+                        return Err(format!(
+                            "lfm2 engine lanes: unsupported MoE router dtype {other:?}"
+                        ))
+                    }
+                }
+                let Some(first) = m.experts.first() else {
+                    return Err("lfm2 engine lanes: MoE layer has no experts".to_string());
+                };
+                let gu_dt = first.gate_up.gpu_dtype;
+                let dn_dt = first.down.gpu_dtype;
+                for dt in [gu_dt, dn_dt] {
+                    match dt {
+                        DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ6G256V2 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported MoE expert dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+                if m.experts
+                    .iter()
+                    .any(|e| e.gate_up.gpu_dtype != gu_dt || e.down.gpu_dtype != dn_dt)
+                {
+                    return Err(
+                        "lfm2 engine lanes: mixed expert dtypes in one layer unsupported"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod bf16_decode_tests {
     use super::source_bytes_to_f32_vec;

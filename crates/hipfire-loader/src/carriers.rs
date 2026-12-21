@@ -14628,7 +14628,18 @@ impl Carrier for Lfm2MoeCarrier {
             }
         }
 
-        let bundle = match hipfire_arch_lfm2moe::load_lfm2moe_bundle(src, ctx) {
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                hfq,
+                &meta.tokenizer,
+                meta.chat_template.as_deref(),
+                "lfm2moe",
+                ctx.gpu.device_id,
+            )),
+            ModelSource::Dir(_) => None,
+        };
+
+        let mut bundle = match hipfire_arch_lfm2moe::load_lfm2moe_bundle(src, ctx) {
             Ok(mut b) => {
                 b.vision_config = vision_cfg_out;
                 b.vision_weights = vision_w_out;
@@ -14643,6 +14654,21 @@ impl Carrier for Lfm2MoeCarrier {
                 return Err(e);
             }
         };
+        if let Some(domain) = session_domain {
+            let session_budget = hipfire_config::memory::session_cache_bytes();
+            bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                domain,
+                session_budget,
+            ));
+            if session_budget > 0 {
+                eprintln!(
+                    "  lfm2 session cache: {} MiB budget, {} MiB per {}-token snapshot",
+                    session_budget >> 20,
+                    bundle.session_snapshot_bytes() >> 20,
+                    hipfire_arch_lfm2moe::session::SESSION_STRIDE,
+                );
+            }
+        }
         let speculator =
             crate::spec_build::build_speculator(meta.arch_id, None, None, ctx.max_seq, ctx.spec);
         Ok(LoadedModel {

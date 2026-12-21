@@ -27,22 +27,26 @@ pub mod arch_model;
 pub mod batch;
 pub mod carrier;
 pub mod config;
+pub mod engine;
 pub mod forward;
 pub mod forward_batch;
 pub mod lfm2moe;
 mod program;
+pub mod session;
 pub mod spec_impl;
 
 pub use arch::Lfm2Moe;
 pub use batch::Lfm2DecodeBatchState;
 pub use carrier::load_lfm2moe_bundle;
 pub use config::{config_from_source, Lfm2MoeConfig, MixerKind};
-pub use forward::{decode_step, decode_step_capture};
+pub use forward::{decode_device, decode_step, decode_step_capture};
 pub use forward_batch::{
     batch_weight_formats_supported, forward_decode_batch_lfm, forward_decode_batch_prepared_lfm,
     prepare_decode_batch_inputs_lfm,
 };
-pub use lfm2moe::{load_weights_from_source, Lfm2MoeState, Lfm2MoeWeights};
+pub use lfm2moe::{
+    engine_lane_formats_supported, load_weights_from_source, Lfm2MoeState, Lfm2MoeWeights,
+};
 pub use spec_impl::Lfm2MoeBundle;
 /// Architecture id for LFM2.5-MoE.
 pub const ARCH_ID: u32 = 11;

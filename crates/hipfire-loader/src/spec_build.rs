@@ -321,9 +321,9 @@ pub fn build_speculator(
         // can actually sample; elsewhere it routes to AR.
         let samples = matches!(arch_id, 5 | 6);
         let mut drafter = NgramDrafter::new(min_count, block_size);
-        // Gemma 4 and MiniMax n-gram run on engine lanes: no bigrams from
-        // other requests (Björn, HIPF-1465 D9; MiniMax HIPF-1282).
-        if matches!(arch_id, 10 | 13) {
+        // Gemma 4, MiniMax and LFM2 n-gram run on engine lanes: no bigrams from
+        // other requests (Björn, HIPF-1465 D9; MiniMax HIPF-1282; LFM2 HIPF-1281).
+        if matches!(arch_id, 10 | 11 | 13) {
             drafter = drafter.request_local();
         }
         return Some(Box::new(ChainSpeculator::new(

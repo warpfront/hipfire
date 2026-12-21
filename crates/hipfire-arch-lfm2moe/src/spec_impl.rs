@@ -33,8 +33,10 @@
 //! sequential verify and the LFM2 decode hot path itself).
 
 use crate::config::Lfm2MoeConfig;
-use crate::forward::decode_step;
+use crate::engine::Lfm2EngineState;
+use crate::forward::{decode_device, decode_step};
 use crate::lfm2moe::{Lfm2MoeState, Lfm2MoeWeights};
+use hipfire_runtime::session_cache::{SessionDriver, SessionRoute};
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -82,12 +84,16 @@ pub struct Lfm2MoeBundle {
     pub weights: Lfm2MoeWeights,
     pub state: Lfm2MoeState,
     pub eos_tok: u32,
+    /// All EOS-class stop ids (`carrier::stop_tokens`), initialized at load.
+    pub stop_tokens: Vec<u32>,
     /// Optional SigLIP2-NaFlex tower + multi-modal projector, present only
     /// for `lfm2_vl` artifacts quantized with `--include-vision`. Text-only
     /// checkpoints keep `None` on both fields; images fail closed at the
     /// daemon gate via `LoadedModel::has_vision_encoder()`.
     pub vision_config: Option<hipfire_arch_lfm2_vl::VisionConfig>,
     pub vision_weights: Option<hipfire_arch_lfm2_vl::VisionWeights>,
+    /// Shared G12 engine-loop state (session cache, lane store, lane slabs).
+    pub engine: Lfm2EngineState,
 }
 
 /// LFM2.5-MoE verify scratch: the pre-verify conv-state snapshot.
@@ -145,6 +151,24 @@ impl SpecTarget for Lfm2MoeBundle {
         self
     }
 
+    fn session_begin(
+        &mut self,
+        gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+        route: SessionRoute,
+    ) -> Result<bool, String> {
+        let Some(result) = self.with_session(|session, bundle| {
+            session.begin(gpu, bundle, prompt, route, reused, false)
+        }) else {
+            return Ok(false);
+        };
+        result?;
+        self.engine.spec_prompt.clear();
+        self.engine.spec_prompt.extend_from_slice(prompt);
+        Ok(true)
+    }
+
     fn reset_recurrent(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         // Zero every conv-state ring buffer + reset the token count (the daemon's
         // arch_id=11 reset path). KV is overwritten by absolute-position writes,
@@ -154,6 +178,10 @@ impl SpecTarget for Lfm2MoeBundle {
             .reset(gpu)
             .map_err(|e| format!("lfm2moe reset_recurrent: {e}"))?;
         self.state.kv.compact_offset = 0;
+        if let Some(session) = self.engine.session.as_mut() {
+            session.forget_live();
+        }
+        self.engine.spec_prompt.clear();
         Ok(())
     }
 
@@ -190,16 +218,49 @@ impl SpecTarget for Lfm2MoeBundle {
                 .reset(gpu)
                 .map_err(|e| format!("lfm2moe: spec_advance reset: {e}"))?;
             self.state.kv.compact_offset = 0;
+            if let Some(session) = self.engine.session.as_mut() {
+                session.forget_live();
+            }
+            self.engine.spec_prompt.clear();
         }
         let mut last_logits: Vec<f32> = Vec::new();
+        let last_idx = tokens.len().saturating_sub(1);
         for (i, &tok) in tokens.iter().enumerate() {
             if abort() {
                 let _ = self.state.reset(gpu);
                 self.state.kv.compact_offset = 0;
+                if let Some(session) = self.engine.session.as_mut() {
+                    session.forget_live();
+                }
+                self.engine.spec_prompt.clear();
                 return Ok(SpecAdvance::Aborted);
             }
             let pos = (start_pos + i) as u32;
-            last_logits = decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)?;
+            if i == last_idx {
+                last_logits =
+                    decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)?;
+            } else {
+                decode_device(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    tok,
+                    pos,
+                    false,
+                )?;
+            }
+            let end = start_pos + i + 1;
+            if self.session().and_then(SessionDriver::next_boundary) == Some(end)
+                && self.engine.spec_prompt.len() >= end
+            {
+                let prefix = self.engine.spec_prompt[..end].to_vec();
+                if let Some(res) =
+                    self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prefix))
+                {
+                    res?;
+                }
+            }
         }
         Ok(SpecAdvance::Ready {
             last_argmax: argmax(&last_logits),
@@ -272,7 +333,15 @@ impl SpecTarget for Lfm2MoeBundle {
 
         for (i, &tok) in block[..accept_len + 1].iter().enumerate() {
             let pos = (position + i) as u32;
-            decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)?;
+            decode_device(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                tok,
+                pos,
+                false,
+            )?;
         }
         Ok(())
     }
