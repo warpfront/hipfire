@@ -1601,9 +1601,16 @@ fn pick_splice_sentinels(tok: &Tokenizer, n: usize, avoid: &[u32]) -> Option<Vec
         "<|start|>",
         "<|message|>",
     ];
+    let bos_prefix = tok.encode("");
     let atomic = |s: &str| -> bool {
-        tok.special_token_id(s)
-            .map_or(false, |id| tok.encode(s) == vec![id])
+        tok.special_token_id(s).is_some_and(|id| {
+            let enc = tok.encode(s);
+            enc == [id]
+                || (!bos_prefix.is_empty()
+                    && enc.len() == bos_prefix.len() + 1
+                    && enc[..bos_prefix.len()] == bos_prefix[..]
+                    && enc[bos_prefix.len()] == id)
+        })
     };
     let mut candidates: Vec<(String, u32)> = Vec::new();
     for (s, id) in tok.special_tokens() {

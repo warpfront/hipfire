@@ -32,10 +32,11 @@ use std::io::{Stdout, Write};
 const TOOL_CALL_START: &str = "<|tool_call_start|>";
 const TOOL_CALL_END: &str = "<|tool_call_end|>";
 
-/// Render LFM2's prompt tokens identically to legacy `generate_lfm2moe`.
+/// Render LFM2's prompt tokens identically for engine and legacy routes,
+/// splicing cached assistant turns verbatim from `m.asst_turn_cache`.
 /// Returns `(prompt_ids, primed_think)`.
 pub fn render_lfm2_prompt(
-    m: &LoadedModel,
+    m: &mut LoadedModel,
     prompt: &str,
     system_prompt: Option<&str>,
     tools: Option<&[serde_json::Value]>,
@@ -55,16 +56,28 @@ pub fn render_lfm2_prompt(
             reasoning_strength: None,
             reasoning_effort: None,
         };
-        let render_result = if tools.is_some() || messages_history.is_some() {
-            let synthesized: Vec<Message>;
-            let messages_slice: &[Message] = match messages_history {
-                Some(h) => h,
-                None => {
-                    let mut v = Vec::new();
-                    if let Some(sys) = system_prompt {
+        let synthesized: Vec<Message>;
+        let messages_for_splice: Option<&[Message]> =
+            if tools.is_some() || messages_history.is_some() {
+                Some(match messages_history {
+                    Some(h) => h,
+                    None => {
+                        let mut v = Vec::new();
+                        if let Some(sys) = system_prompt {
+                            v.push(Message {
+                                role: Role::System,
+                                content: sys.to_string(),
+                                reasoning_content: None,
+                                name: None,
+                                rendered_name: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_plan: String::new(),
+                            });
+                        }
                         v.push(Message {
-                            role: Role::System,
-                            content: sys.to_string(),
+                            role: Role::User,
+                            content: prompt.to_string(),
                             reasoning_content: None,
                             name: None,
                             rendered_name: None,
@@ -72,29 +85,53 @@ pub fn render_lfm2_prompt(
                             tool_call_id: None,
                             tool_plan: String::new(),
                         });
+                        synthesized = v;
+                        &synthesized
                     }
-                    v.push(Message {
-                        role: Role::User,
-                        content: prompt.to_string(),
-                        reasoning_content: None,
-                        name: None,
-                        rendered_name: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_plan: String::new(),
-                    });
-                    synthesized = v;
-                    &synthesized
-                }
+                })
+            } else {
+                None
             };
-            frame.render_messages(messages_slice, tools, None)
-        } else {
-            frame.render()
+        let render_result = match messages_for_splice {
+            Some(slice) => frame.render_messages(slice, tools, None),
+            None => frame.render(),
         };
         match render_result {
             Ok(rendered) => {
                 primed_think = hipfire_engine::emit::render_tail_opens_think(&rendered);
-                tokenizer.encode(&rendered)
+                let cold = tokenizer.encode(&rendered);
+                let has_asst = messages_for_splice
+                    .is_some_and(|ms| ms.iter().any(|msg| msg.role == Role::Assistant));
+                if has_asst && !m.asst_turn_cache.is_empty() {
+                    let opener_len = tokenizer
+                        .encode("<|im_start|>assistant\n")
+                        .len()
+                        .saturating_sub(tokenizer.encode("").len());
+                    let primer = match tokenizer
+                        .special_token_id("<|im_start|>")
+                        .and_then(|id| cold.iter().rposition(|&t| t == id))
+                    {
+                        Some(q) if q + opener_len <= cold.len() => cold[q + opener_len..].to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let primer = if hipfire_runtime::prompt_frame::template_emits_history_primer(
+                        &frame, &primer,
+                    ) {
+                        Vec::new()
+                    } else {
+                        primer
+                    };
+                    let cache = &mut m.asst_turn_cache;
+                    hipfire_runtime::prompt_frame::build_cached_history_jinja(
+                        &frame,
+                        messages_for_splice.expect("has_asst implies messages"),
+                        tools,
+                        |msg| crate::qwen::qwen_jinja_lookup_turn(cache, msg, &primer),
+                    )
+                    .unwrap_or(cold)
+                } else {
+                    cold
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -123,9 +160,42 @@ pub fn render_lfm2_prompt(
     Ok((ids, primed_think))
 }
 
+/// Store a committed prose LFM2 turn in `cache` so echoed turns splice their
+/// verbatim generated token IDs after `maybe_normalize_prompt`.
+pub fn commit_lfm2_turn(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    visible: &str,
+    streamed: &[u32],
+    started_in_think: bool,
+    cache: &mut AsstTurnCache,
+) {
+    if streamed.is_empty() {
+        return;
+    }
+    let fingerprint_text = crate::common::normalize_asst_turn_for_fingerprint(visible);
+    if fingerprint_text.trim().is_empty() {
+        return;
+    }
+    let action = hipfire_engine::turn_cache::TurnCacheAction {
+        store: true,
+        fingerprint_text,
+        tool_calls: Vec::new(),
+    };
+    let _ = hipfire_engine::turn_cache::apply_turn_cache_action(
+        |fp, seq| {
+            cache.insert(
+                fp,
+                crate::qwen::qwen_cached_turn_entry(tokenizer, seq, started_in_think),
+            );
+        },
+        &action,
+        streamed.to_vec(),
+    );
+}
+
 /// Render a batched LFM2 request as the singleton route does.
 pub fn render_lfm2_request(
-    m: &LoadedModel,
+    m: &mut LoadedModel,
     req: &hipfire_engine::scheduler::BatchPendingRequest,
 ) -> Result<(Vec<u32>, bool), (String, &'static str)> {
     if req.max_tokens == 0 {
@@ -174,6 +244,7 @@ impl WireProtocol for Lfm2Wire<'_> {
                 self.tool_open_tok,
                 self.tool_close_tok,
             ),
+            streamed: Vec::new(),
         })
     }
 
@@ -195,15 +266,19 @@ pub struct Lfm2Stream {
     text: TokenTextStream,
     stop_matcher: StopMatcher,
     generated: usize,
+    started_in_think: bool,
     think_opener: bool,
     tool_open_tok: Option<u32>,
     tool_close_tok: Option<u32>,
     in_tool_span: bool,
+    saw_tool_span: bool,
     tool_span_stream: TokenTextStream,
     tool_span_text: String,
     tool_body_stream: TokenTextStream,
     tool_body_text: String,
     tool_calls: Vec<ToolCall>,
+    visible: String,
+    store_cache: bool,
 }
 
 impl Lfm2Stream {
@@ -217,15 +292,19 @@ impl Lfm2Stream {
             text: TokenTextStream::new(),
             stop_matcher: StopMatcher::new(stop),
             generated: 0,
+            started_in_think,
             think_opener: started_in_think,
             tool_open_tok,
             tool_close_tok,
             in_tool_span: false,
+            saw_tool_span: false,
             tool_span_stream: TokenTextStream::new(),
             tool_span_text: String::new(),
             tool_body_stream: TokenTextStream::new(),
             tool_body_text: String::new(),
             tool_calls: Vec::new(),
+            visible: String::new(),
+            store_cache: false,
         }
     }
 
@@ -270,6 +349,7 @@ impl Lfm2Stream {
 
         if self.tool_open_tok.is_some_and(|t| token == t) && !self.in_tool_span {
             self.in_tool_span = true;
+            self.saw_tool_span = true;
             self.tool_span_stream = TokenTextStream::new();
             self.tool_span_text.clear();
             self.tool_body_stream = TokenTextStream::new();
@@ -299,6 +379,7 @@ impl Lfm2Stream {
         let piece = self.text.push(host.tokenizer, token);
         let visible = self.stop_matcher.push(&piece);
         if !visible.is_empty() {
+            self.visible.push_str(visible.as_ref());
             emit_dense_token_text(host.out, host.id, visible.as_ref());
             let _ = host.out.flush();
         }
@@ -317,11 +398,13 @@ impl Lfm2Stream {
         let tail = self.text.flush();
         let visible = self.stop_matcher.push(&tail);
         if !visible.is_empty() {
+            self.visible.push_str(visible.as_ref());
             emit_dense_token_text(out, id, visible.as_ref());
         }
         if !self.stop_matcher.matched() {
             let held = self.stop_matcher.finish();
             if !held.is_empty() {
+                self.visible.push_str(&held);
                 emit_dense_token_text(out, id, &held);
             }
         }
@@ -333,6 +416,11 @@ impl Lfm2Stream {
             }
         }
         let tool_calls = std::mem::take(&mut self.tool_calls);
+        self.store_cache = !self.saw_tool_span
+            && !self.in_tool_span
+            && tool_calls.is_empty()
+            && !self.stop_matcher.matched()
+            && !self.visible.is_empty();
         let finish_reason = if length {
             "length"
         } else if !tool_calls.is_empty() {
@@ -344,12 +432,31 @@ impl Lfm2Stream {
         let _ = out.flush();
         Ok((finish_reason, tool_calls))
     }
+
+    pub fn commit_turn(
+        &self,
+        tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+        streamed: &[u32],
+        cache: &mut AsstTurnCache,
+    ) {
+        if !self.store_cache {
+            return;
+        }
+        commit_lfm2_turn(
+            tokenizer,
+            &self.visible,
+            streamed,
+            self.started_in_think,
+            cache,
+        );
+    }
 }
 
 struct Lfm2Emit<'a> {
     eos: &'a [u32],
     host: Host<'a>,
     stream: Lfm2Stream,
+    streamed: Vec<u32>,
 }
 
 impl Emit for Lfm2Emit<'_> {
@@ -358,7 +465,11 @@ impl Emit for Lfm2Emit<'_> {
     }
 
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String> {
-        self.stream.emit(self.eos, &mut self.host, token)
+        let out = self.stream.emit(self.eos, &mut self.host, token)?;
+        if out.0 != Verdict::Eos {
+            self.streamed.push(token);
+        }
+        Ok(out)
     }
 
     fn history(&self) -> &[u32] {
@@ -382,9 +493,13 @@ impl ProtocolEmit for Lfm2Emit<'_> {
     fn clear_history(&mut self) {
         *self.host.seq_pos = 0;
         self.host.conversation.clear();
+        self.streamed.clear();
     }
 
-    fn commit_turn(&mut self, _cache: &mut AsstTurnCache) {}
+    fn commit_turn(&mut self, cache: &mut AsstTurnCache) {
+        self.stream
+            .commit_turn(self.host.tokenizer, &self.streamed, cache);
+    }
 }
 
 /// Run LFM2 AR (arch_id 11) on the engine loop when enabled, or decline to legacy.
@@ -582,5 +697,125 @@ mod tests {
         let (reason2, calls2) = s2.finish(host.out, host.id, true).unwrap();
         assert_eq!(reason2, "length");
         assert!(calls2.is_empty());
+    }
+
+    #[test]
+    fn commit_turn_splices_verbatim_tokens_after_trailing_ws_normalization() {
+        let tok_json = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0,
+                    "1": 1,
+                    "2": 2,
+                    "  \n": 3,
+                    "\n": 4,
+                    "user": 5,
+                    "assistant": 6,
+                    "next": 7,
+                    "<|im_start|>": 10,
+                    "<|im_end|>": 11,
+                    "<|reserved_0|>": 12,
+                    "<|reserved_1|>": 13
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "special": true},
+                {"id": 11, "content": "<|im_end|>", "special": true},
+                {"id": 12, "content": "<|reserved_0|>", "special": true},
+                {"id": 13, "content": "<|reserved_1|>", "special": true}
+            ]
+        });
+        let meta = json!({
+            "architecture": "lfm2_moe",
+            "tokenizer": tok_json.to_string(),
+            "generation_config": {"eos_token_id": 11},
+            "tokenizer_config": {}
+        });
+        let tok = Tokenizer::from_hfq_metadata(&meta.to_string()).expect("tokenizer");
+        let tmpl = "{%- for m in messages -%}{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let mut model =
+            LoadedModel::skeleton(11, tok, 256, 8, String::new(), Some(tmpl.to_string()), None);
+
+        let user0 = Message {
+            role: Role::User,
+            content: "1".to_string(),
+            reasoning_content: None,
+            name: None,
+            rendered_name: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_plan: String::new(),
+        };
+        let (p0, _) =
+            render_lfm2_prompt(&mut model, "1", None, None, Some(&[user0.clone()]), 1).unwrap();
+
+        // Turn 0 emits token 3 ("  \n") between "1" and "2" and ends on length.
+        let generated = vec![1u32, 3, 2];
+        let mut stream = Lfm2Stream::new(false, &[], None, None);
+        {
+            let mut out = std::io::stdout();
+            let mut conv = Vec::new();
+            let mut seq_pos = 0;
+            let mut host = Host {
+                id: "t3",
+                out: &mut out,
+                conversation: &mut conv,
+                seq_pos: &mut seq_pos,
+                tokenizer: model.tokenizer.as_ref().unwrap(),
+                prompt: &p0,
+                t0: Instant::now(),
+            };
+            stream.commit_prompt(&mut host);
+            for &id in &generated {
+                assert_eq!(
+                    stream.emit(&[11], &mut host, id).unwrap().0,
+                    Verdict::Continue
+                );
+            }
+            let (reason, _) = stream.finish(host.out, host.id, true).unwrap();
+            assert_eq!(reason, "length");
+        }
+        stream.commit_turn(
+            model.tokenizer.as_ref().unwrap(),
+            &generated,
+            &mut model.asst_turn_cache,
+        );
+
+        // Next turn echoes normalized assistant text ("1\n2", stripped "  \n" -> "\n").
+        let normalized_asst = hipfire_runtime::tokenizer::normalize_prompt_with("1  \n2", true);
+        assert_eq!(normalized_asst.as_ref(), "1\n2");
+        let history = vec![
+            user0,
+            Message {
+                role: Role::Assistant,
+                content: normalized_asst.into_owned(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::User,
+                content: "next".to_string(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+        ];
+        let (p1, _) =
+            render_lfm2_prompt(&mut model, "next", None, None, Some(&history), 1).unwrap();
+        let mut expected_prefix = p0.clone();
+        expected_prefix.extend_from_slice(&generated);
+        assert!(
+            p1.starts_with(&expected_prefix),
+            "cached assistant turn must splice verbatim token 3 after normalization: p1={p1:?} expected_prefix={expected_prefix:?}"
+        );
     }
 }

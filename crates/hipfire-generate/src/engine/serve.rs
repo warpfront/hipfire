@@ -436,6 +436,7 @@ impl Wire {
             }
             Wire::Glimmer { spec, stream } => stream.commit_turn(spec, cache),
             Wire::Plain { stream, .. } => stream.commit_turn(streamed, cache),
+            Wire::Lfm2 { stream, .. } => stream.commit_turn(tokenizer, streamed, cache),
             _ => {}
         }
         if let Wire::Deepseek4 { stream } = self {
