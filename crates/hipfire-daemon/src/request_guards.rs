@@ -281,9 +281,9 @@ mod tests {
         };
         use serde_json::Value;
 
-        /// Holds `TERMINAL_TEST_LOCK` and clears terminal state on entry and on
-        /// drop, so a failed assertion neither poisons the lock for other tests
-        /// nor leaks admissions into them.
+        /// Holds `TERMINAL_TEST_LOCK`, recovering it if an earlier test panicked
+        /// while holding it, and clears terminal state on entry and on drop so
+        /// a failed test leaks no admissions into the next one.
         struct TerminalState(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
         impl TerminalState {
@@ -372,15 +372,13 @@ mod tests {
             let mut batch_scheduler = Some(sched);
             let mut continuous_batch_size = 4;
             let mut batch_poisoned = None;
-            let mut events = Vec::new();
-            for _ in 0..2 {
-                events.extend(drive(
-                    Err(BatchDriveError::Gpu("qwen4 lanes not staged".into())),
-                    &mut batch_scheduler,
-                    &mut continuous_batch_size,
-                    &mut batch_poisoned,
-                ));
-            }
+            let gpu = || Err(BatchDriveError::Gpu("qwen4 lanes not staged".into()));
+            let events = drive(
+                gpu(),
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
             assert_eq!(events.len(), keys.len(), "{events:?}");
             for key in &keys {
                 let event = events
@@ -398,6 +396,16 @@ mod tests {
                 .as_ref()
                 .expect("attested failure keeps the scheduler");
             assert!(sched.inbox.is_empty() && sched.pending.is_empty());
+            let again = drive(
+                gpu(),
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
+            assert!(
+                again.is_empty(),
+                "a second failure writes no second terminal: {again:?}"
+            );
             assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
             for key in &keys {
                 assert!(
@@ -408,11 +416,11 @@ mod tests {
         }
 
         /// A clean drive leaves the queue to the serve loop: no terminal, the
-        /// request stays queued and admitted.
+        /// requests stay queued and admitted.
         #[test]
         fn ok_drive_leaves_queued_requests_alone() {
             let _state = TerminalState::enter();
-            let (sched, keys) = queued(&["hipf1565-ok"]);
+            let (sched, keys) = queued(&["hipf1565-ok-a", "hipf1565-ok-b"]);
             let mut batch_scheduler = Some(sched);
             let mut continuous_batch_size = 4;
             let mut batch_poisoned = None;
@@ -424,18 +432,20 @@ mod tests {
             );
             assert!(events.is_empty(), "{events:?}");
             let sched = batch_scheduler.as_ref().expect("ok keeps the scheduler");
-            assert!(sched.pending.contains_key(&keys[0]) && sched.inbox.contains(&keys[0]));
             assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
-            assert!(batch_announce_terminal(&keys[0].id, keys[0].attempt_id).is_none());
+            for key in &keys {
+                assert!(sched.pending.contains_key(key) && sched.inbox.contains(key));
+                assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+            }
         }
 
         /// An unattested failure retires the scheduler without writing a
-        /// terminal: the queued admission stays live so the generate handler
-        /// can claim its poison refusal.
+        /// terminal: the queued admissions stay live so the generate handler
+        /// can claim each poison refusal.
         #[test]
         fn poisoned_drive_retires_scheduler_and_keeps_admissions() {
             let _state = TerminalState::enter();
-            let (sched, keys) = queued(&["hipf1565-poisoned"]);
+            let (sched, keys) = queued(&["hipf1565-poisoned-a", "hipf1565-poisoned-b"]);
             let mut batch_scheduler = Some(sched);
             let mut continuous_batch_size = 4;
             let mut batch_poisoned = None;
@@ -449,10 +459,12 @@ mod tests {
             assert!(batch_scheduler.is_none());
             assert_eq!(continuous_batch_size, 1);
             assert_eq!(batch_poisoned.as_deref(), Some("lane state unknown"));
-            assert!(
-                batch_announce_terminal(&keys[0].id, keys[0].attempt_id).is_none(),
-                "the queued admission stays live"
-            );
+            for key in &keys {
+                assert!(
+                    batch_announce_terminal(&key.id, key.attempt_id).is_none(),
+                    "the queued admission stays live"
+                );
+            }
         }
     }
 }
