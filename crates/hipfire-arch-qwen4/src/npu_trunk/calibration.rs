@@ -8,6 +8,7 @@ use super::{
 };
 use hipfire_runtime::coproc::calibration::model_trunk_index_sha256;
 use hipfire_runtime::coproc::{Calibration, Mode};
+use rdna_compute::DType;
 use std::{fs, path::Path};
 
 /// The compiled-in measured Halo record of a Flash-Next trunk route (`stock` or the overlay).
@@ -18,40 +19,50 @@ pub fn builtin_record(route: &str) -> &'static str {
     }
 }
 
-/// The compiled-in measured Halo record of `route` for `geom`; `None` when the geometry has none. Qwen4-35B-A3B has only
-/// the stock route (no trunk overlay artifact): any other route has nothing to bind and never arms under `auto`.
-pub fn builtin_record_for(geom: &TrunkGeometry, route: &str) -> Option<&'static str> {
-    match geom.id {
-        GeometryId::FlashNext => Some(builtin_record(route)),
-        GeometryId::Qwen4_35bA3b => {
+/// The compiled-in measured Halo record of `route` for `geom` and `dtype`; `None` when that combination has no built-in.
+pub fn builtin_record_for(geom: &TrunkGeometry, dtype: DType, route: &str) -> Option<&'static str> {
+    match (geom.id, dtype) {
+        (GeometryId::FlashNext, DType::MQ6G256V2) => Some(builtin_record(route)),
+        (GeometryId::Qwen4_35bA3b, DType::MQ6G256V2) => {
             (route == "stock").then_some(include_str!("calibrations/halo-xdna2-35b-a3b-v1.json"))
         }
+        (GeometryId::Qwen4_35bA3b, DType::Q8_0) => {
+            (route == "stock").then_some(include_str!("calibrations/halo-xdna2-35b-a3b-q8-v1.json"))
+        }
+        _ => None,
     }
 }
 
-/// The Flash-Next calibration at `path`, else the built-in record of `route`, validated against its stage map. Only a
-/// missing file falls back; invalid/unreadable files are authoritative.
+/// The Flash-Next MQ6 calibration at `path`, else its built-in record of `route`, validated against its stage map.
+/// Only a missing file falls back; invalid or unreadable files are authoritative.
 pub fn load_calibration(
     path: impl AsRef<Path>,
     route: &str,
 ) -> Result<(Calibration, &'static str), String> {
-    load_calibration_for(&FLASH_NEXT_GEOM, path, route)
+    load_calibration_for(&FLASH_NEXT_GEOM, DType::MQ6G256V2, path, route)
 }
 
-/// [`load_calibration`] for `geom`. A geometry without a built-in record ([`builtin_record_for`]) needs the file: its
-/// absence is an error naming the path, never an invented record.
+/// [`load_calibration`] for `geom` and `dtype`. A geometry/source/route without a built-in needs the file:
+/// its absence is an error naming the path, never an invented record.
 pub fn load_calibration_for(
     geom: &TrunkGeometry,
+    dtype: DType,
     path: impl AsRef<Path>,
     route: &str,
 ) -> Result<(Calibration, &'static str), String> {
-    match builtin_record_for(geom, route) {
+    if !geom.admits_source(dtype) {
+        return Err(format!(
+            "{} does not admit {dtype:?} as an NPU trunk source",
+            geom.name
+        ));
+    }
+    match builtin_record_for(geom, dtype, route) {
         Some(builtin) => Calibration::load_with_builtin(path, geom.stage, builtin),
         None => {
             let path = path.as_ref();
             if matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                 return Err(format!(
-                    "no measured {} calibration record (route {route}): no built-in record and no file at {}",
+                    "no measured {} calibration record (source {dtype:?}, route {route}): no built-in record and no file at {}",
                     geom.name,
                     path.display()
                 ));
@@ -815,10 +826,11 @@ mod geometry_tests {
     /// Normalized trunk index of the real Qwen4-35B-A3B MQ4 (`qwen4-35b-a3b.mq4-xts`).
     const Q35_TRUNK_INDEX: &str =
         "fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775";
+    const Q35_Q8_INDEX: &str = "424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794";
 
     #[test]
     fn q35_stock_builtin_record_validates_and_admits_for_this_build() {
-        let json = builtin_record_for(&QWEN4_35B_GEOM, "stock").unwrap();
+        let json = builtin_record_for(&QWEN4_35B_GEOM, DType::MQ6G256V2, "stock").unwrap();
         let cal: Calibration = serde_json::from_str(json).unwrap();
         cal.validate(&QWEN4_35B).unwrap();
         assert_eq!(cal.key.build, calibration_build_identity());
@@ -833,19 +845,94 @@ mod geometry_tests {
             "stock",
         );
         cal.key_matches(&key).unwrap();
+        let mut other_source = key.clone();
+        // The published Q8_0 file has the same widths as MQ6.
+        other_source.model_trunk_index_sha256 = Q35_Q8_INDEX.into();
+        assert_eq!(
+            cal.clone().bind_builtin(&other_source),
+            Err("calibration key mismatch: model_trunk_index_sha256".into())
+        );
         assert!(!auto_admission(&QWEN4_35B, &cal, &key).unwrap().is_empty());
-        let (_, source) =
-            load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", "stock")
-                .unwrap();
+        let (_, source) = load_calibration_for(
+            &QWEN4_35B_GEOM,
+            DType::MQ6G256V2,
+            "/nonexistent/npu-trunk-35b.json",
+            "stock",
+        )
+        .unwrap();
         assert_eq!(source, "builtin");
+    }
+
+    #[test]
+    fn q35_q8_stock_pairs_only_with_the_matching_index() {
+        use hipfire_runtime::coproc::{crossover, executable_plan_for, plan_executable, Step};
+        assert!(
+            builtin_record_for(&QWEN4_35B_GEOM, DType::Q8_0, "overlay:gfx1151-zab-v1").is_none()
+        );
+        let (mut cal, source) = load_calibration_for(
+            &QWEN4_35B_GEOM,
+            DType::Q8_0,
+            "/nonexistent/npu-trunk-35b-q8.json",
+            "stock",
+        )
+        .unwrap();
+        assert_eq!(source, "builtin");
+        let key = calibration_key(
+            "gfx1151",
+            "0000:c5:00.0",
+            "1.1.2.65",
+            "7.3.1-cachyos-lto",
+            Q35_Q8_INDEX,
+            "stock",
+        );
+        cal.key_matches(&key).unwrap();
+        let families = auto_admission(&QWEN4_35B, &cal, &key).unwrap();
+        let armed = crossover(&QWEN4_35B, &cal, families.into());
+        for rows in [16384, 57344] {
+            let plan = plan_executable(&QWEN4_35B, &cal, families.into(), rows);
+            let exec = executable_plan_for(&QWEN4_35B, &cal, families.into(), &plan, rows, armed);
+            assert!(
+                exec.steps.iter().any(|s| matches!(s, Step::Pipe { .. })),
+                "{rows}"
+            );
+        }
+        let mut mq6 = key;
+        mq6.model_trunk_index_sha256 = Q35_TRUNK_INDEX.into();
+        assert_eq!(
+            cal.bind_builtin(&mq6),
+            Err("calibration key mismatch: model_trunk_index_sha256".into())
+        );
+    }
+
+    #[test]
+    fn q35_q8_wrong_source_override_is_refused_not_replaced() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/npu_trunk/calibrations/halo-xdna2-35b-a3b-v1.json");
+        let (cal, source) =
+            load_calibration_for(&QWEN4_35B_GEOM, DType::Q8_0, path, "stock").unwrap();
+        assert_eq!(source, "file");
+        let mut key = cal.key.clone();
+        key.model_trunk_index_sha256 = Q35_Q8_INDEX.into();
+        assert_eq!(
+            auto_admission(&QWEN4_35B, &cal, &key).unwrap_err(),
+            "calibration key mismatch: model_trunk_index_sha256"
+        );
     }
 
     #[test]
     fn q35_overlay_route_has_no_builtin_record_so_a_missing_file_is_an_error() {
         let route = "overlay:gfx1151-zab-v1";
-        assert_eq!(builtin_record_for(&QWEN4_35B_GEOM, route), None);
-        let err = load_calibration_for(&QWEN4_35B_GEOM, "/nonexistent/npu-trunk-35b.json", route)
-            .unwrap_err();
+        assert_eq!(
+            builtin_record_for(&QWEN4_35B_GEOM, DType::MQ6G256V2, route),
+            None
+        );
+        let err = load_calibration_for(
+            &QWEN4_35B_GEOM,
+            DType::MQ6G256V2,
+            "/nonexistent/npu-trunk-35b.json",
+            route,
+        )
+        .unwrap_err();
         assert!(
             err.contains("Qwen4-35B-A3B") && err.contains("no built-in record"),
             "{err}"
@@ -856,12 +943,16 @@ mod geometry_tests {
     fn flash_next_keeps_its_builtin_records() {
         for route in ["stock", "overlay:gfx1151-zab-v1"] {
             assert_eq!(
-                builtin_record_for(&FLASH_NEXT_GEOM, route),
+                builtin_record_for(&FLASH_NEXT_GEOM, DType::MQ6G256V2, route),
                 Some(builtin_record(route))
             );
-            let (_, source) =
-                load_calibration_for(&FLASH_NEXT_GEOM, "/nonexistent/npu-trunk.json", route)
-                    .unwrap();
+            let (_, source) = load_calibration_for(
+                &FLASH_NEXT_GEOM,
+                DType::MQ6G256V2,
+                "/nonexistent/npu-trunk.json",
+                route,
+            )
+            .unwrap();
             assert_eq!(source, "builtin");
         }
     }

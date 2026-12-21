@@ -1865,6 +1865,61 @@ mod tests {
         );
     }
     #[test]
+    fn qwen4_35b_k2048_input_arenas_and_pinned_bytes() {
+        let mut layout = ArenaLayout::new(8192).unwrap();
+        layout.pitches = [0; SHAPES];
+        for shape in [Shape::Q35GdnIn, Shape::Q35QsaIn] {
+            layout.set_pitch(shape, shape.pitch());
+            assert_eq!(shape.k(), Q35_PANEL_K);
+        }
+        assert_eq!(layout.a_bytes_for(Shape::Q35GdnIn), 18_874_368);
+        assert_eq!(layout.a_bytes_for(Shape::Q35QsaIn), 18_874_368);
+        assert_eq!(layout.a_bytes, 18_874_368);
+        assert_eq!(layout.b_bytes_for(Shape::Q35GdnIn), 2_818_048);
+        assert_eq!(layout.b_bytes_for(Shape::Q35QsaIn), 2_818_048);
+        assert_eq!(layout.c_bytes(Shape::Q35GdnIn), 209_715_200);
+        assert_eq!(layout.c_bytes(Shape::Q35QsaIn), 167_772_160);
+
+        let programs = [
+            (Shape::Q35GdnIn, Shape::Q35GdnIn.pitch()),
+            (Shape::Q35QsaIn, Shape::Q35QsaIn.pitch()),
+        ];
+        assert_eq!(
+            ArenaLayout::trunk_pinned_bytes(8192, 2, &programs).unwrap(),
+            792_780_800
+        );
+    }
+
+    #[test]
+    fn qwen4_35b_k2048_rejects_a_k2560_b_panel() {
+        let shape = Shape::Q35GdnIn;
+        let wrong_size = ArenaLayout::new(256).unwrap().b_bytes_for(Shape::GdnIn);
+        let result = NpuTrunkRuntime::open_with_options(
+            vec![PanelProgram {
+                shape,
+                pdi: vec![1],
+                txn: vec![1],
+                padded_rows: 256,
+                pitch: shape.panel_n(),
+            }],
+            vec![LayerPanels {
+                layer: 0,
+                shape,
+                panels: vec![vec![0; wrong_size]],
+            }],
+            1,
+            256,
+            "",
+            OpenOptions::default(),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("a K2560 B panel was accepted for a K2048 program"),
+        };
+        assert!(err.contains("invalid BF16 B panel count/size"), "{err}");
+    }
+
+    #[test]
     fn one_context_per_distinct_pdi_in_first_use_order() {
         let program = |shape, pdi: &[u8]| PanelProgram {
             shape,

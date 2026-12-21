@@ -1,8 +1,9 @@
-# Flash-Next NPU trunk: CPU preparation
+# Qwen4 NPU trunk: CPU preparation
 
-The Qwen4 `npu_trunk` module owns CPU-only model preparation for hipfire 0.4.2;
-`peacemaker-npu` owns the numerical reference, panel layout and deployment builder.
-Neither preparation path opens hardware or schedules prefill.
+The Qwen4 `npu_trunk` module owns CPU-only model preparation for Flash-Next and
+Qwen4-35B-A3B. `peacemaker-npu` owns the numerical reference, panel layout and
+deployment builder. Neither preparation path opens hardware or schedules
+prefill.
 
 Qwen4 reads `fusions.npu_trunk` (env `HIPFIRE_QWEN4_NPU_TRUNK`) with
 `hipfire_runtime::coproc::Mode::from_config(SWITCH, Mode::Auto)`: `off`, `auto` (default), `on`, or `emulate`. Mode, containment, admission and pair geometry are shared in `hipfire_runtime::coproc`.
@@ -19,7 +20,7 @@ knob tables. Sections marked **historical** record design-time simulator work
 (including int8/I32 comparisons) that the BF16-direct route superseded; they are
 kept for provenance and are not current recommendations.
 
-* **Route.** Flash-Next (Qwen4) family B, K=2560, stock MQ6 shapes, single
+* **Flash-Next route.** Flash-Next (Qwen4) family B, K=2560, stock MQ6 shapes, single
   device without EP. The GDN (`GdnIn`) and QSA (`QsaIn`) trunk **input
   projections** run on the XDNA2 NPU in a two-bank, layer-major pipeline against
   the GPU. Mixer cores, output projections, HC, MoE and decode stay on the GPU.
@@ -460,6 +461,10 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   (k 512, v 512, idx 640), 9856 columns in 8 panels at pitch 10240. The
   epilogue is BF16-direct. The out-projections stay on the GPU.
 - **Route.** Stock route only; there is no trunk overlay for this model.
+- **Source formats.** All GDN and QSA input projections must use the same
+  source dtype. The trunk rejects mixed sources before it packs weights or opens the NPU.
+  `MQ6G256V2` uses rotated F16 activations. `Q8_0` uses unrotated F16 activations.
+  Both paths quantize each weight row to W8.
 - **Consume.** Arena-native: GDN and QSA read the BF16 arena in place, and only
   the QSA index-key tail is copied.
 - **Bank pairs.** 8192 rows plus up to 8192 rows.
@@ -467,13 +472,25 @@ The same trunk engine serves Qwen4-35B-A3B on gfx1151 with K = 2048.
   and `HIPFIRE_QWEN4_NPU_TRUNK` env. The developer variable
   `HIPFIRE_QWEN4_NPU_TRUNK_FAULT_CHAIN` exercises the fault chain: the first
   fault latches the route off and reruns the pair GPU-only.
-- **Calibration.** The built-in record `calibrations/halo-xdna2-35b-a3b-v1.json`
-  is keyed by arch gfx1151, build, model trunk index, bf16 epilogue and stock
-  route. Like the Flash-Next record, it rebinds the PCI address, NPU firmware
-  and kernel. Produce one with
-  `hipfire calibrate-npu-trunk --geometry qwen4-35b-a3b --from measurements.json --out ...`.
+- **Calibration.** Qwen4-35B-A3B has separate compiled-in measured stock
+  records for both source formats:
+  - `MQ6G256V2`: `calibrations/halo-xdna2-35b-a3b-v1.json`, keyed by model
+    trunk-index SHA-256
+    `fb8599ef30f0614d002fe68e8dacc9085365743d309be2560c46defa1af56775`.
+  - `Q8_0`: `calibrations/halo-xdna2-35b-a3b-q8-v1.json`, keyed by model
+    trunk-index SHA-256
+    `424ffd24d19383fb8300c24dbdcbefb0acd783900e2e7d9d0d28061a80e98794`.
+  An override file configured through either key takes precedence over both
+  built-ins. Only a missing file uses the matching built-in record. A file must
+  match every key field. Invalid or unreadable files error and do not fall back.
+  A mismatched file under `auto` keeps the trunk GPU-only. Forced `on` and
+  `emulate` can run without a matching record. The trunk index digest
+  distinguishes the two sources even though the group widths match.
 
-Measured on Strix Halo at pp16384 with 8192-row chunks:
+The table, speed gate and quality text below use the `MQ6G256V2` source.
+`Q8_0` results follow them.
+
+Measured on Strix Halo with `MQ6G256V2` at pp16384 and 8192-row chunks:
 
 | Item | Value |
 |---|---|
@@ -494,6 +511,57 @@ Quality. With the lab hook on all rows, WT2 24x2048 prompt KLD rises by
 code24 prompt rises by 0.000038 and decode by 0.000831. Greedy output of
 `on` equals `emulate` at 16K and 57K (AR and native MTP, including
 session-cache hits); `off` is bit-identical to the GPU-only route.
+
+`Q8_0` on Strix Halo. The HIPF-1533 gates measured `28e43c720` on beta
+`204428faa` with the built-in record and the published file. Each speed arm used
+3 paired rounds of exactly 16384 uncached rows:
+
+| Item | Legacy loop | Engine loop |
+|---|---|---|
+| pp16384 `auto` vs `off` gain (95% lower bound) | 25.44 % (24.88 %) | 25.65 % (25.53 %) |
+| `off` equals the GPU-only route of beta | yes | yes |
+| `on` equals `emulate` at 16K and 57K, with cache hits | yes | yes |
+
+WT2 BF16 teacher, 2 x 16384 rows (16382 scored tokens): `off` 0.062403,
+`auto`, `on` and `emulate` 0.063971 (+0.001568). These three modes give the
+same logits.
+
+Record bias. The `Q8_0` record overpredicts. At pp16384 it predicts 11957.5 ms
+GPU-only and 8844.4 ms paired. The measured medians, pooled over both loops
+(18 requests each), are 9993.2 ms (`off`) and 7435.1 ms (`auto`). Thus the
+model is 19.7 % high for GPU-only and 19.0 % high for pairs. Per loop, the
+GPU-only error is 19.8 % (legacy) and 19.5 % (engine). The pair error is
+18.9 % and 19.0 %.
+
+The excess is 1964 ms GPU-only and 1409 ms paired. It has these sources:
+
+- The fit takes the GPU kernel rates from a rocprofv3 trace of `off` on beta
+  `057e9f432`. Per row, that traced run was 23 % slower than the untraced run
+  (0.795 against 0.646 ms per row).
+- `fixed_per_chunk_ms` is 205.8 ms for each of the two chunks (411.6 ms, 21 %
+  of the GPU-only excess). The fit computes it as the total idle time per chunk
+  in the traced run: (trace span - kernel time - chunk boundary) / 2. The MQ6
+  record uses 29.9 ms.
+- Beta changed after the trace. On the same host, `off` fell from 10583.5 to
+  9993.2 ms and `auto` from 7996.0 to 7435.1 ms. The MQ6 beta arms fell by a
+  similar amount, so the cause is in beta, not in this route. The likely cause
+  is the MoE combine v2 kernel, which speeds up the 35B MoE combine in every
+  mode. No isolated run confirms it, and no refit separates these sources.
+
+Two other terms do not cause the GPU-only error:
+
+- `alpha_overlap` is 1.0. It applies only to the pair contention term. The fit
+  found no slowdown: common GPU kernels ran 114.9 ms faster with the NPU
+  active. The fit floors alpha at 1.0, so the record drops that credit. This
+  explains at most 114.9 ms of the 1409 ms pair excess.
+- `margin` is 0.0. It is only the decision threshold of the planner and changes
+  no predicted time.
+
+At pp16384 the model predicts a 26.0 % gain, and the measured gain is 25.6 %.
+No measurement shows the direction at other sizes. The crossover `n*` is 1152
+rows. No speed gate measures `Q8_0` between 1K and 8K rows or at 57K. A
+quiet-host re-capture without the profiler on the current beta and a refit can
+remove the bias. That needs new G4 and G5 runs.
 
 ## Generic co-processor stage (`hipfire_runtime::coproc`, 0.4.4)
 

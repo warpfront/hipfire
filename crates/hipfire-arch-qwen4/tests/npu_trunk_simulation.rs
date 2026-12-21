@@ -28,6 +28,7 @@ use peacemaker_npu::kernels::gemm_core::{Control, Epilogue};
 use peacemaker_npu::kernels::gemm_g80::{design_g80, pack_a_bf16, pack_b_bf16};
 use peacemaker_npu::kernels::w8a8_epi::{bf16_direct, grid15_up};
 use peacemaker_npu::sim::config::Config;
+use rdna_compute::DType;
 
 const WAVE_M: usize = 256;
 /// K of the all-families simulator runs: two 64-wide chunks.
@@ -206,7 +207,8 @@ fn refs(fams: &[Fam]) -> Vec<MatrixRef<'_>> {
     fams.iter()
         .map(|f| MatrixRef {
             family: f.family,
-            mq6: &f.mq6,
+            dtype: DType::MQ6G256V2,
+            bytes: &f.mq6,
             m: FLASH_NEXT_GEOM.family_cols(f.family),
             k: TRUNK_K,
         })
