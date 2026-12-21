@@ -2366,6 +2366,8 @@ fn main() {
                 // Cached per device after the first load: a VMM KV backend is
                 // only automatic where this runtime can reserve address space.
                 let vmm_runtime_refusal = gpu.vmm_runtime_refusal();
+                let rank_arch_strings = hipfire_loader::admission::visible_hip_rank_archs(&gpu);
+                let rank_archs: Vec<&str> = rank_arch_strings.iter().map(String::as_str).collect();
                 let mut admission = match hipfire_loader::admission::admit_source_with_options(
                     path,
                     tp,
@@ -2390,6 +2392,7 @@ fn main() {
                         free_vram_bytes: gpu.device_mem_info().ok().map(|(free, _)| free),
                         unified_memory: gpu.is_uma(),
                         qwen_default_q8: true,
+                        rank_archs: (!rank_archs.is_empty()).then_some(rank_archs.as_slice()),
                     },
                     qwen4_admission_options,
                 ) {
