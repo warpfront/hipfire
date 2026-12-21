@@ -57,13 +57,17 @@ request also records its committed token ids and positions; tokens are then
 compared on ids as well as text. A family that emits no ids is compared on text
 only.
 
-Every daemon that the harness starts (A/B, perf, `--batch` and `--conc`), and
-the `hipfire` CLI of `--conc`, runs with `HIPFIRE_CHAT_CURRENT_DATE=2026-12-19`
-(`CHAT_DATE` in the script). This value replaces a value in the caller env. To
-use a different date, set it in the route `env`. The chat render adds the date
-to a leading system message (`JinjaChatFrame::render_messages`). A template
-that reads it puts it in the prompt. For example, MiniMax-M2 renders
-`Current date: 2026-12-19`.
+Every daemon that the harness starts (A/B, perf and `--batch`), and the
+`hipfire` CLI of `--conc`, runs with `HIPFIRE_CHAT_CURRENT_DATE=2026-12-19`
+(`CHAT_DATE` in the script). This value replaces a value in the caller env.
+`hipfire bench` starts the `--conc` daemon through `daemon-tap.sh`, and that
+daemon gets the env of the CLI. To use a different date, set it in the route
+`env`. A route value that is empty or only white space removes the pin. The
+daemon then uses the UTC day of the wall clock (`render_time_date`).
+
+The chat render adds the date to a leading system message
+(`JinjaChatFrame::render_messages`). A template that reads it puts it in the
+prompt. For example, MiniMax-M2 renders `Current date: 2026-12-19`.
 
 Without the pin, each request with a system turn gets a new prompt on each UTC
 day, and its ids can change (HIPF-1556). Thus the receipts of a template that

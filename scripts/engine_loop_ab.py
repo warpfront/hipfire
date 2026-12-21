@@ -1359,23 +1359,64 @@ def self_test():
 
 def chat_date_self_test():
     """Each daemon env pins the chat date over a caller value, and a route `env` replaces the pin (HIPF-1557).
-    run_perf_self_test and conc_phases_self_test check the env that reaches the perf daemons and the bench."""
+    A recorder in place of Daemon takes the env of each A/B, `--batch` and MTP prefill spawn and stops the run at
+    its load (HIPF-1559). run_perf_self_test and conc_phases_self_test check the perf daemons and the bench."""
     from unittest import mock
+    assert CHAT_DATE == "2026-12-19", CHAT_DATE  # the date of the r6 MiniMax receipts: another date changes their ids
     date = lambda route, arm, ids=True: arm_env(route, arm, ids)["HIPFIRE_CHAT_CURRENT_DATE"]
-    with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):
-        assert {date({}, arm, ids) for arm in ARMS for ids in (True, False)} == {CHAT_DATE}
-        assert {date({"env": {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}}, arm) for arm in ARMS} == {"2026-12-21"}
+    dates = []
+
+    class Stop(Exception):
+        pass
+
+    class Recorder:
+        def __init__(self, _binary, env, _log_prefix, _timeout):
+            dates.append(env.get("HIPFIRE_CHAT_CURRENT_DATE"))
+
+        def load(self, *_args, **_kwargs):
+            raise Stop
+
+        def close(self, note=True):
+            return 0
+
+    def spawn_dates(route):
+        dates.clear()
+        args = argparse.Namespace(daemon="fake", timeout=1)
+        for arm in ARMS:
+            for site in (run_arm, run_batch):
+                with contextlib.suppress(Stop):
+                    site(args, route, arm, "unused")
+        with contextlib.suppress(Stop):
+            run_native_mtp_prefill_sequence(args, route, "unused", "t", True)
+        return dates
+
+    old_daemon, old_wait = Daemon, wait_gpu_released
+    try:
+        globals()["Daemon"], globals()["wait_gpu_released"] = Recorder, lambda *a, **k: None
+        with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):
+            os.environ.pop("HIPFIRE_EMIT_TOKEN_IDS", None)  # a caller value reaches every env: the id check needs none
+            assert {date({}, arm, ids) for arm in ARMS for ids in (True, False)} == {CHAT_DATE}
+            assert {date({"env": {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}}, arm) for arm in ARMS} == {"2026-12-21"}
+            assert not any("HIPFIRE_EMIT_TOKEN_IDS" in arm_env({}, arm, False) for arm in ARMS), "token_ids=False emits ids"
+            route = {"name": "t", "model": "m"}
+            assert spawn_dates(route) == [CHAT_DATE] * 5, f"spawn dates {dates}"
+            route["env"] = {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}
+            assert spawn_dates(route) == ["2026-12-21"] * 5, f"spawn dates {dates}"
+    finally:
+        globals()["Daemon"], globals()["wait_gpu_released"] = old_daemon, old_wait
 
 
 def run_perf_self_test():
     """Exercise the G-perf decision through run_perf with fake daemon data. Rep N of both arms gets the
     same prompt, so the gate pairs the reps: the median of the per-rep engine/legacy ratios must be at
     least 98 %, a gain of any size passes, and one metric cannot offset a loss in the other."""
+    from unittest import mock
     rates = {"legacy": ((100.0, 50.0), (103.0, 51.5), (97.0, 48.5)), "engine": ()}
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
             assert env.get("HIPFIRE_CHAT_CURRENT_DATE") == CHAT_DATE, "the perf daemon env has no chat date pin"
+            assert "HIPFIRE_EMIT_TOKEN_IDS" not in env, "the perf daemon env emits token ids"
             self.arm = env["HIPFIRE_ENGINE_LOOP"]
             self.p = argparse.Namespace(pid=0, returncode=0)
             self.unload_problem = None
@@ -1394,7 +1435,10 @@ def run_perf_self_test():
             return 0
 
     old_daemon, old_host_state = Daemon, host_state
+    caller_env = mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"})  # the pin replaces it
+    caller_env.start()
     try:
+        os.environ.pop("HIPFIRE_EMIT_TOKEN_IDS", None)  # a caller value reaches every env: the id check needs none
         globals()["Daemon"] = FakeDaemon
         globals()["host_state"] = lambda _pid: {}
         args = argparse.Namespace(perf_reps=3, daemon="fake", timeout=1)
@@ -1429,6 +1473,7 @@ def run_perf_self_test():
         # PERF_EPS: 41.16 / 42.0 is 0.9799999999999999, one ulp under 98 %, and it passes
         assert perf_ok({"prefill_tok_s": 1.0, "decode_tok_s": 1.0}, {"prefill_tok_s": 41.16 / 42.0, "decode_tok_s": 1.0}) is True
     finally:
+        caller_env.stop()
         globals()["Daemon"], globals()["host_state"] = old_daemon, old_host_state
 
 
@@ -2572,8 +2617,9 @@ def run_timed(cmd, env, stdout, stderr, period=1.0):
 
 def conc_phases_self_test():
     """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only. The env
-    of each bench pins the chat date (HIPF-1557)."""
+    of each bench pins the chat date over another caller date (HIPF-1557, HIPF-1559)."""
     global foreign_build_running, wait_gpu_released
+    from unittest import mock
     saved = foreign_build_running, wait_gpu_released
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -2587,7 +2633,8 @@ def conc_phases_self_test():
             route = {"model": "m", "name": "t", "chat_system": True, "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"]],
                                                          "args": ["--num-prompts", "1"]}}
             route["conc"]["ack_exact_greedy"] = False
-            arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
+            with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):  # the pin replaces it
+                arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
         finally:
             foreign_build_running, wait_gpu_released = saved
         dates = (tmp / "date").read_text().split()
