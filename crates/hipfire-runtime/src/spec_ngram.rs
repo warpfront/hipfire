@@ -359,6 +359,10 @@ impl<D: BlockDrafter + 'static> Speculator for ChainSpeculator<D> {
         "ngram"
     }
 
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        Some(crate::session_cache::SessionRoute::Ar)
+    }
+
     fn prefill(
         &mut self,
         gpu: &mut Gpu,
