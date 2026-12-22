@@ -51,6 +51,12 @@ use std::fmt;
 /// qualified cells and lane rows).
 pub const HIP_7_16_26385: &str = "HIP version: 7.16.26385-0000000";
 
+/// `hipcc --version` first line of ROCm 7.2.0 (HIP 7.2.26015, AMD clang 22 `roc-7.2.0`).
+pub const HIP_7_2_26015: &str = "HIP version: 7.2.26015-fc0010cf6a";
+
+/// `hipcc --version` first line of ROCm 7.2.1 (HIP 7.2.53211, AMD clang 22 `roc-7.2.1`).
+pub const HIP_7_2_53211: &str = "HIP version: 7.2.53211-e1a6bc5663";
+
 /// The environments a [`QualifiedToolchain`] holds under.
 #[derive(Clone, Copy, Debug)]
 pub enum QualifiedInputs {

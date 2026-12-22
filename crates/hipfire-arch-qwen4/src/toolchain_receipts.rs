@@ -6,8 +6,9 @@
 //! the lane row-twin proof rows) were measured under, as [`QualifiedToolchain`] data
 //! ([`rdna_compute::exactness_toolchain`]).
 //!
-//! Every claim here ran on HIP 7.16.26385 / AMD clang 24 (ROCm 10.1.0 packages). The entry adds
-//! what the version line does not pin:
+//! Every claim here ran on HIP 7.16.26385 / AMD clang 24 (ROCm 10.1.0 packages); the gfx1201
+//! 35B cells also ran on ROCm 7.2.0 and 7.2.1 (see below). An entry adds what the version
+//! line does not pin:
 //!
 //! - **compile environment** (gfx1151, gfx1201): the digest of the compile inputs of a machine
 //!   whose hipcc objects are the receipts' (`exactness_identity <arch>`: compiler build, the
@@ -30,11 +31,17 @@
 //!   ran those lane receipts is not probed from this repository, so they stay version-line
 //!   claims ([`QualifiedInputs::VersionOnly`]) until its digest is read with
 //!   `exactness_identity gfx942` there.
+//!
+//! **ROCm 7.2.0 and 7.2.1** (HIP 7.2.26015 / 7.2.53211, AMD clang 22, the classic packages at
+//! `/opt/rocm-7.2.x` behind `/opt/rocm`): the gfx1201 35B cells (F32 and Q8 GDN) passed G1/G2
+//! and the sampled law under each, with each release's own compile environment; both build
+//! the gfx1201 gate/up pair to the same `.text` ([`GFX1201_PAIR_72`]). Not measured on gfx1151.
 
 #[cfg(test)]
 use rdna_compute::exactness_toolchain::ExactnessToolchain;
 use rdna_compute::exactness_toolchain::{
-    QualifiedInputs, QualifiedObject, QualifiedToolchain, HIP_7_16_26385,
+    QualifiedInputs, QualifiedObject, QualifiedToolchain, HIP_7_16_26385, HIP_7_2_26015,
+    HIP_7_2_53211,
 };
 
 /// Compile-input digest of the HIP 7.16 toolchain for gfx1151.
@@ -70,6 +77,26 @@ const GFX1201_PAIR: &[QualifiedObject] = &[
     },
 ];
 
+/// Compile-input digest of the ROCm 7.2.0 toolchain for gfx1201.
+const GFX1201_INPUTS_720: &[&str] =
+    &["b4009c6baf31c051d699902a3b31ddd06ac6236bf8c9609b13a83e8972cdddc6"];
+
+/// Compile-input digest of the ROCm 7.2.1 toolchain for gfx1201.
+const GFX1201_INPUTS_721: &[&str] =
+    &["99951832d9cb6caf3ec52210fb7d34b90a23dc7f4b32752442cae7e74d0085f1"];
+
+/// The gfx1201 gate/up pair as ROCm 7.2.0 and 7.2.1 build it (equal `.text`).
+const GFX1201_PAIR_72: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+        text_sha256: "3b71af0690eb3b106e55c3c172d0edd94feecc5bec815c30a7d6a114e6ac3a67",
+    },
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
+        text_sha256: "d7dfc627c93621063644751712dcd1177b701964581bd1e990e6aa37f5e2ae61",
+    },
+];
+
 const GFX1151_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
     inputs: QualifiedInputs::Digests(GFX1151_INPUTS),
@@ -88,11 +115,24 @@ const GFX1201_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     objects: &[],
 }];
 
-const GFX1201_WITH_OBJECTS: &[QualifiedToolchain] = &[QualifiedToolchain {
-    version: HIP_7_16_26385,
-    inputs: QualifiedInputs::Digests(GFX1201_INPUTS),
-    objects: GFX1201_PAIR,
-}];
+/// The gfx1201 35B cells: HIP 7.16, ROCm 7.2.0 and ROCm 7.2.1, each with its own environment.
+const GFX1201_WITH_OBJECTS: &[QualifiedToolchain] = &[
+    QualifiedToolchain {
+        version: HIP_7_16_26385,
+        inputs: QualifiedInputs::Digests(GFX1201_INPUTS),
+        objects: GFX1201_PAIR,
+    },
+    QualifiedToolchain {
+        version: HIP_7_2_26015,
+        inputs: QualifiedInputs::Digests(GFX1201_INPUTS_720),
+        objects: GFX1201_PAIR_72,
+    },
+    QualifiedToolchain {
+        version: HIP_7_2_53211,
+        inputs: QualifiedInputs::Digests(GFX1201_INPUTS_721),
+        objects: GFX1201_PAIR_72,
+    },
+];
 
 /// No recorded environment (gfx942, and the table tests' unlisted architectures).
 const VERSION_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
@@ -102,9 +142,9 @@ const VERSION_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
 }];
 
 /// The toolchains the receipts of `arch` were measured under. `bind_objects` adds the
-/// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]) for the claims that
-/// run it (the 35B cells and the 35B lane Moe row); an architecture without a recorded
-/// environment has none to bind.
+/// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1201_PAIR_72`]
+/// under ROCm 7.2.x) for the claims that run it (the 35B cells and the 35B lane Moe row); an
+/// architecture without a recorded environment has none to bind.
 pub(crate) const fn release_toolchains(
     arch: &str,
     bind_objects: bool,
@@ -158,15 +198,60 @@ mod tests {
     fn recorded_digests_are_wellformed() {
         let hex =
             |digest: &str| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-        for inputs in [GFX1151_INPUTS, GFX1201_INPUTS] {
-            assert!(!inputs.is_empty() && inputs.iter().all(|digest| hex(digest)));
+        let inputs = [
+            GFX1151_INPUTS,
+            GFX1201_INPUTS,
+            GFX1201_INPUTS_720,
+            GFX1201_INPUTS_721,
+        ];
+        for listed in inputs {
+            assert!(!listed.is_empty() && listed.iter().all(|digest| hex(digest)));
         }
-        for pair in [GFX1151_PAIR, GFX1201_PAIR] {
+        for (i, a) in inputs.iter().enumerate() {
+            assert!(inputs[i + 1..].iter().all(|b| a != b));
+        }
+        for (pair, base) in [
+            (GFX1151_PAIR, GFX1151_PAIR),
+            (GFX1201_PAIR, GFX1201_PAIR),
+            (GFX1201_PAIR_72, GFX1201_PAIR),
+        ] {
             assert_eq!(pair.len(), 2);
             assert_ne!(pair[0].module, pair[1].module);
             assert!(pair.iter().all(|object| hex(object.text_sha256)));
+            // Each toolchain binds the same modules as the 7.16 receipt of its arch.
+            assert!(pair.iter().zip(base).all(|(a, b)| a.module == b.module));
         }
-        assert_ne!(GFX1151_INPUTS, GFX1201_INPUTS);
+    }
+
+    /// ROCm 7.2.0 and 7.2.1 are admitted by the gfx1201 cells only, each with its own compile
+    /// environment; neither by a lane row nor on gfx1151.
+    #[test]
+    fn rocm72_is_admitted_by_the_gfx1201_cells_only() {
+        for entry in &release_toolchains("gfx1201", true)[1..] {
+            let identity = ExactnessToolchain::matching(entry);
+            assert_eq!(
+                identity.admitted_by(release_toolchains("gfx1201", true)),
+                Ok(())
+            );
+            assert!(identity
+                .admitted_by(release_toolchains("gfx1201", false))
+                .is_err());
+            for bind in [false, true] {
+                assert!(identity
+                    .admitted_by(release_toolchains("gfx1151", bind))
+                    .is_err());
+            }
+        }
+        let [_, rocm720, rocm721] = release_toolchains("gfx1201", true) else {
+            panic!("gfx1201 cells list HIP 7.16, ROCm 7.2.0 and ROCm 7.2.1");
+        };
+        // The 7.2.1 environment does not stand in for the 7.2.0 one behind its version line.
+        let crossed = ExactnessToolchain::matching(rocm720)
+            .with_compile_inputs(Ok(GFX1201_INPUTS_721[0].to_owned()));
+        assert!(crossed
+            .admitted_by(release_toolchains("gfx1201", true))
+            .is_err());
+        assert_eq!(rocm721.version, HIP_7_2_53211);
     }
 
     /// The recorded identities admit themselves and nothing else: no entry is a wildcard except
