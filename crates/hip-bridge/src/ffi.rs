@@ -979,6 +979,39 @@ fn keep_pageable_copies_out_of_reclaim() {
     );
 }
 
+/// libhsakmt's SVM backing for paged host memory (ROCm 10.2 / HIP 7.17 and newer). With
+/// `HSA_USERPTR_FOR_PAGED_MEM=0` that release backs every paged host allocation with SVM ranges
+/// instead of the GTT BOs the switch selected up to HIP 7.16 (rocm-systems 3ec3f99203), and it
+/// no longer forces executable host allocations to be BO-backed (2d0d8679e5). Redline's retained
+/// PM4 indirect buffer is such an allocation (the CPU kernarg pool, executable flag): the CP
+/// never starts an IB served by SVM, so the first retained replay times out and the device
+/// faults. `0` restores the GTT BOs; earlier runtimes do not read the variable.
+const HSA_SVM_FOR_PAGED_MEM: &str = "HSA_SVM_FOR_PAGED_MEM";
+
+/// When the runtime is about to load with `HSA_USERPTR_FOR_PAGED_MEM=0` (armed by hipfire or set
+/// by the operator), keep its meaning on HIP 7.17: GTT BOs, outside reclaim, which the command
+/// processor can execute. Leaves an operator's explicit `HSA_SVM_FOR_PAGED_MEM` alone.
+fn keep_paged_host_memory_bo_backed() {
+    if !cfg!(target_os = "linux")
+        || !arms_svm_switch(
+            std::env::var(HSA_USERPTR_FOR_PAGED_MEM).ok().as_deref(),
+            std::env::var_os(HSA_SVM_FOR_PAGED_MEM).is_some(),
+        )
+    {
+        return;
+    }
+    std::env::set_var(HSA_SVM_FOR_PAGED_MEM, "0");
+    eprintln!(
+        "[hip-bridge] {HSA_SVM_FOR_PAGED_MEM}=0: paged host memory stays GTT-backed with {HSA_USERPTR_FOR_PAGED_MEM}=0"
+    );
+}
+
+/// Whether to set `HSA_SVM_FOR_PAGED_MEM=0`: the userptr switch is `0` and the operator did not
+/// set the SVM switch.
+fn arms_svm_switch(userptr: Option<&str>, svm_set: bool) -> bool {
+    !svm_set && classify_reclaim_switch(userptr) == RECLAIM_ARMED
+}
+
 /// What [`HipRuntime::load`] found when the HIP runtime was first loaded in this process:
 /// libhsakmt and clr read `HSA_USERPTR_FOR_PAGED_MEM` once, at that moment.
 const RECLAIM_NOT_LOADED: u8 = 0;
@@ -1121,6 +1154,7 @@ impl HipRuntime {
         if host_maps_qwen4_experts() {
             keep_host_memory_out_of_reclaim(&format!("{QWEN4_EXPERT_VRAM_LAYERS_ENV} set"));
         }
+        keep_paged_host_memory_bo_backed();
         record_runtime_load_reclaim_state();
         // Windows and Unix share one candidate policy in hipfire_config::rocm so a
         // selected/configured root never falls through to another install's DLL
@@ -6993,5 +7027,16 @@ mod host_map_reclaim_guard_tests {
         assert!(!host_map_guard_refuses(RECLAIM_ARMED, true, big));
         assert!(!host_map_guard_refuses(RECLAIM_OPERATOR_CHOICE, true, big));
         assert!(!host_map_guard_refuses(RECLAIM_NOT_LOADED, true, big));
+    }
+
+    #[test]
+    fn svm_switch_follows_armed_userptr_and_respects_the_operator() {
+        assert!(arms_svm_switch(Some("0"), false));
+        assert!(arms_svm_switch(Some(" 0 "), false));
+        // Operator set HSA_SVM_FOR_PAGED_MEM (any value): left alone.
+        assert!(!arms_svm_switch(Some("0"), true));
+        // Userptr switch unset or non-zero: libhsakmt keeps userptr BOs, no SVM backing.
+        assert!(!arms_svm_switch(None, false));
+        assert!(!arms_svm_switch(Some("1"), false));
     }
 }
