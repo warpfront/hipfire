@@ -2607,7 +2607,12 @@ def host_state(own_pid=None):
             pass
     sclk = []
     for f in Path("/sys/class/drm").glob("card*/device/pp_dpm_sclk"):
-        sclk += [ln.split(":")[1].strip(" *") for ln in f.read_text().splitlines() if ln.endswith("*")]
+        try:
+            levels = f.read_text().splitlines()
+        except OSError:  # a runtime-suspended GPU answers EBUSY
+            sclk.append("unreadable")
+            continue
+        sclk += [ln.split(":")[1].strip(" *") for ln in levels if ln.endswith("*")]
     return {"loadavg": os.getloadavg(), "kfd": kfd, "gfxclk": sclk}
 
 
