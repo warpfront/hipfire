@@ -158,11 +158,6 @@ struct Live {
     lane_spec: Option<SpecDone>,
     /// The steps by which it left the route it asked for, once each.
     fallback: Vec<(Fallback, String)>,
-    /// Content-addressed media identity of this request (empty for text turns).
-    media: hipfire_runtime::vision::MediaIdentity,
-    /// Optional multimodal payload staged for `begin_multimodal_prompt`; freed
-    /// on cancel/error/drop if never transferred.
-    pending_media: Option<hipfire_runtime::vision::PrefillMedia>,
 }
 
 impl Live {
@@ -966,8 +961,6 @@ impl Driver {
             invalidated: false,
             lane_spec: None,
             fallback: Vec::new(),
-            media: hipfire_runtime::vision::MediaIdentity::empty(),
-            pending_media: None,
         };
         let live = self.lives[idx].insert(live);
         if let Some(reason) = declined {
@@ -1062,13 +1055,7 @@ impl Driver {
                     }
                     _ => {
                         if let Some(lanes) = lanes_of(m) {
-                            cancel_lane(
-                                lanes,
-                                &mut runner.records,
-                                live.tag,
-                                &live.prompt,
-                                &live.media,
-                            );
+                            cancel_lane(lanes, &mut runner.records, live.tag, &live.prompt);
                         }
                         Ok(())
                     }
@@ -1095,7 +1082,7 @@ impl Driver {
                 live.prompt.len(),
                 repeated,
                 live.history,
-                live.media.clone(),
+                hipfire_runtime::vision::MediaIdentity::empty(),
             );
             match live.held {
                 Some(Place::Resident) => {
@@ -1167,11 +1154,6 @@ impl Driver {
             let Some(live) = self.lives[idx].take() else {
                 continue;
             };
-            if let Some(pm) = live.pending_media {
-                if let Some(gpu) = gpus.devices.first_mut() {
-                    pm.free_gpu(gpu);
-                }
-            }
             if let Some(request) = live.request {
                 let _ = runner.end(request, gpus);
             }
@@ -1439,6 +1421,26 @@ pub(super) fn plan_reuse(
     plan_reuse_media(state, records, gpus, prompt, None, drafter)
 }
 
+/// Pure read-only preview of [`plan_reuse_media`]: computes the expected reuse
+/// length from resident state and parked [`LaneRecord`]s without mutating any
+/// GPU or lane state.
+pub(super) fn peek_reuse_media(
+    state: &dyn ArchModel,
+    records: &[LaneRecord],
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    drafter: Option<&dyn Speculator>,
+) -> usize {
+    let resident = match drafter {
+        Some(drafter) => Plan::reuse_media(state, drafter, prompt, media),
+        None => state.session_plan_media(prompt, SessionRoute::Ar, media),
+    };
+    match continued_record_media(records, prompt, media) {
+        Some((_, rows)) if rows >= resident => rows,
+        _ => resident,
+    }
+}
+
 /// Media-aware [`plan_reuse`]: validates `media` on both the resident session
 /// cache and parked [`LaneRecord`]s before moving state.
 pub(super) fn plan_reuse_media(
@@ -1483,20 +1485,14 @@ pub(super) fn plan_reuse_media(
 /// A cancelled lane request: its lane rewinds to its turn start and stays its
 /// conversation's record, as a resident cancel rolls back to the prior turn;
 /// a lane that cannot rewind is freed.
-fn cancel_lane(
-    lanes: &mut dyn MeshLanes,
-    records: &mut Vec<LaneRecord>,
-    tag: u64,
-    prompt: &[u32],
-    media: &hipfire_runtime::vision::MediaIdentity,
-) {
+fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u64, prompt: &[u32]) {
     match lanes.rewind_point(tag) {
         Some(at) if lanes.keeps_records() && at < prompt.len() => records.push(LaneRecord {
             tag,
             required: at,
             tokens: prompt[..at].to_vec(),
             prompt_len: 0,
-            media: media.truncate_to(at),
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
         }),
         _ => lanes.free_lane(tag),
     }
@@ -1802,13 +1798,7 @@ fn park_cancelled(
             media: hipfire_runtime::vision::MediaIdentity::empty(),
         });
     } else {
-        cancel_lane(
-            lanes,
-            &mut runner.records,
-            tag,
-            prompt,
-            &hipfire_runtime::vision::MediaIdentity::empty(),
-        );
+        cancel_lane(lanes, &mut runner.records, tag, prompt);
     }
     Some(Ok(()))
 }
@@ -2109,11 +2099,6 @@ impl<'a> Ctx<'a> {
         let mut live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
-        if let Some(pm) = live.pending_media.take() {
-            if let Some(gpu) = self.gpus.devices.first_mut() {
-                pm.free_gpu(gpu);
-            }
-        }
         live.publish_fallback();
         let released = match place {
             Place::Resident if matches!(exit, Exit::Aborted) => {
@@ -2144,13 +2129,7 @@ impl<'a> Ctx<'a> {
             Place::Resident => self.rollback(live.request),
             Place::Lane if matches!(exit, Exit::Aborted) => match self.state.engine_lanes() {
                 Some(lanes) => {
-                    cancel_lane(
-                        lanes,
-                        &mut self.runner.records,
-                        live.tag,
-                        &live.prompt,
-                        &live.media,
-                    );
+                    cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
                     Ok(())
                 }
                 None => Err("the load staged no engine lanes".to_string()),
@@ -2329,12 +2308,11 @@ impl Batch for Ctx<'_> {
             (Some(_), Some(drafter)) => Some(&mut **drafter),
             _ => None,
         };
-        let reused = plan_reuse_media(
+        let reused = plan_reuse(
             &mut *self.state,
             &mut self.runner.records,
             self.gpus,
             prompt,
-            (!live.media.is_empty()).then_some(&live.media),
             drafter,
         )
         .map_err(|error| transfer_failure(&mut self.transfer_failure, error))?;
@@ -2389,9 +2367,7 @@ impl Batch for Ctx<'_> {
             .ok_or("the model declares no engine family")?;
         // Kept from here on: a failed begin rolls back through it.
         live.request = Some(self.runner.begin(&*family, self.gpus)?);
-        if let Some(pm) = live.pending_media.take() {
-            family.begin_multimodal_prompt(self.gpus, &live.prompt, reused, Some(pm))?;
-        } else if concurrent {
+        if concurrent {
             family.begin_concurrent_prompt(self.gpus, &live.prompt, reused)?;
         } else {
             family.begin_prompt(self.gpus, &live.prompt, reused)?;

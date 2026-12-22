@@ -25,7 +25,7 @@ use hipfire_runtime::spec::Speculator;
 use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_runtime::vision::{
     expand_placeholders, ExpandedPrompt, ImageFingerprint, ImagePayload, PrefillMedia,
-    VisionEncoder, VisionGeometry, VisionPlaceholderSpec,
+    VisionEncodeError, VisionEncoder, VisionGeometry, VisionPlaceholderSpec,
 };
 use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 use rdna_compute::{Gpu, GpuTensor};
@@ -84,9 +84,10 @@ impl VisionEncoder for DotsOcrBundle {
         gpu: &mut Gpu,
         payload: &ImagePayload,
         abort: &dyn Fn() -> bool,
-    ) -> std::result::Result<Option<GpuTensor>, String> {
-        let img = dots_image::preprocess_image_bytes(&payload.bytes)
-            .map_err(|e| format!("dots.ocr image preprocess failed: {e}"))?;
+    ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
+        let img = dots_image::preprocess_image_bytes(&payload.bytes).map_err(|e| {
+            VisionEncodeError::Validation(format!("dots.ocr image preprocess failed: {e}"))
+        })?;
         let n_patches = img.n_patches();
         let n_visual = img.n_visual_tokens();
         eprintln!(
@@ -99,7 +100,9 @@ impl VisionEncoder for DotsOcrBundle {
         let patch_cols = img.patches.len() / n_patches;
         let patches_gpu = gpu
             .upload_f32(&img.patches, &[n_patches, patch_cols])
-            .map_err(|e| format!("dots.ocr patch upload failed: {e:?}"))?;
+            .map_err(|e| {
+                VisionEncodeError::Device(format!("dots.ocr patch upload failed: {e:?}"))
+            })?;
         let encoded = dots_ocr::vision_forward(
             gpu,
             &self.weights.vision,
@@ -110,7 +113,9 @@ impl VisionEncoder for DotsOcrBundle {
             abort,
         );
         let _ = gpu.free_tensor(patches_gpu);
-        encoded.map_err(|e| format!("dots.ocr vision_forward failed: {e:?}"))
+        encoded.map_err(|e| {
+            VisionEncodeError::Device(format!("dots.ocr vision_forward failed: {e:?}"))
+        })
     }
 
     fn max_images(&self) -> usize {

@@ -795,11 +795,11 @@ impl MediaIdentity {
         limit
     }
 
-    /// True iff at least one media slot lies wholly inside `[0, prefix_len)`.
+    /// True iff at least one non-empty media slot lies wholly inside `[0, prefix_len)`.
     pub fn has_covered_slot(&self, prefix_len: usize) -> bool {
         self.slots
             .iter()
-            .any(|s| s.slot_start.saturating_add(s.len) <= prefix_len)
+            .any(|s| s.len > 0 && s.slot_start.saturating_add(s.len) <= prefix_len)
     }
 
     /// Indices of images in `self` that are NOT fully covered by a cached
@@ -815,8 +815,8 @@ impl MediaIdentity {
             .collect()
     }
 
-    /// Truncate media identity to slots that start before `kept_tokens` (used
-    /// when a live prefix rewinds or commits a prefix).
+    /// Truncate media identity to slots that end at or before `kept_tokens`
+    /// (used when a live prefix rewinds or commits a prefix).
     pub fn truncate_to(&self, kept_tokens: usize) -> Self {
         Self {
             slots: self
@@ -1128,11 +1128,24 @@ impl PrefillMedia {
             let _ = gpu.free_tensor(t);
         }
     }
+}
 
-    /// Release device visual embeddings in place, leaving `visual_embeds = None`.
-    pub fn release_embeds(&mut self, gpu: &mut Gpu) {
-        if let Some(t) = self.visual_embeds.take() {
-            let _ = gpu.free_tensor(t);
+/// Failure category returned by [`VisionEncoder::encode`].
+///
+/// Separates CPU image decode / validation errors (which must not reset the
+/// live conversation or emit a fail-closed `"gpu"` error) from device errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionEncodeError {
+    /// Invalid or corrupt image payload detected on CPU before touching GPU state.
+    Validation(String),
+    /// Device allocation, upload, or vision-tower forward failure.
+    Device(String),
+}
+
+impl std::fmt::Display for VisionEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(msg) | Self::Device(msg) => f.write_str(msg),
         }
     }
 }
@@ -1151,13 +1164,14 @@ pub trait VisionEncoder: Send {
     /// Returns:
     /// - `Ok(Some(tensor))`: device-resident `[n_visual, dim]` F32 embeddings.
     /// - `Ok(None)`: aborted cleanly before completion (all temporaries freed).
-    /// - `Err(msg)`: preprocessing or GPU error.
+    /// - `Err(VisionEncodeError::Validation(msg))`: corrupt/invalid image on CPU.
+    /// - `Err(VisionEncodeError::Device(msg))`: GPU allocation/forward error.
     fn encode(
         &self,
         gpu: &mut Gpu,
         payload: &ImagePayload,
         abort: &dyn Fn() -> bool,
-    ) -> Result<Option<GpuTensor>, String>;
+    ) -> Result<Option<GpuTensor>, VisionEncodeError>;
 
     /// Maximum images accepted per request (1 for single-image families).
     fn max_images(&self) -> usize {
@@ -1231,9 +1245,23 @@ mod tests {
             ImagePayload::decode(&ImageSource::Base64(&data_url), MAX_BASE64_ENCODED_LEN)
                 .expect("base64 with data URL prefix");
 
+        // File path decode and cap enforcement.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hipfire_vision_test_{}_{}.png",
+            std::process::id(),
+            png.len()
+        ));
+        std::fs::write(&tmp_path, &png).expect("write temp png");
+        let tmp_str = tmp_path.to_str().expect("utf-8 temp path");
+        let p_path = ImagePayload::decode(&ImageSource::Path(tmp_str), MAX_IMAGE_FILE_BYTES)
+            .expect("path decode");
+        assert!(ImagePayload::decode(&ImageSource::Path(tmp_str), png.len() - 1).is_err());
+        let _ = std::fs::remove_file(&tmp_path);
+
         assert_eq!((p_b64.width, p_b64.height), (56, 28));
         assert_eq!(p_b64.fingerprint, p_url.fingerprint);
         assert_eq!(p_b64.fingerprint, p_b64_url.fingerprint);
+        assert_eq!(p_b64.fingerprint, p_path.fingerprint);
 
         // Size cap enforced before base64 decode.
         assert!(ImagePayload::decode(&ImageSource::Base64(&b64), b64.len() - 1).is_err());
@@ -1524,5 +1552,151 @@ mod tests {
         );
         assert_eq!(exp_t.media.slots[0].slot_start, 2);
         assert_eq!(exp_t.media.slots[0].len, 10);
+    }
+
+    #[test]
+    fn media_identity_partial_overlap_truncate_and_zero_len_slot() {
+        let fp_a = ImageFingerprint::from_bytes(b"img-A");
+        let fp_b = ImageFingerprint::from_bytes(b"img-B");
+        let id = MediaIdentity::new(vec![
+            MediaSlot {
+                fingerprint: fp_a,
+                slot_start: 2,
+                len: 10, // [2, 12)
+            },
+            MediaSlot {
+                fingerprint: fp_b,
+                slot_start: 20,
+                len: 10, // [20, 30)
+            },
+        ]);
+
+        // Exact end covers image 0, leaves image 1 unencoded.
+        assert_eq!(id.unencoded_indices(12), vec![1]);
+        // Partial overlap of image 1 (slot_start=20 < reuse_len=25 < end=30) must
+        // still require encoding image 1 (kills M2).
+        assert_eq!(id.unencoded_indices(25), vec![1]);
+        // Partial overlap of image 0 requires encoding both.
+        assert_eq!(id.unencoded_indices(11), vec![0, 1]);
+        // Exact end of image 1 covers both.
+        assert_eq!(id.unencoded_indices(30), Vec::<usize>::new());
+
+        // truncate_to keeps only slots ending at or before kept_tokens (kills M4).
+        assert!(id.truncate_to(11).is_empty());
+        assert_eq!(id.truncate_to(12).slots(), &id.slots()[..1]);
+        assert_eq!(id.truncate_to(25).slots(), &id.slots()[..1]);
+        assert_eq!(id.truncate_to(30).slots(), id.slots());
+
+        // Zero-length slot must not count as covered (N2).
+        let zero = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: fp_a,
+            slot_start: 1,
+            len: 0,
+        }]);
+        assert!(!zero.has_covered_slot(10));
+    }
+
+    #[test]
+    fn image_splice_spans_multiple_runs_offset_and_cap() {
+        let pad = 99u32;
+        let prompt = [1, pad, pad, 2, 3, pad, pad, pad, 4];
+
+        // Multiple runs with non-zero prompt_start (kills M7).
+        assert_eq!(
+            image_splice_spans(&prompt, pad, 10, 5),
+            vec![
+                SpliceSpan {
+                    slot_start: 11,
+                    len: 2,
+                    emb_row_start: 0,
+                },
+                SpliceSpan {
+                    slot_start: 15,
+                    len: 3,
+                    emb_row_start: 2,
+                },
+            ]
+        );
+        // Capped at n_visual=3 truncates the second run.
+        assert_eq!(
+            image_splice_spans(&prompt, pad, 0, 3),
+            vec![
+                SpliceSpan {
+                    slot_start: 1,
+                    len: 2,
+                    emb_row_start: 0,
+                },
+                SpliceSpan {
+                    slot_start: 5,
+                    len: 1,
+                    emb_row_start: 2,
+                },
+            ]
+        );
+        // No pads or zero cap returns empty.
+        assert!(image_splice_spans(&[1, 2, 3], pad, 0, 4).is_empty());
+        assert!(image_splice_spans(&prompt, pad, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn embed_splice_plan_and_mrope_schedule_edge_cases() {
+        let mrope_at = |base: usize| {
+            let pos = build_mrope_positions(
+                9,
+                &[ImageSpan {
+                    start: 2,
+                    len: 4,
+                    grid_h: 4,
+                    grid_w: 4,
+                }],
+                2,
+            );
+            MropeSchedule::from_positions(base, pos, DEFAULT_MROPE_SECTION)
+        };
+        let span = |slot_start, len, emb_row_start| SpliceSpan {
+            slot_start,
+            len,
+            emb_row_start,
+        };
+
+        // Bad geometry validation (kills M6).
+        assert!(EmbedSplicePlan::new(vec![span(2, 0, 0)], 0, 9, None).is_err());
+        assert!(EmbedSplicePlan::new(vec![span(2, 9, 0)], 0, 9, None).is_err());
+        assert!(EmbedSplicePlan::new(vec![span(2, 3, 0)], 5, 9, None).is_err());
+        assert!(EmbedSplicePlan::new(vec![span(2, 3, 0)], 0, 9, Some(mrope_at(1))).is_err());
+        assert!(EmbedSplicePlan::new(vec![span(2, 3, 0)], 0, 9, Some(mrope_at(0))).is_ok());
+
+        // in_prompt, needs_rope, overlaps, and below-base fallback (kills M12).
+        let plan = EmbedSplicePlan::new(vec![span(12, 4, 0)], 10, 9, Some(mrope_at(10))).unwrap();
+        assert_eq!((plan.prompt_start(), plan.prompt_end()), (10, 19));
+        assert!(!plan.in_prompt(0, 10));
+        assert!(plan.in_prompt(0, 11));
+        assert!(plan.in_prompt(18, 1));
+        assert!(!plan.in_prompt(19, 4));
+        assert!(!plan.in_prompt(10, 0));
+        assert!(plan.needs_rope(10, 2));
+        assert!(plan.needs_rope(16, 3));
+        assert!(!plan.needs_rope(19, 5));
+        assert!(plan.overlaps(16, 3));
+        assert!(!plan.overlaps(19, 5));
+
+        // Slot below base falls back to [slot, slot, slot] (kills M12).
+        assert_eq!(plan.pos3_rows(9, 2), vec![[9, 9, 9], [10, 10, 10]]);
+        assert_eq!(plan.pos3_rows(13, 2), vec![[12, 12, 13], [12, 13, 12]]);
+        assert_eq!(plan.pos3_rows(17, 2), vec![[15, 15, 15], [16, 16, 16]]);
+
+        // Straddling prompt end falls back to slot + rope_delta (-2).
+        let plan0 = EmbedSplicePlan::new(vec![span(2, 4, 0)], 0, 9, Some(mrope_at(0))).unwrap();
+        assert_eq!(
+            plan0.pos3_rows(7, 4),
+            vec![[5, 5, 5], [6, 6, 6], [7, 7, 7], [8, 8, 8]]
+        );
+
+        // Without M-RoPE schedule, needs_rope is false and overlaps only covers splice spans.
+        let splice_only = EmbedSplicePlan::new(vec![span(2, 4, 0)], 0, 9, None).unwrap();
+        assert!(!splice_only.needs_rope(0, 9));
+        assert!(splice_only.section().is_none());
+        assert!(splice_only.overlaps(0, 4));
+        assert!(!splice_only.overlaps(6, 3));
     }
 }

@@ -15,9 +15,13 @@
 //! 4. Check KV budget and admission before touching the GPU.
 //! 5. Plan media-aware prefix reuse and encode ONLY unencoded images outside
 //!    the token loop with abort polling.
-//! 6. Build [`PrefillMedia`] and dispatch through `engine::run::run_multimodal`
-//!    (and `engine::serve::drive` for concurrent lanes), with RAII GPU buffer
-//!    cleanup on every exit path.
+//! 6. Build [`PrefillMedia`] and dispatch through `engine::run::run_multimodal`,
+//!    with RAII GPU buffer cleanup on every exit path.
+//!
+//! Multimodal requests currently run on the singleton engine path
+//! (`engine::run::run_multimodal`); `LaneRecord::media` and
+//! `serve::plan_reuse_media` keep parked lane records isolated from multimodal
+//! turns.
 
 use super::chatml::WireProtocol;
 use super::run::{MultimodalInput, Outcome, Request};
@@ -27,11 +31,11 @@ use hipfire_engine::emit::emit_active_attempt_error;
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::LoadedModel;
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::prompt_frame::{ChatFrame, JinjaChatFrame, IMAGE_SLOT};
+use hipfire_runtime::prompt_frame::{JinjaChatFrame, IMAGE_SLOT};
 use hipfire_runtime::vision::{
     build_mrope_positions, expand_placeholders_with_tokenizer, EmbedSplicePlan, ExpandedPrompt,
-    ImageFingerprint, ImagePayload, ImageSource, MediaIdentity, MropeSchedule, PrefillMedia,
-    SpliceSpan, VisionEncoder, VisionGeometry, MAX_BASE64_ENCODED_LEN, MAX_IMAGE_FILE_BYTES,
+    ImagePayload, ImageSource, MropeSchedule, PrefillMedia, SpliceSpan, VisionEncodeError,
+    VisionEncoder, MAX_BASE64_ENCODED_LEN, MAX_IMAGE_FILE_BYTES,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::io::Stdout;
@@ -43,7 +47,10 @@ const IMAGE_SLOT_SENTINEL: u32 = u32::MAX;
 pub(super) enum MediaPrep {
     Ready(PrefillMedia),
     Aborted,
-    Failed(String),
+    /// CPU image decode or validation error; does not touch or reset GPU state.
+    Validation(String),
+    /// Device allocation, upload, or vision-forward failure.
+    DeviceError(String),
 }
 
 /// Decode wire [`WireImageSource`] items into [`ImagePayload`]s on CPU (size
@@ -139,24 +146,22 @@ pub fn render_vision_prompt(
             frame.render()?
         }
     } else {
-        let mut user = String::new();
-        if !params.prompt.contains(IMAGE_SLOT) {
-            for _ in 0..payloads.len() {
-                user.push(IMAGE_SLOT);
+        // No Jinja template: assemble raw prompt text with leading IMAGE_SLOT
+        // markers when the caller omitted explicit slots.
+        let mut rendered = String::new();
+        if let Some(sys) = params.system_prompt {
+            if !sys.is_empty() {
+                rendered.push_str(sys);
+                rendered.push('\n');
             }
         }
-        user.push_str(params.prompt);
-        let ids = ChatFrame {
-            tokenizer,
-            system: params.system_prompt,
-            user: &user,
-            assistant_prefix: params.assistant_prefix,
-            raw: false,
+        if !params.prompt.contains(IMAGE_SLOT) {
+            for _ in 0..payloads.len() {
+                rendered.push(IMAGE_SLOT);
+            }
         }
-        .build();
-        // No Jinja template: fall back to raw string render for slot splitting.
-        let _ = ids;
-        user
+        rendered.push_str(params.prompt);
+        rendered
     };
 
     let mut template_tokens = Vec::new();
@@ -212,7 +217,7 @@ pub(super) fn prepare_prefill_media(
     id: &str,
 ) -> MediaPrep {
     let Some(encoder) = state.vision_encoder() else {
-        return MediaPrep::Failed("the model declares no vision encoder".into());
+        return MediaPrep::DeviceError("the model declares no vision encoder".into());
     };
     let dim = state.dim();
     let mrope = encoder.mrope_section().map(|section| {
@@ -228,7 +233,7 @@ pub(super) fn prepare_prefill_media(
     if unencoded.is_empty() {
         let plan = match EmbedSplicePlan::new(Vec::new(), 0, expanded.tokens.len(), mrope) {
             Ok(p) => p,
-            Err(e) => return MediaPrep::Failed(e),
+            Err(e) => return MediaPrep::DeviceError(e),
         };
         return MediaPrep::Ready(PrefillMedia {
             plan,
@@ -237,6 +242,9 @@ pub(super) fn prepare_prefill_media(
         });
     }
 
+    if let Err(e) = gpu.resume_eager() {
+        return MediaPrep::DeviceError(format!("vision encode resume_eager failed: {e:?}"));
+    }
     let (unencoded_spans, expected_rows) = remap_unencoded_spans(expanded, &unencoded);
     let mut encoded: Vec<(GpuTensor, usize)> = Vec::with_capacity(unencoded.len());
 
@@ -258,13 +266,15 @@ pub(super) fn prepare_prefill_media(
             .unwrap_or(0);
         match encoder.encode(gpu, &payloads[img_idx], &|| check_abort(id)) {
             Ok(Some(tensor)) => {
+                let expected_elems = img_rows * dim;
+                let expected_bytes = expected_elems * std::mem::size_of::<f32>();
+                let got_elems = tensor.numel();
                 let got_bytes = tensor.buf.size();
-                let expected_bytes = img_rows * dim * std::mem::size_of::<f32>();
-                if got_bytes < expected_bytes {
+                if got_elems != expected_elems || got_bytes < expected_bytes {
                     let _ = gpu.free_tensor(tensor);
                     free_encoded(gpu, encoded);
-                    return MediaPrep::Failed(format!(
-                        "vision encoder produced {got_bytes} bytes, expected at least {expected_bytes} ({img_rows} rows x {dim} dim)"
+                    return MediaPrep::DeviceError(format!(
+                        "vision encoder produced {got_elems} values ({got_bytes} bytes), expected {expected_elems} values ({img_rows} rows x {dim} dim)"
                     ));
                 }
                 encoded.push((tensor, img_rows));
@@ -273,9 +283,13 @@ pub(super) fn prepare_prefill_media(
                 free_encoded(gpu, encoded);
                 return MediaPrep::Aborted;
             }
-            Err(e) => {
+            Err(VisionEncodeError::Validation(e)) => {
                 free_encoded(gpu, encoded);
-                return MediaPrep::Failed(e);
+                return MediaPrep::Validation(e);
+            }
+            Err(VisionEncodeError::Device(e)) => {
+                free_encoded(gpu, encoded);
+                return MediaPrep::DeviceError(e);
             }
         }
     }
@@ -287,7 +301,7 @@ pub(super) fn prepare_prefill_media(
             Ok(t) => t,
             Err(e) => {
                 free_encoded(gpu, encoded);
-                return MediaPrep::Failed(format!("vision concat alloc failed: {e:?}"));
+                return MediaPrep::DeviceError(format!("vision concat alloc failed: {e:?}"));
             }
         };
         let row_bytes = dim * std::mem::size_of::<f32>();
@@ -309,7 +323,7 @@ pub(super) fn prepare_prefill_media(
         free_encoded(gpu, encoded);
         if let Some(err) = copy_err {
             let _ = gpu.free_tensor(combined);
-            return MediaPrep::Failed(err);
+            return MediaPrep::DeviceError(err);
         }
         combined
     };
@@ -318,7 +332,7 @@ pub(super) fn prepare_prefill_media(
         Ok(p) => p,
         Err(e) => {
             let _ = gpu.free_tensor(visual_embeds);
-            return MediaPrep::Failed(e);
+            return MediaPrep::DeviceError(e);
         }
     };
     MediaPrep::Ready(PrefillMedia {
@@ -407,35 +421,13 @@ pub fn run_vision(
     )
 }
 
-/// CPU front-end for concurrent multimodal requests entering `engine::serve::drive`:
-/// decodes payloads, probes geometry, and renders + expands placeholders.
-pub fn prepare_batch_vision_request(
-    m: &LoadedModel,
-    sources: &[WireImageSource<'_>],
-    params: &GenerateVLParams<'_>,
-) -> Result<(ExpandedPrompt, Vec<ImagePayload>, MediaIdentity), (String, &'static str)> {
-    let encoder = m
-        .state
-        .as_deref()
-        .and_then(|s| s.vision_encoder())
-        .ok_or_else(|| {
-            (
-                "the model declares no vision encoder".to_string(),
-                "unsupported",
-            )
-        })?;
-    let payloads =
-        decode_image_payloads(sources, encoder.max_images()).map_err(|e| (e, "validation"))?;
-    let expanded =
-        render_vision_prompt(m, encoder, params, &payloads).map_err(|e| (e, "validation"))?;
-    let media = expanded.media.clone();
-    Ok((expanded, payloads, media))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hipfire_runtime::vision::{expand_placeholders, MediaSlot, VisionPlaceholderSpec};
+    use hipfire_runtime::vision::{
+        expand_placeholders, ImageFingerprint, MediaSlot, TiledGeometry, VisionGeometry,
+        VisionPlaceholderSpec,
+    };
 
     #[test]
     fn decode_image_payloads_enforces_count_and_size_caps() {
@@ -504,5 +496,61 @@ mod tests {
                 emb_row_start: 0,
             }]
         );
+    }
+
+    #[test]
+    fn remap_unencoded_spans_advances_cursor_across_multiple_images_and_tiles() {
+        let fp_a = ImageFingerprint::from_bytes(b"img-a");
+        let fp_b = ImageFingerprint::from_bytes(b"img-b");
+        let tiled = VisionPlaceholderSpec::Tiled {
+            image_start: 10,
+            image_end: 11,
+            pad_token: 12,
+            thumbnail_marker: Some(13),
+        };
+        let slot = 999u32;
+        let g_a = VisionGeometry {
+            n_visual_tokens: 4,
+            grid_h: 0,
+            grid_w: 0,
+            tiles: Some(TiledGeometry {
+                tile_rows: 1,
+                tile_cols: 2,
+                tokens_per_tile: 2,
+                thumbnail_tokens: 0,
+            }),
+        };
+        let g_b = VisionGeometry {
+            n_visual_tokens: 5,
+            grid_h: 0,
+            grid_w: 0,
+            tiles: Some(TiledGeometry {
+                tile_rows: 1,
+                tile_cols: 2,
+                tokens_per_tile: 2,
+                thumbnail_tokens: 1,
+            }),
+        };
+        let expanded = expand_placeholders(
+            &[1, slot, 2, slot, 3],
+            slot,
+            &tiled,
+            &[g_a, g_b],
+            &[fp_a, fp_b],
+            |r, c| Ok(100 + (r * 10 + c) as u32),
+        )
+        .unwrap();
+
+        // Both images unencoded: cursor advances across tiles and across images (kills M3).
+        let (all_spans, all_rows) = remap_unencoded_spans(&expanded, &[0, 1]);
+        assert_eq!(all_rows, 9);
+        let starts: Vec<usize> = all_spans.iter().map(|s| s.emb_row_start).collect();
+        assert_eq!(starts, vec![0, 2, 4, 6, 8]);
+
+        // Only second tiled image unencoded: its 3 spans start at 0, 2, 4 (non-zero second span).
+        let (b_spans, b_rows) = remap_unencoded_spans(&expanded, &[1]);
+        assert_eq!(b_rows, 5);
+        let b_starts: Vec<usize> = b_spans.iter().map(|s| s.emb_row_start).collect();
+        assert_eq!(b_starts, vec![0, 2, 4]);
     }
 }

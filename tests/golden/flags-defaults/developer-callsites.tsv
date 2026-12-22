@@ -634,7 +634,6 @@ developer_callsite	*	HIPFIRE_VERIFY_GRAPH_TIMING#developer_var=ok.as_deref.==Som
 developer_callsite	*	HIPFIRE_VISION_HOST_MAPPED#developer_bool=false
 developer_callsite	*	HIPFIRE_VISION_SIDECAR#developer_var=-
 developer_callsite	*	HIPFIRE_VISION_SIDECAR#developer_var=ok
-developer_callsite	*	HIPFIRE_VIT_GEMM#developer_var=ok.is_some_and
 developer_callsite	*	HIPFIRE_VL_DUMP_DIR#developer_var=ok.map
 developer_callsite	*	HIPFIRE_VL_FILE#developer_var=-
 developer_callsite	*	HIPFIRE_VL_MAX_PIXELS#developer_var=ok.and_then.filter.map.unwrap_or(VISION_MAX_PIXELS)

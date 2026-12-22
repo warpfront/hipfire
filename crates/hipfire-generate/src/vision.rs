@@ -2611,11 +2611,12 @@ pub fn generate_vl_dots_ocr(
         }
     };
     let _ = gpu.free_tensor(patches_gpu);
-    // Hard guard: merger output count MUST equal the imgpad-slot count, or
-    // the splice silently corrupts the text context (PRD §"Vision token splicing").
-    let expected_bytes = n_visual * dim * std::mem::size_of::<f32>();
-    if merged_gpu.buf.size() != expected_bytes {
-        let got_elems = merged_gpu.buf.size() / std::mem::size_of::<f32>();
+    // Hard guard: merger output element count MUST equal the imgpad-slot count
+    // (compare tensor shape `numel()`, not pooled backing `buf.size()`).
+    let expected_elems = n_visual * dim;
+    let expected_bytes = expected_elems * std::mem::size_of::<f32>();
+    if merged_gpu.numel() != expected_elems || merged_gpu.buf.size() < expected_bytes {
+        let got_elems = merged_gpu.numel();
         let _ = gpu.free_tensor(merged_gpu);
         dots_ar_fail(
             state,
@@ -2623,8 +2624,7 @@ pub fn generate_vl_dots_ocr(
             stdout,
             id,
             &format!(
-                "dots.ocr: merger produced {got_elems} values but prompt has {n_visual} <|imgpad|> slots × {dim} dims = {}",
-                n_visual * dim
+                "dots.ocr: merger produced {got_elems} values but prompt has {n_visual} <|imgpad|> slots × {dim} dims = {expected_elems}"
             ),
         );
         return;
