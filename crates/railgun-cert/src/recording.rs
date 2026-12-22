@@ -2075,6 +2075,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-q8g-phase-eager-only",
+        predicates: &[IsRecording, CaptureMode, GraphSlotCapturing],
+        condition: "Qwen4-35B gfx1100 q8g_eager: the loader admits packed Q8G with full-sized phase scratch only on eager HIP; an attached phase forward rejects capture or recording before dispatch",
+        effect: Refusal,
+        switches: "decline the phase plan at load, or refuse the step if recording starts later",
+        kernels: &[],
+        verdict: Invariant,
+        evidence: "a recorded step cannot switch the attached forward between BF16 and Q8G: the scratch plan and weights are frozen together and a refused phase step emits no body",
+        reaches: &[],
+    },
+    Decision {
         id: "qwen4-cpu-splice-eager-only",
         predicates: &[IsRecording, CaptureMode, GraphSlotCapturing, ReplayState],
         condition: "the host-executed CPU routed-expert splice and the D2 CPU tier split are eager-only. D1 admission: hipfire-arch-qwen4 ensure_cpu_splice_eager (run before a forward that executes a CPU routed-expert splice) and Qwen4GpuForward::new_inner (when trunk layers are armed with `cpu_deferred_experts`, gpu_forward.rs) error when `gpu.graphs.capture_mode || gpu.replay.is_recording() || stream_is_capturing(active_stream)`, because a host-executed splice cannot be retained in a captured or recorded tape. D2 admission: when `cpu_split_layers > 0` ensure_cpu_splice_eager additionally refuses a specialized verify/replay `capturing` slot, a retained body, AQL/PM4 routing, a shadow body route or `replay.state() == ShadowValidated` (so it consults capture_mode, is_recording, the verify and replay `capturing` slots and `replay.state()`: 5 tokens), at admission instead of at the first split call. Scope per call: D1 and an explicit-mode (`memory.offload_exec=cpu`) D2 split run these checks for every forward of the load; a D2 split armed only by the per-load measured default runs them only for a call that executes it (`d2_call`: a whole <=4-row non-prefill window, `call_executes_host_arith` / a non-prefill lane step), so its wide verify and prefill calls, which bind the executor-less view and run no host arithmetic, keep the unarmed rules. D2 execution: the same refusal set is enforced again before any state of a split call is mutated by cpu_split.rs CpuSplitExecutor::gate (capture_mode, verify/replay `capturing` slots, active-stream capture, is_recording, retained body, AQL/PM4, shadow body, `replay.state()`: 5 predicate tokens; run by the prepare/join/finish split entries) and by hipfire-dispatch pipeline/moe_program.rs CpuSplitRunGate (the `graph_capture` struct field; `observe`, which snapshots capture_mode, the verify/replay `capturing` slots, is_recording and `replay.state()` into the fields; and `refusal`, which maps graph_capture to a named refusal reason; consumed by split_run_gate before the split's host-synchronous router wait)",
@@ -2957,6 +2968,12 @@ pub const SITES: &[Site] = &[
         function: "qwen4_ar_launch",
         occurrences: 2,
         decisions: &["qwen4-wide-verify-recorded-ar-guard"],
+    },
+    Site {
+        file: "hipfire-arch-qwen4/src/gpu_forward.rs",
+        function: "q8g_eager",
+        occurrences: 4,
+        decisions: &["qwen4-q8g-phase-eager-only"],
     },
     Site {
         file: "hipfire-arch-qwen4/src/gpu_forward.rs",

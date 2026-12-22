@@ -741,8 +741,29 @@ impl HipRuntime {
     /// allocations are paired one to one, so each entry is its own
     /// `hipMalloc` there.
     pub fn alloc_packed(&self, sizes: &[usize], zero: bool) -> HipResult<Vec<DeviceBuffer>> {
+        self.alloc_packed_impl(sizes, zero, false)
+    }
+
+    /// A caller that budgeted one packed owner must not silently switch to
+    /// independently rounded allocations if recording starts after admission.
+    pub fn alloc_packed_required(&self, sizes: &[usize]) -> HipResult<Vec<DeviceBuffer>> {
+        self.alloc_packed_impl(sizes, false, true)
+    }
+
+    fn alloc_packed_impl(
+        &self,
+        sizes: &[usize],
+        zero: bool,
+        required: bool,
+    ) -> HipResult<Vec<DeviceBuffer>> {
         let layout = packed_layout(sizes);
         if layout.total == 0 || crate::registry::enabled() || self.plan.active() {
+            if required {
+                return Err(HipError::new(
+                    0,
+                    "packed allocation unavailable during recording or for an empty group",
+                ));
+            }
             return self.alloc_each(sizes, zero);
         }
         let owner = self.malloc(layout.total)?;

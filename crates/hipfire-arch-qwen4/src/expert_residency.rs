@@ -1933,6 +1933,40 @@ pub fn decode_q8_charge_at(
     }
 }
 
+/// Physical charge for the same groups of whole layers used by the
+/// gfx1100 forward. A missing or ineligible slot disables the entire mode.
+pub fn packed_q8g_charge(weights: &[WeightEntry], layers: usize) -> Option<u64> {
+    use crate::gpu_forward::{q8g_decode_slot_admits, Q8G_SLAB_LAYERS};
+    let mut sizes = Vec::new();
+    let mut total = 0u64;
+    if layers == 0 {
+        return None;
+    }
+    for layer in 0..layers {
+        for (slot, suffix) in DECODE_Q8_LAYER_SUFFIXES.iter().enumerate() {
+            let name = format!("model.language_model.layers.{layer}.{suffix}");
+            let w = weights.iter().find(|w| w.name == name)?;
+            let &[m, k] = w.logical_shape.as_slice() else {
+                return None;
+            };
+            if w.dtype != rdna_compute::DType::BF16
+                || w.residency.is_external()
+                || matches!(w.policy, ShardPolicy::Tied { .. })
+                || !q8g_decode_slot_admits(slot, m, k)
+            {
+                return None;
+            }
+            sizes.push(rdna_compute::gemv_q8g::q8g256_bytes(m, k)?);
+        }
+        if (layer + 1).is_multiple_of(Q8G_SLAB_LAYERS) || layer + 1 == layers {
+            let bytes = rdna_compute::gemv_q8g::q8g_packed_charge(&sizes)?;
+            total = total.checked_add(bytes as u64)?;
+            sizes.clear();
+        }
+    }
+    Some(total)
+}
+
 /// Whether `entry` is a lazily F16-shadowed BF16 owner of the trunk
 /// ([`f16_shadow_bytes`]'s one predicate, shared with the physical-granule
 /// census so the two can never name different owners).
@@ -5166,14 +5200,18 @@ fn placement_inputs_charged(
     // (`Qwen4GpuForward::decode_q8`): the same rule (`qwen4_decode_q8_copies`) the forward
     // builds them by, so census and allocation cannot disagree. They are ordinary resident
     // allocations (never donor-hosted), so no `ForwardCharge` variant discounts them.
-    let decode_q8_copies = decode_q8_charge_at(
-        &config.profile,
-        &gpu.arch_caps,
-        weights,
-        config.num_hidden_layers,
-        local.shared_width,
-    )
-    .map_err(|error| format!("qwen4: {error}"))?;
+    let decode_q8_copies = if scratch_mode == Qwen4ForwardScratchMode::Q8gPhase {
+        packed_q8g_charge(weights, config.num_hidden_layers).ok_or("invalid Q8gPhase sources")?
+    } else {
+        decode_q8_charge_at(
+            &config.profile,
+            &gpu.arch_caps,
+            weights,
+            config.num_hidden_layers,
+            local.shared_width,
+        )
+        .map_err(|error| format!("qwen4: {error}"))?
+    };
     // A decode-share load that keeps the shadows in the donor tail
     // ([`DecodeShareForward::shadows_borrowed`]) or an EP reserve that hosts them in its
     // donor segments ([`ForwardCharge::EpReserveShadowsInDonors`]) never holds them
@@ -7712,12 +7750,37 @@ mod tests {
     /// The decode copies of the Qwen4-35B-A3B (40 layers) are charged exactly where the forward
     /// builds them (`qwen4_decode_q8_copies`, a whole single-scope model) and nowhere else: on
     /// gfx1151 and gfx1201 all nine per layer (2 HC down + 2 HC up + shared gate / up / down +
-    /// router + shared-expert selector) as Q8G256; not on gfx1100, not for Flash-Next off gfx1151
+    /// router + shared-expert selector) as Q8G256; default-on on gfx1100, not for Flash-Next off gfx1151
     /// (Flash-Next on gfx1151 builds its own seven Q8_0 copies, not charged here), not
     /// for a band. The expectation is written from the checkpoint's geometry (hidden 2048, HC
     /// wide 4 x 2048, lowrank 256, shared intermediate 512), never from the function under test.
     #[test]
     fn decode_q8_census_charges_the_35b_where_the_forward_builds_the_copies() {
+        // Config is a process snapshot. Exercise the default and both overrides without
+        // changing any other test's environment.
+        const CHILD: &str = "QWEN4_Q8G_CENSUS_TEST";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::decode_q8_census_charges_the_35b_where_the_forward_builds_the_copies"
+            );
+            for mode in ["default", "0", "1"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", &test]).env(CHILD, mode);
+                if mode == "default" {
+                    cmd.env_remove("HIPFIRE_QWEN4_GFX1100_Q8G");
+                } else {
+                    cmd.env("HIPFIRE_QWEN4_GFX1100_Q8G", mode);
+                }
+                let result = cmd.output().unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains(&test),
+                    "{mode}: {result:?}"
+                );
+            }
+            return;
+        };
         use crate::config::Qwen4Profile;
         use crate::gpu_forward::{qwen4_decode_q8_copies, DecodeCopyKind};
         use rdna_compute::arch_caps::ArchCaps;
@@ -7779,7 +7842,33 @@ mod tests {
         }
         assert_eq!(DecodeCopyKind::Q8Full.slots(), 7);
         assert_eq!(DecodeCopyKind::Q8g.slots(), 9);
-        for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
+        let enabled = mode != "0";
+        let profile = &Qwen4Profile::Moe35bA3b;
+        // The ordinary (non-phase) mode never builds gfx1100 copies.
+        assert_eq!(charge(profile, "gfx1100"), 0);
+        assert_eq!(
+            packed_q8g_charge(&manifest.weights, layers),
+            Some(490 << 20)
+        );
+        assert_eq!(packed_q8g_charge(&manifest.weights, 1), Some(14 << 20));
+        assert_eq!(packed_q8g_charge(&manifest.weights, 9), Some(112 << 20));
+        assert_eq!(packed_q8g_charge(&[], layers), None);
+        assert_eq!(
+            qwen4_decode_q8_copies(profile, &caps("gfx1100"), true),
+            None
+        );
+        assert_eq!(
+            qwen4_decode_q8_copies(profile, &caps("gfx1100"), false),
+            None
+        );
+        assert_eq!(
+            rdna_compute::kernel_registry::entries("gfx1100", "")
+                .unwrap()
+                .iter()
+                .any(|entry| entry.module == rdna_compute::gemv_q8g::Q8G_MODULE),
+            enabled
+        );
+        for arch in ["gfx1101", "gfx1200", "gfx942", "gfx1030"] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
             assert_eq!(
                 qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),

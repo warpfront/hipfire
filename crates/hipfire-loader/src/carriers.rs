@@ -7579,6 +7579,24 @@ fn load_qwen4_rank_unscoped(
     let scratch_mode = match full_scratch_mode {
         Some(mode) => mode,
         None if ep.is_some() => qwen4_ep_scratch_mode(ctx.gpu, &hfq, &config, &manifest)?,
+        None if config.profile.is_moe_35b()
+            && !native_mtp
+            && ctx.spec.dflash != Some(true)
+            && ctx.spec.ngram_draft != Some(true)
+            && ctx.spec.dspark != Some(true)
+            && shared.batch.lanes().is_none()
+            && hc8_sidecar.is_none()
+            && trunk_overlay.is_none()
+            && hipfire_arch_qwen4::artifact::load_requant().is_none()
+            && hipfire_arch_qwen4::gpu_forward::q8g_phase_device(ctx.gpu)
+            && hipfire_arch_qwen4::expert_residency::packed_q8g_charge(
+                &manifest.weights,
+                config.num_hidden_layers,
+            )
+            .is_some() =>
+        {
+            hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase
+        }
         None => {
             let _scan = rdna_compute::load_phases::span("qwen4_symmetry_scan");
             hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
@@ -7587,7 +7605,10 @@ fn load_qwen4_rank_unscoped(
             .map_err(|error| error.to_string())?
         }
     };
-    if scratch_mode != hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Full {
+    if scratch_mode == hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase {
+        eprintln!("  qwen4 forward scratch: full-capacity phase arena, packed Q8G256 trunk");
+    } else if scratch_mode == hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::FnSymGfx1201
+    {
         let reason = if matches!(
             manifest.identity.recipe,
             hipfire_arch_qwen4::weights::Qwen4TierRecipe::FlashNextSlab { .. }
@@ -21281,6 +21302,61 @@ mod qwen4_residency_first_tests {
             || false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn layers_first_keeps_the_mtp_experts_resident_if_a_smaller_phase_rung_fits() {
+        // 24 GiB gfx1100, 8K context. The 4096-row rung would map the last
+        // 408 MiB of experts on the host even though all 40 trunk layers fit.
+        let census = |rows| -> Result<Qwen4PlacementCensus, String> {
+            let (non_expert, layer, reserve, mtp, gather) = census_at(rows)?;
+            let mut terms = reserve.census;
+            terms.qsa_context = 160 * MIB;
+            terms.decode_q8_copies = 490 * MIB;
+            terms.forward =
+                qwen4_forward_device_bytes(&config(), rows, Qwen4ForwardScratchMode::Q8gPhase)
+                    .ok_or("phase bytes overflow")?;
+            Ok((
+                non_expert,
+                layer,
+                residency::AutoReserve::new(None, terms)?,
+                mtp,
+                gather,
+            ))
+        };
+        let card = inputs(FREE);
+        let held = |rows| qwen4_resident_moe_layers(&card, ROUTED, &census(rows).unwrap()).unwrap();
+        assert_eq!(held(4096), TRUNK_LAYERS);
+        assert_eq!(held(2048), TRUNK_LAYERS + 1);
+        assert!(decide(census(4096).unwrap()).policy.is_some());
+        for request in [REQUESTED, 4096] {
+            let (rows, chosen, kept) = qwen4_residency_first(request, &card, ROUTED, A3B, census)
+                .unwrap()
+                .unwrap();
+            assert_eq!((rows, kept), (2048, TRUNK_LAYERS));
+            assert_eq!(decide(chosen).policy, None);
+        }
+        assert!(qwen4_residency_first(4096, &card, ROUTED, SEALED, census)
+            .unwrap()
+            .is_none());
+
+        // Do not shrink a trunk-only request if the last rung ties it.
+        let tight = inputs(
+            NON_EXPERT
+                + ROUTED
+                + census(1024).unwrap().2.bytes()
+                + residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES
+                - MIB,
+        );
+        for rows in [1536, 1024] {
+            assert_eq!(
+                qwen4_resident_moe_layers(&tight, ROUTED, &census(rows).unwrap()).unwrap(),
+                TRUNK_LAYERS
+            );
+        }
+        assert!(qwen4_residency_first(1536, &tight, ROUTED, A3B, census)
+            .unwrap()
+            .is_none());
     }
 
     /// The placement that decides `layers 0..N in VRAM` reads the rung's census, not the

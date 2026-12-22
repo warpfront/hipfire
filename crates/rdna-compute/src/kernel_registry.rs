@@ -3392,7 +3392,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemv_bf16_xf32"]
         );
     }
-    if matches!(arch, "gfx1201" | "gfx1151") {
+    let gfx1201_or_1151 = matches!(arch, "gfx1201" | "gfx1151");
+    if gfx1201_or_1151 {
         add!(
             "gemv_mq2g256v2",
             kernels::GEMV_MQ2G256V2_SRC,
@@ -3430,9 +3431,9 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 ["gemv_mq6g256v2_k2560_u2"]
             );
         }
-
-        // Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B HC mixers, shared expert, router and selector
-        // (exact gfx1201 and gfx1151) and their requantizer.
+    }
+    if crate::arch_caps::qwen4_q8g_trunk_enabled(arch) {
+        // Qwen4-35B-A3B trunk decode copies and their requantizer.
         add!(
             "qwen4_gemv_q8g",
             kernels::QWEN4_GEMV_Q8G_SRC,
@@ -3524,7 +3525,8 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gemv_q8g_sadd_g2_o2"
             ]
         );
-
+    }
+    if gfx1201_or_1151 {
         // Default-on `HIPFIRE_QWEN4_ROUTER_FAST`: every eager multi-row router call.
         add!(
             "moe_router_softmax_top10_f32_fast",

@@ -2271,7 +2271,7 @@ pub fn hotset_aggregate_slabs(
 /// declares them BF16 and no `HIPFIRE_QWEN4_REQUANT` rule matches them (the
 /// load-time requantization would turn them into a quantized matrix).
 pub fn ple_key_value_bf16(manifest: &Qwen4Manifest) -> bool {
-    let requant = hipfire_config::developer_var("HIPFIRE_QWEN4_REQUANT").ok();
+    let requant = load_requant();
     let mut seen = false;
     for entry in &manifest.weights {
         if !entry.name.contains(".ple.")
@@ -2295,6 +2295,11 @@ pub fn ple_key_value_bf16(manifest: &Qwen4Manifest) -> bool {
         }
     }
     seen
+}
+
+/// A rule may replace a planned BF16 source at attach, after placement.
+pub fn load_requant() -> Option<String> {
+    hipfire_config::developer_var("HIPFIRE_QWEN4_REQUANT").ok()
 }
 
 /// The forward scratch plan one artifact is first admitted to, decided before
