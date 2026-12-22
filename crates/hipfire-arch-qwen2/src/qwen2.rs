@@ -1209,6 +1209,69 @@ pub fn forward_prefill_batch_embeds(
     embeds: &[f32],
 ) -> HipResult<()> {
     let dim = cfg.hidden_size;
+    assert_eq!(
+        embeds.len() % dim,
+        0,
+        "forward_prefill_batch_embeds: embeds.len()={} not a multiple of dim={dim}",
+        embeds.len()
+    );
+    let batch = embeds.len() / dim;
+    let x_batch = gpu.upload_f32(embeds, &[batch, dim])?;
+    forward_prefill_batch_x(gpu, weights, cfg, state, x_batch, batch)
+}
+
+/// On-device batched prefill from token IDs with optional visual embedding
+/// splicing (`hipfire_dispatch::vision::splice_visual_rows`).
+///
+/// Looks up all `tokens` directly on GPU into `x_batch`, then overwrites visual
+/// placeholder rows via DtoD copies without any host embedding download.
+pub fn forward_prefill_batch_tokens(
+    gpu: &mut Gpu,
+    weights: &Qwen2Weights,
+    cfg: &Qwen2Config,
+    state: &mut Qwen2State,
+    tokens: &[u32],
+    splice: Option<(&hipfire_runtime::vision::EmbedSplicePlan, &GpuTensor)>,
+) -> HipResult<()> {
+    let dim = cfg.hidden_size;
+    let batch = tokens.len();
+    if batch == 0 {
+        return Ok(());
+    }
+    let base = state.next_pos;
+    let x_batch = gpu.alloc_tensor(&[batch, dim], DType::F32)?;
+    let prep = hipfire_runtime::llama::embedding_lookup_batched_dispatch(
+        gpu,
+        weights.embd_format,
+        &weights.token_embd,
+        &x_batch,
+        tokens,
+        dim,
+    )
+    .and_then(|()| {
+        if let Some((plan, visual_embeds)) = splice {
+            let ranges = plan.splice_ranges(base, batch);
+            hipfire_dispatch::vision::splice_visual_rows(gpu, &x_batch, visual_embeds, &ranges, dim)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(e) = prep {
+        let _ = gpu.free_tensor(x_batch);
+        return Err(e);
+    }
+    forward_prefill_batch_x(gpu, weights, cfg, state, x_batch, batch)
+}
+
+fn forward_prefill_batch_x(
+    gpu: &mut Gpu,
+    weights: &Qwen2Weights,
+    cfg: &Qwen2Config,
+    state: &mut Qwen2State,
+    x_batch: GpuTensor,
+    batch: usize,
+) -> HipResult<()> {
+    let dim = cfg.hidden_size;
     let n_heads = cfg.num_attention_heads;
     let n_kv_heads = cfg.num_key_value_heads;
     let head_dim = cfg.head_dim;
@@ -1219,15 +1282,9 @@ pub fn forward_prefill_batch_embeds(
     let gemv = gemv_family();
     let ctx = DispatchCtx::new(gpu);
 
-    assert_eq!(
-        embeds.len() % dim,
-        0,
-        "forward_prefill_batch_embeds: embeds.len()={} not a multiple of dim={dim}",
-        embeds.len()
-    );
-    let batch = embeds.len() / dim;
     let base = state.next_pos;
     if base + batch > state.max_seq {
+        let _ = gpu.free_tensor(x_batch);
         return Err(hip_bridge::HipError::new(
             0,
             &format!(
@@ -1241,7 +1298,6 @@ pub fn forward_prefill_batch_embeds(
     // fall back to weight_gemm (HFQ4 batched, else a per-row GEMV loop).
     let proj = qwen2_batched_proj;
 
-    let x_batch = gpu.upload_f32(embeds, &[batch, dim])?;
     let tmp_batch = gpu.alloc_tensor(&[batch, dim], DType::F32)?;
     let q_batch = gpu.alloc_tensor(&[batch, q_dim], DType::F32)?;
     let k_batch = gpu.alloc_tensor(&[batch, kv_dim], DType::F32)?;

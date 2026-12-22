@@ -142,6 +142,9 @@ pub mod tp_shard;
 #[cfg(feature = "deltanet")]
 pub mod trunk_overlay;
 pub mod verified_cache;
+/// Shared multimodal vision contracts, M-RoPE / splice geometry, media identity,
+/// placeholder expansion, and `VisionEncoder` seam.
+pub mod vision;
 /// Shared-weight host protocol v1 (`HIPFIRE_WEIGHT_HOST`): identities, typed
 /// manifest, source certificates and the `SCM_RIGHTS` handshake. Linux only.
 #[cfg(target_os = "linux")]

@@ -4,6 +4,7 @@
 
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::llama::KvCache;
+use hipfire_runtime::vision::{MediaIdentity, VisionEncoder};
 use rdna_compute::Gpu;
 
 use crate::spec_impl::DotsOcrBundle;
@@ -37,11 +38,10 @@ impl ArchModel for DotsOcrBundle {
         None
     }
 
-    fn reset_session_state(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+    fn reset_session_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         self.state.reset();
         self.engine.reset_live();
-        self.pending_embeds = None;
-        self.pending_image_hash = None;
+        self.release_pending_media(gpu);
         Ok(())
     }
 
@@ -56,7 +56,18 @@ impl ArchModel for DotsOcrBundle {
         cap: usize,
     ) -> usize {
         self.engine
-            .live_prefix_len(prompt, self.pending_image_hash, self.state.next_pos, cap)
+            .live_prefix_len(prompt, None, self.state.next_pos, cap)
+    }
+
+    fn session_plan_media_capped(
+        &self,
+        prompt: &[u32],
+        _route: hipfire_runtime::session_cache::SessionRoute,
+        media: Option<&MediaIdentity>,
+        cap: usize,
+    ) -> usize {
+        self.engine
+            .live_prefix_len(prompt, media, self.state.next_pos, cap)
     }
 
     fn session_plan_is_live(
@@ -69,11 +80,9 @@ impl ArchModel for DotsOcrBundle {
     }
 
     fn session_commit_live(&mut self, consumed: &[u32]) {
-        let image_hash = self.engine.live_image_hash;
+        let media = self.engine.live_media.clone();
         self.engine
-            .commit_live_prefix(consumed, image_hash, &mut self.state.next_pos);
-        self.pending_embeds = None;
-        self.pending_image_hash = None;
+            .commit_live_prefix(consumed, &media, &mut self.state.next_pos);
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {
@@ -99,12 +108,8 @@ impl ArchModel for DotsOcrBundle {
         ))
     }
 
-    fn set_pending_image_prefill(&mut self, image_hash: u64, embeds: Vec<f32>) {
-        DotsOcrBundle::set_pending_image_prefill(self, image_hash, embeds);
-    }
-
-    fn clear_pending_image_prefill(&mut self) {
-        DotsOcrBundle::clear_pending_image_prefill(self);
+    fn vision_encoder(&self) -> Option<&dyn VisionEncoder> {
+        Some(self)
     }
 
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
@@ -116,19 +121,16 @@ impl ArchModel for DotsOcrBundle {
     }
 
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
-        // Mirrors the previous unload_model arm for dots_ocr_bundle verbatim:
-        //   b.weights.free_gpu(gpu);
-        //   b.state.free_gpu(gpu);
-        // DotsOcrWeights::free_gpu frees both text and vision halves.
-        // Order (weights then state) matches the old manual sequence.
         let DotsOcrBundle {
             config: _,
             weights,
             state,
             engine,
-            pending_embeds: _,
-            pending_image_hash: _,
+            pending_media,
         } = *self;
+        if let Some(pm) = pending_media {
+            pm.free_gpu(gpu);
+        }
         engine.free_gpu(gpu);
         weights.free_gpu(gpu);
         state.free_gpu(gpu);

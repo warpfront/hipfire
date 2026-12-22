@@ -41,9 +41,7 @@
 use hip_bridge::HipResult;
 use hipfire_arch_qwen2::qwen2::{Qwen2Config, Qwen2Weights};
 use hipfire_runtime::hfq::HfqFile;
-use hipfire_runtime::llama::{
-    attention_family, f16_to_f32, f32_to_f16, DispatchCtx, FullAttnParams, KernelKey, ShapeInfo,
-};
+use hipfire_runtime::llama::{f16_to_f32, f32_to_f16};
 use hipfire_runtime::model_source::ModelSource;
 use hipfire_runtime::MmqScreenable;
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -1103,17 +1101,7 @@ pub fn load_vision_weights_from_source(
 
 /// `linear_f16(W [out, in], X [n, in], bias [out]) -> Y [n, out]`.
 ///
-/// Mirrors `hipfire-arch-qwen35-vl::qwen35_vl::linear_f16`. `gpu.gemm_f16`
-/// produces `Y_t [out, n]`; we transpose to row-major `Y [n, out]` then
-/// apply per-output-channel bias. Caller owns the returned tensor.
-///
-/// Used by the merger MLP and patch_embed (linears that have bias).
-/// For the use_bias=false vision-block linears, see
-/// [`linear_f16_no_bias`].
-///
-/// TODO(transformer-extraction): qwen35-vl has the same helper; pull
-/// both into `hipfire_runtime::transformer::vision_linear` during the
-/// consolidation PR.
+/// Delegates F16 ViT linear dispatch (with bias) to `hipfire_dispatch::vision::vit_linear_f16`.
 pub(crate) fn linear_f16(
     gpu: &mut Gpu,
     w: &GpuTensor,
@@ -1123,35 +1111,10 @@ pub(crate) fn linear_f16(
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
-    // Output as 2-D `[n, out_dim]`. The 2-D shape is load-bearing for
-    // downstream `rmsnorm_f32`, which infers `batch = shape[0]` and
-    // `n = shape.last()`. With a 1-D shape, rmsnorm interprets the
-    // whole buffer as ONE row of length `n * out_dim` and reads the
-    // norm-weight (length out_dim) out of bounds -> sticky HIP fault.
-    let y = gpu.alloc_tensor(&[n, out_dim], DType::F32)?;
-    // gfx11/gfx12 — use the fused-transpose WMMA variant.
-    // It writes row-major `[n, out_dim]` directly, dropping the separate
-    // transpose_f32 kernel that the older `gemm_f16_wmma` path required.
-    if gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12() {
-        gpu.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)?;
-    } else {
-        let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;
-        gpu.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
-        gpu.transpose_f32(&yt, &y, out_dim, n)?;
-        gpu.free_tensor(yt)?;
-    }
-    gpu.bias_add_f32(&y, bias, n, out_dim)?;
-    Ok(y)
+    hipfire_dispatch::vision::vit_linear_f16(gpu, w, x, Some(bias), out_dim, in_dim, n)
 }
 
-/// `linear_f16(W [out, in], X [n, in]) -> Y [n, out]` — bias-free.
-///
-/// Identical to [`linear_f16`] minus the trailing `bias_add_f32`. Used
-/// by the 42 `DotsVisionBlock` projections (qkv, proj, fc13, fc2) —
-/// all of which have `use_bias=false` per §2.2 of the plan.
-///
-/// Saves one kernel launch per linear vs. calling `linear_f16` with
-/// a zero-filled bias buffer.
+/// Delegates bias-free F16 ViT linear dispatch to `hipfire_dispatch::vision::vit_linear_f16`.
 pub(crate) fn linear_f16_no_bias(
     gpu: &mut Gpu,
     w: &GpuTensor,
@@ -1160,18 +1123,7 @@ pub(crate) fn linear_f16_no_bias(
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
-    let y = gpu.alloc_tensor(&[n, out_dim], DType::F32)?;
-    // See [`linear_f16`] for the fused-transpose WMMA rationale and the
-    // 2-D output-shape requirement.
-    if gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12() {
-        gpu.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)?;
-    } else {
-        let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;
-        gpu.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
-        gpu.transpose_f32(&yt, &y, out_dim, n)?;
-        gpu.free_tensor(yt)?;
-    }
-    Ok(y)
+    hipfire_dispatch::vision::vit_linear_f16(gpu, w, x, None, out_dim, in_dim, n)
 }
 
 // ─── Forward pass (phase 2c stub) ───────────────────────────────────────
@@ -1469,14 +1421,6 @@ where
         .ok()
         .as_deref()
         == Some("1");
-    macro_rules! probe {
-        ($gpu:expr, $msg:literal) => {
-            if trace {
-                eprintln!("    trace: {}", $msg);
-                $gpu.hip.device_synchronize()?;
-            }
-        };
-    }
 
     if trace {
         eprintln!("  trace: entering 42-block loop");
@@ -1599,65 +1543,10 @@ where
         //   * `attention_dflash_wmma_f32` — M=16, 1 wave. hd ≤ 256.
         //   * `attention_dflash_f32` — scalar online-softmax fallback.
         //
-        // Vision self-attention via dispatch. Try F16-K/V path first
-        // (v5, n128), fall to F32-K/V (m32, wmma_f32, scalar floor).
-        {
-            let ctx = DispatchCtx::new(gpu);
-            let family = attention_family();
-            let shape = ShapeInfo {
-                batch_size: n_patches,
-                head_dim,
-                m: n_patches,
-                is_tree: false,
-            };
-            if let Ok(_variant) = family.resolve(KernelKey::AttnFullF16, &ctx, Some(&shape)) {
-                // F16-K/V path: cast K and V, dispatch, free temps.
-                let k_f16 = gpu.alloc_tensor(&[n_patches, h], DType::F16)?;
-                let v_f16 = gpu.alloc_tensor(&[n_patches, h], DType::F16)?;
-                gpu.cast_f32_to_f16(&k_buf, &k_f16)?;
-                gpu.cast_f32_to_f16(&v_buf, &v_f16)?;
-                family
-                    .run_full_attention(
-                        &ctx,
-                        gpu,
-                        &FullAttnParams {
-                            key: KernelKey::AttnFullF16,
-                            q: &q_buf,
-                            k: &k_f16,
-                            v: &v_f16,
-                            out: &attn,
-                            n: n_patches,
-                            seq_len: n_patches,
-                            n_heads,
-                            n_kv_heads: n_heads,
-                            head_dim,
-                        },
-                    )
-                    .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
-                gpu.free_tensor(k_f16)?;
-                gpu.free_tensor(v_f16)?;
-            } else {
-                // F32-K/V path (m32, wmma_f32, or scalar floor).
-                family
-                    .run_full_attention(
-                        &ctx,
-                        gpu,
-                        &FullAttnParams {
-                            key: KernelKey::AttnFullF32,
-                            q: &q_buf,
-                            k: &k_buf,
-                            v: &v_buf,
-                            out: &attn,
-                            n: n_patches,
-                            seq_len: n_patches,
-                            n_heads,
-                            n_kv_heads: n_heads,
-                            head_dim,
-                        },
-                    )
-                    .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
-            }
-        }
+        // Vision self-attention via shared `hipfire_dispatch::vision::vit_attention`.
+        hipfire_dispatch::vision::vit_attention(
+            gpu, &q_buf, &k_buf, &v_buf, &attn, n_patches, n_heads, head_dim,
+        )?;
         // Dump pre-proj attention output so we can compare to numpy
         // F32 reference (which doesn't include proj).
         if matches!(li, 0 | 1 | 2 | 4 | 8 | 12 | 16 | 21 | 41) {
@@ -1708,11 +1597,15 @@ where
         // transpose — keep head-major so sub_offset can slice cleanly
         // into separate gate/up `[interm, n]` halves.
         let fc13_yt = gpu.alloc_tensor(&[two_interm * n_patches], DType::F32)?;
-        if use_wmma {
-            gpu.gemm_f16_wmma(&lw.fc13_proj, &xn2, &fc13_yt, two_interm, h, n_patches)?;
-        } else {
-            gpu.gemm_f16(&lw.fc13_proj, &xn2, &fc13_yt, two_interm, h, n_patches)?;
-        }
+        hipfire_dispatch::vision::vit_linear_f16_transposed(
+            gpu,
+            &lw.fc13_proj,
+            &xn2,
+            &fc13_yt,
+            two_interm,
+            h,
+            n_patches,
+        )?;
         gpu.free_tensor(xn2)?;
         toc!(gpu, "fc13 GEMM");
 

@@ -2,15 +2,17 @@
 // Copyright (c) 2026 Björn Bösel
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! dots-ocr (`arch_id = 8`) G12 engine-loop family ([`MeshFamily`]) and
-//! multi-lane decode ([`MeshLanes`]), delegating the Qwen2 text decoder and
-//! lane store to `hipfire_arch_qwen2::engine::Qwen2EngineState`.
+//! dots-ocr (`arch_id = 8`) G12 engine-loop family ([`MeshFamily`]),
+//! multi-lane decode ([`MeshLanes`]), and shared vision seam ([`VisionEncoder`]).
 //!
-//! Image-conditioned prompts attach their spliced `[prompt_len × dim]` F32
-//! embeddings and a 64-bit image hash before entering `engine::run::run`.
-//! Multi-turn KV prefix reuse matches only when both the image hash and the
-//! token prefix agree, preventing `<|imgpad|>` collisions across images.
+//! Text decoding and lane storage delegate to `hipfire_arch_qwen2::engine::Qwen2EngineState`.
+//! Multimodal prompts arrive through `MeshFamily::begin_multimodal_prompt` with
+//! device-resident visual embeddings, an [`EmbedSplicePlan`], and a content-addressed
+//! [`MediaIdentity`] so `<|imgpad|>` positions splice on-device and never alias
+//! across distinct images.
 
+use crate::dots_ocr;
+use crate::image as dots_image;
 use crate::spec_impl::DotsOcrBundle;
 use hipfire_arch_qwen2::engine::{device, qwen2_step_graph};
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
@@ -20,23 +22,15 @@ use hipfire_runtime::mesh_family::{
 use hipfire_runtime::multi_gpu::executor::{MeshRoute, MeshStepBindings, Result};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::tokenizer::Tokenizer;
+use hipfire_runtime::vision::{
+    expand_placeholders, ExpandedPrompt, ImageFingerprint, ImagePayload, PrefillMedia,
+    VisionEncoder, VisionGeometry, VisionPlaceholderSpec,
+};
 use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 impl DotsOcrBundle {
-    /// Attach spliced vision+text embeddings and an image identity hash for
-    /// the next engine-loop request.
-    pub fn set_pending_image_prefill(&mut self, image_hash: u64, embeds: Vec<f32>) {
-        self.pending_image_hash = Some(image_hash);
-        self.pending_embeds = Some(embeds);
-    }
-
-    /// Clear any unconsumed pending image prefill (e.g. on decline or error).
-    pub fn clear_pending_image_prefill(&mut self) {
-        self.pending_image_hash = None;
-        self.pending_embeds = None;
-    }
-
     pub fn stage_engine_lanes(
         &mut self,
         gpu: &mut Gpu,
@@ -52,6 +46,104 @@ impl DotsOcrBundle {
             n,
             sampled,
         )
+    }
+
+    pub(crate) fn release_pending_media(&mut self, gpu: &mut Gpu) {
+        if let Some(pm) = self.pending_media.take() {
+            pm.free_gpu(gpu);
+        }
+    }
+}
+
+impl VisionEncoder for DotsOcrBundle {
+    fn spec(&self) -> VisionPlaceholderSpec {
+        VisionPlaceholderSpec::Framed {
+            start_token: Some(dots_ocr::IMG_START_ID),
+            pad_token: dots_ocr::IMGPAD_ID,
+            end_token: Some(dots_ocr::IMG_END_ID),
+        }
+    }
+
+    fn probe(&self, payload: &ImagePayload) -> std::result::Result<VisionGeometry, String> {
+        let (resized_h, resized_w) =
+            dots_image::smart_resize(payload.height as usize, payload.width as usize)?;
+        let grid_h = resized_h / dots_image::PATCH_SIZE;
+        let grid_w = resized_w / dots_image::PATCH_SIZE;
+        let merge = dots_image::SPATIAL_MERGE_SIZE;
+        let n_visual_tokens = (grid_h * grid_w) / (merge * merge);
+        Ok(VisionGeometry {
+            n_visual_tokens,
+            grid_h,
+            grid_w,
+            tiles: None,
+        })
+    }
+
+    fn encode(
+        &self,
+        gpu: &mut Gpu,
+        payload: &ImagePayload,
+        abort: &dyn Fn() -> bool,
+    ) -> std::result::Result<Option<GpuTensor>, String> {
+        let img = dots_image::preprocess_image_bytes(&payload.bytes)
+            .map_err(|e| format!("dots.ocr image preprocess failed: {e}"))?;
+        let n_patches = img.n_patches();
+        let n_visual = img.n_visual_tokens();
+        eprintln!(
+            "[dots-ocr] grid {}x{}, {} patches -> {} visual tokens",
+            img.grid_h, img.grid_w, n_patches, n_visual
+        );
+        if abort() {
+            return Ok(None);
+        }
+        let patch_cols = img.patches.len() / n_patches;
+        let patches_gpu = gpu
+            .upload_f32(&img.patches, &[n_patches, patch_cols])
+            .map_err(|e| format!("dots.ocr patch upload failed: {e:?}"))?;
+        let encoded = dots_ocr::vision_forward(
+            gpu,
+            &self.weights.vision,
+            &self.config.vision,
+            &patches_gpu,
+            img.grid_h,
+            img.grid_w,
+            abort,
+        );
+        let _ = gpu.free_tensor(patches_gpu);
+        encoded.map_err(|e| format!("dots.ocr vision_forward failed: {e:?}"))
+    }
+
+    fn max_images(&self) -> usize {
+        1
+    }
+
+    fn spatial_merge_size(&self) -> usize {
+        dots_image::SPATIAL_MERGE_SIZE
+    }
+
+    fn render_image_prompt(
+        &self,
+        tokenizer: &Tokenizer,
+        prompt: &str,
+        geometries: &[VisionGeometry],
+        fingerprints: &[ImageFingerprint],
+    ) -> std::result::Result<Option<ExpandedPrompt>, String> {
+        let prompt_toks = tokenizer.encode(prompt);
+        const SLOT_SENTINEL: u32 = u32::MAX;
+        let mut template = Vec::with_capacity(prompt_toks.len() + 3);
+        template.push(220); // leading byte-BPE space before <|img|>
+        template.push(SLOT_SENTINEL);
+        template.extend_from_slice(&prompt_toks);
+        template.push(dots_ocr::ASSISTANT_ID);
+        expand_placeholders(
+            &template,
+            SLOT_SENTINEL,
+            &self.spec(),
+            geometries,
+            fingerprints,
+            |_, _| Err("dots-ocr does not use tiled markers".into()),
+        )
+        .map(Some)
     }
 }
 
@@ -85,14 +177,36 @@ impl MeshFamily for DotsOcrBundle {
         self.state.next_pos
     }
 
-    fn begin_prompt(&mut self, _gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
-        let res =
-            self.engine
-                .begin_prompt(&mut self.state, prompt, self.pending_image_hash, reused);
-        if res.is_err() {
-            self.clear_pending_image_prefill();
+    fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        self.begin_multimodal_prompt(gpus, prompt, reused, None)
+    }
+
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<PrefillMedia>,
+    ) -> Result<()> {
+        if let Some(gpu) = gpus.devices.first_mut() {
+            self.release_pending_media(gpu);
         }
-        res
+        let media_id = media.as_ref().map(|m| &m.identity);
+        let res = self
+            .engine
+            .begin_prompt(&mut self.state, prompt, media_id, reused);
+        match res {
+            Ok(()) => {
+                self.pending_media = media;
+                Ok(())
+            }
+            Err(err) => {
+                if let (Some(pm), Some(gpu)) = (media, gpus.devices.first_mut()) {
+                    pm.free_gpu(gpu);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn next_prompt_rows(
@@ -104,10 +218,11 @@ impl MeshFamily for DotsOcrBundle {
         Ok(self.engine.next_prompt_rows(&self.state, prompt))
     }
 
-    fn prompt_rows_done(&mut self, _gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
+    fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
         if end >= prompt.len() {
-            // Release spliced host embeddings once the prompt finishes.
-            self.clear_pending_image_prefill();
+            if let Some(gpu) = gpus.devices.first_mut() {
+                self.release_pending_media(gpu);
+            }
         }
         Ok(())
     }
@@ -125,18 +240,14 @@ impl MeshFamily for DotsOcrBundle {
         input: EpochInput<'_>,
         run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
     ) -> Result<()> {
-        let res = self.engine.with_bindings(
+        self.engine.with_bindings(
             &self.config.text,
             &self.weights.text,
             &mut self.state,
-            self.pending_embeds.as_deref(),
+            Some(&mut self.pending_media),
             input,
             run,
-        );
-        if res.is_err() {
-            self.clear_pending_image_prefill();
-        }
-        res
+        )
     }
 
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
@@ -224,6 +335,7 @@ mod tests {
     use hipfire_runtime::device_mesh::DeviceMesh;
     use hipfire_runtime::mesh_placement::BandPlacement;
     use hipfire_runtime::mesh_split::split_program;
+    use hipfire_runtime::vision::{ImageFingerprint, MediaIdentity, MediaSlot};
     use hipfire_runtime::weight_manifest::plan_manifest;
 
     fn sample_cfg() -> Qwen2Config {
@@ -259,29 +371,39 @@ mod tests {
     }
 
     #[test]
-    fn image_hash_isolates_imgpad_prefix_reuse() {
+    fn media_identity_isolates_imgpad_prefix_reuse() {
         let cfg = sample_cfg();
         let mut eng = Qwen2EngineState::new(&cfg, true);
-        let prompt = vec![10, 151665, 151665, 20, 30];
-        eng.commit_live_prefix(&prompt, Some(0x1111), &mut prompt.len());
+        let prompt = vec![220, 151666, 151665, 151665, 151667, 20, 30];
+        let media_a = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint::from_bytes(b"img-A"),
+            slot_start: 2,
+            len: 2,
+        }]);
+        let media_b = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint::from_bytes(b"img-B"),
+            slot_start: 2,
+            len: 2,
+        }]);
+        eng.commit_live_prefix(&prompt, &media_a, &mut prompt.len());
         // Same image reuses prefix up to prompt.len() - 1.
         assert_eq!(
-            eng.live_prefix_len(&prompt, Some(0x1111), prompt.len(), 100),
-            4
+            eng.live_prefix_len(&prompt, Some(&media_a), prompt.len(), 100),
+            6
         );
         // Different image with identical <|imgpad|> token IDs reuses 0.
         assert_eq!(
-            eng.live_prefix_len(&prompt, Some(0x2222), prompt.len(), 100),
+            eng.live_prefix_len(&prompt, Some(&media_b), prompt.len(), 100),
             0
         );
         // Text-only turn after image turn reuses 0.
         assert_eq!(eng.live_prefix_len(&prompt, None, prompt.len(), 100), 0);
         // After reset_live (e.g., failed or aborted image turn), subsequent
-        // text turn sees clean image hash and 0 stale reuse.
+        // turn sees clean media identity and 0 stale reuse.
         eng.reset_live();
-        assert_eq!(eng.live_image_hash, None);
+        assert!(eng.live_media.is_empty());
         assert_eq!(
-            eng.live_prefix_len(&prompt, Some(0x1111), prompt.len(), 100),
+            eng.live_prefix_len(&prompt, Some(&media_a), prompt.len(), 100),
             0
         );
     }

@@ -2439,6 +2439,53 @@ pub fn generate_vl_dots_ocr(
         ..
     } = *params;
 
+    // Engine loop path: delegate directly to the shared vision engine driver
+    // (`engine::vision::run_vision`) before doing any legacy image work, so
+    // multi-turn prefix hits skip pixel decode and vision encoding completely.
+    if crate::engine::runs_on_engine(route) && crate::common::peek_dots_fault().is_none() {
+        let eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+        let sampler = hipfire_runtime::sampler::SamplerConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: None,
+            min_p: None,
+        };
+        let spec = m.speculator.as_deref().map(|drafter| {
+            let config = crate::qwen::qwen_spec_config(
+                m.arch_id, false, false, drafter, &gpu.arch, &sampler, 0, false, 0.0,
+            );
+            crate::engine::spec::SpecRequest {
+                config,
+                stamp: crate::qwen::qwen_spec_engine_done,
+            }
+        });
+        let protocol = crate::engine::plain::PlainWire {
+            eos: &eos,
+            include_total_ms: false,
+        };
+        let request = crate::engine::run::Request {
+            sampler,
+            max_tokens,
+            seed: 0,
+            opened: true,
+            context_fit: false,
+            spec,
+            generated_only_penalties: false,
+        };
+        match crate::engine::vision::run_vision(m, gpu, stdout, route, params, &protocol, request) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
+
+    // Explicit legacy fallback (kept until HIPF-1296).
     // 1. Preprocess image (CPU; no model borrow yet so error returns are clean).
     let image_source = match params.single_image() {
         Ok(source) => source,
@@ -2564,8 +2611,39 @@ pub fn generate_vl_dots_ocr(
         }
     };
     let _ = gpu.free_tensor(patches_gpu);
-    let merged = match gpu.download_f32(&merged_gpu) {
-        Ok(v) => v,
+    // Hard guard: merger output count MUST equal the imgpad-slot count, or
+    // the splice silently corrupts the text context (PRD §"Vision token splicing").
+    let expected_bytes = n_visual * dim * std::mem::size_of::<f32>();
+    if merged_gpu.buf.size() != expected_bytes {
+        let got_elems = merged_gpu.buf.size() / std::mem::size_of::<f32>();
+        let _ = gpu.free_tensor(merged_gpu);
+        dots_ar_fail(
+            state,
+            gpu,
+            stdout,
+            id,
+            &format!(
+                "dots.ocr: merger produced {got_elems} values but prompt has {n_visual} <|imgpad|> slots × {dim} dims = {}",
+                n_visual * dim
+            ),
+        );
+        return;
+    }
+
+    // 5. Prefill: look up text embeddings and splice device-resident visual
+    // rows on-device via `splice_visual_rows` inside batched prefill (no host
+    // embedding download loop).
+    let t_prefill = Instant::now();
+    if check_abort(id) {
+        let _ = gpu.free_tensor(merged_gpu);
+        dots_ar_cancel(state, gpu, stdout, id, 0);
+        return;
+    }
+    let spans =
+        hipfire_runtime::vision::image_splice_spans(&prompt_ids, dots_ocr::IMGPAD_ID, 0, n_visual);
+    let plan = match hipfire_runtime::vision::EmbedSplicePlan::new(spans, 0, prompt_ids.len(), None)
+    {
+        Ok(p) => p,
         Err(e) => {
             let _ = gpu.free_tensor(merged_gpu);
             dots_ar_fail(
@@ -2573,169 +2651,22 @@ pub fn generate_vl_dots_ocr(
                 gpu,
                 stdout,
                 id,
-                &format!("dots.ocr merger download failed: {e:?}"),
+                &format!("dots.ocr splice plan failed: {e}"),
             );
             return;
         }
     };
-    let _ = gpu.free_tensor(merged_gpu);
-    // Hard guard: merger output count MUST equal the imgpad-slot count, or
-    // the splice silently corrupts the text context (PRD §"Vision token splicing").
-    if merged.len() != n_visual * dim {
-        dots_ar_fail(
-            state,
-            gpu,
-            stdout,
-            id,
-            &format!(
-            "dots.ocr: merger produced {} values but prompt has {} <|imgpad|> slots × {} dims = {}",
-            merged.len(), n_visual, dim, n_visual * dim),
-        );
-        return;
-    }
-
-    // 5. Prefill: build the [seq × dim] embedding matrix (token-embedding
-    // rows for text positions, spliced vision-merger rows at IMGPAD slots)
-    // and run it through the batched prefill in one pass. Only the ~215
-    // text positions need a GPU embedding lookup; the 4880 visual rows are
-    // already host-resident in `merged`.
-    let t_prefill = Instant::now();
-    let mut embeds = vec![0f32; prompt_ids.len() * dim];
-    let emb_scratch = match gpu.alloc_tensor(&[dim], rdna_compute::DType::F32) {
-        Ok(t) => t,
-        Err(e) => {
-            dots_ar_fail(
-                state,
-                gpu,
-                stdout,
-                id,
-                &format!("dots.ocr embed scratch alloc failed: {e:?}"),
-            );
-            return;
-        }
-    };
-    let mut visual_idx = 0usize;
-    let mut embed_err: Option<String> = None;
-    for (pos, &token) in prompt_ids.iter().enumerate() {
-        if check_abort(id) {
-            let _ = gpu.free_tensor(emb_scratch);
-            dots_ar_cancel(state, gpu, stdout, id, 0);
-            return;
-        }
-        if token == dots_ocr::IMGPAD_ID {
-            embeds[pos * dim..(pos + 1) * dim]
-                .copy_from_slice(&merged[visual_idx * dim..(visual_idx + 1) * dim]);
-            visual_idx += 1;
-        } else {
-            // Dispatch the token-embedding lookup on the actual embedding
-            // format. HFQ dots.ocr ships Q8_0 embeddings, but the
-            // safetensors/Dir loader uploads F32 — hardcoding the Q8 kernel
-            // here misreads F32 bytes as Q8 blocks, corrupting every text
-            // token's embedding (the model then ignores the prompt). Mirrors
-            // the per-format dispatch in `llama::forward`.
-            let lookup = hipfire_runtime::llama::embedding_lookup_dispatch(
-                gpu,
-                weights.text.embd_format,
-                &weights.text.token_embd,
-                &emb_scratch,
-                token,
-                dim,
-            );
-            if let Err(e) = lookup {
-                embed_err = Some(format!("embedding lookup: {e:?}"));
-                break;
-            }
-            match gpu.download_f32(&emb_scratch) {
-                Ok(row) => embeds[pos * dim..(pos + 1) * dim].copy_from_slice(&row),
-                Err(e) => {
-                    embed_err = Some(format!("embedding download: {e:?}"));
-                    break;
-                }
-            }
-        }
-    }
-    let _ = gpu.free_tensor(emb_scratch);
-    if check_abort(id) {
-        dots_ar_cancel(state, gpu, stdout, id, 0);
-        return;
-    }
-    if let Some(e) = embed_err {
-        dots_ar_fail(
-            state,
-            gpu,
-            stdout,
-            id,
-            &format!("dots.ocr prefill embed build failed: {e}"),
-        );
-        return;
-    }
-    if crate::engine::runs_on_engine(route) && crate::common::peek_dots_fault().is_none() {
-        let image_hash =
-            crate::engine::plain::hash_dots_image(img.grid_h, img.grid_w, &img.patches);
-        let eos: Vec<u32> = if text_cfg.eos_token_ids.is_empty() {
-            vec![text_cfg.eos_token_id]
-        } else {
-            text_cfg.eos_token_ids.clone()
-        };
-        let sampler = hipfire_runtime::sampler::SamplerConfig {
-            temperature: 0.0,
-            top_p: 1.0,
-            repeat_penalty: 1.0,
-            repeat_window: 0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            blocked_tokens: Vec::new(),
-            top_k: None,
-            min_p: None,
-        };
-        let spec = m.speculator.as_deref().map(|drafter| {
-            let config = crate::qwen::qwen_spec_config(
-                m.arch_id, false, false, drafter, &gpu.arch, &sampler, 0, false, 0.0,
-            );
-            crate::engine::spec::SpecRequest {
-                config,
-                stamp: crate::qwen::qwen_spec_engine_done,
-            }
-        });
-        // Release raw-pointer borrows before handing `m` to the engine loop.
-        let _ = (weights, state);
-        if let Some(state) = m.state.as_deref_mut() {
-            state.set_pending_image_prefill(image_hash, embeds.clone());
-        }
-        let protocol = crate::engine::plain::PlainWire {
-            eos: &eos,
-            include_total_ms: false,
-        };
-        let request = crate::engine::run::Request {
-            sampler,
-            max_tokens,
-            seed: 0,
-            opened: true,
-            context_fit: false,
-            spec,
-            generated_only_penalties: false,
-        };
-        let outcome =
-            crate::engine::run::run(m, gpu, stdout, id, route, &prompt_ids, &protocol, request);
-        // Always release pending image embeddings and image hash on exit so
-        // validation/context/runner/prefill errors never leak image state onto
-        // a subsequent text-only request.
-        if let Some(state) = m.state.as_deref_mut() {
-            state.clear_pending_image_prefill();
-        }
-        match outcome {
-            crate::engine::run::Outcome::Served => return,
-            crate::engine::run::Outcome::Declined(reason) => {
-                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
-            }
-        }
-    }
-    let weights = unsafe { &(*bundle_ptr).weights };
-    let state = unsafe { &mut (*bundle_ptr).state };
     state.reset();
-    if let Err(e) =
-        qwen2::forward_prefill_batch_embeds(gpu, &weights.text, &text_cfg, state, &embeds)
-    {
+    let prefill_res = qwen2::forward_prefill_batch_tokens(
+        gpu,
+        &weights.text,
+        &text_cfg,
+        state,
+        &prompt_ids,
+        Some((&plan, &merged_gpu)),
+    );
+    let _ = gpu.free_tensor(merged_gpu);
+    if let Err(e) = prefill_res {
         dots_ar_fail(
             state,
             gpu,
