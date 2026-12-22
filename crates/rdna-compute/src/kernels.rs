@@ -9633,6 +9633,13 @@ pub const ROPE_PARTIAL_HALFSPLIT_SRC: &str =
 #[cfg(feature = "deltanet")]
 pub const ROPE_ZERO_TAIL_SRC: &str = include_str!("../../../kernels/src/rope_zero_tail.hip");
 
+/// Batched per-row twin of `ROPE_ZERO_TAIL_SRC`: one workgroup per row, each
+/// row at its own position (`positions[b] + pos_offset`). Same zero-tail
+/// layout; see kernels/src/rope_zero_tail_batched.hip.
+#[cfg(feature = "deltanet")]
+pub const ROPE_ZERO_TAIL_BATCHED_SRC: &str =
+    include_str!("../../../kernels/src/rope_zero_tail_batched.hip");
+
 /// Decode twin of `rope_partial_halfsplit_f32` (exact gfx1201 and gfx1151):
 /// one workgroup per head instead of one wave looping over all heads.
 #[cfg(feature = "deltanet")]

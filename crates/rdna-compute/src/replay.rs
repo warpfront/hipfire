@@ -1920,7 +1920,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         "rmsnorm_f32" | "rmsnorm_f32_rowsplit" => Some(vec![read(0), read(8), write(16)]),
         "rope_partial_halfsplit_f32"
         | "rope_partial_halfsplit_f32_headgrid"
-        | "rope_zero_tail_f32" => Some(vec![write(0), write(8), read(16)]),
+        | "rope_zero_tail_f32"
+        | "rope_zero_tail_batched_f32" => Some(vec![write(0), write(8), read(16)]),
         "kv_cache_write_asym_k_fwht3" => {
             Some(vec![write(0), read(8), read(16), read(24), read(32)])
         }
@@ -2511,6 +2512,9 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         | "rope_partial_halfsplit_f32_headgrid"
         | "conv1d_gated_decode_f32"
         | "rope_zero_tail_f32" => Some(48),
+        // Batched zero-tail RoPE: 3 pointers + 6 i32/f32 = 52 explicit bytes,
+        // padded to 16 B like every recorded blob.
+        "rope_zero_tail_batched_f32" => Some(64),
         // 6 pointers + K + eps = 56 explicit bytes, padded to 16 B. Same ABI as
         // `fused_rmsnorm_mq_rotate_awq_f16`, plus nothing: the AWQ scale is its
         // own pointer slot, which `_f16` also carries.
@@ -4639,12 +4643,14 @@ fn required_mid_acquire(previous: &str, current: &str) -> bool {
             | "rope_partial_halfsplit_f32"
             | "rope_partial_halfsplit_f32_headgrid"
             | "rope_zero_tail_f32"
+            | "rope_zero_tail_batched_f32"
     ) || matches!(
         current,
         "repeat_interleave_qk_f32"
             | "rope_partial_halfsplit_f32"
             | "rope_partial_halfsplit_f32_headgrid"
             | "rope_zero_tail_f32"
+            | "rope_zero_tail_batched_f32"
     )
 }
 
@@ -4669,6 +4675,7 @@ fn conservative_mid_acquire_except(previous: &str, current: &str, excluded: Opti
                 | "rope_partial_halfsplit_f32"
                 | "rope_partial_halfsplit_f32_headgrid"
                 | "rope_zero_tail_f32"
+                | "rope_zero_tail_batched_f32"
         ))
         || (Some(current) != excluded
             && matches!(
@@ -4678,6 +4685,7 @@ fn conservative_mid_acquire_except(previous: &str, current: &str, excluded: Opti
                     | "rope_partial_halfsplit_f32"
                     | "rope_partial_halfsplit_f32_headgrid"
                     | "rope_zero_tail_f32"
+                    | "rope_zero_tail_batched_f32"
             ))
 }
 
