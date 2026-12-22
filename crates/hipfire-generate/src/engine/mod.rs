@@ -50,6 +50,21 @@ pub fn runs_on_engine(route: crate::ar::GenerationRoute) -> bool {
     hipfire_runtime::config::engine_loop() && ENGINE_ROUTES.contains(&route)
 }
 
+/// Whether `route` runs on the engine loop only when explicitly forced
+/// (`generation.engine_loop = engine`), not under `auto`. Used by vision
+/// routes whose text sibling is `auto`-gated while image requests stay
+/// singleton-only (HIPF-1047).
+pub fn runs_on_engine_explicit(route: crate::ar::GenerationRoute) -> bool {
+    runs_on_engine_explicit_for(hipfire_runtime::config::get().engine_loop, route)
+}
+
+fn runs_on_engine_explicit_for(
+    configured: Option<bool>,
+    route: crate::ar::GenerationRoute,
+) -> bool {
+    configured == Some(true) && ENGINE_ROUTES.contains(&route)
+}
+
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen4Ar,
     crate::ar::GenerationRoute::Qwen4Spec,
@@ -197,22 +212,28 @@ pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), St
 /// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
 pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
     let lane_gated = model.is_some_and(|m| {
+        let has_speculator = m.speculator.is_some();
         let deepseek4_ar = m.deepseek4().is_some_and(|b| {
             deepseek4_auto_ar(
                 b.engine_auto_supported(),
-                m.speculator.is_some(),
+                has_speculator,
                 deepseek4_admits(m),
             )
         });
+        let qwen2_ar = qwen2_auto_ar(
+            hipfire_loader::carrier_for(m.arch_id)
+                .is_some_and(|carrier| carrier.engine_loop_auto()),
+            has_speculator,
+        );
+        let dots_ocr_text_ar = dots_ocr_auto_ar(m.dots_ocr().is_some(), has_speculator);
         auto_runs_engine(
             m.gemma4().is_some(),
             m.maple().is_some(),
             m.qwen4().map(|b| &b.config.profile),
             gpu_arch,
             deepseek4_ar,
-            hipfire_loader::carrier_for(m.arch_id)
-                .is_some_and(|carrier| carrier.engine_loop_auto()),
-            m.dots_ocr().is_some(),
+            qwen2_ar,
+            dots_ocr_text_ar,
         )
     });
     hipfire_runtime::config::set_engine_loop_auto(lane_gated);
@@ -227,6 +248,19 @@ fn deepseek4_auto_ar(supported: bool, has_speculator: bool, admits: Result<(), S
     supported && !has_speculator && admits.is_ok()
 }
 
+/// Whether `auto` runs a Qwen2 load on the engine: only the lane-gated AR
+/// route without a drafter (HIPF-1047).
+fn qwen2_auto_ar(carrier_auto: bool, has_speculator: bool) -> bool {
+    carrier_auto && !has_speculator
+}
+
+/// Whether `auto` runs a dots-ocr load's text route on the engine: only the
+/// lane-gated AR text route without a drafter; image requests still require
+/// explicit `generation.engine_loop = engine` ([`runs_on_engine_explicit`]).
+fn dots_ocr_auto_ar(is_dots_ocr: bool, has_speculator: bool) -> bool {
+    is_dots_ocr && !has_speculator
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
 /// HIPF-522/HIPF-865) and Maple-Preview on gfx1151 (AR; HIPF-1284). The lane
@@ -236,21 +270,22 @@ fn deepseek4_auto_ar(supported: bool, has_speculator: bool, admits: Result<(), S
 /// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
 /// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
 /// family (Qwen4-35B-A3B and LLaMA included) keeps its own loop until its lane
-/// gate passes. Qwen2 (carrier opt-in) and dots-ocr join in HIPF-1047; LLaMA
-/// stays out until its multi-turn overlap gate passes.
+/// gate passes. Qwen2 AR (carrier opt-in, no speculator) and dots-ocr text AR
+/// (no speculator; image requests require explicit `engine`) join in HIPF-1047;
+/// LLaMA stays out until its multi-turn overlap gate passes.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
     gpu_arch: &str,
     deepseek4_ar: bool,
-    qwen2: bool,
-    dots_ocr: bool,
+    qwen2_ar: bool,
+    dots_ocr_text_ar: bool,
 ) -> bool {
     gemma4
         || deepseek4_ar
-        || qwen2
-        || dots_ocr
+        || qwen2_ar
+        || dots_ocr_text_ar
         || (maple && gpu_arch == "gfx1151")
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
@@ -1394,6 +1429,53 @@ mod tests {
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
+    }
+
+    #[test]
+    fn qwen2_and_dots_auto_exclude_speculators_and_other_carriers() {
+        assert!(qwen2_auto_ar(true, false));
+        assert!(
+            !qwen2_auto_ar(true, true),
+            "Qwen2 with speculator stays legacy"
+        );
+        assert!(!qwen2_auto_ar(false, false));
+
+        assert!(dots_ocr_auto_ar(true, false));
+        assert!(
+            !dots_ocr_auto_ar(true, true),
+            "dots-ocr with speculator stays legacy"
+        );
+        assert!(!dots_ocr_auto_ar(false, false));
+
+        // Carrier opt-in only admits plain Qwen2 (arch 7), never LLaMA/Qwen3/Mistral.
+        assert!(hipfire_loader::carrier_for(7).is_some_and(|c| c.engine_loop_auto()));
+        for arch_id in [0u32, 1, 2, 3, 4, 5, 6, 8, 9, 10] {
+            assert!(
+                !hipfire_loader::carrier_for(arch_id).is_some_and(|c| c.engine_loop_auto()),
+                "arch_id {arch_id} must not opt into carrier engine_loop_auto"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_on_engine_explicit_excludes_auto_and_legacy() {
+        use crate::ar::GenerationRoute;
+        assert!(runs_on_engine_explicit_for(
+            Some(true),
+            GenerationRoute::DotsOcr
+        ));
+        assert!(
+            !runs_on_engine_explicit_for(None, GenerationRoute::DotsOcr),
+            "auto must keep dots-ocr image on legacy"
+        );
+        assert!(!runs_on_engine_explicit_for(
+            Some(false),
+            GenerationRoute::DotsOcr
+        ));
+        assert!(!runs_on_engine_explicit_for(
+            Some(true),
+            GenerationRoute::CohereAr
+        ));
     }
 
     #[test]

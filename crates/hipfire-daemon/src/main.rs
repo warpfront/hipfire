@@ -3831,7 +3831,7 @@ fn main() {
                         vision_route,
                         hipfire_loader::VisionRoute::QwenVl | hipfire_loader::VisionRoute::None
                     ) && !(vision_route == hipfire_loader::VisionRoute::DotsOcr
-                        && hipfire_generate::engine::runs_on_engine(
+                        && hipfire_generate::engine::runs_on_engine_explicit(
                             hipfire_generate::ar::GenerationRoute::DotsOcr,
                         ))
                         && m.seq_pos > 0

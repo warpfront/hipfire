@@ -2442,7 +2442,10 @@ pub fn generate_vl_dots_ocr(
     // Engine loop path: delegate directly to the shared vision engine driver
     // (`engine::vision::run_vision`) before doing any legacy image work, so
     // multi-turn prefix hits skip pixel decode and vision encoding completely.
-    if crate::engine::runs_on_engine(route) && crate::common::peek_dots_fault().is_none() {
+    // Image requests stay on legacy under `auto` until multimodal lanes or a
+    // singleton exception is approved (HIPF-1047); explicit `engine` still
+    // selects the shared engine vision driver (HIPF-1606).
+    if crate::engine::runs_on_engine_explicit(route) && crate::common::peek_dots_fault().is_none() {
         let eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
         let sampler = hipfire_runtime::sampler::SamplerConfig {
             temperature: 0.0,
@@ -2467,6 +2470,7 @@ pub fn generate_vl_dots_ocr(
         let protocol = crate::engine::plain::PlainWire {
             eos: &eos,
             include_total_ms: false,
+            cache_turn: false,
         };
         let request = crate::engine::run::Request {
             sampler,
@@ -2656,7 +2660,12 @@ pub fn generate_vl_dots_ocr(
             return;
         }
     };
-    state.reset();
+    // Reset decoder KV and any resident engine live prefix from a prior text
+    // turn under `auto` so a subsequent engine text turn cannot reuse vision KV.
+    let _ = hipfire_runtime::arch_model::ArchModel::reset_session_state(
+        unsafe { &mut *bundle_ptr },
+        gpu,
+    );
     let prefill_res = qwen2::forward_prefill_batch_tokens(
         gpu,
         &weights.text,
@@ -3187,7 +3196,12 @@ pub fn generate_dots_ocr_text(
 
     // Prefill: build the [seq × dim] embedding matrix via per-token
     // embedding lookup dispatch, then run through batched prefill.
-    state.reset();
+    // Reset decoder KV and any resident engine live prefix from a prior text
+    // turn under `auto` so a subsequent engine text turn cannot reuse vision KV.
+    let _ = hipfire_runtime::arch_model::ArchModel::reset_session_state(
+        unsafe { &mut *bundle_ptr },
+        gpu,
+    );
     let t_prefill = Instant::now();
     let mut embeds = vec![0f32; prompt_ids.len() * dim];
     let emb_scratch = match gpu.alloc_tensor(&[dim], rdna_compute::DType::F32) {

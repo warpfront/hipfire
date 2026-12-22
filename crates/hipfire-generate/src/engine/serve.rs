@@ -417,6 +417,7 @@ impl Wire {
                 stream.commit_turn(&spec, tokenizer, streamed, cache);
             }
             Wire::Glimmer { spec, stream } => stream.commit_turn(spec, cache),
+            Wire::Plain { stream, .. } => stream.commit_turn(streamed, cache),
             _ => {}
         }
         if let Wire::Deepseek4 { stream } = self {
@@ -847,7 +848,11 @@ impl Driver {
             Wire::Plain {
                 eos,
                 include_total_ms: route == GenerationRoute::Qwen2Ar,
-                stream: PlainStream::new(),
+                stream: if route == GenerationRoute::Qwen2Ar {
+                    PlainStream::new_cached()
+                } else {
+                    PlainStream::new()
+                },
             }
         } else {
             let min_tokens = hipfire_runtime::stop_sequence::parse_min_tokens_field(

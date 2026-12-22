@@ -144,16 +144,41 @@ pub fn render_minimax_request(
 }
 
 /// Render a Qwen2 request's prompt ids identically to `generate_qwen2` on
-/// single-turn prompts, and through `JinjaChatFrame::render_messages` when a
-/// `messages` history is present.
+/// single-turn prompts, and through `build_cached_history_jinja` when a
+/// `messages` history is present so echoed assistant turns splice verbatim
+/// emitted token ids from `asst_turn_cache` without BPE boundary drift.
 pub fn render_qwen2_prompt(
-    m: &LoadedModel,
+    m: &mut LoadedModel,
     prompt: &str,
     system: Option<&str>,
     history: Option<&[Message]>,
 ) -> Result<Vec<u32>, String> {
-    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
-    let ids = if let Some(template) = m.chat_template.as_ref() {
+    let LoadedModel {
+        tokenizer,
+        chat_template,
+        asst_turn_cache,
+        ..
+    } = m;
+    let tokenizer = tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    render_qwen2_prompt_with(
+        tokenizer,
+        chat_template.as_deref(),
+        asst_turn_cache,
+        prompt,
+        system,
+        history,
+    )
+}
+
+fn render_qwen2_prompt_with(
+    tokenizer: &Tokenizer,
+    chat_template: Option<&str>,
+    asst_turn_cache: &mut AsstTurnCache,
+    prompt: &str,
+    system: Option<&str>,
+    history: Option<&[Message]>,
+) -> Result<Vec<u32>, String> {
+    let ids = if let Some(template) = chat_template {
         let frame = JinjaChatFrame {
             tokenizer,
             template,
@@ -165,12 +190,18 @@ pub fn render_qwen2_prompt(
             reasoning_effort: None,
         };
         let rendered = if let Some(msgs) = history {
-            frame.render_messages(msgs, None, None)
+            hipfire_runtime::prompt_frame::build_cached_history_jinja(&frame, msgs, None, |msg| {
+                let normalized = crate::common::normalize_asst_turn_for_fingerprint(&msg.content);
+                let fp =
+                    hipfire_engine::turn_cache::asst_turn_fingerprint(&normalized, &msg.tool_calls);
+                crate::common::lookup_echoed_asst_turn(asst_turn_cache, fp, &normalized, msg)
+                    .cloned()
+            })
         } else {
-            frame.render()
+            frame.render().map(|text| tokenizer.encode(&text))
         };
         match rendered {
-            Ok(text) => tokenizer.encode(&text),
+            Ok(tokens) => tokens,
             Err(e) => {
                 eprintln!("[daemon] qwen2 jinja render failed ({e}) — falling back to raw encode");
                 tokenizer.encode(prompt)
@@ -187,7 +218,7 @@ pub fn render_qwen2_prompt(
 
 /// Render a batched Qwen2 request (`engine/serve.rs`).
 pub fn render_qwen2_request(
-    m: &LoadedModel,
+    m: &mut LoadedModel,
     req: &hipfire_engine::scheduler::BatchPendingRequest,
 ) -> Result<Vec<u32>, (String, &'static str)> {
     if req.max_tokens == 0 {
@@ -264,9 +295,11 @@ pub fn render_dots_request(
 /// events at decode-relative positions `0, 1, 2, ...`.
 pub struct PlainWire<'a> {
     pub eos: &'a [u32],
-    /// When `true`, omits `cached_tokens` on the `done` envelope only when zero
-    /// is not needed; kept false so `done` carries full engine metrics.
+    /// When `true`, stamps `total_ms` on the `done` envelope.
     pub include_total_ms: bool,
+    /// When `true`, records the committed assistant turn in `asst_turn_cache`
+    /// so subsequent multi-turn prompts splice the verbatim emitted token ids.
+    pub cache_turn: bool,
 }
 
 impl WireProtocol for PlainWire<'_> {
@@ -276,9 +309,14 @@ impl WireProtocol for PlainWire<'_> {
 
     fn open<'a>(&'a self, host: Host<'a>) -> Box<dyn ProtocolEmit + 'a> {
         Box::new(PlainEmit {
-            stream: PlainStream::new(),
+            stream: if self.cache_turn {
+                PlainStream::new_cached()
+            } else {
+                PlainStream::new()
+            },
             eos: self.eos,
             host,
+            streamed: Vec::new(),
         })
     }
 
@@ -305,6 +343,7 @@ impl WireProtocol for MiniMaxWire<'_> {
             stream: PlainStream::new_minimax(self.started_in_think),
             eos: self.eos,
             host,
+            streamed: Vec::new(),
         })
     }
 
@@ -319,6 +358,9 @@ pub struct PlainStream {
     text: TokenTextStream,
     generated: usize,
     think_opener: bool,
+    cache_turn: bool,
+    visible: String,
+    finished: bool,
 }
 
 impl PlainStream {
@@ -326,11 +368,25 @@ impl PlainStream {
         Self::new_minimax(false)
     }
 
+    pub fn new_cached() -> Self {
+        Self {
+            text: TokenTextStream::new(),
+            generated: 0,
+            think_opener: false,
+            cache_turn: true,
+            visible: String::new(),
+            finished: false,
+        }
+    }
+
     pub fn new_minimax(started_in_think: bool) -> Self {
         Self {
             text: TokenTextStream::new(),
             generated: 0,
             think_opener: started_in_think,
+            cache_turn: false,
+            visible: String::new(),
+            finished: false,
         }
     }
 
@@ -368,6 +424,9 @@ impl PlainStream {
         self.generated += 1;
         let frag = self.text.push(host.tokenizer, token);
         if !frag.is_empty() {
+            if self.cache_turn {
+                self.visible.push_str(&frag);
+            }
             emit_dense_token_text(host.out, host.id, &frag);
             let _ = host.out.flush();
         }
@@ -382,10 +441,38 @@ impl PlainStream {
     ) -> Result<(&'static str, Vec<ToolCall>), String> {
         let tail = self.text.flush();
         if !tail.is_empty() {
+            if self.cache_turn {
+                self.visible.push_str(&tail);
+            }
             emit_dense_token_text(out, id, &tail);
             let _ = out.flush();
         }
+        self.finished = true;
         Ok((if length { "length" } else { "stop" }, Vec::new()))
+    }
+
+    /// Store the exact emitted token ids under the normalized visible text
+    /// fingerprint when turn caching is enabled and the stream finished.
+    pub fn commit_turn(&self, streamed: &[u32], cache: &mut AsstTurnCache) {
+        if !self.cache_turn || !self.finished || streamed.is_empty() {
+            return;
+        }
+        let normalized = crate::common::normalize_asst_turn_for_fingerprint(&self.visible);
+        if normalized.trim().is_empty() {
+            return;
+        }
+        let fp = hipfire_engine::turn_cache::asst_turn_fingerprint(&normalized, &[]);
+        cache.insert(
+            fp,
+            hipfire_runtime::prompt_frame::CachedAssistantTurn {
+                reasoning: None,
+                tools: Vec::new(),
+                content: Some(hipfire_runtime::prompt_frame::CachedAssistantBody {
+                    token_ids: streamed.to_vec(),
+                    text: String::new(),
+                }),
+            },
+        );
     }
 }
 
@@ -393,6 +480,7 @@ struct PlainEmit<'a> {
     eos: &'a [u32],
     host: Host<'a>,
     stream: PlainStream,
+    streamed: Vec<u32>,
 }
 
 impl Emit for PlainEmit<'_> {
@@ -401,7 +489,11 @@ impl Emit for PlainEmit<'_> {
     }
 
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String> {
-        self.stream.emit(self.eos, &mut self.host, token)
+        let out = self.stream.emit(self.eos, &mut self.host, token)?;
+        if out.0 != Verdict::Eos {
+            self.streamed.push(token);
+        }
+        Ok(out)
     }
 
     fn history(&self) -> &[u32] {
@@ -425,9 +517,12 @@ impl ProtocolEmit for PlainEmit<'_> {
     fn clear_history(&mut self) {
         *self.host.seq_pos = 0;
         self.host.conversation.clear();
+        self.streamed.clear();
     }
 
-    fn commit_turn(&mut self, _cache: &mut AsstTurnCache) {}
+    fn commit_turn(&mut self, cache: &mut AsstTurnCache) {
+        self.stream.commit_turn(&self.streamed, cache);
+    }
 }
 
 /// LLaMA wire protocol: identical to [`ChatMl`] (`EosFilter` +
@@ -614,6 +709,7 @@ pub fn try_run_qwen2_engine(
     let protocol = PlainWire {
         eos: &eos,
         include_total_ms: true,
+        cache_turn: true,
     };
     let request = super::run::Request {
         sampler,
@@ -711,6 +807,7 @@ pub fn try_run_dots_text_engine(
     let protocol = PlainWire {
         eos: &eos,
         include_total_ms: false,
+        cache_turn: false,
     };
     let request = super::run::Request {
         sampler,
@@ -1089,6 +1186,7 @@ mod tests {
         PlainWire {
             eos: &[15],
             include_total_ms: true,
+            cache_turn: true,
         }
         .stamp_done(&mut qwen_done, &metrics);
         assert_eq!(qwen_done["total_ms"], serde_json::json!(58.0));
@@ -1097,8 +1195,168 @@ mod tests {
         PlainWire {
             eos: &[15],
             include_total_ms: false,
+            cache_turn: false,
         }
         .stamp_done(&mut dots_done, &metrics);
         assert!(dots_done.get("total_ms").is_none());
+    }
+
+    #[test]
+    fn qwen2_plain_wire_caches_and_splices_emitted_tokens_across_bpe_boundary() {
+        // Build a tokenizer with ChatML structural tokens, atomic reserved
+        // sentinels for splice, and an alternative split ("LR" + "U" vs "LRU")
+        // so plain re-tokenization diverges from the emitted tokens.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 1, "content": "<|im_start|>", "special": true},
+                {"id": 2, "content": "<|im_end|>", "special": true},
+                {"id": 3, "content": "<|reserved_0|>", "special": true},
+                {"id": 4, "content": "<|reserved_1|>", "special": true},
+                {"id": 5, "content": "<|reserved_2|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|im_start|>": 1,
+                    "<|im_end|>": 2,
+                    "<|reserved_0|>": 3,
+                    "<|reserved_1|>": 4,
+                    "<|reserved_2|>": 5,
+                    "u": 6, "s": 7, "e": 8, "r": 9, "a": 10, "i": 11, "t": 12, "n": 13,
+                    "\n": 14, "L": 15, "R": 16, "U": 17, "LR": 18, "LRU": 19,
+                    "q": 20, "f": 21, " ": 22
+                },
+                "merges": ["L R", "LR U"]
+            }
+        });
+        let tok = Tokenizer::from_hf_json(&tok_json.to_string()).expect("tokenizer");
+        let template = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}<|im_start|>assistant\n";
+
+        // Turn 0 emits [L, R, U, " ", " "] (ids 15, 16, 17, 22, 22 -> "LRU  ") plus EOS 2.
+        // Plain re-tokenization merges L+R+U into 19 ("LRU"), diverging from [15, 16, 17].
+        let mut cache = AsstTurnCache::new_from_env();
+        let mut out = std::io::stdout();
+        let mut conv = Vec::new();
+        let mut seq_pos = 0usize;
+        let prompt0 = [1u32, 6, 14, 20, 2, 14, 1, 10, 14];
+        let wire = PlainWire {
+            eos: &[2],
+            include_total_ms: true,
+            cache_turn: true,
+        };
+        {
+            let mut emit = wire.open(Host {
+                id: "qwen2-cache-test",
+                out: &mut out,
+                conversation: &mut conv,
+                seq_pos: &mut seq_pos,
+                tokenizer: &tok,
+                prompt: &prompt0,
+                t0: std::time::Instant::now(),
+            });
+            emit.commit_prompt();
+            for tok_id in [15u32, 16, 17, 22, 22] {
+                let (v, _) = emit.emit(tok_id).unwrap();
+                assert_eq!(v, Verdict::Continue);
+            }
+            // Before finish(), commit_turn must not store partial output.
+            emit.commit_turn(&mut cache);
+            assert!(cache.is_empty());
+
+            let (v_eos, _) = emit.emit(2).unwrap();
+            assert_eq!(v_eos, Verdict::Eos);
+            let (reason, _) = emit.finish(false).unwrap();
+            assert_eq!(reason, "stop");
+            emit.commit_turn(&mut cache);
+        }
+        assert!(!cache.is_empty());
+
+        // Turn 1 echoes "LRU  " as assistant content. Splicing must replay
+        // verbatim [15, 16, 17, 22, 22] instead of merged [19, 22, 22].
+        let msgs = vec![
+            Message {
+                role: Role::User,
+                content: "q".into(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::Assistant,
+                content: "LRU  ".into(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::User,
+                content: "f".into(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+        ];
+        let spliced =
+            render_qwen2_prompt_with(&tok, Some(template), &mut cache, "f", None, Some(&msgs))
+                .unwrap();
+        let mut empty_cache = AsstTurnCache::new_from_env();
+        let plain = render_qwen2_prompt_with(
+            &tok,
+            Some(template),
+            &mut empty_cache,
+            "f",
+            None,
+            Some(&msgs),
+        )
+        .unwrap();
+        assert_ne!(
+            spliced, plain,
+            "plain render merges LRU while splice replays emitted ids"
+        );
+        assert!(
+            spliced.windows(5).any(|w| w == [15, 16, 17, 22, 22]),
+            "spliced prompt must preserve emitted [15, 16, 17, 22, 22]: {spliced:?}"
+        );
+        assert!(
+            plain.contains(&19),
+            "plain render must merge LRU into token 19: {plain:?}"
+        );
+
+        // Non-cached PlainWire (dots-ocr) must never populate asst_turn_cache.
+        let mut dots_cache = AsstTurnCache::new_from_env();
+        let dots_wire = PlainWire {
+            eos: &[2],
+            include_total_ms: false,
+            cache_turn: false,
+        };
+        let mut dots_conv = Vec::new();
+        let mut dots_pos = 0usize;
+        {
+            let mut emit = dots_wire.open(Host {
+                id: "dots-no-cache",
+                out: &mut out,
+                conversation: &mut dots_conv,
+                seq_pos: &mut dots_pos,
+                tokenizer: &tok,
+                prompt: &prompt0,
+                t0: std::time::Instant::now(),
+            });
+            emit.commit_prompt();
+            let _ = emit.emit(15).unwrap();
+            let _ = emit.finish(true).unwrap();
+            emit.commit_turn(&mut dots_cache);
+        }
+        assert!(dots_cache.is_empty());
     }
 }
