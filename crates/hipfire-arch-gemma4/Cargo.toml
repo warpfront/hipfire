@@ -62,3 +62,8 @@ required-features = ["lab"]
 [[example]]
 name = "lane_parity_gemma4"
 required-features = ["lab"]
+
+# Mixed prefill + lanes tick time and tail-strategy micro-bench (HIPF-1611).
+[[example]]
+name = "bench_mixed_prefill_gemma4"
+required-features = ["lab"]
