@@ -856,16 +856,18 @@ fn slot_route<'a>(
         return Err(refuse("the fwht slot writer stores V at Q8_0 only"));
     }
     // The fwht tiles hold 128-dim halves (fwht3: one 256-point rotation);
-    // the launcher asserts this envelope, so refuse it here as an error.
-    let fwht_hd_ok = match tier {
+    // the fp8 writer and reader kernels pin a fixed 32 lanes x 8 dims per
+    // head whatever head_dim says, so fp8 admits head_dim 256 only — the
+    // same envelope the KV pool refuses anything else at allocation. The
+    // launchers assert these envelopes, so refuse them here as errors.
+    let hd_ok = match tier {
         SlotTier::Fwht3 => io.head_dim == 256,
         SlotTier::Fwht2 | SlotTier::Fwht4 => matches!(io.head_dim, 128 | 256),
+        SlotTier::Fp8 => io.head_dim == 256,
         _ => true,
     };
-    if !fwht_hd_ok {
-        return Err(refuse(
-            "this fwht tier has no slot kernel for this head_dim",
-        ));
+    if !hd_ok {
+        return Err(refuse("this KV tier has no slot kernel for this head_dim"));
     }
     if io.max_ctx_len == 0 || io.max_ctx_len > io.physical_cap {
         return Err(refuse(
@@ -3223,6 +3225,15 @@ mod tests {
         assert_eq!(
             slot_route(&fwht4, &hd(256)).map(|r| r.0).ok(),
             Some(SlotTier::Fwht4)
+        );
+        // fp8 pins 32 lanes x 8 dims per head: head_dim 256 only, matching
+        // the KV pool's allocation gate.
+        let fp8 = plan(KvWriteFp8E4m3Batched, AttnFp8E4m3KvBatchedMasked, 8);
+        assert!(refusal(&fp8, &hd(128)).contains("head_dim"));
+        assert!(refusal(&fp8, &hd(512)).contains("head_dim"));
+        assert_eq!(
+            slot_route(&fp8, &hd(256)).map(|r| r.0).ok(),
+            Some(SlotTier::Fp8)
         );
         let tree = AttnParams {
             tree_bias: Some(&x),

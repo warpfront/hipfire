@@ -2706,11 +2706,16 @@ impl Gpu {
     /// several independent sequences into disjoint KV slabs. Both `None` =
     /// byte-identical to the plain variant.
     ///
-    /// untested-hw: gfx1201-only path, implemented from the q8 slots template;
-    /// no gfx1201 host was available.
-    /// Descriptor write evidence: `test_bf16_slots_parity` check 4d on
-    /// gfx1201 compares slot-base bytes and preserves slot-0 poison.
-    /// This is a kernel-level check, not full-serve parity.
+    /// gfx1201-only path. Descriptor write evidence: `test_bf16_slots_parity`
+    /// checks 4a-4d on gfx1201 (R9700, PR #1334) compare slot-base bytes
+    /// bit-exactly and preserve slot-0 poison. This is a kernel-level check,
+    /// not full-serve parity.
+    ///
+    /// head_dim 256 only: the kernel reads and writes a fixed 32 lanes x 8
+    /// dims per head whatever `head_dim` says, so any other head_dim overruns
+    /// the head (hd128) or silently writes half the codes (hd512). Refused
+    /// below before any launch; the KV pool already refuses this geometry at
+    /// allocation.
     #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_fp8_e4m3_batched_slots(
         &mut self,
@@ -2723,6 +2728,15 @@ impl Gpu {
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "kv_cache_write_fp8_e4m3_batched_slots: the fp8 KV kernels pin \
+                     32 lanes x 8 dims per head, so head_dim must be 256 (got {head_dim})"
+                ),
+            ));
+        }
         assert_eq!(
             slot_descs.is_some(),
             row_slot.is_some(),
@@ -11783,8 +11797,13 @@ impl Gpu {
     /// those twins have no descriptor parameters, so a descriptor launch must
     /// always run the scalar tile.
     ///
-    /// untested-hw: gfx1201-only path, implemented from the q8 slots template;
-    /// no gfx1201 host was available.
+    /// gfx1201-only path; validated on gfx1201 (R9700, PR #1334) by
+    /// `test_bf16_slots_parity` checks 4a-4d and `attend_slots_oracle` at
+    /// head_dim 256.
+    ///
+    /// head_dim 256 only: the reader decodes the fixed 32 lanes x 8 dims per
+    /// head the writer pins, so any other head_dim reads codes no kernel
+    /// wrote. Refused below before any launch.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_flash_fp8_e4m3_batched_masked_slots(
         &mut self,
@@ -11807,6 +11826,16 @@ impl Gpu {
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_flash_fp8_e4m3_batched_masked_slots: the fp8 KV \
+                     kernels pin 32 lanes x 8 dims per head, so head_dim must be 256 \
+                     (got {head_dim})"
+                ),
+            ));
+        }
         self.bind_thread()?;
         self.launch_asym_flash_batched(
             "attention_flash_fp8_e4m3_tile_batched",

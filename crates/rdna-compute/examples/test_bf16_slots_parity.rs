@@ -28,7 +28,9 @@
 //      (`kv_cache_write_fp8_e4m3_batched_slots`,
 //      `attention_flash_fp8_e4m3_batched_masked_slots`) must return an Err:
 //      the kernel TU carries a `#error requires --offload-arch=gfx1201`
-//      guard, so the JIT compile refuses before any launch.
+//      guard, so the JIT compile refuses before any launch. On gfx1201 the
+//      same entry points must refuse any head_dim but 256 (the kernels pin
+//      a fixed 32 lanes x 8 dims per head), proven there before the launch.
 //   4. fp8 slots parity (exact gfx1201 only, replaces check 3 there) — the
 //      same descriptor contract as 1a-1c and 2 for the fp8 tier: zero-base,
 //      non-zero-base over a NaN-poisoned slot 0, two-slot mix, and write
@@ -774,11 +776,53 @@ fn main() {
     // ── Check 3: fp8 fail-closed off gfx1201 ─────────────────────────────
     // The fp8 kernel TU carries `#error "… requires --offload-arch=gfx1201"`,
     // so off gfx1201 the JIT compile must refuse before any launch. On a
-    // gfx1201 host the refusal cannot be proven; check 4 runs the fp8 slots
-    // write/attend parity there instead.
+    // gfx1201 host the arch refusal cannot be proven; check 4 runs the fp8
+    // slots write/attend parity there instead, and the head_dim gate is
+    // proven there: the kernels pin a fixed 32 lanes x 8 dims per head, so
+    // any head_dim but 256 must be refused before the launch.
     if gpu.arch == "gfx1201" {
         eprintln!("check 3 fp8 fail-closed: skipped on gfx1201 (admission host)");
         fp8_slots_parity(&mut gpu, &q, &pos, &mut rng);
+        // head_dim gate on the admission host. The buffers are the hd256
+        // ones; the refusal fires before any buffer is read, so the
+        // mismatched head_dim argument is what proves the gate.
+        for hd in [128usize, 512] {
+            let err = gpu
+                .kv_cache_write_fp8_e4m3_batched_slots(
+                    &q, &q, &pos, N_KV_HEADS, hd, BATCH, None, None,
+                )
+                .err()
+                .expect("check 3: fp8 slots write must refuse head_dim != 256 on gfx1201");
+            eprintln!("check 3 fp8 slots write refused hd={hd}: {err}");
+            let fp8_out = out_dev(&mut gpu);
+            let fp8_partials = out_dev(&mut gpu);
+            let err = gpu
+                .attention_flash_fp8_e4m3_batched_masked_slots(
+                    &q,
+                    &q,
+                    &q,
+                    &fp8_out,
+                    &pos,
+                    N_HEADS,
+                    N_KV_HEADS,
+                    hd,
+                    SLAB_TOKENS,
+                    MAX_CTX,
+                    BATCH,
+                    &fp8_partials,
+                    None,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                )
+                .err()
+                .expect("check 3: fp8 slots attend must refuse head_dim != 256 on gfx1201");
+            eprintln!("check 3 fp8 slots attend refused hd={hd}: {err}");
+            gpu.free_tensor(fp8_out).expect("free fp8 out");
+            gpu.free_tensor(fp8_partials).expect("free fp8 partials");
+        }
     } else {
         let fp8_cache = upload_raw(&gpu, &vec![0u8; SLAB_TOKENS * row_bytes()]);
         let err = gpu

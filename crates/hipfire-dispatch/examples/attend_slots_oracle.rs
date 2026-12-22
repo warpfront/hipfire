@@ -4,7 +4,8 @@
 
 //! HIPF-941 gate: lane row addressing of `Step::Attend` (`AttnParams::slots`)
 //! and of `Step::SandwichAttention` (`KvRoute::Slots`) on every KV tier with
-//! slot kernels: q8, bf16, fwht2/3/4 (fp8 runs on gfx1201 only).
+//! slot kernels: q8, bf16, fwht2/3/4 (fp8 runs on gfx1201 only, head_dim 256
+//! only — its writer/reader kernels pin a fixed 32 lanes x 8 dims per head).
 //!
 //! A case puts `L` lanes in one slot arena (slot `s` at `s * (CAP + GAP)`
 //! positions of the K and V arenas; the GAP positions hold 0xFF, a NaN in
@@ -87,6 +88,10 @@ impl Tier {
         match self {
             Tier::Fwht3 => hd == 256,
             Tier::Fwht2 | Tier::Fwht4 => hd == 128 || hd == 256,
+            // The fp8 writer/reader kernels pin a fixed 32 lanes x 8 dims
+            // per head whatever head_dim says: head_dim 256 only, the same
+            // envelope the KV pool refuses anything else at allocation.
+            Tier::Fp8 => hd == 256,
             _ => true,
         }
     }
@@ -1205,6 +1210,12 @@ fn main() {
         );
         for tier in Tier::ALL {
             if !tier.admits(s.hd) {
+                if tier == Tier::Fp8 {
+                    println!(
+                        "  SKIP {} Fp8: geometry-blocked (fp8 KV kernels pin head_dim 256)",
+                        s.name
+                    );
+                }
                 continue;
             }
             if tier == Tier::Fp8 && gpu.arch != "gfx1201" {
