@@ -784,7 +784,7 @@ Runtime dispatch uses HFQ `arch_id` ([`architecture-ids.md`](architecture-ids.md
 | Cohere2-MoE | 12 | `hipfire-arch-cohere2moe` | `north-mini-code` |
 | Gemma4 text (dense) | 13 | `hipfire-arch-gemma4` | *(no registry tag yet)* |
 | Gemma4 unified-assistant (EAGLE drafter) | 22 | `hipfire-arch-gemma4` `drafter` | *(no registry tag; drafter gated off)* |
-| Muse Glimmer (dense text) | 14 | `hipfire-arch-muse-glimmer` | `muse-glimmer`, `muse-glimmer:fast` (draft: arch 23) |
+| Muse Glimmer (dense text, 1.0 & 1.5) | 14 | `hipfire-arch-muse-glimmer` | `muse-glimmer`, `muse-glimmer:fast` (draft: arch 23 for 1.0, arch 20 DFlash-2 for 1.5) |
 | Maple-Preview (ternary MoE) | 15 | `hipfire-arch-maple` | `maple-preview` |
 | Qwen3.8-Flash-Next / Qwen4 | 16 | `hipfire-arch-qwen4` | `qwen3.8:flash-next*`, `qwen4:35b-a3b*` |
 | Inkling-2-Mini (looped MoE) | 24 | `hipfire-arch-inkling2` | `inkling2:mini`, `inkling2:mini-mq4-xts` |

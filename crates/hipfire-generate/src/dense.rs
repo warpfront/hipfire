@@ -3222,12 +3222,15 @@ mod gemma4_spec_declines_tests {
 
 /// Harmony channel state for Muse Glimmer (arch 14).
 /// Model generates ` to=<recipient><|message|>...<|eom|>` per channel.
-/// `<|eom|>` ending a `self` (reasoning) channel -> keep decoding into answer;
-/// ending a `user` (final) channel -> stop. `<|eot|>` / eos always stop.
+/// `<|eom|>` ending a `self` (reasoning), `commentary` (user-visible update
+/// before or between tool calls, 1.5), or tool channel -> keep decoding into
+/// the next channel; ending a `user` (final) channel -> stop. `<|eot|>` / eos
+/// always stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlimmerChannel {
     AwaitingHeader,
     Reasoning,
+    Commentary,
     Answer,
     Tool,
 }
@@ -3237,6 +3240,23 @@ pub enum GlimmerEmit {
     Reasoning(String),
     Token(String),
     Tool(String),
+}
+
+/// Map an explicit `reasoning_effort` onto the Muse Glimmer 1.5 template's
+/// `reasoning_effort` context variable (`low | medium | high | xhigh`), or
+/// `None` when unset so the 1.5 template applies its own `xhigh` (512) default.
+pub fn glimmer_reasoning_effort(reasoning_effort: Option<&str>) -> Option<&'static str> {
+    match reasoning_effort {
+        Some(s) if s.eq_ignore_ascii_case("low") => Some("low"),
+        Some(s) if s.eq_ignore_ascii_case("medium") || s.eq_ignore_ascii_case("med") => {
+            Some("medium")
+        }
+        Some(s) if s.eq_ignore_ascii_case("high") => Some("high"),
+        Some(s) if s.eq_ignore_ascii_case("xhigh") || s.eq_ignore_ascii_case("max") => {
+            Some("xhigh")
+        }
+        _ => None,
+    }
 }
 
 /// Map the request's think budget onto Muse Glimmer's `Reasoning strength:` control.
@@ -3322,6 +3342,8 @@ impl GlimmerHarmonyRouter {
                         // prefix cache could never store a thinking-off turn.
                         let new_state = if recipient == "self" {
                             GlimmerChannel::Reasoning
+                        } else if recipient == "commentary" {
+                            GlimmerChannel::Commentary
                         } else if recipient == "user" {
                             GlimmerChannel::Answer
                         } else {
@@ -3338,7 +3360,10 @@ impl GlimmerHarmonyRouter {
                         break;
                     }
                 }
-                GlimmerChannel::Reasoning | GlimmerChannel::Answer | GlimmerChannel::Tool => {
+                GlimmerChannel::Reasoning
+                | GlimmerChannel::Commentary
+                | GlimmerChannel::Answer
+                | GlimmerChannel::Tool => {
                     let eom = self.pending.find("<|eom|>");
                     let eot = self.pending.find("<|eot|>");
                     let eos = self.pending.find("<|end_of_text|>");
@@ -3370,10 +3395,12 @@ impl GlimmerHarmonyRouter {
                         }
                         self.pending.drain(..marker.len());
                         if marker == "<|eom|>" {
-                            if self.state == GlimmerChannel::Reasoning {
-                                self.state = GlimmerChannel::AwaitingHeader;
-                                continue;
-                            } else if self.state == GlimmerChannel::Tool {
+                            if matches!(
+                                self.state,
+                                GlimmerChannel::Reasoning
+                                    | GlimmerChannel::Commentary
+                                    | GlimmerChannel::Tool
+                            ) {
                                 self.state = GlimmerChannel::AwaitingHeader;
                                 continue;
                             } else if self.just_forced {
@@ -3632,6 +3659,15 @@ impl GlimmerChannelRecorder {
                         return;
                     }
                     GlimmerRecordedRecipient::Self_
+                } else if recipient_str == "commentary" {
+                    // Muse Glimmer 1.5 intermediate visible update before or between
+                    // tool calls. `CachedAssistantTurn` keeps tools and content
+                    // mutually exclusive, so refuse verbatim splice cleanly rather
+                    // than misrecording `commentary` as a tool call; multi-turn
+                    // history then falls back to plain Jinja render.
+                    self.state =
+                        GlimmerRecorderState::Refused(GlimmerRecordRefusal::NonCanonicalBodyOrder);
+                    return;
                 } else if recipient_str == "user" {
                     if self.content.is_some() || !self.tools.is_empty() {
                         self.state = GlimmerRecorderState::Refused(
@@ -4271,7 +4307,7 @@ pub fn glimmer_prompt_ids(
                 reasoning_effort,
                 max_think_tokens,
             )),
-            reasoning_effort: None,
+            reasoning_effort: glimmer_reasoning_effort(reasoning_effort),
         };
         if tools.is_some() || messages_history.is_some() {
             let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
@@ -4450,11 +4486,17 @@ pub fn generate_muse_glimmer(
         emit_error_with_id(stdout, id, "tokenizer not loaded");
         return;
     }
+    let has_dflash2 = m.speculator.as_ref().is_some_and(|s| s.name() == "dflash2");
     let Some((bos_tok, cfg_eos_tok, bundle_eos_tok, spec_mode)) = m.muse_glimmer().map(|b| {
         let batched_logits =
             glimmer::forward::glimmer_batched_logits_available(&b.config, &b.weights);
-        let mode =
-            glimmer_spec_admission(b.drafter.is_some(), max_tokens, temp, min_p, batched_logits);
+        let mode = glimmer_spec_admission(
+            b.drafter.is_some() || has_dflash2,
+            max_tokens,
+            temp,
+            min_p,
+            batched_logits,
+        );
         (b.config.bos_token, b.config.eos_token, b.eos_tok, mode)
     }) else {
         emit_error_with_id(
@@ -4519,23 +4561,28 @@ pub fn generate_muse_glimmer(
 
     // G12: the engine loop serves the turn when the flag is set and the load
     // admits it: the AR route, or with the drafter the speculative one (the
-    // admission below picks the same mode). A decline (nothing emitted after
+    // admission below picks the same mode). DFlash-2 (`arch_id` 20, Muse
+    // Glimmer 1.5) always runs through the shared engine spec loop regardless
+    // of `generation.engine_loop` because the legacy inline loop below only
+    // drives the arch-23 bundle drafter. A decline (nothing emitted after
     // `gen_start`) keeps the loop below.
     let engine_route = if spec_mode == GlimmerSpecMode::Off {
         crate::ar::GenerationRoute::GlimmerAr
     } else {
         crate::ar::GenerationRoute::GlimmerSpec
     };
+    let use_engine = crate::engine::runs_on_engine(engine_route)
+        || (has_dflash2 && spec_mode != GlimmerSpecMode::Off);
     // The engine reserves a trailer row that the legacy loop does not need: a
     // request that may reach the last context row keeps the legacy loop.
     let last_row = prompt_ids.len().saturating_add(max_tokens) >= m.max_seq;
-    if last_row && crate::engine::runs_on_engine(engine_route) {
+    if last_row && use_engine {
         crate::engine::fell_back(
             id,
             crate::engine::Fallback::EngineToLegacy,
             "the request may reach the last context row",
         );
-    } else if crate::engine::runs_on_engine(engine_route) {
+    } else if use_engine {
         let protocol = crate::engine::glimmer::GlimmerWire {
             stop_set: stop_set.clone(),
             max_think_tokens,
@@ -4555,10 +4602,11 @@ pub fn generate_muse_glimmer(
                 rng_seed: request_seed as u64,
                 ..Default::default()
             },
-            stamp: if greedy {
-                crate::engine::glimmer_spec::stamp_greedy
-            } else {
-                crate::engine::glimmer_spec::stamp_chain_sampled
+            stamp: match (has_dflash2, greedy) {
+                (true, true) => crate::engine::glimmer_spec::stamp_dflash2_greedy,
+                (true, false) => crate::engine::glimmer_spec::stamp_dflash2_sampled,
+                (false, true) => crate::engine::glimmer_spec::stamp_greedy,
+                (false, false) => crate::engine::glimmer_spec::stamp_chain_sampled,
             },
         });
         let request = crate::engine::run::Request {
@@ -10763,5 +10811,66 @@ mod maple_token_text_tests {
             stream(true, 2, &[b"\xC3", b"\xA9", b"x"]),
             "\u{E9}</think>x"
         );
+    }
+}
+
+#[cfg(test)]
+mod glimmer_1_5_protocol_tests {
+    use super::{
+        glimmer_reasoning_effort, GlimmerChannel, GlimmerChannelRecorder, GlimmerEmit,
+        GlimmerHarmonyRouter, GlimmerRecordRefusal, GlimmerRecorderState, GLIMMER_EOM_ID,
+        GLIMMER_MESSAGE_ID, GLIMMER_START_ID,
+    };
+
+    #[test]
+    fn glimmer_reasoning_effort_maps_explicit_rungs_and_leaves_default_to_template() {
+        assert_eq!(glimmer_reasoning_effort(None), None);
+        assert_eq!(glimmer_reasoning_effort(Some("low")), Some("low"));
+        assert_eq!(glimmer_reasoning_effort(Some("MEDIUM")), Some("medium"));
+        assert_eq!(glimmer_reasoning_effort(Some("med")), Some("medium"));
+        assert_eq!(glimmer_reasoning_effort(Some("high")), Some("high"));
+        assert_eq!(glimmer_reasoning_effort(Some("xhigh")), Some("xhigh"));
+        assert_eq!(glimmer_reasoning_effort(Some("max")), Some("xhigh"));
+        assert_eq!(glimmer_reasoning_effort(Some("unknown")), None);
+    }
+
+    #[test]
+    fn commentary_channel_emits_visible_tokens_and_continues_on_eom() {
+        let mut r = GlimmerHarmonyRouter::new(0);
+        let (ev1, stop1) = r.push(" to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Checking files.<|eom|>");
+        assert!(!stop1, "eom on commentary must not stop the turn");
+        assert_eq!(r.state, GlimmerChannel::AwaitingHeader);
+        assert_eq!(
+            ev1,
+            vec![
+                GlimmerEmit::Reasoning("plan".into()),
+                GlimmerEmit::Token("Checking files.".into()),
+            ]
+        );
+        let (ev2, stop2) = r.push("<|start|>assistant to=read_file<|message|><atem:function_calls></atem:function_calls><|eot|>");
+        assert!(stop2, "eot ends the turn");
+        assert_eq!(
+            ev2,
+            vec![GlimmerEmit::Tool(
+                "<atem:function_calls></atem:function_calls>".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn commentary_channel_refuses_verbatim_splice_instead_of_recording_a_tool() {
+        let mut rec = GlimmerChannelRecorder::new();
+        rec.push(10, " to=self");
+        rec.push(GLIMMER_MESSAGE_ID, "<|message|>");
+        rec.push(11, "think");
+        rec.push(GLIMMER_EOM_ID, "<|eom|>");
+        rec.push(GLIMMER_START_ID, "<|start|>");
+        rec.push(12, "assistant to=commentary");
+        rec.push(GLIMMER_MESSAGE_ID, "<|message|>");
+        assert_eq!(
+            rec.state,
+            GlimmerRecorderState::Refused(GlimmerRecordRefusal::NonCanonicalBodyOrder)
+        );
+        assert!(rec.tools.is_empty());
     }
 }

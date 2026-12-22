@@ -47,6 +47,10 @@ pub struct MuseGlimmerBundle {
     pub(crate) turn_start: Vec<u32>,
     /// Where the running engine prompt began (its prefill chunk grid).
     pub(crate) prompt_start: usize,
+    /// Extract layers configured by an external DFlash-2 speculator (`arch_id` 20).
+    pub(crate) dflash_extract_layers: Vec<usize>,
+    /// Optional sliding feature window configured by an external DFlash-2 speculator.
+    pub(crate) dflash_feature_window: Option<usize>,
 }
 
 impl MuseGlimmerBundle {
@@ -71,6 +75,8 @@ impl MuseGlimmerBundle {
             live_tokens: Vec::new(),
             turn_start: Vec::new(),
             prompt_start: 0,
+            dflash_extract_layers: Vec::new(),
+            dflash_feature_window: None,
         }
     }
 
@@ -252,6 +258,9 @@ impl ArchModel for MuseGlimmerBundle {
     }
     fn session_cache_attached(&self) -> bool {
         true
+    }
+    fn spec_session_reuse(&self) -> bool {
+        self.drafter.is_none()
     }
     fn session_plan_capped(
         &self,

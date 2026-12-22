@@ -16,13 +16,16 @@
 use crate::bundle::MuseGlimmerBundle;
 use crate::config::GlimmerConfig;
 use crate::forward::{
-    decode_step_device, glimmer_batched_logits_available, glimmer_prefill_chunk_size, prefill_chunk,
+    decode_step_device, decode_step_with_capture, embed_raw, glimmer_batched_logits_available,
+    glimmer_lm_head_logits_device, glimmer_prefill_chunk_size, prefill_chunk, prefill_with_capture,
+    rollback_to, verify_block_with_capture,
 };
+use crate::glimmer::GLIMMER_MAX_SPEC_BLOCK;
 use crate::lanes::GlimmerLanes;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
-use hipfire_runtime::llama::KvCache;
+use hipfire_runtime::llama::{argmax, KvCache};
 use hipfire_runtime::mesh_family::{
     dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
     MeshLanes,
@@ -33,9 +36,10 @@ use hipfire_runtime::multi_gpu::executor::{
     Result,
 };
 use hipfire_runtime::multi_gpu::Gpus;
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget, Speculator};
+use hipfire_runtime::session_cache::SessionRoute;
+use hipfire_runtime::spec::{RowPick, SpecAdvance, SpecScratch, SpecTarget, Speculator};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 /// The engine state manifest: one Q8 KV per layer.
 pub(crate) fn state_manifest(cfg: &GlimmerConfig) -> Vec<StateEntry> {
@@ -223,7 +227,7 @@ impl MuseGlimmerBundle {
     /// Stage `n` engine lanes of the resident context. AR rows only: a DFlash
     /// load keeps its legacy loop.
     pub fn stage_engine_lanes(&mut self, gpu: &mut Gpu, n: usize, sampled: bool) -> Result<()> {
-        if self.drafter.is_some() {
+        if self.drafter.is_some() || !self.dflash_extract_layers.is_empty() {
             return Err("a Glimmer DFlash load stages no engine lanes".into());
         }
         if self.lanes.is_some() {
@@ -511,14 +515,70 @@ impl MeshLanes for MuseGlimmerBundle {
     }
 }
 
-const NO_GENERIC: &str = "the Glimmer target serves its own DFlash drafter only";
+/// Speculative verify scratch for [`MuseGlimmerBundle`]. Glimmer is pure
+/// attention (no recurrent state to snapshot), so rollback only rewinds the
+/// KV cursor to the armed verify ticket `(position, rows)`.
+#[derive(Debug)]
+struct GlimmerSpecScratch {
+    block_size: usize,
+    ticket: Option<(usize, usize)>,
+}
 
-/// The target of the engine's Glimmer DFlash speculator, which reaches the
-/// bundle through [`SpecTarget::as_any_mut`] and runs its own window; the
-/// generic verify primitives are not offered.
+impl SpecScratch for GlimmerSpecScratch {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn free(self: Box<Self>, _gpu: &mut Gpu) {}
+
+    fn clear(&mut self) {
+        self.ticket = None;
+    }
+}
+
+fn glimmer_spec_scratch<'a>(
+    scratch: &'a mut dyn SpecScratch,
+    who: &str,
+) -> Result<&'a mut GlimmerSpecScratch> {
+    scratch
+        .as_any_mut()
+        .downcast_mut::<GlimmerSpecScratch>()
+        .ok_or_else(|| format!("glimmer {who}: scratch is not a GlimmerSpecScratch"))
+}
+
+fn trim_host_feature_rows(buf: &mut Vec<f32>, row_elems: usize, window: usize) {
+    if row_elems == 0 || window == 0 {
+        return;
+    }
+    let rows = buf.len() / row_elems;
+    if rows > window {
+        let drop_elems = (rows - window) * row_elems;
+        buf.drain(..drop_elems);
+    }
+}
+
+/// The target of both Muse Glimmer's arch-23 DFlash speculator (via
+/// [`SpecTarget::as_any_mut`]) and the shared target-generic DFlash-2
+/// speculator (`arch_id` 20, `hipfire_runtime::dflash2_spec`).
 impl SpecTarget for MuseGlimmerBundle {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn session_begin(
+        &mut self,
+        _gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+        _route: SessionRoute,
+    ) -> Result<bool> {
+        if reused > 0 && self.live_prefix_len(prompt, reused) != reused {
+            return Err(format!(
+                "glimmer: cannot reuse {reused} rows of the live conversation"
+            ));
+        }
+        self.begin_turn(reused)?;
+        Ok(true)
     }
 
     fn reset_recurrent(&mut self, _gpu: &mut Gpu) -> Result<()> {
@@ -529,43 +589,319 @@ impl SpecTarget for MuseGlimmerBundle {
     fn new_spec_scratch(
         &mut self,
         _gpu: &mut Gpu,
-        _block_size: usize,
+        block_size: usize,
     ) -> Result<Box<dyn SpecScratch>> {
-        Err(NO_GENERIC.into())
+        let block_size = block_size.max(2);
+        if block_size > GLIMMER_MAX_SPEC_BLOCK {
+            return Err(format!(
+                "glimmer: speculation block {block_size} exceeds GLIMMER_MAX_SPEC_BLOCK {GLIMMER_MAX_SPEC_BLOCK}"
+            ));
+        }
+        Ok(Box::new(GlimmerSpecScratch {
+            block_size,
+            ticket: None,
+        }))
     }
 
     fn spec_advance(
         &mut self,
-        _gpu: &mut Gpu,
-        _tokens: &[u32],
-        _start_pos: usize,
-        _reset: bool,
-        _abort: &dyn Fn() -> bool,
-        _hidden_out: Option<&mut Vec<f32>>,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        start_pos: usize,
+        reset: bool,
+        abort: &dyn Fn() -> bool,
+        mut hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<SpecAdvance> {
-        Err(NO_GENERIC.into())
+        if reset {
+            self.reset_session_state();
+        }
+        if tokens.is_empty() {
+            return Err("glimmer spec_advance: empty token slice".into());
+        }
+        if start_pos != self.state.n_tokens {
+            return Err(format!(
+                "glimmer spec_advance: start_pos {start_pos} != n_tokens {}",
+                self.state.n_tokens
+            ));
+        }
+        if start_pos + tokens.len() > self.state.max_seq {
+            return Err(format!(
+                "glimmer spec_advance: {start_pos} + {} exceeds max_seq {}",
+                tokens.len(),
+                self.state.max_seq
+            ));
+        }
+        let chunk_size = glimmer_prefill_chunk_size(tokens.len());
+        let capture_layers: Vec<usize> = if hidden_out.is_some() {
+            self.dflash_extract_layers.clone()
+        } else {
+            Vec::new()
+        };
+        let row_elems = capture_layers.len() * self.config.dim;
+        let window = self.dflash_feature_window;
+        let mut offset = 0usize;
+        let mut last_logits = Vec::new();
+        while offset < tokens.len() {
+            if abort() {
+                self.reset_session_state();
+                if let Some(out) = hidden_out.as_deref_mut() {
+                    out.clear();
+                }
+                return Ok(SpecAdvance::Aborted);
+            }
+            let end = (offset + chunk_size).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let pos = (start_pos + offset) as u32;
+            if let (Some(out), false) = (hidden_out.as_deref_mut(), capture_layers.is_empty()) {
+                last_logits = prefill_with_capture(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    chunk,
+                    pos,
+                    &capture_layers,
+                    out,
+                )?;
+                if let Some(w) = window {
+                    trim_host_feature_rows(out, row_elems, w);
+                }
+            } else {
+                let is_last = end == tokens.len();
+                prefill_chunk(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    chunk,
+                    pos,
+                    is_last,
+                )?;
+                if is_last {
+                    last_logits = gpu
+                        .download_f32(&self.state.logits)
+                        .map_err(|e| format!("glimmer spec_advance logits: {e:?}"))?;
+                }
+            }
+            offset = end;
+        }
+        let last_argmax = argmax(&last_logits);
+        Ok(SpecAdvance::Ready {
+            last_argmax,
+            last_logits: Some(last_logits),
+        })
     }
 
     fn verify_block(
         &mut self,
-        _gpu: &mut Gpu,
-        _block: &[u32],
-        _position: usize,
-        _scratch: &mut dyn SpecScratch,
-        _hidden_out: Option<&mut Vec<f32>>,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        scratch: &mut dyn SpecScratch,
+        hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<u32>> {
-        Err(NO_GENERIC.into())
+        let ss = glimmer_spec_scratch(scratch, "verify_block")?;
+        if block.is_empty() || block.len() > ss.block_size {
+            return Err(format!(
+                "glimmer verify_block: block len {} outside 1..={}",
+                block.len(),
+                ss.block_size
+            ));
+        }
+        if position != self.state.n_tokens {
+            return Err(format!(
+                "glimmer verify_block: position {position} != n_tokens {}",
+                self.state.n_tokens
+            ));
+        }
+        let mut dummy = Vec::new();
+        let (layers, sink) = match hidden_out {
+            Some(out) if !self.dflash_extract_layers.is_empty() => {
+                (self.dflash_extract_layers.as_slice(), out)
+            }
+            _ => (&[][..], &mut dummy),
+        };
+        let picks = verify_block_with_capture(
+            &self.config,
+            &self.weights,
+            &mut self.state,
+            gpu,
+            block,
+            position as u32,
+            layers,
+            sink,
+            None,
+        )?;
+        ss.ticket = Some((position, block.len()));
+        Ok(picks)
+    }
+
+    fn verify_block_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        scratch: &mut dyn SpecScratch,
+        hidden_out: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        let ss = glimmer_spec_scratch(scratch, "verify_block_logits")?;
+        if block.is_empty() || block.len() > ss.block_size {
+            return Err(format!(
+                "glimmer verify_block_logits: block len {} outside 1..={}",
+                block.len(),
+                ss.block_size
+            ));
+        }
+        if position != self.state.n_tokens {
+            return Err(format!(
+                "glimmer verify_block_logits: position {position} != n_tokens {}",
+                self.state.n_tokens
+            ));
+        }
+        let mut dummy = Vec::new();
+        let (layers, sink) = match hidden_out {
+            Some(out) if !self.dflash_extract_layers.is_empty() => {
+                (self.dflash_extract_layers.as_slice(), out)
+            }
+            _ => (&[][..], &mut dummy),
+        };
+        let mut logits = Vec::new();
+        let _picks = verify_block_with_capture(
+            &self.config,
+            &self.weights,
+            &mut self.state,
+            gpu,
+            block,
+            position as u32,
+            layers,
+            sink,
+            Some(&mut logits),
+        )?;
+        ss.ticket = Some((position, block.len()));
+        Ok(logits)
+    }
+
+    fn commit_row(
+        &mut self,
+        gpu: &mut Gpu,
+        token: u32,
+        position: usize,
+        scratch: &mut dyn SpecScratch,
+        hidden_out: Option<&mut Vec<f32>>,
+        want_logits: bool,
+    ) -> Result<RowPick> {
+        let ss = glimmer_spec_scratch(scratch, "commit_row")?;
+        ss.ticket = None;
+        if position != self.state.n_tokens {
+            return Err(format!(
+                "glimmer commit_row: position {position} != n_tokens {}",
+                self.state.n_tokens
+            ));
+        }
+        let mut dummy = Vec::new();
+        let (layers, sink) = match hidden_out {
+            Some(out) if !self.dflash_extract_layers.is_empty() => {
+                (self.dflash_extract_layers.as_slice(), out)
+            }
+            _ => (&[][..], &mut dummy),
+        };
+        let logits = decode_step_with_capture(
+            &self.config,
+            &self.weights,
+            &mut self.state,
+            gpu,
+            token,
+            position as u32,
+            layers,
+            sink,
+        )?;
+        Ok(if want_logits {
+            RowPick::Logits(logits)
+        } else {
+            RowPick::Argmax(argmax(&logits))
+        })
+    }
+
+    fn commit_row_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        token: u32,
+        position: usize,
+        scratch: &mut dyn SpecScratch,
+        hidden_out: Option<&mut Vec<f32>>,
+        logits_out: &mut Vec<f32>,
+    ) -> Result<()> {
+        match self.commit_row(gpu, token, position, scratch, hidden_out, true)? {
+            RowPick::Logits(v) => {
+                logits_out.clear();
+                logits_out.extend_from_slice(&v);
+                Ok(())
+            }
+            RowPick::Argmax(_) => unreachable!("want_logits was true"),
+        }
     }
 
     fn commit_prefix(
         &mut self,
         _gpu: &mut Gpu,
-        _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
-        _scratch: &mut dyn SpecScratch,
+        block: &[u32],
+        accept_len: usize,
+        position: usize,
+        scratch: &mut dyn SpecScratch,
     ) -> Result<()> {
-        Err(NO_GENERIC.into())
+        let ss = glimmer_spec_scratch(scratch, "commit_prefix")?;
+        let (ticket_pos, ticket_rows) = ss
+            .ticket
+            .take()
+            .ok_or("glimmer commit_prefix: no verify ticket is armed")?;
+        if ticket_pos != position || ticket_rows != block.len() {
+            return Err(format!(
+                "glimmer commit_prefix: block len {} at {position} != ticket ({ticket_rows} at {ticket_pos})",
+                block.len()
+            ));
+        }
+        if accept_len >= block.len() {
+            return Err(format!(
+                "glimmer commit_prefix: accept_len {accept_len} >= block len {}",
+                block.len()
+            ));
+        }
+        rollback_to(&mut self.state, position + accept_len + 1)
+    }
+
+    fn abandon_verify(&mut self, _gpu: &mut Gpu, scratch: &mut dyn SpecScratch) -> Result<()> {
+        let ss = glimmer_spec_scratch(scratch, "abandon_verify")?;
+        if let Some((pos, _)) = ss.ticket.take() {
+            rollback_to(&mut self.state, pos)?;
+        }
+        Ok(())
+    }
+
+    fn repair_committed_prefix(
+        &mut self,
+        gpu: &mut Gpu,
+        scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool> {
+        let ss = glimmer_spec_scratch(scratch, "repair_committed_prefix")?;
+        ss.ticket = None;
+        if position > self.state.n_tokens {
+            return Ok(false);
+        }
+        rollback_to(&mut self.state, position)?;
+        if !replay.is_empty() {
+            prefill_chunk(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                replay,
+                position as u32,
+                false,
+            )?;
+        }
+        Ok(true)
     }
 
     fn eos_token(&self) -> u32 {
@@ -574,6 +910,38 @@ impl SpecTarget for MuseGlimmerBundle {
 
     fn ctx_capacity(&self) -> usize {
         self.state.max_seq
+    }
+
+    fn dflash_extract_layers(&self) -> Option<&[usize]> {
+        (!self.dflash_extract_layers.is_empty()).then_some(&self.dflash_extract_layers)
+    }
+
+    fn set_dflash_extract_layers(&mut self, layers: Vec<usize>) {
+        self.dflash_extract_layers = layers;
+    }
+
+    fn set_dflash_feature_window(&mut self, rows: usize) {
+        self.dflash_feature_window = Some(rows);
+    }
+
+    fn embed_row(&mut self, gpu: &mut Gpu, token_id: u32) -> Result<Vec<f32>> {
+        embed_raw(&self.config, &self.weights, &mut self.state, gpu, token_id)
+    }
+
+    fn lm_head_logits_device(
+        &mut self,
+        gpu: &mut Gpu,
+        hidden_rows: &GpuTensor,
+        n: usize,
+    ) -> Result<GpuTensor> {
+        glimmer_lm_head_logits_device(
+            gpu,
+            &self.config,
+            &self.weights,
+            &mut self.state,
+            hidden_rows,
+            n,
+        )
     }
 }
 
@@ -792,5 +1160,48 @@ impl MeshStepBindings for GlimmerEngineBindings<'_> {
         _ticket: MeshCheckpointId,
     ) {
         // Unreachable: `checkpoint_rank` never issues a ticket.
+    }
+}
+
+#[cfg(test)]
+mod spec_target_tests {
+    use super::*;
+
+    struct ForeignScratch;
+    impl SpecScratch for ForeignScratch {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn free(self: Box<Self>, _gpu: &mut Gpu) {}
+    }
+
+    #[test]
+    fn trim_host_feature_rows_keeps_tail_window() {
+        let mut buf: Vec<f32> = (0..12).map(|v| v as f32).collect();
+        // 4 rows of 3 elems; keep last 2 rows (6 elems).
+        trim_host_feature_rows(&mut buf, 3, 2);
+        assert_eq!(buf, vec![6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        // Keeping >= current rows is a no-op.
+        trim_host_feature_rows(&mut buf, 3, 2);
+        assert_eq!(buf, vec![6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        // Zero row_elems or zero window is a safe no-op.
+        trim_host_feature_rows(&mut buf, 0, 2);
+        trim_host_feature_rows(&mut buf, 3, 0);
+        assert_eq!(buf.len(), 6);
+    }
+
+    #[test]
+    fn glimmer_spec_scratch_rejects_foreign_type() {
+        let mut mine = GlimmerSpecScratch {
+            block_size: 16,
+            ticket: Some((10, 4)),
+        };
+        let s = glimmer_spec_scratch(&mut mine, "verify_block").unwrap();
+        assert_eq!(s.block_size, 16);
+        assert_eq!(s.ticket, Some((10, 4)));
+
+        let mut foreign = ForeignScratch;
+        let err = glimmer_spec_scratch(&mut foreign, "verify_block").unwrap_err();
+        assert!(err.contains("not a GlimmerSpecScratch"), "{err}");
     }
 }

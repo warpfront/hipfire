@@ -1323,6 +1323,13 @@ impl SandwichAttentionOp<'_> {
                         need(f.shifted_positions, rows, L, "flash shifted positions")?;
                         need(f.partials, partials, L, "flash partials")
                     }
+                    RowsRoute::Verify if windowed_q8_rows_flash(self.position, rows, kv.window) => {
+                        if let Some(f) = rows_flash {
+                            need(f.shifted_positions, rows, L, "flash shifted positions")?;
+                            need(f.partials, partials, L, "flash partials")?;
+                        }
+                        Ok(())
+                    }
                     _ => Ok(()),
                 }
             }
@@ -1856,14 +1863,15 @@ impl SandwichAttentionOp<'_> {
 
     /// Batched rows over an absolute-position Q8 cache.
     ///
-    /// From two rows both routes take the
-    /// query-tiled Q8 WMMA flash kernels (one key fragment reused across 16
-    /// query rows), full layers the causal one and sliding layers the windowed
-    /// sibling. Verify takes them for every block. Prefill takes them only
-    /// once the chunk crosses [`windowed_q8_rows_flash`]; before that it keeps
-    /// the per-row causal kernel, and where no WMMA kernel serves, the scalar
-    /// key-tiled flash kernel on the rebased origin. A verify block without
-    /// WMMA keeps the causal kernel.
+    /// On wave32 WMMA GPUs, from two rows both routes take the query-tiled Q8
+    /// WMMA flash kernels (one key fragment reused across 16 query rows): full
+    /// layers take the causal one and sliding layers take the windowed sibling.
+    /// Verify takes WMMA for every block when available. Prefill takes WMMA
+    /// only once the chunk crosses [`windowed_q8_rows_flash`]. On non-WMMA
+    /// GPUs (such as `gfx906` wave64), rows within the threshold use the
+    /// per-row causal kernel, and rows past [`windowed_q8_rows_flash`] fall
+    /// back to the scalar key-tiled windowed flash kernel on the rebased
+    /// origin when flash scratch is staged.
     fn attend_windowed_q8_rows(
         &self,
         gpu: &mut Gpu,
@@ -1884,31 +1892,54 @@ impl SandwichAttentionOp<'_> {
             .map_err(hip)?;
         gpu.kv_cache_write_q8_0_batched(vc, self.v, positions, n_kv, hd, rows)
             .map_err(hip)?;
-        let flash = match route {
-            RowsRoute::Verify => true,
-            // Decode never reaches the rows kernels.
-            RowsRoute::Prefill | RowsRoute::Decode => {
-                windowed_q8_rows_flash(self.position, rows, kv.window)
-            }
-        };
-        if flash && rows > 1 {
-            if kv.window == 0 {
+        let wmma_ok = gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12();
+        match windowed_q8_rows_kernel(
+            self.position,
+            rows,
+            kv.window,
+            route,
+            wmma_ok,
+            rows_flash.is_some(),
+        ) {
+            WindowedQ8RowsKernel::WmmaFull => {
                 return gpu
                     .attention_q8_0_flash_prefill_wmma(
                         q, kc, vc, out, positions, n_heads, n_kv, hd, seq_len, rows,
                     )
                     .map_err(hip);
             }
-            if gpu
-                .attention_q8_0_flash_prefill_wmma_swa(
-                    q, kc, vc, out, positions, n_heads, n_kv, hd, rows, kv.window,
-                )
-                .map_err(hip)?
-            {
-                return Ok(());
+            WindowedQ8RowsKernel::WmmaSliding => {
+                if gpu
+                    .attention_q8_0_flash_prefill_wmma_swa(
+                        q, kc, vc, out, positions, n_heads, n_kv, hd, rows, kv.window,
+                    )
+                    .map_err(hip)?
+                {
+                    return Ok(());
+                }
             }
+            WindowedQ8RowsKernel::CausalBatched => {
+                return gpu
+                    .attention_q8_0_kv_batched(
+                        q,
+                        kc,
+                        vc,
+                        out,
+                        positions,
+                        n_heads,
+                        n_kv,
+                        hd,
+                        kv.physical_cap,
+                        seq_len,
+                        rows,
+                    )
+                    .map_err(hip);
+            }
+            WindowedQ8RowsKernel::ScalarFlash => {}
         }
-        if !flash || route == RowsRoute::Verify {
+        if !windowed_q8_rows_flash(self.position, rows, kv.window)
+            || (route == RowsRoute::Verify && rows_flash.is_none())
+        {
             return gpu
                 .attention_q8_0_kv_batched(
                     q,
@@ -3318,9 +3349,50 @@ mod tests {
     }
 }
 
+/// Kernel family chosen by [`SandwichAttentionOp::attend_windowed_q8_rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowedQ8RowsKernel {
+    WmmaFull,
+    WmmaSliding,
+    CausalBatched,
+    ScalarFlash,
+}
+
+/// Select the batched Q8 attention kernel for `(position, rows, window, route)`
+/// on a GPU with or without wave32 WMMA (`wmma_ok`).
+fn windowed_q8_rows_kernel(
+    position: usize,
+    rows: usize,
+    window: usize,
+    route: RowsRoute,
+    wmma_ok: bool,
+    has_rows_flash: bool,
+) -> WindowedQ8RowsKernel {
+    let past_threshold = windowed_q8_rows_flash(position, rows, window);
+    let try_wmma = match route {
+        RowsRoute::Verify => true,
+        RowsRoute::Prefill | RowsRoute::Decode => past_threshold,
+    };
+    if try_wmma && rows > 1 && wmma_ok {
+        return if window == 0 {
+            WindowedQ8RowsKernel::WmmaFull
+        } else {
+            WindowedQ8RowsKernel::WmmaSliding
+        };
+    }
+    if !past_threshold || (route == RowsRoute::Verify && !has_rows_flash) {
+        WindowedQ8RowsKernel::CausalBatched
+    } else {
+        WindowedQ8RowsKernel::ScalarFlash
+    }
+}
+
 #[cfg(test)]
 mod windowed_q8_rows_tests {
-    use super::{windowed_q8_rows_flash, windowed_q8_rows_origin};
+    use super::{
+        windowed_q8_rows_flash, windowed_q8_rows_kernel, windowed_q8_rows_origin, RowsRoute,
+        WindowedQ8RowsKernel,
+    };
 
     #[test]
     fn prefill_flash_starts_past_the_window_and_origin_keeps_every_in_window_key() {
@@ -3339,6 +3411,45 @@ mod windowed_q8_rows_tests {
             assert!(origin <= position + 1 - 2048, "{position}+{rows}: {origin}");
             assert!(origin + 128 > position + 1 - 2048);
         }
+    }
+
+    #[test]
+    fn non_wmma_gpu_never_selects_wmma_for_verify_or_prefill() {
+        // gfx906 (wave64, no WMMA): verify below window/2048 uses CausalBatched;
+        // verify or prefill past window/2048 uses ScalarFlash when scratch is staged.
+        assert_eq!(
+            windowed_q8_rows_kernel(128, 16, 0, RowsRoute::Verify, false, false),
+            WindowedQ8RowsKernel::CausalBatched
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(128, 16, 2048, RowsRoute::Verify, false, false),
+            WindowedQ8RowsKernel::CausalBatched
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(2100, 16, 0, RowsRoute::Verify, false, true),
+            WindowedQ8RowsKernel::ScalarFlash
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(2100, 16, 2048, RowsRoute::Verify, false, true),
+            WindowedQ8RowsKernel::ScalarFlash
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(2048, 192, 0, RowsRoute::Prefill, false, true),
+            WindowedQ8RowsKernel::ScalarFlash
+        );
+        // Wave32 WMMA GPUs keep WMMA full/sliding for verify and past-threshold prefill.
+        assert_eq!(
+            windowed_q8_rows_kernel(128, 16, 0, RowsRoute::Verify, true, false),
+            WindowedQ8RowsKernel::WmmaFull
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(128, 16, 2048, RowsRoute::Verify, true, false),
+            WindowedQ8RowsKernel::WmmaSliding
+        );
+        assert_eq!(
+            windowed_q8_rows_kernel(2048, 192, 0, RowsRoute::Prefill, true, true),
+            WindowedQ8RowsKernel::WmmaFull
+        );
     }
 }
 
