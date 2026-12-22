@@ -11106,6 +11106,10 @@ fn config_rule_json(rule: ValueRule) -> serde_json::Value {
             "type": "string",
             "format": "deepseek4-compute-placement",
         }),
+        ValueRule::LayerSet => serde_json::json!({
+            "type": "string",
+            "format": "auto-or-layer-set",
+        }),
     }
 }
 
@@ -11131,6 +11135,7 @@ fn config_rule_label(rule: ValueRule) -> &'static str {
         ValueRule::KvAdaptive => "kv-adaptive",
         ValueRule::PassbackShare => "auto-or-share",
         ValueRule::Deepseek4Placement => "deepseek4-placement",
+        ValueRule::LayerSet => "layer-set",
     }
 }
 

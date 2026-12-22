@@ -749,14 +749,15 @@ unchanged, so `fidelity` and the pinned references are unaffected.
 
 Model `pin:model/qwen4-35b-a3b.mq4-xts` (registry `qwen4:35b-a3b-mq4-xts`,
 `hipfire-models/qwen4-35b-a3b`), evaluator `qwen4_kld`
-(`pin:evaluator/qwen4_kld-4d29ebd33f`), BF16-teacher references
+(`pin:evaluator/qwen4_kld-7dc7345007-a8` for the gfx1201 rows,
+`pin:evaluator/qwen4_kld-4d29ebd33f` for gfx1151), BF16-teacher references
 `pin:reference/q4-bf16-code24-24x512.v3.kldref` (24 x 512, scored `[256, 511)`)
 and `pin:reference/q4-bf16-wt2-24x2048.v3.kldref` (24 x 2048, scored
 `[1024, 2047)`), both published in the model repo under `kld/bf16-teacher/v3/`.
 
 - **Routes.** `prompt` is `qwen4_kld eval --model MODEL --ref REF --output OUT`
   (the all-row prefill route; on gfx1201 the expert prefill logs
-  `A4 22/40 layers, A8 18/40 layers`); `decode` adds `--decode` (the cached
+  `A4 0/40 layers, A8 40/40 layers`); `decode` adds `--decode` (the cached
   one-row AR route). The PLE rows are the Q8 rows embedded in the file. No
   `HIPFIRE_*` knob is set beyond `HOME`/`HIPFIRE_HOME` and the card selector.
   The native MTP head runs on neither route, so the pins are not MTP quality.
@@ -765,8 +766,9 @@ and `pin:reference/q4-bf16-wt2-24x2048.v3.kldref` (24 x 2048, scored
   HOME and an empty kernel cache. On gfx1151 each had a fresh HOME, and the two
   shared one kernel cache directory.
 - **Pins.**
-  - gfx1201 prompt: `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.code24` (0.047700), `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.wt2` (0.084405).
-  - gfx1201 decode: `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.code24` (0.043375), `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.wt2` (0.071988).
+  - gfx1201 prompt: `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.code24` (0.039071), `pin:kld/gfx1201.qwen4-35b-mq4-xts.prompt.wt2` (0.063370).
+  - gfx1201 decode: `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.code24` (0.043881), `pin:kld/gfx1201.qwen4-35b-mq4-xts.decode.wt2` (0.071820).
+  - gfx1201 with `HIPFIRE_QWEN4_MOE_IU4_LAYERS=18-39` (the int4 expert-prefill set, the default before the all-A8 default): the same four pins record it as `control_*` (0.047700, 0.084405, 0.043375, 0.071988; kldseq `7497ed6c`, `79bc5c68`, `9823e03f`, `7164decc`).
   - gfx1151: the same four ids with the `gfx1151.` prefix (0.040564, 0.062923, 0.039552, 0.062713).
 - **One-command reproduction.** `kld/VERIFY.md` in `hipfire-models/qwen4-35b-a3b`.
 

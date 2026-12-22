@@ -174,8 +174,10 @@ sidecar reserved at load for the chunk cap, and is withheld on any other archite
 `kernel.qwen4_moe_ep_a8` (`HIPFIRE_QWEN4_MOE_EP_A8`) `false`, or the IU4 kill
 (`developer.moe_sym_iu4=false` / `kernel.iu4_prefill=false`), keeps the F32 expert route.
 Setting `developer.moe_sym_iu4` to `true` (`HIPFIRE_MOE_SYM_IU4=1`) selects the int4
-activation (A4) numerics of the same capability instead: faster, but its measured KLD cost
-is why it is opt-in. The router, shared expert, PLE and HC stages are unchanged and
+activation (A4) numerics of the same capability on every layer instead: faster, but its
+measured KLD cost is why it is opt-in; `kernel.qwen4_moe_iu4_layers`
+(`HIPFIRE_QWEN4_MOE_IU4_LAYERS`, default `auto` = no A4 layer) picks the A4 layers one by
+one (`18-39` is the balanced set, `all` is every layer). The router, shared expert, PLE and HC stages are unchanged and
 Flash-Next layers keep their sealed route and numerics. The Q8_0 trunk projections of such
 a profile take the F16 WMMA GEMM in a prefill wider than the few-row window
 (`Gpu::qwen4_q8_prefill_wmma`); Flash-Next keeps the F32-exact scalar one.

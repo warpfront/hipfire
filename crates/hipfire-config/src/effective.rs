@@ -35,6 +35,9 @@ const MTP_K_KEY: &str = "speculation.mtp_k";
 const IU4_KEY: &str = "kernel.iu4_prefill";
 const A8_KEY: &str = "kernel.gfx11_a8_prefill";
 const SYM_IU4_KEY: &str = "developer.qwen4_moe_sym_iu4";
+const IU4_LAYERS_KEY: &str = "kernel.qwen4_moe_iu4_layers";
+/// The one GPU `kernel.qwen4_moe_iu4_layers` is read on.
+const IU4_LAYERS_ARCH: &str = "gfx1201";
 
 /// Native Qwen4 (Flash-Next) `model_arch` id.
 const QWEN4_ARCH_ID: u32 = 16;
@@ -213,6 +216,7 @@ pub fn effective(key: &str, resolved: &ResolvedConfig, ctx: &ArchCtx) -> Effecti
         }
         A8_KEY => a8_rule(&mut out, builtin, ctx),
         SYM_IU4_KEY => sym_iu4_rule(&mut out, slot.is_none(), ctx),
+        IU4_LAYERS_KEY => iu4_layers_rule(&mut out, builtin, ctx),
         _ => {}
     }
     out
@@ -405,6 +409,23 @@ fn sym_iu4_rule(out: &mut Effective, unset: bool, ctx: &ArchCtx) {
         out.value = ConfigValue::Bool(true);
         out.by_arch_rule = on_arch;
         out.reason = Some("unset: on for gfx1100/gfx1151/gfx1201".into());
+    }
+}
+
+/// `kernel.qwen4_moe_iu4_layers`: read on exact gfx1201 only (the A8 chain it complements is
+/// gfx1201-only). `auto` is no int4 layer: every routed-expert layer of the Qwen4-35B-A3B
+/// generic route runs A8.
+fn iu4_layers_rule(out: &mut Effective, builtin: bool, ctx: &ArchCtx) {
+    let arch = ctx.arch();
+    out.used_by_model = known_model(ctx).then_some(ctx.model_arch_id == Some(QWEN4_ARCH_ID));
+    if !arch.is_empty() && arch != IU4_LAYERS_ARCH {
+        not_used_on_gpu(out);
+        return;
+    }
+    if builtin && is_auto(&out.value) && !arch.is_empty() {
+        out.value = ConfigValue::String("none".into());
+        out.by_arch_rule = true;
+        out.reason = Some("auto: no int4-activation layer, every expert layer A8".into());
     }
 }
 
@@ -927,6 +948,39 @@ mod tests {
         assert_eq!(e.value, ConfigValue::Bool(false));
         assert!(!e.by_arch_rule);
         assert!(e.used_on_gpu);
+        assert_eq!(e.reason, None);
+    }
+
+    #[test]
+    fn iu4_layers_auto_is_every_layer_a8_and_only_read_on_gfx1201() {
+        let e = eff(IU4_LAYERS_KEY, &ctx("gfx1201"));
+        assert_eq!(e.value, ConfigValue::String("none".into()));
+        assert!(e.by_arch_rule && e.used_on_gpu);
+        assert_eq!(
+            e.reason.as_deref(),
+            Some("auto: no int4-activation layer, every expert layer A8")
+        );
+        for arch in ["gfx1100", "gfx1151", "gfx942"] {
+            let e = eff(IU4_LAYERS_KEY, &ctx(arch));
+            assert!(!e.used_on_gpu, "{arch}");
+            assert_eq!(e.reason.as_deref(), Some("not used on this GPU"), "{arch}");
+        }
+        let unknown = ArchCtx {
+            gpu_arch: None,
+            ..ctx("gfx1030")
+        };
+        let e = eff(IU4_LAYERS_KEY, &unknown);
+        assert!(e.used_on_gpu);
+        assert_eq!(e.value, ConfigValue::String("auto".into()));
+        // An explicit value is kept as typed.
+        let resolved = resolve([user_layer(&[(
+            IU4_LAYERS_KEY,
+            ConfigValue::String("18-39".into()),
+        )])])
+        .unwrap();
+        let e = effective(IU4_LAYERS_KEY, &resolved, &ctx("gfx1201"));
+        assert_eq!(e.value, ConfigValue::String("18-39".into()));
+        assert!(!e.by_arch_rule && e.used_on_gpu);
         assert_eq!(e.reason, None);
     }
 

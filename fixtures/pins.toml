@@ -579,6 +579,20 @@ receipt = "<receipts>/qwen4/PUBLISH-35B.md"
 date = "2026-12-13"
 note = "cargo build --release --locked -p hipfire-arch-qwen4 --features lab --example qwen4_kld (CARGO_BUILD_JOBS=8, Rust 1.98.1); the same binary ran on both GPUs"
 
+[evaluator."qwen4_kld-7dc7345007-a8"]
+status = "current"
+role = "Qwen4-35B-A3B KLD evaluator of the gfx1201 35B pins after the all-A8 expert prefill default: beta 7dc7345007 plus that change (the commit that re-pins the four gfx1201 rows)"
+tool = "qwen4_kld"
+commit = "7dc7345007"
+branch = "beta"
+binary_md5 = "aeb73d62998db475f6340b4e83bb3a04"
+binary_sha256 = "b065f53cbcfffc4ec271095847864202a8fe6e32274716e5a485e357502e4db3"
+build_arch = ["gfx1201"]
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "<receipts>/qwen4/A8-DEFAULT-35B.md"
+date = "2026-12-22"
+note = "cargo build --release --locked -p hipfire-arch-qwen4 --features lab --example qwen4_kld (CARGO_BUILD_JOBS=8) of the change's tree on beta 7dc7345007"
+
 # ---------------------------------------------------------------------------
 # KLD pins: Qwen3.8-27B (eval_hipfire --scoring-mode prefill --max-chunks 24)
 # and Flash-Next gfx942 (qwen4_kld eval --decode). Method: docs/fixtures.md.
@@ -876,15 +890,18 @@ arch = "gfx1201"
 route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
 kv_flags = ""
 corpus = "code24"
-kld = 0.047700
-kldseq_sha256 = "7497ed6c82c4bfe2c6b1289d8a02faeb4fd6210a9ba345854bd8ab694f2ff760"
+kld = 0.039071
+kldseq_sha256 = "04c13f9d865534af105be7673a9a9cbeaf55c76090ea79b0e2b71c2f14f19887"
 model = "qwen4-35b-a3b.mq4-xts"
 reference = "q4-bf16-code24-24x512.v3.kldref"
-evaluator = "qwen4_kld-4d29ebd33f"
+evaluator = "qwen4_kld-7dc7345007-a8"
 toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
-receipt = "<receipts>/qwen4/PUBLISH-35B.md"
-date = "2026-12-13"
-note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 0.941593, PPL 2.5641, top-1 0.9358"
+receipt = "<receipts>/qwen4/A8-DEFAULT-35B.md"
+control_env = "HIPFIRE_QWEN4_MOE_IU4_LAYERS=18-39"
+control_kld = 0.047700
+control_kldseq_sha256_prefix = "7497ed6c"
+date = "2026-12-22"
+note = "default expert prefill numerics (A8 on all 40 layers); two fresh processes on two R9700 cards, fresh HOME and empty kernel cache each; byte-identical; NLL 0.935598, PPL 2.5487, top-1 0.9392. control = the earlier int4 set 18-39, byte-identical to the previous pin"
 
 [kld."gfx1201.qwen4-35b-mq4-xts.prompt.wt2"]
 status = "current"
@@ -892,15 +909,18 @@ arch = "gfx1201"
 route = "qwen4_kld eval (all-row prompt prefill route), embedded Q8 PLE rows"
 kv_flags = ""
 corpus = "WT2"
-kld = 0.084405
-kldseq_sha256 = "79bc5c6867bf4e74346cdb9ceacddbc201ae6d847d8a570df6191306e1c7209f"
+kld = 0.063370
+kldseq_sha256 = "f6db6cf63d8c5de05e6b6f52d6f457e6258c69ab7f341f0e0fde315a33e40d2b"
 model = "qwen4-35b-a3b.mq4-xts"
 reference = "q4-bf16-wt2-24x2048.v3.kldref"
-evaluator = "qwen4_kld-4d29ebd33f"
+evaluator = "qwen4_kld-7dc7345007-a8"
 toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
-receipt = "<receipts>/qwen4/PUBLISH-35B.md"
-date = "2026-12-13"
-note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 1.941878, PPL 6.9718, top-1 0.8807"
+receipt = "<receipts>/qwen4/A8-DEFAULT-35B.md"
+control_env = "HIPFIRE_QWEN4_MOE_IU4_LAYERS=18-39"
+control_kld = 0.084405
+control_kldseq_sha256_prefix = "79bc5c68"
+date = "2026-12-22"
+note = "default expert prefill numerics (A8 on all 40 layers); two fresh processes on two R9700 cards, fresh HOME and empty kernel cache each; byte-identical; NLL 1.932697, PPL 6.9081, top-1 0.8982. control = the earlier int4 set 18-39, byte-identical to the previous pin"
 
 [kld."gfx1201.qwen4-35b-mq4-xts.decode.code24"]
 status = "current"
@@ -908,15 +928,18 @@ arch = "gfx1201"
 route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
 kv_flags = ""
 corpus = "code24"
-kld = 0.043375
-kldseq_sha256 = "9823e03fb8236f47ca856d0c168dc8c7cb72e4334c4e02f6d7393d425ee8ac1d"
+kld = 0.043881
+kldseq_sha256 = "dfd51b26fc7c3fc1c4cd1341097ef282267e59fbdc9f0cdec9a21ecf70752806"
 model = "qwen4-35b-a3b.mq4-xts"
 reference = "q4-bf16-code24-24x512.v3.kldref"
-evaluator = "qwen4_kld-4d29ebd33f"
+evaluator = "qwen4_kld-7dc7345007-a8"
 toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
-receipt = "<receipts>/qwen4/PUBLISH-35B.md"
-date = "2026-12-13"
-note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 0.935536, PPL 2.5486, top-1 0.9386"
+receipt = "<receipts>/qwen4/A8-DEFAULT-35B.md"
+control_env = "HIPFIRE_QWEN4_MOE_IU4_LAYERS=18-39"
+control_kld = 0.043375
+control_kldseq_sha256_prefix = "9823e03f"
+date = "2026-12-22"
+note = "default expert prefill numerics (A8 on all 40 layers); two fresh processes on two R9700 cards, fresh HOME and empty kernel cache each; byte-identical; NLL 0.933508, PPL 2.5434, top-1 0.9374. control = the earlier int4 set 18-39, byte-identical to the previous pin"
 
 [kld."gfx1201.qwen4-35b-mq4-xts.decode.wt2"]
 status = "current"
@@ -924,15 +947,18 @@ arch = "gfx1201"
 route = "qwen4_kld eval --decode (cached one-row AR route), embedded Q8 PLE rows"
 kv_flags = ""
 corpus = "WT2"
-kld = 0.071988
-kldseq_sha256 = "7164decce3ef0db9a737627de9cb3e384d5aa130e5827c8f0d91272eeb560100"
+kld = 0.071820
+kldseq_sha256 = "2c67e95a22e87d84a686cccc503c0fec8289b28b786efd1788bacce1d936ff8b"
 model = "qwen4-35b-a3b.mq4-xts"
 reference = "q4-bf16-wt2-24x2048.v3.kldref"
-evaluator = "qwen4_kld-4d29ebd33f"
+evaluator = "qwen4_kld-7dc7345007-a8"
 toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
-receipt = "<receipts>/qwen4/PUBLISH-35B.md"
-date = "2026-12-13"
-note = "two fresh processes on two R9700 cards (C and E), fresh HOME and empty kernel cache each; byte-identical; NLL 1.939311, PPL 6.9540, top-1 0.8902"
+receipt = "<receipts>/qwen4/A8-DEFAULT-35B.md"
+control_env = "HIPFIRE_QWEN4_MOE_IU4_LAYERS=18-39"
+control_kld = 0.071988
+control_kldseq_sha256_prefix = "7164decc"
+date = "2026-12-22"
+note = "default expert prefill numerics (A8 on all 40 layers); two fresh processes on two R9700 cards, fresh HOME and empty kernel cache each; byte-identical; NLL 1.940423, PPL 6.9617, top-1 0.8907. control = the earlier int4 set 18-39, byte-identical to the previous pin"
 
 [kld."gfx1151.qwen4-35b-mq4-xts.prompt.code24"]
 status = "current"

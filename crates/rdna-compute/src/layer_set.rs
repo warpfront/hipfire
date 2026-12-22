@@ -169,6 +169,54 @@ mod tests {
         }
     }
 
+    /// The config schema validates `kernel.qwen4_moe_iu4_layers` with its own copy of this
+    /// grammar (`hipfire-config` cannot depend on this crate); the two must accept and refuse
+    /// the same text, `auto` aside (the schema's spelling of "no override").
+    #[test]
+    fn config_grammar_matches_parse() {
+        let corpus = [
+            "none",
+            "all",
+            " all ",
+            "0",
+            "7",
+            "63",
+            "0-63",
+            "0-4,10, 12-39",
+            "18-39",
+            "3 - 5",
+            "",
+            ",",
+            "1,",
+            ",1",
+            "a",
+            "4-2",
+            "64",
+            "0-64",
+            "63-64",
+            "1--2",
+            "-3",
+            "3-",
+            "all,1",
+            "none,1",
+            "1 2",
+            "+3",
+            "0x3",
+            "1.5",
+            "all-3",
+            "٣",
+        ];
+        for text in corpus {
+            assert_eq!(
+                LayerSet::parse(text).is_ok(),
+                hipfire_config::layer_set_grammar_error(text).is_none(),
+                "{text:?}"
+            );
+        }
+        assert!(hipfire_config::layer_set_grammar_error("auto").is_none());
+        assert!(LayerSet::parse("auto").is_err());
+    }
+
     #[test]
     fn display_round_trips() {
         for text in ["none", "all", "0-4,10,12-39", "3", "0,2,4-5"] {

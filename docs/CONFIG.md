@@ -362,6 +362,7 @@ daemon after changing one.
 | `kernel.gate_up_bt` | `HIPFIRE_GATE_UP_BT` | `true` | `false` keeps the one-tile (bt1) gfx12 MQ V2 WMMA projection kernel at every batch; pinned by `docs/configs/batched-redline-pm4-product.toml`. |
 | `kernel.a4_slab` | `HIPFIRE_A4_SLAB` | `true` | `false` keeps the token-order gfx1201 A4 activation layout instead of the B-1 slab layout (byte-identical values). |
 | `kernel.qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | `"auto"` | Qwen4 A8 routed-MoE chain on exact gfx1201: `auto` inside EP prefill below the owner-routed floor only, `true` in every forward it serves, `false` never. The generic-route prefill of a non-Flash-Next geometry (Qwen4-35B-A3B) runs it on `auto` and `true`; `false` keeps its F32 expert route. |
+| `kernel.qwen4_moe_iu4_layers` | `HIPFIRE_QWEN4_MOE_IU4_LAYERS` | `"auto"` | Qwen4-35B-A3B routed-expert prefill on exact gfx1201: which layers run the faster int4-activation (A4) numerics; every other layer runs int8-activation (A8). `auto` (default): every VRAM-resident layer A8, the best quality; a layer in 18-39 whose experts are host-mapped (spilled) keeps A4, since A8 has no host-mapped route (the load log counts them). `none`: no A4 layer at all. `all` puts every layer on A4 (fastest prefill, about 11-13% faster than all-A8, largest quality cost); `18-39` is the balanced int4 set and the previous default (about 6% faster prefill than all-A8 for +22% code / +33% WikiText-2 prompt KLD). Layers are comma-separated numbers and inclusive ranges below 64 (`0-4,10,18-39`); a malformed value is an error. Process-scoped (no per-model override). `developer.moe_sym_iu4` outranks it (`true`: every layer A4, `false`: the F32 expert route). Ignored on any other GPU; Flash-Next never reads it. |
 | `attention.qwen4_qsa_wmma_gather` | `HIPFIRE_QWEN4_QSA_WMMA_GATHER` | `true` | `false` keeps Qwen4 QSA prefill attention on the hg4 kernel instead of the gathered F16 WMMA route. |
 | `attention.qwen4_qsa_pooled_bf16` | `HIPFIRE_QWEN4_QSA_POOLED_BF16` | `true` | `false` drops the BF16 mirror of the pooled QSA index keys (exact gfx1151). |
 | `diagnostic.dump_hidden` | `HIPFIRE_DUMP_HIDDEN` | `null` | A file prefix arms the hidden-state / router-logit dumps (the empty string too). |
@@ -3038,6 +3039,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.qwen4_moe_combine_zinit` | `qwen4_moe_combine_zinit` | `HIPFIRE_QWEN4_MOE_COMBINE_ZINIT` | experimental |
 | `kernel.qwen4_moe_down_r4` | `qwen4_moe_down_r4` | `HIPFIRE_QWEN4_MOE_DOWN_R4` | experimental |
 | `kernel.qwen4_moe_ep_a8` | `qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | experimental |
+| `kernel.qwen4_moe_iu4_layers` | `qwen4_moe_iu4_layers` | `HIPFIRE_QWEN4_MOE_IU4_LAYERS` | experimental |
 | `kernel.qwen4_moe_scatter_scan` | `qwen4_moe_scatter_scan` | `HIPFIRE_QWEN4_MOE_SCATTER_SCAN` | experimental |
 | `kernel.qwen4_penalty_prepass` | `qwen4_penalty_prepass` | `HIPFIRE_QWEN4_PENALTY_PREPASS` | experimental |
 | `kernel.qwen4_ple_fuse` | `qwen4_ple_fuse` | `HIPFIRE_QWEN4_PLE_FUSE` | experimental |

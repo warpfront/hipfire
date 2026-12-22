@@ -494,9 +494,10 @@ fn partition_digest_hex(digest: [u8; 32]) -> String {
 }
 
 /// `--iu4-layers none|all|A-B,C,...`: the layers whose routed-expert prefill runs the A4
-/// (int4-activation) numerics on the Qwen4 generic MoE route, replacing the profile's own
-/// set for this process (`none` is every layer A8, `all` every layer A4). An explicit
-/// `developer.moe_sym_iu4` still outranks it. Unset follows the profile.
+/// (int4-activation) numerics on the Qwen4 generic MoE route, replacing
+/// `kernel.qwen4_moe_iu4_layers` for this process (`none` is every layer A8, `all` every
+/// layer A4). An explicit `developer.moe_sym_iu4` still outranks it. Unset follows the
+/// setting (`HIPFIRE_QWEN4_MOE_IU4_LAYERS`, default none).
 static IU4_LAYERS: std::sync::OnceLock<rdna_compute::LayerSet> = std::sync::OnceLock::new();
 
 struct Model {
@@ -546,7 +547,7 @@ impl Model {
         hipfire_loader::prepare_host_memory_for(path);
         let mut gpu = Gpu::init().map_err(|e| e.to_string())?;
         if let Some(set) = IU4_LAYERS.get() {
-            // Lab override of the profile's per-layer A4 set; read at load, so it is set before
+            // Lab override of `kernel.qwen4_moe_iu4_layers`; read at load, so it is set before
             // any loader path (the slowlink loader included) sees the flags.
             std::sync::Arc::make_mut(&mut gpu.flags).qwen4_moe_iu4_layers = Some(*set);
         }

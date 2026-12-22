@@ -410,6 +410,11 @@ pub enum ValueRule {
     /// migration message rather than a generic enum failure.
     KvBackend,
     Deepseek4Placement,
+    /// `auto` | `none` | `all` | comma-separated layer numbers and inclusive
+    /// `A-B` ranges below 64 (`0-4,10,18-39`), the grammar of
+    /// `rdna_compute::LayerSet::parse` plus `auto`; checked by
+    /// [`layer_set_grammar_error`].
+    LayerSet,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -499,6 +504,8 @@ impl ConfigField {
             }),
             ValueRule::Deepseek4Placement => matches!(value, ConfigValue::String(v)
                 if v.parse::<Deepseek4ComputePlacement>().is_ok()),
+            ValueRule::LayerSet => matches!(value, ConfigValue::String(v)
+                if layer_set_grammar_error(v).is_none()),
         };
 
         if valid {
@@ -520,6 +527,20 @@ impl ConfigField {
             Err(ConfigError::InvalidValue {
                 key: self.key.to_owned(),
                 message: "KV backend 'contiguous' was renamed to 'legacy'; use --kv-backend legacy or memory.kv_backend = \"legacy\"".into(),
+            })
+        } else if let Some(message) = matches!(self.rule, ValueRule::LayerSet)
+            .then(|| match value {
+                ConfigValue::String(v) => layer_set_grammar_error(v),
+                other => Some(format!(
+                    "expected a string (auto, none, all or layers like 0-4,10,18-39), got {}",
+                    other.kind()
+                )),
+            })
+            .flatten()
+        {
+            Err(ConfigError::InvalidValue {
+                key: self.key.to_owned(),
+                message,
             })
         } else {
             Err(ConfigError::InvalidValue {
@@ -3137,6 +3158,16 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         "HIPFIRE_QWEN4_MOE_EP_A8",
         "Qwen4 A8 routed-MoE chain on exact gfx1201: auto (default) runs it inside expert-parallel forwards below the owner-routed floor (Flash-Next) and in the generic-route expert prefill of a non-Flash-Next geometry (Qwen4-35B-A3B); true runs it in every forward it serves; false keeps the A4 chain (Flash-Next) and the F32 expert route (generic route)."
+    ),
+    process_field!(
+        "kernel.qwen4_moe_iu4_layers",
+        "qwen4_moe_iu4_layers",
+        Kernel,
+        DefaultValue::String("auto"),
+        ValueRule::LayerSet,
+        true,
+        "HIPFIRE_QWEN4_MOE_IU4_LAYERS",
+        "Qwen4-35B-A3B routed-expert prefill on exact gfx1201: the layers that run the faster int4-activation (A4) numerics; every other layer runs int8-activation (A8). auto (default): every VRAM-resident layer A8, the best quality; a host-mapped (spilled) layer in 18-39 keeps A4, since A8 has no host-mapped route. none: no A4 layer at all; all puts every layer on A4 (fastest prefill, largest quality cost); 18-39 is the balanced int4 set, the previous default (about 6% faster prefill than all-A8 for +22% code / +33% WikiText-2 prompt KLD). Layers are comma-separated numbers and inclusive ranges below 64 (0-4,10,18-39). developer.moe_sym_iu4 outranks this key (true: every layer A4, false: the F32 expert route). Ignored on any other GPU; Flash-Next never reads it."
     ),
     process_auto_bool_field!(
         "kernel.mq6_i8",
@@ -12235,6 +12266,71 @@ mod tests {
         assert_eq!(layer.get(SYM_IU4_KEY), None);
     }
 
+    const IU4_LAYERS_KEY: &str = "kernel.qwen4_moe_iu4_layers";
+
+    #[test]
+    fn iu4_layers_is_a_process_layer_set_key_with_one_env_spelling() {
+        let schema = field(IU4_LAYERS_KEY).expect("registered");
+        assert_eq!(schema.env_compat, Some("HIPFIRE_QWEN4_MOE_IU4_LAYERS"));
+        assert_eq!(schema.legacy_key, "qwen4_moe_iu4_layers");
+        assert!(matches!(schema.rule, ValueRule::LayerSet));
+        assert_eq!(
+            resolve(Vec::<NamedLayer>::new())
+                .unwrap()
+                .get(IU4_LAYERS_KEY)
+                .map(|v| v.value.clone()),
+            Some(ConfigValue::String("auto".into()))
+        );
+        // Every documented spelling parses and is stored as typed.
+        for ok in [
+            "auto",
+            "none",
+            "all",
+            "18-39",
+            "0-4,10,18-39",
+            " 7 ",
+            "0",
+            "63",
+            "0-63",
+        ] {
+            let mut layer = ConfigLayer::default();
+            layer.set_cli(IU4_LAYERS_KEY, ok).unwrap();
+            assert_eq!(
+                layer.get(IU4_LAYERS_KEY),
+                Some(&ConfigValue::String(ok.into())),
+                "{ok}"
+            );
+            layer.validate().unwrap();
+        }
+        // A malformed set is refused with a message that names the key and the grammar.
+        for bad in [
+            "", ",", "1,", "x", "4-2", "64", "0-64", "1--2", "-3", "all,1", "none,1", "auto,1",
+            "true",
+        ] {
+            let mut layer = ConfigLayer::default();
+            let error = layer.set_cli(IU4_LAYERS_KEY, bad).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                matches!(&error, ConfigError::InvalidValue { key, .. } if key == IU4_LAYERS_KEY),
+                "{bad:?}: {text}"
+            );
+            assert!(text.contains("auto, none, all"), "{bad:?}: {text}");
+            assert!(layer.values.is_empty(), "{bad:?} must not be stored");
+        }
+        // A non-string value is refused too (a bare TOML integer is not a layer set).
+        let mut layer = ConfigLayer::default();
+        assert!(layer.set(IU4_LAYERS_KEY, ConfigValue::Integer(18)).is_err());
+        // Process-scoped like every kernel lever: no per-model override.
+        assert!(model_override_allowed(IU4_LAYERS_KEY).is_err());
+        // Independent of the developer key that outranks it: setting one never writes the other.
+        let mut layer = ConfigLayer::default();
+        layer.set_cli(IU4_LAYERS_KEY, "18-39").unwrap();
+        assert_eq!(layer.get("developer.moe_sym_iu4"), None);
+        let mut layer = ConfigLayer::default();
+        layer.set_cli("developer.moe_sym_iu4", "true").unwrap();
+        assert_eq!(layer.get(IU4_LAYERS_KEY), None);
+    }
+
     const GDN_QK_INDEXED_KEY: &str = "developer.gdn_qk_indexed";
     const GDN_QK_INDEXED_ENV: &str = "HIPFIRE_GDN_QK_INDEXED";
 
@@ -17738,4 +17834,49 @@ pub mod memory {
             );
         }
     }
+}
+
+/// The layer-set grammar of `kernel.qwen4_moe_iu4_layers`: `auto`, `none`, `all`, or comma-separated
+/// layer numbers and inclusive `A-B` ranges (`0-4,10,18-39`), whitespace around items ignored,
+/// every layer below 64. `None` when `raw` is valid, else the reason. The set itself is parsed
+/// by `rdna_compute::LayerSet::parse` (which this crate cannot depend on); a parity test in
+/// `rdna-compute` keeps the two grammars equal.
+pub fn layer_set_grammar_error(raw: &str) -> Option<String> {
+    const CAPACITY: usize = 64;
+    let text = raw.trim();
+    if matches!(text, "auto" | "none" | "all") {
+        return None;
+    }
+    let hint = "expected auto, none, all, or layers like 0-4,10,18-39 (each below 64)";
+    let layer = |s: &str| -> std::result::Result<usize, String> {
+        let n: usize = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad layer '{}' in '{text}'; {hint}", s.trim()))?;
+        if n >= CAPACITY {
+            return Err(format!(
+                "layer {n} in '{text}' is not below {CAPACITY}; {hint}"
+            ));
+        }
+        Ok(n)
+    };
+    for item in text.split(',') {
+        let (first, last) = match item.split_once('-') {
+            Some((a, b)) => match (layer(a), layer(b)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return Some(e),
+            },
+            None => match layer(item) {
+                Ok(n) => (n, n),
+                Err(e) => return Some(e),
+            },
+        };
+        if first > last {
+            return Some(format!(
+                "reversed range '{}' in '{text}'; {hint}",
+                item.trim()
+            ));
+        }
+    }
+    None
 }

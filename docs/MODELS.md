@@ -315,7 +315,9 @@ Flash-Next.
   not the default route (the `dflash_mode` schema default stays `off` for this tag).
 - **Quality.** KLD against the BF16 source, 24 chunks, code24 (24 x 512) and
   WikiText-2 (24 x 2048) references, `qwen4_kld eval`: gfx1201 prompt route
-  0.0477 / 0.0844, decode route 0.0434 / 0.0720; gfx1151 prompt route
+  0.0391 / 0.0634, decode route 0.0439 / 0.0718 (every expert layer on int8
+  activations; `kernel.qwen4_moe_iu4_layers 18-39` trades 0.0477 / 0.0844 prompt
+  KLD for about 6% faster prefill); gfx1151 prompt route
   0.0406 / 0.0629, decode route 0.0396 / 0.0627. The pins (`.kldseq` hashes,
   evaluator build) are in [`fixtures.md`](fixtures.md#qwen4-35b-a3b-arch-16-quality-pins)
   and the one-command reproduction is `kld/VERIFY.md` in

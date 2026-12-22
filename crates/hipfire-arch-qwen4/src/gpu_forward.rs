@@ -1851,10 +1851,47 @@ pub(crate) fn generic_route_expert_iu4(
     Some((spec, true))
 }
 
+/// The layers of the generic route that take the A4 numerics when the load's
+/// `kernel.qwen4_moe_iu4_layers` is `requested` (`None`: `auto`).  `auto` is no layer: every
+/// expert layer runs A8.  The set is exact-gfx1201 only (the A8 chain it complements is), so
+/// any other GPU runs no A4 layer from it.  Flash-Next never consults it: its geometry is the
+/// sealed route ([`generic_route_expert_iu4`] declines it).
+pub(crate) fn generic_a4_layer_set(
+    requested: Option<rdna_compute::LayerSet>,
+    gfx1201: bool,
+) -> rdna_compute::LayerSet {
+    match requested {
+        Some(set) if gfx1201 => set,
+        _ => rdna_compute::LayerSet::EMPTY,
+    }
+}
+
+/// `kernel.qwen4_moe_iu4_layers = auto` keeps the balanced int4 set
+/// ([`crate::config::QWEN4_35B_IU4_BALANCED_LAYERS`]) for a host-mapped (spilled) layer: the A8
+/// chain has no host-mapped expert entry, so such a layer would otherwise run the ~3.7x slower
+/// F32 route.  Resident layers of `auto` run A8.  An explicit setting (`requested`) or
+/// `developer.moe_sym_iu4` (`global`) is honoured as given; exact gfx1201 and the
+/// Qwen4-35B-A3B profile (`qwen4_35b`) only, the only profile the set was chosen for.
+pub(crate) fn auto_host_mapped_a4(
+    requested: Option<rdna_compute::LayerSet>,
+    global: Option<bool>,
+    gfx1201: bool,
+    qwen4_35b: bool,
+    host_mapped: bool,
+    layer: usize,
+) -> bool {
+    requested.is_none()
+        && global.is_none()
+        && gfx1201
+        && qwen4_35b
+        && host_mapped
+        && crate::config::QWEN4_35B_IU4_BALANCED_LAYERS.contains(layer)
+}
+
 /// Whether a layer of the generic route takes the A4 numerics when the A4 selection is made
 /// per layer: an explicit `developer.moe_sym_iu4` (`global`) is the layer-wide verdict (`true`
-/// every layer A4, `false` none), and only when it is unset does `set` (the profile's layer
-/// set, or the lab override) choose, layer by layer. A layer outside the set runs A8.
+/// every layer A4, `false` none), and only when it is unset does `set`
+/// ([`generic_a4_layer_set`]) choose, layer by layer. A layer outside the set runs A8.
 pub(crate) fn generic_layer_a4(
     global: Option<bool>,
     set: rdna_compute::LayerSet,
@@ -14644,18 +14681,30 @@ impl Qwen4GpuForward {
             {
                 let mut verified = 0usize;
                 let a8_wanted = gpu.qwen4_generic_moe_a8_requested();
-                let a4_set = gpu
-                    .flags
-                    .qwen4_moe_iu4_layers
-                    .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch_caps));
+                let a4_requested = gpu.flags.qwen4_moe_iu4_layers;
+                let a4_set = generic_a4_layer_set(a4_requested, gpu.arch_caps.is_gfx1201());
                 let a4_global = rdna_compute::gemm::moe_sym_iu4_global();
                 let mut a8_layers = 0usize;
                 let mut a4_layers = 0usize;
+                let mut spill_a4_layers = 0usize;
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
                     layer.generic_a8 = a8_wanted && layer.symmetric;
-                    layer.generic_a4 =
-                        layer.symmetric && generic_layer_a4(a4_global, a4_set, layer.label);
+                    let spill_a4 = layer.symmetric
+                        && auto_host_mapped_a4(
+                            a4_requested,
+                            a4_global,
+                            gpu.arch_caps.is_gfx1201(),
+                            matches!(
+                                bundle.config.profile,
+                                crate::config::Qwen4Profile::Moe35bA3b
+                            ),
+                            layer.host_mapped(),
+                            layer.label,
+                        );
+                    layer.generic_a4 = layer.symmetric
+                        && (generic_layer_a4(a4_global, a4_set, layer.label) || spill_a4);
+                    spill_a4_layers += usize::from(spill_a4);
                     // Both numerics' int8/int4 scratch is reserved below for whichever layers
                     // bind it: the A4 sidecars always, the int8 sidecar when any layer is A8.
                     if let Some((spec, _)) = layer.expert_iu4(&bundle.config, false) {
@@ -14670,10 +14719,29 @@ impl Qwen4GpuForward {
                     moe_count
                 );
                 if a4_layers + a8_layers > 0 {
+                    let setting =
+                        a4_requested.map_or_else(|| "auto".to_owned(), |set| set.to_string());
+                    let ignored = if a4_requested.is_some()
+                        && a4_set.is_empty()
+                        && !gpu.arch_caps.is_gfx1201()
+                    {
+                        " (ignored: exact gfx1201 only)"
+                    } else {
+                        ""
+                    };
+                    let spill = if spill_a4_layers > 0 {
+                        format!(
+                            ", {spill_a4_layers} of the A4 layers are host-mapped (auto keeps A4 \
+                             where A8 has no host-mapped entry)"
+                        )
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
                         "  qwen4 generic MoE expert prefill numerics: A4 {a4_layers}/{moe_count} \
-                         layers, A8 {a8_layers}/{moe_count} layers (A4 layer set {a4_set}, \
-                         developer.moe_sym_iu4 {a4_global:?})"
+                         layers, A8 {a8_layers}/{moe_count} layers (kernel.qwen4_moe_iu4_layers \
+                         {setting}{ignored}, A4 layer set {a4_set}, developer.moe_sym_iu4 \
+                         {a4_global:?}{spill})"
                     );
                 }
                 // The compact scratch has no buffer for the F32 route of a
@@ -27582,7 +27650,7 @@ mod moe_35b_forward_tests {
     /// Per-layer A4 selection precedence: an explicit `developer.moe_sym_iu4` is the layer-wide
     /// verdict (`true` every layer, `false` none, whatever the set says); only an unset key lets
     /// the layer set choose. The chosen verdict then picks the numerics layer by layer: a layer in
-    /// the set binds A4, the others A8, and the profile's gfx1201 default set is layers 18-39.
+    /// the set binds A4, the others A8, and the default is no A4 layer (every layer A8).
     #[test]
     fn the_a4_selection_is_per_layer_and_an_explicit_global_key_outranks_the_set() {
         use rdna_compute::LayerSet;
@@ -27623,30 +27691,146 @@ mod moe_35b_forward_tests {
                 "{layer}"
             );
         }
-        // The profile declares its set on gfx1201 only, and only for the 35B.
-        let profile = crate::config::Qwen4Profile::Moe35bA3b;
-        let caps = |arch: &str| {
-            rdna_compute::arch_caps::ArchCaps::new(
-                arch,
-                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
-            )
-        };
-        assert_eq!(
-            profile.moe_iu4_layers(&caps("gfx1201")),
-            crate::config::QWEN4_35B_IU4_LAYERS_GFX1201
-        );
-        let default = profile.moe_iu4_layers(&caps("gfx1201"));
+        // The default is no A4 layer on every GPU: every expert layer runs A8 on gfx1201.
+        let default = generic_a4_layer_set(None, true);
+        assert!(default.is_empty());
         for layer in 0..40usize {
-            let member = layer >= 18;
-            assert_eq!(generic_layer_a4(None, default, layer), member, "{layer}");
+            assert!(!generic_layer_a4(None, default, layer), "{layer}");
         }
-        assert_eq!(default.len(), 22);
-        for arch in ["gfx1100", "gfx1151"] {
-            assert!(profile.moe_iu4_layers(&caps(arch)).is_empty(), "{arch}");
+        // The balanced int4 set is a named constant, 18-39, equal to the setting `18-39`.
+        let balanced = generic_a4_layer_set(Some(LayerSet::parse("18-39").unwrap()), true);
+        assert_eq!(balanced, crate::config::QWEN4_35B_IU4_BALANCED_LAYERS);
+        for layer in 0..40usize {
+            assert_eq!(
+                generic_layer_a4(None, balanced, layer),
+                layer >= 18,
+                "{layer}"
+            );
         }
-        assert!(crate::config::Qwen4Profile::FlashNext
-            .moe_iu4_layers(&caps("gfx1201"))
-            .is_empty());
+        assert_eq!(balanced.len(), 22);
+        // `all` and `none` settings.
+        assert!(generic_a4_layer_set(Some(LayerSet::ALL), true).is_all());
+        assert!(generic_a4_layer_set(Some(LayerSet::EMPTY), true).is_empty());
+        // The set is exact-gfx1201 only: any other GPU runs no A4 layer whatever is asked.
+        assert!(generic_a4_layer_set(Some(LayerSet::ALL), false).is_empty());
+        // The explicit `developer.moe_sym_iu4` still outranks the setting.
+        for layer in 0..40usize {
+            assert!(generic_layer_a4(Some(true), default, layer), "{layer}");
+            assert!(
+                !generic_layer_a4(Some(false), LayerSet::ALL, layer),
+                "{layer}"
+            );
+        }
+        // Flash-Next keeps its sealed route whatever layer set is asked for: the generic route
+        // is keyed on geometry and declines a sealed-route geometry even when opted in.
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        for opted_in in [false, true] {
+            for a8 in [false, true] {
+                assert_eq!(
+                    generic_route_expert_iu4(false, false, true, opted_in, a8, flash_next),
+                    None
+                );
+            }
+        }
+    }
+
+    /// The load-time A4 verdict of one generic-route layer, composed as the load composes it:
+    /// `auto` is no A4 layer, except that a host-mapped layer of the Qwen4-35B-A3B inside the
+    /// balanced int4 set keeps A4 (the A8 chain has no host-mapped expert entry; without it the
+    /// layer would fall to the 3.7x slower F32 route), and a host-mapped layer outside it
+    /// behaves as before (A8 wanted). An explicit setting and `developer.moe_sym_iu4` are
+    /// honoured as given; only exact gfx1201 reads any of it, and Flash-Next never reaches it.
+    #[test]
+    fn auto_keeps_a4_on_host_mapped_layers_of_the_balanced_set_only() {
+        use rdna_compute::LayerSet;
+        // (A4 verdict, counted as host-mapped A4) for one layer.
+        let verdict = |requested: Option<LayerSet>,
+                       global: Option<bool>,
+                       gfx1201: bool,
+                       qwen4_35b: bool,
+                       host_mapped: bool,
+                       layer: usize| {
+            let set = generic_a4_layer_set(requested, gfx1201);
+            let spill =
+                auto_host_mapped_a4(requested, global, gfx1201, qwen4_35b, host_mapped, layer);
+            (generic_layer_a4(global, set, layer) || spill, spill)
+        };
+        let range = Some(LayerSet::parse("18-39").unwrap());
+        let custom = Some(LayerSet::parse("0-4,30").unwrap());
+        for layer in 0..40usize {
+            let balanced = layer >= 18;
+            for host_mapped in [false, true] {
+                // Fully resident `auto`: every layer A8.
+                if !host_mapped {
+                    assert_eq!(
+                        verdict(None, None, true, true, false, layer),
+                        (false, false)
+                    );
+                }
+                // Explicit `none`, `all`, ranges: exactly as given, resident or spilled.
+                assert_eq!(
+                    verdict(Some(LayerSet::EMPTY), None, true, true, host_mapped, layer),
+                    (false, false),
+                    "{layer}"
+                );
+                assert_eq!(
+                    verdict(Some(LayerSet::ALL), None, true, true, host_mapped, layer),
+                    (true, false),
+                    "{layer}"
+                );
+                assert_eq!(
+                    verdict(range, None, true, true, host_mapped, layer),
+                    (balanced, false),
+                    "{layer}"
+                );
+                assert_eq!(
+                    verdict(custom, None, true, true, host_mapped, layer),
+                    (layer <= 4 || layer == 30, false),
+                    "{layer}"
+                );
+                // `developer.moe_sym_iu4` keeps its precedence over the setting and the spill.
+                for set in [None, Some(LayerSet::EMPTY), range] {
+                    assert_eq!(
+                        verdict(set, Some(true), true, true, host_mapped, layer),
+                        (true, false)
+                    );
+                    assert_eq!(
+                        verdict(set, Some(false), true, true, host_mapped, layer),
+                        (false, false)
+                    );
+                }
+                // Another GPU: no A4 layer from the setting or the spill, whatever is asked.
+                for set in [None, Some(LayerSet::ALL), range] {
+                    assert_eq!(
+                        verdict(set, None, false, true, host_mapped, layer),
+                        (false, false)
+                    );
+                }
+                // Another Qwen4 profile on `auto`: no A4 layer, spilled or not.
+                assert_eq!(
+                    verdict(None, None, true, false, host_mapped, layer),
+                    (false, false)
+                );
+            }
+            // Spilled `auto` on the 35B: A4 exactly on the host-mapped layers inside 18-39,
+            // A8 wanted on host-mapped layers 0-17 (as before the all-A8 default).
+            assert_eq!(
+                verdict(None, None, true, true, true, layer),
+                (balanced, balanced),
+                "{layer}"
+            );
+        }
+        // Flash-Next never reaches the per-layer choice: the generic route declines its sealed
+        // geometry, so no A4 or A8 generic numerics bind there whatever the setting.
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        for opted_in in [false, true] {
+            for a8 in [false, true] {
+                assert_eq!(
+                    generic_route_expert_iu4(false, false, true, opted_in, a8, flash_next),
+                    None
+                );
+            }
+        }
     }
 
     /// A native-MTP verify / append window keeps the A8 numerics on every A8-capable layer: the

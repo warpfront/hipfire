@@ -124,7 +124,8 @@ fn kind_from_rule(rule: &ValueRule) -> FieldKind {
         | ValueRule::AbsolutePathOrEmpty
         | ValueRule::NullableString
         | ValueRule::PassbackShare
-        | ValueRule::Deepseek4Placement => FieldKind::FreeStr {
+        | ValueRule::Deepseek4Placement
+        | ValueRule::LayerSet => FieldKind::FreeStr {
             require_existing_file: false,
         },
     }
