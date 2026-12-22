@@ -385,10 +385,16 @@ fn classify_owned_layer(
             let gate_up = resident(&moe.experts_gate_up)?;
             let down = resident(&moe.experts_down)?;
             let host_mapped = gate_up.buf.is_host_mapped() || down.buf.is_host_mapped();
-            if !host_mapped && (gate_up.dtype != DType::MQ4G256V2 || down.dtype != DType::MQ4G128V2)
-            {
+            let packed_ok = matches!(
+                gate_up.dtype,
+                DType::MQ4G256V2 | DType::TQ3G256 | DType::W3G256 | DType::W5G256 | DType::W6G256
+            ) && matches!(
+                down.dtype,
+                DType::MQ4G128V2 | DType::TQ3G128 | DType::W3G128 | DType::W5G128 | DType::W6G128
+            );
+            if !host_mapped && !packed_ok {
                 return Err(format!(
-                    "layer {absolute}: packed experts are {:?}/{:?}, not MQ4G256V2/MQ4G128V2",
+                    "layer {absolute}: packed experts are {:?}/{:?}, not a supported resident packed codec",
                     gate_up.dtype, down.dtype
                 ));
             }
@@ -2559,14 +2565,29 @@ impl Qwen4LaneStore {
                     &toolchain,
                 );
                 let evidence = resolution.receipts.join(",");
-                eprintln!(
-                    "{}",
-                    stage_policy_log(&resolution.policy, &evidence, &resolution.per_lane)
-                );
-                if let Some(reason) = &resolution.toolchain_refusal {
-                    eprintln!("{}", lane_toolchain_log(reason));
-                }
-                (resolution.policy, evidence)
+                let policy = if gpu.arch_caps.is_gfx1201()
+                    && proof_profile == crate::gpu_forward_lanes::LaneProofProfile::Moe35b
+                    && facts.topology == LaneTopology::Single
+                    && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off
+                {
+                    let prod = LaneStagePolicy::production();
+                    eprintln!(
+                        "  qwen4 lanes: gfx1201 Moe35b single-card distribution-equivalent batching \
+                         (serve.batch_exact=off) selects stage policy {}",
+                        prod.describe()
+                    );
+                    prod
+                } else {
+                    eprintln!(
+                        "{}",
+                        stage_policy_log(&resolution.policy, &evidence, &resolution.per_lane)
+                    );
+                    if let Some(reason) = &resolution.toolchain_refusal {
+                        eprintln!("{}", lane_toolchain_log(reason));
+                    }
+                    resolution.policy
+                };
+                (policy, evidence)
             }
         };
         // This band's ownership: the single scope allocates the historical

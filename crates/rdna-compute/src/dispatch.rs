@@ -1842,6 +1842,14 @@ pub struct Gpu {
     pub(crate) w3_experts: bool,
     pub(crate) w6_experts: bool,
     pub(crate) w5_experts: bool,
+    /// Independent routed-expert `down` projection layout flags (default to matching the
+    /// `gate_up` flags when set via `set_*_experts`, and overridden per-layer when `gate_up`
+    /// and `down` use asymmetric bit-widths such as `TQ3G256 + MQ4G128V2` or `W3G256 + W5G128`).
+    pub(crate) down_mq4_experts_planar: bool,
+    pub(crate) down_tq3_experts: bool,
+    pub(crate) down_w3_experts: bool,
+    pub(crate) down_w6_experts: bool,
+    pub(crate) down_w5_experts: bool,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3548,6 +3556,11 @@ impl Gpu {
             w3_experts: false,
             w6_experts: false,
             w5_experts: false,
+            down_mq4_experts_planar: false,
+            down_tq3_experts: false,
+            down_w3_experts: false,
+            down_w6_experts: false,
+            down_w5_experts: false,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

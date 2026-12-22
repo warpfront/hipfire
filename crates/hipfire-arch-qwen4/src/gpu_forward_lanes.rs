@@ -464,7 +464,7 @@ pub enum LaneTopology {
 /// gate on gfx1151); other archs have no receipt yet. The 35B shares its
 /// sealed MoE only on its own single-device packed row
 /// ([`GFX1151_MOE35B_LANE_RECEIPT`]); Flash-Next's `Any` row does not cover it (#1360).
-const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151"];
+const MOE_35B_LANE_ARCHS: &[&str] = &["gfx1151", "gfx1201"];
 
 /// Profile admission of [`crate::lane::Qwen4LaneStore::new`]. The store is
 /// the one place lanes are built, so it guards both loop drivers (engine and
@@ -9556,7 +9556,11 @@ mod tests {
             admit_lane_profile(&moe, "gfx1151", LaneTopology::Single),
             Ok(())
         );
-        for arch in ["gfx1201", "gfx1150", "gfx1152", "gfx1100"] {
+        assert_eq!(
+            admit_lane_profile(&moe, "gfx1201", LaneTopology::Single),
+            Ok(())
+        );
+        for arch in ["gfx1150", "gfx1152", "gfx1100"] {
             refused(arch, LaneTopology::Single, arch);
         }
         for topology in [LaneTopology::Pp, LaneTopology::Ep] {

@@ -3229,7 +3229,11 @@ impl Qwen4Weights {
             .filter(|taken| is_routed_expert_tensor(&taken.key.name))
         {
             if let WeightHandle::Resident(tensor) = &taken.handle {
-                if tensor.dtype.is_w3() || tensor.dtype.is_w6() || tensor.dtype.is_tq3() {
+                if tensor.dtype.is_w3()
+                    || tensor.dtype.is_w5()
+                    || tensor.dtype.is_w6()
+                    || tensor.dtype.is_tq3()
+                {
                     continue;
                 }
                 if tensor.dtype.is_mq4_planar() {

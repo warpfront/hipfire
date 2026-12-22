@@ -49,6 +49,8 @@ pub(crate) fn tq3_decode_i8(trans10: u32) -> i8 {
 /// Precomputed codebook table for fast CPU Viterbi search (`L = 10`, 1024 entries).
 struct Tq3Codebook {
     q_f32: [f32; TQ3_TRANSITIONS],
+    /// Standard deviation of raw Irwin-Hall codebook entries `q_f32`.
+    std: f32,
     /// Pre-grouped by `(c, hi3, lo)` for contiguous 16-wide SIMD inner-loop Viterbi access:
     /// `by_c_hi3_lo[c][hi3][lo] = q_unit[(((hi3 << 4) | lo) << 3) | c]`.
     by_c_hi3_lo: [[[f32; 16]; 8]; 8],
@@ -64,7 +66,8 @@ fn codebook() -> &'static Tq3Codebook {
             q_f32[t] = v;
             var += (v as f64) * (v as f64);
         }
-        let inv_std = 1.0f32 / (var / TQ3_TRANSITIONS as f64).sqrt() as f32;
+        let std = (var / TQ3_TRANSITIONS as f64).sqrt() as f32;
+        let inv_std = 1.0f32 / std;
         let mut by_c_hi3_lo = [[[0.0f32; 16]; 8]; 8];
         for c in 0..8 {
             for hi3 in 0..8 {
@@ -75,8 +78,54 @@ fn codebook() -> &'static Tq3Codebook {
                 }
             }
         }
-        Tq3Codebook { q_f32, by_c_hi3_lo }
+        Tq3Codebook {
+            q_f32,
+            std,
+            by_c_hi3_lo,
+        }
     })
+}
+
+#[inline(always)]
+pub(crate) fn tq3_logical_index(t: usize) -> usize {
+    let hi = t >> 6;
+    let step = (t >> 3) & 7;
+    let pos = t & 7;
+    hi * 64 + step * 8 + PERM8[pos]
+}
+
+pub(crate) fn tq3_codebook_q_f32() -> &'static [f32; TQ3_TRANSITIONS] {
+    &codebook().q_f32
+}
+
+pub(crate) fn tq3_codebook_std() -> f32 {
+    codebook().std
+}
+
+pub(crate) fn pack_tq3_block(
+    sc_f16: u16,
+    init_state: u16,
+    codes: &[u8; TQ3_GROUP_SIZE],
+    out: &mut [u8; TQ3_GROUP_BYTES],
+) {
+    out[0..2].copy_from_slice(&sc_f16.to_le_bytes());
+    out[2..4].copy_from_slice(&init_state.to_le_bytes());
+    let mut words = [0u32; 12];
+    for half in 0..2 {
+        for j in 0..64 {
+            let c = (codes[half * 64 + j] & 7) as u32;
+            let bit = j * 3;
+            let widx = half * 6 + (bit >> 5);
+            let sh = bit & 31;
+            words[widx] |= c << sh;
+            if sh > 29 {
+                words[widx + 1] |= c >> (32 - sh);
+            }
+        }
+    }
+    for (i, w) in words.iter().enumerate() {
+        out[4 + i * 4..8 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
 }
 
 /// Encode one 128-element FWHT-rotated group into 52 bytes (`[f16 sc][u16 init_state][48 B codes]`).
@@ -201,7 +250,6 @@ pub(crate) fn encode_tq3_group(rotated: &[f32; TQ3_GROUP_SIZE], out: &mut [u8; T
 }
 
 /// CPU reference dequantizer of one 52-byte TQ3 group into logical order `[0..128)`.
-#[cfg(test)]
 pub(crate) fn decode_tq3_group(block: &[u8; TQ3_GROUP_BYTES]) -> [f32; TQ3_GROUP_SIZE] {
     let sc = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     let mut state = (u16::from_le_bytes([block[2], block[3]]) & 0x7F) as u32;

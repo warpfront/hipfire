@@ -205,6 +205,9 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
         bits: 4,
+        trellis: false,
+        down_bits: 4,
+        down_trellis: false,
     };
     let (record, report) = solve_expert(
         4,
@@ -290,7 +293,7 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
     let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 4).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4);
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4, false);
     let q = dequant(&scales_f32(&solved.scales), &solved.codes);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
@@ -426,6 +429,10 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         experts: None,
         force: false,
         bits: 4,
+        trellis: false,
+        down_bits: None,
+        down_trellis: false,
+        reuse_gate_up: None,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
     let partial = SolveArgs {
@@ -550,6 +557,10 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         experts: args.experts.clone(),
         force: args.force,
         bits: args.bits,
+        trellis: args.trellis,
+        down_bits: args.down_bits,
+        down_trellis: args.down_trellis,
+        reuse_gate_up: args.reuse_gate_up.clone(),
     }
 }
 
@@ -563,6 +574,9 @@ fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: false,
         bits: 3,
+        trellis: false,
+        down_bits: 3,
+        down_trellis: false,
     };
     let (record, report) = solve_expert(
         0,
@@ -602,4 +616,139 @@ fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
         };
         assert_eq!(decoded.codes[idx], want, "mismatch at index {idx}");
     }
+}
+
+#[test]
+fn tq3_qtip_solve_beats_rtn_and_w3_and_roundtrips_qxc1_v4() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let w3_cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: false,
+        down_bits: 3,
+        down_trellis: false,
+    };
+    let (_, w3_report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &w3_cfg,
+    )
+    .unwrap();
+    let tq3_cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: true,
+        down_bits: 3,
+        down_trellis: true,
+    };
+    let (record, tq3_report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &tq3_cfg,
+    )
+    .unwrap();
+    let w3_obj = w3_report.train.expect("w3 train objective");
+    let tq3_obj = tq3_report.train.expect("tq3 train objective");
+    eprintln!(
+        "gate_up: TQ3-RTN={:.4} -> TQ3-QTIP={:.4} (W3-GPTQ3={:.4}); down: TQ3-RTN={:.4} -> TQ3-QTIP={:.4} (W3-GPTQ3={:.4})",
+        tq3_obj.gate_up.rtn,
+        tq3_obj.gate_up.final_,
+        w3_obj.gate_up.final_,
+        tq3_obj.down.rtn,
+        tq3_obj.down.final_,
+        w3_obj.down.final_,
+    );
+    assert!(
+        tq3_obj.gate_up.final_ < tq3_obj.gate_up.rtn,
+        "TQ3-QTIP gate_up must beat TQ3-RTN"
+    );
+    assert!(
+        tq3_obj.down.final_ < tq3_obj.down.rtn,
+        "TQ3-QTIP down must beat TQ3-RTN"
+    );
+    assert!(
+        tq3_obj.gate_up.final_ < w3_obj.gate_up.final_,
+        "TQ3-QTIP gate_up must beat W3-GPTQ3"
+    );
+    assert!(
+        tq3_obj.down.final_ < w3_obj.down.final_,
+        "TQ3-QTIP down must beat W3-GPTQ3"
+    );
+
+    // Roundtrip through QXC1 v4 wire bytes and pack_tq3().
+    let encoded = record.encode();
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_tq3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 52);
+    let packed_dn = decoded.down.pack_tq3().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 52);
+}
+
+#[test]
+fn asymmetric_tq3_gate_up_mq4_down_roundtrips_qxc1_v5() {
+    let mut rng = Rng(43);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: true,
+        down_bits: 4,
+        down_trellis: false,
+    };
+    let (record, report) = solve_expert(
+        0,
+        2,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let obj = report.train.expect("asymmetric train objective");
+    eprintln!(
+        "asym TQ3+MQ4 (alpha={:.2}): gate_up {:.4} -> {:.4}; down {:.4} -> {:.4}",
+        report.alpha, obj.gate_up.rtn, obj.gate_up.final_, obj.down.rtn, obj.down.final_
+    );
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+
+    let encoded = record.encode();
+    let version = u32::from_le_bytes(encoded[4..8].try_into().unwrap());
+    assert_eq!(version, crate::qwen4_expert_codes::RECORD_VERSION_MIXED);
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_tq3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 52);
+    let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
 }

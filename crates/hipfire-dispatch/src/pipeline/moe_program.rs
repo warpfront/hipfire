@@ -6104,12 +6104,13 @@ fn expert_iu4_facts(
     };
     ExpertIu4Facts {
         capability: p.expert_iu4,
-        requested: match p.expert_iu4.map(|(spec, _)| spec.numerics) {
-            Some(ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine) => {
-                gpu.qwen4_generic_moe_a8_requested()
-            }
-            _ => gpu.moe_sym_iu4_requested(),
-        },
+        requested: !gpu.lane_row_exact_scope
+            && match p.expert_iu4.map(|(spec, _)| spec.numerics) {
+                Some(ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine) => {
+                    gpu.qwen4_generic_moe_a8_requested()
+                }
+                _ => gpu.moe_sym_iu4_requested(),
+            },
         route_rows: gpu.route_rows(p.batch_size),
         min_rows: EXPERT_IU4_MIN_ROWS,
         use_path2: selection.resolution.use_path2,

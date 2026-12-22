@@ -1865,14 +1865,16 @@ fn routed_tensors_symmetric(hfq: &HfqFile, names: &[&str]) -> Result<bool, Qwen4
         let info = hfq.find_tensor_info(name).ok_or_else(|| {
             Qwen4ArtifactError::new(format!("qwen4: routed expert tensor {name} is missing"))
         })?;
-        if (info.quant_type == QWEN4_QT_W3G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+        if (info.quant_type == QWEN4_QT_TQ3G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_TQ3G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W3G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
             || (info.quant_type == QWEN4_QT_W3G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
             || (info.quant_type == QWEN4_QT_W6G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
             || (info.quant_type == QWEN4_QT_W6G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
             || (info.quant_type == QWEN4_QT_W5G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
             || (info.quant_type == QWEN4_QT_W5G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
         {
-            // W3 and W6 are symmetric by construction and carry no zero-point header.
+            // TQ3, W3, W5, and W6 are symmetric by construction and carry no zero-point header.
             continue;
         }
         if info.quant_type != quant_type {

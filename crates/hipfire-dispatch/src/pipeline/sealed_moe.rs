@@ -3291,19 +3291,23 @@ fn with_layer_expert_layout<T>(
         gpu.w5_experts(),
         gpu.mq4_experts_planar(),
     );
-    if let Some(dtype) = call
-        .experts
-        .table
-        .experts
-        .first()
-        .and_then(|e| e.resources().gate_up())
-        .map(|r| r.dtype())
-    {
-        gpu.set_tq3_experts(dtype.is_tq3());
-        gpu.set_w3_experts(dtype.is_w3());
-        gpu.set_w6_experts(dtype.is_w6());
-        gpu.set_w5_experts(dtype.is_w5());
-        gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
+    let prev_down = gpu.down_expert_layout();
+    if let Some(expert) = call.experts.table.experts.first() {
+        if let Some(dtype) = expert.resources().gate_up().map(|r| r.dtype()) {
+            gpu.set_tq3_experts(dtype.is_tq3());
+            gpu.set_w3_experts(dtype.is_w3());
+            gpu.set_w6_experts(dtype.is_w6());
+            gpu.set_w5_experts(dtype.is_w5());
+            gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
+        }
+        let down_dtype = expert.resources().down().dtype();
+        gpu.set_down_expert_layout(
+            down_dtype.is_tq3(),
+            down_dtype.is_w3(),
+            down_dtype.is_w6(),
+            down_dtype.is_w5(),
+            down_dtype.is_mq4_planar(),
+        );
     }
     let out = f(gpu);
     gpu.set_tq3_experts(prev.0);
@@ -3311,6 +3315,13 @@ fn with_layer_expert_layout<T>(
     gpu.set_w6_experts(prev.2);
     gpu.set_w5_experts(prev.3);
     gpu.set_mq4_experts_planar(prev.4);
+    gpu.set_down_expert_layout(
+        prev_down.0,
+        prev_down.1,
+        prev_down.2,
+        prev_down.3,
+        prev_down.4,
+    );
     out
 }
 

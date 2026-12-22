@@ -640,7 +640,7 @@ impl Gpu {
                 self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
             }
         }
-        if self.tq3_experts {
+        if self.tq3_experts || self.down_tq3_experts {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_tq3_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt tq3 gate/up rot tile-run width"))?;
@@ -669,7 +669,7 @@ impl Gpu {
                 )?;
             }
         }
-        if self.w3_experts {
+        if self.w3_experts || self.down_w3_experts {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_w3_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt w3 gate/up rot tile-run width"))?;
@@ -698,7 +698,7 @@ impl Gpu {
                 )?;
             }
         }
-        if self.w6_experts {
+        if self.w6_experts || self.down_w6_experts {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_w6_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt w6 gate/up rot tile-run width"))?;
@@ -727,7 +727,7 @@ impl Gpu {
                 )?;
             }
         }
-        if self.w5_experts {
+        if self.w5_experts || self.down_w5_experts {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_w5_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt w5 gate/up rot tile-run width"))?;
@@ -1174,11 +1174,11 @@ impl Gpu {
         self.bind_thread()?;
         let (generation, live) = self.scratch.int8_mmq_down_live();
         let xp = pending.checked_ptr(generation, live, k, x_src_rows)?;
-        let planar = self.mq4_experts_planar;
-        let tq3 = self.tq3_experts;
-        let w3 = self.w3_experts;
-        let w6 = self.w6_experts;
-        let w5 = self.w5_experts;
+        let planar = self.down_mq4_experts_planar;
+        let tq3 = self.down_tq3_experts;
+        let w3 = self.down_w3_experts;
+        let w6 = self.down_w6_experts;
+        let w5 = self.down_w5_experts;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(true, grouped_rows));
         let (module, src, func) = if tq3 {
             let f = ep_a8_tq3_down_symbol(nt)
@@ -1452,11 +1452,23 @@ impl Gpu {
         if grouped_rows.max(x_src_rows).max(m).max(k) > (i32::MAX as usize) / 2 {
             return Err(err(&format!("{what}: extent exceeds 32-bit slot indices")));
         }
-        let planar = self.mq4_experts_planar;
-        let tq3 = self.tq3_experts;
-        let w3 = self.w3_experts;
-        let w6 = self.w6_experts;
-        let w5 = self.w5_experts;
+        let (planar, tq3, w3, w6, w5) = if down {
+            (
+                self.down_mq4_experts_planar,
+                self.down_tq3_experts,
+                self.down_w3_experts,
+                self.down_w6_experts,
+                self.down_w5_experts,
+            )
+        } else {
+            (
+                self.mq4_experts_planar,
+                self.tq3_experts,
+                self.w3_experts,
+                self.w6_experts,
+                self.w5_experts,
+            )
+        };
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(down, grouped_rows));
         let (module, src, func) = if tq3 {
             let f = if down {

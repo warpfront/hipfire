@@ -53007,6 +53007,7 @@ impl Gpu {
     /// once by the loader before any forward; one layout for every layer of the load.
     pub fn set_mq4_experts_planar(&mut self, planar: bool) {
         self.mq4_experts_planar = planar;
+        self.down_mq4_experts_planar = planar;
     }
 
     /// Whether [`Gpu::set_mq4_experts_planar`] is in force.
@@ -53019,6 +53020,7 @@ impl Gpu {
     /// the A8 WMMA and single-row GEMV launchers then bind their gfx1201 trellis kernels.
     pub fn set_tq3_experts(&mut self, tq3: bool) {
         self.tq3_experts = tq3;
+        self.down_tq3_experts = tq3;
     }
 
     /// Whether [`Gpu::set_tq3_experts`] is in force.
@@ -53030,6 +53032,7 @@ impl Gpu {
     /// are in the 3.125 bpw symmetric planar W3 layout (`W3G256` qt=60 gate/up + `W3G128` qt=61 down).
     pub fn set_w3_experts(&mut self, w3: bool) {
         self.w3_experts = w3;
+        self.down_w3_experts = w3;
     }
 
     /// Whether [`Gpu::set_w3_experts`] is in force.
@@ -53041,6 +53044,7 @@ impl Gpu {
     /// are in the 6.125 bpw symmetric planar W6 layout (`W6G256` qt=62 gate/up + `W6G128` qt=63 down).
     pub fn set_w6_experts(&mut self, w6: bool) {
         self.w6_experts = w6;
+        self.down_w6_experts = w6;
     }
 
     /// Whether [`Gpu::set_w6_experts`] is in force.
@@ -53052,11 +53056,40 @@ impl Gpu {
     /// are in the 5.125 bpw symmetric planar W5 layout (`W5G256` qt=64 gate/up + `W5G128` qt=65 down).
     pub fn set_w5_experts(&mut self, w5: bool) {
         self.w5_experts = w5;
+        self.down_w5_experts = w5;
     }
 
     /// Whether [`Gpu::set_w5_experts`] is in force.
     pub fn w5_experts(&self) -> bool {
         self.w5_experts
+    }
+
+    /// Override the routed-expert `down` projection layout flags independently of `gate_up`
+    /// (for asymmetric expert codecs such as `TQ3G256 + MQ4G128V2` or `W3G256 + W5G128`).
+    pub fn set_down_expert_layout(
+        &mut self,
+        tq3: bool,
+        w3: bool,
+        w6: bool,
+        w5: bool,
+        mq4_planar: bool,
+    ) {
+        self.down_tq3_experts = tq3;
+        self.down_w3_experts = w3;
+        self.down_w6_experts = w6;
+        self.down_w5_experts = w5;
+        self.down_mq4_experts_planar = mq4_planar;
+    }
+
+    /// Current routed-expert `down` projection layout flags `(tq3, w3, w6, w5, mq4_planar)`.
+    pub fn down_expert_layout(&self) -> (bool, bool, bool, bool, bool) {
+        (
+            self.down_tq3_experts,
+            self.down_w3_experts,
+            self.down_w6_experts,
+            self.down_w5_experts,
+            self.down_mq4_experts_planar,
+        )
     }
 
     /// Override `HIPFIRE_QWEN4_MOE32_GU` for this device (the byte oracle toggles it in one process).

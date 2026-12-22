@@ -1173,9 +1173,7 @@ pub(crate) fn run() {
         if args.qwen4_expert_codes.is_some()
             && matches!(
                 args.qwen4_expert_grid,
-                Some(
-                    crate::cli::Qwen4ExpertGrid::Asymmetric | crate::cli::Qwen4ExpertGrid::Trellis3
-                )
+                Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
             )
         {
             eprintln!(
@@ -1264,6 +1262,7 @@ pub(crate) fn run() {
                 w3_experts,
                 w6_experts,
                 w5_experts,
+                args.qwen4_expert_down_grid,
             )
         };
         match result {

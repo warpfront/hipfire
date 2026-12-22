@@ -18644,7 +18644,7 @@ impl Gpu {
                 "gemv_mq4g128v2_moe_ninepath_d4: operand spans too small",
             ));
         }
-        let (module, src, func) = if self.tq3_experts {
+        let (module, src, func) = if self.down_tq3_experts {
             let f = if func.contains("bf16rt") {
                 "gemv_tq3g128_moe_ninepath_d4_bf16rt_gfx1201"
             } else {
@@ -18655,28 +18655,28 @@ impl Gpu {
                 kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
                 f,
             )
-        } else if self.w3_experts {
+        } else if self.down_w3_experts {
             let f = if func.contains("bf16rt") {
                 "gemv_w3g128_moe_ninepath_d4_bf16rt_gfx1201"
             } else {
                 "gemv_w3g128_moe_ninepath_d4_gfx1201"
             };
             ("gemv_w3_moe_k8_gfx12", kernels::GEMV_W3_MOE_K8_GFX12_SRC, f)
-        } else if self.w6_experts {
+        } else if self.down_w6_experts {
             let f = if func.contains("bf16rt") {
                 "gemv_w6g128_moe_ninepath_d4_bf16rt_gfx1201"
             } else {
                 "gemv_w6g128_moe_ninepath_d4_gfx1201"
             };
             ("gemv_w6_moe_k8_gfx12", kernels::GEMV_W6_MOE_K8_GFX12_SRC, f)
-        } else if self.w5_experts {
+        } else if self.down_w5_experts {
             let f = if func.contains("bf16rt") {
                 "gemv_w5g128_moe_ninepath_d4_bf16rt_gfx1201"
             } else {
                 "gemv_w5g128_moe_ninepath_d4_gfx1201"
             };
             ("gemv_w5_moe_k8_gfx12", kernels::GEMV_W5_MOE_K8_GFX12_SRC, f)
-        } else if self.mq4_experts_planar {
+        } else if self.down_mq4_experts_planar {
             let f = if func.contains("bf16rt") {
                 "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"
             } else {

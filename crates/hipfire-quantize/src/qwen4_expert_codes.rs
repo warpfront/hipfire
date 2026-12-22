@@ -47,6 +47,26 @@ pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 pub(crate) const RECORD_VERSION_W6: u32 = 2;
 pub(crate) const RECORD_VERSION_W5: u32 = 3;
+pub(crate) const RECORD_VERSION_TQ3: u32 = 4;
+pub(crate) const RECORD_VERSION_MIXED: u32 = 5;
+
+const CODEC_NIBBLES: u8 = 0;
+const CODEC_W6: u8 = 1;
+const CODEC_W5: u8 = 2;
+const CODEC_TQ3: u8 = 3;
+
+fn matrix_codec_tag(m: &MatrixCodes) -> u8 {
+    let count = m.rows * m.k;
+    if m.hi2.is_empty() {
+        CODEC_NIBBLES
+    } else if m.nibbles.len() == (count / GROUP) * 48 && m.hi2.len() == (count / GROUP) * 2 {
+        CODEC_TQ3
+    } else if m.hi2.len() == count / 8 {
+        CODEC_W5
+    } else {
+        CODEC_W6
+    }
+}
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
 /// Provenance label of `--qwen4-expert-grid symmetric` without records.
@@ -244,6 +264,57 @@ impl MatrixCodes {
             nibbles,
             hi2: hi1,
         })
+    }
+
+    /// Build from packed 52-byte TQ3 blocks (`[f16 sc][u16 init_state][48 B codes]` per 128 weights).
+    pub(crate) fn from_tq3_blocks(rows: usize, k: usize, blocks: &[u8]) -> Result<Self, String> {
+        let count = Self::checked_count(rows, k)?;
+        let groups = count / GROUP;
+        let expected_bytes = groups * 52;
+        if blocks.len() != expected_bytes {
+            return Err(format!(
+                "TQ3 blocks len {} for a {rows}x{k} matrix, expected {expected_bytes}",
+                blocks.len()
+            ));
+        }
+        let mut scales = Vec::with_capacity(groups);
+        let mut init_states = Vec::with_capacity(groups * 2);
+        let mut codes = Vec::with_capacity(groups * 48);
+        for blk in blocks.chunks_exact(52) {
+            scales.push(u16::from_le_bytes([blk[0], blk[1]]));
+            init_states.extend_from_slice(&blk[2..4]);
+            codes.extend_from_slice(&blk[4..52]);
+        }
+        Ok(Self {
+            rows,
+            k,
+            scales,
+            nibbles: codes,
+            hi2: init_states,
+        })
+    }
+
+    /// Re-interleave `QXC1` v4 TQ3 record into wire 52-byte `TQ3G256`/`TQ3G128` blocks.
+    pub(crate) fn pack_tq3(&self) -> Result<Vec<u8>, String> {
+        let count = self.rows * self.k;
+        let groups = count / GROUP;
+        if self.nibbles.len() != groups * 48 || self.hi2.len() != groups * 2 {
+            return Err(format!(
+                "record is not TQ3 v4 (nibbles={}, hi2={}, expected {} / {})",
+                self.nibbles.len(),
+                self.hi2.len(),
+                groups * 48,
+                groups * 2
+            ));
+        }
+        let mut out = vec![0u8; groups * 52];
+        for g in 0..groups {
+            let dst = &mut out[g * 52..(g + 1) * 52];
+            dst[0..2].copy_from_slice(&self.scales[g].to_le_bytes());
+            dst[2..4].copy_from_slice(&self.hi2[g * 2..g * 2 + 2]);
+            dst[4..52].copy_from_slice(&self.nibbles[g * 48..(g + 1) * 48]);
+        }
+        Ok(out)
     }
 
     fn checked_count(rows: usize, k: usize) -> Result<usize, String> {
@@ -481,15 +552,26 @@ pub(crate) struct ExpertRecord {
 
 impl ExpertRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let version = if self.gate_up.hi2.is_empty() && self.down.hi2.is_empty() {
-            RECORD_VERSION
-        } else if self.gate_up.hi2.len() == (self.gate_up.rows * self.gate_up.k) / 8 {
-            RECORD_VERSION_W5
+        let gu_tag = matrix_codec_tag(&self.gate_up);
+        let dn_tag = matrix_codec_tag(&self.down);
+        let version = if gu_tag == dn_tag {
+            match gu_tag {
+                CODEC_NIBBLES => RECORD_VERSION,
+                CODEC_W6 => RECORD_VERSION_W6,
+                CODEC_W5 => RECORD_VERSION_W5,
+                CODEC_TQ3 => RECORD_VERSION_TQ3,
+                _ => unreachable!(),
+            }
         } else {
-            RECORD_VERSION_W6
+            RECORD_VERSION_MIXED
+        };
+        let extra = if version == RECORD_VERSION_MIXED {
+            2
+        } else {
+            0
         };
         let mut out = Vec::with_capacity(
-            HEADER_BYTES + self.gate_up.payload_bytes() + self.down.payload_bytes(),
+            HEADER_BYTES + extra + self.gate_up.payload_bytes() + self.down.payload_bytes(),
         );
         out.extend_from_slice(&RECORD_MAGIC);
         for word in [
@@ -505,12 +587,16 @@ impl ExpertRecord {
         ] {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        for matrix in [&self.gate_up, &self.down] {
+        if version == RECORD_VERSION_MIXED {
+            out.push(gu_tag);
+            out.push(dn_tag);
+        }
+        for (matrix, tag) in [(&self.gate_up, gu_tag), (&self.down, dn_tag)] {
             for scale in &matrix.scales {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
-            if version == RECORD_VERSION_W6 || version == RECORD_VERSION_W5 {
+            if tag != CODEC_NIBBLES {
                 out.extend_from_slice(&matrix.hi2);
             }
         }
@@ -525,7 +611,11 @@ impl ExpertRecord {
             u32::from_le_bytes(bytes[4 + index * 4..8 + index * 4].try_into().unwrap())
         };
         let version = word(0);
-        if version != RECORD_VERSION && version != RECORD_VERSION_W6 && version != RECORD_VERSION_W5
+        if version != RECORD_VERSION
+            && version != RECORD_VERSION_W6
+            && version != RECORD_VERSION_W5
+            && version != RECORD_VERSION_TQ3
+            && version != RECORD_VERSION_MIXED
         {
             return Err(format!("unsupported QXC1 version {version}"));
         }
@@ -534,17 +624,36 @@ impl ExpertRecord {
         let alpha = f32::from_bits(word(4));
         let dims = [word(5), word(6), word(7), word(8)].map(|value| value as usize);
         let mut position = HEADER_BYTES;
+        let tags = if version == RECORD_VERSION_MIXED {
+            if bytes.len() < position + 2 {
+                return Err("QXC1 v5 record truncated before codec tags".to_string());
+            }
+            let t = [bytes[position], bytes[position + 1]];
+            position += 2;
+            t
+        } else {
+            let tag = match version {
+                RECORD_VERSION => CODEC_NIBBLES,
+                RECORD_VERSION_W6 => CODEC_W6,
+                RECORD_VERSION_W5 => CODEC_W5,
+                RECORD_VERSION_TQ3 => CODEC_TQ3,
+                _ => unreachable!(),
+            };
+            [tag, tag]
+        };
         let mut matrices = Vec::with_capacity(2);
-        for (rows, k) in [(dims[0], dims[1]), (dims[2], dims[3])] {
+        for ((rows, k), tag) in [(dims[0], dims[1]), (dims[2], dims[3])]
+            .into_iter()
+            .zip(tags)
+        {
             let count = MatrixCodes::checked_count(rows, k)?;
             let scale_bytes = count / GROUP * 2;
-            let nibble_bytes = count / 2;
-            let hi2_bytes = if version == RECORD_VERSION_W6 {
-                count / 4
-            } else if version == RECORD_VERSION_W5 {
-                count / 8
-            } else {
-                0
+            let (nibble_bytes, hi2_bytes) = match tag {
+                CODEC_NIBBLES => (count / 2, 0),
+                CODEC_W6 => (count / 2, count / 4),
+                CODEC_W5 => (count / 2, count / 8),
+                CODEC_TQ3 => ((count / GROUP) * 48, (count / GROUP) * 2),
+                other => return Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
             };
             let end = position
                 .checked_add(scale_bytes + nibble_bytes + hi2_bytes)

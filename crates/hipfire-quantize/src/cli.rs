@@ -151,6 +151,17 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
+    /// Optional separate routed-expert grid for `down_proj` (defaults to `--qwen4-expert-grid`),
+    /// enabling asymmetric pairs such as `TQ3G256 + MQ4G128V2` (`--qwen4-expert-grid trellis3
+    /// --qwen4-expert-down-grid symmetric`) or `W3G256 + W5G128`.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "GRID",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_down_grid: Option<Qwen4ExpertGrid>,
     /// Explicit non-production bounded fixture mode for exercising the full
     /// transactional writer with a compact local component. Production remains
     /// the default and keeps the pinned checkpoint admission counts.
@@ -649,6 +660,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("qwen4_mq4_layers", &[Qwen4]),
     ("qwen4_w6_layers", &[Qwen4]),
     ("qwen4_expert_grid", &[Qwen4]),
+    ("qwen4_expert_down_grid", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),
     ("base", &[Qwen4StockMtpSidecar, Inkling2Dspark]),
