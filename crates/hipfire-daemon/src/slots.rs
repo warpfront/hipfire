@@ -4353,7 +4353,9 @@ mod tests {
     }
     #[test]
     fn qwen_ar_slot_post_start_errors_release_route_and_reuse_generation() {
-        let _lock = crate::TERMINAL_TEST_LOCK.lock().unwrap();
+        let _lock = crate::TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let cases = [
             (
                 "submit",

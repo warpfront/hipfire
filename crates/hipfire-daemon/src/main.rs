@@ -5531,7 +5531,7 @@ mod tests {
 
     #[test]
     fn zero_generate_attempt_is_rejected_before_lifecycle_admission() {
-        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+        let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_terminal_control();
         batch_clear_all_terminals();
         set_active_attempt_id(0);
@@ -5610,7 +5610,7 @@ mod tests {
 
     #[test]
     fn admitted_generate_errors_are_keyed_and_cleanup_after_emit() {
-        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+        let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_terminal_control();
         batch_clear_all_terminals();
         set_active_attempt_id(0);
@@ -5721,7 +5721,7 @@ mod tests {
     /// would refuse (the pre-protocol gate sent no attempt_id) fails here.
     #[test]
     fn agentic_gate_driver_requests_pass_daemon_wire_validation() {
-        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+        let _lock = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_terminal_control();
         batch_clear_all_terminals();
         set_active_attempt_id(0);

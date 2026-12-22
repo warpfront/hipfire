@@ -270,10 +270,7 @@ mod tests {
             .starts_with("images are not supported at tp>1"));
     }
 
-    /// HIPF-1495: a drive setup error (`BatchDriveError::Gpu` before the
-    /// serve loop) must still give each queued request one terminal.
-    #[test]
-    fn attested_drive_failure_ends_every_queued_request() {
+    mod drive_result {
         use crate::TERMINAL_TEST_LOCK;
         use hipfire_engine::scheduler::{
             BatchDriveError, BatchPendingRequest, BatchSampling, ContinuousBatchScheduler,
@@ -282,73 +279,192 @@ mod tests {
             batch_announce_terminal, batch_clear_all_terminals, clear_terminal_control,
             set_active_attempt_id, AttemptKey,
         };
-        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
-        clear_terminal_control();
-        batch_clear_all_terminals();
-        set_active_attempt_id(0);
+        use serde_json::Value;
 
-        let key = AttemptKey::new("hipf1495-queued", 1495);
-        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
-        let mut sched = ContinuousBatchScheduler::new(1, 128);
-        assert!(sched.enqueue(BatchPendingRequest {
-            key: key.clone(),
-            admission,
-            original_msg: serde_json::json!({}),
-            prompt: String::new(),
-            prompt_tokens: vec![1],
-            started_in_think: false,
-            system: None,
-            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-            max_think_tokens: 0,
-            max_tokens: 1,
-            client_seed: None,
-            sampling: BatchSampling {
-                temp: 0.0,
-                top_p: 1.0,
-                top_k: None,
-                min_p: None,
-                repeat_penalty: 1.0,
-                presence_penalty: 0.0,
-                frequency_penalty: 0.0,
-                repeat_window: 0,
-            },
-        }));
-        let mut batch_scheduler = Some(sched);
-        let mut continuous_batch_size = 4;
-        let mut batch_poisoned = None;
-        let mut out = Vec::new();
-        for _ in 0..2 {
-            super::apply_batch_drive_result(
-                Err(BatchDriveError::Gpu("qwen4 lanes not staged".into())),
+        /// Holds `TERMINAL_TEST_LOCK`, recovering it if an earlier test panicked
+        /// while holding it, and clears terminal state on entry and on drop so
+        /// a failed test leaks no admissions into the next one.
+        struct TerminalState(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+        impl TerminalState {
+            fn enter() -> Self {
+                let guard = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                reset();
+                Self(guard)
+            }
+        }
+
+        impl Drop for TerminalState {
+            fn drop(&mut self) {
+                reset();
+            }
+        }
+
+        fn reset() {
+            batch_clear_all_terminals();
+            clear_terminal_control();
+            set_active_attempt_id(0);
+        }
+
+        /// A scheduler with one admitted, queued request per id.
+        fn queued(ids: &[&str]) -> (ContinuousBatchScheduler, Vec<AttemptKey>) {
+            let mut sched = ContinuousBatchScheduler::new(1, 128);
+            let keys: Vec<AttemptKey> = ids.iter().map(|id| AttemptKey::new(id, 1495)).collect();
+            for key in &keys {
+                let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+                assert!(sched.enqueue(BatchPendingRequest {
+                    key: key.clone(),
+                    admission,
+                    original_msg: serde_json::json!({}),
+                    prompt: String::new(),
+                    prompt_tokens: vec![1],
+                    started_in_think: false,
+                    system: None,
+                    assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+                    max_think_tokens: 0,
+                    max_tokens: 1,
+                    client_seed: None,
+                    sampling: BatchSampling {
+                        temp: 0.0,
+                        top_p: 1.0,
+                        top_k: None,
+                        min_p: None,
+                        repeat_penalty: 1.0,
+                        presence_penalty: 0.0,
+                        frequency_penalty: 0.0,
+                        repeat_window: 0,
+                    },
+                }));
+            }
+            (sched, keys)
+        }
+
+        /// Apply `res` and return the wire events it wrote.
+        fn drive(
+            res: Result<(), BatchDriveError>,
+            batch_scheduler: &mut Option<ContinuousBatchScheduler>,
+            continuous_batch_size: &mut usize,
+            batch_poisoned: &mut Option<String>,
+        ) -> Vec<Value> {
+            let mut out = Vec::new();
+            super::super::apply_batch_drive_result(
+                res,
                 "[test]",
-                super::GenerationRoute::Qwen4Ar,
+                super::super::GenerationRoute::Qwen4Ar,
                 &mut out,
+                batch_scheduler,
+                continuous_batch_size,
+                batch_poisoned,
+            );
+            std::str::from_utf8(&out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        /// HIPF-1495: a drive setup error (`BatchDriveError::Gpu` before the
+        /// serve loop) must still give each queued request one terminal.
+        #[test]
+        fn attested_drive_failure_ends_every_queued_request() {
+            let _state = TerminalState::enter();
+            let (sched, keys) = queued(&["hipf1495-queued-a", "hipf1495-queued-b"]);
+            let mut batch_scheduler = Some(sched);
+            let mut continuous_batch_size = 4;
+            let mut batch_poisoned = None;
+            let gpu = || Err(BatchDriveError::Gpu("qwen4 lanes not staged".into()));
+            let events = drive(
+                gpu(),
                 &mut batch_scheduler,
                 &mut continuous_batch_size,
                 &mut batch_poisoned,
             );
+            assert_eq!(events.len(), keys.len(), "{events:?}");
+            for key in &keys {
+                let event = events
+                    .iter()
+                    .find(|e| e["id"] == key.id)
+                    .unwrap_or_else(|| panic!("no terminal for {}: {events:?}", key.id));
+                assert_eq!(event["type"], "error");
+                assert_eq!(event["attempt_id"], key.attempt_id);
+                assert_eq!(event["class"], "gpu");
+                assert_eq!(event["retryable"], false);
+                assert_eq!(event["rolled_back"], false);
+                assert_eq!(event["message"], "batch GPU error: qwen4 lanes not staged");
+            }
+            let sched = batch_scheduler
+                .as_ref()
+                .expect("attested failure keeps the scheduler");
+            assert!(sched.inbox.is_empty() && sched.pending.is_empty());
+            let again = drive(
+                gpu(),
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
+            assert!(
+                again.is_empty(),
+                "a second failure writes no second terminal: {again:?}"
+            );
+            assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
+            for key in &keys {
+                assert!(
+                    batch_announce_terminal(&key.id, key.attempt_id).is_some(),
+                    "the terminal retires the admission, so a same-key retry is admitted"
+                );
+            }
         }
-        let events: Vec<serde_json::Value> = std::str::from_utf8(&out)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0]["type"], "error");
-        assert_eq!(events[0]["id"], key.id);
-        assert_eq!(events[0]["attempt_id"], key.attempt_id);
-        let sched = batch_scheduler
-            .as_ref()
-            .expect("attested failure keeps the scheduler");
-        assert!(sched.inbox.is_empty() && sched.pending.is_empty());
-        assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
-        assert!(
-            batch_announce_terminal(&key.id, key.attempt_id).is_some(),
-            "the terminal retires the admission, so a same-key retry is admitted"
-        );
 
-        batch_clear_all_terminals();
-        clear_terminal_control();
-        set_active_attempt_id(0);
+        /// A clean drive leaves the queue to the serve loop: no terminal, the
+        /// requests stay queued and admitted.
+        #[test]
+        fn ok_drive_leaves_queued_requests_alone() {
+            let _state = TerminalState::enter();
+            let (sched, keys) = queued(&["hipf1565-ok-a", "hipf1565-ok-b"]);
+            let mut batch_scheduler = Some(sched);
+            let mut continuous_batch_size = 4;
+            let mut batch_poisoned = None;
+            let events = drive(
+                Ok(()),
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
+            assert!(events.is_empty(), "{events:?}");
+            let sched = batch_scheduler.as_ref().expect("ok keeps the scheduler");
+            assert_eq!((continuous_batch_size, batch_poisoned), (4, None));
+            for key in &keys {
+                assert!(sched.pending.contains_key(key) && sched.inbox.contains(key));
+                assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+            }
+        }
+
+        /// An unattested failure retires the scheduler without writing a
+        /// terminal: the queued admissions stay live so the generate handler
+        /// can claim each poison refusal.
+        #[test]
+        fn poisoned_drive_retires_scheduler_and_keeps_admissions() {
+            let _state = TerminalState::enter();
+            let (sched, keys) = queued(&["hipf1565-poisoned-a", "hipf1565-poisoned-b"]);
+            let mut batch_scheduler = Some(sched);
+            let mut continuous_batch_size = 4;
+            let mut batch_poisoned = None;
+            let events = drive(
+                Err(BatchDriveError::Poisoned("lane state unknown".into())),
+                &mut batch_scheduler,
+                &mut continuous_batch_size,
+                &mut batch_poisoned,
+            );
+            assert!(events.is_empty(), "{events:?}");
+            assert!(batch_scheduler.is_none());
+            assert_eq!(continuous_batch_size, 1);
+            assert_eq!(batch_poisoned.as_deref(), Some("lane state unknown"));
+            for key in &keys {
+                assert!(
+                    batch_announce_terminal(&key.id, key.attempt_id).is_none(),
+                    "the queued admission stays live"
+                );
+            }
+        }
     }
 }
