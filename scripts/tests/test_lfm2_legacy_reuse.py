@@ -28,11 +28,16 @@ NGRAM_ENV = {
     "HIPFIRE_NGRAM_MIN_COUNT": "2",
 }
 NGRAM_LOAD = {"ngram_draft": True, "ngram_k": 12, "ngram_min_count": 2}
-FIRST = [{"role": "user", "content": "Write two short paragraphs about the color red."}]
+FIRST = [{"role": "user", "content": "State the capital of France in one short sentence."}]
 LONG = (
     "The river town wakes early. Bakers light their ovens, fishermen check their nets, "
     "and the old bridge creaks as the first carts cross it. "
 ) * 80 + "Summarize this text in one sentence."
+
+
+def visible_text(row):
+    toks = "".join(val for kind, val in row["events"] if kind == "token")
+    return toks if toks else row["text"]
 
 
 def turn(daemon, rid, messages, limit, loop, **options):
@@ -50,10 +55,10 @@ def turn(daemon, rid, messages, limit, loop, **options):
 
 def conversation(daemon):
     """Run turn 1, then a warm follow-up (proving live/snapshot reuse), then turn 1 again."""
-    answer = turn(daemon, "a1", FIRST, 64, "engine")
+    answer = turn(daemon, "a1", FIRST, 128, "engine")
     followup = FIRST + [
-        {"role": "assistant", "content": answer["text"]},
-        {"role": "user", "content": "Now name a second one and say why it is primary."},
+        {"role": "assistant", "content": visible_text(answer)},
+        {"role": "user", "content": "Now name a river that runs through it."},
     ]
     warm = turn(daemon, "warm", followup, 48, "engine")
     assert warm["done"]["cached_tokens"] > 0, warm["done"]
@@ -63,7 +68,7 @@ def conversation(daemon):
 def check_ar(daemon, model):
     daemon.load(model, {"max_seq": MAX_SEQ, "continuous_batch_size": 1, "speculation": "off"})
     followup, warm = conversation(daemon)
-    turn(daemon, "again", FIRST, 64, "engine")
+    turn(daemon, "again", FIRST, 128, "engine")
     turn(
         daemon,
         "b",
@@ -88,7 +93,7 @@ def check_ngram(daemon, model):
     long_msg = [{"role": "user", "content": LONG}]
     probe = turn(daemon, "b-probe", long_msg, 1, None)["done"]
     budget = MAX_SEQ - probe["cached_tokens"] - probe["prefill_tokens"]
-    turn(daemon, "again", FIRST, 64, "engine")
+    turn(daemon, "again", FIRST, 128, "engine")
     # prompt + budget fits the context, prompt + budget + one draft block does not.
     turn(daemon, "b", long_msg, budget, "legacy")
     resumed = turn(daemon, "a2", followup, 48, "engine")

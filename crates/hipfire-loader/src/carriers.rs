@@ -14660,7 +14660,6 @@ impl Carrier for Lfm2MoeCarrier {
                 domain,
                 session_budget,
             ));
-            bundle.set_turn_end_token(meta.tokenizer.special_token_id("<|im_end|>"));
             if session_budget > 0 {
                 eprintln!(
                     "  lfm2 session cache: {} MiB budget, {} MiB per {}-token snapshot",

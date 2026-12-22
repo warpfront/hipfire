@@ -144,6 +144,10 @@ pub trait LaneStateFamily: LaneEpoch {
     fn runs_windows(&self) -> bool {
         true
     }
+    /// [`MeshLanes::prefers_lane_prefill`].
+    fn prefers_lane_prefill(&self) -> bool {
+        false
+    }
     /// The resident target, for one draft round over the caches of every
     /// window lane ([`crate::spec_eagle::draft_lanes`]). `None` drafts each
     /// lane in turn on its swapped-in caches.
@@ -1038,6 +1042,10 @@ impl<F: LaneStateFamily> MeshLanes for F {
             }
         }
         LaneStateFamily::joint_prompt_rows(self)
+    }
+
+    fn prefers_lane_prefill(&self) -> bool {
+        LaneStateFamily::prefers_lane_prefill(self)
     }
 
     fn prefill_joint(

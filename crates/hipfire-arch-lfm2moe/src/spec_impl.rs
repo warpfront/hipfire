@@ -362,6 +362,33 @@ impl SpecTarget for Lfm2MoeBundle {
         Ok(())
     }
 
+    fn repair_committed_prefix(
+        &mut self,
+        gpu: &mut Gpu,
+        scratch: &mut dyn SpecScratch,
+        window_start: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let s = scratch
+            .as_any_mut()
+            .downcast_mut::<Lfm2MoeSpecScratch>()
+            .ok_or("repair_committed_prefix: scratch is not Lfm2MoeSpecScratch")?;
+        self.restore_conv(&s.conv_snap, gpu)?;
+        for (i, &tok) in replay.iter().enumerate() {
+            let pos = (window_start + i) as u32;
+            decode_device(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                tok,
+                pos,
+                false,
+            )?;
+        }
+        Ok(true)
+    }
+
     fn eos_token(&self) -> u32 {
         self.eos_tok
     }

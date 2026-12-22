@@ -957,9 +957,14 @@ impl Driver {
                 )
             {
                 if let Some(tok) = m.tokenizer.as_ref() {
-                    let im_end = tok.encode("<|im_end|>");
-                    if im_end.len() == 1 && !eos.contains(&im_end[0]) {
-                        eos.push(im_end[0]);
+                    let im_end = tok.special_token_id("<|im_end|>").or_else(|| {
+                        let ids = tok.encode("<|im_end|>");
+                        (ids.len() == 1).then(|| ids[0])
+                    });
+                    if let Some(id) = im_end {
+                        if !eos.contains(&id) {
+                            eos.push(id);
+                        }
                     }
                     if route == GenerationRoute::QwenAr {
                         for id in tok.terminator_ids() {
@@ -2865,6 +2870,17 @@ impl Batch for Ctx<'_> {
         };
         let fits = route && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
         (takes && fits).then_some(rows)
+    }
+
+    fn joins_with_peers(&mut self, idx: usize) -> bool {
+        let Some(live) = self.lives[idx].as_ref() else {
+            return false;
+        };
+        live.spec.is_some()
+            && self
+                .state
+                .engine_lanes()
+                .is_some_and(|lanes| lanes.windows() && lanes.prefers_lane_prefill())
     }
 
     /// Records give their lanes up until every prompt has one (none when the

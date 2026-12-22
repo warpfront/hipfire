@@ -54,11 +54,6 @@ impl Lfm2MoeBundle {
         self.engine.session = Some(SessionDriver::new(cache));
     }
 
-    /// Set the `<|im_end|>` token id used for message-boundary snapshots.
-    pub fn set_turn_end_token(&mut self, token: Option<u32>) {
-        self.engine.turn_end_token = token;
-    }
-
     /// Device bytes of one snapshot at [`SESSION_STRIDE`] rows.
     pub fn session_snapshot_bytes(&self) -> usize {
         let p = SESSION_STRIDE.min(self.state.max_seq);
@@ -116,13 +111,7 @@ impl SessionState for Lfm2MoeBundle {
     }
 
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
-        stride_boundaries(
-            SESSION_STRIDE,
-            prompt,
-            self.engine.turn_end_token,
-            after,
-            up_to,
-        )
+        stride_boundaries(SESSION_STRIDE, prompt, None, after, up_to)
     }
 
     fn snapshot_parts(

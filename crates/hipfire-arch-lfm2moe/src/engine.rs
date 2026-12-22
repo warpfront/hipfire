@@ -553,8 +553,6 @@ impl Lfm2Lanes {
 pub struct Lfm2EngineState {
     pub mesh_state: Vec<StateEntry>,
     pub(crate) session: Option<SessionDriver>,
-    /// Tokenizer `<|im_end|>` id for message-boundary session snapshots.
-    pub(crate) turn_end_token: Option<u32>,
     /// Active prompt tokens stashed during `SpecTarget::session_begin` so
     /// `spec_advance` can capture snapshots at planned boundaries.
     pub(crate) spec_prompt: Vec<u32>,
@@ -569,7 +567,6 @@ impl Lfm2EngineState {
         Self {
             mesh_state: lfm2_state_manifest(cfg),
             session: None,
-            turn_end_token: None,
             spec_prompt: Vec::new(),
             resident_turn_start: 0,
             lanes: None,
@@ -1425,11 +1422,29 @@ impl LaneStateFamily for Lfm2MoeBundle {
         }
         self.state.n_tokens = keep;
         self.state.kv.compact_offset = 0;
+        // A finished window lane stops with its final emitted seed unrun
+        // (`tokens.len() == lane_pos + 1`), whereas a resident turn's terminal
+        // flush ran it. Advance that one token here so the restored record
+        // continues at the same row a resident turn would.
+        let mut adopted = keep;
+        if !use_mark && tokens.len() == keep + 1 && keep < self.state.max_seq {
+            forward::decode_device(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                tokens[keep],
+                keep as u32,
+                false,
+            )
+            .map_err(LaneTransferError::Transferred)?;
+            adopted = tokens.len();
+        }
         if let Some(session) = self.engine.session.as_mut() {
             let route = drafter
                 .and_then(|d| d.session_route())
                 .unwrap_or(SessionRoute::Ar);
-            session.adopt_live(&tokens[..keep], route);
+            session.adopt_live(&tokens[..adopted], route);
         }
         Ok(())
     }
@@ -1585,6 +1600,10 @@ impl LaneStateFamily for Lfm2MoeBundle {
 
     fn joint_prompt_rows(&self) -> usize {
         self.state.max_seq.saturating_sub(1)
+    }
+
+    fn prefers_lane_prefill(&self) -> bool {
+        true
     }
 
     fn prefill_joint_lanes(

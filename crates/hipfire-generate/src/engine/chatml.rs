@@ -245,9 +245,16 @@ impl ChatMlStream {
         if !action.store {
             return;
         }
-        let im_end = tokenizer.encode("<|im_end|>");
-        let im_end = (im_end.len() == 1).then(|| im_end[0]);
-        let nl: std::collections::HashSet<u32> = tokenizer.encode("\n").into_iter().collect();
+        let im_end = tokenizer.special_token_id("<|im_end|>").or_else(|| {
+            let ids = tokenizer.encode("<|im_end|>");
+            (ids.len() == 1).then(|| ids[0])
+        });
+        let bos_prefix = tokenizer.encode("").len();
+        let nl: std::collections::HashSet<u32> = tokenizer
+            .encode("\n")
+            .into_iter()
+            .skip(bos_prefix)
+            .collect();
         let seq = crate::qwen::qwen_dflash_cache_seq(streamed, im_end, &nl);
         let started_in_think = spec.started_in_think;
         let _ = apply_turn_cache_action(

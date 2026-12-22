@@ -3535,7 +3535,7 @@ pub fn generate_dflash(
             max_think_tokens,
         ) {
             Ok((tokens, opens_think)) => {
-                started_in_think |= opens_think;
+                started_in_think = opens_think;
                 tokens
             }
             Err(message) => {
@@ -3635,13 +3635,13 @@ pub fn generate_dflash(
     };
     let tokenizer = m.tokenizer.as_ref().unwrap();
 
-    // `im_end_token` is still needed downstream for the EOS check.
-    let im_end = tokenizer.encode("<|im_end|>");
-    let im_end_token = if im_end.len() == 1 {
-        Some(im_end[0])
-    } else {
-        None
-    };
+    // `im_end_token` is still needed downstream for the EOS check and turn-cache
+    // trailer trim; `special_token_id` handles tokenizers with `add_bos_token`
+    // where `encode("<|im_end|>")` returns `[bos, im_end]`.
+    let im_end_token = tokenizer.special_token_id("<|im_end|>").or_else(|| {
+        let im_end = tokenizer.encode("<|im_end|>");
+        (im_end.len() == 1).then(|| im_end[0])
+    });
 
     // DFlash ctx-capacity downgrade. The draft's context-indexed structures
     // (target_hidden, per-layer K/V caches, hidden ring) are sized at load to

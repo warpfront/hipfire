@@ -138,6 +138,11 @@ pub trait Batch {
     /// Whether queued `idx` may prefill cold in a lane of its own beside
     /// other queued prompts ([`Self::prefill_joint`]): its prompt rows.
     fn joins(&mut self, idx: usize) -> Option<usize>;
+    /// Whether a lone queued `idx` should prefill straight into a free lane
+    /// when peer lanes are already decoding (keeping `k=1` on resident state).
+    fn joins_with_peers(&mut self, _idx: usize) -> bool {
+        false
+    }
     /// Prefill every queued `idxs` cold into a lane of its own, the prompts
     /// in joint forwards: each one's run and, in order, its prompt's final
     /// logits row ([`Next::Logits`], the run picks the first token) or, in a
@@ -383,9 +388,17 @@ impl Scheduler {
         let lane_count = self.lanes().count();
         let held = lane_count + usize::from(self.resident.is_some());
         let free = b.lane_capacity().saturating_sub(held);
-        // A lone queued prompt never joins: it starts on the resident state
-        // without the per-prompt admission checks.
-        if self.queue.len() < 2 || free < 2 {
+        // A lone queued prompt joins only when peer lanes are already decoding
+        // and the family prefers batched lane prefill over serial resident
+        // prefill plus park copy.
+        let allow_lone_peer = lane_count > 0
+            && self.resident.is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|&idx| b.joins_with_peers(idx));
+        let min_pick = if allow_lone_peer { 1 } else { 2 };
+        if self.queue.len() < min_pick || free < min_pick {
             return;
         }
         let has_window_lanes = self
@@ -418,7 +431,7 @@ impl Scheduler {
             rows += n;
             picked.push(idx);
         }
-        if picked.len() < 2 {
+        if picked.len() < min_pick {
             return;
         }
         let runs = match b.prefill_joint(&picked) {
