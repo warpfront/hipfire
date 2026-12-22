@@ -9752,8 +9752,7 @@ mod tests {
             }
             _ => panic!("expected prefill selection"),
         }
-        let verify_ctx = ctx
-            .clone()
+        let verify_ctx = DispatchCtx::for_test("gfx1151")
             .with_workload(crate::context::DispatchWorkload::SpeculativeVerify);
         let verify_call = seal_prefill(experts, &verify_ctx, wide)
             .expect("biased sigmoid speculative verify seals");
@@ -9782,11 +9781,62 @@ mod tests {
             "selection_bias on softmax must be refused"
         );
 
+        let mut precomputed = base;
+        precomputed.prelude.selection_bias = Some(crate::families::moe::MoeSelectionBias {
+            scores: crate::families::moe::MoeScores::Precomputed,
+            ..bias
+        });
+        assert!(
+            seal_prefill(experts, &ctx, precomputed).is_err(),
+            "biased prefill requires MoeScores::Sigmoid"
+        );
+
+        let mut bad_k0 = base;
+        bad_k0.k_top = 0;
+        assert!(
+            seal_prefill(experts, &ctx, bad_k0).is_err(),
+            "biased sigmoid prefill k_top=0 must be refused"
+        );
+
+        let mut bad_k9 = base;
+        bad_k9.k_top = crate::families::moe::MOE_BIASED_SIGMOID_MAX_K + 1;
+        assert!(
+            seal_prefill(experts, &ctx, bad_k9).is_err(),
+            "biased sigmoid prefill k_top>8 must be refused"
+        );
+
         let mut no_bias_k4 = base;
         no_bias_k4.prelude.selection_bias = None;
         assert!(
             seal_prefill(experts, &ctx, no_bias_k4).is_err(),
             "unbiased routed-only k_top=4 must remain refused"
+        );
+
+        // n_exp > 256 must be refused for biased sigmoid prefill.
+        let big_table = self::table(257, DType::MQ4G256);
+        let mut big_cache = big_table.prepare_binding(0, 1, 0).unwrap();
+        let big_fixture = live_fixture(&big_table, 0x9C_0000);
+        bind_fixture(&big_table, &mut big_cache, &big_fixture);
+        let big_experts = BoundMoeExperts::from_cache(&big_table, &big_cache).unwrap();
+        let big_bias_buf = f32_elems(0x9D_0000, 257);
+        let big_rl = f32_matrix(0x9D_2000, base.batch_size, 257);
+        let big_router = shaped_weight(&big_rl, DType::Q8_0, 257, 4);
+        let mut big_nexp = base;
+        big_nexp.n_exp = 257;
+        big_nexp.routed_experts = &big_fixture.routed;
+        big_nexp.expert_gate_up_ptrs = &big_fixture.gate_up_ptrs;
+        big_nexp.expert_down_ptrs = &big_fixture.down_ptrs;
+        big_nexp.prelude.router = big_router;
+        big_nexp.prelude.router_logits = &big_rl;
+        big_nexp.prelude.router_scores = &big_rl;
+        big_nexp.prelude.selection_bias = Some(crate::families::moe::MoeSelectionBias {
+            bias: &big_bias_buf,
+            route_scale: 1.0,
+            scores: crate::families::moe::MoeScores::Sigmoid,
+        });
+        assert!(
+            seal_prefill(big_experts, &ctx, big_nexp).is_err(),
+            "biased sigmoid prefill n_exp>256 must be refused"
         );
     }
     /// Rank-0/root fixtures for the routed-contrib tests: plan-bound table

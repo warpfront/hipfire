@@ -45,7 +45,8 @@ pub use forward_batch::{
     prepare_decode_batch_inputs_lfm,
 };
 pub use lfm2moe::{
-    engine_lane_formats_supported, load_weights_from_source, Lfm2MoeState, Lfm2MoeWeights,
+    engine_auto_formats_supported, engine_lane_formats_supported, load_weights_from_source,
+    Lfm2MoeState, Lfm2MoeWeights,
 };
 pub use spec_impl::Lfm2MoeBundle;
 /// Architecture id for LFM2.5-MoE.

@@ -1483,13 +1483,69 @@ impl LaneStateFamily for Lfm2MoeBundle {
             .lanes
             .as_ref()
             .ok_or("no LFM2 engine lanes staged")?;
+        let live = &staged.live_slabs[lane];
+        let snap = &staged.snap_slabs[lane];
+        copy_regions(
+            gpu,
+            &[CopyRegion {
+                dst: &snap.buf,
+                dst_offset: 0,
+                src: &live.buf,
+                src_offset: 0,
+                bytes: live.buf.size(),
+            }],
+        )
+        .map_err(|e| format!("lfm2 singleton window conv snapshot: {e:?}"))?;
         transpose_slab_to_cm(
             gpu,
-            &staged.live_slabs[lane],
+            live,
             &staged.conv_cm[lane],
             self.config.hidden_size,
             self.config.conv_kernel_size - 1,
         )
+    }
+
+    fn trim_singleton_window_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: usize,
+        start_pos: usize,
+        kept_block: &[u32],
+    ) -> Result<()> {
+        let n_conv = self.config.num_conv_layers();
+        if n_conv > 0 {
+            let staged = self
+                .engine
+                .lanes
+                .as_ref()
+                .ok_or("no LFM2 engine lanes staged")?;
+            transpose_slab_to_cm(
+                gpu,
+                &staged.snap_slabs[lane],
+                &staged.conv_cm[lane],
+                self.config.hidden_size,
+                self.config.conv_kernel_size - 1,
+            )?;
+        }
+        let resident = self.state.n_tokens;
+        let _ = self.swap_window_lane(lane, start_pos);
+        let replay = (|| -> Result<()> {
+            for (i, &tok) in kept_block.iter().enumerate() {
+                forward::decode_device(
+                    &self.config,
+                    &self.weights,
+                    &mut self.state,
+                    gpu,
+                    tok,
+                    (start_pos + i) as u32,
+                    false,
+                )?;
+            }
+            Ok(())
+        })();
+        let _ = self.swap_window_lane(lane, resident);
+        replay?;
+        self.finish_window_lane(gpu, lane)
     }
 
     fn finish_window_lane(&mut self, gpu: &mut Gpu, lane: usize) -> Result<()> {

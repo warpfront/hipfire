@@ -91,6 +91,10 @@ impl NgramDrafter {
         self.request_local = true;
         self
     }
+
+    pub fn is_request_local(&self) -> bool {
+        self.request_local
+    }
 }
 
 impl BlockDrafter for NgramDrafter {
@@ -362,6 +366,10 @@ impl<D: BlockDrafter> ChainSpeculator<D> {
     #[cfg(test)]
     pub(crate) fn drafter_mut(&mut self) -> &mut D {
         &mut self.drafter
+    }
+
+    pub fn drafter(&self) -> &D {
+        &self.drafter
     }
 }
 

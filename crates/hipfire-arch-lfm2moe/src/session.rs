@@ -180,3 +180,217 @@ impl SessionState for Lfm2MoeBundle {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Lfm2MoeConfig, MixerKind};
+    use crate::engine::Lfm2EngineState;
+    use crate::lfm2moe::{
+        AttnWeights, ConvWeights, DenseFfn, Ffn, Lfm2MoeLayerWeights, Lfm2MoeState, Lfm2MoeWeights,
+        Mixer,
+    };
+    use hipfire_runtime::llama::{EmbeddingFormat, KvCache, VMode, WeightTensor};
+    use rdna_compute::{DType, GpuTensor};
+
+    fn dummy_tensor(dtype: DType, elems: usize) -> GpuTensor {
+        GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(0x2000 as *mut std::ffi::c_void, elems * 4)
+            },
+            shape: vec![elems],
+            dtype,
+        }
+    }
+
+    fn dummy_wt(m: usize, k: usize) -> WeightTensor {
+        WeightTensor {
+            buf: dummy_tensor(DType::Q8_0, m * k),
+            gpu_dtype: DType::Q8_0,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        }
+    }
+
+    fn dummy_bundle(max_seq: usize, n_tokens: usize, poisoned: bool) -> Lfm2MoeBundle {
+        let cfg = Lfm2MoeConfig {
+            hidden_size: 64,
+            vocab_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 2,
+            head_dim: 32,
+            intermediate_size: 128,
+            moe_intermediate_size: 0,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            num_dense_layers: 2,
+            conv_kernel_size: 3,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: max_seq,
+            routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
+            use_expert_bias: true,
+            tie_word_embeddings: true,
+            layer_types: vec![MixerKind::Conv, MixerKind::Attention],
+            reap_keep: None,
+        };
+        let weights = Lfm2MoeWeights {
+            embed: dummy_tensor(DType::Q8_0, 128 * 64),
+            embd_format: EmbeddingFormat::Q8_0,
+            embedding_norm: dummy_tensor(DType::F32, 64),
+            lm_head: dummy_wt(128, 64),
+            layers: vec![
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 64),
+                    mixer: Mixer::Conv(ConvWeights {
+                        in_proj: dummy_wt(192, 64),
+                        conv_weight: dummy_tensor(DType::F32, 64 * 3),
+                        out_proj: dummy_wt(64, 64),
+                        conv_state_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 64),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(128, 64),
+                        w3: dummy_wt(128, 64),
+                        w2: dummy_wt(64, 128),
+                    }),
+                },
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 64),
+                    mixer: Mixer::Attention(AttnWeights {
+                        wq: dummy_wt(64, 64),
+                        wk: dummy_wt(64, 64),
+                        wv: dummy_wt(64, 64),
+                        wo: dummy_wt(64, 64),
+                        q_norm: dummy_tensor(DType::F32, 32),
+                        k_norm: dummy_tensor(DType::F32, 32),
+                        kv_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 64),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(128, 64),
+                        w3: dummy_wt(128, 64),
+                        w2: dummy_wt(64, 128),
+                    }),
+                },
+            ],
+        };
+        let kv_row_bytes = 64 * 4;
+        let kv = KvCache {
+            k_gpu: vec![dummy_tensor(DType::F32, max_seq * (kv_row_bytes / 4))],
+            v_gpu: vec![dummy_tensor(DType::F32, max_seq * (kv_row_bytes / 4))],
+            k_scales: Vec::new(),
+            v_scales: Vec::new(),
+            kv_dim: 64,
+            max_seq,
+            physical_cap: max_seq,
+            n_kv_heads: 2,
+            head_dim: 32,
+            quantized: true,
+            quant_q8: true,
+            quant_int8: false,
+            quant_hfq4: false,
+            quant_asym4: false,
+            quant_asym3: false,
+            quant_asym2: false,
+            boundary_layers: 0,
+            givens_cos: None,
+            givens_sin: None,
+            quant_fwht: false,
+            quant_bf16: false,
+            quant_fp8: false,
+            v_mode: VMode::Q8,
+            layer_is_boundary: vec![false],
+            compact_offset: 0,
+            admitted_tokens: None,
+        };
+        let state = Lfm2MoeState {
+            kv,
+            conv_states: vec![dummy_tensor(DType::F32, 64 * 2)],
+            pos_buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(0x3000 as *mut std::ffi::c_void, 4)
+            },
+            graph_warmed_up: false,
+            retained_warmed_up: false,
+            retained_state_poisoned: poisoned,
+            max_seq,
+            n_tokens,
+            h: dummy_tensor(DType::F32, 64),
+            tmp: dummy_tensor(DType::F32, 64),
+            fa_q: dummy_tensor(DType::F32, 64),
+            fa_k: dummy_tensor(DType::F32, 64),
+            fa_v: dummy_tensor(DType::F32, 64),
+            fa_attn_out: dummy_tensor(DType::F32, 64),
+            conv_bcx: dummy_tensor(DType::F32, 192),
+            conv_y: dummy_tensor(DType::F32, 64),
+            ffn_tmp: dummy_tensor(DType::F32, 64),
+            ffn_x_rot: dummy_tensor(DType::F32, 64),
+            dense_gate: dummy_tensor(DType::F32, 128),
+            dense_up: dummy_tensor(DType::F32, 128),
+            dense_act: dummy_tensor(DType::F32, 128),
+            router_logits: dummy_tensor(DType::F32, 4),
+            topk_indices: dummy_tensor(DType::F32, 4),
+            topk_weights: dummy_tensor(DType::F32, 4),
+            gate_batch: dummy_tensor(DType::F32, 4),
+            up_batch: dummy_tensor(DType::F32, 4),
+            rot_batch: dummy_tensor(DType::F32, 4),
+            down_expanded: dummy_tensor(DType::F32, 4),
+            final_norm_buf: dummy_tensor(DType::F32, 64),
+            logits: dummy_tensor(DType::F32, 128),
+        };
+        Lfm2MoeBundle {
+            engine: Lfm2EngineState::new(&cfg),
+            config: cfg,
+            weights,
+            state,
+            eos_tok: 2,
+            stop_tokens: vec![2],
+            vision_config: None,
+            vision_weights: None,
+        }
+    }
+
+    #[test]
+    fn session_snapshot_parts_cover_all_kv_and_conv_layers_and_reject_mismatches() {
+        let mut b = dummy_bundle(512, 128, false);
+        assert_eq!(
+            b.snapshot_scope(SessionRoute::Ar),
+            Some("lfm2/q8/seq512".to_string())
+        );
+        assert_eq!(
+            b.snapshot_scope(SessionRoute::Mtp),
+            Some("lfm2/q8/seq512".to_string())
+        );
+        assert_eq!(b.live_position(SessionRoute::Ar), Some(128));
+        assert_eq!(
+            b.session_snapshot_bytes(),
+            2 * (64 * 4) * SESSION_STRIDE + 64 * 2 * 4
+        );
+
+        let parts = b
+            .snapshot_parts(SessionRoute::Ar, 128)
+            .expect("aligned snapshot captures KV + conv");
+        assert_eq!(meta_position(&parts.meta).unwrap(), 128);
+        assert_eq!(parts.layout.rows.len(), 2, "1 attn layer => K + V streams");
+        assert_eq!(parts.layout.rows[0].rows, 128);
+        assert_eq!(parts.layout.fixed.len(), 1, "1 conv layer => 1 fixed part");
+        assert_eq!(parts.layout.fixed[0].bytes, 64 * 2 * 4);
+
+        assert!(
+            b.snapshot_parts(SessionRoute::Ar, 64).is_err(),
+            "position mismatch must be refused"
+        );
+        assert!(meta_position(&[1, 2, 3]).is_err());
+
+        let mut poisoned = dummy_bundle(512, 128, true);
+        assert_eq!(poisoned.live_position(SessionRoute::Ar), None);
+        assert!(poisoned.snapshot_parts(SessionRoute::Ar, 128).is_err());
+    }
+}

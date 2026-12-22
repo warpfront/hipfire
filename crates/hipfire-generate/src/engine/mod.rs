@@ -269,11 +269,12 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
             is_maple: m.maple().is_some(),
             is_dots_ocr: m.dots_ocr().is_some(),
             lfm2_text: m.lfm2moe().is_some_and(|b| {
-                b.vision_weights.is_none()
-                    && m.pp == 1
-                    && m.ep.is_none()
-                    && hipfire_arch_lfm2moe::engine_lane_formats_supported(&b.config, &b.weights)
-                        .is_ok()
+                lfm2_auto_text(
+                    b.vision_weights.is_some(),
+                    m.pp,
+                    m.ep.is_some(),
+                    hipfire_arch_lfm2moe::engine_auto_formats_supported(&b.config, &b.weights).is_ok(),
+                )
             }),
             qwen4_profile: m.qwen4().map(|b| &b.config.profile),
             deepseek4: m
@@ -312,18 +313,25 @@ fn dots_ocr_auto_ar(is_dots_ocr: bool, has_speculator: bool) -> bool {
     is_dots_ocr && !has_speculator
 }
 
+/// Whether `auto` admits an LFM2.5 (arch 11) load to the engine loop: single-GPU
+/// text loads without a vision tower (`LFM2-VL` stays on its vision route) whose
+/// weights match the receipt-backed formats (`engine_auto_formats_supported`).
+fn lfm2_auto_text(has_vision: bool, pp: usize, has_ep: bool, formats_ok: bool) -> bool {
+    !has_vision && pp == 1 && !has_ep && formats_ok
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
-/// HIPF-522/HIPF-865) and Maple-Preview on gfx1151 (AR; HIPF-1284). The lane
-/// gates ran on gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts` and
-/// Maple-Preview `mq2lloydu`; Björn approved the Gemma 4 and Flash-Next flip
-/// by family (HIPF-1016 D1). Maple-Preview has no receipt on another arch, so
-/// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
-/// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
-/// family (Qwen4-35B-A3B and LLaMA included) keeps its own loop until its lane
-/// gate passes. Qwen2 AR (carrier opt-in, no speculator) and dots-ocr text AR
-/// (no speculator; image requests require explicit `engine`) join in HIPF-1047;
-/// LLaMA stays out until its multi-turn overlap gate passes.
+/// HIPF-522/HIPF-865), Maple-Preview on gfx1151 (AR; HIPF-1284), and LFM2.5 text
+/// on gfx1151 (dense and MoE AR and n-gram; HIPF-1281). The lane gates ran on
+/// gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts`, Maple-Preview
+/// `mq2lloydu`, and LFM2.5 `1.2b.mq4`, `8b-a1b.mq4`, and `350m.q8`; Björn
+/// approved the Gemma 4 and Flash-Next flip by family (HIPF-1016 D1).
+/// Maple-Preview and LFM2.5 have no receipt on another arch, so they keep their
+/// own loop there. DeepSeek V4 admits only the gated single-device Flash MQ2R AR
+/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
+/// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
+/// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
@@ -369,7 +377,7 @@ pub fn configure_load_replay_and_lanes(
     if hipfire_runtime::config::engine_loop() {
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
-            if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35") {
+            if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35" | "lfm2moe") {
                 eprintln!("[engine] engine lanes declined: {reason}; keeping legacy batch driver");
             }
         }
@@ -1837,6 +1845,73 @@ mod tests {
             Some(true),
             GenerationRoute::CohereAr
         ));
+    }
+
+    #[test]
+    fn lfm2_auto_text_refuses_vision_pp_ep_and_unsupported_formats() {
+        assert!(
+            lfm2_auto_text(false, 1, false, true),
+            "single-device text load with gated formats passes"
+        );
+        assert!(
+            !lfm2_auto_text(true, 1, false, true),
+            "LFM2-VL with vision_weights must be refused (kills M2)"
+        );
+        assert!(
+            !lfm2_auto_text(false, 2, false, true),
+            "pp>1 must be refused (kills M3)"
+        );
+        assert!(
+            !lfm2_auto_text(false, 1, true, true),
+            "EP must be refused (kills M3)"
+        );
+        assert!(
+            !lfm2_auto_text(false, 1, false, false),
+            "ungated formats must be refused (kills M3)"
+        );
+    }
+
+    #[test]
+    fn spec_commit_uncommitted_eos_leaves_owed_and_emitted_unchanged() {
+        let mut run = RequestRun::new(4, 0, 8, greedy(), 0);
+        let mut drafting = spec::Drafting::new(
+            Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
+                hipfire_runtime::spec_ngram::NgramDrafter::new(2, 4),
+                4,
+                64,
+                false,
+            )),
+            None,
+        );
+        drafting.owed.push(10);
+        drafting.emitted.push(10);
+        run.draft = Some(drafting);
+        assert!(!run.spec_commit(99, Verdict::Eos, &[], false));
+        let d = run.draft.as_ref().expect("drafting kept");
+        assert_eq!(d.owed, [10], "uncommitted EOS stays out of owed");
+        assert_eq!(d.emitted, [10], "uncommitted EOS stays out of emitted");
+        assert_eq!(run.generated, 0);
+        assert_eq!(run.finish, Some(Finish::Stop));
+
+        let mut committed_run = RequestRun::new(4, 0, 8, greedy(), 0);
+        let mut drafting2 = spec::Drafting::new(
+            Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
+                hipfire_runtime::spec_ngram::NgramDrafter::new(2, 4),
+                4,
+                64,
+                false,
+            )),
+            None,
+        );
+        drafting2.owed.push(10);
+        drafting2.emitted.push(10);
+        committed_run.draft = Some(drafting2);
+        assert!(!committed_run.spec_commit(99, Verdict::Eos, &[], true));
+        let d = committed_run.draft.as_ref().expect("drafting kept");
+        assert_eq!(d.owed, [10, 99], "committed EOS is recorded in owed");
+        assert_eq!(d.emitted, [10, 99], "committed EOS is recorded in emitted");
+        assert_eq!(committed_run.generated, 0);
+        assert_eq!(committed_run.finish, Some(Finish::Stop));
     }
 
     #[test]

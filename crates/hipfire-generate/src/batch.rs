@@ -3056,7 +3056,7 @@ fn engine_lane_request_eligible(
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
 /// non-Qwen4 engine-lane families (`Deepseek4Ar`, `LlamaAr`, `Qwen2Ar`,
-/// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`).
+/// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`, `LfmAr`).
 fn engine_lane_policy_admits(
     route: GenerationRoute,
     msg: &serde_json::Value,

@@ -1180,6 +1180,8 @@ mod tests {
         in_lane: HashMap<usize, bool>,
         /// Requests that sample (temperature 0.8) instead of argmax.
         sampled: Vec<usize>,
+        /// Whether a lone queued prompt joins peer lanes via `prefill_joint`.
+        joins_peers: bool,
         /// `(a, b)`: the client aborts `b` while `a` prefills (mid-tick).
         abort_during_prefill: Option<(usize, usize)>,
         /// The client aborts this lane during the next resident admission.
@@ -1509,6 +1511,10 @@ mod tests {
             self.joins_asked += 1;
             (self.joint && self.spec.contains(&idx) == self.windows && !self.no_join.contains(&idx))
                 .then(|| self.prompts[&idx].len())
+        }
+
+        fn joins_with_peers(&mut self, idx: usize) -> bool {
+            self.joins_peers && self.joins(idx).is_some()
         }
 
         fn prefill_joint(
@@ -3371,5 +3377,70 @@ mod tests {
         s.prompts(&mut b);
         assert_eq!(b.asks, [(2, 4), (2, 1), (3, 1)]);
         assert_eq!(b.state[&2].len() + b.state[&3].len(), 5);
+    }
+
+    #[test]
+    fn joins_with_peers_lets_lone_arrival_use_joint_prefill_only_when_peers_decode() {
+        // 1. With joins_peers=true, a lone idle prompt (active_lanes == 0) still takes resident.
+        let mut idle = fake(&prompts(), 4, 4);
+        idle.joint = true;
+        idle.joins_peers = true;
+        let mut s_idle = Scheduler::default();
+        s_idle.admit(0);
+        assert!(s_idle.tick(&mut idle).is_empty());
+        assert!(
+            !idle.calls.iter().any(|c| matches!(c, Call::Joint(_))),
+            "lone idle prompt must not call prefill_joint: {:?}",
+            idle.calls
+        );
+
+        // 2. With active peer lanes and free resident: joins_peers=true admits lone arrival via prefill_joint.
+        let mut b = fake(&prompts(), 4, 4);
+        b.eos = u32::MAX;
+        b.joint = true;
+        b.joins_peers = true;
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        assert!(
+            b.calls
+                .iter()
+                .any(|c| matches!(c, Call::Joint(idxs) if idxs == &[0, 1])),
+            "pair prefilled into lanes: {:?}",
+            b.calls
+        );
+        let calls_before = b.calls.len();
+        s.admit(2);
+        let _ = s.tick(&mut b);
+        assert!(
+            b.calls[calls_before..]
+                .iter()
+                .any(|c| matches!(c, Call::Joint(idxs) if idxs == &[2])),
+            "lone arrival with active peer lanes must join prefill_joint: {:?}",
+            &b.calls[calls_before..]
+        );
+        run_all(&mut s, &mut b);
+
+        // 3. With joins_peers=false, the same lone arrival takes resident instead of prefill_joint.
+        let mut b_off = fake(&prompts(), 4, 4);
+        b_off.eos = u32::MAX;
+        b_off.joint = true;
+        b_off.joins_peers = false;
+        let mut s_off = Scheduler::default();
+        s_off.admit(0);
+        s_off.admit(1);
+        assert!(s_off.tick(&mut b_off).is_empty());
+        let calls_before_off = b_off.calls.len();
+        s_off.admit(2);
+        let _ = s_off.tick(&mut b_off);
+        assert!(
+            !b_off.calls[calls_before_off..]
+                .iter()
+                .any(|c| matches!(c, Call::Joint(_))),
+            "joins_peers=false must keep lone arrival off prefill_joint: {:?}",
+            &b_off.calls[calls_before_off..]
+        );
+        run_all(&mut s_off, &mut b_off);
     }
 }

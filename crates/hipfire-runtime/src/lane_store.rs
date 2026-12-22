@@ -194,6 +194,19 @@ pub trait LaneStateFamily: LaneEpoch {
     ) -> Result<()> {
         Ok(())
     }
+    /// Rewind a lane whose singleton window stopped mid-window after `kept_block`
+    /// tokens starting at `start_pos`. KV-only families keep the default no-op
+    /// because [`LaneStore`] already rewinds `lane.position`; recurrent/conv
+    /// families restore their pre-window snapshot and replay `kept_block`.
+    fn trim_singleton_window_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+        _lane: usize,
+        _start_pos: usize,
+        _kept_block: &[u32],
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Maximum cold prompt rows accepted by [`Self::prefill_joint_lanes`]
     /// (`0`: family does not support joint multi-lane prefill).
     fn joint_prompt_rows(&self) -> usize {
@@ -508,8 +521,16 @@ impl LaneStore {
     }
 
     fn release(&mut self, tag: u64) {
-        if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.tag == Some(tag)) {
+        if let Some((slot, lane)) = self
+            .lanes
+            .iter_mut()
+            .enumerate()
+            .find(|(_, lane)| lane.tag == Some(tag))
+        {
             *lane = Lane::default();
+            if let Some(windows) = self.windows.as_mut() {
+                windows.clear_last(slot);
+            }
         }
     }
 
@@ -990,6 +1011,9 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         seed,
         mark,
     };
+    if let Some(windows) = store.windows.as_mut() {
+        windows.clear_last(lane);
+    }
     Ok(())
 }
 
@@ -1140,6 +1164,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
                     windows.drafters[slot]
                         .seed_prompt(prompt, tok)
                         .map_err(LaneTransferError::Transferred)?;
+                    windows.clear_last(slot);
                     tok
                 } else {
                     0
@@ -1264,6 +1289,16 @@ impl<F: LaneStateFamily> MeshLanes for F {
             .take()
             .ok_or("no engine lanes staged")?;
         let result = store.step_windows(self, gpus, rows);
+        *self.lane_store_mut() = Some(store);
+        result
+    }
+
+    fn trim_window(&mut self, gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
+        let mut store = self
+            .lane_store_mut()
+            .take()
+            .ok_or("no engine lanes staged")?;
+        let result = store.trim_window(self, gpus, tag, kept);
         *self.lane_store_mut() = Some(store);
         result
     }

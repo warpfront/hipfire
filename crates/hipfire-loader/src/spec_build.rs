@@ -344,6 +344,45 @@ pub fn build_speculator(
     None
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hipfire_runtime::loader_api::SpecLoadCfg;
+    use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+
+    #[test]
+    fn build_speculator_lfm2_minimax_gemma4_are_request_local() {
+        let cfg = SpecLoadCfg {
+            ngram_draft: Some(true),
+            ngram_k: Some(12),
+            ngram_min_count: Some(2),
+            ..SpecLoadCfg::default()
+        };
+        for arch_id in [10u32, 11, 13] {
+            let mut spec = build_speculator(arch_id, None, None, 4096, cfg.clone())
+                .expect("ngram speculator built");
+            let chain = spec
+                .drafter_any_mut()
+                .and_then(|any| any.downcast_mut::<ChainSpeculator<NgramDrafter>>())
+                .expect("ChainSpeculator<NgramDrafter>");
+            assert!(
+                chain.drafter().is_request_local(),
+                "arch {arch_id} must isolate n-gram state per request"
+            );
+        }
+        // Plain LLaMA (arch 0) keeps cross-request n-gram tables.
+        let mut llama = build_speculator(0, None, None, 4096, cfg).expect("llama ngram built");
+        let chain = llama
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<ChainSpeculator<NgramDrafter>>())
+            .expect("ChainSpeculator<NgramDrafter>");
+        assert!(
+            !chain.drafter().is_request_local(),
+            "arch 0 must not force request_local"
+        );
+    }
+}
+
 /// What drafts the learned windows of the Inkling explicit route
 /// ([`build_inkling2_speculator`]).
 pub enum Inkling2Draft<'a> {

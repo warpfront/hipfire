@@ -1356,6 +1356,30 @@ fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> boo
         >= max_seq
 }
 
+/// Greedy n-gram-only gate for speculative routes that have no sampled or
+/// learned-draft verify implementation (`MiniMaxSpec`, `LfmSpec`).
+fn ngram_only_spec_gate(
+    route: GenerationRoute,
+    drafter_name: &str,
+    temperature: f32,
+) -> Result<(), String> {
+    if matches!(
+        route,
+        GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+    ) && (drafter_name != "ngram" || temperature > 1e-6)
+    {
+        let label = if route == GenerationRoute::LfmSpec {
+            "LFM2"
+        } else {
+            "MiniMax"
+        };
+        return Err(format!(
+            "{label} engine speculation supports greedy n-gram only"
+        ));
+    }
+    Ok(())
+}
+
 /// The speculative route a batched request takes on this load, as its
 /// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
 /// `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window past the budget
@@ -1397,19 +1421,8 @@ fn speculative(
     }
     match route {
         GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec => {
-            if matches!(
-                route,
-                GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
-            ) && (drafter.name() != "ngram" || sampler.temperature > 1e-6)
-            {
-                let label = if route == GenerationRoute::LfmSpec {
-                    "LFM2"
-                } else {
-                    "MiniMax"
-                };
-                return Err(Some(format!(
-                    "{label} engine speculation supports greedy n-gram only"
-                )));
+            if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
+                return Err(Some(reason));
             }
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
             let config = crate::qwen::qwen_spec_config(
@@ -4465,5 +4478,15 @@ mod tests {
             &mut exact_lanes,
             false
         ));
+    }
+
+    #[test]
+    fn lfm2_and_minimax_spec_gate_allows_greedy_ngram_only() {
+        for route in [GenerationRoute::LfmSpec, GenerationRoute::MiniMaxSpec] {
+            assert!(ngram_only_spec_gate(route, "ngram", 0.0).is_ok());
+            assert!(ngram_only_spec_gate(route, "ngram", 0.7).is_err());
+            assert!(ngram_only_spec_gate(route, "dflash2", 0.0).is_err());
+        }
+        assert!(ngram_only_spec_gate(GenerationRoute::Qwen4Spec, "dflash2", 0.7).is_ok());
     }
 }

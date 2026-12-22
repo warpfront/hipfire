@@ -8186,10 +8186,11 @@ impl LaneAttentionOp<'_> {
             )));
         }
         if let Some(rl) = self.row_lanes {
-            if rl.numel() < self.rows {
+            if rl.numel() < self.rows || rl.buf.size() < self.rows * 4 {
                 return Err(DispatchError::Hip(format!(
-                    "lane attention: {} row_lanes for {} rows",
+                    "lane attention: {} row_lanes ({} B) for {} rows",
                     rl.numel(),
+                    rl.buf.size(),
                     self.rows
                 )));
             }
