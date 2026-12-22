@@ -96,6 +96,24 @@ impl Lfm2MoeBundle {
         }
         Ok(StateLayout { fixed, rows })
     }
+
+    fn restore_layout(&self, meta: &[u8]) -> Result<StateLayout<'_>, String> {
+        let position = meta_position(meta)?;
+        if position == 0 || position >= self.state.max_seq {
+            return Err(format!(
+                "lfm2 session restore: position {position} on a state of {} rows",
+                self.state.max_seq
+            ));
+        }
+        self.layout(position)
+    }
+
+    fn apply_finish_restore(&mut self, meta: &[u8]) -> Result<(), String> {
+        let position = meta_position(meta)?;
+        self.state.n_tokens = position;
+        self.state.kv.compact_offset = 0;
+        Ok(())
+    }
 }
 
 impl SessionState for Lfm2MoeBundle {
@@ -150,7 +168,7 @@ impl SessionState for Lfm2MoeBundle {
         if self.state.retained_state_poisoned {
             self.state.reset(gpu)?;
         }
-        self.layout(position)
+        self.restore_layout(meta)
     }
 
     fn finish_restore(
@@ -159,10 +177,7 @@ impl SessionState for Lfm2MoeBundle {
         _route: SessionRoute,
         meta: &[u8],
     ) -> Result<(), String> {
-        let position = meta_position(meta)?;
-        self.state.n_tokens = position;
-        self.state.kv.compact_offset = 0;
-        Ok(())
+        self.apply_finish_restore(meta)
     }
 
     fn live_position(&self, _route: SessionRoute) -> Option<usize> {
@@ -374,14 +389,17 @@ mod tests {
             2 * (64 * 4) * SESSION_STRIDE + 64 * 2 * 4
         );
 
-        let parts = b
-            .snapshot_parts(SessionRoute::Ar, 128)
-            .expect("aligned snapshot captures KV + conv");
-        assert_eq!(meta_position(&parts.meta).unwrap(), 128);
-        assert_eq!(parts.layout.rows.len(), 2, "1 attn layer => K + V streams");
-        assert_eq!(parts.layout.rows[0].rows, 128);
-        assert_eq!(parts.layout.fixed.len(), 1, "1 conv layer => 1 fixed part");
-        assert_eq!(parts.layout.fixed[0].bytes, 64 * 2 * 4);
+        let meta = {
+            let parts = b
+                .snapshot_parts(SessionRoute::Ar, 128)
+                .expect("aligned snapshot captures KV + conv");
+            assert_eq!(meta_position(&parts.meta).unwrap(), 128);
+            assert_eq!(parts.layout.rows.len(), 2, "1 attn layer => K + V streams");
+            assert_eq!(parts.layout.rows[0].rows, 128);
+            assert_eq!(parts.layout.fixed.len(), 1, "1 conv layer => 1 fixed part");
+            assert_eq!(parts.layout.fixed[0].bytes, 64 * 2 * 4);
+            parts.meta
+        };
 
         assert!(
             b.snapshot_parts(SessionRoute::Ar, 64).is_err(),
@@ -392,5 +410,26 @@ mod tests {
         let mut poisoned = dummy_bundle(512, 128, true);
         assert_eq!(poisoned.live_position(SessionRoute::Ar), None);
         assert!(poisoned.snapshot_parts(SessionRoute::Ar, 128).is_err());
+
+        // Restore round trip: valid metadata yields matching KV+conv layout and updates state.
+        let mut target = dummy_bundle(512, 0, false);
+        target.state.kv.compact_offset = 17;
+        let restored = target
+            .restore_layout(&meta)
+            .expect("valid snapshot metadata restores layout");
+        assert_eq!(restored.rows.len(), 2);
+        assert_eq!(restored.rows[0].rows, 128);
+        assert_eq!(restored.fixed.len(), 1);
+        assert_eq!(restored.fixed[0].bytes, 64 * 2 * 4);
+        target
+            .apply_finish_restore(&meta)
+            .expect("finish_restore updates n_tokens and clears compact_offset");
+        assert_eq!(target.state.n_tokens, 128);
+        assert_eq!(target.state.kv.compact_offset, 0);
+
+        // Out-of-bounds and malformed restore metadata must be refused.
+        assert!(target.restore_layout(&0u64.to_le_bytes()).is_err());
+        assert!(target.restore_layout(&512u64.to_le_bytes()).is_err());
+        assert!(target.restore_layout(&[1, 2, 3]).is_err());
     }
 }

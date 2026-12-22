@@ -3442,5 +3442,38 @@ mod tests {
             &b_off.calls[calls_before_off..]
         );
         run_all(&mut s_off, &mut b_off);
+
+        // 4. With active peer lanes AND an active resident request, lone arrival must NOT call prefill_joint (kills M12).
+        let mut res_prompts = prompts();
+        res_prompts[2] = vec![7; 32];
+        let mut b_res = fake(&res_prompts, 4, 4);
+        b_res.eos = u32::MAX;
+        b_res.joint = true;
+        b_res.joins_peers = true;
+        b_res.no_join = vec![2];
+        let mut s_res = Scheduler::default();
+        s_res.admit(0);
+        s_res.admit(1);
+        assert!(s_res.tick(&mut b_res).is_empty());
+        // Limit row_budget so non-joining prompt 2 stays in resident across ticks.
+        b_res.row_budget = 4;
+        s_res.admit(2);
+        assert!(s_res.tick(&mut b_res).is_empty());
+        assert!(
+            s_res.resident == Some(2),
+            "non-joining request 2 must occupy resident while peers decode"
+        );
+        let calls_before_res = b_res.calls.len();
+        s_res.admit(3);
+        let _ = s_res.tick(&mut b_res);
+        assert!(
+            !b_res.calls[calls_before_res..]
+                .iter()
+                .any(|c| matches!(c, Call::Joint(_))),
+            "lone arrival must not call prefill_joint while resident is active: {:?}",
+            &b_res.calls[calls_before_res..]
+        );
+        b_res.row_budget = 100;
+        run_all(&mut s_res, &mut b_res);
     }
 }

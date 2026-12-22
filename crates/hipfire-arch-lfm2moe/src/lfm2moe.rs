@@ -23,11 +23,10 @@ use hipfire_dispatch::pipeline::{
 use hipfire_dispatch::types::dtype_rotation_plan;
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::hfq_parallel::{read_hfq_jobs_ordered, HfqReadJob};
-use hipfire_runtime::llama::KvCacheExt;
 use hipfire_runtime::llama::{f16_to_f32, KvCache, WeightTensor};
 use hipfire_runtime::model_source::ModelSource;
 use hipfire_runtime::offload::Placement;
-use hipfire_runtime::safetensors_source::{bf16_bytes_to_f16, source_bytes_to_f32_vec};
+use hipfire_runtime::safetensors_source::source_bytes_to_f32_vec;
 use hipfire_runtime::weight_backend::MemoryTarget;
 use hipfire_runtime::{screen_weight_tensor, MmqScreenable};
 use rdna_compute::{DType, Gpu, GpuTensor, HipResult};
@@ -2751,6 +2750,51 @@ mod engine_format_tests {
         );
         assert!(engine_lane_formats_supported(&moe_cfg, &mq6_moe).is_ok());
         assert!(engine_auto_formats_supported(&moe_cfg, &mq6_moe).is_err());
+
+        // One-field negative cases for engine_auto_formats_supported (kills M4):
+        // each case passes explicit engine_lane_formats_supported and fails auto.
+        let mut f32_emb = dummy_weights(EmbeddingFormat::F32, DType::Q8_0, DType::MQ4G256, None);
+        f32_emb.embed = dummy_tensor(DType::F32, 1024 * 256);
+        assert!(engine_lane_formats_supported(&dense_cfg, &f32_emb).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &f32_emb).is_err());
+
+        let bf16_head = dummy_weights(EmbeddingFormat::Q8_0, DType::BF16, DType::MQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &bf16_head).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &bf16_head).is_err());
+
+        let f32_router = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::F32, DType::MQ4G256, DType::MQ4G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &f32_router).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &f32_router).is_err());
+
+        let mut attn_only_hfq4 =
+            dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::MQ4G256, None);
+        if let Mixer::Attention(a) = &mut attn_only_hfq4.layers[1].mixer {
+            a.wq = dummy_wt(DType::HFQ4G256, 256, 256);
+        }
+        assert!(engine_lane_formats_supported(&dense_cfg, &attn_only_hfq4).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &attn_only_hfq4).is_err());
+
+        let mut dense_only_hfq4 =
+            dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::MQ4G256, None);
+        if let Ffn::Dense(d) = &mut dense_only_hfq4.layers[0].ffn {
+            d.w2 = dummy_wt(DType::HFQ4G256, 256, 512);
+        }
+        assert!(engine_lane_formats_supported(&dense_cfg, &dense_only_hfq4).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &dense_only_hfq4).is_err());
+
+        let down_only_mq6 = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::Q8_0, DType::MQ4G256, DType::MQ6G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &down_only_mq6).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &down_only_mq6).is_err());
     }
 }
 

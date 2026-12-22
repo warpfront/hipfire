@@ -9791,6 +9791,7 @@ mod tests {
             "biased prefill requires MoeScores::Sigmoid"
         );
 
+        // k_top=0 is refused by the generic route-width check before the biased branch.
         let mut bad_k0 = base;
         bad_k0.k_top = 0;
         assert!(
@@ -9798,11 +9799,67 @@ mod tests {
             "biased sigmoid prefill k_top=0 must be refused"
         );
 
+        // k_top=9 with n_exp=16 passes generic k_top <= n_exp so the biased 1..=8 cap fires (kills M9).
+        let k9_table = self::table(16, DType::MQ4G256);
+        let mut k9_cache = k9_table.prepare_binding(0, 1, 0).unwrap();
+        let k9_fixture = live_fixture(&k9_table, 0x9B_4000);
+        bind_fixture(&k9_table, &mut k9_cache, &k9_fixture);
+        let k9_experts = BoundMoeExperts::from_cache(&k9_table, &k9_cache).unwrap();
+        let k9_bias_buf = f32_elems(0x9B_6000, 16);
+        let k9_rl = f32_matrix(0x9B_7000, base.batch_size, 16);
+        let k9_router = shaped_weight(&k9_rl, DType::Q8_0, 16, 4);
+        let k9_slots = base.batch_size * (crate::families::moe::MOE_BIASED_SIGMOID_MAX_K + 1);
+        let k9_m_total = checked_grouped_m_total_bound(k9_slots, 16, GROUPED_BLOCK_M).unwrap();
+        let k9_ti = f32_elems(0x9B_8000, k9_slots);
+        let k9_tw = f32_elems(0x9B_8400, k9_slots);
+        let k9_gb = f32_elems(0x9B_8800, k9_slots * 4);
+        let k9_ub = f32_elems(0x9B_8C00, k9_slots * 4);
+        let k9_rb = f32_elems(0x9B_9000, k9_slots * 4);
+        let k9_de = f32_elems(0x9B_9400, k9_slots * 4);
+        let k9_ip = f32_elems(0x9B_9800, k9_slots);
+        let k9_counts = f32_elems(0x9B_9C00, 16);
+        let k9_offsets = f32_elems(0x9B_A000, 17);
+        let k9_ssi = f32_elems(0x9B_A400, k9_m_total);
+        let k9_etid = f32_elems(0x9B_A800, k9_m_total / GROUPED_BLOCK_M * 4);
+        let k9_ygu = f32_elems(0x9B_B000, k9_m_total * 8);
+        let k9_ydn = f32_elems(0x9B_C000, k9_m_total * 4);
         let mut bad_k9 = base;
+        bad_k9.n_exp = 16;
         bad_k9.k_top = crate::families::moe::MOE_BIASED_SIGMOID_MAX_K + 1;
+        bad_k9.m_total_max = k9_m_total;
+        bad_k9.routed_experts = &k9_fixture.routed;
+        bad_k9.expert_gate_up_ptrs = &k9_fixture.gate_up_ptrs;
+        bad_k9.expert_down_ptrs = &k9_fixture.down_ptrs;
+        bad_k9.prelude.router = k9_router;
+        bad_k9.prelude.router_logits = &k9_rl;
+        bad_k9.prelude.router_scores = &k9_rl;
+        bad_k9.prelude.selection_bias = Some(crate::families::moe::MoeSelectionBias {
+            bias: &k9_bias_buf,
+            route_scale: 1.0,
+            scores: crate::families::moe::MoeScores::Sigmoid,
+        });
+        bad_k9.topk_indices = &k9_ti;
+        bad_k9.topk_weights = &k9_tw;
+        bad_k9.gate_batch = &k9_gb;
+        bad_k9.up_batch = &k9_ub;
+        bad_k9.rot_batch = &k9_rb;
+        bad_k9.down_expanded = &k9_de;
+        bad_k9.inverse_perm = &k9_ip;
+        bad_k9.expert_token_counts = &k9_counts;
+        bad_k9.expert_offsets = &k9_offsets;
+        bad_k9.sorted_slot_index = &k9_ssi;
+        bad_k9.expert_tile_ids = &k9_etid;
+        bad_k9.y_gate_up_grouped = &k9_ygu;
+        bad_k9.y_down_grouped = &k9_ydn;
+        let k9_err = format!(
+            "{:?}",
+            seal_prefill(k9_experts, &ctx, bad_k9)
+                .err()
+                .expect("biased sigmoid prefill k_top>8 must be refused")
+        );
         assert!(
-            seal_prefill(experts, &ctx, bad_k9).is_err(),
-            "biased sigmoid prefill k_top>8 must be refused"
+            k9_err.contains("biased sigmoid MoE prefill requires k_top in 1..="),
+            "expected biased k_top cap error, got: {k9_err}"
         );
 
         let mut no_bias_k4 = base;
@@ -9812,7 +9869,8 @@ mod tests {
             "unbiased routed-only k_top=4 must remain refused"
         );
 
-        // n_exp > 256 must be refused for biased sigmoid prefill.
+        // n_exp > 256 with sized grouped scratch passes validate_grouped_m_total_max so
+        // the biased n_exp <= 256 guard fires (kills M10).
         let big_table = self::table(257, DType::MQ4G256);
         let mut big_cache = big_table.prepare_binding(0, 1, 0).unwrap();
         let big_fixture = live_fixture(&big_table, 0x9C_0000);
@@ -9821,8 +9879,18 @@ mod tests {
         let big_bias_buf = f32_elems(0x9D_0000, 257);
         let big_rl = f32_matrix(0x9D_2000, base.batch_size, 257);
         let big_router = shaped_weight(&big_rl, DType::Q8_0, 257, 4);
+        let big_m_total =
+            checked_grouped_m_total_bound(base.batch_size * base.k_top, 257, GROUPED_BLOCK_M)
+                .unwrap();
+        let big_counts = f32_elems(0x9D_4000, 257);
+        let big_offsets = f32_elems(0x9D_5000, 258);
+        let big_ssi = f32_elems(0x9D_6000, big_m_total);
+        let big_etid = f32_elems(0x9D_A000, big_m_total / GROUPED_BLOCK_M * 4);
+        let big_ygu = f32_elems(0x9E_0000, big_m_total * 8);
+        let big_ydn = f32_elems(0xA0_0000, big_m_total * 4);
         let mut big_nexp = base;
         big_nexp.n_exp = 257;
+        big_nexp.m_total_max = big_m_total;
         big_nexp.routed_experts = &big_fixture.routed;
         big_nexp.expert_gate_up_ptrs = &big_fixture.gate_up_ptrs;
         big_nexp.expert_down_ptrs = &big_fixture.down_ptrs;
@@ -9834,9 +9902,21 @@ mod tests {
             route_scale: 1.0,
             scores: crate::families::moe::MoeScores::Sigmoid,
         });
+        big_nexp.expert_token_counts = &big_counts;
+        big_nexp.expert_offsets = &big_offsets;
+        big_nexp.sorted_slot_index = &big_ssi;
+        big_nexp.expert_tile_ids = &big_etid;
+        big_nexp.y_gate_up_grouped = &big_ygu;
+        big_nexp.y_down_grouped = &big_ydn;
+        let big_err = format!(
+            "{:?}",
+            seal_prefill(big_experts, &ctx, big_nexp)
+                .err()
+                .expect("biased sigmoid prefill n_exp>256 must be refused")
+        );
         assert!(
-            seal_prefill(big_experts, &ctx, big_nexp).is_err(),
-            "biased sigmoid prefill n_exp>256 must be refused"
+            big_err.contains("biased sigmoid MoE prefill requires n_exp <= 256"),
+            "expected biased n_exp cap error, got: {big_err}"
         );
     }
     /// Rank-0/root fixtures for the routed-contrib tests: plan-bound table

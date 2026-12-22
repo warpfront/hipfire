@@ -270,10 +270,11 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
             is_dots_ocr: m.dots_ocr().is_some(),
             lfm2_text: m.lfm2moe().is_some_and(|b| {
                 lfm2_auto_text(
+                    &b.config,
+                    &b.weights,
                     b.vision_weights.is_some(),
                     m.pp,
                     m.ep.is_some(),
-                    hipfire_arch_lfm2moe::engine_auto_formats_supported(&b.config, &b.weights).is_ok(),
                 )
             }),
             qwen4_profile: m.qwen4().map(|b| &b.config.profile),
@@ -316,8 +317,17 @@ fn dots_ocr_auto_ar(is_dots_ocr: bool, has_speculator: bool) -> bool {
 /// Whether `auto` admits an LFM2.5 (arch 11) load to the engine loop: single-GPU
 /// text loads without a vision tower (`LFM2-VL` stays on its vision route) whose
 /// weights match the receipt-backed formats (`engine_auto_formats_supported`).
-fn lfm2_auto_text(has_vision: bool, pp: usize, has_ep: bool, formats_ok: bool) -> bool {
-    !has_vision && pp == 1 && !has_ep && formats_ok
+fn lfm2_auto_text(
+    cfg: &hipfire_arch_lfm2moe::Lfm2MoeConfig,
+    weights: &hipfire_arch_lfm2moe::Lfm2MoeWeights,
+    has_vision: bool,
+    pp: usize,
+    has_ep: bool,
+) -> bool {
+    !has_vision
+        && pp == 1
+        && !has_ep
+        && hipfire_arch_lfm2moe::engine_auto_formats_supported(cfg, weights).is_ok()
 }
 
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
@@ -1849,25 +1859,120 @@ mod tests {
 
     #[test]
     fn lfm2_auto_text_refuses_vision_pp_ep_and_unsupported_formats() {
+        use hipfire_arch_lfm2moe::lfm2moe::{
+            AttnWeights, ConvWeights, DenseFfn, Ffn, Lfm2MoeLayerWeights, Lfm2MoeWeights, Mixer,
+        };
+        use hipfire_arch_lfm2moe::{Lfm2MoeConfig, MixerKind};
+        use hipfire_runtime::llama::{EmbeddingFormat, WeightTensor};
+        use rdna_compute::{DType, GpuTensor};
+
+        let dummy_tensor = |dtype: DType, elems: usize| GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(0x1000 as *mut std::ffi::c_void, elems * 4)
+            },
+            shape: vec![elems],
+            dtype,
+        };
+        let dummy_wt = |dtype: DType, m: usize, k: usize| WeightTensor {
+            buf: dummy_tensor(dtype, m * k),
+            gpu_dtype: dtype,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        let dummy_weights = |dense_dt: DType| Lfm2MoeWeights {
+            embed: dummy_tensor(DType::Q8_0, 1024 * 256),
+            embd_format: EmbeddingFormat::Q8_0,
+            embedding_norm: dummy_tensor(DType::F32, 256),
+            lm_head: dummy_wt(DType::Q8_0, 1024, 256),
+            layers: vec![
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 256),
+                    mixer: Mixer::Conv(ConvWeights {
+                        in_proj: dummy_wt(dense_dt, 768, 256),
+                        conv_weight: dummy_tensor(DType::F32, 256 * 3),
+                        out_proj: dummy_wt(dense_dt, 256, 256),
+                        conv_state_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 256),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(dense_dt, 512, 256),
+                        w3: dummy_wt(dense_dt, 512, 256),
+                        w2: dummy_wt(dense_dt, 256, 512),
+                    }),
+                },
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 256),
+                    mixer: Mixer::Attention(AttnWeights {
+                        wq: dummy_wt(dense_dt, 256, 256),
+                        wk: dummy_wt(dense_dt, 128, 256),
+                        wv: dummy_wt(dense_dt, 128, 256),
+                        wo: dummy_wt(dense_dt, 256, 256),
+                        q_norm: dummy_tensor(DType::F32, 64),
+                        k_norm: dummy_tensor(DType::F32, 64),
+                        kv_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 256),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(dense_dt, 512, 256),
+                        w3: dummy_wt(dense_dt, 512, 256),
+                        w2: dummy_wt(dense_dt, 256, 512),
+                    }),
+                },
+            ],
+        };
+        let cfg = Lfm2MoeConfig {
+            hidden_size: 256,
+            vocab_size: 1024,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            intermediate_size: 512,
+            moe_intermediate_size: 0,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            num_dense_layers: 2,
+            conv_kernel_size: 3,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 4096,
+            routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
+            use_expert_bias: true,
+            tie_word_embeddings: true,
+            layer_types: vec![MixerKind::Conv, MixerKind::Attention],
+            reap_keep: None,
+        };
+        let gated_mq4 = dummy_weights(DType::MQ4G256);
+        let ungated_hfq4 = dummy_weights(DType::HFQ4G256);
         assert!(
-            lfm2_auto_text(false, 1, false, true),
+            hipfire_arch_lfm2moe::engine_lane_formats_supported(&cfg, &ungated_hfq4).is_ok(),
+            "fixture must pass explicit engine_lane_formats_supported so swapping the auto predicate fails"
+        );
+        assert!(
+            lfm2_auto_text(&cfg, &gated_mq4, false, 1, false),
             "single-device text load with gated formats passes"
         );
         assert!(
-            !lfm2_auto_text(true, 1, false, true),
+            !lfm2_auto_text(&cfg, &gated_mq4, true, 1, false),
             "LFM2-VL with vision_weights must be refused (kills M2)"
         );
         assert!(
-            !lfm2_auto_text(false, 2, false, true),
+            !lfm2_auto_text(&cfg, &gated_mq4, false, 2, false),
             "pp>1 must be refused (kills M3)"
         );
         assert!(
-            !lfm2_auto_text(false, 1, true, true),
+            !lfm2_auto_text(&cfg, &gated_mq4, false, 1, true),
             "EP must be refused (kills M3)"
         );
         assert!(
-            !lfm2_auto_text(false, 1, false, false),
-            "ungated formats must be refused (kills M3)"
+            !lfm2_auto_text(&cfg, &ungated_hfq4, false, 1, false),
+            "ungated HFQ4G256 must be refused by auto even though explicit engine lanes admit it"
         );
     }
 

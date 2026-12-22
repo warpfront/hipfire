@@ -2535,13 +2535,13 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-lfm2moe/src/forward.rs",
-        function: "decode_step",
+        function: "decode_device",
         occurrences: 1,
         decisions: &["replay-enabled-process-route"],
     },
     Site {
         file: "hipfire-arch-lfm2moe/src/forward.rs",
-        function: "decode_step_with_retained_replay",
+        function: "decode_device_with_retained_replay",
         occurrences: 3,
         decisions: &["replay-recorder-lifecycle"],
     },

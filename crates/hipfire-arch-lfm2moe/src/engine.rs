@@ -2493,7 +2493,7 @@ mod tests {
             .unwrap();
 
         // 3. Transpose every rolled-back lane slab back to [C, K-1] and assert BIT-EXACT conv state!
-        let mut tmp_cm: Vec<GpuTensor> = (0..n_conv)
+        let tmp_cm: Vec<GpuTensor> = (0..n_conv)
             .map(|_| gpu.zeros(&[channels, km1], DType::F32).unwrap())
             .collect();
         for lane in 0..n_lanes {
