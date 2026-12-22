@@ -1888,6 +1888,111 @@ impl Gpu {
         }
         result
     }
+
+    /// Batched per-row twin of [`Self::rope_zero_tail_f32`] (LFM3
+    /// `full_attention` layers): one workgroup per row `b` rotates that row
+    /// at `positions[b] + pos_offset`. `q` and `k` are contiguous
+    /// `[batch_size, n_heads, head_dim]`; `positions` holds `batch_size`
+    /// i32. Each row agrees with `rope_zero_tail_f32` at the same position
+    /// (bit-equal or within 1 ULP). `pos_offset` carries
+    /// `kv_cache.compact_offset` so post-eviction rows rotate at absolute
+    /// phase; pass 0 when there is no compaction.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_zero_tail_f32_batched(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads_q: usize,
+        n_heads_k: usize,
+        head_dim: usize,
+        rope_angles: usize,
+        freq_base: f32,
+        batch_size: usize,
+        pos_offset: i32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        // The kernel pairs (d, d + head_dim/2) for d < rope_angles; more
+        // angles than half the head would overlap pairs.
+        debug_assert!(rope_angles <= head_dim / 2);
+        if batch_size > GRID_Y_ROW_CHUNK {
+            let (q_row, k_row) = (n_heads_q * head_dim * 4, n_heads_k * head_dim * 4);
+            for (r0, rows) in grid_y_row_chunks(batch_size) {
+                self.rope_zero_tail_f32_batched(
+                    &rows_tensor(q, r0, rows, q_row),
+                    &rows_tensor(k, r0, rows, k_row),
+                    &rows_tensor(positions, r0, rows, 4),
+                    n_heads_q,
+                    n_heads_k,
+                    head_dim,
+                    rope_angles,
+                    freq_base,
+                    rows,
+                    pos_offset,
+                )?;
+            }
+            return Ok(());
+        }
+        self.ensure_kernel(
+            "rope_zero_tail_batched",
+            kernels::ROPE_ZERO_TAIL_BATCHED_SRC,
+            "rope_zero_tail_batched_f32",
+        )?;
+        let mut qp = q.buf.as_ptr();
+        let mut kp = k.buf.as_ptr();
+        let mut pp = positions.buf.as_ptr();
+        let mut nhq = n_heads_q as i32;
+        let mut nhk = n_heads_k as i32;
+        let mut hd = head_dim as i32;
+        let mut ra = rope_angles as i32;
+        let mut fb = freq_base;
+        let mut bs = batch_size as i32;
+        let mut po = pos_offset;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nhq as *mut _ as *mut c_void,
+            &mut nhk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut ra as *mut _ as *mut c_void,
+            &mut fb as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let shared_bytes = 2 * rope_angles as u32 * std::mem::size_of::<f32>() as u32;
+        let bytes = crate::profile::rope_bytes(n_heads_q, n_heads_k, head_dim) * batch_size;
+        let timer =
+            crate::profile::begin_timer(&self.hip, "rope", "rope_zero_tail_batched_f32", bytes);
+        let result = self.launch_maybe_blob(
+            "rope_zero_tail_batched_f32",
+            [1, batch_size as u32, 1],
+            [block, 1, 1],
+            shared_bytes,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(qp);
+                b.push_ptr(kp);
+                b.push_ptr(pp);
+                b.push_i32(nhq);
+                b.push_i32(nhk);
+                b.push_i32(hd);
+                b.push_i32(ra);
+                b.push_f32(fb);
+                b.push_i32(bs);
+                b.push_i32(po);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Exact gfx1100 Qwen3.6 full-attention preparation. Replaces the
     /// dependent deinterleave, Q RMS, K RMS, and partial half-split RoPE
     /// dispatches with one head-local launch. Admission is enforced by the

@@ -57,6 +57,9 @@ mod kernels {
     pub const ROPE_PARTIAL_HALFSPLIT_BATCHED_SRC: &str =
         include_str!("../../../kernels/src/rope_partial_halfsplit_batched.hip");
     #[cfg(not(feature = "deltanet"))]
+    pub const ROPE_ZERO_TAIL_BATCHED_SRC: &str =
+        include_str!("../../../kernels/src/rope_zero_tail_batched.hip");
+    #[cfg(not(feature = "deltanet"))]
     pub const QWEN35_FA_PREP_GFX1100_SRC: &str =
         include_str!("../../../kernels/src/qwen35_fa_prep.gfx1100.hip");
     #[cfg(not(feature = "deltanet"))]
@@ -2589,6 +2592,14 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "rope_partial_halfsplit_f32_headgrid",
             kernels::ROPE_PARTIAL_HALFSPLIT_HEADGRID_SRC,
             ["rope_partial_halfsplit_f32_headgrid"]
+        );
+        // LFM3 full-attention batched zero-tail partial RoPE (HIPF-1626):
+        // one workgroup per row, per-row positions. gfx1151 first; other
+        // archs JIT it lazily like the singleton rope_zero_tail_f32.
+        add!(
+            "rope_zero_tail_batched",
+            kernels::ROPE_ZERO_TAIL_BATCHED_SRC,
+            ["rope_zero_tail_batched_f32"]
         );
         // Exact-gfx1151 multi-lane fn-lanes GDN decode core (default on; =0 kill switch HIPFIRE_QWEN4_GDN_LANES; tensor_ops.rs gated_delta_core_lanes).
         add!(
