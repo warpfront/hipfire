@@ -97,6 +97,10 @@ pub struct Gemma4Bundle {
     /// lanes' state, and the runtime's lane table.
     lanes: Option<lanes::Gemma4Lanes>,
     lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
+    /// Start position of the current uncapped prompt segment (reused prefix or
+    /// last snapshot boundary), so direct-stride capped prefill preserves any
+    /// `< 64`-row uncapped tail chunk.
+    cap_seg_start: usize,
 }
 
 /// Bytes of one position of one Q8_0 cache slot (K or V): 34-byte blocks of
@@ -140,6 +144,7 @@ impl Gemma4Bundle {
             session: None,
             lanes: None,
             lane_store: None,
+            cap_seg_start: 0,
         }
     }
 
@@ -248,6 +253,7 @@ impl Gemma4Bundle {
                         .unwrap_or(Ok(()))?;
                 }
                 self.capture_prompt_prefix(gpu)?;
+                self.cap_seg_start = self.state.n_tokens;
                 return Ok(Some(logits));
             }
             self.forward_rows_silent(gpu, &prompt[pos..stop], pos)?;

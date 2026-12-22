@@ -2313,6 +2313,31 @@ impl Batch for Ctx<'_> {
         self.max_batch_tokens
     }
 
+    fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
+        if active_lanes <= 1 || queued_prompts > 0 {
+            usize::MAX
+        } else {
+            self.max_batch_tokens
+        }
+    }
+
+    fn supports_mixed_prefill_lanes(&mut self) -> bool {
+        if hipfire_config::developer_var("HIPFIRE_MIXED_PREFILL_LANES")
+            .ok()
+            .as_deref()
+            == Some("0")
+            || self.route == GenerationRoute::Deepseek4Ar
+        {
+            return false;
+        }
+        self.state.mesh_family().is_some_and(|family| {
+            family.supports_mixed_prefill_lanes()
+                && family
+                    .mesh_lanes()
+                    .is_some_and(|lanes| lanes.admits_mixed())
+        })
+    }
+
     /// The singleton's request start on the resident state: the session plan
     /// picks the reused prefix (restore, live continuation or reset).
     fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String> {
@@ -2490,6 +2515,90 @@ impl Batch for Ctx<'_> {
             );
         }
         done.0
+    }
+
+    fn prefill_with_lanes(
+        &mut self,
+        idx: usize,
+        rows: Range<usize>,
+        lane_rows: &[(usize, u32, bool)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<Next>)>, String> {
+        if hipfire_config::developer_var("HIPFIRE_MIXED_PREFILL_LANES")
+            .ok()
+            .as_deref()
+            == Some("0")
+            || self.route == GenerationRoute::Deepseek4Ar
+        {
+            return Ok(None);
+        }
+        let tagged: Vec<_> = lane_rows
+            .iter()
+            .map(|&(lidx, token, logits)| {
+                let live = self.live(lidx);
+                let pick = if !logits {
+                    LanePick::Top1
+                } else if live.sampler.temperature <= 0.0 {
+                    LanePick::GreedyLogits
+                } else if live.client_seeded {
+                    LanePick::SeededLogits
+                } else {
+                    LanePick::SampledLogits
+                };
+                (live.tag, token, pick)
+            })
+            .collect();
+        self.runner.settle(self.gpus)?;
+        let (key_id, key_attempt, reused, prompt_len) = {
+            let live = self.lives[idx]
+                .as_ref()
+                .ok_or("mixed prefill of a missing request")?;
+            (
+                live.key.id.clone(),
+                live.key.attempt_id,
+                live.reused,
+                live.prompt.len(),
+            )
+        };
+        let _progress = hipfire_runtime::prefill_progress::scope(&key_id, Some(key_attempt));
+        let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+        let out = {
+            let live = self.lives[idx]
+                .as_ref()
+                .ok_or("mixed prefill of a missing request")?;
+            let request = live
+                .request
+                .as_ref()
+                .ok_or("mixed prefill off the resident state")?;
+            let Some(lanes) = self
+                .state
+                .mesh_family()
+                .and_then(|family| family.mesh_lanes())
+            else {
+                return Ok(None);
+            };
+            lanes.step_lanes_with_prompt(self.gpus, request, &live.prompt, rows.len(), &tagged)?
+        };
+        let Some(((end, logits), lane_outs)) = out else {
+            return Ok(None);
+        };
+        if logits.is_some() {
+            if let Some(live) = self.lives[idx].as_mut() {
+                live.prompt_done = Some(Instant::now());
+            }
+        }
+        hipfire_runtime::prefill_progress::report(
+            end.saturating_sub(reused),
+            prompt_len.saturating_sub(reused),
+        );
+        let nexts = lane_outs
+            .into_iter()
+            .map(|out| match out {
+                DecodeOut::Top1(id) => Next::Top1(id),
+                DecodeOut::Logits(row) => Next::Logits(row),
+                DecodeOut::Device => unreachable!("lane rows come back to the host"),
+            })
+            .collect();
+        Ok(Some(((end, logits), nexts)))
     }
 
     fn prefill_rerun(&mut self, idx: usize) -> Result<Option<usize>, String> {

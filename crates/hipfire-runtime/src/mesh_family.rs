@@ -305,6 +305,19 @@ pub trait MeshFamily {
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
         None
     }
+
+    /// Whether this family runs a prompt chunk and AR decode lanes in one
+    /// shared forward (`EpochInput` with `route == MeshRoute::Prefill` and
+    /// `lanes.is_some()`).
+    fn supports_mixed_prefill_lanes(&self) -> bool {
+        false
+    }
+
+    /// Whether a prompt chunk of `rows` at `start` (of `prompt_len` total)
+    /// admits mixing with AR decode lanes in one forward.
+    fn admits_mixed_prompt_chunk(&self, _start: usize, rows: usize, _prompt_len: usize) -> bool {
+        rows >= 2
+    }
 }
 
 /// How a request picks the next token from its lane row.
@@ -402,6 +415,25 @@ pub trait MeshLanes {
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>>;
+    /// Whether these lanes admit mixed prefill + AR decode in one forward.
+    fn admits_mixed(&self) -> bool {
+        false
+    }
+    /// Run one resident prompt epoch (at most `limit` rows) together with
+    /// `(tag, token, pick)` AR decode lanes in a single shared forward.
+    /// Returns `Ok(None)` when the family, load, exactness mode, or chunk
+    /// declines mixed execution (leaving resident state and lanes untouched).
+    #[allow(clippy::type_complexity)]
+    fn step_lanes_with_prompt(
+        &mut self,
+        _gpus: &mut Gpus,
+        _request: &MeshRequest,
+        _prompt: &[u32],
+        _limit: usize,
+        _rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        Ok(None)
+    }
     /// Free `tag`'s lane (host only; the next park reuses its state).
     fn free_lane(&mut self, tag: u64);
     /// The position a cancelled request's lane rewinds to (its turn-start
@@ -570,6 +602,18 @@ pub struct MeshRequest {
     owner: usize,
     logits: GpuTensor,
     top1: GpuTensor,
+}
+
+impl MeshRequest {
+    pub(crate) fn logits(&self) -> &GpuTensor {
+        &self.logits
+    }
+
+    pub(crate) fn read_logits(&self, gpus: &mut Gpus) -> Result<Vec<f32>> {
+        gpus.devices[self.owner]
+            .download_f32(&self.logits)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl MeshRunner {

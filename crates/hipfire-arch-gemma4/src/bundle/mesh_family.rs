@@ -173,6 +173,7 @@ impl MeshFamily for Gemma4Bundle {
 
     /// As [`Gemma4Bundle::prefill`] begins: resume, restore or start cold.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        self.cap_seg_start = reused;
         if reused >= prompt.len() {
             return Err(format!(
                 "gemma4 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
@@ -194,19 +195,32 @@ impl MeshFamily for Gemma4Bundle {
         }
     }
 
-    /// The prefill chunk is the cut a Gemma 4 prompt's bytes follow: `limit` never moves it.
+    /// The prefill chunk is the cut a Gemma 4 prompt's bytes follow. `limit`
+    /// caps chunks on the 64-row grid ([`capped_prompt_epoch_rows`]), keeping
+    /// the short-AR prefill recipe whole (HIPF-796).
     fn next_prompt_rows(
         &mut self,
         _gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
+        limit: usize,
     ) -> Result<usize> {
+        let limit = if prompt.len() <= self.short_ar_prefill_limit {
+            usize::MAX
+        } else {
+            limit
+        };
         let stop = self.session.as_ref().and_then(SessionDriver::next_boundary);
-        Ok(prompt_epoch_rows(
-            self.state.n_tokens,
+        let position = self.state.n_tokens;
+        if position < self.cap_seg_start {
+            self.cap_seg_start = position;
+        }
+        Ok(capped_prompt_epoch_rows(
+            self.cap_seg_start,
+            position,
             stop,
             prompt.len(),
             self.prefill_rows,
+            limit,
         ))
     }
 
@@ -215,8 +229,10 @@ impl MeshFamily for Gemma4Bundle {
             let gpu = device(gpus)?;
             self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
                 .unwrap_or(Ok(()))?;
+            self.cap_seg_start = end;
         }
         if end == prompt.len() {
+            self.cap_seg_start = 0;
             self.capture_prompt_prefix(device(gpus)?)?;
         }
         Ok(())
@@ -256,6 +272,15 @@ impl MeshFamily for Gemma4Bundle {
             .is_some()
             .then_some(self as &mut dyn MeshLanes)
     }
+
+    fn supports_mixed_prefill_lanes(&self) -> bool {
+        self.lanes.is_some() && self.prefill_rows > 1
+    }
+
+    fn admits_mixed_prompt_chunk(&self, start: usize, rows: usize, prompt_len: usize) -> bool {
+        rows >= 2
+            && !(start == 0 && rows == prompt_len && prompt_len <= self.short_ar_prefill_limit)
+    }
 }
 
 const NO_MESH: &str = "the Gemma 4 one-owner mesh keeps its session and rollback on the bundle";
@@ -286,6 +311,19 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
         let rows = epoch.actual_rows;
         let state = &self.bundle.state;
         let valid = match &self.lanes {
+            Some(lanes) if epoch.route == MeshRoute::Prefill => {
+                let lane_rows = lanes.positions.len();
+                rows >= 2
+                    && rows <= GEMMA4_FORWARD_BATCH_MAX
+                    && lane_rows > 0
+                    && lane_rows <= 64
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows + lane_rows
+                    && lanes.row_slot.is_none_or(|slots| slots.len() == lane_rows)
+                    && epoch.start_position == state.n_tokens
+                    && epoch.start_position + rows <= state.max_seq
+                    && self.bundle.lanes.is_some()
+            }
             Some(lanes) => {
                 rows > 0
                     && epoch.route == MeshRoute::Decode
@@ -350,6 +388,29 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             ..
         } = &mut *self.bundle;
         if let Some(rows) = &self.lanes {
+            if epoch.route == MeshRoute::Prefill {
+                super::lanes::run_mixed_epoch(
+                    config,
+                    weights,
+                    state,
+                    gpu,
+                    self.tokens,
+                    epoch.actual_rows,
+                    epoch.start_position,
+                    self.head.is_some(),
+                    rows,
+                )?;
+                if let Some(head) = self.head {
+                    let vocab = config.vocab_size;
+                    gpu.memcpy_dtod_auto(&head.logits.buf, &state.logits.buf, vocab * 4)
+                        .map_err(|e| format!("gemma4 mixed mesh head logits: {e:?}"))?;
+                    if let Some(top1) = head.top1 {
+                        gpu.argmax_f32_batched(&state.logits, top1, vocab, 1)
+                            .map_err(|e| format!("gemma4 mixed mesh head argmax: {e:?}"))?;
+                    }
+                }
+                return Ok(());
+            }
             let staged = lanes.as_mut().ok_or("no gemma4 engine lanes staged")?;
             return super::lanes::run_lane_epoch(
                 config,
@@ -543,9 +604,61 @@ fn prompt_epoch_rows(position: usize, stop: Option<usize>, len: usize, width: us
     stop.saturating_sub(position).min(width)
 }
 
+/// Cap cuts are multiples of 64 rows on the 64-row grid (`cache_exact_width`).
+const CAP_GRID: usize = 64;
+
+/// [`prompt_epoch_rows`] capped to `limit` rows on the 64-row grid.
+///
+/// Steps directly by `cut = (limit / 64) * 64` up to the next snapshot boundary
+/// (so 192-row chunks stride `192 x 5 + 64 = 1024`), while preserving off-grid
+/// resumes, any `< 64`-row final uncapped tail, and chunks whose remainder
+/// after a cut would drop below 64 rows.
+fn capped_prompt_epoch_rows(
+    seg_start: usize,
+    position: usize,
+    stop: Option<usize>,
+    len: usize,
+    width: usize,
+    limit: usize,
+) -> usize {
+    let uncapped = prompt_epoch_rows(position, stop, len, width);
+    let cut = (limit / CAP_GRID) * CAP_GRID;
+    let stop_pos = stop.unwrap_or(len).min(len);
+    let eff_width = if stop_pos == len || width == 1 {
+        width
+    } else {
+        GEMMA4_FORWARD_BATCH_MAX
+    };
+    if cut < CAP_GRID || eff_width < CAP_GRID || !position.is_multiple_of(CAP_GRID) {
+        return uncapped;
+    }
+    let seg_origin = seg_start.min(position);
+    let total_seg = stop_pos.saturating_sub(seg_origin);
+    let seg_end = if stop_pos == len && total_seg > eff_width && total_seg % eff_width < CAP_GRID {
+        let tail_start = seg_origin + (total_seg / eff_width) * eff_width;
+        if position < tail_start {
+            tail_start
+        } else {
+            stop_pos
+        }
+    } else {
+        stop_pos
+    };
+    let rem = seg_end.saturating_sub(position);
+    if rem <= cut || rem <= eff_width && rem - cut < CAP_GRID {
+        rem.min(eff_width)
+    } else if rem - cut < CAP_GRID {
+        rem.min(eff_width)
+    } else {
+        cut.min(eff_width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{gemma4_state_manifest, gemma4_step_graph, prompt_epoch_rows};
+    use super::{
+        capped_prompt_epoch_rows, gemma4_state_manifest, gemma4_step_graph, prompt_epoch_rows,
+    };
     use crate::config::Gemma4Config;
     use hipfire_runtime::device_mesh::DeviceMesh;
     use hipfire_runtime::mesh_placement::BandPlacement;
@@ -605,5 +718,119 @@ mod tests {
         assert_eq!(walk(5, 1, &[3]), [1; 5]);
         // No session: one segment.
         assert_eq!(walk(300, 256, &[]), [256, 44]);
+    }
+
+    fn walk_capped(
+        start: usize,
+        len: usize,
+        width: usize,
+        boundaries: &[usize],
+        limit: usize,
+    ) -> Vec<usize> {
+        let (mut position, mut seg_start, mut rows) = (start, start, Vec::new());
+        while position < len {
+            let stop = boundaries.iter().copied().find(|&b| b > position);
+            let n = capped_prompt_epoch_rows(seg_start, position, stop, len, width, limit);
+            assert!(n > 0, "an epoch always advances");
+            rows.push(n);
+            position += n;
+            if stop == Some(position) {
+                seg_start = position;
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn capped_direct_strides_128_and_192_on_the_64_row_grid() {
+        // 128-row cap walks 128-row chunks to 1024/2048 boundaries.
+        assert_eq!(
+            walk_capped(0, 2062, 256, &[1024, 2048], 128),
+            [&[128; 16][..], &[14]].concat()
+        );
+        // 192-row cap strides directly to 1024 (192x5 + 64 = 1024): 12 chunks instead of 16.
+        assert_eq!(
+            walk_capped(0, 2062, 256, &[1024, 2048], 192),
+            [&[192; 5][..], &[64], &[192; 5], &[64], &[14]].concat()
+        );
+        // 2200-token tail: 128 refuses cut leaving 24 rows, runs 152 whole.
+        assert_eq!(
+            walk_capped(0, 2200, 256, &[1024, 2048], 128),
+            [&[128; 16][..], &[152]].concat()
+        );
+        // 2330 without boundary: preserves the 26-row final uncapped tail.
+        assert_eq!(
+            walk_capped(0, 2330, 256, &[], 128),
+            [&[128; 18][..], &[26]].concat()
+        );
+        assert_eq!(
+            walk_capped(0, 2330, 256, &[], 192),
+            [&[192; 12][..], &[26]].concat()
+        );
+        // Off-grid resume keeps uncapped chunks up to the boundary.
+        assert_eq!(
+            walk_capped(100, 2200, 256, &[1024, 2048], 128),
+            [&[256, 256, 256, 156][..], &[128; 8], &[152]].concat()
+        );
+        // Limit under 64 leaves uncapped chunks untouched.
+        assert_eq!(
+            walk_capped(0, 2200, 256, &[1024, 2048], 63),
+            walk(2200, 256, &[1024, 2048])
+        );
+    }
+
+    #[test]
+    fn capped_direct_stride_preserves_64_row_grid_and_short_tails() {
+        for start in [0, 64, 100, 192] {
+            for boundaries in [&[][..], &[1024], &[512, 1024, 1536]] {
+                for limit in [64, 128, 192, 256, 4096] {
+                    for len in start + 1..1700 {
+                        let uncapped = {
+                            let (mut p, mut r) = (start, Vec::new());
+                            while p < len {
+                                let stop = boundaries.iter().copied().find(|&b| b > p);
+                                let n = prompt_epoch_rows(p, stop, len, 256);
+                                r.push(n);
+                                p += n;
+                            }
+                            r
+                        };
+                        let capped = walk_capped(start, len, 256, boundaries, limit);
+                        assert_eq!(capped.iter().sum::<usize>(), len - start);
+                        // Every capped piece fits in 256 rows and never crosses a boundary.
+                        let mut pos = start;
+                        for (i, &n) in capped.iter().enumerate() {
+                            assert!(n > 0 && n <= 256, "{start} {len} {limit} piece {n}");
+                            let stop = boundaries.iter().copied().find(|&b| b > pos);
+                            if let Some(s) = stop {
+                                assert!(pos + n <= s, "{start} {len} {limit} crosses {s}");
+                            }
+                            let last = i + 1 == capped.len();
+                            if pos.is_multiple_of(64) && !last {
+                                assert!(
+                                    n >= 64,
+                                    "{start} {len} {limit} non-last piece {n} at {pos}"
+                                );
+                                assert!(
+                                    (pos + n).is_multiple_of(64) || stop == Some(pos + n),
+                                    "{start} {len} {limit} end {} off grid",
+                                    pos + n
+                                );
+                            }
+                            pos += n;
+                        }
+                        // If the uncapped walk ends with a `< 64`-row tail, the capped walk ends with the exact same tail.
+                        let u_last = *uncapped.last().unwrap();
+                        if u_last < 64 {
+                            assert_eq!(
+                                *capped.last().unwrap(),
+                                u_last,
+                                "tail mismatch start={start} len={len} limit={limit} boundaries={boundaries:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

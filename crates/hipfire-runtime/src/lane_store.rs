@@ -16,7 +16,7 @@ use crate::batch_exact::{
 };
 use crate::mesh_family::{
     DecodeOut, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
-    LaneTransferError, LaneWindow, MeshFamily, MeshLanes,
+    LaneTransferError, LaneWindow, MeshFamily, MeshLanes, MeshRequest,
 };
 use crate::multi_gpu::executor::{ForwardEpoch, MeshRoute, Result};
 use crate::multi_gpu::Gpus;
@@ -71,6 +71,21 @@ pub trait LaneEpoch {
         lanes: &[usize],
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>>;
+    /// Run one resident prompt epoch together with AR decode lanes in a single
+    /// shared forward. Returns `Ok(None)` when mixed execution is declined.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn run_mixed_step(
+        &mut self,
+        _store: &LaneStore,
+        _gpus: &mut Gpus,
+        _request: &MeshRequest,
+        _prompt: &[u32],
+        _limit: usize,
+        _lanes: &[usize],
+        _rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        Ok(None)
+    }
 }
 
 /// Lane-state hooks for [`MeshLanes`]: the family allocates and moves state;
@@ -415,6 +430,16 @@ impl LaneStore {
         self.lanes[lane].position
     }
 
+    /// Whether this staged lane store admits mixed prefill + AR decode lanes.
+    pub fn admits_mixed(&self) -> bool {
+        self.alloc.shared
+            && self.exact == LaneRowExact::Off
+            && self.alloc.policy == LaneBackingPolicy::ArenaCopy
+            && self.windows.is_none()
+            && self.head.is_some()
+            && self.vocab.is_some()
+    }
+
     fn commit(&mut self, lane: usize, committed: &[u32]) -> Result<()> {
         let seed = *committed.last().ok_or("a lane window committed no token")?;
         self.lanes[lane].position += committed.len();
@@ -479,6 +504,144 @@ impl LaneStore {
             self.lanes[lane].position += 1;
         }
         Ok(outs)
+    }
+
+    /// Step `rows` once per lane together with a resident prompt epoch in one
+    /// shared forward. Returns `Ok(None)` without mutating positions when the
+    /// family or chunk declines mixed execution.
+    #[allow(clippy::type_complexity)]
+    fn step_with_prompt<F: LaneEpoch + ?Sized>(
+        &mut self,
+        family: &mut F,
+        gpus: &mut Gpus,
+        request: &MeshRequest,
+        prompt: &[u32],
+        limit: usize,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        let lanes = self.resolve_lanes(rows)?;
+        let Some((prompt_out, outs)) =
+            family.run_mixed_step(self, gpus, request, prompt, limit, &lanes, rows)?
+        else {
+            return Ok(None);
+        };
+        if outs.len() != rows.len() {
+            return Err("wrong mixed lane output count".into());
+        }
+        for &lane in &lanes {
+            self.lanes[lane].position += 1;
+        }
+        Ok(Some((prompt_out, outs)))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn mesh_step_with_prompt<F: MeshFamily + ?Sized>(
+        &self,
+        family: &mut F,
+        gpus: &mut Gpus,
+        request: &MeshRequest,
+        prompt: &[u32],
+        limit: usize,
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        if !family.supports_mixed_prefill_lanes() || !self.admits_mixed() || rows.is_empty() {
+            return Ok(None);
+        }
+        let Some(head) = self.head.as_ref() else {
+            return Ok(None);
+        };
+        let Some(vocab) = self.vocab else {
+            return Ok(None);
+        };
+        let start = family.position();
+        let prefill_rows = family.next_prompt_rows(gpus, prompt, limit)?;
+        let end = start
+            .checked_add(prefill_rows)
+            .filter(|&end| prefill_rows > 0 && end <= prompt.len())
+            .ok_or_else(|| {
+                format!("mixed prompt epoch of {prefill_rows} rows at {start} leaves the prompt")
+            })?;
+        if !family.admits_mixed_prompt_chunk(start, prefill_rows, prompt.len()) {
+            return Ok(None);
+        }
+        let n = lanes.iter().copied().max().map_or(0, |l| l + 1);
+        if n == 0 || n > 64 {
+            return Ok(None);
+        }
+        let mut all_tokens = Vec::with_capacity(prefill_rows + n);
+        all_tokens.extend_from_slice(&prompt[start..end]);
+        all_tokens.resize(prefill_rows + n, 0);
+        let mut positions = vec![0usize; n];
+        let mut picks = vec![LanePick::Top1; n];
+        let mut mask = 0u64;
+        for (i, &lane) in lanes.iter().enumerate() {
+            all_tokens[prefill_rows + lane] = rows[i].1;
+            positions[lane] = self.lanes[lane].position;
+            picks[lane] = rows[i].2;
+            mask |= 1u64 << lane;
+        }
+        let want_top1 = rows.iter().any(|row| row.2 == LanePick::Top1);
+        let want_logits = rows.iter().any(|row| row.2 != LanePick::Top1);
+        let last = end == prompt.len();
+        let prompt_head = last.then_some(EpochHead {
+            logits: request.logits(),
+            top1: None,
+        });
+        run_mixed_epoch(
+            family,
+            gpus,
+            &all_tokens,
+            start,
+            prefill_rows,
+            prompt_head,
+            LaneRows {
+                recipe: EpochRecipe::LaneRows,
+                slots: &self.slots,
+                capture: LaneCapture::Head {
+                    output: EpochHead {
+                        logits: &head.logits,
+                        top1: want_top1.then_some(&head.top1),
+                    },
+                    picks: &picks,
+                },
+                positions: &positions,
+                row_slot: None,
+                active_mask: mask,
+            },
+        )?;
+        let gpu = one_owner(gpus)?;
+        let top1 = if want_top1 {
+            let bytes = gpu
+                .download_raw_bytes(&head.top1.try_sub_offset(0, n)?)
+                .map_err(|e| format!("mixed lane argmax readback: {e:?}"))?;
+            bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let logits = if want_logits {
+            gpu.download_f32(&head.logits.try_sub_offset(0, n * vocab)?)
+                .map_err(|e| format!("mixed lane logits readback: {e:?}"))?
+        } else {
+            Vec::new()
+        };
+        let mut outs = Vec::with_capacity(rows.len());
+        for (i, &lane) in lanes.iter().enumerate() {
+            outs.push(match rows[i].2 {
+                LanePick::Top1 => DecodeOut::Top1(top1[lane]),
+                _ => DecodeOut::Logits(logits[lane * vocab..(lane + 1) * vocab].to_vec()),
+            });
+        }
+        family.prompt_rows_done(gpus, prompt, end)?;
+        let prompt_logits = if last {
+            Some(request.read_logits(gpus)?)
+        } else {
+            None
+        };
+        Ok(Some(((end, prompt_logits), outs)))
     }
 
     fn mesh_step<F: MeshFamily + ?Sized>(
@@ -601,6 +764,19 @@ impl<F: MeshFamily + ?Sized> LaneEpoch for F {
     ) -> Result<Vec<DecodeOut>> {
         store.mesh_step(self, gpus, lanes, rows)
     }
+
+    fn run_mixed_step(
+        &mut self,
+        store: &LaneStore,
+        gpus: &mut Gpus,
+        request: &MeshRequest,
+        prompt: &[u32],
+        limit: usize,
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        store.mesh_step_with_prompt(self, gpus, request, prompt, limit, lanes, rows)
+    }
 }
 
 /// The rows of one step: those of one shared epoch, then the rest (row
@@ -670,6 +846,46 @@ fn run_lane_epoch<F: MeshFamily + ?Sized>(
     family.with_bindings(input, &mut |bindings| {
         bindings.prepare_epoch(&epoch)?;
         bindings.run_ops(0, gpu, &epoch, &[])
+    })
+}
+
+/// Run one mixed prefill + AR lanes epoch through the family's bindings on its
+/// one-owner mesh: `tokens[..prefill_rows]` prefill the resident state from
+/// `start_position`, and `tokens[prefill_rows..]` step the lanes in `lanes`.
+fn run_mixed_epoch<F: MeshFamily + ?Sized>(
+    family: &mut F,
+    gpus: &mut Gpus,
+    tokens: &[u32],
+    start_position: usize,
+    prefill_rows: usize,
+    prompt_head: Option<EpochHead<'_>>,
+    lanes: LaneRows<'_>,
+) -> Result<()> {
+    let epoch = ForwardEpoch {
+        mesh_epoch: gpus.mesh.epoch(),
+        load_id: 0,
+        request_id: 0,
+        op_id: 0,
+        route: MeshRoute::Prefill,
+        start_position,
+        actual_rows: prefill_rows,
+        route_rows: prefill_rows,
+        policy_id: family.policy_id(),
+    };
+    let gpu = one_owner(gpus)?;
+    let input = EpochInput {
+        tokens,
+        route: MeshRoute::Prefill,
+        route_rows: prefill_rows,
+        head: prompt_head,
+        device_token: None,
+        edge_epochs: Vec::new(),
+        lanes: Some(lanes),
+    };
+    family.with_bindings(input, &mut |bindings| {
+        bindings.prepare_epoch(&epoch)?;
+        bindings.run_ops(0, gpu, &epoch, &[])?;
+        bindings.apply_rank_marks(0, &epoch)
     })
 }
 
@@ -807,6 +1023,27 @@ impl<F: LaneStateFamily> MeshLanes for F {
         let outs = store.step(self, gpus, rows);
         *self.lane_store_mut() = Some(store);
         outs
+    }
+
+    fn admits_mixed(&self) -> bool {
+        self.lane_store().is_some_and(LaneStore::admits_mixed)
+    }
+
+    fn step_lanes_with_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        request: &MeshRequest,
+        prompt: &[u32],
+        limit: usize,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<DecodeOut>)>> {
+        let mut store = self
+            .lane_store_mut()
+            .take()
+            .ok_or("no engine lanes staged")?;
+        let out = store.step_with_prompt(self, gpus, request, prompt, limit, rows);
+        *self.lane_store_mut() = Some(store);
+        out
     }
 
     fn free_lane(&mut self, tag: u64) {
