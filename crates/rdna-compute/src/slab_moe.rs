@@ -3011,7 +3011,7 @@ mod tests {
         // The assembled source is the shared planner file minus ONLY its exact arch guard, with no
         // fake compiler arch macro and no wave-sensitive construct in the body.
         let assembled = (k.plan_src)();
-        let original = kernels::QWEN4_SLAB_UNION_PLAN_SRC;
+        let original = kernels::QWEN4_SLAB_UNION_PLAN_SRC.replace("\r\n", "\n");
         assert_eq!(
             original
                 .matches(kernels::QWEN4_SLAB_UNION_PLAN_ARCH_GUARD)

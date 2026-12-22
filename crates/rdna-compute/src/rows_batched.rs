@@ -45,6 +45,7 @@ pub fn rows_twin_source(
     edits: &[(&str, &str)],
     twin_define: &str,
 ) -> HipResult<String> {
+    let src = kernels::lf_kernel_source(src);
     let define = format!("#define {entry_macro} {kernel}\n");
     if src.matches(&define).count() != 1 {
         return Err(twin_err(format!(
@@ -93,8 +94,9 @@ pub fn rows_twin_source(
         }
         out = out.replacen(from, to, 1);
     }
+    let wrapper = kernels::lf_kernel_source(ROWS_TWINS_SRC);
     Ok(format!(
-        "#define {twin_define} 1\n#define {twin_define}_ENTRY {kernel}_rows\n{out}\n{ROWS_TWINS_SRC}"
+        "#define {twin_define} 1\n#define {twin_define}_ENTRY {kernel}_rows\n{out}\n{wrapper}"
     ))
 }
 
@@ -906,15 +908,36 @@ mod tests {
             QWEN35_A3B_FA_PREP_ROWS,
         ] {
             let s = rows_twin_module_source(t).unwrap();
+            assert!(!s.contains("\r\n"), "{t}");
             assert!(s.contains(&format!("_ENTRY {t}\n")), "{t}");
             assert!(!s.contains("__global__ void HIPFIRE_GDN_KERNEL("), "{t}");
         }
     }
 
     #[test]
+    fn rows_twin_line_endings() {
+        kernels::exact_source_assembly_tests::check_twin_line_endings(
+            kernels::GATED_DELTA_NET_Q8_COMPACT3_B2_SRC,
+            |src| {
+                rows_twin_source(
+                    src,
+                    "HIPFIRE_GDN_KERNEL",
+                    "gated_delta_net_q8_compact3_b2",
+                    2,
+                    &[(
+                        "    const int tile = blockIdx.y;\n    const int lane = blockIdx.z;\n#endif",
+                        "    const int tile = blockIdx.y;\n    const int lane = 0;\n#endif",
+                    )],
+                    "HIPFIRE_ROWS_GDN",
+                )
+            },
+        );
+    }
+
+    #[test]
     fn signature_change_refused() {
-        let changed = kernels::CONV1D_SILU_SPLIT_QKNORM_B256_SRC
-            .replace("__launch_bounds__(HIPFIRE_CQN_BLOCK)\n", "");
+        let original = kernels::CONV1D_SILU_SPLIT_QKNORM_B256_SRC.replace("\r\n", "\n");
+        let changed = original.replace("__launch_bounds__(HIPFIRE_CQN_BLOCK)\n", "");
         assert!(rows_twin_source(
             &changed,
             "HIPFIRE_CQN_KERNEL",
@@ -924,8 +947,7 @@ mod tests {
             "X"
         )
         .is_ok());
-        let renamed = kernels::CONV1D_SILU_SPLIT_QKNORM_B256_SRC
-            .replace("HIPFIRE_CQN_KERNEL conv1d", "HIPFIRE_CQN_KERNEL conv2d");
+        let renamed = original.replace("HIPFIRE_CQN_KERNEL conv1d", "HIPFIRE_CQN_KERNEL conv2d");
         assert!(rows_twin_source(
             &renamed,
             "HIPFIRE_CQN_KERNEL",

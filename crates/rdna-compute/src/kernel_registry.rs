@@ -11145,13 +11145,10 @@ mod tests {
         assert_eq!(entry.source(), kernels::qwen4_slab_union_plan_gfx1100_src());
         // Registry and launcher share one assembled expression: the shared planner file minus ONLY
         // its exact arch guard (the runtime table test pins the body and the forbidden constructs).
+        let original = kernels::QWEN4_SLAB_UNION_PLAN_SRC.replace("\r\n", "\n");
         assert_eq!(
             kernels::qwen4_slab_union_plan_gfx1100_src(),
-            kernels::QWEN4_SLAB_UNION_PLAN_SRC.replacen(
-                kernels::QWEN4_SLAB_UNION_PLAN_ARCH_GUARD,
-                "",
-                1
-            )
+            original.replacen(kernels::QWEN4_SLAB_UNION_PLAN_ARCH_GUARD, "", 1)
         );
         // The gfx1201 entry keeps its historical key; neither arch carries the other's.
         assert!(entries("gfx1201", "")
@@ -11261,9 +11258,11 @@ mod tests {
                 "const int lane = threadIdx.x;",
                 1,
             );
-        assert!(restored.starts_with(kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC));
+        let original = kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC.replace("\r\n", "\n");
+        let scatter = kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC.replace("\r\n", "\n");
+        assert!(restored.starts_with(original.as_str()));
         assert!(fused.contains("// HIPFIRE_COMPILER_FLAGS: -mwavefrontsize64\n"));
-        assert!(fused.contains(kernels::QWEN4_MOE_SCATTER_FUSED_K8_SRC));
+        assert!(fused.contains(scatter.as_str()));
         for arch in ["gfx1100", "gfx1201"] {
             assert!(
                 !entries(arch, "")
@@ -11332,7 +11331,7 @@ mod tests {
     /// only in the gfx1100 arm under its own module key.
     #[test]
     fn gfx1100_sym_check_is_the_gfx1201_source_with_two_exact_edits() {
-        let original = kernels::QWEN4_MOE_SYM_CHECK_GFX1201_SRC;
+        let original = kernels::QWEN4_MOE_SYM_CHECK_GFX1201_SRC.replace("\r\n", "\n");
         let assembled = kernels::qwen4_moe_sym_check_gfx1100_src();
         assert_eq!(
             original
@@ -11418,7 +11417,7 @@ mod tests {
         );
         // The grouping source is the gfx1201/gfx1151/gfx942 file minus ONLY its exact arch guard:
         // no fake compiler arch macro, and no wave-sensitive construct remains in the body.
-        let original = kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC;
+        let original = kernels::QWEN4_MOE_SCATTER_STABLE_TOP10_SRC.replace("\r\n", "\n");
         let assembled = kernels::qwen4_moe_scatter_stable_top10_gfx1100_src();
         assert_eq!(
             assembled,
