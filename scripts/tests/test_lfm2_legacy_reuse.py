@@ -36,7 +36,7 @@ LONG = (
 
 
 def visible_text(row):
-    toks = "".join(val for kind, val in row["events"] if kind == "token")
+    toks = "".join(val for kind, val in row["events"] if kind == "t")
     return toks if toks else row["text"]
 
 

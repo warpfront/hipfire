@@ -9696,15 +9696,15 @@ mod tests {
             MoeKernelSelection::Prefill(sel) => {
                 assert!(
                     !sel.resolution.use_path2,
-                    "few-row (<=16) biased sigmoid MQ4 must use Path 1 indexed batched GEMV"
+                    "few-row (<=52) biased sigmoid MQ4 must use Path 1 indexed batched GEMV"
                 );
             }
             _ => panic!("expected prefill selection"),
         }
 
-        // Wide batch (>16) keeps Path 2 grouped WMMA.
+        // Wide batch (>52) keeps Path 2 grouped WMMA.
         let mut wide = base;
-        let wn = 17usize;
+        let wn = 53usize;
         let wslots = wn * 4;
         let wm_total = checked_grouped_m_total_bound(wslots, 8, GROUPED_BLOCK_M).unwrap();
         let xb_wide = f32_elems(0x98_0000, wn * 4);
@@ -9746,7 +9746,7 @@ mod tests {
             MoeKernelSelection::Prefill(sel) => {
                 assert!(
                     sel.resolution.use_path2,
-                    "wide (>4) biased sigmoid MQ4 must keep Path 2 grouped WMMA"
+                    "wide (>52) biased sigmoid MQ4 must keep Path 2 grouped WMMA"
                 );
             }
             _ => panic!("expected prefill selection"),

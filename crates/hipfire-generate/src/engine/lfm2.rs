@@ -121,12 +121,32 @@ pub fn render_lfm2_prompt(
                     } else {
                         primer
                     };
+                    let template_uses_reasoning = template.contains("reasoning_content");
                     let cache = &mut m.asst_turn_cache;
                     hipfire_runtime::prompt_frame::build_cached_history_jinja(
                         &frame,
                         messages_for_splice.expect("has_asst implies messages"),
                         tools,
-                        |msg| crate::qwen::qwen_jinja_lookup_turn(cache, msg, &primer),
+                        |msg| {
+                            let mut turn =
+                                crate::qwen::qwen_jinja_lookup_turn(cache, msg, &primer)?;
+                            // Templates that never interpolate `reasoning_content`
+                            // (including `lfm2-liquidai.jinja`) omit the `R` sentinel.
+                            // `qwen_jinja_lookup_turn` has already verified any echoed
+                            // `msg.reasoning_content` against the cache key, so a
+                            // whole-envelope entry (text-only reasoning + full-body
+                            // content ids) can splice directly through the `A` slot.
+                            if !template_uses_reasoning
+                                && turn.content.is_some()
+                                && turn
+                                    .reasoning
+                                    .as_ref()
+                                    .is_some_and(|r| r.token_ids.is_empty())
+                            {
+                                turn.reasoning = None;
+                            }
+                            Some(turn)
+                        },
                     )
                     .unwrap_or(cold)
                 } else {
@@ -816,6 +836,121 @@ mod tests {
         assert!(
             p1.starts_with(&expected_prefix),
             "cached assistant turn must splice verbatim token 3 after normalization: p1={p1:?} expected_prefix={expected_prefix:?}"
+        );
+    }
+
+    #[test]
+    fn render_lfm2_prompt_splices_whole_envelope_thinking_turn_without_reasoning_slot() {
+        let tok_json = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0,
+                    "hi": 1,
+                    "ok": 2,
+                    "plan": 3,
+                    "\n": 4,
+                    "user": 5,
+                    "assistant": 6,
+                    "next": 7,
+                    "<think>": 8,
+                    "</think>": 9,
+                    "<|im_start|>": 10,
+                    "<|im_end|>": 11,
+                    "<|reserved_0|>": 12,
+                    "<|reserved_1|>": 13
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "special": true},
+                {"id": 11, "content": "<|im_end|>", "special": true},
+                {"id": 12, "content": "<|reserved_0|>", "special": true},
+                {"id": 13, "content": "<|reserved_1|>", "special": true}
+            ]
+        });
+        let meta = json!({
+            "architecture": "lfm2_moe",
+            "tokenizer": tok_json.to_string(),
+            "generation_config": {"eos_token_id": 11},
+            "tokenizer_config": {}
+        });
+        let tok = Tokenizer::from_hfq_metadata(&meta.to_string()).expect("tokenizer");
+        // Template mirrors `lfm2-liquidai.jinja`: never references `reasoning_content`.
+        let tmpl = "{%- for m in messages -%}{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let mut model =
+            LoadedModel::skeleton(11, tok, 256, 8, String::new(), Some(tmpl.to_string()), None);
+
+        let user0 = Message {
+            role: Role::User,
+            content: "hi".to_string(),
+            reasoning_content: None,
+            name: None,
+            rendered_name: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_plan: String::new(),
+        };
+        let (p0, _) = render_lfm2_prompt(
+            &mut model,
+            "hi",
+            None,
+            None,
+            Some(std::slice::from_ref(&user0)),
+            1,
+        )
+        .unwrap();
+
+        // Store a whole-envelope thinking turn (`<think>plan</think>ok`) under visible `"ok"`,
+        // matching `ChatMlStream::commit_turn` on LFM2.5-8B-A1B n-gram.
+        let generated = vec![8u32, 3, 9, 2];
+        commit_lfm2_turn(
+            model.tokenizer.as_ref().unwrap(),
+            "ok",
+            &generated,
+            false,
+            &mut model.asst_turn_cache,
+        );
+
+        let history = vec![
+            user0.clone(),
+            Message {
+                role: Role::Assistant,
+                content: "ok".to_string(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::User,
+                content: "next".to_string(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+        ];
+        let (p1, _) =
+            render_lfm2_prompt(&mut model, "next", None, None, Some(&history), 1).unwrap();
+        let mut expected_prefix = p0.clone();
+        expected_prefix.extend_from_slice(&generated);
+        assert!(
+            p1.starts_with(&expected_prefix),
+            "whole-envelope thinking turn must splice verbatim into LFM2 template: p1={p1:?} expected_prefix={expected_prefix:?}"
+        );
+
+        // Edited reasoning_content must still miss and fall back to plain render.
+        let mut edited = history;
+        edited[1].reasoning_content = Some("tampered".to_string());
+        let (p2, _) = render_lfm2_prompt(&mut model, "next", None, None, Some(&edited), 1).unwrap();
+        assert!(
+            !p2.starts_with(&expected_prefix),
+            "edited reasoning_content must not splice cached whole-envelope turn"
         );
     }
 }
