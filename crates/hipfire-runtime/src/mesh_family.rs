@@ -318,6 +318,18 @@ pub trait MeshFamily {
     fn admits_mixed_prompt_chunk(&self, _start: usize, rows: usize, _prompt_len: usize) -> bool {
         rows >= 2
     }
+
+    /// Exact-grid row alignment step for dynamic prompt chunk capping.
+    /// Default: `64` rows (standard WMMA M-tile alignment).
+    fn prompt_grid_step(&self) -> usize {
+        64
+    }
+
+    /// Largest natural prefill chunk width for this loaded model.
+    /// Default: `256` rows.
+    fn max_prefill_chunk(&self) -> usize {
+        256
+    }
 }
 
 /// How a request picks the next token from its lane row.

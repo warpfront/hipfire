@@ -146,6 +146,8 @@ pub struct ContinuousBatchScheduler {
     /// The driving family samples each lane with its own config, so lanes
     /// of different sampling keys share a batch (no cohort gate).
     pub per_lane_sampling: bool,
+    /// Online dynamic prompt chunk budget controller for this loaded model.
+    pub prompt_budget: crate::budget::PromptBudget,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +188,7 @@ impl ContinuousBatchScheduler {
             cohort_key: None,
             next_generation: 1,
             per_lane_sampling: false,
+            prompt_budget: crate::budget::PromptBudget::new(),
         }
     }
 

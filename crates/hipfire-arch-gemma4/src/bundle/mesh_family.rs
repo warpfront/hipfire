@@ -281,6 +281,14 @@ impl MeshFamily for Gemma4Bundle {
         rows >= 2
             && !(start == 0 && rows == prompt_len && prompt_len <= self.short_ar_prefill_limit)
     }
+
+    fn prompt_grid_step(&self) -> usize {
+        CAP_GRID
+    }
+
+    fn max_prefill_chunk(&self) -> usize {
+        self.prefill_rows.max(1)
+    }
 }
 
 const NO_MESH: &str = "the Gemma 4 one-owner mesh keeps its session and rollback on the bundle";

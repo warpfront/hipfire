@@ -94,6 +94,7 @@ pub fn drive(
         gpu_arch: gpu.arch.clone(),
         poisoned: false,
         handoffs: Vec::new(),
+        sep_prefill_tick: None,
     };
     let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
@@ -474,6 +475,9 @@ struct Driver {
     /// Requests handed to the singleton at assignment, in assignment order;
     /// published to the inbox front when the batch drains ([`publish_handoffs`]).
     handoffs: Vec<DaemonMsg>,
+    /// Start time and rows of a separate prefill chunk that ran earlier in
+    /// the current tick, paired with `step_lanes` for exact tick timing.
+    sep_prefill_tick: Option<(usize, Instant)>,
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -494,6 +498,7 @@ struct Ctx<'a> {
     route: GenerationRoute,
     /// State moved and its reset did not complete. Stop before the next epoch.
     transfer_failure: Option<String>,
+    sep_prefill_tick: &'a mut Option<(usize, Instant)>,
 }
 
 static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -562,6 +567,7 @@ impl Driver {
         inbox: &mut DaemonInbox,
         ended: &mut Vec<Ended>,
     ) -> Result<(), String> {
+        self.sep_prefill_tick = None;
         loop {
             let mut ctx = Ctx::of(
                 &mut self.lives,
@@ -572,6 +578,7 @@ impl Driver {
                 runner,
                 gpus,
                 stdout,
+                &mut self.sep_prefill_tick,
             )?;
             ended.extend(self.core.prompts(&mut ctx));
             if let Some(error) = ctx.transfer_failure {
@@ -591,6 +598,7 @@ impl Driver {
             runner,
             gpus,
             stdout,
+            &mut self.sep_prefill_tick,
         )?;
         ended.extend(self.core.lanes_step(&mut ctx));
         let mut attested = Ok(());
@@ -2028,6 +2036,7 @@ impl<'a> Ctx<'a> {
         runner: &'a mut MeshRunner,
         gpus: &'a mut Gpus,
         stdout: &'a mut Stdout,
+        sep_prefill_tick: &'a mut Option<(usize, Instant)>,
     ) -> Result<Self, String> {
         let LoadedModel {
             state,
@@ -2053,6 +2062,7 @@ impl<'a> Ctx<'a> {
             max_batch_tokens,
             route,
             transfer_failure: None,
+            sep_prefill_tick,
         })
     }
 
@@ -2314,11 +2324,22 @@ impl Batch for Ctx<'_> {
     }
 
     fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
-        if active_lanes <= 1 || queued_prompts > 0 {
-            usize::MAX
-        } else {
-            self.max_batch_tokens
-        }
+        let mixed = self.supports_mixed_prefill_lanes();
+        let (grid_step, max_chunk) = self
+            .state
+            .mesh_family()
+            .map_or((64, 256), |f| (f.prompt_grid_step(), f.max_prefill_chunk()));
+        self.sched
+            .prompt_budget
+            .choose(hipfire_engine::budget::BudgetQuery {
+                active_lanes,
+                queued_prompts,
+                mixed,
+                target_itl_ms: hipfire_config::serve_target_itl_ms(),
+                operator_cap: self.max_batch_tokens,
+                grid_step,
+                max_chunk,
+            })
     }
 
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
@@ -2490,6 +2511,8 @@ impl Batch for Ctx<'_> {
             .state
             .mesh_family()
             .ok_or("the model declares no engine family")?;
+        let prefill_start = rows.start;
+        let t0 = Instant::now();
         let done = {
             let mut forwards = super::mesh::MeshForwards {
                 runner: &mut *self.runner,
@@ -2509,6 +2532,10 @@ impl Batch for Ctx<'_> {
         // Reported here, inside this request's progress scope: `step` reports after this
         // returns, when no scope is installed (the batch thread serves many requests).
         if let Ok((end, _)) = &done.0 {
+            let ran = end.saturating_sub(prefill_start);
+            if ran > 0 {
+                *self.sep_prefill_tick = Some((ran, t0));
+            }
             hipfire_runtime::prefill_progress::report(
                 end.saturating_sub(live.reused),
                 live.prompt.len().saturating_sub(live.reused),
@@ -2561,6 +2588,7 @@ impl Batch for Ctx<'_> {
         };
         let _progress = hipfire_runtime::prefill_progress::scope(&key_id, Some(key_attempt));
         let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+        let t0 = Instant::now();
         let out = {
             let live = self.lives[idx]
                 .as_ref()
@@ -2581,6 +2609,18 @@ impl Batch for Ctx<'_> {
         let Some(((end, logits), lane_outs)) = out else {
             return Ok(None);
         };
+        let ran = end.saturating_sub(rows.start);
+        let grid_step = self
+            .state
+            .mesh_family()
+            .map_or(64, |f| f.prompt_grid_step());
+        self.sched.prompt_budget.observe_prefill(
+            true,
+            lane_rows.len(),
+            ran,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            grid_step,
+        );
         if logits.is_some() {
             if let Some(live) = self.lives[idx].as_mut() {
                 live.prompt_done = Some(Instant::now());
@@ -2938,6 +2978,7 @@ impl Batch for Ctx<'_> {
             })
             .collect();
         let gpus = &mut *self.gpus;
+        let t0 = Instant::now();
         let outs = self
             .state
             .engine_lanes()
@@ -2952,6 +2993,23 @@ impl Batch for Ctx<'_> {
                     }
                 }
             })?;
+        let grid_step = self
+            .state
+            .mesh_family()
+            .map_or(64, |f| f.prompt_grid_step());
+        if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
+            self.sched.prompt_budget.observe_prefill(
+                false,
+                rows.len(),
+                pre_rows,
+                pre_t0.elapsed().as_secs_f64() * 1000.0,
+                grid_step,
+            );
+        } else {
+            self.sched
+                .prompt_budget
+                .observe_decode(rows.len(), t0.elapsed().as_secs_f64() * 1000.0);
+        }
         Ok(outs
             .into_iter()
             .map(|out| match out {
@@ -3564,6 +3622,7 @@ mod tests {
             gpu_arch: String::new(),
             poisoned: false,
             handoffs: Vec::new(),
+            sep_prefill_tick: None,
         }
     }
 

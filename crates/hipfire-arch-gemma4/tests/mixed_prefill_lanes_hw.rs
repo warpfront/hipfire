@@ -141,6 +141,17 @@ fn engine_prefill(
     reused: Option<usize>,
     limit: usize,
 ) -> Result<Run, String> {
+    engine_prefill_schedule(gpu, bundle, mesh, prompt, reused, &[limit])
+}
+
+fn engine_prefill_schedule(
+    gpu: &mut Gpu,
+    bundle: &mut Gemma4Bundle,
+    mesh: &DeviceMesh,
+    prompt: &[u32],
+    reused: Option<usize>,
+    limits: &[usize],
+) -> Result<Run, String> {
     let n_layers = bundle.config.n_layers;
     Gpus::lend_single(gpu, mesh, n_layers, |gpus| {
         let mut runner = MeshRunner::new(mesh.clone())?;
@@ -148,8 +159,10 @@ fn engine_prefill(
         if let Some(reused) = reused {
             bundle.begin_prompt(gpus, prompt, reused)?;
         }
-        let (mut start, mut chunks) = (bundle.position(), Vec::new());
+        let (mut start, mut chunks, mut step) = (bundle.position(), Vec::new(), 0usize);
         let logits = loop {
+            let limit = limits[step % limits.len()];
+            step += 1;
             let (end, logits) = runner.prompt_epoch(&request, &mut *bundle, gpus, prompt, limit)?;
             chunks.push(end - start);
             start = end;
@@ -175,6 +188,17 @@ fn mixed_prefill_with_lanes(
     mesh: &DeviceMesh,
     prompt: &[u32],
     limit: usize,
+    lane_prompts: &[Vec<u32>],
+) -> Result<(Run, Vec<Vec<u32>>), String> {
+    mixed_prefill_with_lanes_schedule(gpu, bundle, mesh, prompt, &[limit], lane_prompts)
+}
+
+fn mixed_prefill_with_lanes_schedule(
+    gpu: &mut Gpu,
+    bundle: &mut Gemma4Bundle,
+    mesh: &DeviceMesh,
+    prompt: &[u32],
+    limits: &[usize],
     lane_prompts: &[Vec<u32>],
 ) -> Result<(Run, Vec<Vec<u32>>), String> {
     let n_layers = bundle.config.n_layers;
@@ -209,10 +233,12 @@ fn mixed_prefill_with_lanes(
         poison_resident_kv(&mut gpus.devices[0], &mut bundle.state, 0xA5);
         let request = runner.begin(&*bundle, gpus)?;
         bundle.begin_prompt(gpus, prompt, 0)?;
-        let (mut start, mut chunks) = (bundle.position(), Vec::new());
+        let (mut start, mut chunks, mut step) = (bundle.position(), Vec::new(), 0usize);
         let mut lane_tokens: Vec<Vec<u32>> = seeds.iter().map(|&s| vec![s]).collect();
         let mut cur_toks = seeds;
         let logits = loop {
+            let limit = limits[step % limits.len()];
+            step += 1;
             let lane_rows: Vec<(u64, u32, LanePick)> = cur_toks
                 .iter()
                 .enumerate()
@@ -324,7 +350,8 @@ fn standalone_lanes_decode(
 fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
     let path = std::env::var_os("HIPFIRE_GEMMA4_CACHE_MODEL").unwrap();
     let mut gpu = Gpu::init().unwrap();
-    assert_eq!(gpu.arch, "gfx1151");
+    assert!(!gpu.arch.is_empty());
+    println!("E1_GPU|arch={}", gpu.arch);
     let hfq = HfqFile::open(std::path::Path::new(&path)).unwrap();
     let cfg = Gemma4Config::from_hfq(&hfq).unwrap();
     let weights = Gemma4Weights::load(&hfq, &cfg, &mut gpu).unwrap();
@@ -450,10 +477,89 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
                 kv_diff,
             );
             assert!(
+                kv_diff.is_none(),
+                "{name} limit={limit}: mixed prefill KV diff {kv_diff:?}"
+            );
+            assert!(
+                l_exact,
+                "{name} limit={limit}: mixed prefill logits diff max={l_max}"
+            );
+            assert!(
                 steps >= mixed.chunks.len() - 1,
                 "{name} limit={limit}: expected mixed steps on every multi-row chunk, got {steps} of {}",
                 mixed.chunks.len()
             );
         }
     }
+
+    // Part 3: Dynamic mid-prompt width switching (separate and mixed with 4 active lanes)
+    // across the 1024-row snapshot boundary to prove bit-exactness when the dynamic
+    // budget controller changes chunk width mid-prompt.
+    let dyn_prompt = tokens(4000, 2200);
+    poison_resident_kv(&mut gpu, &mut bundle.state, 0x5A);
+    let dyn_ref = engine_prefill(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &dyn_prompt,
+        Some(0),
+        usize::MAX,
+    )
+    .unwrap();
+
+    let sep_schedule = [256usize, 128, 192, 64, 128, 256];
+    poison_resident_kv(&mut gpu, &mut bundle.state, 0xA5);
+    let sep_dyn = engine_prefill_schedule(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &dyn_prompt,
+        Some(0),
+        &sep_schedule,
+    )
+    .unwrap();
+    let kv_diff = first_kv_diff(&dyn_ref, &sep_dyn);
+    let (l_exact, l_diffs, l_max, kld, top1) = logit_stats(&dyn_ref.logits, &sep_dyn.logits);
+    println!(
+        "E1_SEP_DYN|dyn 2200|schedule={sep_schedule:?}|chunks={:?}|kv_exact={}|kv_diff={:?}|logits_exact={l_exact}|l_diffs={l_diffs}|max_abs={l_max:.3e}|kld={kld:.3e}|top1_eq={top1}",
+        sep_dyn.chunks,
+        kv_diff.is_none(),
+        kv_diff,
+    );
+    assert!(kv_diff.is_none(), "E1_SEP_DYN KV diff: {kv_diff:?}");
+    assert!(l_exact, "E1_SEP_DYN logits diff max={l_max}");
+
+    let mix_schedule = [192usize, 128, 256, 64, 128, 192];
+    let (mix_dyn, mix_dyn_lanes) = mixed_prefill_with_lanes_schedule(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &dyn_prompt,
+        &mix_schedule,
+        &lane_prompts,
+    )
+    .unwrap();
+    let kv_diff = first_kv_diff(&dyn_ref, &mix_dyn);
+    let (l_exact, l_diffs, l_max, kld, top1) = logit_stats(&dyn_ref.logits, &mix_dyn.logits);
+    let steps = mix_dyn_lanes[0].len() - 1;
+    let standalone =
+        standalone_lanes_decode(&mut gpu, &mut bundle, &mesh, &lane_prompts, steps).unwrap();
+    let lane_matches: Vec<usize> = mix_dyn_lanes
+        .iter()
+        .zip(&standalone)
+        .map(|(a, b)| a.iter().zip(b).take_while(|(x, y)| x == y).count())
+        .collect();
+    println!(
+        "E1_MIX_DYN|dyn 2200|schedule={mix_schedule:?}|chunks={:?}|kv_exact={}|kv_diff={:?}|logits_exact={l_exact}|l_diffs={l_diffs}|max_abs={l_max:.3e}|kld={kld:.3e}|top1_eq={top1}|lane_steps={steps}|lane_match_prefix={lane_matches:?}",
+        mix_dyn.chunks,
+        kv_diff.is_none(),
+        kv_diff,
+    );
+    assert!(kv_diff.is_none(), "E1_MIX_DYN KV diff: {kv_diff:?}");
+    assert!(l_exact, "E1_MIX_DYN logits diff max={l_max}");
+    assert!(
+        steps >= mix_dyn.chunks.len() - 1,
+        "E1_MIX_DYN expected mixed steps on every multi-row chunk, got {steps} of {}",
+        mix_dyn.chunks.len()
+    );
 }

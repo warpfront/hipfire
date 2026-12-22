@@ -3046,4 +3046,42 @@ mod tests {
             assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
         }
     }
+
+    #[test]
+    fn dynamic_budget_switches_mid_prompt_when_lanes_drain() {
+        let mut ps = prompts();
+        // Long prompt (10 tokens) arrives while 2 active lanes decode; lane 2
+        // finishes mid-prompt so active lanes drop 2 -> 1.
+        ps[0] = (10..20).collect();
+        ps[2] = vec![1];
+        ps[3] = vec![2];
+        let mut b = fake(&ps, 4, 4);
+        b.budget = 6;
+        b.eos = u32::MAX;
+        b.row_budget = 2;
+        b.adaptive_k1 = true;
+        b.mixed_enabled = true;
+        let mut s = Scheduler::default();
+        s.admit(2);
+        // Advance request 2 so it will finish mid-prompt of request 0.
+        for _ in 0..4 {
+            s.tick(&mut b);
+        }
+        s.admit(3);
+        s.tick(&mut b);
+        // Admit long request 0 while 2 lanes are active: first chunk capped to 2;
+        // once request 2 finishes (dropping active lanes from 2 -> 1), the very
+        // next chunk of request 0 widens uncapped (> 2).
+        s.admit(0);
+        run_all(&mut s, &mut b);
+        let req0_asks: Vec<usize> = b
+            .asks
+            .iter()
+            .filter_map(|&(idx, rows)| (idx == 0).then_some(rows))
+            .collect();
+        assert!(
+            req0_asks.first() == Some(&2) && req0_asks.iter().any(|&r| r > 2),
+            "expected req 0 to start capped (2) and widen mid-prompt (>2) once lanes drain, got {req0_asks:?}"
+        );
+    }
 }
