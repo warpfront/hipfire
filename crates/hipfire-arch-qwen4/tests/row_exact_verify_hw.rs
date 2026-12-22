@@ -23,11 +23,13 @@
 //! run executes AR under its retained tape, compares its windows with both its own AR
 //! chain and the saved eager one, and fails when the eager reference is missing. Under
 //! both backends the verify windows record and replay through their retained keys (the
-//! keys own their PM4 controllers); the eager windows come from the `paused` pass. The
-//! rig applies the daemon's model replay default after the load
-//! (`configure_model_default`), so the `auto` arm runs the AR tape on the PM4 transport
-//! as the product does, with no `HIPFIRE_REPLAY_TRANSPORT`. The variables are the
-//! existing harness ones; this file adds none.
+//! keys own their PM4 controllers); the R >= 2 eager windows come from the `paused` pass,
+//! and R = 1 has no verify key, so it runs eagerly in both passes. The rig applies the
+//! daemon's model replay default after the load (`configure_model_default`), so the
+//! `auto` arm runs the AR tape on the PM4 transport with no `HIPFIRE_REPLAY_TRANSPORT`.
+//! With the native MTP drafter the daemon makes this choice on gfx1151 only
+//! (`retained_redline_default`); the rig asks for it on every arch. The variables are
+//! the existing harness ones; this file adds none.
 //!
 //! The load runs the product single-GPU 35B path. The test runs the plan the load qualified
 //! (reported as `plan=` in SETUP); no lab override. A cell the table has not qualified takes
@@ -42,17 +44,21 @@
 //!
 //! Prefixes: the 36-token RCA prose fixture and a 4096-token `longctx4k` prefix. For
 //! each, the AR chain is `forward_token` teacher-forced on the greedy continuation
-//! (three fresh passes: bit-equal to each other, and under `auto` with retained AR
-//! replays counted). Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
+//! (three fresh passes, bit-equal to each other). The retained AR replay count of the
+//! three passes is 0 under `hip` and exactly `3 x rows - 1` under `auto`: the first
+//! forward records the tape, and each later forward replays it. One forward with a clean
+//! observation window that adds more than one replay fails (see `ar_step` for the limit
+//! after a tape swap). Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
 //! of R rows (intent `NativeExact`, verify keys armed: the first of each ring half
 //! records, later ones replay), each committed at keep 1 (the shape of the RCA
 //! history), compare every raw `f32::to_bits` of R x vocab logits and every wide
 //! hidden row with the AR chain row of the same absolute position: zero mismatches.
-//! The same windows run again with the keys paused. Every window is classed
+//! The same windows run again with the keys paused (R = 1 has no key and is eager in both
+//! passes). Every window is classed
 //! record / replay / eager from the key counters; a recorded or eager window must have
 //! sealed exactly `R x layers` single-row `decode` MoE calls and no `prefill` call, a
-//! replayed window must report `replays > 0` and `replay_hip_launches == 0`; under
-//! `auto` every (R >= 2, ring half) must have both recorded and replayed. The negative
+//! replayed window must report `replays > 0` and `replay_hip_launches == 0`; in both
+//! arms every (R >= 2, ring half) must have both recorded and replayed. The negative
 //! control runs the grouped recipe (intent `Ordinary`, keys paused) on the RCA fixture
 //! and must differ from AR in at least one word.
 //!
@@ -299,7 +305,7 @@ struct Rig {
     vocab: usize,
     wide: usize,
     layers: usize,
-    /// Retained AR replays of `ar_step` so far, kept across tape re-arms.
+    /// Retained AR replays of `ar_step` so far, one observation window per forward.
     ar_replays: u64,
     forced_plan: bool,
     /// Beta's grouped route (verify plan `Unqualified`): its AR twins prefill greedy.
@@ -324,7 +330,9 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
     let (state_quant, want_gdn) = state_request();
     let (mut bundle, mut gpu, tokenizer) = load(&model, state_quant);
     // The daemon's post-load replay default (`configure_load_replay_and_lanes`): PM4 for the
-    // retained AR tape under `auto`; an explicit backend (`hip`) keeps its own setting.
+    // retained AR tape under `auto`; an explicit backend (`hip`) keeps its own setting. With
+    // the native MTP drafter the daemon picks this default on gfx1151 only
+    // (`retained_redline_default`).
     gpu.replay.configure_model_default(backend == Backend::Auto);
     assert_eq!(
         bundle.state_format().gdn,
@@ -493,14 +501,43 @@ impl Rig {
     /// One AR forward of `token` through the production object: the logits row and the
     /// wide hidden row the forward left, as raw bits.
     fn ar_step(&mut self, token: u32) -> (Vec<u32>, Vec<u32>) {
-        let before = self.gpu.replay.replay_observation().count;
+        // One observation window per forward, opened before it and closed after it. A re-arm
+        // (`rearm_after_layout_growth`, the longctx4k QSA growth) inside the forward starts
+        // at 0 too. A tape that `select_retained_tape` swaps in keeps its own window, which
+        // can hold replays of forwards outside `ar_step` (a G2 window). Each replay records
+        // the position of its forward, so only replays at `position` count. A one-row
+        // forward replays at most once, so a count above 1 is a miscount.
+        // ponytail: after a swap the window is per controller, so the filter cannot tell a
+        // double replay at `position` that follows a stale replay (`[Q, P, P]`) from one
+        // replay; it counts 1. G1 has no stale window and its exact total catches a miscount;
+        // G2 checks no total. Drop the filter when the swap moves the open window to the
+        // incoming controller (HIPF-1572).
+        let position = self.position();
+        self.gpu.replay.begin_replay_observation_window();
         self.bundle
             .forward_token(&mut self.gpu, token, &self.logits, None)
             .expect("forward_token");
-        let after = self.gpu.replay.replay_observation().count;
-        // A tape re-arm after a layout growth (`rearm_after_layout_growth`, the longctx4k QSA
-        // growth) restarts the count at 0 inside the forward; `after` then counts from there.
-        self.ar_replays += after.checked_sub(before).unwrap_or(after);
+        let obs = self.gpu.replay.replay_observation();
+        self.gpu.replay.begin_replay_observation_window();
+        let replays = if obs.last_position != Some(position) {
+            0
+        } else if obs.first_position == Some(position) {
+            obs.count
+        } else {
+            // Replays of other forwards come before the replay of this one.
+            1
+        };
+        if obs.count != replays {
+            self.emit(format!(
+                "AR-STALE-WINDOW token={token} position={position} counted={replays} {obs:?}"
+            ));
+        }
+        if replays > 1 {
+            self.fail(format!(
+                "AR forward of token {token} at {position}: {replays} retained replays in one forward ({obs:?})"
+            ));
+        }
+        self.ar_replays += replays;
         let logits = self
             .gpu
             .download_f32(&self.logits)
@@ -895,14 +932,18 @@ impl Rig {
             self.backend.name(),
             first.tokens
         ));
-        match self.backend {
-            Backend::Hip if replays != 0 => self.fail(format!(
-                "AR {name}: {replays} retained replays under backend hip"
-            )),
-            Backend::Auto if replays == 0 => self.fail(format!(
-                "AR {name}: no retained AR replay under backend auto, the tape arm did not run"
-            )),
-            _ => {}
+        // Under `auto` the first forward of the three passes records the tape (or re-arms and
+        // records it, longctx4k) and each later forward replays it. A later prefix that does
+        // not grow the QSA context would replay its first forward too (`3 x len`).
+        let want = match self.backend {
+            Backend::Hip => 0,
+            Backend::Auto => 3 * len as u64 - 1,
+        };
+        if replays != want {
+            self.fail(format!(
+                "AR {name}: {replays} retained replays under backend {}, want {want}",
+                self.backend.name()
+            ));
         }
         let eager_path = self
             .out
@@ -972,7 +1013,7 @@ impl Rig {
         self.bundle
             .lab_pause_verify_keys(paused)
             .unwrap_or_else(|why| {
-                // A width without a key runs the eager program.
+                // `Err`: the load armed no verify key at all; every window runs eagerly.
                 if rows >= 2 {
                     println!("note: keys not armed ({why})");
                 }
@@ -1082,7 +1123,7 @@ fn g1_native_verify_equals_ar() {
             rig.g1_negative_control(&chain);
         }
     }
-    // Route-proof coverage: under the tape backend every (R >= 2, ring half) recorded and replayed.
+    // Route-proof coverage of every (R >= 2, ring half), in both arms.
     let summary: Vec<String> = tally
         .iter()
         .map(|((rows, half, class), n)| format!("R={rows}/half={half}/{class:?}={n}"))
