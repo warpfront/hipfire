@@ -3470,6 +3470,8 @@ pub fn load_model_with_gemma4_drafter(
     let _ = gemma4_eagle_spec_len(Some(gemma4_draft_len as u64))
         .map_err(|e| format!("gemma4 drafter: {e}"))?;
     let vmm_runtime_refusal = gpu.vmm_runtime_refusal();
+    let rank_arch_strings = crate::admission::visible_hip_rank_archs(gpu);
+    let rank_archs: Vec<&str> = rank_arch_strings.iter().map(String::as_str).collect();
     let admission = crate::admission::admit_source_with_options(
         path,
         1, // this entry serves tp<=1
@@ -3496,6 +3498,7 @@ pub fn load_model_with_gemma4_drafter(
             vmm_runtime_refusal: vmm_runtime_refusal.as_deref(),
             free_vram_bytes: gpu.device_mem_info().ok().map(|(free, _)| free),
             unified_memory: gpu.is_uma(),
+            rank_archs: (!rank_archs.is_empty()).then_some(rank_archs.as_slice()),
         },
         crate::admission::SourceAdmissionOptions {
             spec,
@@ -5072,18 +5075,32 @@ pub fn load_model_ep_with_kv_mode(
     // dispatches on arch_id, so the admission retains the arch_id decision and
     // the per-rank file re-open happens inside the EP load (unchanged).
     let hip = hip_bridge::HipRuntime::load().ok();
-    let gpu_arch = hip
+    let rank_arch_strings: Vec<String> = hip
         .as_ref()
-        .and_then(|h| h.get_arch(0).ok())
+        .and_then(|h| {
+            let count = h.device_count().ok()?.max(0) as usize;
+            (count > 0)
+                .then(|| {
+                    (0..count)
+                        .map(|rank| h.get_arch(rank as i32).ok())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten()
+        })
         .unwrap_or_default();
+    let gpu_arch = rank_arch_strings
+        .first()
+        .cloned()
+        .or_else(|| hip.as_ref().and_then(|h| h.get_arch(0).ok()))
+        .unwrap_or_default();
+    let rank_archs: Vec<&str> = rank_arch_strings.iter().map(String::as_str).collect();
     let vmm_runtime_available = hip.as_ref().is_some_and(|h| {
         (0..tp).all(|rank| {
-            h.get_arch(rank as i32).ok().as_deref() == Some(gpu_arch.as_str())
-                && h.mem_get_allocation_granularity(
-                    &hip_bridge::HipMemAllocationProp::device_pinned(rank as i32),
-                    hip_bridge::HIP_MEM_ALLOCATION_GRANULARITY_RECOMMENDED,
-                )
-                .is_ok()
+            h.mem_get_allocation_granularity(
+                &hip_bridge::HipMemAllocationProp::device_pinned(rank as i32),
+                hip_bridge::HIP_MEM_ALLOCATION_GRANULARITY_RECOMMENDED,
+            )
+            .is_ok()
         })
     });
     let admission = crate::admission::admit_source(
@@ -5108,6 +5125,7 @@ pub fn load_model_ep_with_kv_mode(
                 .then_some("the HIP runtime has no VMM allocation granularity on every rank"),
             free_vram_bytes: None, // EP has no single-card KV capacity envelope.
             unified_memory: false, // read only by the projection, which needs free_vram_bytes.
+            rank_archs: (!rank_archs.is_empty()).then_some(rank_archs.as_slice()),
         },
     )?;
     let warning = crate::admission::legacy_warning(

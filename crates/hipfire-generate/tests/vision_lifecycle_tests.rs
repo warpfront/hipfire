@@ -710,6 +710,7 @@ fn admit_and_load(
             vmm_runtime_refusal: gpu.vmm_runtime_refusal().as_deref(),
             free_vram_bytes: gpu.hip.get_vram_info().ok().map(|(free, _)| free),
             unified_memory: gpu.is_uma(),
+            rank_archs: None,
         },
     )
     .expect("admit fixture source");
