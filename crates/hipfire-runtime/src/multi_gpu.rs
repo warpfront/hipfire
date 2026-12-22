@@ -24,6 +24,7 @@ pub mod executor;
 pub mod tp_exchange;
 mod tp_peer_push;
 pub mod transport;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 
 use crate::device_mesh::{DeviceMesh, DimKind};
@@ -137,6 +138,14 @@ pub struct Gpus {
     /// Index of the first layer of each band, length = n_devices.
     pub band_starts: Vec<usize>,
     pub peer_access_enabled: bool,
+    /// Ordered physical HIP `(src_device_id, dst_device_id)` pairs that support
+    /// bidirectional peer access (`src_id != dst_id`, both `can_access_peer`
+    /// directions succeeded, and `enable_peer_all`, if called, did not mark the
+    /// pair unsupported). Keyed by physical `device_id` rather than slice index
+    /// so reordering `self.devices` preserves peer truth. Pairs absent from this
+    /// set use explicit host staging in `boundary_copy` instead of
+    /// `hipMemcpyPeer*`.
+    peer_capable_pairs: BTreeSet<(i32, i32)>,
     /// Variant 2 (Megatron/DeepSpeed/vLLM convention): `output_norm + lm_head`
     /// live on `dev_last`, not on dev_0. Removes the final `s.x` cross-device
     /// copy after the layer loop.
@@ -203,6 +212,9 @@ pub struct Gpus {
 }
 
 const DEFAULT_VRAM_TOLERANCE_GB: f64 = 2.0;
+/// `hipErrorInvalidDevice`: ROCm 7.2 returns this on `hipDeviceEnablePeerAccess`
+/// for an asymmetric dGPU/iGPU pair whose reverse `hipDeviceCanAccessPeer` is 0.
+const HIP_ERROR_INVALID_DEVICE: u32 = 101;
 
 /// Architecture defaults for the homogeneous TP2 whole-token decode graph.
 /// Both admitted exact architectures have an independent hardware receipt.
@@ -452,6 +464,7 @@ impl Gpus {
             layer_to_device: vec![0; n_layers],
             band_starts: vec![0],
             peer_access_enabled: false,
+            peer_capable_pairs: BTreeSet::new(),
             output_device: 0,
             givens_cos_per_dev: Vec::new(),
             givens_sin_per_dev: Vec::new(),
@@ -544,6 +557,7 @@ impl Gpus {
         let devices = construct_devices(&device_ids)?;
         preflight_vram_with_opts(&devices, /*check_vram_delta=*/ true)?;
         let band_starts = tp_band_starts(tp_size, n_layers);
+        let peer_capable_pairs = query_pair_peer_capable(&devices)?;
 
         // PP=1 TP topology: every device runs every layer. Encode the layer
         // map so PP helpers see device 0 owning all layers and devices ≥1
@@ -555,6 +569,7 @@ impl Gpus {
             band_starts,
             mesh: DeviceMesh::rect(&[(DimKind::Tp, tp_size)]).expect("tp mesh cannot overflow"),
             peer_access_enabled: false,
+            peer_capable_pairs,
             output_device: 0,
             givens_cos_per_dev: Vec::new(),
             givens_sin_per_dev: Vec::new(),
@@ -601,6 +616,7 @@ impl Gpus {
         let devices = construct_devices(&device_ids)?;
         preflight_vram_with_opts(&devices, /*check_vram_delta=*/ true)?;
         let band_starts = tp_band_starts(ep_size, n_layers);
+        let peer_capable_pairs = query_pair_peer_capable(&devices)?;
 
         // PP=1 EP topology: every device runs every layer. Encode the layer
         // map exactly as init_tp does so PP helpers stay well-defined,
@@ -612,6 +628,7 @@ impl Gpus {
             band_starts,
             mesh: DeviceMesh::rect(&[(DimKind::Ep, ep_size)]).expect("ep mesh cannot overflow"),
             peer_access_enabled: false,
+            peer_capable_pairs,
             output_device: 0,
             givens_cos_per_dev: Vec::new(),
             givens_sin_per_dev: Vec::new(),
@@ -662,69 +679,79 @@ impl Gpus {
         Ok(true)
     }
 
+    /// True when the ordered device pair `(src_dev, dst_dev)` supports
+    /// bidirectional peer access (`can_access_peer` in both directions and not
+    /// marked unsupported by `enable_peer_all`). Lookup uses physical
+    /// `device_id` values so reordering `self.devices` remains accurate. Pairs
+    /// returning `false` use explicit host staging in [`Self::boundary_copy`].
+    #[inline]
+    pub fn pair_peer_capable(&self, src_dev: usize, dst_dev: usize) -> bool {
+        let n = self.devices.len();
+        if src_dev >= n || dst_dev >= n || src_dev == dst_dev {
+            return false;
+        }
+        let src_id = self.devices[src_dev].device_id;
+        let dst_id = self.devices[dst_dev].device_id;
+        src_id != dst_id && self.peer_capable_pairs.contains(&(src_id, dst_id))
+    }
+
+    #[inline]
+    fn all_pairs_peer_capable(&self) -> bool {
+        let n = self.devices.len();
+        if n <= 1 {
+            return true;
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if !self.pair_peer_capable(i, j) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Bidirectional `hipDeviceEnablePeerAccess` between every pair of
     /// devices. Returns `Ok(true)` if every leg succeeded; `Ok(false)` if
-    /// any pair reports `hipDeviceCanAccessPeer = 0` or
-    /// `hipErrorPeerAccessUnsupported = 217` — orchestrator falls back to
-    /// host-staged copies in that case. PP=1 short-circuits to `Ok(true)`.
+    /// any pair reports `hipDeviceCanAccessPeer = 0`,
+    /// `hipErrorPeerAccessUnsupported = 217`, or `hipErrorInvalidDevice = 101`
+    /// — `boundary_copy` uses explicit host staging for non-peer pairs.
+    /// PP=1 short-circuits to `Ok(true)`.
+    ///
+    /// Only enables peer access on undirected pairs `(i, j)` where BOTH
+    /// `can_access_peer(i, j)` and `can_access_peer(j, i)` are true, so an
+    /// asymmetric pair (for example MI50 gfx906 -> gfx1151 UMA true, reverse
+    /// false) is never left half-enabled.
     ///
     /// **MUST be called AFTER all peer-accessible allocations are live.**
     /// On ROCm 6.4.3 / gfx1100 we observed that `hipDeviceEnablePeerAccess`
     /// does not retroactively map allocations made after the enable call:
     /// `hipMemcpyPeer` then silently returns `hipSuccess` while writing
     /// nothing to dst. The supported flow is: `init_uniform` → load weights
-    /// → KV-cache alloc → `enable_peer_all` → forward. Without
-    /// `enable_peer_all`, peer copies still work via HIP's transparent
-    /// host-staging — slower, but correct.
-    ///
-    /// Partial-success state is sticky: hipDeviceDisablePeerAccess is not
-    /// wrapped, so pairs we already enabled stay enabled. We deliberately
-    /// keep iterating past a failed pair so that *capable* pairs in an
-    /// N≥3 topology still get peer-copy even when one edge is unsupported.
-    /// `Ok(false)` means "at least one pair could not be enabled"; the
-    /// global `peer_access_enabled` flag mirrors that. Functional impact
-    /// of a `false` return is small — `boundary_copy` falls through to
-    /// HIP's transparent host-staging on un-enabled pairs either way.
+    /// → KV-cache alloc → `enable_peer_all` → forward.
     pub fn enable_peer_all(&mut self) -> HipResult<bool> {
         let n = self.devices.len();
         if n <= 1 {
             self.peer_access_enabled = true;
+            self.peer_capable_pairs.clear();
             return Ok(true);
         }
-        let mut all_ok = true;
-        for i in 0..n {
-            self.devices[i].bind_thread()?;
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-                if self.devices[i].device_id == self.devices[j].device_id {
-                    all_ok = false;
-                    continue;
-                }
-                if !self.devices[i]
+        let devices = &self.devices;
+        let device_ids: Vec<i32> = devices.iter().map(|d| d.device_id).collect();
+        let (all_ok, bidir) = enable_peer_pairs_with(
+            &device_ids,
+            |i, j| {
+                devices[i].bind_thread()?;
+                devices[i]
                     .hip
-                    .can_access_peer(self.devices[i].device_id, self.devices[j].device_id)?
-                {
-                    all_ok = false;
-                    continue;
-                }
-                match self.devices[i]
-                    .hip
-                    .enable_peer_access(self.devices[j].device_id)
-                {
-                    Ok(()) => {}
-                    // ffi.rs already converts 704 → Ok(()); this arm is
-                    // belt-and-suspenders against ROCm versions where the
-                    // driver returns 704 through a different code path.
-                    Err(e) if e.code == HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED => {}
-                    Err(e) if e.code == HIP_ERROR_PEER_ACCESS_UNSUPPORTED => {
-                        all_ok = false;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+                    .can_access_peer(devices[i].device_id, devices[j].device_id)
+            },
+            |i, j| {
+                devices[i].bind_thread()?;
+                devices[i].hip.enable_peer_access(devices[j].device_id)
+            },
+        )?;
+        self.peer_capable_pairs = bidir;
         self.peer_access_enabled = all_ok;
         if all_ok {
             self.qualify_tp_peer_push();
@@ -751,16 +778,24 @@ impl Gpus {
         self.output_device
     }
 
-    /// Async cross-device copy. Enqueues `hipMemcpyPeerAsync` and records a
-    /// completion event the caller awaits via `wait_boundary` before issuing
-    /// the next dispatch on `dst_dev`. HIP transparently host-stages when peer
-    /// access is unavailable; correctness holds either way. On the
-    /// both-active-streams path the copy is destination-owned (the dst stream
-    /// waits on a source-ready event, then copies) and a completion wait is
-    /// queued back onto the source stream before returning, so later
-    /// source-stream work cannot reuse/overwrite the source while the copy is
-    /// still reading it. Post-submit failures synchronize the affected queue
-    /// and preserve the first error; the normal path never host-synchronizes.
+    /// Cross-device copy between `src_dev` and `dst_dev`.
+    ///
+    /// When [`Self::pair_peer_capable`] is true, enqueues `hipMemcpyPeerAsync`
+    /// and records a completion event the caller awaits via `wait_boundary`
+    /// before issuing the next dispatch on `dst_dev`. On the both-active-streams
+    /// peer path, the copy is destination-owned (the dst stream waits on a
+    /// source-ready event, then copies) and a completion wait is queued back
+    /// onto the source stream before returning, so later source-stream work
+    /// cannot reuse or overwrite the source while the copy reads it; the normal
+    /// peer path never host-synchronizes, and post-submit failures synchronize
+    /// the affected queue while preserving the first error.
+    ///
+    /// When bidirectional peer access is absent (for example asymmetric dGPU +
+    /// iGPU pairs under ROCm 7.2 where `hipMemcpyPeer*` segfaults or writes
+    /// zeros), falls back to explicit stream-ordered host staging
+    /// (`memcpy_dtoh[_async]` + sync + `memcpy_htod[_async]` + sync). That
+    /// host-staged path performs two host synchronizations (once on `src`, once
+    /// on `dst`) and returns `BoundaryEvent { completion: None }`.
     pub fn boundary_copy(
         &self,
         src_dev: usize,
@@ -801,6 +836,10 @@ impl Gpus {
                 dst_dev,
                 completion: None,
             });
+        }
+
+        if !self.pair_peer_capable(src_dev, dst_dev) {
+            return self.boundary_copy_host_staged(src_dev, dst_dev, src, dst, n_bytes);
         }
 
         let src_gpu = &self.devices[src_dev];
@@ -939,6 +978,60 @@ impl Gpus {
                 })
             }
         }
+    }
+
+    /// Explicit stream-ordered host-staged copy for device pairs without
+    /// bidirectional peer access (for example MI50 gfx906 + gfx1151 UMA under
+    /// ROCm 7.2, where `hipMemcpyPeer*` segfaults or silently writes zeros).
+    /// Synchronizes `src` before returning so subsequent source-stream writes
+    /// cannot race the read, and synchronizes `dst` before dropping the host
+    /// buffer so subsequent destination-stream work observes the copied bytes.
+    fn boundary_copy_host_staged(
+        &self,
+        src_dev: usize,
+        dst_dev: usize,
+        src: &DeviceBuffer,
+        dst: &DeviceBuffer,
+        n_bytes: usize,
+    ) -> HipResult<BoundaryEvent> {
+        let src_gpu = &self.devices[src_dev];
+        let dst_gpu = &self.devices[dst_dev];
+        let mut host_buf = vec![0u8; n_bytes];
+
+        src_gpu.bind_thread()?;
+        if let Some(src_stream) = src_gpu.active_stream.as_ref() {
+            src_gpu
+                .hip
+                .memcpy_dtoh_async(&mut host_buf, src, Some(src_stream))?;
+            if let Err(err) = src_gpu.hip.stream_synchronize(src_stream) {
+                if src_gpu.hip.device_synchronize().is_err() {
+                    // Keep staging buffer alive if DMA could not be proven idle.
+                    std::mem::forget(host_buf);
+                }
+                return Err(err);
+            }
+        } else {
+            src_gpu.hip.memcpy_dtoh(&mut host_buf, src)?;
+        }
+
+        dst_gpu.bind_thread()?;
+        if let Some(dst_stream) = dst_gpu.active_stream.as_ref() {
+            dst_gpu.hip.memcpy_htod_async(dst, &host_buf, dst_stream)?;
+            if let Err(err) = dst_gpu.hip.stream_synchronize(dst_stream) {
+                if dst_gpu.hip.device_synchronize().is_err() {
+                    // Keep staging buffer alive if DMA could not be proven idle.
+                    std::mem::forget(host_buf);
+                }
+                return Err(err);
+            }
+        } else {
+            dst_gpu.hip.memcpy_htod(dst, &host_buf)?;
+        }
+
+        Ok(BoundaryEvent {
+            dst_dev,
+            completion: None,
+        })
     }
 
     /// Stream-event handoff: makes dst's active stream (or null) wait on
@@ -1874,6 +1967,7 @@ impl Gpus {
             }
             cursor += count;
         }
+        let peer_capable_pairs = query_pair_peer_capable(&devices)?;
         Ok(Self {
             rccl_comms: None,
             devices,
@@ -1881,6 +1975,7 @@ impl Gpus {
             band_starts,
             mesh: DeviceMesh::rect(&[(DimKind::Pp, n_devices)]).expect("pp mesh cannot overflow"),
             peer_access_enabled: false,
+            peer_capable_pairs,
             output_device: n_devices - 1,
             givens_cos_per_dev: Vec::new(),
             givens_sin_per_dev: Vec::new(),
@@ -2699,9 +2794,11 @@ impl Gpus {
             }
             return Ok(());
         }
-        // Null-stream / mixed-stream fallback keeps the existing transient
-        // boundary_copy path. The active fast path requires every rank stream.
-        let all_active = self.devices.iter().all(|d| d.active_stream.is_some());
+        // Null-stream / mixed-stream / non-peer fallback uses boundary_copy
+        // (explicit host staging when bidirectional peer access is absent).
+        // The active fast path requires every rank stream and bidirectional peer access.
+        let all_active =
+            self.all_pairs_peer_capable() && self.devices.iter().all(|d| d.active_stream.is_some());
         if !all_active {
             self.ensure_peer_ar_tmp(bytes)?;
 
@@ -3602,6 +3699,17 @@ impl Gpus {
                     ));
                 }
             }
+            if !self.all_pairs_peer_capable() {
+                for dst in 1..n {
+                    let (dst_ids, dst_weights) = bufs_for_rank(dst);
+                    let ev_ids = self.boundary_copy(0, dst, root_ids, dst_ids, bytes)?;
+                    self.wait_boundary(ev_ids)?;
+                    let ev_weights =
+                        self.boundary_copy(0, dst, root_weights, dst_weights, bytes)?;
+                    self.wait_boundary(ev_weights)?;
+                }
+                return Ok(());
+            }
             self.ensure_rank_barrier_events()?;
 
             let root_dev_id = self.devices[0].device_id;
@@ -3803,8 +3911,7 @@ fn preflight_vram_with_opts(devices: &[Gpu], check_vram_delta: bool) -> HipResul
                     "preflight_vram: mixed-arch detected — dev 0 is {arch0}, dev {} is {}. \
                      Proceeding because HIPFIRE_ALLOW_MIXED_ARCH=1. \
                      Per-arch JIT cache will be populated on first run; boundary_copy uses \
-                     hipMemcpyPeer / hipMemcpyPeerAsync which fall through to host-staging \
-                     if peer access is unsupported by the pair (correctness holds either way).",
+                     explicit host staging when bidirectional peer access is unsupported.",
                     d.device_id, d.arch,
                 );
             } else {
@@ -3848,6 +3955,139 @@ fn preflight_vram_with_opts(devices: &[Gpu], check_vram_delta: bool) -> HipResul
         ));
     }
     Ok(())
+}
+
+/// Lookup helper for `Gpus::pair_peer_capable` over a slice of physical HIP
+/// device IDs so unit tests can exercise reorder and boundary cases without
+/// constructing live `Gpu` handles.
+#[cfg(test)]
+fn pair_peer_capable_for_ids(
+    device_ids: &[i32],
+    peer_capable_pairs: &BTreeSet<(i32, i32)>,
+    src_dev: usize,
+    dst_dev: usize,
+) -> bool {
+    let n = device_ids.len();
+    if src_dev >= n || dst_dev >= n || src_dev == dst_dev {
+        return false;
+    }
+    let src_id = device_ids[src_dev];
+    let dst_id = device_ids[dst_dev];
+    src_id != dst_id && peer_capable_pairs.contains(&(src_id, dst_id))
+}
+
+#[cfg(test)]
+fn all_pairs_peer_capable_for_ids(
+    device_ids: &[i32],
+    peer_capable_pairs: &BTreeSet<(i32, i32)>,
+) -> bool {
+    let n = device_ids.len();
+    if n <= 1 {
+        return true;
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if !pair_peer_capable_for_ids(device_ids, peer_capable_pairs, i, j) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Build the set of ordered physical `(src_device_id, dst_device_id)` pairs
+/// that support bidirectional peer access from a directed probe
+/// `directed(src_idx, dst_idx)`. Both `(id_i, id_j)` and `(id_j, id_i)` are
+/// inserted only when `i != j`, `device_ids[i] != device_ids[j]`,
+/// `directed(i, j) == true`, and `directed(j, i) == true`.
+fn bidirectional_peer_pairs(
+    device_ids: &[i32],
+    mut directed: impl FnMut(usize, usize) -> HipResult<bool>,
+) -> HipResult<BTreeSet<(i32, i32)>> {
+    let n = device_ids.len();
+    let mut raw = vec![false; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && device_ids[i] != device_ids[j] {
+                raw[i * n + j] = directed(i, j)?;
+            }
+        }
+    }
+    let mut bidir = BTreeSet::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if device_ids[i] != device_ids[j] && raw[i * n + j] && raw[j * n + i] {
+                bidir.insert((device_ids[i], device_ids[j]));
+                bidir.insert((device_ids[j], device_ids[i]));
+            }
+        }
+    }
+    Ok(bidir)
+}
+
+/// Read-only probe of bidirectional `hipDeviceCanAccessPeer` for every device
+/// pair. Does not call `hipDeviceEnablePeerAccess` or mutate peer state.
+fn query_pair_peer_capable(devices: &[Gpu]) -> HipResult<BTreeSet<(i32, i32)>> {
+    if devices.len() <= 1 {
+        return Ok(BTreeSet::new());
+    }
+    let device_ids: Vec<i32> = devices.iter().map(|d| d.device_id).collect();
+    bidirectional_peer_pairs(&device_ids, |i, j| {
+        devices[i].bind_thread()?;
+        devices[i]
+            .hip
+            .can_access_peer(devices[i].device_id, devices[j].device_id)
+    })
+}
+
+/// Enable peer access only on undirected pairs `(i, j)` where both directions
+/// report `can_access == true`, returning `(all_pairs_enabled, bidir_pairs)`.
+/// Asymmetric pairs are never half-enabled. Unsupported peer errors (`217` or
+/// `101`) stop enabling that pair and remove it from `bidir_pairs` instead of
+/// aborting; unexpected HIP errors propagate.
+fn enable_peer_pairs_with(
+    device_ids: &[i32],
+    mut can_access: impl FnMut(usize, usize) -> HipResult<bool>,
+    mut enable: impl FnMut(usize, usize) -> HipResult<()>,
+) -> HipResult<(bool, BTreeSet<(i32, i32)>)> {
+    let n = device_ids.len();
+    if n <= 1 {
+        return Ok((true, BTreeSet::new()));
+    }
+    let mut bidir = bidirectional_peer_pairs(device_ids, &mut can_access)?;
+    let mut all_ok = true;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let pair = (device_ids[i], device_ids[j]);
+            if device_ids[i] == device_ids[j] || !bidir.contains(&pair) {
+                all_ok = false;
+                continue;
+            }
+            let mut pair_ok = true;
+            for (a, b) in [(i, j), (j, i)] {
+                match enable(a, b) {
+                    Ok(()) => {}
+                    // ffi.rs already converts 704 -> Ok(()); belt-and-suspenders
+                    // across ROCm versions.
+                    Err(e) if e.code == HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED => {}
+                    Err(e)
+                        if e.code == HIP_ERROR_PEER_ACCESS_UNSUPPORTED
+                            || e.code == HIP_ERROR_INVALID_DEVICE =>
+                    {
+                        pair_ok = false;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !pair_ok {
+                bidir.remove(&(device_ids[i], device_ids[j]));
+                bidir.remove(&(device_ids[j], device_ids[i]));
+                all_ok = false;
+            }
+        }
+    }
+    Ok((all_ok, bidir))
 }
 
 #[cfg(test)]
@@ -5075,5 +5315,497 @@ mod tests {
                     .expect("stream_destroy");
             }
         }
+    }
+
+    #[test]
+    fn bidirectional_peer_pairs_rejects_asymmetric_pairs_both_directions() {
+        // 0 and 1 device degenerate cases.
+        assert!(bidirectional_peer_pairs(&[], |_, _| Ok(true))
+            .unwrap()
+            .is_empty());
+        assert!(bidirectional_peer_pairs(&[0], |_, _| Ok(true))
+            .unwrap()
+            .is_empty());
+
+        // Emulated duplicate physical IDs must never be marked peer-capable.
+        assert!(bidirectional_peer_pairs(&[0, 0], |_, _| Ok(true))
+            .unwrap()
+            .is_empty());
+
+        // Forward asymmetric 2-GPU pair (0->1 true, 1->0 false).
+        let asym_fwd = bidirectional_peer_pairs(&[0, 1], |i, j| Ok(i == 0 && j == 1)).unwrap();
+        assert!(asym_fwd.is_empty());
+
+        // Reverse asymmetric 2-GPU pair (1->0 true, 0->1 false).
+        let asym_rev = bidirectional_peer_pairs(&[0, 1], |i, j| Ok(i == 1 && j == 0)).unwrap();
+        assert!(asym_rev.is_empty());
+
+        // Symmetric 2-GPU pair.
+        let sym = bidirectional_peer_pairs(&[0, 1], |i, j| Ok(i != j)).unwrap();
+        assert_eq!(sym, BTreeSet::from([(0, 1), (1, 0)]));
+
+        // 3-GPU partial mesh covering both forward (0->2) and reverse (2->1) asymmetry:
+        // only (0, 1) is bidirectional.
+        let partial = bidirectional_peer_pairs(&[10, 20, 30], |i, j| {
+            Ok(matches!((i, j), (0, 1) | (1, 0) | (0, 2) | (2, 1)))
+        })
+        .unwrap();
+        assert_eq!(partial, BTreeSet::from([(10, 20), (20, 10)]));
+
+        // Probe error propagates.
+        let err = bidirectional_peer_pairs(&[0, 1], |_, _| Err(HipError::new(42, "probe failed")))
+            .unwrap_err();
+        assert_eq!(err.code, 42);
+    }
+
+    #[test]
+    fn pair_and_all_peer_capable_helpers_survive_device_reorder() {
+        // 3-GPU partial mesh probed in order [10, 20, 30] where only physical
+        // pair (10, 20) is bidirectional.
+        let pairs = BTreeSet::from([(10, 20), (20, 10)]);
+
+        // Degenerate / single-device cases.
+        assert!(all_pairs_peer_capable_for_ids(&[], &pairs));
+        assert!(all_pairs_peer_capable_for_ids(&[10], &pairs));
+        assert!(!pair_peer_capable_for_ids(&[10], &pairs, 0, 0));
+        assert!(!pair_peer_capable_for_ids(&[10, 20], &pairs, 0, 2));
+        assert!(!pair_peer_capable_for_ids(&[10, 20], &pairs, 2, 0));
+
+        // Original order [10, 20, 30]: (0, 1) true, (0, 2) and (1, 2) false.
+        let orig = [10, 20, 30];
+        assert!(pair_peer_capable_for_ids(&orig, &pairs, 0, 1));
+        assert!(pair_peer_capable_for_ids(&orig, &pairs, 1, 0));
+        assert!(!pair_peer_capable_for_ids(&orig, &pairs, 0, 2));
+        assert!(!pair_peer_capable_for_ids(&orig, &pairs, 1, 2));
+        assert!(!all_pairs_peer_capable_for_ids(&orig, &pairs));
+
+        // Reordered devices [30, 10, 20] (mirrors carriers.rs / raon reorder):
+        // physical pair (10, 20) is now at indices (1, 2), while (0, 1) is (30, 10) -> false.
+        let reordered = [30, 10, 20];
+        assert!(!pair_peer_capable_for_ids(&reordered, &pairs, 0, 1));
+        assert!(!pair_peer_capable_for_ids(&reordered, &pairs, 0, 2));
+        assert!(pair_peer_capable_for_ids(&reordered, &pairs, 1, 2));
+        assert!(pair_peer_capable_for_ids(&reordered, &pairs, 2, 1));
+        assert!(!all_pairs_peer_capable_for_ids(&reordered, &pairs));
+
+        // 2-GPU subset [20, 10] has all pairs peer-capable.
+        assert!(all_pairs_peer_capable_for_ids(&[20, 10], &pairs));
+        // Emulated duplicate physical IDs [10, 10] are never peer-capable.
+        assert!(!pair_peer_capable_for_ids(&[10, 10], &pairs, 0, 1));
+        assert!(!all_pairs_peer_capable_for_ids(&[10, 10], &pairs));
+    }
+
+    #[test]
+    fn enable_peer_pairs_skips_asymmetric_and_handles_unsupported_codes() {
+        // Single-device short-circuit.
+        let (ok, pairs) =
+            enable_peer_pairs_with(&[0], |_, _| Ok(false), |_, _| unreachable!()).unwrap();
+        assert!(ok);
+        assert!(pairs.is_empty());
+
+        // Asymmetric 2-GPU in BOTH directions (0->1 only, and 1->0 only):
+        // enable must never be called.
+        for only_edge in [(0usize, 1usize), (1, 0)] {
+            let mut enabled_calls = Vec::new();
+            let (ok, pairs) = enable_peer_pairs_with(
+                &[0, 1],
+                |i, j| Ok((i, j) == only_edge),
+                |a, b| {
+                    enabled_calls.push((a, b));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                !ok,
+                "asymmetric edge {only_edge:?} must return all_ok=false"
+            );
+            assert!(
+                enabled_calls.is_empty(),
+                "must not half-enable asymmetric pair for edge {only_edge:?}"
+            );
+            assert!(pairs.is_empty());
+        }
+
+        // Symmetric 2-GPU with 704 (ALREADY_ENABLED) succeeds.
+        let mut calls = Vec::new();
+        let (ok, pairs) = enable_peer_pairs_with(
+            &[0, 1],
+            |i, j| Ok(i != j),
+            |a, b| {
+                calls.push((a, b));
+                if a == 1 {
+                    Err(HipError::new(
+                        HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED,
+                        "already",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(calls, vec![(0, 1), (1, 0)]);
+        assert_eq!(pairs, BTreeSet::from([(0, 1), (1, 0)]));
+
+        // Unsupported (217) or InvalidDevice (101) on first leg (a == 0) stops
+        // before attempting the reverse leg, and on second leg (a == 1) clears the pair.
+        for code in [HIP_ERROR_PEER_ACCESS_UNSUPPORTED, HIP_ERROR_INVALID_DEVICE] {
+            let mut leg0_calls = Vec::new();
+            let (ok, pairs) = enable_peer_pairs_with(
+                &[0, 1],
+                |i, j| Ok(i != j),
+                |a, b| {
+                    leg0_calls.push((a, b));
+                    if a == 0 {
+                        Err(HipError::new(code, "unsupported"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+            assert!(!ok, "first-leg code {code} must return all_ok=false");
+            assert_eq!(
+                leg0_calls,
+                vec![(0, 1)],
+                "must stop before reverse leg after first-leg code {code}"
+            );
+            assert!(pairs.is_empty());
+
+            let (ok, pairs) = enable_peer_pairs_with(
+                &[0, 1],
+                |i, j| Ok(i != j),
+                |a, _| {
+                    if a == 1 {
+                        Err(HipError::new(code, "unsupported"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+            assert!(!ok, "second-leg code {code} must return all_ok=false");
+            assert!(pairs.is_empty());
+        }
+
+        // 3-GPU partial mesh with reverse asymmetry (2->0 only) and forward asymmetry (0->2 false):
+        // (0,1) enabled, (0,2)/(1,2) skipped.
+        let mut partial_calls = Vec::new();
+        let (ok, pairs) = enable_peer_pairs_with(
+            &[10, 20, 30],
+            |i, j| Ok(matches!((i, j), (0, 1) | (1, 0) | (2, 0))),
+            |a, b| {
+                partial_calls.push((a, b));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(partial_calls, vec![(0, 1), (1, 0)]);
+        assert_eq!(pairs, BTreeSet::from([(10, 20), (20, 10)]));
+
+        // Unexpected HIP error propagates.
+        let err = enable_peer_pairs_with(
+            &[0, 1],
+            |i, j| Ok(i != j),
+            |_, _| Err(HipError::new(2, "oom")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 2);
+    }
+
+    /// 2-GPU `boundary_copy` bidirectional exactness across both null-stream
+    /// and active-stream paths, both BEFORE and AFTER `enable_peer_all()`,
+    /// including asymmetric / mixed-arch pairs
+    /// (`HIPFIRE_ALLOW_MIXED_ARCH=1 HIPFIRE_UNIFORM_VRAM_TOLERANCE_GB=128`).
+    #[test]
+    #[ignore]
+    fn boundary_copy_bidirectional_2gpu() {
+        let mut gpus = Gpus::init_uniform(2, 2)
+            .expect("init_uniform(2, 2) — set HIPFIRE_DEVICES=0,1 (and HIPFIRE_ALLOW_MIXED_ARCH=1 on mixed pairs)");
+
+        // Verify the construction-time `from_parts` peer probe BEFORE calling
+        // `enable_peer_all()` (qwen35 PP relies on this probe alone).
+        let id0 = gpus.devices[0].device_id;
+        let id1 = gpus.devices[1].device_id;
+        gpus.devices[0].bind_thread().expect("bind probe 0");
+        let c01 = gpus.devices[0]
+            .hip
+            .can_access_peer(id0, id1)
+            .expect("can_access_peer 0->1");
+        gpus.devices[1].bind_thread().expect("bind probe 1");
+        let c10 = gpus.devices[1]
+            .hip
+            .can_access_peer(id1, id0)
+            .expect("can_access_peer 1->0");
+        let expected_bidir = id0 != id1 && c01 && c10;
+        assert_eq!(
+            gpus.pair_peer_capable(0, 1),
+            expected_bidir,
+            "from_parts probe mismatch on 0->1 before enable_peer_all"
+        );
+        assert_eq!(
+            gpus.pair_peer_capable(1, 0),
+            expected_bidir,
+            "from_parts probe mismatch on 1->0 before enable_peer_all"
+        );
+
+        let sizes = [1 * 1024 * 4usize, 16 * 1024 * 4, 128 * 1024 * 4];
+        let max_bytes = *sizes.iter().max().unwrap();
+
+        gpus.devices[0].bind_thread().expect("bind dev0");
+        let buf0 = gpus.devices[0].hip.malloc(max_bytes).expect("malloc dev0");
+        gpus.devices[1].bind_thread().expect("bind dev1");
+        let buf1 = gpus.devices[1].hip.malloc(max_bytes).expect("malloc dev1");
+
+        // Exercise one bidirectional boundary_copy BEFORE enable_peer_all() so
+        // the `from_parts` probe alone is verified on real hardware.
+        for (src_dev, dst_dev, seed) in [(0usize, 1usize, 33u8), (1usize, 0usize, 77u8)] {
+            let bytes = sizes[0];
+            let pat: Vec<u8> = (0..bytes)
+                .map(|i| ((i.wrapping_mul(131).wrapping_add(seed as usize)) & 0xff) as u8)
+                .collect();
+            let (src_buf, dst_buf) = if src_dev == 0 {
+                (&buf0, &buf1)
+            } else {
+                (&buf1, &buf0)
+            };
+            gpus.devices[src_dev].bind_thread().expect("bind pre src");
+            gpus.devices[src_dev]
+                .hip
+                .memcpy_htod(src_buf, &pat)
+                .expect("htod pre src");
+            gpus.devices[dst_dev].bind_thread().expect("bind pre dst");
+            gpus.devices[dst_dev]
+                .hip
+                .memset(dst_buf, 0, bytes)
+                .expect("memset pre dst");
+            let ev = gpus
+                .boundary_copy(src_dev, dst_dev, src_buf, dst_buf, bytes)
+                .expect("pre-enable boundary_copy");
+            gpus.wait_boundary(ev).expect("pre-enable wait_boundary");
+            gpus.devices[dst_dev]
+                .bind_thread()
+                .expect("bind pre verify");
+            gpus.devices[dst_dev]
+                .hip
+                .device_synchronize()
+                .expect("sync pre dst");
+            let mut got = vec![0u8; bytes];
+            gpus.devices[dst_dev]
+                .hip
+                .memcpy_dtoh(&mut got, dst_buf)
+                .expect("dtoh pre dst");
+            assert_eq!(
+                got, pat,
+                "pre-enable boundary_copy {src_dev}->{dst_dev} bytes={bytes}"
+            );
+        }
+
+        let _peer = gpus.enable_peer_all().expect("enable_peer_all");
+
+        for with_streams in [false, true] {
+            if with_streams {
+                for rank in 0..2 {
+                    gpus.devices[rank].bind_thread().expect("bind stream");
+                    let s = gpus.devices[rank]
+                        .hip
+                        .stream_create()
+                        .expect("stream_create");
+                    gpus.devices[rank].active_stream = Some(s);
+                }
+            }
+            for &bytes in &sizes {
+                for (src_dev, dst_dev, seed) in [(0usize, 1usize, 17u8), (1usize, 0usize, 91u8)] {
+                    let pat: Vec<u8> = (0..bytes)
+                        .map(|i| ((i.wrapping_mul(131).wrapping_add(seed as usize)) & 0xff) as u8)
+                        .collect();
+                    let (src_buf, dst_buf) = if src_dev == 0 {
+                        (&buf0, &buf1)
+                    } else {
+                        (&buf1, &buf0)
+                    };
+                    gpus.devices[src_dev].bind_thread().expect("bind src");
+                    gpus.devices[src_dev]
+                        .hip
+                        .memcpy_htod(src_buf, &pat)
+                        .expect("htod src");
+                    gpus.devices[dst_dev].bind_thread().expect("bind dst");
+                    gpus.devices[dst_dev]
+                        .hip
+                        .memset(dst_buf, 0, bytes)
+                        .expect("memset dst");
+                    let ev = gpus
+                        .boundary_copy(src_dev, dst_dev, src_buf, dst_buf, bytes)
+                        .expect("boundary_copy");
+                    gpus.wait_boundary(ev).expect("wait_boundary");
+                    gpus.devices[dst_dev].bind_thread().expect("bind verify");
+                    gpus.devices[dst_dev]
+                        .hip
+                        .device_synchronize()
+                        .expect("sync dst");
+                    let mut got = vec![0u8; bytes];
+                    gpus.devices[dst_dev]
+                        .hip
+                        .memcpy_dtoh(&mut got, dst_buf)
+                        .expect("dtoh dst");
+                    assert_eq!(
+                        got, pat,
+                        "boundary_copy {src_dev}->{dst_dev} with_streams={with_streams} bytes={bytes}"
+                    );
+                }
+            }
+            if with_streams {
+                for rank in 0..2 {
+                    gpus.devices[rank].bind_thread().expect("bind destroy");
+                    if let Some(s) = gpus.devices[rank].active_stream.take() {
+                        gpus.devices[rank]
+                            .hip
+                            .stream_destroy(s)
+                            .expect("stream_destroy");
+                    }
+                }
+            }
+        }
+        gpus.devices[0].bind_thread().expect("bind free 0");
+        let _ = gpus.devices[0].hip.free(buf0);
+        gpus.devices[1].bind_thread().expect("bind free 1");
+        let _ = gpus.devices[1].hip.free(buf1);
+    }
+
+    /// 2-GPU regression for `all_reduce_sum_f32_peer_rooted` and
+    /// `all_reduce_sum_f32_peer_rooted_add` with active streams on both ranks.
+    /// Exercises the `all_pairs_peer_capable()` guard in
+    /// `reduce_sum_f32_peer_rooted_impl` on asymmetric / mixed-arch pairs.
+    #[test]
+    #[ignore]
+    fn all_reduce_sum_f32_peer_rooted_2gpu() {
+        let mut gpus = Gpus::init_uniform(2, 2)
+            .expect("init_uniform(2, 2) — set HIPFIRE_DEVICES=0,1 (and HIPFIRE_ALLOW_MIXED_ARCH=1 on mixed pairs)");
+        let count = 4096usize;
+        let bytes = count * std::mem::size_of::<f32>();
+
+        let p0: Vec<f32> = (0..count).map(|i| (i as f32) * 0.25 - 10.0).collect();
+        let p1: Vec<f32> = (0..count).map(|i| ((i % 97) as f32) * 0.5 + 1.5).collect();
+        let r0: Vec<f32> = (0..count).map(|i| ((i % 31) as f32) - 4.0).collect();
+        let r1: Vec<f32> = vec![-999.0f32; count];
+
+        gpus.devices[0].bind_thread().expect("bind alloc 0");
+        let partial0 = gpus.devices[0].hip.malloc(bytes).expect("malloc partial0");
+        let resid0 = gpus.devices[0].hip.malloc(bytes).expect("malloc resid0");
+        let s0 = gpus.devices[0].hip.stream_create().expect("stream 0");
+        gpus.devices[0].active_stream = Some(s0);
+
+        gpus.devices[1].bind_thread().expect("bind alloc 1");
+        let partial1 = gpus.devices[1].hip.malloc(bytes).expect("malloc partial1");
+        let resid1 = gpus.devices[1].hip.malloc(bytes).expect("malloc resid1");
+        let s1 = gpus.devices[1].hip.stream_create().expect("stream 1");
+        gpus.devices[1].active_stream = Some(s1);
+
+        let _peer = gpus.enable_peer_all().expect("enable_peer_all");
+
+        let f32_to_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let bytes_to_f32 = |raw: &[u8]| -> Vec<f32> {
+            raw.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // 1) Plain peer-rooted all-reduce: every rank receives p0 + p1.
+        gpus.devices[0].bind_thread().expect("bind upload p0");
+        gpus.devices[0]
+            .hip
+            .memcpy_htod(&partial0, &f32_to_bytes(&p0))
+            .expect("htod p0");
+        gpus.devices[1].bind_thread().expect("bind upload p1");
+        gpus.devices[1]
+            .hip
+            .memcpy_htod(&partial1, &f32_to_bytes(&p1))
+            .expect("htod p1");
+        gpus.all_reduce_sum_f32_peer_rooted(&[&partial0, &partial1], count)
+            .expect("all_reduce_sum_f32_peer_rooted");
+
+        let expected_sum: Vec<f32> = p0.iter().zip(&p1).map(|(a, b)| a + b).collect();
+        for (rank, buf) in [(0usize, &partial0), (1usize, &partial1)] {
+            gpus.devices[rank].bind_thread().expect("bind check sum");
+            gpus.devices[rank]
+                .hip
+                .device_synchronize()
+                .expect("sync sum");
+            let mut raw = vec![0u8; bytes];
+            gpus.devices[rank]
+                .hip
+                .memcpy_dtoh(&mut raw, buf)
+                .expect("dtoh sum");
+            assert_eq!(
+                bytes_to_f32(&raw),
+                expected_sum,
+                "peer_rooted rank {rank} mismatch"
+            );
+        }
+
+        // 2) Residual-add variant: every rank receives (p0 + p1) + r0.
+        gpus.devices[0].bind_thread().expect("bind upload r0");
+        gpus.devices[0]
+            .hip
+            .memcpy_htod(&partial0, &f32_to_bytes(&p0))
+            .expect("htod p0 (add)");
+        gpus.devices[0]
+            .hip
+            .memcpy_htod(&resid0, &f32_to_bytes(&r0))
+            .expect("htod r0");
+        gpus.devices[1].bind_thread().expect("bind upload r1");
+        gpus.devices[1]
+            .hip
+            .memcpy_htod(&partial1, &f32_to_bytes(&p1))
+            .expect("htod p1 (add)");
+        gpus.devices[1]
+            .hip
+            .memcpy_htod(&resid1, &f32_to_bytes(&r1))
+            .expect("htod r1");
+        gpus.all_reduce_sum_f32_peer_rooted_add(
+            &[&partial0, &partial1],
+            &[&resid0, &resid1],
+            count,
+        )
+        .expect("all_reduce_sum_f32_peer_rooted_add");
+
+        let expected_add: Vec<f32> = expected_sum.iter().zip(&r0).map(|(s, r)| s + r).collect();
+        for (rank, buf) in [(0usize, &resid0), (1usize, &resid1)] {
+            gpus.devices[rank].bind_thread().expect("bind check add");
+            gpus.devices[rank]
+                .hip
+                .device_synchronize()
+                .expect("sync add");
+            let mut raw = vec![0u8; bytes];
+            gpus.devices[rank]
+                .hip
+                .memcpy_dtoh(&mut raw, buf)
+                .expect("dtoh add");
+            assert_eq!(
+                bytes_to_f32(&raw),
+                expected_add,
+                "peer_rooted_add rank {rank} mismatch"
+            );
+        }
+
+        for rank in 0..2 {
+            gpus.devices[rank].bind_thread().expect("bind cleanup");
+            if let Some(s) = gpus.devices[rank].active_stream.take() {
+                gpus.devices[rank]
+                    .hip
+                    .stream_destroy(s)
+                    .expect("stream_destroy");
+            }
+        }
+        gpus.devices[0].bind_thread().expect("bind free 0");
+        let _ = gpus.devices[0].hip.free(partial0);
+        let _ = gpus.devices[0].hip.free(resid0);
+        gpus.devices[1].bind_thread().expect("bind free 1");
+        let _ = gpus.devices[1].hip.free(partial1);
+        let _ = gpus.devices[1].hip.free(resid1);
     }
 }
