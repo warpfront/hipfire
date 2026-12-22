@@ -942,7 +942,22 @@ pub struct RdaLanesOp<'a> {
 }
 
 impl RdaLanesOp<'_> {
-    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
+    pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
+        // The lane kernels (`gated_delta_net_vector_lanes_f32`,
+        // `causal_conv_depthwise_rows_lanes_f32`) use __shfl_xor with width 32
+        // and block 32, a wave32 assumption. On wave64-native archs (gfx906,
+        // gfx908, CDNA3) the MI50 oracle (HIPF-942, beta b3ffccddfd) shows the
+        // lane route diverging from the one-lane route from step 0. Refuse
+        // here until the kernels have a wave64 path; the one-lane route
+        // remains correct on every arch.
+        if gpu.arch_caps.is_wave64_native() {
+            return Err(DispatchError::Hip(
+                "rda lanes: wave64-native arch (gfx906/gfx908/CDNA3) not yet supported; \
+                 the lane kernels assume wave32 (__shfl_xor width 32, block 32). \
+                 Use the one-lane route on this arch. See HIPF-942 MI50 oracle receipt."
+                    .into(),
+            ));
+        }
         self.validate()
     }
 
@@ -1054,7 +1069,17 @@ pub struct RdaRollbackOp<'a> {
 }
 
 impl RdaRollbackOp<'_> {
-    pub fn validate_for_gpu(&self, _gpu: &Gpu) -> Result<(), DispatchError> {
+    pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
+        // Same wave64 gate as RdaLanesOp::validate_for_gpu: the rollback
+        // launches the same lane kernels, which assume wave32.
+        if gpu.arch_caps.is_wave64_native() {
+            return Err(DispatchError::Hip(
+                "rda rollback: wave64-native arch (gfx906/gfx908/CDNA3) not yet supported; \
+                 the lane kernels assume wave32 (__shfl_xor width 32, block 32). \
+                 Use the one-lane route on this arch. See HIPF-942 MI50 oracle receipt."
+                    .into(),
+            ));
+        }
         self.validate()
     }
 
