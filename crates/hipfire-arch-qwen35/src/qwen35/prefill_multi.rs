@@ -1492,8 +1492,8 @@ pub fn forward_prefill_batch_multi(
                             // same frames, reductions and final requant; every
                             // output and every state element (S, scales, f16
                             // EF residual) is stored to the destination bank
-                            // B (the EF residual is read from A at the final
-                            // requant and the new residual written to B).
+                            // B. The kernel reads EF from A at entry and
+                            // writes the new residual to B at final requant.
                             let table = (from.devices[lane_from_slot].buf.as_ptr() as *const u8)
                                 .wrapping_add(delta_layer_idx * GDN_LANE_FROM_TABLE_LAYER_BYTES)
                                 as *const std::ffi::c_void;
