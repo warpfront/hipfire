@@ -1889,6 +1889,41 @@ impl Gpu {
         result
     }
 
+    /// Kernarg image for `rope_zero_tail_batched_f32`: the `q`, `k`, and
+    /// `positions` pointers, then the seven scalars `n_heads_q`, `n_heads_k`,
+    /// `head_dim`, `rope_angles`, `freq_base`, `batch_size`, `pos_offset`
+    /// (52 explicit bytes; the launch funnel pads the blob to 16 B, so 64 B
+    /// are recorded). Shared with the replay contract test
+    /// (`lfm3_zero_tail_batched_effect_contracts`) so the production builder
+    /// is the code under test (HIPF-1629, review HIPF-1628 S1).
+    #[cfg(any(feature = "deltanet", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rope_zero_tail_batched_blob(
+        qp: *mut c_void,
+        kp: *mut c_void,
+        pp: *mut c_void,
+        nhq: i32,
+        nhk: i32,
+        hd: i32,
+        ra: i32,
+        fb: f32,
+        bs: i32,
+        po: i32,
+    ) -> hip_bridge::KernargBlob {
+        let mut b = hip_bridge::KernargBlob::new();
+        b.push_ptr(qp);
+        b.push_ptr(kp);
+        b.push_ptr(pp);
+        b.push_i32(nhq);
+        b.push_i32(nhk);
+        b.push_i32(hd);
+        b.push_i32(ra);
+        b.push_f32(fb);
+        b.push_i32(bs);
+        b.push_i32(po);
+        b
+    }
+
     /// Batched per-row twin of [`Self::rope_zero_tail_f32`] (LFM3
     /// `full_attention` layers): one workgroup per row `b` rotates that row
     /// at `positions[b] + pos_offset`. `q` and `k` are contiguous
@@ -1897,6 +1932,13 @@ impl Gpu {
     /// (bit-equal or within 1 ULP). `pos_offset` carries
     /// `kv_cache.compact_offset` so post-eviction rows rotate at absolute
     /// phase; pass 0 when there is no compaction.
+    ///
+    /// A recorded (Redline) launch fixes `pos_offset` at record time: the
+    /// offset is a kernarg scalar baked into the tape, so a tape recorded at
+    /// one compaction offset replays at that offset — re-record when the
+    /// offset changes. Untested paths: the grid-Y row split above
+    /// `GRID_Y_ROW_CHUNK` (batch above 65536 rows) and effective positions
+    /// above about 2340 (the parity oracle covers positions up to 2336).
     #[cfg(feature = "deltanet")]
     #[allow(clippy::too_many_arguments)]
     pub fn rope_zero_tail_f32_batched(
@@ -1972,20 +2014,7 @@ impl Gpu {
             [block, 1, 1],
             shared_bytes,
             &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                b.push_ptr(qp);
-                b.push_ptr(kp);
-                b.push_ptr(pp);
-                b.push_i32(nhq);
-                b.push_i32(nhk);
-                b.push_i32(hd);
-                b.push_i32(ra);
-                b.push_f32(fb);
-                b.push_i32(bs);
-                b.push_i32(po);
-                b
-            },
+            || Self::rope_zero_tail_batched_blob(qp, kp, pp, nhq, nhk, hd, ra, fb, bs, po),
         );
         if let Some(t) = timer {
             t.finish(&self.hip);
