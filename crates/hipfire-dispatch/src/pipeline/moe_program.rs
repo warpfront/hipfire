@@ -1556,8 +1556,7 @@ impl<'a> SealedMoeOp<'a> {
                         .map_err(|e| DispatchError::Hip(e.to_string()))
                     }
                     _ => {
-                        if !selection.resolution.use_path2
-                            && params.recipe == MoeRecipe::SigmoidRoutedNoShared
+                        if params.recipe == MoeRecipe::SigmoidRoutedNoShared
                             && prelude.selection_bias.is_some()
                             && prelude.router.dtype == rdna_compute::DType::Q8_0
                         {
@@ -5077,14 +5076,15 @@ pub(super) fn select_prefill(
         ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify,
         host_gate_up || host_down,
     );
-    // Few-row biased sigmoid MoE epochs (<= 52 rows: AR decode lanes and up to
-    // 4-lane n-gram verify windows at k<=12 on uniform MQ4 experts): keep Path 1
-    // indexed batched GEMV instead of Path 2 16-row grouped WMMA/MMQ. That
-    // avoids 16-row tile padding below one WMMA tile per expert and matches
-    // `seal_decode` FP32 GEMV arithmetic row-for-row.
+    // Few-row biased sigmoid MoE epochs (<= 64 rows: AR decode lanes, 4-lane
+    // n-gram verify windows, and 64-row joint lane prefill chunks on uniform
+    // MQ4 experts): keep Path 1 indexed batched GEMV instead of Path 2 16-row
+    // grouped WMMA/MMQ. At <= 64 rows over 32 experts (top-4), each expert
+    // averages <= 8 rows (half a WMMA tile), so Path 1 avoids tile padding and
+    // matches `seal_decode` FP32 GEMV arithmetic row-for-row.
     if params.recipe == MoeRecipe::SigmoidRoutedNoShared
         && params.prelude.selection_bias.is_some()
-        && params.batch_size <= 52
+        && params.batch_size <= 64
         && route.is_none()
         && !params.dtypes.routed_has_mixed_experts
         && matches!(
