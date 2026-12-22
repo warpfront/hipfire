@@ -337,6 +337,40 @@ pub(super) fn check_mesh_capture(
             .iter()
             .all(|rank| rank.position() == epoch.start_position));
     }
+    if let Some((_, tape)) = tapes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, _)| gpus.devices[*index].device_id == gpus.devices[0].device_id)
+    {
+        for target in [tape.alpha_bufs.last(), tape.beta_bufs.last()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(target.buf.size() > 4);
+            let shifted = GpuTensor {
+                // SAFETY: `target.buf` is a live device allocation larger than 4 bytes;
+                // `shifted` is non-owning and lives only for the refusal call below.
+                buf: unsafe {
+                    hip_bridge::DeviceBuffer::from_raw(
+                        (target.buf.as_ptr() as *mut u8).add(4) as *mut std::ffi::c_void,
+                        target.buf.size() - 4,
+                    )
+                },
+                shape: vec![(target.buf.size() - 4) / size_of::<f32>()],
+                dtype: DType::F32,
+            };
+            assert!(ranks
+                .iter()
+                .all(|rank| rank.position() == epoch.start_position));
+            let result =
+                program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &shifted, &tapes);
+            assert!(matches!(result, Err(error) if error.contains("post_norm overlaps")));
+            assert!(ranks
+                .iter()
+                .all(|rank| rank.position() == epoch.start_position));
+        }
+    }
     if gpus.devices[0].device_id != gpus.devices[1].device_id {
         tapes.swap(0, 1);
         let result = program.run_verify_epoch(gpus, ranks, plan, epoch, tokens, &post_norm, &tapes);

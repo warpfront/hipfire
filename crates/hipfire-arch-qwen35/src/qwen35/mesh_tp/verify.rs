@@ -123,3 +123,31 @@ fn verify_overlap_uses_half_open_byte_ranges() {
     assert!(!overlaps(&output, 50..100));
     assert!(!overlaps(&output, 200..250));
 }
+
+#[test]
+fn verify_buffer_range_reads_raw_views_and_byte_sizes() {
+    let raw_tensor = |addr: usize, bytes: usize| GpuTensor {
+        // SAFETY: `buffer_range` reads only the address and byte length; it never dereferences.
+        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(addr as *mut std::ffi::c_void, bytes) },
+        shape: vec![bytes / size_of::<f32>()],
+        dtype: DType::F32,
+    };
+    let base = 0x1000usize;
+    let first = raw_tensor(base, 64);
+    let adjacent = raw_tensor(base + 64, 32);
+    let shifted = raw_tensor(base + 4, 60);
+    let tail = raw_tensor(base + 60, 4);
+    let empty = raw_tensor(base + 16, 0);
+    let saturated = raw_tensor(usize::MAX - 8, 32);
+
+    assert_eq!(buffer_range(&first), base..(base + 64));
+    assert_eq!(buffer_range(&adjacent), (base + 64)..(base + 96));
+    assert_eq!(buffer_range(&shifted), (base + 4)..(base + 64));
+    assert_eq!(buffer_range(&tail), (base + 60)..(base + 64));
+    assert_eq!(buffer_range(&empty), (base + 16)..(base + 16));
+    assert_eq!(buffer_range(&saturated), (usize::MAX - 8)..usize::MAX);
+
+    assert!(!overlaps(&buffer_range(&first), buffer_range(&adjacent)));
+    assert!(overlaps(&buffer_range(&first), buffer_range(&shifted)));
+    assert!(overlaps(&buffer_range(&first), buffer_range(&tail)));
+}
