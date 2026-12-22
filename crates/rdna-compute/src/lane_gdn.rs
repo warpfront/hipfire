@@ -395,12 +395,110 @@ impl Gpu {
                 ),
             ));
         }
-        match self.active_stream.as_ref() {
-            Some(stream) => {
-                self.hip.memcpy_htod_async(&dst.buf, bytes, stream)?;
-                self.hip.stream_synchronize(stream)
-            }
-            None => self.hip.memcpy_htod(&dst.buf, bytes),
+        self.upload_gdn_tables(&[(dst, bytes)])
+    }
+
+    pub(crate) fn upload_gdn_tables(&mut self, tables: &[(&GpuTensor, &[u8])]) -> HipResult<()> {
+        let Some(stream) = self.active_stream.as_ref() else {
+            return tables
+                .iter()
+                .try_for_each(|(dst, bytes)| self.hip.memcpy_htod(&dst.buf, bytes));
+        };
+        thread_local! {
+            static STAGING: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        STAGING.with(|storage| {
+            stage_gdn_tables(
+                storage,
+                tables,
+                |dst, bytes| self.hip.memcpy_htod_async(&dst.buf, bytes, stream),
+                || self.hip.stream_synchronize(stream),
+            )
+        })
+    }
+}
+
+fn stage_gdn_tables<T>(
+    storage: &std::cell::Cell<Vec<u8>>,
+    tables: &[(T, &[u8])],
+    mut upload: impl FnMut(&T, &[u8]) -> HipResult<()>,
+    mut sync: impl FnMut() -> HipResult<()>,
+) -> HipResult<()> {
+    let mut bytes = storage.take();
+    // Finish all growth before HIP borrows any address. Callers may drop their
+    // slices even when the stream fails, so DMA must only see our allocation.
+    bytes.clear();
+    bytes.reserve(tables.iter().map(|(_, src)| src.len()).sum());
+    for (_, src) in tables {
+        bytes.extend_from_slice(src);
+    }
+    let bytes = std::mem::ManuallyDrop::new(bytes);
+    let mut rest = bytes.as_slice();
+    let submitted = tables.iter().try_for_each(|(dst, src)| {
+        let (table, next) = rest.split_at(src.len());
+        rest = next;
+        upload(dst, table)
+    });
+    // Drain even after a partial submission. A sync fault may precede HIP.
+    // If neither wait proves completion, quarantine one allocation until exit.
+    let drained = sync();
+    if drained.is_ok() || sync().is_ok() {
+        storage.set(std::mem::ManuallyDrop::into_inner(bytes));
+    }
+    submitted.and(drained)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdn_second_upload_failure_drains_owned_sources() {
+        let storage = std::cell::Cell::new(Vec::new());
+        let tables = [(0, &b"pre"[..]), (1, &b"gdn"[..])];
+        let mut drained = false;
+        let result = stage_gdn_tables(
+            &storage,
+            &tables,
+            |&i, src| {
+                assert_eq!(src, tables[i].1);
+                assert_ne!(src.as_ptr(), tables[i].1.as_ptr());
+                if i == 1 {
+                    return Err(HipError::new(1, "second upload"));
+                }
+                Ok(())
+            },
+            || {
+                drained = true;
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("second upload"));
+        assert!(drained);
+        assert_eq!(storage.take(), b"pregdn");
+    }
+
+    #[test]
+    fn gdn_sync_failure_requires_a_successful_drain_before_reuse() {
+        for recover in [true, false] {
+            let storage = std::cell::Cell::new(Vec::new());
+            let mut waits = 0;
+            let result = stage_gdn_tables(
+                &storage,
+                &[((), b"ring")],
+                |_, _| Ok(()),
+                || {
+                    waits += 1;
+                    if waits == 2 && recover {
+                        Ok(())
+                    } else {
+                        Err(HipError::new(1, "sync"))
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(waits, 2);
+            assert_eq!(!storage.take().is_empty(), recover);
         }
     }
 }

@@ -3,13 +3,14 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // qwen4_g942_gdn_verify: the exact-gfx942 GDN verify-window entries of native MTP, in a module
-// of their own (gfx942 only, its own cache key and its own frozen hipcc anchor / twin seat).
+// of their own (gfx942 only, its own cache key and its own hipcc anchor / twin seat).
 //
 //   qwen4_g942_gdn_verify_capture_f32      = gated_delta_step_halves_state128_persistent256_capture_f32
-//   qwen4_g942_gdn_verify_rollback_f32     = gated_delta_rollback_layers_f32
+//   qwen4_g942_gdn_verify_rollback_f32_v2  = gated_delta_rollback_layers_f32
 //   qwen4_g942_gdn_verify_conv_params_k4   = gated_delta_conv_bf16_f32_batched_k4
 //   qwen4_g942_gdn_verify_gate_batched     = gated_delta_gate_bf16_f32_batched
 //
+// The rollback v2 name rejects an old image that races on the shared discard buffer.
 // Every block between the `BEGIN` / `END verbatim tensor_ops.hip` markers is a byte-for-byte copy of
 // tensor_ops.hip up to the four entry names above (the entries are renamed so they cannot collide
 // with the tensor_ops symbols in the per-context function table); a unit test in rdna-compute
@@ -168,7 +169,8 @@ static __device__ __forceinline__ float gdn_q8_halves_peak(
 // as described above. The `canon_q8` entry sets it without `kCapture`: the
 // final state is stored to `state` (not a ring slot), so the result is the
 // token-canonical recurrence, independent of how rows split into launches.
-template <bool kCapture, bool kQ8 = false, bool kTokenQ8 = kCapture, bool kEf = false>
+template <bool kCapture, bool kQ8 = false, bool kTokenQ8 = kCapture, bool kEf = false,
+          bool kRollback = false>
 __device__ __forceinline__ void gated_delta_step_persistent256_body(
     const float* projection,
     const float* gate,
@@ -469,7 +471,8 @@ __device__ __forceinline__ void gated_delta_step_persistent256_body(
             }
             gdn_lds_barrier();
 
-            if (half == 1) {
+            // Lane rollback needs only state. The singleton output has space for one layer.
+            if (half == 1 && (!kRollback || (output && blockIdx.y == 0))) {
                 out = handoff_out[value_index];
                 #pragma unroll
                 for (int kd = 0; kd < 64; ++kd) {
@@ -603,7 +606,7 @@ extern "C" __global__ void qwen4_g942_gdn_verify_capture_f32(
 // would make them flat_*); the body is untouched.
 #define QWEN4_G942_GDN_GLOBAL __attribute__((address_space(1)))
 __launch_bounds__(256)
-extern "C" __global__ void qwen4_g942_gdn_verify_rollback_f32(
+extern "C" __global__ void qwen4_g942_gdn_verify_rollback_f32_v2(
     const unsigned long long* table, float* discard, int rows, int keep, int from, int to,
     int qkv_width, int key_heads, int value_heads, float query_scale) {
     const unsigned long long QWEN4_G942_GDN_GLOBAL* table_g =
@@ -613,7 +616,7 @@ extern "C" __global__ void qwen4_g942_gdn_verify_rollback_f32(
     float* ring = (float*)(float QWEN4_G942_GDN_GLOBAL*)table_g[2 * blockIdx.y + 1];
     const size_t state = (size_t)value_heads * 128 * 128;
     const size_t gate = (size_t)rows * qkv_width;
-    gated_delta_step_persistent256_body<true>(recurrence, recurrence + gate,
+    gated_delta_step_persistent256_body<true, false, true, false, true>(recurrence, recurrence + gate,
         recurrence + gate + (size_t)rows * value_heads, ring + from * state, discard,
         ring + to * state, keep, qkv_width, key_heads, value_heads, 128, 128, query_scale);
 }

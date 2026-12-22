@@ -1,9 +1,9 @@
 {
   "anchor": {
-    "bytes": 49448,
-    "device_elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+    "bytes": 49456,
+    "device_elf_sha256": "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65",
     "file": "qwen4_g942_gdn_verify_hipcc_gfx942.co",
-    "sha256": "98b7f4176fb329bb0ec5b42a4e55434e46a24a0350967a17a85abe60a843b80c"
+    "sha256": "66616402c6e8519ab1360c7c1e3f5e3b039445905788e7a1e05e9ff3ad96a1ee"
   },
   "arch": "gfx942",
   "compiler": {
@@ -16,41 +16,13 @@
       "-mcode-object-version=6"
     ],
     "invocation": "hipcc <flags> -o <anchor.co> <source_dir>/qwen4_g942_gdn_verify.gfx942.hip",
-    "provenance": "Owner's immutable final anchor (1b0d830afa); this recipe does not recompile it",
+    "provenance": "HIPF-1171 rollback v2 anchor (ROCm 10.1.0-3); this recipe does not recompile it",
     "runtime_source_basename": "qwen4_g942_gdn_verify.gfx942.hip"
   },
-  "gpu_oracle": {
-    "status": "PASS",
-    "target": "gfx942",
-    "input_hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
-    "hipcc_image_sha256": "98b7f4176fb329bb0ec5b42a4e55434e46a24a0350967a17a85abe60a843b80c",
-    "pm_device_elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
-    "hipcc_device_elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
-    "capture_lanes_pm_device_elf_sha256": "a3c20760f46746da7188305a55665114c229d0255bf53e15a99e54de740752fa",
-    "failed_cases": 0,
-    "exit_code": 0,
-    "case_count": 280,
-    "conv_checks": 84,
-    "gate_checks": 12,
-    "raw_log_fixture": "crates/peacemaker-isa/tests/fixtures/cdna/gfx942_gdn_verify_oracle.txt",
-    "raw_log_sha256": "f6f192f8f86e99806cdb78b1b26ac38574657d4d537e076fcc7e4e3dc38c1733",
-    "oracle_binary_sha256": "2ecc14cfb1dd105cdac8e6b77b298b764c7d14e5472862f7c3316b2330c4f24c",
-    "ledger": {
-      "row": 248,
-      "owner": "TwinWide942b",
-      "class": "oracle",
-      "start": "2026-11-12T20:12:44+00:00",
-      "end": "2026-11-12T20:12:54+00:00",
-      "wait_s": 0,
-      "run_s": 10,
-      "exit": 0,
-      "command": "bash /scratch/quant/fn-fp8/beat/WC8/twin/gdn/run-verify.sh"
-    }
-  },
   "hxaco": {
-    "bytes": 49448,
+    "bytes": 49456,
     "file": "qwen4_g942_gdn_verify_pm_gfx942.hxaco",
-    "sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40"
+    "sha256": "a27b56a5d4bd1e72e46c947911a898ee813b233933fcfb02c00dbdc1f5f6985c"
   },
   "module": "qwen4_g942_gdn_verify_pm_gfx942",
   "seal": {
@@ -155,8 +127,8 @@
         },
         "arch": "gfx942",
         "codec": "peacemaker_cdna",
-        "elf_bytes": 45352,
-        "elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+        "elf_bytes": 45360,
+        "elf_sha256": "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65",
         "hazards": {
           "advisory": 0,
           "arch": "gfx942",
@@ -179,7 +151,7 @@
           "ledger": {
             "barriers": 6,
             "branches": 23,
-            "label_states": 69,
+            "label_states": 62,
             "labels": 19,
             "memory": {
               "ds_load": 48,
@@ -189,7 +161,7 @@
               "vmem_load": 74,
               "vmem_store": 65
             },
-            "steps": 8454,
+            "steps": 7987,
             "verifier": "peacemaker_isa::ledger_cfg::verify_with_branch_proofs",
             "waitcnt": 62,
             "waitcnt_lgkmcnt_partial": 27,
@@ -197,8 +169,8 @@
           },
           "unreachable_instructions": 0
         },
-        "hxaco_bytes": 49448,
-        "hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
+        "hxaco_bytes": 49456,
+        "hxaco_sha256": "a27b56a5d4bd1e72e46c947911a898ee813b233933fcfb02c00dbdc1f5f6985c",
         "kernel": "qwen4_g942_gdn_verify_capture_f32",
         "lds": 5632,
         "lift_identity": "emit::checked ok; emitted bytes == input ELF",
@@ -291,15 +263,15 @@
         },
         "arch": "gfx942",
         "codec": "peacemaker_cdna",
-        "elf_bytes": 45352,
-        "elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+        "elf_bytes": 45360,
+        "elf_sha256": "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65",
         "hazards": {
           "advisory": 0,
           "arch": "gfx942",
           "blocking": 0,
           "bypasses": 0,
           "checked": true,
-          "dwords": 3314,
+          "dwords": 3320,
           "findings": 0,
           "hazard": {
             "checker": "peacemaker_isa::cdna::hazard::check",
@@ -310,12 +282,12 @@
             "s_nop_wait_states": 100,
             "violations": 0
           },
-          "instructions": 2282,
-          "kernel": "qwen4_g942_gdn_verify_rollback_f32",
+          "instructions": 2288,
+          "kernel": "qwen4_g942_gdn_verify_rollback_f32_v2",
           "ledger": {
             "barriers": 6,
             "branches": 23,
-            "label_states": 67,
+            "label_states": 59,
             "labels": 19,
             "memory": {
               "ds_load": 48,
@@ -325,7 +297,7 @@
               "vmem_load": 74,
               "vmem_store": 65
             },
-            "steps": 8483,
+            "steps": 7857,
             "verifier": "peacemaker_isa::ledger_cfg::verify_with_branch_proofs",
             "waitcnt": 62,
             "waitcnt_lgkmcnt_partial": 27,
@@ -333,17 +305,17 @@
           },
           "unreachable_instructions": 0
         },
-        "hxaco_bytes": 49448,
-        "hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
-        "kernel": "qwen4_g942_gdn_verify_rollback_f32",
+        "hxaco_bytes": 49456,
+        "hxaco_sha256": "a27b56a5d4bd1e72e46c947911a898ee813b233933fcfb02c00dbdc1f5f6985c",
+        "kernel": "qwen4_g942_gdn_verify_rollback_f32_v2",
         "lds": 5632,
         "lift_identity": "emit::checked ok; emitted bytes == input ELF",
         "lifted_kernels": 4,
         "rsrc2": 388,
         "scratch": 0,
-        "sgprs": 88,
-        "text_bytes": 13256,
-        "text_sha256": "6d535f8217af0a79ba72ee92909bbd478cb969fa2023fef5a917bfc97ad4be0c",
+        "sgprs": 90,
+        "text_bytes": 13280,
+        "text_sha256": "41c9e8fd70956026d0c8e037357c5569e4132e8425884199a9778843667d16a2",
         "user_sgprs": 2,
         "vgprs": 136,
         "wavefront_size": 64
@@ -588,8 +560,8 @@
         },
         "arch": "gfx942",
         "codec": "peacemaker_cdna",
-        "elf_bytes": 45352,
-        "elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+        "elf_bytes": 45360,
+        "elf_sha256": "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65",
         "hazards": {
           "advisory": 0,
           "arch": "gfx942",
@@ -612,7 +584,7 @@
           "ledger": {
             "barriers": 0,
             "branches": 60,
-            "label_states": 595,
+            "label_states": 58,
             "labels": 42,
             "memory": {
               "ds_load": 0,
@@ -622,7 +594,7 @@
               "vmem_load": 25,
               "vmem_store": 7
             },
-            "steps": 10013,
+            "steps": 1293,
             "verifier": "peacemaker_isa::ledger_cfg::verify_with_branch_proofs",
             "waitcnt": 26,
             "waitcnt_lgkmcnt_partial": 0,
@@ -630,8 +602,8 @@
           },
           "unreachable_instructions": 0
         },
-        "hxaco_bytes": 49448,
-        "hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
+        "hxaco_bytes": 49456,
+        "hxaco_sha256": "a27b56a5d4bd1e72e46c947911a898ee813b233933fcfb02c00dbdc1f5f6985c",
         "kernel": "qwen4_g942_gdn_verify_conv_params_k4",
         "lds": 0,
         "lift_identity": "emit::checked ok; emitted bytes == input ELF",
@@ -703,8 +675,8 @@
         },
         "arch": "gfx942",
         "codec": "peacemaker_cdna",
-        "elf_bytes": 45352,
-        "elf_sha256": "42b8525e4d92ec90349d04e8226d8bbcaec4aa9f9538528ca176a6aa1fe5162f",
+        "elf_bytes": 45360,
+        "elf_sha256": "f7a8366bfdaa59aacc4749c50eeb06fbd502377194ffb9aebdd41e45a520ca65",
         "hazards": {
           "advisory": 0,
           "arch": "gfx942",
@@ -745,8 +717,8 @@
           },
           "unreachable_instructions": 0
         },
-        "hxaco_bytes": 49448,
-        "hxaco_sha256": "a388b1deb61c0bc817e369088444f98b2cc8ff65879299228d6e6fe5bb51cf40",
+        "hxaco_bytes": 49456,
+        "hxaco_sha256": "a27b56a5d4bd1e72e46c947911a898ee813b233933fcfb02c00dbdc1f5f6985c",
         "kernel": "qwen4_g942_gdn_verify_gate_batched",
         "lds": 512,
         "lift_identity": "emit::checked ok; emitted bytes == input ELF",
@@ -764,14 +736,13 @@
     "tool": "peacemaker-isa example hip_twin (gfx942 Route A: typed lift, full device-ELF identity, bundle)"
   },
   "source": {
-    "bytes": 36709,
-    "owner_commit": "1b0d830afa",
+    "bytes": 36991,
     "path": "kernels/src/qwen4_g942_gdn_verify.gfx942.hip",
-    "sha256": "cc4aff6a4571b5f70ea7c0630b513b0ea99ea6d5ce8352f6601295ea368dc76e"
+    "sha256": "adfacbd3d46558cc96d555e53837d7013c3a06ccf9c2b6828cbb596642893d9b"
   },
   "symbols": [
     "qwen4_g942_gdn_verify_capture_f32",
-    "qwen4_g942_gdn_verify_rollback_f32",
+    "qwen4_g942_gdn_verify_rollback_f32_v2",
     "qwen4_g942_gdn_verify_conv_params_k4",
     "qwen4_g942_gdn_verify_gate_batched"
   ]

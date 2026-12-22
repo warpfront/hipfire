@@ -1369,18 +1369,27 @@ pub struct GatedDeltaRollbackLayers<'a> {
     pub position: usize,
 }
 
+fn rollback_output_len(output: &GpuTensor, keep: usize, width: usize) -> HipResult<usize> {
+    ensure_f32(output)?;
+    let len = checked_product(keep, width, "GDN rollback output")?;
+    if output.numel() < len || output.buf.size() / size_of::<f32>() < len {
+        return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+    }
+    Ok(len)
+}
+
 pub fn gated_delta_rollback_layers(
     gpu: &mut Gpu,
     p: &GatedDeltaRollbackLayers<'_>,
 ) -> HipResult<()> {
     let value = checked_product(p.value_heads, 128, "GDN rollback value width")?;
+    rollback_output_len(p.discard, p.keep, value)?;
     if p.keep == 0
         || p.keep > p.rows
         || p.key_heads == 0
         || !p.value_heads.is_multiple_of(p.key_heads)
         || p.qkv_width != 2 * 128 * p.key_heads + value
         || p.table.buf.size() < 16 * p.layers
-        || p.discard.numel() < checked_product(p.keep, value, "GDN rollback output")?
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
@@ -1437,7 +1446,7 @@ fn gated_delta_rollback_layers_g942(
     gpu: &mut Gpu,
     p: &GatedDeltaRollbackLayers<'_>,
 ) -> HipResult<()> {
-    let kernel = "qwen4_g942_gdn_verify_rollback_f32";
+    let kernel = "qwen4_g942_gdn_verify_rollback_f32_v2";
     crate::cdna::gfx942::ensure_gdn_verify_kernel(gpu, kernel)?;
     let mut args = KernargBlob::new();
     args.push_ptr(p.table.buf.as_ptr());
@@ -1509,12 +1518,12 @@ pub fn gated_delta_rollback_layers_ef(
     p: &GatedDeltaRollbackEf<'_>,
 ) -> HipResult<()> {
     let value = checked_product(p.value_heads, 128, "GDN EF rollback value width")?;
+    let output_len = rollback_output_len(p.discard, p.keep, value)?;
     if p.keep == 0
         || p.keep > p.rows
         || p.key_heads == 0
         || !p.value_heads.is_multiple_of(p.key_heads)
         || p.qkv_width != 2 * 128 * p.key_heads + value
-        || p.discard.numel() < checked_product(p.keep, value, "GDN EF rollback output")?
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
@@ -1524,9 +1533,7 @@ pub fn gated_delta_rollback_layers_ef(
     let head_rows = checked_product(p.rows, p.value_heads, "GDN EF rollback parameter rows")?;
     let kept_qkv = checked_product(p.keep, p.qkv_width, "GDN EF rollback kept rows")?;
     let kept_heads = checked_product(p.keep, p.value_heads, "GDN EF rollback kept parameters")?;
-    let output = p
-        .discard
-        .sub_offset(0, checked_product(p.keep, value, "GDN EF rollback output")?);
+    let output = p.discard.sub_offset(0, output_len);
     for layer in p.layers {
         if layer.recurrence.numel()
             < checked_add(
@@ -1563,6 +1570,410 @@ pub fn gated_delta_rollback_layers_ef(
                 value_dim: 128,
                 position: p.position + 1 - p.keep,
             },
+        )?;
+    }
+    Ok(())
+}
+
+/// Most lanes of one `gated_delta_rollback_lanes_*` launch (`GDN_ROLLBACK_LANES_MAX`
+/// of `gdn_lanes.hip`); [`gated_delta_rollback_lanes`] takes more lanes in more launches.
+pub const GDN_ROLLBACK_LANES_MAX: usize = 16;
+
+/// Typed tensors for one layer of a grouped rollback.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaRollbackLayer<'a> {
+    pub recurrence: &'a GpuTensor,
+    pub ring: &'a GpuTensor,
+    pub residual: Option<&'a GpuTensor>,
+}
+
+/// One lane of a [`gated_delta_rollback_lanes`] call.
+#[derive(Clone, Copy)]
+pub struct GatedDeltaRollbackLane<'a> {
+    /// Device scratch for the recurrence and ring pointers, overwritten before replay.
+    pub table: &'a GpuTensor,
+    /// Q8Ef only: device scratch for the live F16 residual pointers.
+    pub residuals: Option<&'a GpuTensor>,
+    /// Sole source of pointers for both device tables.
+    pub layers: &'a [GatedDeltaRollbackLayer<'a>],
+    pub rows: usize,
+    pub keep: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Position of the last kept row.
+    pub position: usize,
+}
+
+/// The verify rollback of every lane x GDN layer.
+pub struct GatedDeltaRollbackLanes<'a> {
+    pub lanes: &'a [GatedDeltaRollbackLane<'a>],
+    /// Scratch for the gfx942 F32 singleton fallback.
+    pub discard: &'a GpuTensor,
+    pub format: GdnStateFormat,
+    pub layers: usize,
+    pub qkv_width: usize,
+    pub key_heads: usize,
+    pub value_heads: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RollbackAccess {
+    Read,
+    Write,
+    Residual,
+    Restore,
+}
+
+type RollbackRange = ((usize, usize), RollbackAccess);
+
+fn check_rollback_ranges(ranges: &mut [RollbackRange]) -> HipResult<()> {
+    use RollbackAccess::*;
+    ranges.sort_unstable();
+    let mut read_end = 0;
+    let mut write_end = 0;
+    let mut previous = None;
+    for &((start, end), access) in ranges.iter() {
+        // A plain copy may restore a whole live residual before replay, exactly once.
+        let restore = access == Restore && previous == Some(((start, end), Residual));
+        if !restore && (start < write_end || (access != Read && start < read_end)) {
+            return Err(HipError::new(
+                0,
+                "GDN rollback: overlapping state or copy regions",
+            ));
+        }
+        if access == Read {
+            read_end = read_end.max(end);
+        } else {
+            write_end = end;
+        }
+        previous = Some(((start, end), access));
+    }
+    Ok(())
+}
+
+fn rollback_range(t: &GpuTensor, bytes: usize, alignment: usize) -> HipResult<(usize, usize)> {
+    let range = checked_buffer_range(&t.buf, 0, bytes, "GDN rollback tensor")?;
+    if !range.0.is_multiple_of(alignment) {
+        return Err(HipError::new(0, "GDN rollback: unaligned tensor"));
+    }
+    Ok(range)
+}
+
+fn gdn_rollback_layer_ranges(
+    p: &GatedDeltaRollbackLanes<'_>,
+    lane: &GatedDeltaRollbackLane<'_>,
+    layer: &GatedDeltaRollbackLayer<'_>,
+    ranges: &mut Vec<RollbackRange>,
+) -> HipResult<()> {
+    if layer.recurrence.dtype != DType::F32 {
+        return Err(HipError::new(0, &ComputeError::WrongDtype.to_string()));
+    }
+    let rows_qkv = checked_product(lane.rows, p.qkv_width, "GDN lanes rollback recurrence")?;
+    let rows_heads = checked_product(lane.rows, p.value_heads, "GDN lanes rollback heads")?;
+    let recurrence_units = checked_add(
+        rows_qkv,
+        checked_product(2, rows_heads, "GDN lanes rollback parameters")?,
+        "GDN lanes rollback recurrence",
+    )?;
+    let recurrence_bytes = checked_product(
+        recurrence_units,
+        size_of::<f32>(),
+        "GDN lanes rollback recurrence bytes",
+    )?;
+    if layer.recurrence.numel() < recurrence_units {
+        return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+    }
+    ranges.push((
+        rollback_range(layer.recurrence, recurrence_bytes, 4)?,
+        RollbackAccess::Read,
+    ));
+
+    let storage = p.format.storage();
+    if layer.ring.dtype != storage.dtype() {
+        return Err(HipError::new(0, &ComputeError::WrongDtype.to_string()));
+    }
+    let slot_units = checked_product(
+        p.value_heads,
+        storage.state_units(1, 128, 128),
+        "GDN lanes rollback slot units",
+    )?;
+    let slot_bytes = checked_product(
+        p.value_heads,
+        storage.state_bytes(1, 128, 128),
+        "GDN lanes rollback slot bytes",
+    )?;
+    let slot_count = checked_add(lane.rows, 1, "GDN lanes rollback ring slots")?;
+    let ring_units = checked_product(slot_count, slot_units, "GDN lanes rollback ring units")?;
+    let ring_bytes = checked_product(slot_count, slot_bytes, "GDN lanes rollback ring bytes")?;
+    if layer.ring.numel() < ring_units {
+        return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+    }
+    ranges.push((
+        rollback_range(layer.ring, ring_bytes, 4)?,
+        RollbackAccess::Write,
+    ));
+    if let Some(residual) = layer.residual {
+        if residual.dtype != DType::F16 {
+            return Err(HipError::new(0, &ComputeError::WrongDtype.to_string()));
+        }
+        let units = checked_product(
+            p.value_heads,
+            128 * 128,
+            "GDN lanes rollback residual units",
+        )?;
+        let bytes = checked_product(units, size_of::<u16>(), "GDN lanes rollback residual bytes")?;
+        if residual.numel() != units {
+            return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+        }
+        ranges.push((
+            rollback_range(residual, bytes, 2)?,
+            RollbackAccess::Residual,
+        ));
+    }
+    Ok(())
+}
+
+impl GatedDeltaRollbackLanes<'_> {
+    /// Validates geometry, typed tensors and every writable state range.
+    pub fn validate(&self) -> HipResult<()> {
+        self.validate_with_copies(&[], &[])
+    }
+
+    fn validate_with_copies(
+        &self,
+        copies: &[CopyRegion<'_>],
+        rounded: &[CopyRegion<'_>],
+    ) -> HipResult<()> {
+        let wrong = || Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
+        if self.lanes.is_empty()
+            || self.layers == 0
+            || self.key_heads == 0
+            || self.value_heads == 0
+            || !self.value_heads.is_multiple_of(self.key_heads)
+            || !self.format.supports(128, 128)
+        {
+            return wrong();
+        }
+        let value = checked_product(self.value_heads, 128, "GDN lanes rollback value width")?;
+        let expected_qkv = checked_add(
+            checked_product(2 * 128, self.key_heads, "GDN lanes rollback key width")?,
+            value,
+            "GDN lanes rollback qkv width",
+        )?;
+        if self.qkv_width != expected_qkv {
+            return wrong();
+        }
+        let max_keep = self.lanes.iter().map(|lane| lane.keep).max().unwrap_or(0);
+        let discard_len = rollback_output_len(self.discard, max_keep, value)?;
+        for v in [self.qkv_width, self.key_heads, self.value_heads] {
+            checked_i32(v, "GDN lanes rollback geometry")?;
+        }
+        checked_u32(self.layers, "GDN lanes rollback layer grid")?;
+        let table_bytes = checked_product(self.layers, 16, "GDN lanes rollback table")?;
+        let residual_bytes = checked_product(self.layers, 8, "GDN lanes rollback residual table")?;
+        let has_residual = self.format.has_residual();
+        let mut ranges = Vec::with_capacity(
+            1 + 2 * (copies.len() + rounded.len()) + self.lanes.len() * (2 + 3 * self.layers),
+        );
+        ranges.push((
+            rollback_range(self.discard, discard_len * 4, 4)?,
+            RollbackAccess::Write,
+        ));
+        for lane in self.lanes {
+            for v in [lane.rows, lane.keep, lane.from, lane.to] {
+                checked_i32(v, "GDN lanes rollback rows or slots")?;
+            }
+            if self.format.has_frame_kernarg() {
+                checked_u32(lane.position, "GDN lanes rollback Q8 frame")?;
+            }
+            let slot_count = checked_add(lane.rows, 1, "GDN lanes rollback ring slots")?;
+            let output_end = checked_add(lane.to, lane.keep, "GDN lanes rollback output slots")?;
+            if lane.rows == 0
+                || lane.keep == 0
+                || lane.keep > lane.rows
+                || lane.from >= slot_count
+                || lane.to >= slot_count
+                || output_end > slot_count
+                || lane.layers.len() != self.layers
+                || lane
+                    .layers
+                    .iter()
+                    .any(|layer| layer.residual.is_some() != has_residual)
+                || lane.table.dtype != DType::Raw
+                || lane.table.numel() < table_bytes
+                || lane.residuals.is_some() != has_residual
+                || lane.residuals.is_some_and(|table| {
+                    table.dtype != DType::Raw || table.numel() < residual_bytes
+                })
+            {
+                return wrong();
+            }
+            ranges.push((
+                rollback_range(lane.table, table_bytes, 8)?,
+                RollbackAccess::Write,
+            ));
+            if let Some(table) = lane.residuals {
+                ranges.push((
+                    rollback_range(table, residual_bytes, 8)?,
+                    RollbackAccess::Write,
+                ));
+            }
+            for layer in lane.layers {
+                gdn_rollback_layer_ranges(self, lane, layer, &mut ranges)?;
+            }
+        }
+        validate_copy_regions(&mut ranges, copies, rounded)
+    }
+}
+
+fn upload_gdn_rollback_tables(gpu: &mut Gpu, p: &GatedDeltaRollbackLanes<'_>) -> HipResult<()> {
+    let mut bytes = Vec::with_capacity(p.layers * 16);
+    for lane in p.lanes {
+        bytes.clear();
+        for layer in lane.layers {
+            for tensor in [layer.recurrence, layer.ring] {
+                bytes.extend_from_slice(&(tensor.buf.as_ptr() as u64).to_le_bytes());
+            }
+        }
+        gpu.upload_gdn_lane_table(lane.table, &bytes)?;
+        if let Some(table) = lane.residuals {
+            bytes.clear();
+            for layer in lane.layers {
+                let residual = layer.residual.expect("validated Q8Ef layer");
+                bytes.extend_from_slice(&(residual.buf.as_ptr() as u64).to_le_bytes());
+            }
+            gpu.upload_gdn_lane_table(table, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`GatedDeltaRollbackLanes`] in one launch for each [`GDN_ROLLBACK_LANES_MAX`] lanes
+/// (`gated_delta_rollback_lanes_{f32,q8,q8ef}`, grid `[value_heads, layers, lanes]`). Every
+/// ring and residual byte equals the per-lane calls: each lane's blocks run the device body
+/// of its per-lane launch on its own table, rows, keep, slots and Q8 frame. Exact gfx942
+/// rolls F32 state back with its own module ([`gated_delta_rollback_layers`]), so there the
+/// F32 lanes run one per-lane call each.
+/// Validate and load all kernels before applying the state repairs.
+pub fn gated_delta_rollback_lanes(
+    gpu: &mut Gpu,
+    p: &GatedDeltaRollbackLanes<'_>,
+    copies: &[CopyRegion<'_>],
+    rounded: &[CopyRegion<'_>],
+) -> HipResult<()> {
+    p.validate_with_copies(copies, rounded)?;
+    if gpu.graphs.capture_mode || gpu.replay.is_recording() {
+        return Err(HipError::new(
+            0,
+            "GDN rollback: cannot record host table uploads",
+        ));
+    }
+    ensure_copy_regions_kernel(gpu, copies, false)?;
+    ensure_copy_regions_kernel(gpu, rounded, true)?;
+    if p.format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx942() {
+        crate::cdna::gfx942::ensure_gdn_verify_kernel(
+            gpu,
+            "qwen4_g942_gdn_verify_rollback_f32_v2",
+        )?;
+    } else {
+        gpu.ensure_kernel_public(
+            "gdn_lanes",
+            GDN_LANES_SRC,
+            gdn_rollback_lanes_kernel(p.format),
+        )?;
+    }
+    upload_gdn_rollback_tables(gpu, p)?;
+    copy_regions(gpu, copies)?;
+    copy_regions_bf16(gpu, rounded)?;
+    launch_gated_delta_rollback_lanes(gpu, p)
+}
+
+fn gdn_rollback_lanes_kernel(format: GdnStateFormat) -> &'static str {
+    match format {
+        GdnStateFormat::F32 => "gated_delta_rollback_lanes_f32",
+        GdnStateFormat::Q8 => "gated_delta_rollback_lanes_q8",
+        GdnStateFormat::Q8Ef => "gated_delta_rollback_lanes_q8ef",
+    }
+}
+
+fn launch_gated_delta_rollback_lanes(
+    gpu: &mut Gpu,
+    p: &GatedDeltaRollbackLanes<'_>,
+) -> HipResult<()> {
+    if p.format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx942() {
+        for lane in p.lanes {
+            gated_delta_rollback_layers(
+                gpu,
+                &GatedDeltaRollbackLayers {
+                    table: lane.table,
+                    discard: p.discard,
+                    format: p.format,
+                    layers: p.layers,
+                    rows: lane.rows,
+                    keep: lane.keep,
+                    from: lane.from,
+                    to: lane.to,
+                    qkv_width: p.qkv_width,
+                    key_heads: p.key_heads,
+                    value_heads: p.value_heads,
+                    position: lane.position,
+                },
+            )?;
+        }
+        return Ok(());
+    }
+    let kernel = gdn_rollback_lanes_kernel(p.format);
+    // validate() checked every value below against its i32 / u32 kernarg.
+    for chunk in p.lanes.chunks(GDN_ROLLBACK_LANES_MAX) {
+        let mut args = KernargBlob::new();
+        args.push_i32(p.qkv_width as i32);
+        args.push_i32(p.key_heads as i32);
+        args.push_i32(p.value_heads as i32);
+        args.push_f32(128f32.sqrt().recip());
+        // The by-value GdnRollbackLanes: two pointer arrays, then five scalar arrays, each
+        // padded to GDN_ROLLBACK_LANES_MAX entries.
+        let mut tables = [std::ptr::null_mut(); GDN_ROLLBACK_LANES_MAX];
+        let mut residuals = [std::ptr::null_mut(); GDN_ROLLBACK_LANES_MAX];
+        let mut rows = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut keeps = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut from = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut to = [0u32; GDN_ROLLBACK_LANES_MAX];
+        let mut positions = [0u32; GDN_ROLLBACK_LANES_MAX];
+        for (i, lane) in chunk.iter().enumerate() {
+            tables[i] = lane.table.buf.as_ptr();
+            residuals[i] = lane
+                .residuals
+                .map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
+            rows[i] = lane.rows as u32;
+            keeps[i] = lane.keep as u32;
+            from[i] = lane.from as u32;
+            to[i] = lane.to as u32;
+            positions[i] = if p.format.has_frame_kernarg() {
+                lane.position as u32
+            } else {
+                0
+            };
+        }
+        for &ptr in tables.iter().chain(residuals.iter()) {
+            args.push_ptr(ptr);
+        }
+        for &v in rows
+            .iter()
+            .chain(keeps.iter())
+            .chain(from.iter())
+            .chain(to.iter())
+            .chain(positions.iter())
+        {
+            args.push_u32(v);
+        }
+        args.pad_to(16);
+        gpu.launch_blob_recorded(
+            kernel,
+            [p.value_heads as u32, p.layers as u32, chunk.len() as u32],
+            [256, 1, 1],
+            0,
+            args.as_mut_slice(),
+            crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
     }
     Ok(())
@@ -4518,7 +4929,7 @@ fn gdn_rows_lane_ranges(lane: &GdnCoreRowsLane<'_>) -> ([(usize, usize); 8], [(u
     };
     let rows = s.rows;
     let value = s.value_heads * s.value_dim;
-    let slot = GdnStateFormat::Q8.state_bytes(s.value_heads, s.key_dim, s.value_dim);
+    let slot = s.format.state_bytes(s.value_heads, s.key_dim, s.value_dim);
     let ring_slot = {
         let ring = s.row_states.map_or(0, |r| r.buf.as_ptr() as usize);
         let start = ring.saturating_add((rows - 1).saturating_mul(slot));
@@ -4667,16 +5078,15 @@ fn rows_conv_kernargs(
     args
 }
 
-/// Kernargs of `gated_delta_step_halves_state128_persistent256_capture_q8_lanes`:
-/// `qkv_width, key_heads, value_heads, key_dim, value_dim, query_scale`, then
-/// the by-value `GdnStepRowsLanes` table: six pointer arrays (`projection, gate,
-/// beta, state, output, ring`), the rows and the Q8 frames.
+/// Kernargs of the format-selected rows capture step: `qkv_width, key_heads,
+/// value_heads, key_dim, value_dim, query_scale`, then the six pointer tables
+/// (`projection, gate, beta, state, output, ring`), rows, and Q8 frames when used.
 fn rows_step_kernargs(
     dims: [i32; 5],
     query_scale: f32,
     tables: &[[*mut std::ffi::c_void; GDN_CORE_LANES_MAX]],
     rows: &[u32; GDN_CORE_LANES_MAX],
-    frames: &[u32; GDN_CORE_LANES_MAX],
+    frames: Option<&[u32; GDN_CORE_LANES_MAX]>,
 ) -> KernargBlob {
     debug_assert_eq!(tables.len(), 6);
     let mut args = KernargBlob::new();
@@ -4689,27 +5099,28 @@ fn rows_step_kernargs(
             args.push_ptr(ptr);
         }
     }
-    for &v in rows.iter().chain(frames) {
+    for &v in rows {
         args.push_u32(v);
+    }
+    if let Some(frames) = frames {
+        for &v in frames {
+            args.push_u32(v);
+        }
     }
     args.pad_to(16);
     args
 }
 
-/// Admission of the per-lane verify chains of 2..=[`GDN_CORE_LANES_MAX`] lanes
-/// with 2..=[`GDN_CORE_LANE_ROWS`] rows each as three launches (see
-/// [`GdnCoreRowsPlan::launch`]), on the verify-rows core
-/// ([`crate::feature_flags::FeatureFlags::qwen4_gdn_lanes_rows_enabled`]: exact
-/// gfx1201, opt-in, killed by `HIPFIRE_QWEN4_GDN_LANES=0`). Lanes hold Q8 slots on the exact-gfx1201
-/// 128x128 route with their capture ring armed (`step.row_states`: the
-/// token-exact capture recurrence; the unarmed route requantizes once and is
-/// not this kernel; every lane has 2..=[`GDN_CORE_LANE_ROWS`] rows, so a set
-/// that holds a one-row lane is never admitted: one-row AR lanes take
-/// [`gated_delta_core_lanes`]) and share the weights and shapes. Every
-/// refusal happens
-/// here, before anything launches: `Ok(None)` means run the lanes one by one;
-/// a malformed lane is an `Err`, as in the singleton launchers. Never while a
-/// replay tape records (per-lane cursors and frames are not declared).
+/// Admission of 2..=[`GDN_CORE_LANES_MAX`] verify lanes with 2..=[`GDN_CORE_LANE_ROWS`] rows
+/// under the armed capture ring, using three launches (see [`GdnCoreRowsPlan::launch`]).
+/// Q8 without a residual is admitted only on exact gfx1201; F32 without a residual is
+/// admitted only on exact gfx1151, where the captured batched recurrence selects
+/// `gated_delta_step_halves_state128_persistent256_capture_f32`. Both use the same
+/// F32-in/F32-out K4 convolution and row-independent gate bodies as the per-lane chain.
+/// The rows flag also needs `qwen4_gdn_lanes_enabled` (including its `=0` kill switch).
+/// Q8Ef, mismatched shapes and layouts are refused before launching; a malformed lane is an
+/// `Err`, as in the singleton launchers. Never while a replay tape records because its
+/// per-lane cursors and Q8 frames are not declared replay bindings.
 pub fn gated_delta_core_lanes_rows<'a, 'l>(
     gpu: &Gpu,
     lanes: &'a [GdnCoreRowsLane<'l>],
@@ -4734,9 +5145,18 @@ pub fn gated_delta_core_lanes_rows<'a, 'l>(
         validate_gated_delta_step_batched(s)?;
         validate_gated_delta_gate_batched(g)?;
         ensure_f32(lane.projection)?;
-        // The position seeds a u32 Q8 frame (checked like the singleton).
-        checked_u32(s.position + s.rows - 1, "GDN lane Q8 frame")?;
-        let fits = s.format == GdnStateFormat::Q8
+        // The rows flag above already requires the exact arch; this picks the format per arch.
+        let format_arch = match s.format {
+            GdnStateFormat::F32 => gpu.arch_caps.is_gfx1151(),
+            GdnStateFormat::Q8 => gpu.arch_caps.is_gfx1201(),
+            GdnStateFormat::Q8Ef => false,
+        };
+        if s.format == GdnStateFormat::Q8 {
+            // Only Q8 capture uses the last row's position as a frame.
+            checked_u32(s.position + s.rows - 1, "GDN lane Q8 frame")?;
+        }
+        let fits = format_arch
+            && s.format == s0.format
             && s.residual.is_none()
             && s.row_states.is_some()
             && (2..=GDN_CORE_LANE_ROWS).contains(&s.rows)
@@ -4783,9 +5203,9 @@ pub fn gated_delta_core_lanes_rows<'a, 'l>(
 impl GdnCoreRowsPlan<'_, '_> {
     /// The admitted lanes as three launches (convolution + gate parameters +
     /// the fused capture copy, the capture recurrence, the gated norm over all
-    /// rows): each lane's blocks run the per-lane chain's device bodies on its
-    /// own rows, Q8 frame and ring, so every output, capture and state byte
-    /// equals the per-lane calls'.
+    /// rows): each lane runs the per-lane device bodies over its rows. Q8 rows
+    /// use their own frame and ring; F32 rows have no frame, so outputs, capture
+    /// and state bytes equal the per-lane calls' for both formats.
     pub fn launch(self, gpu: &mut Gpu) -> HipResult<()> {
         let Self { lanes, heads } = self;
         let first = &lanes[0];
@@ -4851,17 +5271,22 @@ impl GdnCoreRowsPlan<'_, '_> {
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        gpu.ensure_kernel_public(
-            "gdn_lanes",
-            GDN_LANES_SRC,
-            "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
-        )?;
+        let step_kernel = match s0.format {
+            GdnStateFormat::F32 => {
+                "gated_delta_step_halves_state128_persistent256_capture_f32_lanes"
+            }
+            GdnStateFormat::Q8 => "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
+            GdnStateFormat::Q8Ef => unreachable!("Q8Ef rows capture is not admitted"),
+        };
+        gpu.ensure_kernel_public("gdn_lanes", GDN_LANES_SRC, step_kernel)?;
         let mut rows_table = [0u32; GDN_CORE_LANES_MAX];
         let mut frame_table = [0u32; GDN_CORE_LANES_MAX];
         for (i, lane) in lanes.iter().enumerate() {
             rows_table[i] = lane.step.rows as u32;
-            // Admission checked `position + rows - 1` against u32.
-            frame_table[i] = (lane.step.position + lane.step.rows - 1) as u32;
+            if s0.format == GdnStateFormat::Q8 {
+                // Admission checked `position + rows - 1` against u32.
+                frame_table[i] = (lane.step.position + lane.step.rows - 1) as u32;
+            }
         }
         let mut args = rows_step_kernargs(
             [
@@ -4890,10 +5315,10 @@ impl GdnCoreRowsPlan<'_, '_> {
                 ],
             ),
             &rows_table,
-            &frame_table,
+            (s0.format == GdnStateFormat::Q8).then_some(&frame_table),
         );
         gpu.launch_blob_recorded(
-            "gated_delta_step_halves_state128_persistent256_capture_q8_lanes",
+            step_kernel,
             [
                 checked_u32(s0.value_heads, "GDN lane rows value-head grid")?,
                 1,
@@ -10311,6 +10736,7 @@ pub struct IndexedAttentionAttention<'a> {
 }
 
 /// One device-to-device copy for [`copy_regions`].
+#[derive(Clone, Copy)]
 pub struct CopyRegion<'a> {
     pub dst: &'a hip_bridge::DeviceBuffer,
     pub dst_offset: usize,
@@ -10321,6 +10747,103 @@ pub struct CopyRegion<'a> {
 
 /// Regions per `copy_regions_u32` launch (its by-value kernarg table).
 const COPY_REGIONS_MAX: usize = 64;
+
+fn checked_buffer_range(
+    buffer: &hip_bridge::DeviceBuffer,
+    offset: usize,
+    bytes: usize,
+    what: &'static str,
+) -> HipResult<(usize, usize)> {
+    let end = offset
+        .checked_add(bytes)
+        .ok_or_else(|| HipError::new(0, &format!("{what} offset overflow")))?;
+    if buffer.as_ptr().is_null() || end > buffer.size() {
+        return Err(HipError::new(0, &format!("{what} exceeds its buffer")));
+    }
+    let start = (buffer.as_ptr() as usize)
+        .checked_add(offset)
+        .ok_or_else(|| HipError::new(0, &format!("{what} address overflow")))?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| HipError::new(0, &format!("{what} address overflow")))?;
+    Ok((start, end))
+}
+
+fn copy_region_ranges(region: &CopyRegion<'_>) -> HipResult<((usize, usize), (usize, usize))> {
+    Ok((
+        checked_buffer_range(
+            region.dst,
+            region.dst_offset,
+            region.bytes,
+            "copy destination",
+        )?,
+        checked_buffer_range(region.src, region.src_offset, region.bytes, "copy source")?,
+    ))
+}
+
+fn validate_copy_regions(
+    ranges: &mut Vec<RollbackRange>,
+    copies: &[CopyRegion<'_>],
+    rounded: &[CopyRegion<'_>],
+) -> HipResult<()> {
+    for (regions, bf16) in [(copies, false), (rounded, true)] {
+        for region in regions {
+            let (dst, src) = copy_region_ranges(region)?;
+            let words = region.bytes / 4;
+            if bf16
+                && (!(dst.0 | src.0 | region.bytes).is_multiple_of(4) || words > u32::MAX as usize)
+            {
+                return Err(HipError::new(
+                    0,
+                    "copy_regions_bf16: region is not aligned F32 words",
+                ));
+            }
+            if region.bytes != 0 {
+                ranges.push((src, RollbackAccess::Read));
+                ranges.push((
+                    dst,
+                    if bf16 {
+                        RollbackAccess::Write
+                    } else {
+                        RollbackAccess::Restore
+                    },
+                ));
+            }
+        }
+    }
+    check_rollback_ranges(ranges)
+}
+
+fn ensure_copy_regions_kernel(
+    gpu: &mut Gpu,
+    regions: &[CopyRegion<'_>],
+    bf16: bool,
+) -> HipResult<()> {
+    let mut needs_kernel = false;
+    for region in regions {
+        let (dst, src) = copy_region_ranges(region)?;
+        let words = region.bytes / 4;
+        if words > 0
+            && (bf16
+                || ((dst.0 | src.0 | region.bytes).is_multiple_of(4) && words <= u32::MAX as usize))
+        {
+            needs_kernel = true;
+            break;
+        }
+    }
+    if needs_kernel {
+        gpu.ensure_kernel_public(
+            "tensor_ops",
+            TENSOR_OPS_SRC,
+            if bf16 {
+                "copy_regions_bf16_f32"
+            } else {
+                "copy_regions_u32"
+            },
+        )?;
+    }
+    Ok(())
+}
 
 /// Many small independent device copies in one launch per 64 regions instead
 /// of one blit dispatch (and host API call) each. Regions of one call run
@@ -24976,6 +25499,168 @@ mod gdn_q8ef_tests {
         }
     }
 
+    #[test]
+    fn rollback_rejects_duplicate_underlying_state_and_residuals() {
+        let output = tensor(0x700000, &[128], DType::F32, 512);
+        let short = tensor(0x800000, &[128], DType::F32, 511);
+        let half = tensor(0x900000, &[128], DType::F16, 512);
+        assert!(rollback_output_len(&short, 1, 128).is_err());
+        assert!(rollback_output_len(&half, 1, 128).is_err());
+
+        let recurrence_a = tensor(0x100000, &[772], DType::F32, 772 * 4);
+        let recurrence_b = tensor(0x110000, &[772], DType::F32, 772 * 4);
+        let slot_bytes = EF.storage().state_bytes(1, 128, 128);
+        let ring_bytes = 3 * slot_bytes;
+        let ring_a = tensor(0x200000, &[ring_bytes], DType::Raw, ring_bytes);
+        let ring_b = tensor(0x300000, &[ring_bytes], DType::Raw, ring_bytes);
+        let residual_units = EF.residual_units(1, 128, 128);
+        let residual_bytes = EF.residual_bytes(1, 128, 128);
+        let residual_a = tensor(0x400000, &[residual_units], DType::F16, residual_bytes);
+        let residual_b = tensor(0x500000, &[residual_units], DType::F16, residual_bytes);
+        let layer_a = [GatedDeltaRollbackLayer {
+            recurrence: &recurrence_a,
+            ring: &ring_a,
+            residual: Some(&residual_a),
+        }];
+        let layer_b = [GatedDeltaRollbackLayer {
+            recurrence: &recurrence_b,
+            ring: &ring_b,
+            residual: Some(&residual_b),
+        }];
+        let table = |address, bytes| tensor(address, &[bytes], DType::Raw, bytes);
+        let (table_a, table_b) = (table(0x600000, 16), table(0x601000, 16));
+        let (residual_table_a, residual_table_b) = (table(0x602000, 8), table(0x603000, 8));
+        let lane_a = GatedDeltaRollbackLane {
+            table: &table_a,
+            residuals: Some(&residual_table_a),
+            layers: &layer_a,
+            rows: 2,
+            keep: 1,
+            from: 0,
+            to: 1,
+            position: 0,
+        };
+        let op = GatedDeltaRollbackLanes {
+            lanes: &[lane_a],
+            discard: &output,
+            format: EF,
+            layers: 1,
+            qkv_width: 384,
+            key_heads: 1,
+            value_heads: 1,
+        };
+        let restore = CopyRegion {
+            dst: &residual_a.buf,
+            dst_offset: 0,
+            src: &residual_b.buf,
+            src_offset: 0,
+            bytes: residual_bytes,
+        };
+        op.validate_with_copies(&[restore], &[]).unwrap();
+        assert!(op.validate_with_copies(&[restore, restore], &[]).is_err());
+        assert!(op.validate_with_copies(&[], &[restore]).is_err());
+        let partial = CopyRegion {
+            bytes: 4,
+            ..restore
+        };
+        assert!(op.validate_with_copies(&[partial], &[]).is_err());
+        let ring_write = CopyRegion {
+            dst: &ring_a.buf,
+            ..partial
+        };
+        assert!(op.validate_with_copies(&[ring_write], &[]).is_err());
+        assert!(op.validate_with_copies(&[], &[ring_write]).is_err());
+
+        for dst in [&table_a.buf, &residual_table_a.buf] {
+            let write = CopyRegion { dst, ..partial };
+            assert!(op.validate_with_copies(&[write], &[]).is_err());
+        }
+
+        let validate_lane = |layer: GatedDeltaRollbackLayer<'_>, main, residual| {
+            let lane_b = GatedDeltaRollbackLane {
+                table: main,
+                residuals: Some(residual),
+                layers: std::slice::from_ref(&layer),
+                ..lane_a
+            };
+            GatedDeltaRollbackLanes {
+                lanes: &[lane_a, lane_b],
+                ..op
+            }
+            .validate()
+        };
+        let validate_tables = |main, residual| validate_lane(layer_b[0], main, residual);
+        validate_tables(&table_b, &residual_table_b).unwrap();
+        assert!(validate_tables(&table_a, &residual_table_b).is_err());
+        assert!(validate_tables(&table_b, &residual_table_a).is_err());
+        let on_ring = table(0x200008, 16);
+        assert!(validate_tables(&on_ring, &residual_table_b).is_err());
+        assert!(validate_tables(&table_b, &on_ring).is_err());
+
+        let validate = |layer| validate_lane(layer, &table_b, &residual_table_b);
+        assert!(validate(GatedDeltaRollbackLayer {
+            recurrence: &recurrence_b,
+            ring: &ring_a,
+            residual: Some(&residual_b),
+        })
+        .is_err());
+        assert!(validate(GatedDeltaRollbackLayer {
+            recurrence: &recurrence_b,
+            ring: &ring_b,
+            residual: Some(&residual_a),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn copy_region_preflight_checks_bounds_alignment_and_aliases() {
+        let src = tensor(0x10000, &[16], DType::Raw, 16);
+        let dst = tensor(0x20000, &[16], DType::Raw, 16);
+        let other = tensor(0x30000, &[16], DType::Raw, 16);
+        let valid = CopyRegion {
+            dst: &dst.buf,
+            dst_offset: 0,
+            src: &src.buf,
+            src_offset: 0,
+            bytes: 4,
+        };
+        let check = |copies: &[CopyRegion<'_>], rounded: &[CopyRegion<'_>]| {
+            validate_copy_regions(&mut Vec::new(), copies, rounded)
+        };
+        assert!(check(&[valid], &[]).is_ok());
+        assert!(check(
+            &[CopyRegion {
+                dst_offset: usize::MAX,
+                ..valid
+            }],
+            &[]
+        )
+        .is_err());
+        assert!(check(
+            &[CopyRegion {
+                dst: &src.buf,
+                ..valid
+            }],
+            &[]
+        )
+        .is_err());
+        let dependent = CopyRegion {
+            dst: &other.buf,
+            src: &dst.buf,
+            ..valid
+        };
+        assert!(check(&[valid, dependent], &[]).is_err());
+        assert!(check(&[valid], &[dependent]).is_err());
+        assert!(check(
+            &[],
+            &[CopyRegion {
+                src_offset: 2,
+                ..valid
+            }]
+        )
+        .is_err());
+    }
+
     #[derive(Clone, Copy)]
     enum Arg {
         P(usize),
@@ -25930,9 +26615,9 @@ mod gdn_core_lanes_tests {
         u32::from_ne_bytes(s[at..at + 4].try_into().unwrap())
     }
 
-    /// The kernarg blobs match the HIP structs `GdnConvRowsLanes` /
-    /// `GdnStepRowsLanes` (`gdn_lanes.hip`): shared scalars, the by-value table
-    /// at 8-byte alignment, pointer arrays in field order, then the int arrays.
+    /// The kernarg blobs match the HIP structs `GdnConvRowsLanes`,
+    /// `GdnStepRowsLanes` and `GdnStepRowsLanesF32`: shared scalars, the by-value
+    /// pointer tables in field order, rows, and Q8-only frame arrays.
     #[test]
     fn rows_kernarg_blobs_follow_the_device_struct_layout() {
         let p = |i: usize| (0x1_0000 + i * 0x10) as *mut std::ffi::c_void;
@@ -25978,24 +26663,38 @@ mod gdn_core_lanes_tests {
             (ints + 2 * 4 * GDN_CORE_LANES_MAX).next_multiple_of(16)
         );
 
-        let mut step =
-            rows_step_kernargs([10240, 16, 48, 128, 128], 0.0883, &tables[..6], &rows, &aux);
-        assert_eq!(half(&mut step, 0), 10240);
-        assert_eq!(half(&mut step, 16), 128);
-        assert_eq!(f32::from_bits(half(&mut step, 20)), 0.0883);
+        let mut step_q8 = rows_step_kernargs(
+            [10240, 16, 48, 128, 128],
+            0.0883,
+            &tables[..6],
+            &rows,
+            Some(&aux),
+        );
+        assert_eq!(half(&mut step_q8, 0), 10240);
+        assert_eq!(half(&mut step_q8, 16), 128);
+        assert_eq!(f32::from_bits(half(&mut step_q8, 20)), 0.0883);
         for f in 0..6usize {
             for l in 0..GDN_CORE_LANES_MAX {
                 let at = 24 + (f * GDN_CORE_LANES_MAX + l) * 8;
                 let want = if l < 3 { p(f * 16 + l) as u64 } else { 0 };
-                assert_eq!(word(&mut step, at), want, "field {f} lane {l}");
+                assert_eq!(word(&mut step_q8, at), want, "field {f} lane {l}");
             }
         }
         let ints = 24 + 6 * GDN_CORE_LANES_MAX * 8;
-        assert_eq!(half(&mut step, ints), 2);
-        assert_eq!(half(&mut step, ints + 4 * GDN_CORE_LANES_MAX + 4), 2);
+        assert_eq!(half(&mut step_q8, ints), 2);
+        assert_eq!(half(&mut step_q8, ints + 4 * GDN_CORE_LANES_MAX + 4), 2);
         assert_eq!(
-            step.len(),
+            step_q8.len(),
             (ints + 2 * 4 * GDN_CORE_LANES_MAX).next_multiple_of(16)
+        );
+
+        let mut step_f32 =
+            rows_step_kernargs([10240, 16, 48, 128, 128], 0.0883, &tables[..6], &rows, None);
+        assert_eq!(half(&mut step_f32, ints), 2);
+        assert_eq!(half(&mut step_f32, ints + 8), 8);
+        assert_eq!(
+            step_f32.len(),
+            (ints + 4 * GDN_CORE_LANES_MAX).next_multiple_of(16)
         );
     }
 
