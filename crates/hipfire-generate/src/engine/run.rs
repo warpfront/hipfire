@@ -57,10 +57,11 @@ pub struct Request {
     pub generated_only_penalties: bool,
 }
 
-/// Multimodal prompt inputs prepared by `engine::vision::run_vision` before
-/// encoding unencoded images inside [`run_multimodal`].
+/// Multimodal prompt inputs, rendered and expanded by the caller (the shared
+/// `engine::vision::run_vision`, or a family route with its own prompt
+/// renderer) before [`run_multimodal`] encodes the unencoded images.
 #[derive(Clone, Copy)]
-pub(super) struct MultimodalInput<'a> {
+pub struct MultimodalInput<'a> {
     pub expanded: &'a ExpandedPrompt,
     pub payloads: &'a [ImagePayload],
 }
@@ -242,7 +243,7 @@ pub fn run(
 /// Serve a multimodal `prompt` on the engine loop, encoding only images not
 /// covered by media-aware prefix reuse.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_multimodal(
+pub fn run_multimodal(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
     stdout: &mut Stdout,

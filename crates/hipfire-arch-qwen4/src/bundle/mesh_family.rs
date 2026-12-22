@@ -136,6 +136,13 @@ impl Qwen4Bundle {
         sampling: Option<crate::lane::LaneSampling>,
         request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
+        // Lane rows rotate at their KV position: an image turn's decode rows
+        // need `position + rope_delta`, so they stay on the resident state.
+        if self.image_context.is_some() {
+            return Err(LaneTransferError::Refused(
+                "park: an image turn stays on the resident state".into(),
+            ));
+        }
         let epoch = lane_epoch(tag);
         let seed = *generated.last().ok_or("park: no pending seed")?;
         let position = prompt.len() + generated.len() - 1;
@@ -524,6 +531,27 @@ impl MeshFamily for Qwen4Bundle {
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
         self.session_begin(device(gpus)?, prompt, reused, SessionRoute::Ar)
             .map_err(text)
+    }
+
+    /// An image prompt is a cold singleton turn ([`Qwen4Bundle::begin_image_prompt`]).
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<hipfire_runtime::vision::PrefillMedia>,
+    ) -> Result<()> {
+        let Some(media) = media else {
+            return self.begin_prompt(gpus, prompt, reused);
+        };
+        let gpu = device(gpus)?;
+        if reused != 0 {
+            media.free_gpu(gpu);
+            return Err(format!(
+                "a Qwen4 image prompt is cold, not {reused} rows reused"
+            ));
+        }
+        self.begin_image_prompt(gpu, prompt, media).map_err(text)
     }
 
     /// Apply the lane limit to ordinary prefill after the NPU and session cuts.

@@ -5475,6 +5475,8 @@ impl Qwen4Bundle {
         route: SessionRoute,
     ) -> Result<(), BundleError> {
         self.check_expert_cache_idle(gpu)?;
+        // A text turn never inherits the previous image turn's rows or positions.
+        self.clear_image_context(gpu)?;
         self.ep_refuse("session_begin outside a replicated call")?;
         self.ep_reserve_require_resident(gpu, "session_begin")?;
         self.begin_npu_trunk_request(gpu)?;
@@ -7435,6 +7437,13 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         }
     }
 
+    /// The shared engine vision seam, when a resident tower is loaded.
+    fn vision_encoder(&self) -> Option<&dyn hipfire_runtime::vision::VisionEncoder> {
+        self.vision
+            .is_some()
+            .then_some(self as &dyn hipfire_runtime::vision::VisionEncoder)
+    }
+
     fn session_plan_is_live(&self, prompt: &[u32], route: SessionRoute, reused: usize) -> bool {
         self.session
             .as_ref()
@@ -7505,6 +7514,13 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
     ) {
         if self.pp.is_some() {
             return self.pp_session_commit_live(gpus, consumed);
+        }
+        // An engine image turn ends here (its epochs drained): release its rows
+        // and positions before a lane epoch or the next prompt reads the forward.
+        if let [gpu] = &mut gpus.devices[..] {
+            if let Err(error) = self.clear_image_context(gpu) {
+                eprintln!("qwen4 image context release failed: {error}");
+            }
         }
         hipfire_runtime::arch_model::ArchModel::session_commit_live(self, consumed)
     }

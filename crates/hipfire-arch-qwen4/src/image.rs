@@ -11,12 +11,14 @@ use std::path::Path;
 
 pub use hipfire_arch_qwen35_vl::image::{extract_patches, smart_resize};
 
-fn admit_resized_grid(
+/// The `(height, width)` an image of the original size resizes to, refused
+/// when its patch grid exceeds the tower's reserved scratch.
+pub fn admit_resized_grid(
     height: usize,
     width: usize,
     patch_size: usize,
     spatial_merge_size: usize,
-) -> Result<(), String> {
+) -> Result<(usize, usize), String> {
     let (height, width) = hipfire_arch_qwen35_vl::image::resized_dimensions(
         height,
         width,
@@ -32,7 +34,7 @@ fn admit_resized_grid(
             crate::vision::MAX_IMAGE_PATCHES
         ));
     }
-    Ok(())
+    Ok((height, width))
 }
 
 /// Flash-Next uses identical validation for file and byte image inputs.

@@ -5,7 +5,9 @@
 
 //! Flash-Next single-image generation. Image turns are cold AR requests:
 //! their image identity is never confused with a text-only prefix cache key.
-//! The ordinary AR producer owns sampling, typed emission and cancellation.
+//! On the engine loop the turn runs through the shared vision seam
+//! (`engine::run::run_multimodal`); explicit `legacy` keeps the ordinary AR
+//! producer, which owns sampling, typed emission and cancellation there.
 //! Flash-Next tower admission is resident-only: `auto` and `on` use the same
 //! resident backend as `resident`; `on` requires a tower at load.
 
@@ -15,7 +17,12 @@ use hipfire_arch_qwen4::image;
 use hipfire_loader::LoadedModel;
 use rdna_compute::Gpu;
 
+use crate::ar::GenerationRoute;
+use crate::engine::run::{MultimodalInput, Outcome};
 use crate::vision::{GenerateVLParams, ImageSource};
+
+/// Template stand-in for the one framed image before placeholder expansion.
+const IMAGE_SLOT_SENTINEL: u32 = u32::MAX;
 
 /// Standard AR request controls, kept separate from the legacy VL contract
 /// so other architecture producers retain their existing API.
@@ -29,18 +36,9 @@ pub struct Qwen4VisionControls<'a> {
     pub reasoning_effort: Option<&'a str>,
 }
 
-/// Expand exactly one framed image placeholder. Refuse ambiguous markers
+/// Index of the one framed image placeholder. Refuse ambiguous markers
 /// instead of conditioning only part of a prompt on an image.
-fn expand_image_placeholder(
-    tokens: &[u32],
-    image_id: u32,
-    start_id: u32,
-    end_id: u32,
-    visual_tokens: usize,
-) -> Result<(Vec<u32>, usize), String> {
-    if visual_tokens == 0 {
-        return Err("qwen4 vision: image has no visual tokens".into());
-    }
+fn image_slot(tokens: &[u32], image_id: u32, start_id: u32, end_id: u32) -> Result<usize, String> {
     let mut markers = tokens.iter().enumerate().filter(|(_, id)| **id == image_id);
     let start = markers
         .next()
@@ -53,6 +51,21 @@ fn expand_image_placeholder(
     {
         return Err("qwen4 vision: expected one framed image placeholder".into());
     }
+    Ok(start)
+}
+
+/// Expand exactly one framed image placeholder.
+fn expand_image_placeholder(
+    tokens: &[u32],
+    image_id: u32,
+    start_id: u32,
+    end_id: u32,
+    visual_tokens: usize,
+) -> Result<(Vec<u32>, usize), String> {
+    if visual_tokens == 0 {
+        return Err("qwen4 vision: image has no visual tokens".into());
+    }
+    let start = image_slot(tokens, image_id, start_id, end_id)?;
     let capacity = tokens
         .len()
         .checked_add(visual_tokens - 1)
@@ -62,6 +75,146 @@ fn expand_image_placeholder(
     expanded.extend(std::iter::repeat_n(image_id, visual_tokens));
     expanded.extend_from_slice(&tokens[start + 1..]);
     Ok((expanded, start))
+}
+
+/// The rendered cold prompt with its one framed image (`start`, pad, `end`)
+/// replaced by [`IMAGE_SLOT_SENTINEL`], the template the shared placeholder
+/// expansion takes.
+fn image_template(tokens: &[u32]) -> Result<Vec<u32>, String> {
+    use hipfire_arch_qwen4::vision::{IMAGE_TOKEN_ID, VISION_END_TOKEN_ID, VISION_START_TOKEN_ID};
+    let slot = image_slot(
+        tokens,
+        IMAGE_TOKEN_ID,
+        VISION_START_TOKEN_ID,
+        VISION_END_TOKEN_ID,
+    )?;
+    let mut template = Vec::with_capacity(tokens.len() - 2);
+    template.extend_from_slice(&tokens[..slot - 1]);
+    template.push(IMAGE_SLOT_SENTINEL);
+    template.extend_from_slice(&tokens[slot + 2..]);
+    Ok(template)
+}
+
+/// Serve the image turn on the engine loop through the shared vision seam:
+/// the legacy cold render and framing, then the seam's encode, splice and
+/// three-axis positions. `Declined`: nothing was emitted.
+fn run_on_engine(
+    model: &mut LoadedModel,
+    gpu: &mut Gpu,
+    stdout: &mut std::io::Stdout,
+    params: &GenerateVLParams<'_>,
+    controls: &Qwen4VisionControls<'_>,
+) -> Outcome {
+    let id = params.id;
+    let (payloads, geometry, spec, eos) = {
+        let Some(state) = model.state.as_deref() else {
+            return Outcome::Declined("the model has no state".into());
+        };
+        let Some(encoder) = state.vision_encoder() else {
+            return Outcome::Declined("qwen4 vision tower is not loaded".into());
+        };
+        let Some(&eos) = state.eos_ids().first() else {
+            return Outcome::Declined("the model declares no end-of-turn token".into());
+        };
+        let payloads = match crate::engine::vision::decode_image_payloads(
+            &params.image_sources,
+            encoder.max_images(),
+        ) {
+            Ok(payloads) => payloads,
+            Err(error) => {
+                refuse(stdout, id, &error);
+                return Outcome::Served;
+            }
+        };
+        let geometry = match encoder.probe(&payloads[0]) {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                refuse(stdout, id, &error);
+                return Outcome::Served;
+            }
+        };
+        (payloads, geometry, encoder.spec(), eos)
+    };
+    let framed_prompt = format!(
+        "<|vision_start|><|image_pad|><|vision_end|>{}",
+        params.prompt
+    );
+    let (cold, started_in_think) = match crate::qwen::render_qwen4_prompt_cold(
+        model,
+        crate::qwen::Qwen4PromptRoute::Ar,
+        params.system_prompt,
+        &framed_prompt,
+        params.assistant_prefix,
+        None,
+        None,
+        controls.enable_thinking,
+        controls.reasoning_effort,
+    ) {
+        Ok(value) => value,
+        Err((error, _)) => {
+            refuse(stdout, id, &error);
+            return Outcome::Served;
+        }
+    };
+    let expanded = image_template(&cold).and_then(|template| {
+        hipfire_runtime::vision::expand_placeholders(
+            &template,
+            IMAGE_SLOT_SENTINEL,
+            &spec,
+            &[geometry],
+            &[payloads[0].fingerprint],
+            |_, _| Err("qwen4 vision uses framed image markers".into()),
+        )
+    });
+    let expanded = match expanded {
+        Ok(expanded) => expanded,
+        Err(error) => {
+            refuse(stdout, id, &error);
+            return Outcome::Served;
+        }
+    };
+    let protocol = crate::engine::chatml::ChatMl {
+        started_in_think,
+        tools: false, // No tool protocol on the image route.
+        stop: controls.stop,
+        min_tokens: 0, // Image requests currently require min_tokens == 0.
+        max_think_tokens: params.max_think_tokens,
+        eos: &[eos],
+        skip_eos_commit: false, // As the Qwen4 text AR route.
+    };
+    let request = crate::engine::run::Request {
+        sampler: hipfire_runtime::sampler::SamplerConfig {
+            temperature: params.temp,
+            top_p: params.top_p,
+            repeat_penalty: params.repeat_penalty,
+            repeat_window: params.repeat_window,
+            presence_penalty: controls.presence_penalty,
+            frequency_penalty: controls.frequency_penalty,
+            blocked_tokens: Vec::new(),
+            top_k: controls.top_k,
+            min_p: controls.min_p,
+        },
+        max_tokens: params.max_tokens,
+        seed: params.seed,
+        opened: false,
+        context_fit: false,
+        spec: None,
+        generated_only_penalties: false,
+    };
+    crate::engine::run::run_multimodal(
+        model,
+        gpu,
+        stdout,
+        id,
+        GenerationRoute::Qwen4Ar,
+        &expanded.tokens,
+        &protocol,
+        request,
+        MultimodalInput {
+            expanded: &expanded,
+            payloads: &payloads,
+        },
+    )
 }
 
 fn refuse(stdout: &mut std::io::Stdout, id: &str, message: &str) {
@@ -77,6 +230,18 @@ pub fn generate_qwen4_vl(
 ) {
     let id = params.id;
     hipfire_runtime::llama::reset_cpu_sampler_rng(params.seed);
+    // G12: the engine loop serves the image turn through the shared vision
+    // seam; a decline (nothing emitted) keeps the legacy AR producer below.
+    let route = GenerationRoute::Qwen4Ar;
+    if crate::engine::runs_on_engine(route) {
+        let _route_scope = crate::ar::GenerationRouteScope::enter(route, id);
+        match run_on_engine(model, gpu, stdout, params, controls) {
+            Outcome::Served => return,
+            Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     let Some(bundle) = model.qwen4() else {
         refuse(stdout, id, "qwen4 vision requires a Flash-Next model");
         return;
@@ -259,7 +424,13 @@ pub fn generate_qwen4_vl(
 
 #[cfg(test)]
 mod tests {
-    use super::expand_image_placeholder;
+    use super::{expand_image_placeholder, image_template, IMAGE_SLOT_SENTINEL};
+    use hipfire_arch_qwen4::vision::{
+        IMAGE_TOKEN_ID as PAD, VISION_END_TOKEN_ID as END, VISION_START_TOKEN_ID as START,
+    };
+    use hipfire_runtime::vision::{
+        expand_placeholders, ImageFingerprint, VisionGeometry, VisionPlaceholderSpec,
+    };
 
     #[test]
     fn expansion_preserves_framing_and_following_text() {
@@ -279,5 +450,40 @@ mod tests {
             assert!(expand_image_placeholder(tokens, 11, 10, 12, 2).is_err());
         }
         assert!(expand_image_placeholder(&[10, 11, 12], 11, 10, 12, 0).is_err());
+    }
+
+    #[test]
+    fn engine_template_expands_to_the_legacy_prompt() {
+        let cold = [7, START, PAD, END, 8, 9];
+        let template = image_template(&cold).unwrap();
+        assert_eq!(template, [7, IMAGE_SLOT_SENTINEL, 8, 9]);
+        let spec = VisionPlaceholderSpec::Framed {
+            start_token: Some(START),
+            pad_token: PAD,
+            end_token: Some(END),
+        };
+        let geometry = VisionGeometry {
+            n_visual_tokens: 4,
+            grid_h: 4,
+            grid_w: 4,
+            tiles: None,
+        };
+        let fingerprint = ImageFingerprint::from_bytes(b"image");
+        let expanded = expand_placeholders(
+            &template,
+            IMAGE_SLOT_SENTINEL,
+            &spec,
+            &[geometry],
+            &[fingerprint],
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let (legacy, start) = expand_image_placeholder(&cold, PAD, START, END, 4).unwrap();
+        assert_eq!(expanded.tokens, legacy);
+        assert_eq!(expanded.image_spans[0].start, start);
+        assert_eq!(expanded.media.slots()[0].slot_start, start);
+        // Unframed or repeated markers are refused, as on the legacy route.
+        assert!(image_template(&[7, PAD, END]).is_err());
+        assert!(image_template(&[START, PAD, END, START, PAD, END]).is_err());
     }
 }
