@@ -137,10 +137,23 @@ pub struct Plan {
 
 impl Plan {
     pub(super) fn reuse(model: &dyn ArchModel, drafter: &dyn Speculator, prompt: &[u32]) -> usize {
-        if model.spec_session_reuse() {
+        Self::reuse_media(model, drafter, prompt, None)
+    }
+
+    pub(super) fn reuse_media(
+        model: &dyn ArchModel,
+        drafter: &dyn Speculator,
+        prompt: &[u32],
+        media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    ) -> usize {
+        if model.spec_session_reuse() && !media.is_some_and(|m| !m.is_empty()) {
             crate::qwen::plan_spec_session(model, drafter, prompt).map_or(0, |(_, start)| start)
         } else {
-            model.session_plan(prompt, drafter.session_route().unwrap_or(SessionRoute::Mtp))
+            model.session_plan_media(
+                prompt,
+                drafter.session_route().unwrap_or(SessionRoute::Mtp),
+                media,
+            )
         }
     }
 

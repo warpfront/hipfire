@@ -1984,6 +1984,7 @@ dependencies = [
 name = "hipfire-runtime"
 version = "0.4.6"
 dependencies = [
+ "base64 0.22.1",
  "byteorder",
  "half",
  "hip-bridge",

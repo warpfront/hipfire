@@ -50,29 +50,25 @@ use crate::dots_ocr::{DotsOcrConfig, DotsOcrWeights};
 use hipfire_arch_qwen2::qwen2;
 use hipfire_arch_qwen2::qwen2::Qwen2State;
 use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::vision::{MediaIdentity, PrefillMedia};
 use rdna_compute::Gpu;
 
 // ─── DotsOcrBundle ───────────────────────────────────────────────────────────
 
 /// Bundled dots.ocr text-decoder state for the spec-decode seam.
 ///
-/// Holds the three fields the daemon stores for arch_id=8:
-/// `DotsOcrConfig`, `DotsOcrWeights`, and `Qwen2State`. The vision
-/// tower (`DotsVisionWeights`) is NOT included — it is one-shot per
-/// image and is freed after prefill; by the time the spec-decode loop
-/// runs, only the text-decoder state is live.
+/// Holds `DotsOcrConfig`, `DotsOcrWeights`, `Qwen2State`, `Qwen2EngineState`,
+/// and any staged [`PrefillMedia`] awaiting the next engine prefill.
 pub struct DotsOcrBundle {
     pub config: DotsOcrConfig,
     pub weights: DotsOcrWeights,
     pub state: Qwen2State,
     pub(crate) engine: hipfire_arch_qwen2::engine::Qwen2EngineState,
-    /// Pending spliced `[prompt_len × dim]` F32 embeddings for the next image
-    /// prefill on the engine loop; cleared after prefill or on reset.
-    pub(crate) pending_embeds: Option<Vec<f32>>,
-    /// Hash of the preprocessed image for the pending request (`None` for text
-    /// turns), paired with `engine.live_image_hash` so different images never
-    /// collide on `<|imgpad|>` KV prefix reuse.
-    pub(crate) pending_image_hash: Option<u64>,
+    /// Staged multimodal prefill payload (`EmbedSplicePlan`, optional device
+    /// `visual_embeds`, and `MediaIdentity`), delivered through
+    /// `MeshFamily::begin_multimodal_prompt` and released at prompt completion
+    /// or reset.
+    pub(crate) pending_media: Option<PrefillMedia>,
 }
 
 // ─── DotsOcrSpecScratch ───────────────────────────────────────────────────────
@@ -126,41 +122,36 @@ impl SpecTarget for DotsOcrBundle {
             self.engine.reset_live();
         }
         self.state.next_pos = start_pos;
-        let pending_hash = self.pending_image_hash.take();
-        if let Some(all_embeds) = self.pending_embeds.take() {
-            self.engine.live_image_hash = pending_hash;
-            let dim = self.config.text.hidden_size;
-            let start = start_pos * dim;
-            let end = (start_pos + tokens.len()) * dim;
+        if let Some(pm) = self.pending_media.take() {
+            self.engine.live_media = pm.identity.clone();
             if !tokens.is_empty() {
-                if end > all_embeds.len() {
-                    self.state.reset();
-                    self.engine.reset_live();
-                    return Err(format!(
-                        "dots-ocr spec_advance: pending embeds too short ({} < {end})",
-                        all_embeds.len()
-                    ));
-                }
                 if abort() {
+                    pm.free_gpu(gpu);
                     self.state.reset();
                     self.engine.reset_live();
                     return Ok(SpecAdvance::Aborted);
                 }
-                if let Err(e) = qwen2::forward_prefill_batch_embeds(
+                let splice = pm.visual_embeds.as_ref().map(|e| (&pm.plan, e));
+                let res = qwen2::forward_prefill_batch_tokens(
                     gpu,
                     &self.weights.text,
                     &self.config.text,
                     &mut self.state,
-                    &all_embeds[start..end],
-                ) {
+                    tokens,
+                    splice,
+                );
+                pm.free_gpu(gpu);
+                if let Err(e) = res {
                     self.state.reset();
                     self.engine.reset_live();
                     return Err(format!("{e:?}"));
                 }
+            } else {
+                pm.free_gpu(gpu);
             }
         } else {
             if reset {
-                self.engine.live_image_hash = None;
+                self.engine.live_media = MediaIdentity::empty();
             }
             for &tok in tokens {
                 if abort() {

@@ -37,6 +37,7 @@ pub mod sp_plan;
 pub mod tables;
 pub mod traits;
 pub mod types;
+pub mod vision;
 
 #[cfg(test)]
 mod tests;

@@ -68,6 +68,7 @@ libjpeg-turbo-rs.workspace = true
 memmap2.workspace = true
 safetensors.workspace = true
 half.workspace = true
+base64.workspace = true
 byteorder = "1"
 serde = { workspace = true, features = ["derive"] }
 # preserve_order: keep JSON object key insertion-order (IndexMap) instead of the

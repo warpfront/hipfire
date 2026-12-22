@@ -102,86 +102,17 @@ pub const TEMPORAL_PATCH_SIZE: usize = 1;
 /// rejects pathological scan-failure inputs that would otherwise
 /// produce a single-row visual token sequence.
 pub fn smart_resize(orig_h: usize, orig_w: usize) -> Result<(usize, usize), String> {
-    if orig_h == 0 || orig_w == 0 {
-        return Err(format!(
-            "dots-ocr: zero-dimension input image ({orig_h}×{orig_w})"
-        ));
-    }
-    let max_dim = orig_h.max(orig_w) as f64;
-    let min_dim = orig_h.min(orig_w) as f64;
-    let ratio = max_dim / min_dim;
-    if ratio > MAX_RATIO {
-        return Err(format!(
-            "dots-ocr: aspect ratio {ratio:.1} exceeds {MAX_RATIO} \
-             (input {orig_h}×{orig_w}) — refusing to preprocess"
-        ));
-    }
-
-    smart_resize_inner(orig_h, orig_w, IMAGE_FACTOR, MIN_PIXELS, MAX_PIXELS)
-}
-
-/// Inner helper, parameterised for unit-testability. Returns the
-/// resized dims clamped to `[min_pixels, max_pixels]` and rounded to
-/// `factor`-multiples. Does NOT enforce the AR guard.
-fn smart_resize_inner(
-    orig_h: usize,
-    orig_w: usize,
-    factor: usize,
-    min_pixels: usize,
-    max_pixels: usize,
-) -> Result<(usize, usize), String> {
-    let factor_f = factor as f64;
-    let h = orig_h as f64;
-    let w = orig_w as f64;
-
-    let h_round = ((h / factor_f).round() as usize) * factor;
-    let w_round = ((w / factor_f).round() as usize) * factor;
-
-    // Use u64 for pixel-count comparisons to avoid usize overflow on
-    // 32-bit targets. (Defense-in-depth; callers gate dimensions.)
-    let hround_wround = (h_round as u64) * (w_round as u64);
-
-    let (h_out, w_out) = if hround_wround > max_pixels as u64 {
-        // Down-scale: shrink by sqrt(h*w / max_pixels), then floor to factor.
-        let hw = h * w;
-        let beta = (hw / max_pixels as f64).sqrt();
-        let h_scaled = factor.max(((h / beta / factor_f).floor() as usize) * factor);
-        let w_scaled = factor.max(((w / beta / factor_f).floor() as usize) * factor);
-        (h_scaled, w_scaled)
-    } else if hround_wround < min_pixels as u64 {
-        // Up-scale: grow by sqrt(min_pixels / (h*w)), then ceil to factor.
-        let hw = h * w;
-        let beta = (min_pixels as f64 / hw).sqrt();
-        let h_scaled = factor.max(((h * beta / factor_f).ceil() as usize) * factor);
-        let w_scaled = factor.max(((w * beta / factor_f).ceil() as usize) * factor);
-        // Edge case from `dots_ocr/utils/image_utils.py:56-61`: the
-        // upscale ceil-rounding can overshoot `max_pixels` on a very
-        // skinny input (e.g. 1×100 input → upscale to cross min_pixels
-        // → ceil pushes both dims to factor-multiples → product > max).
-        // The Python source re-clamps with the downscale formula. For
-        // dots.ocr's MIN=3136 / MAX=11_289_600 the ratio (~3600×) makes
-        // this branch effectively unreachable, but we mirror the source
-        // exactly to keep the byte-identity claim with HF.
-        let hs_ws = (h_scaled as u64) * (w_scaled as u64);
-        if hs_ws > max_pixels as u64 {
-            let beta = (hs_ws as f64 / max_pixels as f64).sqrt();
-            let h_re = factor.max(((h_scaled as f64 / beta / factor_f).floor() as usize) * factor);
-            let w_re = factor.max(((w_scaled as f64 / beta / factor_f).floor() as usize) * factor);
-            (h_re, w_re)
-        } else {
-            (h_scaled, w_scaled)
-        }
-    } else {
-        (h_round, w_round)
-    };
-
-    if h_out == 0 || w_out == 0 {
-        return Err(format!(
-            "dots-ocr: smart_resize produced zero dimension \
-             ({h_out}×{w_out}) from input {orig_h}×{orig_w}"
-        ));
-    }
-    Ok((h_out, w_out))
+    hipfire_runtime::vision::smart_resize(
+        orig_h,
+        orig_w,
+        &hipfire_runtime::vision::SmartResizeParams {
+            factor: IMAGE_FACTOR,
+            min_pixels: MIN_PIXELS,
+            max_pixels: MAX_PIXELS,
+            max_aspect_ratio: Some(MAX_RATIO),
+        },
+    )
+    .map_err(|e| format!("dots-ocr: {e}"))
 }
 
 // ─── CLIP normalisation ──────────────────────────────────────────────
@@ -194,27 +125,7 @@ fn smart_resize_inner(
 ///
 /// Formula: `out = (in / 255 - mean[c]) / std[c]` per channel `c`.
 pub fn clip_normalise(rgb: &[u8], h: usize, w: usize) -> Vec<f32> {
-    assert_eq!(
-        rgb.len(),
-        h * w * 3,
-        "clip_normalise: expected H*W*3={} bytes, got {}",
-        h * w * 3,
-        rgb.len()
-    );
-    let plane = h * w;
-    let mut out = vec![0.0f32; 3 * plane];
-    let inv_255 = 1.0f32 / 255.0;
-    for y in 0..h {
-        for x in 0..w {
-            let src = (y * w + x) * 3;
-            let dst = y * w + x;
-            for c in 0..3 {
-                let v = rgb[src + c] as f32 * inv_255;
-                out[c * plane + dst] = (v - CLIP_MEAN[c]) / CLIP_STD[c];
-            }
-        }
-    }
-    out
+    hipfire_runtime::vision::normalize_chw(rgb, h, w, CLIP_MEAN, CLIP_STD)
 }
 
 // ─── Patch extraction (silent-failure trap) ──────────────────────────
@@ -273,76 +184,14 @@ pub fn clip_normalise(rgb: &[u8], h: usize, w: usize) -> Vec<f32> {
 /// `TEMPORAL_PATCH_SIZE = 1` so the duplication path is dead code;
 /// kept explicit so a future TPS>1 fork compiles unchanged.
 pub fn extract_patches(chw: &[f32], h: usize, w: usize) -> Vec<f32> {
-    assert_eq!(
-        chw.len(),
-        3 * h * w,
-        "extract_patches: expected 3*{h}*{w}={} elements, got {}",
-        3 * h * w,
-        chw.len()
-    );
-    assert_eq!(
-        h % PATCH_SIZE,
-        0,
-        "h={h} must be a multiple of PATCH_SIZE={PATCH_SIZE}"
-    );
-    assert_eq!(
-        w % PATCH_SIZE,
-        0,
-        "w={w} must be a multiple of PATCH_SIZE={PATCH_SIZE}"
-    );
-    let grid_h = h / PATCH_SIZE;
-    let grid_w = w / PATCH_SIZE;
-    assert_eq!(
-        grid_h % SPATIAL_MERGE_SIZE,
-        0,
-        "grid_h={grid_h} (from h={h}/PATCH_SIZE={PATCH_SIZE}) must be a multiple of SPATIAL_MERGE_SIZE={SPATIAL_MERGE_SIZE}"
-    );
-    assert_eq!(
-        grid_w % SPATIAL_MERGE_SIZE,
-        0,
-        "grid_w={grid_w} (from w={w}/PATCH_SIZE={PATCH_SIZE}) must be a multiple of SPATIAL_MERGE_SIZE={SPATIAL_MERGE_SIZE}"
-    );
-
-    let outer_h = grid_h / SPATIAL_MERGE_SIZE;
-    let outer_w = grid_w / SPATIAL_MERGE_SIZE;
-    let n_patches = grid_h * grid_w;
-    let patch_elems = 3 * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE;
-    let mut out = vec![0.0f32; n_patches * patch_elems];
-
-    let mut patch_idx = 0;
-    for oy in 0..outer_h {
-        for ox in 0..outer_w {
-            for sy in 0..SPATIAL_MERGE_SIZE {
-                for sx in 0..SPATIAL_MERGE_SIZE {
-                    let py = oy * SPATIAL_MERGE_SIZE + sy;
-                    let px = ox * SPATIAL_MERGE_SIZE + sx;
-                    let base = patch_idx * patch_elems;
-                    let mut k = 0;
-                    for c in 0..3 {
-                        // temporal_patch_size = 1; the loop kept explicit
-                        // so the index nesting matches HF's transpose
-                        // exactly. If dots.ocr ever ships a TPS>1
-                        // checkpoint, this loop is correct as-is
-                        // (HF duplicates the single frame across the
-                        // temporal axis upstream of this transpose).
-                        for _t in 0..TEMPORAL_PATCH_SIZE {
-                            for dy in 0..PATCH_SIZE {
-                                for dx in 0..PATCH_SIZE {
-                                    let y = py * PATCH_SIZE + dy;
-                                    let x = px * PATCH_SIZE + dx;
-                                    let src = c * h * w + y * w + x;
-                                    out[base + k] = chw[src];
-                                    k += 1;
-                                }
-                            }
-                        }
-                    }
-                    patch_idx += 1;
-                }
-            }
-        }
-    }
-    out
+    hipfire_runtime::vision::extract_spatial_merge_patches(
+        chw,
+        h,
+        w,
+        PATCH_SIZE,
+        SPATIAL_MERGE_SIZE,
+        TEMPORAL_PATCH_SIZE,
+    )
 }
 
 // ─── Top-level preprocessing pipeline ────────────────────────────────
@@ -409,16 +258,7 @@ pub fn preprocess_dynamic_image(img: &image::DynamicImage) -> Result<Preprocesse
 
     let (resized_h, resized_w) = smart_resize(orig_h, orig_w)?;
 
-    // RGBA → RGB compositing onto white background (matches HF's
-    // PIL `convert("RGB")` on an RGBA source, with alpha-blended over
-    // white). For non-RGBA inputs, `to_rgb8` is a straight conversion.
-    let rgb_image: image::RgbImage = match img {
-        image::DynamicImage::ImageRgba8(rgba) => composite_rgba_on_white(rgba),
-        image::DynamicImage::ImageLumaA8(la) => {
-            composite_rgba_on_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8())
-        }
-        other => other.to_rgb8(),
-    };
+    let rgb_image: image::RgbImage = hipfire_runtime::vision::dynamic_to_rgb_on_white(img);
 
     let resized = image::imageops::resize(
         &rgb_image,
@@ -446,22 +286,8 @@ pub fn preprocess_dynamic_image(img: &image::DynamicImage) -> Result<Preprocesse
     })
 }
 
-/// Composite an RGBA image onto a white background, producing RGB.
-/// `out_rgb = src_rgb * (alpha/255) + 255 * (1 - alpha/255)`.
-fn composite_rgba_on_white(rgba: &image::RgbaImage) -> image::RgbImage {
-    let mut out = image::RgbImage::new(rgba.width(), rgba.height());
-    for (x, y, pix) in rgba.enumerate_pixels() {
-        let a = pix[3] as u32;
-        let inv_a = 255 - a;
-        let blend = |c: u8| ((c as u32 * a + 255 * inv_a) / 255) as u8;
-        out.put_pixel(
-            x,
-            y,
-            image::Rgb([blend(pix[0]), blend(pix[1]), blend(pix[2])]),
-        );
-    }
-    out
-}
+#[cfg(test)]
+use hipfire_runtime::vision::composite_rgba_on_white;
 
 // ─── Tests ────────────────────────────────────────────────────────────
 
@@ -672,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "must be a multiple of PATCH_SIZE")]
+    #[should_panic(expected = "not divisible by patch_size")]
     fn extract_patches_panics_on_non_patch_aligned_h() {
         // 30 is not a multiple of PATCH_SIZE=14 — should panic at the
         // assert rather than silently truncate.
@@ -681,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "must be a multiple of SPATIAL_MERGE_SIZE")]
+    #[should_panic(expected = "not divisible by spatial_merge_size")]
     fn extract_patches_panics_when_grid_not_sm_aligned() {
         // 14×14 → grid_h=1, grid_w=1 → not divisible by sm=2.
         let chw = vec![0.0f32; 3 * 14 * 14];

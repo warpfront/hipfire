@@ -67,8 +67,9 @@ impl ArchModel for Qwen2Bundle {
     }
 
     fn session_commit_live(&mut self, consumed: &[u32]) {
+        let empty = hipfire_runtime::vision::MediaIdentity::empty();
         self.engine
-            .commit_live_prefix(consumed, None, &mut self.state.next_pos);
+            .commit_live_prefix(consumed, &empty, &mut self.state.next_pos);
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {

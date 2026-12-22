@@ -10,6 +10,7 @@
 use super::chatml::{Host, ProtocolEmit, WireProtocol};
 use super::mesh::MeshForwards;
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
+use super::vision::{prepare_prefill_media, MediaPrep};
 use super::{admit_budget, drive, DoneMetrics, Exit, Finish, RequestRun};
 use crate::ar::{
     emit_active_route_done_value, emit_engine_cancel, emit_generation_start, GenerationRoute,
@@ -22,6 +23,7 @@ use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::mesh_family::MeshRunner;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
+use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload};
 use std::io::Stdout;
 use std::time::Instant;
 
@@ -54,6 +56,14 @@ pub struct Request {
     pub generated_only_penalties: bool,
 }
 
+/// Multimodal prompt inputs prepared by `engine::vision::run_vision` before
+/// encoding unencoded images inside [`run_multimodal`].
+#[derive(Clone, Copy)]
+pub(super) struct MultimodalInput<'a> {
+    pub expanded: &'a ExpandedPrompt,
+    pub payloads: &'a [ImagePayload],
+}
+
 /// Serve `prompt` on the engine loop.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -65,6 +75,48 @@ pub fn run(
     prompt: &[u32],
     protocol: &dyn WireProtocol,
     request: Request,
+) -> Outcome {
+    run_inner(m, gpu, stdout, id, route, prompt, protocol, request, None)
+}
+
+/// Serve a multimodal `prompt` on the engine loop, encoding only images not
+/// covered by media-aware prefix reuse.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_multimodal(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut Stdout,
+    id: &str,
+    route: GenerationRoute,
+    prompt: &[u32],
+    protocol: &dyn WireProtocol,
+    request: Request,
+    multimodal: MultimodalInput<'_>,
+) -> Outcome {
+    run_inner(
+        m,
+        gpu,
+        stdout,
+        id,
+        route,
+        prompt,
+        protocol,
+        request,
+        Some(multimodal),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut Stdout,
+    id: &str,
+    route: GenerationRoute,
+    prompt: &[u32],
+    protocol: &dyn WireProtocol,
+    request: Request,
+    multimodal: Option<MultimodalInput<'_>>,
 ) -> Outcome {
     let Some(n_layers) = m
         .state
@@ -81,6 +133,7 @@ pub fn run(
         prompt,
         protocol,
         request,
+        multimodal,
     };
     if let Some(mut gpus) = m.pp_gpus.take() {
         let outcome = with_runner(m, &gpus.mesh.clone(), |m, runner| {
@@ -193,6 +246,7 @@ struct Job<'a> {
     prompt: &'a [u32],
     protocol: &'a dyn WireProtocol,
     request: Request,
+    multimodal: Option<MultimodalInput<'a>>,
 }
 
 impl Job<'_> {
@@ -210,6 +264,7 @@ impl Job<'_> {
             prompt,
             protocol,
             request,
+            multimodal,
         } = self;
         let LoadedModel {
             state,
@@ -251,13 +306,93 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
-        let reused = match super::serve::plan_reuse(state, &mut runner.records, gpus, prompt, None)
-        {
-            Ok(reused) => reused,
-            Err(error) => return unattested_record(stdout, id, runner, gpus, error),
-        };
-        state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let t0 = Instant::now();
+        let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
+        // Validate and encode unencoded images BEFORE mutating session or
+        // parked lane state (`plan_reuse_media`), so corrupt images return a
+        // `"validation"` error and preserve the live conversation.
+        let reused_est =
+            super::serve::peek_reuse_media(&*state, &runner.records, prompt, media_id, None);
+        let mut pre_media_err: Option<String> = None;
+        let mut prefill_media = match multimodal {
+            Some(mm) => match prepare_prefill_media(
+                &*state,
+                &mut gpus.devices[0],
+                mm.expanded,
+                mm.payloads,
+                reused_est,
+                id,
+            ) {
+                MediaPrep::Ready(pm) => Some(pm),
+                MediaPrep::Validation(err) => {
+                    emit_active_attempt_error(stdout, Some(id), &err, "validation", false, false);
+                    return Outcome::Served;
+                }
+                MediaPrep::Aborted => {
+                    emit_engine_cancel(route, stdout, id, 0);
+                    return Outcome::Served;
+                }
+                MediaPrep::DeviceError(err) => {
+                    pre_media_err = Some(err);
+                    None
+                }
+            },
+            None => None,
+        };
+        let reused = if pre_media_err.is_none() {
+            match super::serve::plan_reuse_media(
+                state,
+                &mut runner.records,
+                gpus,
+                prompt,
+                media_id,
+                None,
+            ) {
+                Ok(reused) => reused,
+                Err(error) => {
+                    if let Some(pm) = prefill_media.take() {
+                        pm.free_gpu(&mut gpus.devices[0]);
+                    }
+                    return unattested_record(stdout, id, runner, gpus, error);
+                }
+            }
+        } else {
+            0
+        };
+        if pre_media_err.is_none() && reused != reused_est {
+            if let Some(pm) = prefill_media.take() {
+                pm.free_gpu(&mut gpus.devices[0]);
+            }
+            if let Some(mm) = multimodal {
+                match prepare_prefill_media(
+                    &*state,
+                    &mut gpus.devices[0],
+                    mm.expanded,
+                    mm.payloads,
+                    reused,
+                    id,
+                ) {
+                    MediaPrep::Ready(pm) => prefill_media = Some(pm),
+                    MediaPrep::Validation(err) => {
+                        emit_active_attempt_error(
+                            stdout,
+                            Some(id),
+                            &err,
+                            "validation",
+                            false,
+                            false,
+                        );
+                        return Outcome::Served;
+                    }
+                    MediaPrep::Aborted => {
+                        emit_engine_cancel(route, stdout, id, 0);
+                        return Outcome::Served;
+                    }
+                    MediaPrep::DeviceError(err) => pre_media_err = Some(err),
+                }
+            }
+        }
+        state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let mut emitter = protocol.open(Host {
             id,
             out: stdout,
@@ -271,9 +406,6 @@ impl Job<'_> {
         if !request.opened {
             emit_generation_start(route, emitter.out(), id, protocol.started_in_think());
         }
-        let family = state
-            .mesh_family()
-            .expect("the family admitted this request above");
         let mut rollback = |emitter: &mut dyn ProtocolEmit,
                             state: &mut dyn hipfire_runtime::arch_model::ArchModel,
                             runner: &mut MeshRunner,
@@ -323,9 +455,19 @@ impl Job<'_> {
                 ),
             }
         };
+        if let Some(err) = pre_media_err {
+            rollback(&mut *emitter, &mut *state, runner, gpus, Some(err), 0);
+            return Outcome::Served;
+        }
+        let family = state
+            .mesh_family()
+            .expect("the family admitted this request above");
         let mesh_request = match runner.begin(&*family, gpus) {
             Ok(mesh_request) => mesh_request,
             Err(error) => {
+                if let Some(pm) = prefill_media {
+                    pm.free_gpu(&mut gpus.devices[0]);
+                }
                 rollback(&mut *emitter, &mut *state, runner, gpus, Some(error), 0);
                 return Outcome::Served;
             }
@@ -333,22 +475,23 @@ impl Job<'_> {
         let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
             .with_route(route, request.seed)
             .with_generated_only_penalties(request.generated_only_penalties);
-        let (exit, prompt_done) = match family.begin_prompt(gpus, prompt, reused) {
-            Err(error) => (Exit::Failed(error), None),
-            Ok(()) => {
-                let mut forwards = MeshForwards {
-                    runner,
-                    request: &mesh_request,
-                    family: &mut *family,
-                    gpus: &mut *gpus,
-                    prompt,
-                    budget,
-                    prompt_done: None,
-                };
-                let exit = drive(&mut run, &mut forwards, &mut *emitter);
-                (exit, forwards.prompt_done)
-            }
-        };
+        let (exit, prompt_done) =
+            match family.begin_multimodal_prompt(gpus, prompt, reused, prefill_media) {
+                Err(error) => (Exit::Failed(error), None),
+                Ok(()) => {
+                    let mut forwards = MeshForwards {
+                        runner,
+                        request: &mesh_request,
+                        family: &mut *family,
+                        gpus: &mut *gpus,
+                        prompt,
+                        budget,
+                        prompt_done: None,
+                    };
+                    let exit = drive(&mut run, &mut forwards, &mut *emitter);
+                    (exit, forwards.prompt_done)
+                }
+            };
         // A finished or aborted request is acknowledged only once its last
         // epochs drained (greedy decode and the prompt leave them in flight);
         // a failed drain is a device failure, not a client cancel.
@@ -445,6 +588,7 @@ impl Job<'_> {
             prompt,
             protocol,
             request,
+            multimodal,
         } = self;
         let spec = request.spec.expect("a speculative route");
         let LoadedModel {
@@ -514,22 +658,108 @@ impl Job<'_> {
                 prompt.len()
             ));
         }
+        let t0 = Instant::now();
         let temperature = request.sampler.temperature;
-        let reused = match super::serve::plan_reuse(
-            &mut *model,
-            &mut runner.records,
-            gpus,
+        let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
+        // Validate and encode unencoded images BEFORE mutating session or
+        // parked lane state (`plan_reuse_media`), so corrupt images return a
+        // `"validation"` error without resetting the live conversation.
+        let reused_est = super::serve::peek_reuse_media(
+            &*model,
+            &runner.records,
             prompt,
-            Some(&mut **drafter),
-        ) {
-            Ok(reused) => reused,
-            Err(error) => return unattested_record(stdout, id, runner, gpus, error),
+            media_id,
+            Some(&**drafter),
+        );
+        let mut pre_media_err: Option<String> = None;
+        let mut prefill_media = match multimodal {
+            Some(mm) => match prepare_prefill_media(
+                &*model,
+                &mut gpus.devices[0],
+                mm.expanded,
+                mm.payloads,
+                reused_est,
+                id,
+            ) {
+                MediaPrep::Ready(pm) => Some(pm),
+                MediaPrep::Validation(err) => {
+                    emit_active_attempt_error(stdout, Some(id), &err, "validation", false, false);
+                    return Outcome::Served;
+                }
+                MediaPrep::Aborted => {
+                    emit_engine_cancel(route, stdout, id, 0);
+                    return Outcome::Served;
+                }
+                MediaPrep::DeviceError(err) => {
+                    pre_media_err = Some(err);
+                    None
+                }
+            },
+            None => None,
+        };
+        let reused = if pre_media_err.is_none() {
+            match super::serve::plan_reuse_media(
+                &mut *model,
+                &mut runner.records,
+                gpus,
+                prompt,
+                media_id,
+                Some(&mut **drafter),
+            ) {
+                Ok(reused) => reused,
+                Err(error) => {
+                    if let Some(pm) = prefill_media.take() {
+                        pm.free_gpu(&mut gpus.devices[0]);
+                    }
+                    return unattested_record(stdout, id, runner, gpus, error);
+                }
+            }
+        } else {
+            0
         };
         let plan = match Plan::new(&mut **drafter, reused, &spec.config, temperature) {
             Ok(plan) => plan,
-            Err(reason) => return Outcome::Declined(reason),
+            Err(reason) => {
+                if let Some(pm) = prefill_media.take() {
+                    pm.free_gpu(&mut gpus.devices[0]);
+                }
+                return Outcome::Declined(reason);
+            }
         };
-        let t0 = Instant::now();
+        let reused = plan.reused;
+        if pre_media_err.is_none() && reused != reused_est {
+            if let Some(pm) = prefill_media.take() {
+                pm.free_gpu(&mut gpus.devices[0]);
+            }
+            if let Some(mm) = multimodal {
+                match prepare_prefill_media(
+                    &*model,
+                    &mut gpus.devices[0],
+                    mm.expanded,
+                    mm.payloads,
+                    reused,
+                    id,
+                ) {
+                    MediaPrep::Ready(pm) => prefill_media = Some(pm),
+                    MediaPrep::Validation(err) => {
+                        emit_active_attempt_error(
+                            stdout,
+                            Some(id),
+                            &err,
+                            "validation",
+                            false,
+                            false,
+                        );
+                        return Outcome::Served;
+                    }
+                    MediaPrep::Aborted => {
+                        emit_engine_cancel(route, stdout, id, 0);
+                        return Outcome::Served;
+                    }
+                    MediaPrep::DeviceError(err) => pre_media_err = Some(err),
+                }
+            }
+        }
         let mut emitter = protocol.open(Host {
             id,
             out: stdout,
@@ -544,27 +774,46 @@ impl Job<'_> {
             emit_generation_start(route, emitter.out(), id, protocol.started_in_think());
         }
         let drafter = speculator.take().expect("checked above");
-        let reused = plan.reused;
         let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
             .with_generated_only_penalties(request.generated_only_penalties)
             .with_drafting(plan.drafting(drafter));
         let mut prompt_done = None;
-        let target = model.spec_target().expect("admitted above");
-        let exit = drive(
-            &mut run,
-            &mut DraftForwards {
-                gpu: &mut gpus.devices[0],
-                target,
-                id,
-                prompt,
-                route: plan.route,
-                budget,
-                temperature,
-                prompt_done: &mut prompt_done,
-                batch_admission: None,
-            },
-            &mut *emitter,
-        );
+        let prefill_setup = if let Some(err) = pre_media_err {
+            Err(err)
+        } else if let Some(pm) = prefill_media {
+            match model.mesh_family() {
+                Some(family) => family.begin_multimodal_prompt(gpus, prompt, reused, Some(pm)),
+                None => {
+                    pm.free_gpu(&mut gpus.devices[0]);
+                    Err("the model declares no engine family".into())
+                }
+            }
+            .map(|()| None)
+        } else {
+            Ok(None)
+        };
+        let exit = match prefill_setup {
+            Ok(Some(early_exit)) => early_exit,
+            Err(err) => Exit::Failed(err),
+            Ok(None) => {
+                let target = model.spec_target().expect("admitted above");
+                drive(
+                    &mut run,
+                    &mut DraftForwards {
+                        gpu: &mut gpus.devices[0],
+                        target,
+                        id,
+                        prompt,
+                        route: plan.route,
+                        budget,
+                        temperature,
+                        prompt_done: &mut prompt_done,
+                        batch_admission: None,
+                    },
+                    &mut *emitter,
+                )
+            }
+        };
         let outcome = SpecEnd {
             route,
             id,

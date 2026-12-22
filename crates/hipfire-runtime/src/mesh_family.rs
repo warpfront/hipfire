@@ -166,8 +166,12 @@ pub struct LaneRows<'a> {
     pub recipe: EpochRecipe,
     pub slots: &'a LaneSlots,
     pub capture: LaneCapture<'a>,
-    /// The position of each row in its lane.
+    /// The KV position of each row in its lane.
     pub positions: &'a [usize],
+    /// Optional per-row RoPE positions (`kv_pos + rope_delta`) for 3D M-RoPE
+    /// lanes during concurrent decode. When `None`, RoPE uses `positions` with
+    /// zero overhead for 1D families.
+    pub rope_positions: Option<&'a [usize]>,
     /// `None`: row `r` is lane `r` in a tile padded to the highest lane in
     /// `active_mask` (arena lanes, [`crate::lane_store::LaneBackingPolicy::ArenaCopy`]).
     /// `Some`: the lane of each row.
@@ -175,6 +179,22 @@ pub struct LaneRows<'a> {
     /// The live rows of a padded tile: the other rows run the GEMMs on a
     /// placeholder token but neither write nor attend. All rows otherwise.
     pub active_mask: u64,
+}
+
+impl<'a> LaneRows<'a> {
+    /// Effective RoPE position slice for the epoch: `rope_positions` when set,
+    /// otherwise `positions`.
+    #[inline]
+    pub fn effective_rope_positions(&self) -> &'a [usize] {
+        self.rope_positions.unwrap_or(self.positions)
+    }
+
+    /// Effective RoPE position for row `row`.
+    #[inline]
+    pub fn rope_position(&self, row: usize) -> usize {
+        self.rope_positions
+            .map_or(self.positions[row], |rp| rp[row])
+    }
 }
 
 /// What a model family supplies to the engine loop.
@@ -199,6 +219,29 @@ pub trait MeshFamily {
     /// Begin `prompt` with `reused` rows restored (session snapshot or live
     /// continuation) or, at 0, a reset state.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()>;
+    /// Begin a multimodal prompt carrying device-resident visual embeddings,
+    /// splice geometry, and content-addressed media identity.
+    ///
+    /// The default implementation delegates `None` to [`Self::begin_prompt`]
+    /// and rejects `Some(media)` after releasing its GPU buffers, so text-only
+    /// families need no edits.
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<crate::vision::PrefillMedia>,
+    ) -> Result<()> {
+        match media {
+            None => self.begin_prompt(gpus, prompt, reused),
+            Some(media) => {
+                if let Some(gpu) = gpus.devices.first_mut() {
+                    media.free_gpu(gpu);
+                }
+                Err("this model family does not accept multimodal prefill media".into())
+            }
+        }
+    }
     /// Begin a resident prompt while another request is queued or in a decode lane.
     fn begin_concurrent_prompt(
         &mut self,
@@ -478,6 +521,9 @@ pub struct LaneRecord {
     /// `required` stops before the generation header (MiniMax). 0 for a
     /// prefix record (a cancel), which a retry of its turn continues.
     pub prompt_len: usize,
+    /// Content-addressed media identity of the parked conversation (empty for
+    /// text-only turns), checked before reusing the lane record.
+    pub media: crate::vision::MediaIdentity,
 }
 
 /// What a decode epoch leaves for choosing the next token.
@@ -1046,5 +1092,45 @@ mod dense_kv_graph_tests {
         assert_eq!(graph(false, false).unwrap().ops().len(), 1 + 3 * 2);
         assert_eq!(graph(true, false).unwrap().ops().len(), 1 + 3 * 2 + 1);
         assert_eq!(graph(true, true).unwrap().ops().len(), 1 + 3 * 2 + 2);
+    }
+
+    #[test]
+    fn lane_rows_rope_positions_defaults_to_kv_positions_and_overrides_when_set() {
+        use super::{EpochRecipe, LaneCapture, LaneRows, LaneSlots};
+        use rdna_compute::{DType, GpuTensor};
+
+        let slots = LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: 64,
+        };
+        let dummy = GpuTensor {
+            // SAFETY: null pointer with size 0 is never dereferenced in this CPU test.
+            buf: unsafe { hip_bridge::DeviceBuffer::from_raw(std::ptr::null_mut(), 0) },
+            shape: vec![1],
+            dtype: DType::F32,
+        };
+        let kv_pos = [10usize, 25, 40];
+        let rows_1d = LaneRows {
+            recipe: EpochRecipe::LaneRows,
+            slots: &slots,
+            capture: LaneCapture::Hidden(&dummy),
+            positions: &kv_pos,
+            rope_positions: None,
+            row_slot: None,
+            active_mask: 0b111,
+        };
+        assert_eq!(rows_1d.effective_rope_positions(), &[10, 25, 40]);
+        assert_eq!(rows_1d.rope_position(0), 10);
+        assert_eq!(rows_1d.rope_position(2), 40);
+
+        let rope_pos = [10usize, 18, 33]; // e.g., kv_pos + rope_delta (-7)
+        let rows_mrope = LaneRows {
+            rope_positions: Some(&rope_pos),
+            ..rows_1d
+        };
+        assert_eq!(rows_mrope.effective_rope_positions(), &[10, 18, 33]);
+        assert_eq!(rows_mrope.rope_position(0), 10);
+        assert_eq!(rows_mrope.rope_position(1), 18);
+        assert_eq!(rows_mrope.rope_position(2), 33);
     }
 }

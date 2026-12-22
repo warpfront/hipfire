@@ -42,7 +42,6 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<DotsOcrBundle,
         weights,
         state,
         engine,
-        pending_embeds: None,
-        pending_image_hash: None,
+        pending_media: None,
     })
 }

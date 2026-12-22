@@ -259,25 +259,6 @@ pub fn render_dots_request(
     Ok(ids)
 }
 
-/// FNV-1a 64-bit fingerprint of a preprocessed dots-ocr image (grid dimensions
-/// and patch floats) so multi-turn KV reuse isolates `<|imgpad|>` positions
-/// across distinct images.
-pub fn hash_dots_image(grid_h: usize, grid_w: usize, patches: &[f32]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&mut h, &(grid_h as u64).to_le_bytes());
-    mix(&mut h, &(grid_w as u64).to_le_bytes());
-    for &v in patches {
-        mix(&mut h, &v.to_bits().to_le_bytes());
-    }
-    h
-}
-
 /// Plain incremental UTF-8 streaming protocol (Qwen2 and dots-ocr): stops on
 /// `eos` without emitting or committing the EOS token, and stamps committed
 /// events at decode-relative positions `0, 1, 2, ...`.
@@ -1057,17 +1038,6 @@ mod tests {
             render_dots_messages(&tok, &msgs),
             tok.encode("Hello\nworld\nsecond")
         );
-    }
-
-    #[test]
-    fn hash_dots_image_distinguishes_grid_and_patch_contents() {
-        let a = hash_dots_image(2, 4, &[0.1, 0.2, 0.3, 0.4]);
-        let b = hash_dots_image(2, 4, &[0.1, 0.2, 0.3, 0.4]);
-        let c = hash_dots_image(4, 2, &[0.1, 0.2, 0.3, 0.4]);
-        let d = hash_dots_image(2, 4, &[0.1, 0.2, 0.3, 0.5]);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_ne!(a, d);
     }
 
     #[test]
