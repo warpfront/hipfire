@@ -2413,6 +2413,9 @@ pub(crate) struct Qwen4MoeLayerRuntime {
     /// True wire/resident dtype of this layer's routed gate/up experts (before `.shipped_layout()`
     /// mapping), e.g. `MQ4G256V2`, `MQ4G256V2P`, `TQ3G256`, or `W3G256`.
     resource_gate_up_dtype: DType,
+    /// True wire/resident dtype of this layer's routed down experts (before `.shipped_layout()`
+    /// mapping), e.g. `MQ4G128V2`, `MQ4G128V2P`, `TQ3G128`, `W3G128`, `W5G128`, or `W6G128`.
+    resource_down_dtype: DType,
     /// The generic-route A8 expert prefill ([`generic_route_expert_iu4`]) is wanted for this layer:
     /// `Gpu::qwen4_generic_moe_a8_requested` at load AND the layer verified symmetric. Set once by
     /// the single-card load after [`Self::verify_symmetric`], which also reserves the int8 sidecar;
@@ -6928,6 +6931,7 @@ impl Qwen4MoeLayerRuntime {
             expert_down_entries: down_entries,
             symmetric: false,
             resource_gate_up_dtype: gate_up_resource_dtype,
+            resource_down_dtype: down_resource_dtype,
             generic_a8: false,
             generic_a4: false,
             fp8: fp8_tables.is_some(),
@@ -7382,6 +7386,10 @@ impl Qwen4MoeLayerRuntime {
             expert_down_entries: down_entries,
             symmetric: false,
             resource_gate_up_dtype: gate_up_dtypes.first().copied().unwrap_or(DType::MQ4G256V2),
+            resource_down_dtype: span_entries
+                .first()
+                .map(|e| e.down_dtype)
+                .unwrap_or(DType::MQ4G128V2),
             generic_a8: false,
             generic_a4: false,
             fp8: false,
@@ -7613,14 +7621,19 @@ impl Qwen4MoeLayerRuntime {
             self.symmetric = false;
             return Ok(false);
         }
-        let layer_auto_sym = self.resource_gate_up_dtype.is_mq4_planar()
+        let gu_auto_sym = self.resource_gate_up_dtype.is_mq4_planar()
             || self.resource_gate_up_dtype.is_tq3()
             || self.resource_gate_up_dtype.is_w3()
             || self.resource_gate_up_dtype.is_w6()
             || self.resource_gate_up_dtype.is_w5();
-        if layer_auto_sym {
-            // DESIGN F1 (planar), TQ3 (3.25 bpw trellis), and W3 (3.125 bpw planar) are symmetric
-            // by construction and do not carry QT44/QT53 zero-point headers.
+        let dn_auto_sym = self.resource_down_dtype.is_mq4_planar()
+            || self.resource_down_dtype.is_tq3()
+            || self.resource_down_dtype.is_w3()
+            || self.resource_down_dtype.is_w6()
+            || self.resource_down_dtype.is_w5();
+        if gu_auto_sym && dn_auto_sym {
+            // DESIGN F1 (planar), TQ3, W3, W5, and W6 are symmetric by construction
+            // and do not carry QT44/QT53 zero-point headers.
             self.symmetric = self.qt44_qt53_formats();
             return Ok(self.symmetric);
         }
@@ -7646,19 +7659,23 @@ impl Qwen4MoeLayerRuntime {
                 }
             };
             let result = (|| -> Result<bool, Qwen4GpuForwardError> {
-                Ok(gpu.qwen4_moe_sym_check(
-                    &gu_table,
-                    2 * config.moe_intermediate_size,
-                    config.hidden_size,
-                    gu.len() / 8,
-                    136,
-                )? && gpu.qwen4_moe_sym_check(
-                    &dn_table,
-                    config.hidden_size,
-                    config.moe_intermediate_size,
-                    dn.len() / 8,
-                    68,
-                )?)
+                let gu_ok = gu_auto_sym
+                    || gpu.qwen4_moe_sym_check(
+                        &gu_table,
+                        2 * config.moe_intermediate_size,
+                        config.hidden_size,
+                        gu.len() / 8,
+                        136,
+                    )?;
+                let dn_ok = dn_auto_sym
+                    || gpu.qwen4_moe_sym_check(
+                        &dn_table,
+                        config.hidden_size,
+                        config.moe_intermediate_size,
+                        dn.len() / 8,
+                        68,
+                    )?;
+                Ok(gu_ok && dn_ok)
             })();
             let _ = gpu.free_tensor(gu_table);
             let _ = gpu.free_tensor(dn_table);
@@ -7666,21 +7683,23 @@ impl Qwen4MoeLayerRuntime {
             return Ok(self.symmetric);
         }
         let formats = self.qt44_qt53_formats();
-        self.symmetric = formats
-            && gpu.qwen4_moe_sym_check(
+        let gu_ok = gu_auto_sym
+            || gpu.qwen4_moe_sym_check(
                 &self.expert_gate_up_ptrs,
                 2 * config.moe_intermediate_size,
                 config.hidden_size,
                 config.num_experts,
                 136,
-            )?
-            && gpu.qwen4_moe_sym_check(
+            )?;
+        let dn_ok = dn_auto_sym
+            || gpu.qwen4_moe_sym_check(
                 &self.expert_down_ptrs,
                 config.hidden_size,
                 config.moe_intermediate_size,
                 config.num_experts,
                 68,
             )?;
+        self.symmetric = formats && gu_ok && dn_ok;
         Ok(self.symmetric)
     }
 
@@ -14778,7 +14797,11 @@ impl Qwen4GpuForward {
                     let layer_is_a8_only = layer.resource_gate_up_dtype.is_tq3()
                         || layer.resource_gate_up_dtype.is_w3()
                         || layer.resource_gate_up_dtype.is_w5()
-                        || layer.resource_gate_up_dtype.is_w6();
+                        || layer.resource_gate_up_dtype.is_w6()
+                        || layer.resource_down_dtype.is_tq3()
+                        || layer.resource_down_dtype.is_w3()
+                        || layer.resource_down_dtype.is_w5()
+                        || layer.resource_down_dtype.is_w6();
                     layer.generic_a8 = a8_wanted && layer.symmetric;
                     layer.generic_a4 = !layer_is_a8_only
                         && layer.symmetric
