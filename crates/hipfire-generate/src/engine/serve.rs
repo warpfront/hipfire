@@ -2889,11 +2889,13 @@ impl Batch for Ctx<'_> {
         let Some(live) = self.lives[idx].as_ref() else {
             return false;
         };
-        live.spec.is_some()
-            && self
-                .state
-                .engine_lanes()
-                .is_some_and(|lanes| lanes.windows() && lanes.prefers_lane_prefill())
+        self.state.engine_lanes().is_some_and(|lanes| {
+            let route = match live.spec {
+                None => lanes.ar_lanes(),
+                Some(_) => lanes.windows(),
+            };
+            route && lanes.prefers_lane_prefill()
+        })
     }
 
     /// Records give their lanes up until every prompt has one (none when the
