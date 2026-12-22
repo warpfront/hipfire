@@ -506,8 +506,10 @@ pub fn upload_ranges_to_device(
     if chunks.is_empty() {
         return Ok(DirectReadStats::default());
     }
-    gpu.bind_thread().map_err(|e| e.to_string())?;
-    let hip = &gpu.hip;
+    // One long-lived stream per Gpu, never one per call: creating and
+    // destroying a stream around every range made HIP 7.17 (ROCm 10.2) lose
+    // or fault its small blit-kernel copies (#1409).
+    let (hip, stream) = gpu.load_upload_stream().map_err(|e| e.to_string())?;
     let device = hip.current_device().map_err(|e| e.to_string())?;
     let mut staging = src
         .staging
@@ -526,7 +528,6 @@ pub fn upload_ranges_to_device(
                 .map_err(|e| e.to_string())?,
         );
     }
-    let stream = hip.stream_create().map_err(|e| e.to_string())?;
     let mut events = Vec::new();
     let result = (|| {
         for _ in 0..2 {
@@ -566,7 +567,7 @@ pub fn upload_ranges_to_device(
             stats.merge(
                 unsafe { read_ranges_into_host(src, &reads, tuning) }.map_err(|e| e.to_string())?,
             );
-            hip.event_record(start_event, Some(&stream))
+            hip.event_record(start_event, Some(stream))
                 .map_err(|e| e.to_string())?;
             for (slot, &(_, len, dst, offset)) in window.iter().enumerate() {
                 // SAFETY: the non-owning view stays inside the checked destination.
@@ -579,11 +580,11 @@ pub fn upload_ranges_to_device(
                 hip.memcpy_htod_async(
                     &view,
                     &buffers[bank * width + slot].as_bytes_mut()[..len],
-                    &stream,
+                    stream,
                 )
                 .map_err(|e| e.to_string())?;
             }
-            hip.event_record(stop_event, Some(&stream))
+            hip.event_record(stop_event, Some(stream))
                 .map_err(|e| e.to_string())?;
             *pending = true;
         }
@@ -601,7 +602,7 @@ pub fn upload_ranges_to_device(
     })();
     // Even failed enqueues may leave copies outstanding. Never free pinned
     // storage until the stream is drained; retain it on an unrecoverable error.
-    let drained = hip.stream_synchronize(&stream);
+    let drained = hip.stream_synchronize(stream);
     if drained.is_err() {
         std::mem::forget(std::mem::take(buffers));
     }
@@ -609,7 +610,6 @@ pub fn upload_ranges_to_device(
         let _ = hip.event_destroy(start);
         let _ = hip.event_destroy(stop);
     }
-    let _ = hip.stream_destroy(stream);
     drained.map_err(|e| e.to_string())?;
     result
 }
@@ -1151,5 +1151,43 @@ mod tests {
         if direct > 0 {
             assert!(pooled >= 1, "direct reads must return their bounce buffers");
         }
+    }
+
+    /// #1409: every call queues on the Gpu's one load stream, and small ranges
+    /// (the runtime's blit-kernel copies) land byte for byte.
+    #[test]
+    fn device_uploads_share_one_stream_and_land_small_ranges() {
+        let Some(mut gpu) = rdna_compute::Gpu::init().ok() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let (file, bytes) = direct_fixture(None);
+        let source = DirectSource::open_path(file.path()).unwrap();
+        let stream = gpu.load_upload_stream().unwrap().1.as_raw();
+        let dst = gpu.hip.malloc(64 * 1024).unwrap();
+        for (i, len) in [4usize, 64, 100, 4096, 16 * 1024, 16 * 1024 + 4, 64 * 1024]
+            .into_iter()
+            .cycle()
+            .take(70)
+            .enumerate()
+        {
+            let offset = (i * 12_289) % (bytes.len() - len);
+            let copy = [DeviceRangeCopy {
+                file_offset: offset as u64,
+                len,
+                dst: &dst,
+                dst_offset: 0,
+            }];
+            upload_ranges_to_device(&mut gpu, &source, &copy, ReaderTuning::DEFAULT).unwrap();
+            let mut back = vec![0u8; len];
+            gpu.hip.memcpy_dtoh_at(&mut back, &dst, 0).unwrap();
+            assert_eq!(
+                back,
+                bytes[offset..offset + len],
+                "range {i}: {len} B at {offset}"
+            );
+        }
+        assert_eq!(gpu.load_upload_stream().unwrap().1.as_raw(), stream);
+        gpu.hip.free(dst).unwrap();
     }
 }

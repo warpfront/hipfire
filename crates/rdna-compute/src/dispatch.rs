@@ -1740,6 +1740,9 @@ pub struct Gpu {
     pub(crate) steady_readback_pinned: std::sync::Mutex<Option<hip_bridge::PinnedTransferBuffer>>,
     /// [`STEADY_READBACK_PINNED_ENV`], read once at construction.
     pub(crate) steady_readback_pinned_on: bool,
+    /// Stream of the direct weight reader's H2D copies ([`Self::load_upload_stream`]):
+    /// created at first use, destroyed with this `Gpu`.
+    load_upload_stream: Option<hip_bridge::Stream>,
     pub hip: HipRuntime,
     pub arch: String,
     pub flags: Arc<FeatureFlags>,
@@ -3471,6 +3474,7 @@ impl Gpu {
                 STEADY_READBACK_PINNED_ENV,
                 true,
             ),
+            load_upload_stream: None,
             hc_pair_sync: None,
             moe_route_sync: None,
             mq4_experts_planar: false,
@@ -9656,6 +9660,21 @@ impl Gpu {
         self.active_stream.as_ref()
     }
 
+    /// The direct weight reader's copy stream, created at first use and kept for this `Gpu`'s
+    /// lifetime, with the runtime it belongs to. Binds the owning device. A stream created
+    /// and destroyed around every range made HIP 7.17 (ROCm 10.2) silently drop or fault its
+    /// small (blit-kernel) host-to-device copies (#1409).
+    pub fn load_upload_stream(&mut self) -> HipResult<(&HipRuntime, &hip_bridge::Stream)> {
+        self.bind_thread()?;
+        if self.load_upload_stream.is_none() {
+            self.load_upload_stream = Some(self.hip.stream_create()?);
+        }
+        Ok((
+            &self.hip,
+            self.load_upload_stream.as_ref().expect("created above"),
+        ))
+    }
+
     /// Blocking D→H copy of `src`'s first `dst.len()` bytes, ordered on
     /// [`Self::steady_copy_stream`] and read with one wait on that stream (the blocking
     /// null-stream copy when there is none), then [`Self::take_device_wait_error`].
@@ -11685,6 +11704,19 @@ impl Drop for Gpu {
                 eprintln!(
                     "[rdna-compute] failed to release the F16 shadow arena during Gpu drop: {err}"
                 );
+            }
+        }
+        if let Some(stream) = self.load_upload_stream.take() {
+            // Every reader call drains it before returning; destroy only a quiet stream.
+            match self.hip.stream_synchronize(&stream) {
+                Ok(()) => {
+                    if let Err(err) = self.hip.stream_destroy(stream) {
+                        eprintln!("[rdna-compute] failed to destroy the load upload stream during Gpu drop: {err}");
+                    }
+                }
+                Err(err) => eprintln!(
+                    "[rdna-compute] failed to synchronize the load upload stream during Gpu drop: {err}"
+                ),
             }
         }
         if let Err(err) = self.hip.release_phase_stream(&mut self.active_stream) {
