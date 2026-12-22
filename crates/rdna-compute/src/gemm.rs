@@ -829,6 +829,16 @@ pub fn qwen4_f16_wmma_applies_for(
         && route_open
 }
 
+/// The pure form of [`Gpu::q8_0_wmma_4w_ok`] over explicit caps, so a CPU test
+/// pins the gfx1151 4-warp 64×64 tile thresholds without a device (HIPF-1574).
+/// `Gpu::q8_0_wmma_4w_ok` is only this call: do not keep a second copy of the
+/// rule.
+pub fn q8_0_wmma_4w_ok_for(caps: &crate::arch_caps::ArchCaps, m: usize, n: usize) -> bool {
+    caps.is_gfx1151()
+        && m % 64 == 0
+        && ((m >= 4096 && n > 48) || (m >= 32768 && n > 16) || (m >= 1024 && n >= 256))
+}
+
 /// One instantiation of the parameterised LDS-staged WMMA GEMM
 /// (`kernels/src/gemm_f16_x_f16_wmma_lds256.hip`).
 ///
@@ -26946,17 +26956,17 @@ impl Gpu {
     }
 
     /// Whether [`Self::gemm_q8_0_batched_chunked`] runs the gfx1151 4-warp 64×64 tile
-    /// (`gemm_q8_0_wmma_4w`). Any `n`: the kernel clamps the X loads and skips the stores of
-    /// a partial last 64-row tile, and each output is bitwise the single-warp kernel's.
-    /// The tile launches only M/64 workgroups for each 64 rows, and the single-warp kernel
-    /// reads the weights once for each 16 rows. At 1..16 rows the single-warp kernel is
-    /// 2-4.7× faster at every M (HIPF-1569). The tile is faster from 49 rows (4 single-warp
-    /// row tiles) at M >= 4096, and from 17 rows at M >= 32768 (an lm_head). M in 1024..4096
-    /// (Qwen4-35B mixer out-projections, M = 2048) takes the tile only at prefill widths.
+    /// (`gemm_q8_0_wmma_4w`); the rule itself lives in [`q8_0_wmma_4w_ok_for`]. Any `n`: the
+    /// kernel clamps the X loads and skips the stores of a partial last 64-row tile, and
+    /// each output is bitwise the single-warp kernel's. The tile launches only M/64
+    /// workgroups for each 64 rows, and the single-warp kernel reads the weights once for
+    /// each 16 rows. At 1..16 rows the single-warp kernel is 2-4.7× faster at every M
+    /// (HIPF-1569). The tile is faster from 49 rows (4 single-warp row tiles) at
+    /// M 4096..8192 — at M = 16384 it already wins from 33..40 rows — and from 17 rows at
+    /// M >= 32768 (an lm_head). M in 1024..4096 (Qwen4-35B mixer out-projections, M = 2048)
+    /// takes the tile only at prefill widths.
     pub fn q8_0_wmma_4w_ok(&self, m: usize, n: usize) -> bool {
-        self.arch_caps.is_gfx1151()
-            && m % 64 == 0
-            && ((m >= 4096 && n > 48) || (m >= 32768 && n > 16) || (m >= 1024 && n >= 256))
+        q8_0_wmma_4w_ok_for(&self.arch_caps, m, n)
     }
 
     /// Whether [`Self::gemm_q8_0_batched_chunked`] on this device and shape runs `gemm_q8_0_wmma`
@@ -27005,6 +27015,9 @@ impl Gpu {
             // the single-warp kernel, so bitwise identical; 2-3.5× at
             // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp. A ragged N
             // (a 1147-row prompt) keeps the tile: the last 64-row tile clamps its X loads.
+            // The few-row rule (HIPF-1569) keeps the single-warp kernel below the measured
+            // crossover: under 49 rows at M 4096..32767, under 17 rows at M >= 32768, and
+            // under 256 rows at M 1024..4095 — the thresholds of q8_0_wmma_4w_ok_for.
             if self.q8_0_wmma_4w_ok(m, n) {
                 return self.gemm_q8_0_wmma_4w(a_raw, x, y, m, k, n);
             }
@@ -54921,6 +54934,111 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CPU table test for the gfx1151 4-warp tile predicate (HIPF-1574). The only other
+    /// check of `q8_0_wmma_4w_ok` is the `#[ignore]`d gfx1151 test
+    /// `wmma_4w_equals_single_warp_at_ragged_n`, which CI never runs; this pins the arch
+    /// gate, the M % 64 gate, n = 0 and every clause boundary of [`q8_0_wmma_4w_ok_for`]
+    /// on any host.
+    #[test]
+    fn q8_0_wmma_4w_ok_thresholds() {
+        fn caps(arch: &str) -> crate::arch_caps::ArchCaps {
+            crate::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        }
+
+        // Non-gfx1151 archs never take the tile, at any shape that gfx1151 would.
+        for arch in ["gfx90c", "gfx1036", "gfx1100", "gfx1201"] {
+            for (m, n) in [(4096usize, 49usize), (32768, 17), (1024, 256), (2048, 256)] {
+                assert!(
+                    !q8_0_wmma_4w_ok_for(&caps(arch), m, n),
+                    "{arch} (m={m}, n={n}) must not take the 4-warp tile"
+                );
+            }
+        }
+
+        let gfx1151 = caps("gfx1151");
+
+        // M % 64 != 0 never takes the tile, even inside a clause's M and n range.
+        for (m, n) in [(4097usize, 49usize), (1025, 256), (32769, 17), (4095, 256)] {
+            assert!(
+                !q8_0_wmma_4w_ok_for(&gfx1151, m, n),
+                "gfx1151 (m={m}, n={n}): M % 64 != 0 must stay single-warp"
+            );
+        }
+        // n = 0 never takes the tile.
+        for m in [1024usize, 4096, 32768] {
+            assert!(
+                !q8_0_wmma_4w_ok_for(&gfx1151, m, 0),
+                "gfx1151 (m={m}, n=0) must stay single-warp"
+            );
+        }
+
+        // Every clause boundary, as an explicit table: the M >= 4096 clause opens at
+        // n = 49, the M >= 32768 clause at n = 17, the M >= 1024 clause only at n >= 256,
+        // and nothing below M = 1024.
+        let table: &[(usize, usize, bool)] = &[
+            // m = 960: below every clause.
+            (960, 16, false),
+            (960, 17, false),
+            (960, 48, false),
+            (960, 49, false),
+            (960, 255, false),
+            (960, 256, false),
+            // m = 1024: only the n >= 256 clause.
+            (1024, 16, false),
+            (1024, 17, false),
+            (1024, 48, false),
+            (1024, 49, false),
+            (1024, 255, false),
+            (1024, 256, true),
+            // m = 2048: only the n >= 256 clause; the M >= 4096 clause must not
+            // reach down to 2048.
+            (2048, 16, false),
+            (2048, 17, false),
+            (2048, 48, false),
+            (2048, 49, false),
+            (2048, 255, false),
+            (2048, 256, true),
+            // m = 4032: just below M = 4096, only the n >= 256 clause.
+            (4032, 16, false),
+            (4032, 17, false),
+            (4032, 48, false),
+            (4032, 49, false),
+            (4032, 255, false),
+            (4032, 256, true),
+            // m = 4096: the n > 48 clause opens.
+            (4096, 16, false),
+            (4096, 17, false),
+            (4096, 48, false),
+            (4096, 49, true),
+            (4096, 255, true),
+            (4096, 256, true),
+            // m = 32704: just below M = 32768, the n > 16 clause must not open.
+            (32704, 16, false),
+            (32704, 17, false),
+            (32704, 48, false),
+            (32704, 49, true),
+            (32704, 255, true),
+            (32704, 256, true),
+            // m = 32768: the n > 16 clause opens (an lm_head).
+            (32768, 16, false),
+            (32768, 17, true),
+            (32768, 48, true),
+            (32768, 49, true),
+            (32768, 255, true),
+            (32768, 256, true),
+        ];
+        for &(m, n, want) in table {
+            assert_eq!(
+                q8_0_wmma_4w_ok_for(&gfx1151, m, n),
+                want,
+                "gfx1151 (m={m}, n={n})"
+            );
+        }
+    }
 
     /// The fused HC-down launch geometry per arch, shape and row count: Flash-Next and the gfx1151
     /// entries keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four
