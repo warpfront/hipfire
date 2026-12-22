@@ -28,6 +28,7 @@ use hipfire_runtime::multi_gpu::executor::{
 };
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::vision::{MediaIdentity, PrefillMedia};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -81,7 +82,7 @@ struct Qwen2Lane {
     v_cache: Vec<GpuTensor>,
     n_tokens: usize,
     live_tokens: Vec<u32>,
-    live_image_hash: Option<u64>,
+    live_media: MediaIdentity,
     turn_start: usize,
     tag: Option<u64>,
 }
@@ -113,7 +114,7 @@ impl Qwen2Lanes {
 pub struct Qwen2EngineState {
     pub mesh_state: Vec<StateEntry>,
     pub live_tokens: Vec<u32>,
-    pub live_image_hash: Option<u64>,
+    pub live_media: MediaIdentity,
     /// Reused prefix length of the current resident turn, carried into
     /// `lane.turn_start` on `park` so a mid-decode cancel can rewind to the
     /// prior turn boundary.
@@ -128,7 +129,7 @@ impl Qwen2EngineState {
         Self {
             mesh_state: qwen2_state_manifest(cfg),
             live_tokens: Vec::new(),
-            live_image_hash: None,
+            live_media: MediaIdentity::empty(),
             resident_turn_start: 0,
             lanes: None,
             batched_prefill,
@@ -137,7 +138,7 @@ impl Qwen2EngineState {
 
     pub fn reset_live(&mut self) {
         self.live_tokens.clear();
-        self.live_image_hash = None;
+        self.live_media = MediaIdentity::empty();
         self.resident_turn_start = 0;
     }
 
@@ -170,31 +171,43 @@ impl Qwen2EngineState {
     }
 
     /// Live prefix reuse matching `SessionDriver::live_start`:
-    /// - Plain text (`image_hash.is_none()`): strict extension of the full
-    ///   committed conversation (never partial prefix reuse across unrelated
-    ///   prompts).
-    /// - Image-conditioned (`image_hash.is_some()`): longest common prefix when
-    ///   the image hash matches, leaving at least one prompt row to compute so
-    ///   same-image follow-up prompts reuse the visual `<|imgpad|>` KV.
+    /// - Plain text (`media` empty): strict extension of the full committed
+    ///   conversation (never partial prefix reuse across unrelated prompts, and
+    ///   never reusing across an image turn).
+    /// - Image-conditioned (`media` non-empty): longest common prefix bounded by
+    ///   [`MediaIdentity::max_matching_prefix`] when at least one image slot is
+    ///   covered, leaving at least one prompt row to compute so same-image
+    ///   follow-up prompts reuse the visual `<|imgpad|>` KV without aliasing
+    ///   distinct images.
     pub fn live_prefix_len(
         &self,
         prompt: &[u32],
-        image_hash: Option<u64>,
+        media: Option<&MediaIdentity>,
         next_pos: usize,
         cap: usize,
     ) -> usize {
-        if self.live_image_hash != image_hash || self.live_tokens.is_empty() || prompt.len() <= 1 {
+        let empty = MediaIdentity::empty();
+        let prompt_media = media.unwrap_or(&empty);
+        if self.live_media.is_empty() != prompt_media.is_empty()
+            || self.live_tokens.is_empty()
+            || prompt.len() <= 1
+        {
             return 0;
         }
-        if image_hash.is_some() {
+        if !prompt_media.is_empty() {
             let max_reuse = cap.min(prompt.len() - 1).min(next_pos);
-            return self
+            let token_lcp = self
                 .live_tokens
                 .iter()
                 .zip(prompt.iter())
                 .take(max_reuse)
                 .take_while(|(a, b)| a == b)
                 .count();
+            let valid = self.live_media.max_matching_prefix(prompt_media, token_lcp);
+            if !prompt_media.has_covered_slot(valid) {
+                return 0;
+            }
+            return valid;
         }
         let end = self.live_tokens.len();
         if end > 0
@@ -214,7 +227,7 @@ impl Qwen2EngineState {
     pub fn commit_live_prefix(
         &mut self,
         consumed: &[u32],
-        image_hash: Option<u64>,
+        media: &MediaIdentity,
         next_pos: &mut usize,
     ) {
         if consumed.is_empty() {
@@ -225,16 +238,18 @@ impl Qwen2EngineState {
         *next_pos = keep;
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&consumed[..keep]);
-        self.live_image_hash = image_hash;
+        self.live_media = media.truncate_to(keep);
     }
 
     pub fn begin_prompt(
         &mut self,
         state: &mut Qwen2State,
         prompt: &[u32],
-        image_hash: Option<u64>,
+        media: Option<&MediaIdentity>,
         reused: usize,
     ) -> Result<()> {
+        let empty = MediaIdentity::empty();
+        let prompt_media = media.unwrap_or(&empty);
         if reused >= prompt.len() {
             return Err(format!(
                 "qwen2 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
@@ -244,11 +259,11 @@ impl Qwen2EngineState {
         if reused == 0 {
             state.reset();
             self.live_tokens.clear();
-            self.live_image_hash = image_hash;
+            self.live_media = prompt_media.clone();
             self.resident_turn_start = 0;
             return Ok(());
         }
-        if self.live_image_hash != image_hash
+        if !self.live_media.prefix_matches(prompt_media, reused)
             || reused > self.live_tokens.len()
             || reused > state.next_pos
             || self.live_tokens[..reused] != prompt[..reused]
@@ -260,6 +275,7 @@ impl Qwen2EngineState {
         }
         state.next_pos = reused;
         self.live_tokens.truncate(reused);
+        self.live_media = prompt_media.clone();
         self.resident_turn_start = reused;
         Ok(())
     }
@@ -319,7 +335,7 @@ impl Qwen2EngineState {
                 v_cache,
                 n_tokens: 0,
                 live_tokens: Vec::new(),
-                live_image_hash: None,
+                live_media: MediaIdentity::empty(),
                 turn_start: 0,
                 tag: None,
             });
@@ -364,7 +380,7 @@ impl Qwen2EngineState {
         lane.live_tokens.clear();
         lane.live_tokens.extend_from_slice(prompt);
         lane.live_tokens.extend_from_slice(ran);
-        lane.live_image_hash = self.live_image_hash;
+        lane.live_media = std::mem::take(&mut self.live_media);
         lane.turn_start = self.resident_turn_start;
         lane.tag = Some(tag);
         state.reset();
@@ -398,12 +414,12 @@ impl Qwen2EngineState {
         state.next_pos = keep;
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(&tokens[..keep]);
-        self.live_image_hash = lane.live_image_hash;
+        self.live_media = lane.live_media.truncate_to(keep);
         self.resident_turn_start = 0;
         lane.tag = None;
         lane.n_tokens = 0;
         lane.live_tokens.clear();
-        lane.live_image_hash = None;
+        lane.live_media = MediaIdentity::empty();
         lane.turn_start = 0;
         Ok(())
     }
@@ -431,7 +447,7 @@ impl Qwen2EngineState {
             lane.tag = None;
             lane.n_tokens = 0;
             lane.live_tokens.clear();
-            lane.live_image_hash = None;
+            lane.live_media = MediaIdentity::empty();
             lane.turn_start = 0;
         }
     }
@@ -529,16 +545,16 @@ impl Qwen2EngineState {
     }
 
     /// Run `run` with one-owner mesh bindings for a Qwen2 text decoder.
-    /// `pending_embeds`, when present, supplies pre-built `[total_prompt × dim]`
-    /// F32 embeddings (used by dots-ocr image prefill); slices for
-    /// `[epoch.start_position .. epoch.start_position + rows]` are consumed.
+    /// `pending_media`, when present, supplies on-device visual embeddings and
+    /// splice ranges for batched multimodal prefill (`splice_visual_rows`), and
+    /// is released on `reset_rank`.
     #[allow(clippy::too_many_arguments)]
     pub fn with_bindings(
         &mut self,
         cfg: &Qwen2Config,
         weights: &Qwen2Weights,
         state: &mut Qwen2State,
-        pending_embeds: Option<&[f32]>,
+        pending_media: Option<&mut Option<PrefillMedia>>,
         input: EpochInput<'_>,
         run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
     ) -> Result<()> {
@@ -550,7 +566,7 @@ impl Qwen2EngineState {
             weights,
             state,
             engine: self,
-            pending_embeds,
+            pending_media,
             tokens: input.tokens,
             head: input.head,
             prepared: None,
@@ -566,7 +582,7 @@ struct Qwen2EngineBindings<'a> {
     weights: &'a Qwen2Weights,
     state: &'a mut Qwen2State,
     engine: &'a mut Qwen2EngineState,
-    pending_embeds: Option<&'a [f32]>,
+    pending_media: Option<&'a mut Option<PrefillMedia>>,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
     prepared: Option<ForwardEpoch>,
@@ -624,45 +640,23 @@ impl MeshStepBindings for Qwen2EngineBindings<'_> {
             return Err("the Qwen2 trunk runs once, on owner 0".into());
         }
         self.ran = true;
-        let pos = epoch.start_position;
-        let dim = self.cfg.hidden_size;
         match (epoch.route, self.tokens) {
             (MeshRoute::Decode, &[token]) => {
                 qwen2::forward_step(gpu, self.weights, self.cfg, self.state, token)
                     .map_err(|e| format!("qwen2 decode forward: {e:?}"))?;
             }
             (_, tokens) => {
-                if let Some(all_embeds) = self.pending_embeds {
-                    let start = pos * dim;
-                    let end = (pos + tokens.len()) * dim;
-                    if end > all_embeds.len() {
-                        return Err(format!(
-                            "qwen2 pending embeds too short: need {end}, have {}",
-                            all_embeds.len()
-                        ));
-                    }
-                    qwen2::forward_prefill_batch_embeds(
+                let active_media = self.pending_media.as_deref().and_then(|opt| opt.as_ref());
+                if active_media.is_some() || self.engine.batched_prefill {
+                    let splice = active_media
+                        .and_then(|pm| pm.visual_embeds.as_ref().map(|embeds| (&pm.plan, embeds)));
+                    qwen2::forward_prefill_batch_tokens(
                         gpu,
                         self.weights,
                         self.cfg,
                         self.state,
-                        &all_embeds[start..end],
-                    )
-                    .map_err(|e| format!("qwen2 prefill batch embeds: {e:?}"))?;
-                } else if self.engine.batched_prefill {
-                    let mut embeds = vec![0f32; tokens.len() * dim];
-                    for (i, &tok) in tokens.iter().enumerate() {
-                        let row =
-                            qwen2::embed_token_row(gpu, self.weights, self.cfg, self.state, tok)
-                                .map_err(|e| format!("qwen2 embed lookup: {e:?}"))?;
-                        embeds[i * dim..(i + 1) * dim].copy_from_slice(&row);
-                    }
-                    qwen2::forward_prefill_batch_embeds(
-                        gpu,
-                        self.weights,
-                        self.cfg,
-                        self.state,
-                        &embeds,
+                        tokens,
+                        splice,
                     )
                     .map_err(|e| format!("qwen2 prefill batch: {e:?}"))?;
                 } else {
@@ -749,13 +743,18 @@ impl MeshStepBindings for Qwen2EngineBindings<'_> {
         Err(format!("session restore: {NO_MESH}"))
     }
 
-    fn reset_rank(&mut self, owner: usize, _gpu: &mut Gpu, _epoch: &ForwardEpoch) -> Result<()> {
+    fn reset_rank(&mut self, owner: usize, gpu: &mut Gpu, _epoch: &ForwardEpoch) -> Result<()> {
         if owner != 0 {
             return Err("unknown Qwen2 mesh rank".into());
         }
         self.prepared = None;
         self.state.reset();
         self.engine.reset_live();
+        if let Some(slot) = self.pending_media.as_deref_mut() {
+            if let Some(pm) = slot.take() {
+                pm.free_gpu(gpu);
+            }
+        }
         Ok(())
     }
 
@@ -1039,7 +1038,8 @@ mod tests {
         // Turn 1 committed prompt [1, 2, 3] + generated [4, 5] + EOS [99].
         let turn1 = vec![1, 2, 3, 4, 5, 99];
         let mut next_pos = turn1.len();
-        eng.commit_live_prefix(&turn1, None, &mut next_pos);
+        let empty = hipfire_runtime::vision::MediaIdentity::empty();
+        eng.commit_live_prefix(&turn1, &empty, &mut next_pos);
         // Strict extension matches all 6 tokens (including EOS).
         let turn2 = vec![1, 2, 3, 4, 5, 99, 10, 11];
         assert_eq!(eng.live_prefix_len(&turn2, None, 6, 100), 6);
@@ -1048,7 +1048,7 @@ mod tests {
         // A spec turn that ended on EOS inside an accepted window (rows past
         // the history) rewinds on commit, so the next turn still reuses it.
         let mut next_pos = turn1.len() + 2;
-        eng.commit_live_prefix(&turn1, None, &mut next_pos);
+        eng.commit_live_prefix(&turn1, &empty, &mut next_pos);
         assert_eq!(next_pos, turn1.len());
         assert_eq!(eng.live_prefix_len(&turn2, None, next_pos, 100), 6);
         // Unrelated prompt sharing a partial prefix reuses 0 (no isolation leak).

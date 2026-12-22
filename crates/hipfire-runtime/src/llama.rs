@@ -654,6 +654,57 @@ pub fn embedding_lookup_dispatch(
     }
 }
 
+/// Batched on-device embedding lookup writing `tokens.len()` rows into
+/// `output` (`[tokens.len(), dim]` F32) with zero host embedding downloads.
+pub fn embedding_lookup_batched_dispatch(
+    gpu: &mut Gpu,
+    format: EmbeddingFormat,
+    table: &GpuTensor,
+    output: &GpuTensor,
+    tokens: &[u32],
+    dim: usize,
+) -> HipResult<()> {
+    let n = tokens.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if matches!(format, EmbeddingFormat::Q4K) {
+        for (i, &tok) in tokens.iter().enumerate() {
+            let row = output.sub_offset(i * dim, dim);
+            gpu.embedding_lookup_q4k(table, &row, tok, dim)?;
+        }
+        return Ok(());
+    }
+    let id_bytes: Vec<u8> = tokens
+        .iter()
+        .flat_map(|&t| (t as i32).to_ne_bytes())
+        .collect();
+    let token_ids_gpu = gpu.alloc_tensor(&[n], DType::F32)?;
+    let res = gpu
+        .hip
+        .memcpy_htod(&token_ids_gpu.buf, &id_bytes)
+        .and_then(|()| match format {
+            EmbeddingFormat::Q8_0 => {
+                gpu.embedding_lookup_q8_batched(table, output, &token_ids_gpu, n, dim)
+            }
+            EmbeddingFormat::F32 => {
+                gpu.embedding_lookup_f32_batched(table, output, &token_ids_gpu, n, dim)
+            }
+            EmbeddingFormat::HFQ4G256 => {
+                gpu.embedding_lookup_hfq4g256_batched(table, output, &token_ids_gpu, n, dim)
+            }
+            EmbeddingFormat::HFQ4G128 => {
+                gpu.embedding_lookup_hfq4g128_batched(table, output, &token_ids_gpu, n, dim)
+            }
+            EmbeddingFormat::Ggml(dtype) => {
+                gpu.ggml_embedding_lookup_batched(dtype, table, output, &token_ids_gpu, n, dim)
+            }
+            EmbeddingFormat::Q4K => unreachable!("handled above"),
+        });
+    let _ = gpu.free_tensor(token_ids_gpu);
+    res
+}
+
 /// GPU-resident LLaMA model weights.
 pub struct LlamaWeights {
     pub token_embd: GpuTensor,

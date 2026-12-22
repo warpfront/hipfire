@@ -121,6 +121,39 @@ pub trait ArchModel: Send + std::any::Any {
         0
     }
 
+    /// Media-aware [`Self::session_plan`]: validates `media` so distinct images
+    /// with identical placeholder tokens never alias cached KV rows.
+    fn session_plan_media(
+        &self,
+        prompt: &[u32],
+        route: crate::session_cache::SessionRoute,
+        media: Option<&crate::vision::MediaIdentity>,
+    ) -> usize {
+        self.session_plan_media_capped(prompt, route, media, prompt.len())
+    }
+
+    /// Media-aware [`Self::session_plan_capped`]. Default rejects non-empty
+    /// `media` (fail-closed for text-only families) and delegates empty/`None`
+    /// media to [`Self::session_plan_capped`].
+    fn session_plan_media_capped(
+        &self,
+        prompt: &[u32],
+        route: crate::session_cache::SessionRoute,
+        media: Option<&crate::vision::MediaIdentity>,
+        cap: usize,
+    ) -> usize {
+        if media.is_some_and(|m| !m.is_empty()) {
+            0
+        } else {
+            self.session_plan_capped(prompt, route, cap)
+        }
+    }
+
+    /// Vision encoder seam for multimodal models (`None` for text-only models).
+    fn vision_encoder(&self) -> Option<&dyn crate::vision::VisionEncoder> {
+        None
+    }
+
     /// Whether a planned reuse of `reused` tokens continues live (or parked)
     /// state rather than restoring a snapshot. Request tracing only.
     fn session_plan_is_live(
@@ -231,13 +264,6 @@ pub trait ArchModel: Send + std::any::Any {
     ) -> Option<Result<(), String>> {
         None
     }
-
-    /// Stage spliced multimodal embeddings (with an image fingerprint for
-    /// multi-turn prefix isolation) for the next engine prefill.
-    fn set_pending_image_prefill(&mut self, _image_hash: u64, _embeds: Vec<f32>) {}
-
-    /// Clear any staged multimodal embeddings after a declined engine run.
-    fn clear_pending_image_prefill(&mut self) {}
 
     /// Whether a pipeline-parallel mesh that the bundle keeps itself is
     /// active (Qwen4 PP). Default `false`, also for a model that owns its

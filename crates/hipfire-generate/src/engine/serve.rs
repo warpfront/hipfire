@@ -1082,6 +1082,7 @@ impl Driver {
                 live.prompt.len(),
                 repeated,
                 live.history,
+                hipfire_runtime::vision::MediaIdentity::empty(),
             );
             match live.held {
                 Some(Place::Resident) => {
@@ -1337,15 +1338,34 @@ fn speculative(
     }
 }
 
-/// Record index and the number of matching KV rows to move.
+/// Record index and the number of matching KV rows to move (text-only wrapper).
 fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<(usize, usize)> {
+    continued_record_media(records, prompt, None)
+}
+
+/// Media-aware record continuation: rejects records whose media identity differs
+/// across the reused prefix or swaps text and multimodal turns.
+fn continued_record_media(
+    records: &[LaneRecord],
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
+) -> Option<(usize, usize)> {
+    let empty = hipfire_runtime::vision::MediaIdentity::empty();
+    let prompt_media = media.unwrap_or(&empty);
     records
         .iter()
         .enumerate()
         .filter(|(_, r)| prompt.len() > r.prompt_len)
+        .filter(|(_, r)| r.media.is_empty() == prompt_media.is_empty())
         .filter_map(|(at, r)| {
             let rows = hipfire_runtime::prefix::continuation(&r.tokens, r.required, prompt);
-            (rows > 0).then_some((at, rows))
+            if rows == 0 || !r.media.prefix_matches(prompt_media, rows) {
+                return None;
+            }
+            if !prompt_media.is_empty() && !prompt_media.has_covered_slot(rows) {
+                return None;
+            }
+            Some((at, rows))
         })
         .max_by_key(|&(_, rows)| rows)
 }
@@ -1396,6 +1416,39 @@ pub(super) fn plan_reuse(
     records: &mut Vec<LaneRecord>,
     gpus: &mut Gpus,
     prompt: &[u32],
+    drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<usize, LaneTransferError> {
+    plan_reuse_media(state, records, gpus, prompt, None, drafter)
+}
+
+/// Pure read-only preview of [`plan_reuse_media`]: computes the expected reuse
+/// length from resident state and parked [`LaneRecord`]s without mutating any
+/// GPU or lane state.
+pub(super) fn peek_reuse_media(
+    state: &dyn ArchModel,
+    records: &[LaneRecord],
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    drafter: Option<&dyn Speculator>,
+) -> usize {
+    let resident = match drafter {
+        Some(drafter) => Plan::reuse_media(state, drafter, prompt, media),
+        None => state.session_plan_media(prompt, SessionRoute::Ar, media),
+    };
+    match continued_record_media(records, prompt, media) {
+        Some((_, rows)) if rows >= resident => rows,
+        _ => resident,
+    }
+}
+
+/// Media-aware [`plan_reuse`]: validates `media` on both the resident session
+/// cache and parked [`LaneRecord`]s before moving state.
+pub(super) fn plan_reuse_media(
+    state: &mut dyn ArchModel,
+    records: &mut Vec<LaneRecord>,
+    gpus: &mut Gpus,
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
     mut drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<usize, LaneTransferError> {
     if let [gpu] = &mut gpus.devices[..] {
@@ -1403,11 +1456,11 @@ pub(super) fn plan_reuse(
             .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
     }
     let plan = |state: &dyn ArchModel, drafter: Option<&dyn Speculator>| match drafter {
-        Some(drafter) => Plan::reuse(state, drafter, prompt),
-        None => state.session_plan(prompt, SessionRoute::Ar),
+        Some(drafter) => Plan::reuse_media(state, drafter, prompt, media),
+        None => state.session_plan_media(prompt, SessionRoute::Ar, media),
     };
     let resident = plan(&*state, drafter.as_deref());
-    let Some((at, rows)) = continued_record(records, prompt) else {
+    let Some((at, rows)) = continued_record_media(records, prompt, media) else {
         return Ok(resident);
     };
     // A parked lane must not displace a longer resident continuation.
@@ -1439,6 +1492,7 @@ fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u6
             required: at,
             tokens: prompt[..at].to_vec(),
             prompt_len: 0,
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
         }),
         _ => lanes.free_lane(tag),
     }
@@ -1464,6 +1518,7 @@ fn committed_record(
     prompt_len: usize,
     repeated: Option<usize>,
     tokens: Vec<u32>,
+    media: hipfire_runtime::vision::MediaIdentity,
 ) -> LaneRecord {
     let required = if route == GenerationRoute::LlamaAr {
         prompt_len
@@ -1475,6 +1530,7 @@ fn committed_record(
         required,
         tokens,
         prompt_len,
+        media,
     }
 }
 
@@ -1739,6 +1795,7 @@ fn park_cancelled(
             required: ran.len(),
             tokens: ran.to_vec(),
             prompt_len: 0,
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
         });
     } else {
         cancel_lane(lanes, &mut runner.records, tag, prompt);
@@ -2039,7 +2096,7 @@ impl<'a> Ctx<'a> {
             },
             exit => exit,
         };
-        let live = self.lives[idx]
+        let mut live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
         live.publish_fallback();
@@ -2904,8 +2961,16 @@ mod tests {
 
     #[test]
     fn llama_followup_reuses_only_the_matching_part_of_the_answer() {
-        let record =
-            |route, repeated| committed_record(route, 1, 2, repeated, vec![10, 11, 12, 198, 198]);
+        let record = |route, repeated| {
+            committed_record(
+                route,
+                1,
+                2,
+                repeated,
+                vec![10, 11, 12, 198, 198],
+                hipfire_runtime::vision::MediaIdentity::empty(),
+            )
+        };
         // The text renderer encodes the two generated newlines as one token.
         let followup = [10, 11, 12, 1116, 20, 21];
         let records = [record(GenerationRoute::LlamaAr, None)];
@@ -2927,6 +2992,43 @@ mod tests {
             continued_record(&records, &[10, 11, 12, 198, 198, 20]),
             Some((0, 5))
         );
+    }
+
+    #[test]
+    fn continued_record_media_isolates_swapped_images_and_text_turns() {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaIdentity, MediaSlot};
+        let fp_a = ImageFingerprint::from_bytes(b"img-A");
+        let fp_b = ImageFingerprint::from_bytes(b"img-B");
+        let media_a = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: fp_a,
+            slot_start: 2,
+            len: 3,
+        }]);
+        let media_b = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: fp_b,
+            slot_start: 2,
+            len: 3,
+        }]);
+        let records = [LaneRecord {
+            tag: 7,
+            tokens: vec![220, 151666, 151665, 151665, 151665, 151667, 42, 43],
+            required: 6,
+            prompt_len: 7,
+            media: media_a.clone(),
+        }];
+        let followup = [220, 151666, 151665, 151665, 151665, 151667, 99, 100];
+        // Same image matches across the visual span.
+        assert_eq!(
+            continued_record_media(&records, &followup, Some(&media_a)),
+            Some((0, 6))
+        );
+        // Same-size swapped image must not reuse the record.
+        assert_eq!(
+            continued_record_media(&records, &followup, Some(&media_b)),
+            None
+        );
+        // Text-only turn after image turn must not reuse the record.
+        assert_eq!(continued_record_media(&records, &followup, None), None);
     }
 
     /// HIPF-1404 S1: handoffs of two assignment passes reach the singleton

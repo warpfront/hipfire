@@ -35,6 +35,7 @@ pub mod run;
 pub mod sched;
 pub mod serve;
 pub mod spec;
+pub mod vision;
 
 use hipfire_runtime::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use hipfire_runtime::spec::{SpecStep, Speculator};
