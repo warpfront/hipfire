@@ -3121,13 +3121,13 @@ type Qwen4PlacementCensus = (
     Option<u64>,
 );
 
-/// The number of trunk expert layers the unset-layer placement keeps in VRAM for `census`
-/// (`inputs.num_hidden_layers`: every trunk layer): the fully resident verdict exactly as
-/// [`qwen4_decide_placement`] takes it, else the whole-layer `auto` count
+/// The number of resident MoE layers, including the MTP experts only when the
+/// fully resident verdict covers them. Use the same fit as
+/// [`qwen4_decide_placement`], else the whole-layer `auto` count
 /// ([`qwen4_shared_auto_whole_layers`], the staged charges the load applies). `inputs` carries
 /// the load's capacity and policy facts; its census-derived fields are replaced from `census`.
 /// A census no placement can hold (even with every expert in host RAM) keeps none.
-fn qwen4_resident_trunk_layers(
+fn qwen4_resident_moe_layers(
     inputs: &Qwen4SharedPlacementInputs,
     routed_bytes: u64,
     census: &Qwen4PlacementCensus,
@@ -3160,7 +3160,7 @@ fn qwen4_resident_trunk_layers(
         reserve.bytes(),
     )?;
     if fit.fits {
-        return Ok(inputs.num_hidden_layers);
+        return Ok(inputs.moe_layers);
     }
     let charges = qwen4_shared_charges(layer_experts, true, inputs.slab_stage, 0)?;
     Ok(qwen4_shared_auto_whole_layers(&inputs, &charges)
@@ -3168,13 +3168,14 @@ fn qwen4_resident_trunk_layers(
 }
 
 /// Whether the unset-layer placement keeps every trunk expert layer in VRAM for `census`
-/// ([`qwen4_resident_trunk_layers`] covers them all).
+/// ([`qwen4_resident_moe_layers`] covers them all).
+#[cfg(test)]
 fn qwen4_places_every_layer(
     inputs: &Qwen4SharedPlacementInputs,
     routed_bytes: u64,
     census: &Qwen4PlacementCensus,
 ) -> Result<bool, String> {
-    Ok(qwen4_resident_trunk_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
+    Ok(qwen4_resident_moe_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
 }
 
 /// Residency-first placement: the prefill chunk below `requested` that keeps the most trunk
@@ -3192,15 +3193,23 @@ fn qwen4_residency_first(
     policy: hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy,
     mut census_at: impl FnMut(usize) -> Result<Qwen4PlacementCensus, String>,
 ) -> Result<Option<(usize, Qwen4PlacementCensus, usize)>, String> {
+    // Even with speculation off, a trunk-only fit can leave the MTP
+    // experts mapped on the host. Layers-first can avoid that mapping
+    // by trying a smaller rung. Sealed S1 still targets the trunk only.
+    let goal = if policy.layers_first {
+        inputs.moe_layers
+    } else {
+        inputs.num_hidden_layers
+    };
     let mut judged = Vec::new();
     let rows = hipfire_arch_qwen4::expert_residency::residency_first_chunk(
         requested,
-        inputs.num_hidden_layers,
+        goal,
         policy,
         |rows| {
             let census = census_at(rows)?;
-            let layers = qwen4_resident_trunk_layers(inputs, routed_bytes, &census)?;
-            judged.push((rows, census, layers));
+            let layers = qwen4_resident_moe_layers(inputs, routed_bytes, &census)?;
+            judged.push((rows, census, layers.min(inputs.num_hidden_layers)));
             Ok(layers)
         },
     )?;
@@ -8237,7 +8246,7 @@ fn load_qwen4_rank_unscoped(
                 .map_or(0, |(free, _)| free as u64 / MIB);
             if layers >= config.num_hidden_layers {
                 eprintln!(
-                    "  qwen4 residency-first placement: every expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    "  qwen4 residency-first placement: every trunk expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
                     census.2.bytes() / MIB,
                 );
             } else {
@@ -8270,7 +8279,7 @@ fn load_qwen4_rank_unscoped(
     let slowlink_profile = if let Some(rows) = residency_first_rows {
         if residency_first_every_layer {
             eprintln!(
-                "  qwen4 slow-link prefill (S1): not selected (every expert layer is resident at a {rows}-row prefill chunk: nothing streams); incumbent placement unchanged"
+                "  qwen4 slow-link prefill (S1): not selected (every trunk expert layer is resident at a {rows}-row prefill chunk); incumbent placement unchanged"
             );
         } else {
             eprintln!(
@@ -21167,12 +21176,13 @@ mod qwen4_residency_first_tests {
     }
 
     fn layers_long(rows: usize, qsa_context: u64) -> usize {
-        qwen4_resident_trunk_layers(
+        qwen4_resident_moe_layers(
             &inputs(FREE_LONG),
             ROUTED,
             &census_long(rows, qsa_context).unwrap(),
         )
         .unwrap()
+        .min(TRUNK_LAYERS)
     }
 
     /// The trunk layers each chunk rung keeps at the 131K context are the ones the loads logged
