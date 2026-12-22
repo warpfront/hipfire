@@ -51,6 +51,10 @@ use std::fmt;
 /// qualified cells and lane rows).
 pub const HIP_7_16_26385: &str = "HIP version: 7.16.26385-0000000";
 
+/// `hipcc --version` first line of ROCm 10.2.0: HIP 7.17.26434, AMD clang 24 (build
+/// `bdc35841c97f`). Claims qualified under it list it beside [`HIP_7_16_26385`].
+pub const HIP_7_17_26434: &str = "HIP version: 7.17.26434-0000000";
+
 /// `hipcc --version` first line of ROCm 7.2.0 (HIP 7.2.26015, AMD clang 22 `roc-7.2.0`).
 pub const HIP_7_2_26015: &str = "HIP version: 7.2.26015-fc0010cf6a";
 

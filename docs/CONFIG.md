@@ -799,12 +799,14 @@ the exact target, so the output law is unchanged.
 **Exactness cells apply only under the toolchain they were qualified on.** hipfire builds its
 hipcc kernels with the machine's own ROCm toolchain (or loads the release kernel pack, built
 with HIP 7.16 / clang 24), and another compiler schedules the same source differently: under
-ROCm 7.2.0's compiler the shipped row-exact verify gate fails every multi-row window on gfx1151
-that passes under HIP 7.16. A qualified 35B-A3B cell therefore records the toolchains its gate
-receipts ran under (`MOE35B_QUALIFIED_CELLS` in `crates/hipfire-arch-qwen4/src/gpu_forward.rs`,
-data in `crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`): the `hipcc --version` first
-line (`HIP version: 7.16.26385-0000000`, ROCm 10.1.0, on both architectures; on gfx1201 also
-ROCm 7.2.0 and 7.2.1), the digest of the compile inputs
+ROCm 7.2.0's compiler the row-exact verify gate failed every multi-row window on gfx1151 that
+passes under HIP 7.16 (measured before the gate/up accumulation order was pinned in source;
+gfx1151 has not been re-measured under ROCm 7.2.x since). A qualified 35B-A3B cell therefore
+records the toolchains its gate receipts ran under (`MOE35B_QUALIFIED_CELLS` in
+`crates/hipfire-arch-qwen4/src/gpu_forward.rs`, data in
+`crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`): the `hipcc --version` first line
+(`HIP version: 7.16.26385-0000000`, ROCm 10.1.0, on both architectures; on gfx1201 also
+ROCm 7.2.0, ROCm 7.2.1 and HIP 7.17.26434, ROCm 10.2.0), the digest of the compile inputs
 (the compiler build, the driver's job lines, the device-library bitcode and every header the
 preprocessor opens: the version line does not pin the files behind the compiler), and the
 `.text` digests of the exactness-critical gate/up objects. A load takes the cell only when

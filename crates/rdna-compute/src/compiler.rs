@@ -768,6 +768,16 @@ impl KernelCompiler {
             flags
         } else if arch == "gfx1151" && gfx1151_cumode_modules.contains(name) {
             vec!["-mcumode".to_owned()]
+        } else if name == "qwen4_gemv_bf16_xf32_otile" {
+            // Only the gfx1201 kernel registry builds this module, so the name scopes the flag
+            // to gfx1201. Its pipelined entries pin their load issue points with
+            // `sched_barrier`, which the IR-level SLP vectorizer does not respect: HIP 7.17's SLP
+            // gathers the products of all pipelined groups into one vector after the last
+            // barrier, keeps every group's loads live at once and spills (228 to 1932 bytes of
+            // scratch, which the PM4 tape refuses). Without SLP no entry uses scratch under HIP
+            // 7.16 or 7.17; HIP 7.16 builds every entry but the six `x4_rows_otile_o2_r<R>` to
+            // the same code, and ROCm 7.2.0 / 7.2.1 build all of them to the same code.
+            vec!["-fno-slp-vectorize".to_owned()]
         } else {
             Vec::new()
         }
