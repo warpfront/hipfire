@@ -1526,6 +1526,8 @@ fn load_admitted_model(args: &Args, gpu: &mut Gpu) -> R<hipfire_loader::LoadedMo
             None,
         ),
     };
+    let rank_arch_strings = hipfire_loader::admission::visible_hip_rank_archs(&gpu);
+    let rank_archs: Vec<&str> = rank_arch_strings.iter().map(String::as_str).collect();
     let mut admission = admit_source_with_options(
         &args.model,
         1,
@@ -1547,6 +1549,7 @@ fn load_admitted_model(args: &Args, gpu: &mut Gpu) -> R<hipfire_loader::LoadedMo
             vmm_runtime_refusal: gpu.vmm_runtime_refusal().as_deref(),
             free_vram_bytes: gpu.device_mem_info().ok().map(|(free, _)| free),
             unified_memory: gpu.is_uma(),
+            rank_archs: (!rank_archs.is_empty()).then_some(rank_archs.as_slice()),
         },
         SourceAdmissionOptions {
             spec,

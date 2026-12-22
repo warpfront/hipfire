@@ -698,6 +698,7 @@ fn analyze_model(
     };
     apply_dflash_vram_floor(&mut params, device, &mut result.notes);
     let mut inputs = admission_inputs(&params);
+    inputs.rank_archs = machine.devices.iter().map(|d| d.arch.as_str()).collect();
     // An emulated device's free memory already excludes the HIP runtime the
     // projection charges, so hand it back (a cold real card needs no hand-back).
     inputs.runtime_in_free =
@@ -2176,6 +2177,9 @@ struct AdmissionInputs<'a> {
     /// HIP runtime bytes the device's free memory already excludes (an
     /// emulated device), handed back because the projection charges them.
     runtime_in_free: u64,
+    /// Architectures of all visible devices in logical rank order (for
+    /// multi-GPU `tp`/`pp` VMM admission).
+    rank_archs: Vec<&'a str>,
 }
 
 impl AdmissionInputs<'_> {
@@ -2197,6 +2201,7 @@ impl AdmissionInputs<'_> {
                 })
                 .and_then(|n| usize::try_from(n).ok()),
             unified_memory: device.unified_memory,
+            rank_archs: (!self.rank_archs.is_empty()).then_some(self.rank_archs.as_slice()),
         }
     }
 
@@ -2400,6 +2405,7 @@ fn admission_inputs(params: &Value) -> AdmissionInputs<'_> {
         draft_charge: 0,
         checkpoint_charge: 0,
         runtime_in_free: 0,
+        rank_archs: Vec::new(),
     }
 }
 
@@ -3150,7 +3156,14 @@ mod tests {
         assert_eq!(OverridesEcho::from(&args).flags(), " --tp 2");
         let load = model_params(&paths, "example:mq4", None, None, &model, &args).unwrap();
         assert_eq!(load.params["tp"], 2);
-        assert_eq!(admission_inputs(&load.params).tp, 2);
+        let mut inputs = admission_inputs(&load.params);
+        assert_eq!(inputs.tp, 2);
+        assert_eq!(inputs.hints(&device()).rank_archs, None);
+        inputs.rank_archs = vec!["gfx1151", "gfx906"];
+        assert_eq!(
+            inputs.hints(&device()).rank_archs,
+            Some(&["gfx1151", "gfx906"][..])
+        );
         // One rank is the default: nothing is sent, admission reads tp = 1.
         let one = fit_args(&["--tp", "1"]);
         let load = model_params(&paths, "example:mq4", None, None, &model, &one).unwrap();

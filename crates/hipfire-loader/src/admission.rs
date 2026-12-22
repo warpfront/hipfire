@@ -153,6 +153,100 @@ fn qwen35_gfx1151_fwht_k_override(
         })
 }
 
+/// Why any participating rank's architecture has no tested VMM KV path for the
+/// selected KV mode/axes, or `None` when every participating rank is admitted.
+///
+/// Order-independent: `["gfx906", "gfx1151"]` and `["gfx1151", "gfx906"]`
+/// produce the exact same verdict and reason. An empty `rank_archs` slice falls
+/// back to `[primary_arch]` so missing rank metadata never admits VMM by
+/// vacuous truth.
+fn vmm_kv_arch_refusal(
+    primary_arch: &str,
+    rank_archs: &[&str],
+    arch_id: u32,
+    tp: usize,
+    mode_raw: &str,
+    k_raw: Option<&str>,
+    v_raw: Option<&str>,
+) -> Option<String> {
+    let fallback = [primary_arch];
+    let ranks = if rank_archs.is_empty() {
+        &fallback[..]
+    } else {
+        rank_archs
+    };
+    let mut unsupported: Vec<&str> = ranks
+        .iter()
+        .copied()
+        .filter(|&arch| {
+            arch != "gfx1201"
+                && !qwen35_gfx11_vmm_supported(arch, arch_id, tp, mode_raw, k_raw, v_raw)
+        })
+        .collect();
+    if unsupported.is_empty() {
+        return None;
+    }
+    unsupported.sort_unstable();
+    unsupported.dedup();
+    if unsupported.len() == 1 {
+        Some(format!(
+            "{} has no tested VMM KV path for the selected --kv-mode",
+            unsupported[0]
+        ))
+    } else {
+        Some(format!(
+            "{} have no tested VMM KV path for the selected --kv-mode",
+            unsupported.join(", ")
+        ))
+    }
+}
+
+/// Order-independent Qwen4 VMM refusal across every participating rank.
+fn qwen4_vmm_ranks_refusal(
+    primary_arch: &str,
+    rank_archs: &[&str],
+    vmm_runtime_available: bool,
+) -> Option<String> {
+    let fallback = [primary_arch];
+    let ranks = if rank_archs.is_empty() {
+        &fallback[..]
+    } else {
+        rank_archs
+    };
+    let mut unique_sorted: Vec<&str> = ranks.to_vec();
+    unique_sorted.sort_unstable();
+    unique_sorted.dedup();
+    unique_sorted
+        .into_iter()
+        .find_map(|arch| hipfire_arch_qwen4::qwen4_vmm_refusal(arch, vmm_runtime_available))
+}
+
+/// Architectures of every HIP-visible device in logical ordinal order (`0..N-1`).
+///
+/// Pure property query (`hipGetDeviceCount` + `hipGetDeviceProperties`): creates
+/// no device context and allocates nothing. Returns an empty vector if any rank
+/// query fails so admission falls back to KFD / primary `gpu_arch`.
+pub fn visible_hip_rank_archs(gpu: &rdna_compute::Gpu) -> Vec<String> {
+    let Ok(raw_count) = gpu.hip.device_count() else {
+        return Vec::new();
+    };
+    let count = raw_count.max(0) as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut archs = Vec::with_capacity(count);
+    for ordinal in 0..count {
+        if ordinal as i32 == gpu.device_id {
+            archs.push(gpu.arch.clone());
+        } else if let Ok(arch) = gpu.hip.get_arch(ordinal as i32) {
+            archs.push(arch);
+        } else {
+            return Vec::new();
+        }
+    }
+    archs
+}
+
 #[derive(Clone, Copy)]
 pub struct KvBackendHints<'a> {
     pub kv_mode: Option<&'a str>,
@@ -171,6 +265,10 @@ pub struct KvBackendHints<'a> {
     /// device's own fact). The Qwen3.5 projection keeps the token embedding in
     /// VRAM there (`memory.embed_host` applies to discrete GPUs only).
     pub unified_memory: bool,
+    /// Architecture strings of the visible/participating ranks in logical rank
+    /// order (`0..N-1`). `None` falls back to KFD startup devices when a
+    /// multi-device load agrees on rank 0, else `[gpu_arch]`.
+    pub rank_archs: Option<&'a [&'a str]>,
 }
 
 impl KvBackendHints<'_> {
@@ -185,6 +283,7 @@ impl KvBackendHints<'_> {
             vmm_runtime_refusal: Some("no device was probed"),
             free_vram_bytes: None,
             unified_memory: false,
+            rank_archs: None,
         }
     }
 }
@@ -2182,6 +2281,7 @@ mod qwen35_projection_tests {
             vmm_runtime_refusal: None,
             free_vram_bytes: Some(free),
             unified_memory: false,
+            rank_archs: None,
         }
     }
 
@@ -2787,6 +2887,83 @@ fn visible_device_ranks(gpu_arch: &str, needed: usize) -> Vec<AdmittedRank> {
             arch: gpu_arch.to_string(),
         })
         .collect()
+}
+
+/// Visible device count preferring caller-supplied `hinted_ranks` when
+/// non-empty, else [`visible_device_count`].
+fn effective_visible_device_count(hinted_ranks: Option<&[&str]>) -> Option<usize> {
+    if let Some(archs) = hinted_ranks.filter(|archs| !archs.is_empty()) {
+        return Some(archs.len());
+    }
+    visible_device_count()
+}
+
+/// Visible ranks preferring caller-supplied `hinted_ranks` (keeping KFD PCI
+/// identities when the KFD startup device list matches the hinted archs in
+/// prefix order), else [`visible_device_ranks`].
+fn visible_device_ranks_with_hint(
+    gpu_arch: &str,
+    needed: usize,
+    hinted_ranks: Option<&[&str]>,
+) -> Vec<AdmittedRank> {
+    if let Some(archs) = hinted_ranks.filter(|archs| !archs.is_empty()) {
+        if let Some(devices) = hipfire_config::devices::startup_devices() {
+            if devices.len() >= archs.len()
+                && devices[..archs.len()]
+                    .iter()
+                    .zip(archs.iter())
+                    .all(|(device, arch)| device.arch == *arch)
+            {
+                return visible_ranks(&devices[..archs.len()]);
+            }
+        }
+        return archs
+            .iter()
+            .enumerate()
+            .map(|(logical, arch)| AdmittedRank {
+                logical,
+                device_ordinal: logical as i32,
+                pci_bus_id: None,
+                arch: (*arch).to_string(),
+            })
+            .collect();
+    }
+    visible_device_ranks(gpu_arch, needed)
+}
+
+/// Architecture string of every rank participating in a load of `needed`
+/// devices (`mesh_shape.n_devices()`), in logical rank order.
+///
+/// Precedence:
+/// 1. Caller-supplied `hinted` (`KvBackendHints::rank_archs`), truncated to
+///    the `needed` participating ranks (so an idle extra visible GPU never
+///    vetoes a single-device load). An empty slice falls through.
+/// 2. For multi-device loads (`needed > 1`) without caller hints, KFD startup
+///    devices (`hipfire_config::devices::startup_devices`) when they cover
+///    `needed` ranks and rank 0 agrees with `gpu_arch` (so synthetic CPU tests
+///    on a multi-GPU host do not inherit unrelated host KFD architectures).
+/// 3. Otherwise `[gpu_arch]`.
+fn participating_rank_archs(gpu_arch: &str, needed: usize, hinted: Option<&[&str]>) -> Vec<String> {
+    let needed = needed.max(1);
+    if let Some(archs) = hinted.filter(|archs| !archs.is_empty()) {
+        return archs
+            .iter()
+            .take(needed)
+            .map(|arch| (*arch).to_string())
+            .collect();
+    }
+    if needed > 1 {
+        if let Some(devices) = hipfire_config::devices::startup_devices() {
+            if devices.len() >= needed && devices[0].arch == gpu_arch {
+                return devices
+                    .into_iter()
+                    .take(needed)
+                    .map(|device| device.arch)
+                    .collect();
+            }
+        }
+    }
+    vec![gpu_arch.to_string()]
 }
 
 /// How logical ranks bind to the visible devices.
@@ -3419,14 +3596,18 @@ pub fn admit_source_with_options(
     // Refuse before backend selection or sequence budgeting, even without VMM
     // runtime/platform support; only an explicit legacy request opts out.
     if request != KvBackendRequest::Explicit(KvBackend::Legacy)
-        && qwen35_gfx1151_fwht_k_override(
-            gpu_arch,
-            arch_id,
-            hints
-                .kv_mode
-                .unwrap_or_else(|| hipfire_runtime::config::get().kv_mode.as_str()),
-            hints.kv_k,
-        )
+        && participating_rank_archs(gpu_arch, tp.max(pp), hints.rank_archs)
+            .iter()
+            .any(|arch| {
+                qwen35_gfx1151_fwht_k_override(
+                    arch,
+                    arch_id,
+                    hints
+                        .kv_mode
+                        .unwrap_or_else(|| hipfire_runtime::config::get().kv_mode.as_str()),
+                    hints.kv_k,
+                )
+            })
     {
         return Err(
             "Qwen KV admission: no certified gfx1151 VMM FWHT path for the kv_k override; use --kv-backend legacy"
@@ -3517,7 +3698,7 @@ pub fn admit_source_with_options(
             pp,
             tp,
             gpu_arch,
-            visible_device_count(),
+            effective_visible_device_count(hints.rank_archs),
             hipfire_runtime::config::get().emulate_gpus.is_some(),
         ) {
             return Err(refusal);
@@ -3582,7 +3763,7 @@ pub fn admit_source_with_options(
                 tp,
                 ep,
                 admitted.config.num_hidden_layers,
-                &visible_device_ranks(gpu_arch, pp),
+                &visible_device_ranks_with_hint(gpu_arch, pp, hints.rank_archs),
                 gpu_arch,
                 hipfire_runtime::config::get().emulate_gpus.is_some(),
                 policy,
@@ -3623,7 +3804,9 @@ pub fn admit_source_with_options(
         let carrier = carrier_res?;
         // #666 G2: refuse an unsatisfiable rank count before any teardown or
         // GPU init (`init_ep` needs one device per rank).
-        if let Some(refusal) = tp_geometry_refusal(tp, visible_device_count()) {
+        if let Some(refusal) =
+            tp_geometry_refusal(tp, effective_visible_device_count(hints.rank_archs))
+        {
             return Err(refusal);
         }
         // The mesh axis (MoE -> Ep, dense -> Tp) and the carrier's own
@@ -3648,9 +3831,11 @@ pub fn admit_source_with_options(
         // with the resident model already gone). Runs after the carrier's
         // own topology refusal so currently-refused archs keep their message;
         // only sources that would otherwise proceed to GPU init reach this.
-        if let Some(refusal) =
-            pp_geometry_refusal(pp, source_n_layers(&source), visible_device_count())
-        {
+        if let Some(refusal) = pp_geometry_refusal(
+            pp,
+            source_n_layers(&source),
+            effective_visible_device_count(hints.rank_archs),
+        ) {
             return Err(refusal);
         }
         let topology = if pp > 1 {
@@ -3675,8 +3860,15 @@ pub fn admit_source_with_options(
     // Qwen4 owns its own VMM QSA layout and certification (gfx1151/gfx1201), so
     // its capability replaces the Qwen/KvCache predicates below; its
     // topology is Single by the refusals above.
+    let vmm_rank_archs =
+        participating_rank_archs(gpu_arch, mesh_shape.n_devices(), hints.rank_archs);
+    let vmm_rank_arch_refs: Vec<&str> = vmm_rank_archs.iter().map(String::as_str).collect();
     let unsupported = if arch_id == QWEN4_ARCH_ID {
-        hipfire_arch_qwen4::qwen4_vmm_refusal(gpu_arch, hints.vmm_runtime_refusal.is_none())
+        qwen4_vmm_ranks_refusal(
+            gpu_arch,
+            &vmm_rank_arch_refs,
+            hints.vmm_runtime_refusal.is_none(),
+        )
     } else if heterogeneous_reason {
         Some(
             "this mixed-GPU DeepSeek setup keeps its compressor cache in a layout the VMM backend cannot manage"
@@ -3688,21 +3880,18 @@ pub fn admit_source_with_options(
         ))
     } else if let Some(reason) = hipfire_config::devices::vmm_kv_platform_refusal() {
         Some(reason)
-    } else if gpu_arch != "gfx1201"
-        && !qwen35_gfx11_vmm_supported(
-            gpu_arch,
-            arch_id,
-            tp,
-            hints
-                .kv_mode
-                .unwrap_or(hipfire_runtime::config::get().kv_mode.as_str()),
-            hints.kv_k,
-            hints.kv_v,
-        )
-    {
-        Some(format!(
-            "{gpu_arch} has no tested VMM KV path for the selected --kv-mode"
-        ))
+    } else if let Some(reason) = vmm_kv_arch_refusal(
+        gpu_arch,
+        &vmm_rank_arch_refs,
+        arch_id,
+        tp,
+        hints
+            .kv_mode
+            .unwrap_or(hipfire_runtime::config::get().kv_mode.as_str()),
+        hints.kv_k,
+        hints.kv_v,
+    ) {
+        Some(reason)
     } else if pp > 1 {
         Some("pipeline parallelism (topology.pp > 1) does not support VMM KV".to_string())
     } else if tp_moe && arch_id == 9 {
@@ -4013,7 +4202,7 @@ pub fn admit_source_with_options(
                         numerical_policy,
                         pp,
                         carrier.pp_layer_count(&source)?,
-                        &visible_device_ranks(gpu_arch, pp),
+                        &visible_device_ranks_with_hint(gpu_arch, pp, hints.rank_archs),
                         gpu_arch,
                         hipfire_runtime::config::get().emulate_gpus.is_some(),
                         transport,
@@ -4036,7 +4225,8 @@ pub fn admit_source_with_options(
             } else {
                 RankBinding::Visible
             };
-            let visible = visible_device_ranks(gpu_arch, shape.n_devices());
+            let visible =
+                visible_device_ranks_with_hint(gpu_arch, shape.n_devices(), hints.rank_archs);
             let family = carrier.map_or_else(|| format!("arch{arch_id}"), |c| c.name().to_string());
             let mesh = admit_mesh(
                 shape,
@@ -5815,6 +6005,7 @@ mod tests {
                 vmm_runtime_refusal: None,
                 free_vram_bytes: None,
                 unified_memory: false,
+                rank_archs: None,
             };
             let admit = |request, arch| {
                 super::super::admit_source(
@@ -5835,6 +6026,200 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains("gfx940") && error.contains("legacy"));
             cleanup(&trunk);
+        }
+
+        /// HIPF-1586: multi-GPU automatic KV backend admission must evaluate
+        /// every participating rank's architecture so device order never flips
+        /// the selected backend or silently hands VMM KV to an untested arch
+        /// placed at rank > 0.
+        #[test]
+        fn mixed_arch_tp_vmm_selection_checks_every_participating_rank() {
+            let trunk = write_hfq("kv-mixed-arch-tp", 5, false);
+            let path = trunk.to_str().unwrap();
+            let admit =
+                |tp: usize, request: KvBackendRequest, ranks: &[&str], kv_k: Option<&str>| {
+                    let hints = KvBackendHints {
+                        kv_mode: Some("q8"),
+                        kv_k,
+                        kv_v: None,
+                        qwen_default_q8: true,
+                        kv_adaptive: None,
+                        deepseek4_heterogeneous: false,
+                        vmm_runtime_refusal: None,
+                        free_vram_bytes: None,
+                        unified_memory: false,
+                        rank_archs: Some(ranks),
+                    };
+                    super::super::admit_source(
+                        path, tp, 1, request, None, ranks[0], None, "auto", None, 4096, hints,
+                    )
+                };
+
+            // Both orders of MI50 (gfx906) + Strix Halo (gfx1151) under --tp 2
+            // must select legacy with the identical reason naming gfx906.
+            let ab = admit(2, KvBackendRequest::Automatic, &["gfx906", "gfx1151"], None)
+                .expect("0,1 mixed-arch tp=2 admits with legacy fallback");
+            let ba = admit(2, KvBackendRequest::Automatic, &["gfx1151", "gfx906"], None)
+                .expect("1,0 mixed-arch tp=2 admits with legacy fallback");
+            assert_eq!(ab.kv_backend, KvBackend::Legacy);
+            assert_eq!(ba.kv_backend, KvBackend::Legacy);
+            assert_eq!(ab.kv_backend_reason, ba.kv_backend_reason);
+            assert_eq!(
+                ab.kv_backend_reason.as_deref(),
+                Some("gfx906 has no tested VMM KV path for the selected --kv-mode")
+            );
+            assert_eq!(
+                ab.mesh
+                    .ranks
+                    .iter()
+                    .map(|r| r.arch.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gfx906", "gfx1151"]
+            );
+            assert_eq!(
+                ba.mesh
+                    .ranks
+                    .iter()
+                    .map(|r| r.arch.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gfx1151", "gfx906"]
+            );
+
+            // Explicit VMM refuses identically in both orders; explicit legacy
+            // succeeds identically with no automatic fallback reason.
+            for ranks in [&["gfx906", "gfx1151"][..], &["gfx1151", "gfx906"][..]] {
+                let err = admit(2, KvBackendRequest::Explicit(KvBackend::Vmm), ranks, None)
+                    .map(|_| ())
+                    .expect_err("explicit vmm must refuse when any rank lacks tested VMM KV");
+                assert!(
+                    err.contains("gfx906") && err.contains("--kv-backend legacy"),
+                    "{ranks:?}: {err}"
+                );
+                let legacy = admit(
+                    2,
+                    KvBackendRequest::Explicit(KvBackend::Legacy),
+                    ranks,
+                    None,
+                )
+                .expect("explicit legacy admits");
+                assert_eq!(legacy.kv_backend, KvBackend::Legacy);
+                assert!(legacy.kv_backend_reason.is_none());
+            }
+
+            // Mixed-arch pairs where every participating rank supports VMM keep
+            // automatic VMM in both orders.
+            for ranks in [
+                &["gfx1151", "gfx1201"][..],
+                &["gfx1201", "gfx1151"][..],
+                &["gfx1100", "gfx1151"][..],
+                &["gfx1151", "gfx1100"][..],
+            ] {
+                let admitted = admit(2, KvBackendRequest::Automatic, ranks, None)
+                    .expect("all-supported mixed-arch tp=2 admits");
+                assert_eq!(admitted.kv_backend, KvBackend::Vmm, "{ranks:?}");
+                assert!(admitted.kv_backend_reason.is_none(), "{ranks:?}");
+            }
+
+            // Only participating ranks (`0..tp`) govern VMM admission: an idle
+            // unsupported GPU at rank >= tp must not veto VMM.
+            let single_with_idle_mi50 =
+                admit(1, KvBackendRequest::Automatic, &["gfx1151", "gfx906"], None)
+                    .expect("single-GPU gfx1151 with idle rank 1 gfx906 admits");
+            assert_eq!(single_with_idle_mi50.kv_backend, KvBackend::Vmm);
+
+            let three_visible = &["gfx1151", "gfx1151", "gfx906"][..];
+            let tp2_on_first_two = admit(2, KvBackendRequest::Automatic, three_visible, None)
+                .expect("tp=2 on two gfx1151 ranks admits VMM");
+            assert_eq!(tp2_on_first_two.kv_backend, KvBackend::Vmm);
+            let tp3_includes_mi50 = admit(3, KvBackendRequest::Automatic, three_visible, None)
+                .expect("tp=3 including rank 2 gfx906 falls back to legacy");
+            assert_eq!(tp3_includes_mi50.kv_backend, KvBackend::Legacy);
+            assert_eq!(
+                tp3_includes_mi50.kv_backend_reason.as_deref(),
+                Some("gfx906 has no tested VMM KV path for the selected --kv-mode")
+            );
+
+            // Distinct unsupported archs produce an order-independent sorted
+            // reason; duplicate unsupported archs deduplicate to singular.
+            let multi_ab = admit(2, KvBackendRequest::Automatic, &["gfx906", "gfx940"], None)
+                .expect("two unsupported archs fall back to legacy");
+            let multi_ba = admit(2, KvBackendRequest::Automatic, &["gfx940", "gfx906"], None)
+                .expect("two unsupported archs reversed fall back to legacy");
+            assert_eq!(multi_ab.kv_backend, KvBackend::Legacy);
+            assert_eq!(multi_ba.kv_backend, KvBackend::Legacy);
+            assert_eq!(multi_ab.kv_backend_reason, multi_ba.kv_backend_reason);
+            assert_eq!(
+                multi_ab.kv_backend_reason.as_deref(),
+                Some("gfx906, gfx940 have no tested VMM KV path for the selected --kv-mode")
+            );
+            let dup = admit(2, KvBackendRequest::Automatic, &["gfx906", "gfx906"], None)
+                .expect("homogeneous unsupported pair falls back to legacy");
+            assert_eq!(
+                dup.kv_backend_reason.as_deref(),
+                Some("gfx906 has no tested VMM KV path for the selected --kv-mode")
+            );
+
+            // FWHT K override refuses identically regardless of whether gfx1151
+            // is rank 0 or rank 1.
+            for ranks in [&["gfx1100", "gfx1151"][..], &["gfx1151", "gfx1100"][..]] {
+                let err = admit(2, KvBackendRequest::Automatic, ranks, Some("fwht3"))
+                    .map(|_| ())
+                    .expect_err("gfx1151 FWHT K override must refuse regardless of rank order");
+                assert!(
+                    err.contains("no certified gfx1151 VMM FWHT path"),
+                    "{ranks:?}: {err}"
+                );
+            }
+
+            cleanup(&trunk);
+        }
+
+        #[test]
+        fn vmm_rank_arch_helpers_handle_empty_fallback_and_qwen4_order_invariance() {
+            use super::super::{
+                effective_visible_device_count, participating_rank_archs, qwen4_vmm_ranks_refusal,
+                vmm_kv_arch_refusal,
+            };
+
+            // Empty rank slice must fall back to primary_arch, never pass by
+            // vacuous truth.
+            assert_eq!(
+                vmm_kv_arch_refusal("gfx906", &[], 5, 2, "q8", None, None).as_deref(),
+                Some("gfx906 has no tested VMM KV path for the selected --kv-mode")
+            );
+            assert_eq!(
+                vmm_kv_arch_refusal("gfx1151", &[], 5, 2, "q8", None, None),
+                None
+            );
+
+            // Qwen4 multi-rank refusal is identical regardless of rank order
+            // and falls back to primary_arch on an empty slice.
+            let q4_ab = qwen4_vmm_ranks_refusal("gfx906", &["gfx906", "gfx1151"], true);
+            let q4_ba = qwen4_vmm_ranks_refusal("gfx1151", &["gfx1151", "gfx906"], true);
+            assert!(q4_ab.is_some());
+            assert_eq!(q4_ab, q4_ba);
+            assert!(q4_ab.as_deref().unwrap().contains("gfx906"));
+            assert_eq!(
+                qwen4_vmm_ranks_refusal("gfx1151", &["gfx1151", "gfx1201"], true),
+                qwen4_vmm_ranks_refusal("gfx1201", &["gfx1201", "gfx1151"], true)
+            );
+            assert!(qwen4_vmm_ranks_refusal("gfx906", &[], true)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("gfx906")));
+
+            // Participating rank slicing truncates to `needed` and preserves order.
+            assert_eq!(
+                participating_rank_archs("gfx1151", 1, Some(&["gfx1151", "gfx906"])),
+                vec!["gfx1151"]
+            );
+            assert_eq!(
+                participating_rank_archs("gfx1151", 2, Some(&["gfx1151", "gfx906", "gfx940"])),
+                vec!["gfx1151", "gfx906"]
+            );
+            assert_eq!(
+                effective_visible_device_count(Some(&["gfx906", "gfx1151"])),
+                Some(2)
+            );
         }
         /// #1058: a runtime whose `hipMemAddressReserve` fails must resolve the
         /// automatic backend to legacy at admission (before any weight is
@@ -5857,6 +6242,7 @@ mod tests {
                 vmm_runtime_refusal,
                 free_vram_bytes: None,
                 unified_memory: false,
+                rank_archs: None,
             };
             let admit = |request, arch, refusal| {
                 super::super::admit_source(
@@ -6000,6 +6386,7 @@ mod tests {
                             .then_some("the test runtime has no VMM"),
                         free_vram_bytes: None,
                         unified_memory: false,
+                        rank_archs: None,
                     },
                 )
             };
@@ -6074,6 +6461,7 @@ mod tests {
                 vmm_runtime_refusal: None,
                 free_vram_bytes: Some(24 << 30),
                 unified_memory: false,
+                rank_archs: None,
             };
             let omitted = super::super::admit_source(
                 path.to_str().unwrap(),
@@ -6201,6 +6589,7 @@ mod tests {
                     vmm_runtime_refusal: None,
                     free_vram_bytes: free,
                     unified_memory: false,
+                    rank_archs: None,
                 }
             }
 
