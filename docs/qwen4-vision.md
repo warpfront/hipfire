@@ -172,7 +172,12 @@ The implemented image route is **one image, one GPU, cold autoregressive
 generation**. Video, multiple images, and distributed image execution are
 rejected. Speculative image decoding and image prefix/session reuse are outside
 this route. Standard sampling, stop sequences, and the normalized Qwen reasoning
-controls are forwarded to the common AR producer. Final resize dimensions are
+controls are forwarded to the producer. On the G12 engine loop (the default
+`generation.engine_loop = auto` on a Flash-Next load) the image turn runs through
+the shared engine vision seam: `Qwen4Bundle` implements `VisionEncoder`, and
+`MeshFamily::begin_multimodal_prompt` takes the device rows and the three-axis
+position schedule of `PrefillMedia`. A load with a drafter, and `legacy`, keep
+the legacy AR producer. Final resize dimensions are
 checked before allocating the resized image; the attention hard limit is 16,128
 patches. Temporary GPU owners are transactional across upload, each layer, and
 the merger. A failed fence quarantines allocations instead of recycling memory
@@ -191,8 +196,9 @@ The carrier follows these upstream semantics:
   scalar position or the block's last position.
 - During the image request, bypass the NPU trunk plan, one-dimensional QSA
   fusions, lane promotion, retained PM4/AQL replay, and token-only prefix/session
-  caches. Graph capture is refused for this carrier. Request reset releases the
-  image context after GPU completion and restores normal text request policy.
+  caches. Graph capture is refused for this carrier. The end of the turn (the
+  session commit), the next prompt or a request reset releases the image
+  context after GPU completion and restores normal text request policy.
 
 The implementation lives in `hipfire-arch-qwen4`'s `vision` and
 `bundle/image_context` modules, `hipfire-generate/src/qwen4_vision.rs`, and the
@@ -226,9 +232,10 @@ reservation to the nominal pixel target would underprice a supported input.
 
 Architecture debt retained for this port: the Qwen4 adapter reuses the shared
 Qwen35-VL tower, performs the embedding splice through a direct device copy,
-and has a family-specific daemon vision route. The image mRoPE launches remain
-inside the dispatch layer's eager-only closures. Moving the remaining adapter
-orchestration into reusable runtime/dispatch owners is a separate change.
+and keeps its legacy daemon vision route until the legacy loops are removed
+(HIPF-1296). The image mRoPE launches remain inside the dispatch layer's
+eager-only closures. Image decode rows stay on the resident state: the lane
+rows rotate at their KV position and carry no `rope_delta`.
 
 ## Halo validation (2026-10-27)
 
