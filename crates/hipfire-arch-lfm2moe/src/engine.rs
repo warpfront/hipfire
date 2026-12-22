@@ -549,6 +549,26 @@ impl Lfm2Lanes {
     }
 }
 
+/// Lazy scratch for batched resident MoE prefill (`spec_advance`).
+/// Reuses `Lfm2Lanes::scratch` when engine lanes are staged; allocates its own
+/// scratch only on legacy/unslotted loads.
+struct Lfm2ResidentPrefill {
+    scratch: Option<Lfm2LaneScratch>,
+    conv_slab: Option<GpuTensor>,
+    conv_hist_bytes: usize,
+}
+
+impl Lfm2ResidentPrefill {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        if let Some(scratch) = self.scratch {
+            scratch.free_gpu(gpu);
+        }
+        if let Some(slab) = self.conv_slab {
+            let _ = gpu.free_tensor(slab);
+        }
+    }
+}
+
 /// Shared engine-loop state embedded in [`Lfm2MoeBundle`].
 pub struct Lfm2EngineState {
     pub mesh_state: Vec<StateEntry>,
@@ -560,6 +580,7 @@ pub struct Lfm2EngineState {
     pub(crate) resident_turn_start: usize,
     lanes: Option<Lfm2Lanes>,
     lane_store: Option<LaneStore>,
+    resident_prefill: Option<Lfm2ResidentPrefill>,
 }
 
 impl Lfm2EngineState {
@@ -571,6 +592,7 @@ impl Lfm2EngineState {
             resident_turn_start: 0,
             lanes: None,
             lane_store: None,
+            resident_prefill: None,
         }
     }
 
@@ -580,6 +602,9 @@ impl Lfm2EngineState {
         }
         if let Some(store) = self.lane_store.take() {
             store.free_gpu(gpu);
+        }
+        if let Some(prefill) = self.resident_prefill.take() {
+            prefill.free_gpu(gpu);
         }
         if let Some(mut session) = self.session.take() {
             session.clear(gpu);
@@ -1802,6 +1827,206 @@ impl LaneStateFamily for Lfm2MoeBundle {
 }
 
 impl Lfm2MoeBundle {
+    /// Batched resident prefill for MoE `spec_advance` (`tokens.len() > 1`),
+    /// chunked at [`MAX_LANE_EPOCH_ROWS`] and split at session snapshot
+    /// boundaries. Runs the same [`forward::forward_engine_lane_rows`] path as
+    /// `prefill_joint_lanes` so `k=1` and `k>1` prefill share identical MoE
+    /// Path 2 numerics and throughput.
+    pub(crate) fn prefill_resident_moe(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        start_pos: usize,
+        reset: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>> {
+        if self.state.retained_state_poisoned {
+            return Err("lfm2moe: resident state is poisoned".into());
+        }
+        if tokens.iter().any(|&t| t as usize >= self.config.vocab_size) {
+            return Err("lfm2moe: spec_advance token outside vocabulary".into());
+        }
+        let n_conv = self.config.num_conv_layers();
+        let km1 = self.config.conv_kernel_size.saturating_sub(1);
+        let hidden = self.config.hidden_size;
+        let conv_hist_bytes = km1 * hidden * std::mem::size_of::<f32>();
+
+        // Ensure scratch (reusing staged lane scratch when available) and a
+        // 1-lane tap-major conv slab.
+        if self.engine.resident_prefill.is_none() {
+            let conv_slab = if n_conv > 0 {
+                let elems = n_conv * km1 * hidden;
+                Some(
+                    gpu.zeros(&[elems], DType::F32)
+                        .map_err(|e| format!("lfm2moe resident prefill conv slab: {e:?}"))?,
+                )
+            } else {
+                None
+            };
+            self.engine.resident_prefill = Some(Lfm2ResidentPrefill {
+                scratch: None,
+                conv_slab,
+                conv_hist_bytes,
+            });
+        }
+        if self.engine.lanes.is_none() {
+            let rp = self
+                .engine
+                .resident_prefill
+                .as_mut()
+                .expect("resident_prefill initialized");
+            if rp.scratch.is_none() {
+                rp.scratch = Some(Lfm2LaneScratch::new(
+                    gpu,
+                    &self.config,
+                    MAX_LANE_EPOCH_ROWS,
+                )?);
+            }
+        }
+
+        // Seed the tap-major conv slab once from resident channel-major state.
+        if n_conv > 0 {
+            let slab = self
+                .engine
+                .resident_prefill
+                .as_ref()
+                .and_then(|rp| rp.conv_slab.as_ref())
+                .ok_or("lfm2moe resident prefill missing conv slab")?;
+            if reset {
+                gpu.hip
+                    .memset(&slab.buf, 0, slab.buf.size())
+                    .map_err(|e| format!("lfm2moe resident prefill zero conv: {e:?}"))?;
+            } else {
+                transpose_cm_to_slab(gpu, &self.state.conv_states, slab, hidden, km1)?;
+            }
+        }
+
+        let mut offset = 0usize;
+        let mut last_logits: Option<Vec<f32>> = None;
+        let mut positions = Vec::with_capacity(MAX_LANE_EPOCH_ROWS);
+        let mut row_lanes = Vec::with_capacity(MAX_LANE_EPOCH_ROWS);
+
+        while offset < tokens.len() {
+            if abort() {
+                let _ = self.state.reset(gpu);
+                self.state.kv.compact_offset = 0;
+                if let Some(session) = self.engine.session.as_mut() {
+                    session.commit();
+                    session.forget_live();
+                }
+                self.engine.spec_prompt.clear();
+                self.engine.resident_turn_start = 0;
+                return Ok(None);
+            }
+            let chunk_start = start_pos + offset;
+            let mut chunk_len = (tokens.len() - offset).min(MAX_LANE_EPOCH_ROWS);
+            if let Some(boundary) = self.session().and_then(SessionDriver::next_boundary) {
+                if boundary > chunk_start && boundary < chunk_start + chunk_len {
+                    chunk_len = boundary - chunk_start;
+                }
+            }
+            positions.clear();
+            row_lanes.clear();
+            for i in 0..chunk_len {
+                positions.push(chunk_start + i);
+                row_lanes.push(0);
+            }
+            let active_mask = if chunk_len == 64 {
+                u64::MAX
+            } else {
+                (1u64 << chunk_len) - 1
+            };
+            let is_last = offset + chunk_len == tokens.len();
+
+            {
+                let rp = self
+                    .engine
+                    .resident_prefill
+                    .as_ref()
+                    .expect("resident_prefill initialized");
+                let scratch = if let Some(staged) = self.engine.lanes.as_ref() {
+                    &staged.scratch
+                } else {
+                    rp.scratch
+                        .as_ref()
+                        .expect("resident_prefill scratch initialized")
+                };
+                let conv_lanes: Vec<RecLane<'_>> = if let Some(slab) = rp.conv_slab.as_ref() {
+                    vec![RecLane {
+                        src: slab,
+                        dst: slab,
+                        row0: 0,
+                        rows: chunk_len,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                forward::forward_engine_lane_rows(
+                    &self.config,
+                    &self.weights,
+                    scratch,
+                    gpu,
+                    &tokens[offset..offset + chunk_len],
+                    &EngineLaneForward {
+                        kv: &self.state.kv,
+                        lane_capacity: self.state.kv.physical_cap,
+                        positions: &positions,
+                        row_lanes: Some(&row_lanes),
+                        active_mask,
+                        conv_lanes: &conv_lanes,
+                        conv_hist_bytes: rp.conv_hist_bytes,
+                        record_tape: false,
+                        run_head: false,
+                        logits: &self.state.logits,
+                        top1: None,
+                    },
+                )?;
+                if is_last {
+                    forward::forward_engine_lane_row_head(
+                        &self.config,
+                        &self.weights,
+                        scratch,
+                        &self.state,
+                        gpu,
+                        chunk_len - 1,
+                    )?;
+                }
+            }
+
+            offset += chunk_len;
+            let end = start_pos + offset;
+            self.state.n_tokens = end;
+
+            let hit_boundary = self.session().and_then(SessionDriver::next_boundary) == Some(end)
+                && self.engine.spec_prompt.len() >= end;
+            if n_conv > 0 && (hit_boundary || is_last) {
+                let slab = self
+                    .engine
+                    .resident_prefill
+                    .as_ref()
+                    .and_then(|rp| rp.conv_slab.as_ref())
+                    .ok_or("lfm2moe resident prefill missing conv slab")?;
+                transpose_slab_to_cm(gpu, slab, &self.state.conv_states, hidden, km1)?;
+            }
+            if hit_boundary {
+                let prefix = self.engine.spec_prompt[..end].to_vec();
+                if let Some(res) =
+                    self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prefix))
+                {
+                    res?;
+                }
+            }
+            if is_last {
+                last_logits = Some(
+                    gpu.download_f32(&self.state.logits)
+                        .map_err(|e| format!("lfm2moe resident prefill logits dtoh: {e:?}"))?,
+                );
+            }
+        }
+
+        Ok(last_logits)
+    }
+
     /// Save the resident turn-start position and conv state so a lane that later
     /// parks this turn can rewind to `reused` on client cancel.
     pub(crate) fn save_resident_turn_mark(&mut self, gpu: &mut Gpu, reused: usize) -> Result<()> {

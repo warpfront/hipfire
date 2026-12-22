@@ -9696,15 +9696,16 @@ mod tests {
             MoeKernelSelection::Prefill(sel) => {
                 assert!(
                     !sel.resolution.use_path2,
-                    "few-row (<=64) biased sigmoid MQ4 must use Path 1 indexed batched GEMV"
+                    "few-row (<=16) biased sigmoid MQ4 must use Path 1 indexed batched GEMV"
                 );
             }
             _ => panic!("expected prefill selection"),
         }
 
-        // Wide batch (>64) keeps Path 2 grouped WMMA.
+        // Wide standard prefill (>16) keeps Path 2 grouped WMMA; SpeculativeVerify
+        // up to 64 rows stays on Path 1 indexed batched GEMV.
         let mut wide = base;
-        let wn = 65usize;
+        let wn = 32usize;
         let wslots = wn * 4;
         let wm_total = checked_grouped_m_total_bound(wslots, 8, GROUPED_BLOCK_M).unwrap();
         let xb_wide = f32_elems(0x98_0000, wn * 4);
@@ -9746,7 +9747,21 @@ mod tests {
             MoeKernelSelection::Prefill(sel) => {
                 assert!(
                     sel.resolution.use_path2,
-                    "wide (>64) biased sigmoid MQ4 must keep Path 2 grouped WMMA"
+                    "wide (>16) standard biased sigmoid MQ4 prefill must keep Path 2 grouped WMMA"
+                );
+            }
+            _ => panic!("expected prefill selection"),
+        }
+        let verify_ctx = ctx
+            .clone()
+            .with_workload(crate::context::DispatchWorkload::SpeculativeVerify);
+        let verify_call = seal_prefill(experts, &verify_ctx, wide)
+            .expect("biased sigmoid speculative verify seals");
+        match verify_call.kernel_selection() {
+            MoeKernelSelection::Prefill(sel) => {
+                assert!(
+                    !sel.resolution.use_path2,
+                    "biased sigmoid MQ4 speculative verify (<=64) must stay on Path 1"
                 );
             }
             _ => panic!("expected prefill selection"),

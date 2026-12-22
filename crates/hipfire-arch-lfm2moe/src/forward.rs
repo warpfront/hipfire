@@ -648,7 +648,12 @@ pub(crate) fn forward_engine_lane_rows(
         req.logits.try_sub_offset(0, cfg.vocab_size)?
     };
 
-    let ctx = DispatchCtx::new(gpu);
+    let ctx = if req.record_tape {
+        DispatchCtx::new(gpu)
+            .with_workload(hipfire_dispatch::context::DispatchWorkload::SpeculativeVerify)
+    } else {
+        DispatchCtx::new(gpu)
+    };
 
     // Batched embedding lookup through dispatch's Step::Embed.
     let embed_table = GpuTensor {

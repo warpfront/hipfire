@@ -225,6 +225,19 @@ impl SpecTarget for Lfm2MoeBundle {
             }
             self.engine.spec_prompt.clear();
         }
+        if self.config.num_experts > 0
+            && tokens.len() > 1
+            && self.state.kv.compact_offset == 0
+            && start_pos + tokens.len() <= self.state.kv.physical_cap
+        {
+            return match self.prefill_resident_moe(gpu, tokens, start_pos, reset, abort)? {
+                Some(last_logits) => Ok(SpecAdvance::Ready {
+                    last_argmax: argmax(&last_logits),
+                    last_logits: Some(last_logits),
+                }),
+                None => Ok(SpecAdvance::Aborted),
+            };
+        }
         let mut last_logits: Vec<f32> = Vec::new();
         let last_idx = tokens.len().saturating_sub(1);
         for (i, &tok) in tokens.iter().enumerate() {
