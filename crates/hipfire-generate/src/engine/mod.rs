@@ -210,35 +210,72 @@ pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), St
     Ok(())
 }
 
-/// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
-/// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
-pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
-    let lane_gated = model.is_some_and(|m| {
-        let has_speculator = m.speculator.is_some();
-        let deepseek4_ar = m.deepseek4().is_some_and(|b| {
+/// Load-time facts read from [`hipfire_loader::LoadedModel`] by
+/// [`select_auto_loop`]. Keeping the carrier lookup and route composition in
+/// [`auto_loop_for_load`] lets unit tests exercise the exact wiring without
+/// GPU state.
+#[derive(Clone, Copy, Debug)]
+struct AutoLoopLoad<'a> {
+    arch_id: u32,
+    has_speculator: bool,
+    is_gemma4: bool,
+    is_maple: bool,
+    is_dots_ocr: bool,
+    qwen4_profile: Option<&'a hipfire_arch_qwen4::config::Qwen4Profile>,
+    /// `Some((engine_auto_supported, deepseek4_admits_ok))` when a
+    /// single-device DeepSeek4 bundle is loaded.
+    deepseek4: Option<(bool, bool)>,
+}
+
+/// Pure carrier- and route-selection wiring for [`select_auto_loop`].
+fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
+    load.is_some_and(|load| {
+        let deepseek4_ar = load.deepseek4.is_some_and(|(supported, admitted)| {
             deepseek4_auto_ar(
-                b.engine_auto_supported(),
-                has_speculator,
-                deepseek4_admits(m),
+                supported,
+                load.has_speculator,
+                if admitted { Ok(()) } else { Err(String::new()) },
             )
         });
         let qwen2_ar = qwen2_auto_ar(
-            hipfire_loader::carrier_for(m.arch_id)
+            hipfire_loader::carrier_for(load.arch_id)
                 .is_some_and(|carrier| carrier.engine_loop_auto()),
-            has_speculator,
+            load.has_speculator,
         );
-        let dots_ocr_text_ar = dots_ocr_auto_ar(m.dots_ocr().is_some(), has_speculator);
+        let dots_ocr_text_ar = dots_ocr_auto_ar(load.is_dots_ocr, load.has_speculator);
         auto_runs_engine(
-            m.gemma4().is_some(),
-            m.maple().is_some(),
-            m.qwen4().map(|b| &b.config.profile),
+            load.is_gemma4,
+            load.is_maple,
+            load.qwen4_profile,
             gpu_arch,
             deepseek4_ar,
             qwen2_ar,
             dots_ocr_text_ar,
         )
-    });
-    hipfire_runtime::config::set_engine_loop_auto(lane_gated);
+    })
+}
+
+fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) -> bool {
+    auto_loop_for_load(
+        model.map(|m| AutoLoopLoad {
+            arch_id: m.arch_id,
+            has_speculator: m.speculator.is_some(),
+            is_gemma4: m.gemma4().is_some(),
+            is_maple: m.maple().is_some(),
+            is_dots_ocr: m.dots_ocr().is_some(),
+            qwen4_profile: m.qwen4().map(|b| &b.config.profile),
+            deepseek4: m
+                .deepseek4()
+                .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
+        }),
+        gpu_arch,
+    )
+}
+
+/// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
+/// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
+pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
+    hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(model, gpu_arch));
 }
 
 /// Whether `auto` runs a single-device DeepSeek V4 load on the engine: only
@@ -1510,13 +1547,237 @@ mod tests {
         assert!(!dots_ocr_auto_ar(false, false));
 
         // Carrier opt-in only admits plain Qwen2 (arch 7), never LLaMA/Qwen3/Mistral.
+        let opted_in: Vec<&str> = hipfire_loader::registry_carriers()
+            .filter(|c| c.engine_loop_auto())
+            .map(|c| c.name())
+            .collect();
+        assert_eq!(opted_in, vec!["qwen2"]);
         assert!(hipfire_loader::carrier_for(7).is_some_and(|c| c.engine_loop_auto()));
-        for arch_id in [0u32, 1, 2, 3, 4, 5, 6, 8, 9, 10] {
+        for arch_id in (0u32..=64).filter(|&id| id != 7) {
             assert!(
                 !hipfire_loader::carrier_for(arch_id).is_some_and(|c| c.engine_loop_auto()),
                 "arch_id {arch_id} must not opt into carrier engine_loop_auto"
             );
         }
+    }
+
+    #[test]
+    fn auto_loop_for_load_wires_carrier_opt_in_and_excludes_mistral_and_dense_qwen3() {
+        use hipfire_arch_qwen4::config::Qwen4Profile as P;
+
+        let plain = |arch_id| AutoLoopLoad {
+            arch_id,
+            has_speculator: false,
+            is_gemma4: false,
+            is_maple: false,
+            is_dots_ocr: false,
+            qwen4_profile: None,
+            deepseek4: None,
+        };
+
+        for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
+            assert!(!auto_loop_for_load(None, gpu_arch), "no model {gpu_arch}");
+
+            // LLaMA / Mistral (arch 0) and dense Qwen3 (arch 1) share the llama carrier
+            // and must stay on legacy under `auto`.
+            assert!(
+                !auto_loop_for_load(Some(plain(0)), gpu_arch),
+                "LLaMA/Mistral (arch 0) must stay legacy on {gpu_arch}"
+            );
+            assert!(
+                !auto_loop_for_load(Some(plain(1)), gpu_arch),
+                "dense Qwen3 (arch 1) must stay legacy on {gpu_arch}"
+            );
+
+            // Qwen2 (arch 7) opts in via Carrier::engine_loop_auto without a speculator.
+            assert!(
+                auto_loop_for_load(Some(plain(7)), gpu_arch),
+                "Qwen2 AR (arch 7) must select engine on {gpu_arch}"
+            );
+            assert!(
+                !auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        has_speculator: true,
+                        ..plain(7)
+                    }),
+                    gpu_arch
+                ),
+                "Qwen2 with speculator must stay legacy on {gpu_arch}"
+            );
+
+            // dots-ocr (arch 8) selects engine only with a dots-ocr bundle and no speculator.
+            assert!(
+                !auto_loop_for_load(Some(plain(8)), gpu_arch),
+                "arch 8 without dots-ocr bundle must stay legacy on {gpu_arch}"
+            );
+            assert!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        is_dots_ocr: true,
+                        ..plain(8)
+                    }),
+                    gpu_arch
+                ),
+                "dots-ocr text AR must select engine on {gpu_arch}"
+            );
+            assert!(
+                !auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        is_dots_ocr: true,
+                        has_speculator: true,
+                        ..plain(8)
+                    }),
+                    gpu_arch
+                ),
+                "dots-ocr with speculator must stay legacy on {gpu_arch}"
+            );
+
+            // Gemma 4, Maple-Preview (gfx1151 only), Qwen4 Flash-Next and gated DeepSeek4 AR.
+            assert!(auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    is_gemma4: true,
+                    ..plain(13)
+                }),
+                gpu_arch
+            ));
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        is_maple: true,
+                        ..plain(15)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151",
+                "Maple-Preview {gpu_arch}"
+            );
+            assert!(auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    qwen4_profile: Some(&P::FlashNext),
+                    ..plain(16)
+                }),
+                gpu_arch
+            ));
+            assert!(!auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    qwen4_profile: Some(&P::Moe35bA3b),
+                    ..plain(16)
+                }),
+                gpu_arch
+            ));
+            assert!(auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    deepseek4: Some((true, true)),
+                    ..plain(9)
+                }),
+                gpu_arch
+            ));
+            assert!(!auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    deepseek4: Some((true, true)),
+                    has_speculator: true,
+                    ..plain(9)
+                }),
+                gpu_arch
+            ));
+            assert!(!auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    deepseek4: Some((false, true)),
+                    ..plain(9)
+                }),
+                gpu_arch
+            ));
+            assert!(!auto_loop_for_load(
+                Some(AutoLoopLoad {
+                    deepseek4: Some((true, false)),
+                    ..plain(9)
+                }),
+                gpu_arch
+            ));
+
+            // Every other arch id (known or unknown) without a gated bundle stays legacy.
+            for arch_id in (0u32..=64).chain([0xFF]).filter(|&id| id != 7) {
+                assert!(
+                    !auto_loop_for_load(Some(plain(arch_id)), gpu_arch),
+                    "plain arch_id {arch_id} must stay legacy on {gpu_arch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_auto_loop_reads_loaded_model_carrier_and_speculator() {
+        struct ResetAutoGuard;
+        impl Drop for ResetAutoGuard {
+            fn drop(&mut self) {
+                hipfire_runtime::config::set_engine_loop_auto(false);
+            }
+        }
+        let _reset = ResetAutoGuard;
+
+        let make_model = |arch_id: u32, with_speculator: bool| {
+            let mut model = hipfire_loader::LoadedModel::skeleton(
+                arch_id,
+                hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+                )
+                .expect("test tokenizer"),
+                4096,
+                4096,
+                String::new(),
+                None,
+                None,
+            );
+            if with_speculator {
+                model.speculator = Some(Box::new(spec::NoDrafter));
+            }
+            model
+        };
+
+        let mut auto_cfg = hipfire_runtime::config::get().clone();
+        auto_cfg.engine_loop = None;
+
+        // `select_auto_loop` updates the global auto decision from LoadedModel.
+        let qwen2_ar = make_model(7, false);
+        let qwen2_spec = make_model(7, true);
+        let mistral_or_llama = make_model(0, false);
+        let dense_qwen3 = make_model(1, false);
+
+        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        assert!(
+            auto_cfg.effective_engine_loop(),
+            "Qwen2 AR must set engine_loop auto to true"
+        );
+
+        select_auto_loop(Some(&qwen2_spec), "gfx1151");
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Qwen2 with speculator must set engine_loop auto to false"
+        );
+
+        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        assert!(auto_cfg.effective_engine_loop());
+        select_auto_loop(Some(&mistral_or_llama), "gfx1151");
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Mistral/LLaMA (arch 0) must keep legacy under auto"
+        );
+
+        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        assert!(auto_cfg.effective_engine_loop());
+        select_auto_loop(Some(&dense_qwen3), "gfx1151");
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "dense Qwen3 (arch 1) must keep legacy under auto"
+        );
+
+        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        assert!(auto_cfg.effective_engine_loop());
+        select_auto_loop(None, "gfx1151");
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "None model must clear engine_loop auto to false"
+        );
     }
 
     #[test]
