@@ -1808,6 +1808,47 @@ def conc_self_test():
             {"k": [1], "ack": ack}, {"k": [4], "ack": {**ack, key: int(ack[key])}}]
         assert f"engine-batch: load ack group {key} is not a bool" in batch_verdict(
             wrong_group_type, {"ack_exact_greedy": True})["fails"]
+    # engine-noslots is a reference, not a lane arm; lane drift applies to engine-batch only.
+    engine_noslots_ref = spec_arm("engine")
+    engine_noslots_ref["reqs"]["multiturn/4/1/0/1"]["done"]["cached_tokens"] = 0
+    engine_batch = as_batch(shared(), False)
+    engine_ref_grid = {**batch_grid, "arms": [["engine", "noslots"], ["engine", "batch"]],
+                       "ref": ["engine", "noslots"], "target": ["engine", "noslots"],
+                       "lane_drift": True, "lane_drift_max_frac": 0.5}
+    verdict = judge_conc({"engine-noslots": engine_noslots_ref, "engine-batch": engine_batch},
+                         engine_ref_grid, True)
+    assert verdict["ok"], verdict
+    short_lane = copy.deepcopy(engine_batch)
+    short_lane["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"]["max_active_lanes"] = 3
+    verdict = judge_conc({"engine-noslots": engine_noslots_ref, "engine-batch": short_lane},
+                         engine_ref_grid, True)
+    assert "engine-batch: max_active_lanes != k 1" in verdict["fails"], verdict["fails"]
+    bad_reference = copy.deepcopy(engine_noslots_ref)
+    bad_reference["reqs"]["stateless/4/1/0/0"]["ids"][0][0] += 1
+    verdict = judge_conc({"engine-noslots": bad_reference, "engine-batch": engine_batch},
+                         engine_ref_grid, True)
+    assert "engine-noslots: C1 != CN 1" in verdict["fails"], verdict["fails"]
+    low_cache_ref = copy.deepcopy(engine_noslots_ref)
+    low_cache_batch = copy.deepcopy(engine_batch)
+    for key in ("multiturn/1/1/0/1", "multiturn/4/1/0/1"):
+        low_cache_ref["reqs"][key]["done"]["cached_tokens"] = 0
+    low_cache_batch["reqs"]["multiturn/4/1/0/1"]["done"]["cached_tokens"] = 4
+    verdict = judge_conc({"engine-noslots": low_cache_ref, "engine-batch": low_cache_batch},
+                         engine_ref_grid, True)
+    assert "engine-batch: cached_tokens < C1 1" in verdict["fails"], verdict["fails"]
+    flat_reference = copy.deepcopy(engine_noslots_ref)
+    flat_reference["phases"] = {"k1": {"foreign_build_s": 0.0}, "k4": {"foreign_build_s": 0.0}}
+    verdict = judge_conc({"engine-noslots": flat_reference, "engine-batch": engine_batch},
+                         engine_ref_grid, True)
+    assert verdict["ok"], verdict
+    changed_prefix = copy.deepcopy(engine_batch)
+    changed_row = changed_prefix["reqs"]["stateless/1/1/0/0"]
+    changed_row["done"]["cached_tokens"] = 1
+    changed_row["events"][0][1], changed_row["ids"][0][0] = "z", ord("z")
+    verdict = judge_conc({"engine-noslots": engine_noslots_ref, "engine-batch": changed_prefix},
+                         engine_ref_grid, True)
+    assert "engine-batch: tokens != ref 1" in verdict["fails"], verdict["fails"]
+
 
     # C1 parity on engine-batch cannot use a larger cached prefix as an exemption.
     parity_config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"],
@@ -3871,24 +3912,26 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
 
     measured = {tag: measurement_cells(a, c, n, expect_engine) for tag, a in arms.items()}
     eligible = lambda rs, cells: {k: v for k, v in rs.items() if k.rsplit("/", 3)[0] in cells}
-    ref_cells = measured.get("-".join(c.get("ref", ["legacy", "noslots"])), {})
+    ref_tag = "-".join(c.get("ref", ["legacy", "noslots"]))
+    ref_cells = measured.get(ref_tag, {})
     drift = c.get("lane_drift", False)
-    drift_k = lambda key: drift and key.split("/")[1] != "1"
+    has_engine_batch = any(a["loop"] == "engine" and a["backend"] == "batch" for a in arms.values())
     raw_ref = (ref or {}).get("reqs", {})
     rr = eligible(raw_ref, ref_cells)
-    # every arm's C1 != CN count; legacy rows are reference only (a legacy multi-turn
-    # follow-up that loses its prefix at k>1 prefills cold, which is not token-exact
-    # with the reused prefix, HIPF-472)
+    # A separate engine-noslots arm is a comparison baseline when engine-batch exists.
     reference = {tag: len(c1_ne_cn(eligible(a["reqs"], measured[tag]), measured[tag]))
                  for tag, a in arms.items() if a["loop"] != "engine"}
     for tag, a in arms.items():
         if a["loop"] != "engine":
             continue
         cells = measured[tag]
+        arm_drift = drift and (a["backend"] == "batch" or not has_engine_batch)
+        drift_k = lambda key: arm_drift and key.split("/")[1] != "1"
+        baseline_only = has_engine_batch and tag == ref_tag and a["backend"] == "noslots"
         exact_acks = [a.get("load_ack")]
         exact_acks.extend(group.get("ack") for group in a.get("load_ack_groups", [])
                           if isinstance(group, dict))
-        exact_greedy = drift and a["loop"] == "engine" and a["backend"] == "batch" and any(
+        exact_greedy = arm_drift and a["backend"] == "batch" and any(
             isinstance(ack, dict) and ack.get("continuous_batch_exact_greedy") is True
             for ack in exact_acks)
         # Batch C1 parity never uses the cached-prefix exemption.
@@ -3926,7 +3969,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         # verify keeps ids exact whatever the drafter proposes, so this catches lane
         # drafter-state defects (Loki HIPF-660 S2)
         r["rounds_ne_c1"] = sorted(
-            k for k, x in reqs.items() if (c.get("exact_rounds") or drift) and k.split("/")[1] != "1"
+            k for k, x in reqs.items() if (c.get("exact_rounds") or arm_drift) and k.split("/")[1] != "1"
             and k not in r["c1_ne_cn"] and k not in r["c1_ne_cn_exempt"] and reqs.get(at(k, 1)) is not None
             and x["done"].get("rounds") != reqs[at(k, 1)]["done"].get("rounds"))
         # G-tok: against the ref request with the same prefix reuse (same k first),
@@ -3948,11 +3991,14 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                    and x["ids"] == [[t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)]
                                     for t, p in y["ids"]])
         tok_eq = lambda x, y: (shifted if gemma4_legacy_ref and y["done"].get("spec") else same)(x, y)
+        # A k=1 engine-noslots reference is exact; a changed prefix cannot make it partial.
+        unmatched_c1 = ({k for k in reqs if k in rr and k.split("/")[1] == "1" and refs[k] is None}
+                        if ref_tag == "engine-noslots" else set())
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
-                             or (refs[k] and not tok_eq(x, refs[k])))
+                             or k in unmatched_c1 or (refs[k] and not tok_eq(x, refs[k])))
         r["lane_drift_bad"], r["lane_drift_over"] = [], False
-        if drift:
+        if arm_drift:
             first_last = lambda x: ([t for t, _ in x["ids"]][:1], [t for t, _ in x["ids"]][-1:], len(x["ids"]),
                                     x["done"].get("finish_reason"))
             for k in r["c1_ne_cn"]:
@@ -3976,8 +4022,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         paired = [k for k in follow if k in rr]
         r["cache_below_ref"] = sorted(k for k in paired if cached(reqs[k]) < cached(rr[k]))
         # vs C1: legacy-noslots reuses nothing at k>1, so only C1 sees a lost record (Loki HIPF-586 S3)
-        r["cache_below_c1"] = sorted(k for k in follow if k.split("/")[1] != "1"
-                                     and at(k, 1) in reqs and cached(reqs[k]) < cached(reqs[at(k, 1)]))
+        r["cache_below_c1"] = [] if baseline_only else sorted(
+            k for k in follow if k.split("/")[1] != "1"
+            and at(k, 1) in reqs and cached(reqs[k]) < cached(reqs[at(k, 1)]))
         r["refused"] = []
         r["refusals_unmapped"] = a.get("refusals_unmapped", [])
         r["cache_hits"] = ([sum(cached(reqs[k]) > 0 for k in paired), sum(cached(rr[k]) > 0 for k in paired),
@@ -4055,9 +4102,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 ok_ = statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1])
                 r["tau"][cell] = {"engine_mean": mean(taus[0]), "ref_mean": mean(taus[1]),
                                   "n": [len(taus[0]), len(taus[1])], "pass": ok_}
-                if cell.split("/")[1] == "1" or drift:
+                if cell.split("/")[1] == "1" or arm_drift:
                     r["g_spec"][cell] = ok_
-            if drift and int(cell.split("/")[1]) > 1:
+            if arm_drift and int(cell.split("/")[1]) > 1:
                 # same-run gain over the k=1 cell: a stored exact-mode number varies 11 % between
                 # receipts and between builds (HIPF-964 S1). A busy or unrecorded k=1 phase inflates
                 # the ratio; a busy or unrecorded k>1 phase only lowers it. Details below.
@@ -4093,7 +4140,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
         # `lane_drift` counts k>1 drift (r["lane_drift"]) and fails none of it; a lane count
         # below k means the cell never shared a verify
-        counted = lambda keys: [] if drift and not exact_greedy else keys
+        counted = lambda keys: [] if arm_drift and not exact_greedy else keys
         short = [cell for cell, peak in r["max_active_lanes"].items()
                  if drift_k(cell) and peak != int(cell.split("/")[1])]
         for name, bad in (("loop", loop_bad), ("C1 != CN", counted(r["c1_ne_cn"])),

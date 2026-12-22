@@ -526,6 +526,10 @@ impl Carrier for Qwen2Carrier {
         // llama-family Dir loader drops them).
         arch_id == 7
     }
+
+    fn engine_loop_auto(&self) -> bool {
+        true
+    }
     fn caps(&self) -> saddle_core::caps::ArchCaps {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
