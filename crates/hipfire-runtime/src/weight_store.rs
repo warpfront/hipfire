@@ -1535,9 +1535,15 @@ fn check_direct_identity(
     }
 }
 
-/// Direct-read twin of [`upload_range_pooled`]: same pooled allocation, same
-/// zeroed tail pad, but the whole file range streams through the pinned
-/// double-buffered reader instead of the descriptor's positional reader.
+/// On a gfx1100 RX 7900 XTX, pinned async uploads faulted on tiny norms and
+/// silently miscopied 16 KiB tensors (verified against the source after H2D).
+/// Keep small transfers on the synchronous path, with headroom above 16 KiB.
+fn use_sync_weight_upload(caps: &rdna_compute::arch_caps::ArchCaps, bytes: usize) -> bool {
+    caps.is_gfx1100() && bytes <= 64 * 1024
+}
+
+/// Direct-read twin of [`upload_range_pooled`]: same pooled allocation and
+/// zeroed tail pad. Large ranges stream through the pinned double buffer.
 fn upload_range_direct_device(
     gpu: &mut Gpu,
     direct: &DirectSource,
@@ -1558,6 +1564,9 @@ fn upload_range_direct_device(
         ));
     }
     check_direct_identity(direct, descriptor)?;
+    if use_sync_weight_upload(&gpu.arch_caps, payload_len) {
+        return upload_range_pooled(gpu, descriptor, dtype, logical_shape, tail_pad);
+    }
     let alloc_started = std::time::Instant::now();
     let mut tensor = gpu
         .alloc_weight_tensor(&[payload_len + tail_pad], DType::Raw)
@@ -4214,6 +4223,18 @@ mod tests {
         assert_eq!(test_support::resident_allocations(), 0);
         test_support::reset();
     }
+    #[test]
+    fn only_small_device_ranges_on_gfx1100_use_the_sync_fallback() {
+        use rdna_compute::{arch_caps::ArchCaps, feature_flags::FeatureFlags};
+        for arch in ["gfx1100", "gfx1101", "gfx1151", "gfx1201"] {
+            let caps = ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+            for bytes in [64, 4096, 16384, 65536] {
+                assert_eq!(use_sync_weight_upload(&caps, bytes), arch == "gfx1100");
+            }
+            assert!(!use_sync_weight_upload(&caps, 65537));
+        }
+    }
+
     #[test]
     fn range_chunks_are_bounded_and_quant_block_aligned() {
         for dtype in [DType::BF16, DType::F32, DType::MQ4G256V2, DType::MQ4G128V2] {
