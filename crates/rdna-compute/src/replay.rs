@@ -2512,8 +2512,8 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         | "rope_partial_halfsplit_f32_headgrid"
         | "conv1d_gated_decode_f32"
         | "rope_zero_tail_f32" => Some(48),
-        // Batched zero-tail RoPE: 3 pointers + 6 i32/f32 = 52 explicit bytes,
-        // padded to 16 B like every recorded blob.
+        // Batched zero-tail RoPE: 3 pointers + 7 scalars (4 i32, 1 f32,
+        // 2 i32) = 52 explicit bytes, padded to 16 B like every recorded blob.
         "rope_zero_tail_batched_f32" => Some(64),
         // 6 pointers + K + eps = 56 explicit bytes, padded to 16 B. Same ABI as
         // `fused_rmsnorm_mq_rotate_awq_f16`, plus nothing: the AWQ scale is its
@@ -10548,6 +10548,71 @@ mod tests {
 
         assert!(expected_kernarg_bytes("unknown_kernel_xyz").is_none());
         assert!(pointer_effects("unknown_kernel_xyz").is_none());
+    }
+
+    #[test]
+    fn lfm3_zero_tail_batched_effect_contracts() {
+        // Mirrors the blob builder of Gpu::rope_zero_tail_f32_batched
+        // (crates/rdna-compute/src/norm.rs): 3 pointers, then 7 scalars
+        // (n_heads_q, n_heads_k, head_dim, rope_angles, freq_base,
+        // batch_size, pos_offset), padded to 16 B like every recorded blob.
+        use std::ffi::c_void;
+
+        let null = std::ptr::null::<c_void>();
+        let mut blob = hip_bridge::KernargBlob::new();
+        blob.push_ptr(null);
+        blob.push_ptr(null);
+        blob.push_ptr(null);
+        blob.push_i32(16);
+        blob.push_i32(4);
+        blob.push_i32(128);
+        blob.push_i32(32);
+        blob.push_f32(1e6);
+        blob.push_i32(64);
+        blob.push_i32(5);
+        blob.pad_to(16);
+        assert_eq!(blob.len(), 64);
+        assert_eq!(
+            expected_kernarg_bytes("rope_zero_tail_batched_f32"),
+            Some(blob.len())
+        );
+
+        let fx = pointer_effects("rope_zero_tail_batched_f32").expect("zero-tail batched contract");
+        assert_eq!(fx.len(), 3);
+        assert_eq!(fx[0].offset, 0);
+        assert_eq!(fx[0].mode, RecordedAccessMode::Write);
+        assert_eq!(fx[1].offset, 8);
+        assert_eq!(fx[1].mode, RecordedAccessMode::Write);
+        assert_eq!(fx[2].offset, 16);
+        assert_eq!(fx[2].mode, RecordedAccessMode::Read);
+
+        // gfx12 mid-acquire: the batched zero-tail RoPE follows the same
+        // rules as the singleton rope_zero_tail_f32.
+        assert!(required_mid_acquire(
+            "rope_zero_tail_batched_f32",
+            "gemv_hfq4g256_residual"
+        ));
+        assert!(required_mid_acquire(
+            "rmsnorm_f32",
+            "rope_zero_tail_batched_f32"
+        ));
+        assert!(conservative_mid_acquire_except(
+            "rope_zero_tail_batched_f32",
+            "gemv_mq4g256",
+            None
+        ));
+        assert!(conservative_mid_acquire_except(
+            "gemv_mq4g256",
+            "rope_zero_tail_batched_f32",
+            None
+        ));
+
+        // The singleton keeps its own contracts.
+        assert_eq!(expected_kernarg_bytes("rope_zero_tail_f32"), Some(48));
+        assert_eq!(
+            pointer_effects("rope_zero_tail_f32").map(|e| e.len()),
+            Some(3)
+        );
     }
 
     #[test]

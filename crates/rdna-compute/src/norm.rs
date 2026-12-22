@@ -1913,6 +1913,9 @@ impl Gpu {
         pos_offset: i32,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // The kernel pairs (d, d + head_dim/2) for d < rope_angles; more
+        // angles than half the head would overlap pairs.
+        debug_assert!(rope_angles <= head_dim / 2);
         if batch_size > GRID_Y_ROW_CHUNK {
             let (q_row, k_row) = (n_heads_q * head_dim * 4, n_heads_k * head_dim * 4);
             for (r0, rows) in grid_y_row_chunks(batch_size) {
