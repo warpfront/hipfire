@@ -2039,6 +2039,23 @@ impl MeshRoot {
         }
     }
 
+    /// Tell the root whether its store's lane step runs a step of more than one
+    /// [`LANE_MAX_ROWS`](crate::gpu_forward_lanes::LANE_MAX_ROWS)-row group as one all-rows
+    /// pass (`one_pass`). One that does not spills such a step into a second group, which
+    /// runs every once-over-all-rows stage again; the bound profile then caps the step's
+    /// rows where it says so ([`LaneCostProfile::capped_for_spill`]). Call it after
+    /// [`Self::bind_cost_arch`].
+    pub fn bind_row_groups(&mut self, one_pass: bool) {
+        if !one_pass {
+            self.profile = self.profile.capped_for_spill();
+        }
+    }
+
+    /// The step-row cap in force as `(rows, fewest lanes, most lanes)` of a capped step.
+    pub fn row_cap(&self) -> Option<(usize, usize, usize)> {
+        self.profile.row_cap()
+    }
+
     /// Arm the root's vocabulary-sharded verify (exact gfx1201 pair): an EP step whose
     /// total rows fit the exchange's `rows` capacity and whose sampled lanes all carry a device
     /// sample seals [`VerifyPlan::vocab_shard`]. `0` rows never shards. The root
@@ -2656,7 +2673,8 @@ impl MeshRoot {
             // `ArSynced` and observes nothing: it is never retired for being
             // capped. Request order is the only tie-break (root-only,
             // deterministic).
-            if let (Some(group_rows), LabRoutes::Floor) = (self.profile.step_row_cap(), budgets.lab)
+            if let (Some(group_rows), LabRoutes::Floor) =
+                (self.profile.step_row_cap(requests.len()), budgets.lab)
             {
                 let lanes = requests.len().max(1);
                 let share = group_rows / lanes + usize::from(lane_index < group_rows % lanes);
@@ -7460,6 +7478,34 @@ mod tests {
         assert_eq!((total, per.as_slice()), (16, &[4, 4, 4, 4][..]));
         assert_eq!(rows(Some("gfx1201"), 8, LabRoutes::Floor).1, vec![4; 8]);
         assert_eq!(rows(Some("gfx1201"), 4, LabRoutes::Batched).0, 16);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_spilling_legacy_store_caps_three_and_four_lane_steps() {
+        let rows = |arch: &str, one_pass: bool, lanes: u64, lab: LabRoutes| -> Vec<usize> {
+            let mut m = Mesh::new(MeshKind::Ep, true);
+            m.root.bind_cost_arch(arch);
+            m.root.bind_row_groups(one_pass);
+            let tags: Vec<u64> = (1..=lanes).collect();
+            for &t in &tags {
+                m.admit(t, 10, 7, None, Some(5));
+            }
+            let reqs: Vec<LaneRequest> = tags.iter().map(|&t| req(t, 99)).collect();
+            let start = m.s_plan(None, &reqs, &budgets(lab, 5)).unwrap();
+            start.lanes.iter().map(LanePlan::max_rows).collect()
+        };
+        // gfx1151 runs a >8-row step once per 8-row group: 3 and 4 lanes split one group
+        // evenly (odd rows to the first lanes); one and two lanes keep their whole budgets.
+        assert_eq!(rows("gfx1151", false, 1, LabRoutes::Floor), vec![6]);
+        assert_eq!(rows("gfx1151", false, 2, LabRoutes::Floor), vec![6, 6]);
+        assert_eq!(rows("gfx1151", false, 3, LabRoutes::Floor), vec![3, 3, 2]);
+        assert_eq!(rows("gfx1151", false, 4, LabRoutes::Floor), vec![2; 4]);
+        // Five or more lanes would leave a lane no draft row: the plan stays uncapped.
+        assert_eq!(rows("gfx1151", false, 5, LabRoutes::Floor), vec![6; 5]);
+        // A one-pass store, the lab route modes and the gfx1201 profile are not capped.
+        assert_eq!(rows("gfx1151", true, 4, LabRoutes::Floor), vec![6; 4]);
+        assert_eq!(rows("gfx1151", false, 4, LabRoutes::Batched), vec![6; 4]);
+        assert_eq!(rows("gfx1201", false, 4, LabRoutes::Floor), vec![6; 4]);
     }
 
     #[test]

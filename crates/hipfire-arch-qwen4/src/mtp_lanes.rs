@@ -383,15 +383,28 @@ const LANE_MAX_DRAFTS: usize = crate::gpu_forward_lanes::LANE_MAX_ROWS - 1;
 /// the C8 program's K = 3 window (4 verify rows per lane).
 const GFX942_LANE_STATIC_DEPTH: usize = 3;
 
-/// `HIPFIRE_QWEN4_LANE_ROW_CAP` (developer; default off, `1` on): the gfx1201
-/// profile's even split of one 8-row group over the step's lanes
-/// ([`LaneCostProfile::step_row_cap`]). Off (the default since the all-rows
-/// lane step runs a >8-row step as one pass), the
-/// lanes of a step draft up to their own budgets and the floors learn the
-/// spill (`G`) from the priced steps; `1` restores the one-group cap.
-pub(crate) fn lane_row_cap_enabled() -> bool {
-    hipfire_config::developer_bool("HIPFIRE_QWEN4_LANE_ROW_CAP", false)
+/// `HIPFIRE_QWEN4_LANE_ROW_CAP` (developer): `1` turns on the gfx1201 profile's even split of
+/// one 8-row group over the step's lanes ([`LaneCostProfile::step_row_cap`]), off there by
+/// default since the all-rows lane step runs a >8-row step as one pass (the lanes of a step
+/// draft up to their own budgets and the floors learn the spill `G` from the priced steps).
+/// `0` turns off the legacy profile's default cap of a store whose lane step spills a
+/// >8-row step into a second row group ([`LaneCostProfile::capped_for_spill`]).
+fn lane_row_cap_setting() -> Option<bool> {
+    match hipfire_config::developer_var("HIPFIRE_QWEN4_LANE_ROW_CAP").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }
 }
+
+/// Lanes of a spill-capped step ([`LaneCostProfile::capped_for_spill`]): from three, where the
+/// lanes' own budgets spill a second row group on most steps (Halo 35B, 4 clients: 12-18 rows),
+/// up to four, where every lane's even share of the one row group leaves it a draft row. Two
+/// lanes keep their own budgets: their steps rarely pass 8 rows, and an even 4-row share held
+/// easy prompts to 3 drafts (2 clients, easy prompts: 91.5 tok/s capped against 123.2). A step of
+/// more lanes keeps the uncapped plan (the floors price its spill).
+const SPILL_CAP_LANES: std::ops::RangeInclusive<usize> =
+    3..=crate::gpu_forward_lanes::LANE_MAX_ROWS / 2;
 
 /// What a lane's floor prices windows with and how it retires, per arch.
 ///
@@ -401,7 +414,12 @@ pub(crate) fn lane_row_cap_enabled() -> bool {
 /// - `legacy` (every arch without a measured profile, gfx1151 included): the gfx1151 prior
 ///   [`COST_PRIOR_US`], one fit pooled over the store's lanes and requests
 ///   (the root's [`LaneCostModel`]), retirement at the probe budget with no
-///   AR probes: the floor this module shipped with, bit for bit.
+///   AR probes: the floor this module shipped with, bit for bit. On a store whose
+///   lane step runs a >8-row step once per <= 8-row group (no all-rows segment:
+///   gfx1151), a step of 3..=4 lanes ([`SPILL_CAP_LANES`]) takes the same one-group
+///   **row cap** as the gfx1201 one below ([`Self::capped_for_spill`]): on the Halo 35B
+///   a 4-lane MTP step of 14 rows ran its trunk in 71 ms against about 40 ms for 8 rows
+///   in one group, and the floors retired half the lanes on that price.
 /// - `gfx1201`: the measured prior [`COST_PRIOR_GFX1201_US`]; **one fit per
 ///   request** (the lane's own [`LaneCostModel`], born at admission from the
 ///   prior and fed only the steps that lane takes part in), so the C8 AR
@@ -427,6 +445,11 @@ pub(crate) struct LaneCostProfile {
     /// Most verify rows one step may carry before its rows spill into a second
     /// once-over-all-rows group (0: the step's rows are not capped).
     step_rows: usize,
+    /// Fewest and most lanes a step carries for `step_rows` to cap it (outside: uncapped).
+    step_row_lanes: (usize, usize),
+    /// Whether a store whose lane step spills takes the one-group cap
+    /// ([`Self::capped_for_spill`]).
+    spill_cap: bool,
     /// A static drafting depth every window of a lane takes (0: the floor and
     /// the cost tables choose it). No floor, calibration or retirement runs.
     static_depth: usize,
@@ -441,6 +464,8 @@ impl LaneCostProfile {
         retire_after: FLOOR_PROBE_WINDOWS,
         probe_tokens: 0,
         step_rows: 0,
+        step_row_lanes: (0, 0),
+        spill_cap: true,
         static_depth: 0,
     };
 
@@ -452,11 +477,13 @@ impl LaneCostProfile {
             per_request: true,
             retire_after: singleton_floor_min_windows(),
             probe_tokens: singleton_floor_ar_probe_tokens(),
-            step_rows: if lane_row_cap_enabled() {
+            step_rows: if lane_row_cap_setting() == Some(true) {
                 crate::gpu_forward_lanes::LANE_MAX_ROWS
             } else {
                 0
             },
+            step_row_lanes: (1, usize::MAX),
+            spill_cap: false,
             static_depth: 0,
         }
     }
@@ -476,6 +503,8 @@ impl LaneCostProfile {
             retire_after: FLOOR_PROBE_WINDOWS,
             probe_tokens: 0,
             step_rows: 0,
+            step_row_lanes: (0, 0),
+            spill_cap: false,
             static_depth: GFX942_LANE_STATIC_DEPTH,
         }
     }
@@ -501,10 +530,30 @@ impl LaneCostProfile {
         self.name
     }
 
-    /// The rows a step may carry without spilling into a second row group
-    /// (`G`), `None` when the profile does not cap them.
-    pub(crate) fn step_row_cap(&self) -> Option<usize> {
-        (self.step_rows > 0).then_some(self.step_rows)
+    /// The rows a step of `lanes` lanes may carry without spilling into a second
+    /// row group (`G`), `None` when the profile does not cap them.
+    pub(crate) fn step_row_cap(&self, lanes: usize) -> Option<usize> {
+        let (fewest, most) = self.step_row_lanes;
+        (self.step_rows > 0 && (fewest..=most).contains(&lanes)).then_some(self.step_rows)
+    }
+
+    /// The cap as `(rows, fewest lanes, most lanes)` of a capped step, `None` without one.
+    pub(crate) fn row_cap(&self) -> Option<(usize, usize, usize)> {
+        let (fewest, most) = self.step_row_lanes;
+        (self.step_rows > 0).then_some((self.step_rows, fewest, most))
+    }
+
+    /// This profile on a store whose lane step runs a step of more than one
+    /// [`LANE_MAX_ROWS`](crate::gpu_forward_lanes::LANE_MAX_ROWS)-row group once per group:
+    /// a profile with `spill_cap` (legacy) caps a step of [`SPILL_CAP_LANES`]
+    /// lanes at one group, unless `HIPFIRE_QWEN4_LANE_ROW_CAP=0`. The rows a lane drafts
+    /// change, never the bytes it commits: a window of any depth is the singleton's window.
+    pub(crate) fn capped_for_spill(mut self) -> Self {
+        if self.spill_cap && lane_row_cap_setting() != Some(false) {
+            self.step_rows = crate::gpu_forward_lanes::LANE_MAX_ROWS;
+            self.step_row_lanes = (*SPILL_CAP_LANES.start(), *SPILL_CAP_LANES.end());
+        }
+        self
     }
 
     /// The prior `[F, a, r, G]` (µs).

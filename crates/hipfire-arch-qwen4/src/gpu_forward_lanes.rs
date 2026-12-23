@@ -2268,6 +2268,15 @@ impl LaneAllRowsRule {
     pub fn moe_all_rows(&self, group_rows: &[usize], any_wide_lane: bool) -> bool {
         self.decide(true, group_rows, any_wide_lane, false).moe_all
     }
+
+    /// Whether an AR / verify step of two full [`LANE_MAX_ROWS`]-row groups takes the
+    /// all-rows segment ([`Self::decide`]'s `hc_all`): the store runs a step of more than one
+    /// group as one pass instead of once per group (what the lane root's row cap reads,
+    /// [`crate::mesh_lane_protocol::MeshRoot::bind_row_groups`]).
+    pub(crate) fn one_pass_beyond_one_group(&self) -> bool {
+        self.decide(true, &[LANE_MAX_ROWS, LANE_MAX_ROWS], false, false)
+            .hc_all
+    }
 }
 
 /// What the all-rows segment of an AR / verify lane step takes (on exact gfx1201 and gfx942):

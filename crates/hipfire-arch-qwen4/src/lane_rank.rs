@@ -147,13 +147,30 @@ pub(crate) struct DecodeAdmission<'a> {
     pub owes_rows: bool,
 }
 
+/// Whether a store takes the one-group step-row cap ([`MeshRoot::bind_row_groups`]): its lane
+/// step runs a step of more than one row group once per group (`one_pass` false) and its model
+/// is the 35B (`profile`), the only lane profile the cap was measured on (Halo: 3 and 4 MTP
+/// clients). Flash-Next lanes keep their plan.
+pub(crate) fn spill_cap_applies(
+    profile: Option<crate::gpu_forward_lanes::LaneProofProfile>,
+    one_pass: bool,
+) -> bool {
+    !one_pass && profile == Some(crate::gpu_forward_lanes::LaneProofProfile::Moe35b)
+}
+
 impl LaneProto {
     /// The protocol of a store on a GPU of `arch` (a `Gpu::arch` string):
     /// its lanes price windows under that arch's measured lane cost profile
-    /// ([`MeshRoot::bind_cost_arch`], as the EP mesh root does). `copy`: the
+    /// ([`MeshRoot::bind_cost_arch`], as the EP mesh root does). `spill_cap`: the
+    /// store takes the one-group step-row cap ([`spill_cap_applies`],
+    /// [`MeshRoot::bind_row_groups`]). `copy`: the
     /// n-gram config of the opt-in copy lane ([`MeshRoot::with_copy_lane`]);
     /// `None` leaves copy off on every lane (the default store).
-    pub(crate) fn new(copy: Option<NgramModConfig>, arch: &str) -> Result<Self, String> {
+    pub(crate) fn new(
+        copy: Option<NgramModConfig>,
+        arch: &str,
+        spill_cap: bool,
+    ) -> Result<Self, String> {
         let own = RankOwnership::single();
         let mut root = MeshRoot::new(
             own,
@@ -172,6 +189,7 @@ impl LaneProto {
         .map_err(|e| format!("lane protocol root: {e}"))?;
         root.set_driver_terminates(true);
         root.bind_cost_arch(arch);
+        root.bind_row_groups(!spill_cap);
         if let Some(ngram) = copy {
             root = root
                 .with_copy_lane(ngram)
@@ -1496,11 +1514,35 @@ mod tests {
     /// and the three route modes.
     #[test]
     fn single_store_lanes_take_the_arch_cost_profile() {
-        let proto = |arch: &str| LaneProto::new(None, arch).unwrap();
+        let proto = |arch: &str| LaneProto::new(None, arch, false).unwrap();
         assert_eq!(proto("gfx1201").root.cost_profile_name(), "gfx1201");
         assert_eq!(proto("gfx942").root.cost_profile_name(), "gfx942");
         assert_eq!(proto("gfx1151").root.cost_profile_name(), "legacy");
         assert_eq!(proto("gfx1100").root.cost_profile_name(), "legacy");
+        // A store that takes the spill cap caps a step of 3 or 4 lanes at one group under the
+        // legacy profile only; the measured profiles keep their own row rules.
+        let capped = |arch: &str, spill_cap: bool| {
+            LaneProto::new(None, arch, spill_cap)
+                .unwrap()
+                .root
+                .row_cap()
+        };
+        assert_eq!(capped("gfx1151", true), Some((8, 3, 4)));
+        assert_eq!(capped("gfx1151", false), None);
+        assert_eq!(capped("gfx1201", true), None);
+        assert_eq!(capped("gfx942", true), None);
+    }
+
+    /// Only a 35B store that runs a >8-row step in two groups takes the cap: Flash-Next lanes
+    /// and a one-pass store keep their plan.
+    #[test]
+    fn only_a_spilling_35b_store_takes_the_spill_cap() {
+        use crate::gpu_forward_lanes::LaneProofProfile;
+        assert!(spill_cap_applies(Some(LaneProofProfile::Moe35b), false));
+        assert!(!spill_cap_applies(Some(LaneProofProfile::Moe35b), true));
+        assert!(!spill_cap_applies(Some(LaneProofProfile::FlashNext), false));
+        assert!(!spill_cap_applies(Some(LaneProofProfile::FlashNext), true));
+        assert!(!spill_cap_applies(None, false));
     }
 
     #[test]
@@ -1870,7 +1912,7 @@ mod tests {
     // window must keep that head so it can owe rows after the park.
     #[test]
     fn retired_promotion_with_owed_rows_keeps_the_head_aligned() {
-        let mut proto = LaneProto::new(None, "gfx1151").unwrap();
+        let mut proto = LaneProto::new(None, "gfx1151", true).unwrap();
         let agreement: &[(f32, f32)] = &[(0.5, 4.0); K];
         proto
             .admit_decoding(DecodeAdmission {

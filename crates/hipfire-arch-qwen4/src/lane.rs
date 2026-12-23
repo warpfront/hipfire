@@ -2575,7 +2575,29 @@ impl Qwen4LaneStore {
         // A head owner (the single scope, every EP rank, the PP output band)
         // holds the MTP head; any other band that owns target layers holds
         // only its lanes' verify rings (target-only ownership).
-        let proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch)?;
+        // Whether this store's lane step runs a step of more than one row group as one pass;
+        // where it does not, the root caps the rows of a step that would spill
+        // (`MeshRoot::bind_row_groups`). Without an attached forward, or on an EP rank whose
+        // row gather is not installed yet, a step runs once per group.
+        let one_pass = bundle.execution.as_ref().is_some_and(|forward| {
+            crate::gpu_forward_lanes::LaneAllRowsRule::for_forward(gpu, forward, &policy)
+                .is_ok_and(|rule| rule.one_pass_beyond_one_group())
+        });
+        let spill_cap = crate::lane_rank::spill_cap_applies(
+            crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile),
+            one_pass,
+        );
+        let proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch, spill_cap)?;
+        if let (Some(_), Some((rows, fewest, most))) = (&spec, proto.root.row_cap()) {
+            let steps = if most >= MAX_LANES {
+                "every MTP step".to_string()
+            } else {
+                format!("an MTP step of {fewest}..={most} lanes")
+            };
+            eprintln!(
+                "  qwen4 lanes: {steps} splits one {rows}-row group over its lanes (a larger step would run twice; HIPFIRE_QWEN4_LANE_ROW_CAP=0 lifts the legacy cap)"
+            );
+        }
         if let Some(spec) = spec {
             let verify_rows = if bundle.has_cpu_deferred_experts() {
                 crate::program::QWEN4_CPU_SPLICE_MAX_ROWS
