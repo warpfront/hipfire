@@ -504,9 +504,10 @@ impl Rig {
     /// wide hidden row the forward left, as raw bits.
     fn ar_step(&mut self, token: u32) -> (Vec<u32>, Vec<u32>) {
         // One observation window per forward, opened before it and closed after it. A re-arm
-        // (`rearm_after_layout_growth`, the longctx4k QSA growth) inside the forward starts
-        // at 0 too: it drops the prepared route, so the fresh recording counts from 0. A tape
-        // swap (`select_retained_tape`) moves the open window to the incoming controller
+        // (`rearm_after_layout_growth`, the longctx4k QSA growth) inside the forward resets
+        // the window in place, so the forward counts only the replays after the re-arm; that
+        // reset is pre-existing and unchanged (HIPF-1640 N1). A tape swap
+        // (`select_retained_tape`) moves the open window to the incoming controller
         // (HIPF-1572), so every replay in the window belongs to this forward. A one-row
         // forward replays at most once, so a count above 1 is a miscount, and a single replay
         // must sit at `position`.

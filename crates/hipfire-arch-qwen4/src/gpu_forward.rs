@@ -18062,8 +18062,10 @@ impl Qwen4GpuForward {
         // The observation window belongs to the request, not to the tape. Move
         // the open window (and its `failed` flag) to the incoming controller,
         // and drop the stale window the incoming tape kept from its last active
-        // time (HIPF-1572). The re-arm path above keeps its reset: it drops the
-        // prepared route, so the window starts at 0 for the fresh recording.
+        // time (HIPF-1572). The re-arm path above is different: it resets the
+        // controller in place, window included, so a re-arm inside a request
+        // still loses that window's earlier replays. That reset is pre-existing
+        // and unchanged here (HIPF-1640 N1); only the swap moves the window.
         gpu.replay.move_replay_observation_from(&mut outgoing);
         parked.push((active, ParkedTape(outgoing)));
         *active_tape = Some(current);

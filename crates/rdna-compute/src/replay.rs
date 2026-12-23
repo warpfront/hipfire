@@ -13399,6 +13399,23 @@ mod tests {
 
         assert!(incoming.replay_observation().failed);
         assert!(!outgoing.replay_observation().failed);
+
+        // A stale failed window on the incoming tape is overwritten, not
+        // merged: the move replaces the whole observation (HIPF-1640 N4).
+        let mut outgoing = ReplayController::new(ReplayBackendRequest::Auto);
+        let mut incoming = ReplayController::new(ReplayBackendRequest::Auto);
+        let stale: Result<(), String> = Err("stale dispatch failed".to_owned());
+        assert!(incoming.observe_replay_result(39, stale).is_err());
+        assert!(incoming.replay_observation().failed);
+        outgoing.begin_replay_observation_window();
+        outgoing.observe_replay_result(38, Ok(())).unwrap();
+
+        incoming.move_replay_observation_from(&mut outgoing);
+
+        assert!(!incoming.replay_observation().failed);
+        assert_eq!(incoming.replay_observation().count, 1);
+        assert_eq!(incoming.replay_observation().first_position, Some(38));
+        assert_eq!(outgoing.replay_observation(), ReplayObservation::default());
     }
 
     #[test]
