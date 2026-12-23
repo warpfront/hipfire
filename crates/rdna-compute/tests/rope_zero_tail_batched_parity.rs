@@ -32,8 +32,9 @@
 //! With `HIPFIRE_BLOB_FORCE=1` every launch goes through the kernarg blob
 //! path, which executes the production blob builder
 //! (`Gpu::rope_zero_tail_batched_blob`, crates/rdna-compute/src/norm.rs) on
-//! the GPU and validates the blob image against the compiled kernel ABI
-//! (HIPF-1629, review HIPF-1628 S1):
+//! the GPU. HIP reads the explicit args from the blob at the code-object
+//! offsets; a wrong layout gives wrong output or a fault, which this
+//! oracle catches (HIPF-1629, review HIPF-1628 S1, HIPF-1650 S1):
 //!
 //!   HIPFIRE_BLOB_FORCE=1 cargo test -p rdna-compute --release --features deltanet \
 //!       --test rope_zero_tail_batched_parity -- --ignored --nocapture
