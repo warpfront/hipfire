@@ -101,6 +101,53 @@ fn copy_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result
     Ok(())
 }
 
+/// Bind one mixed prefill + AR lanes forward: `tokens[..prefill_rows]` prefill
+/// the resident state from `start_pos` and `tokens[prefill_rows..]` step the
+/// lanes in `rows`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_mixed_epoch(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    prefill_rows: usize,
+    start_pos: usize,
+    last_logits: bool,
+    rows: &LaneRows<'_>,
+) -> Result<()> {
+    if rows.recipe != EpochRecipe::LaneRows {
+        return Err("gemma4 mixed prefill+lanes requires shared LaneRows recipe".into());
+    }
+    let [kv_sliding, kv_full] = rows.slots.arenas.as_slice() else {
+        return Err("gemma4 requires sliding and full KV arenas".into());
+    };
+    if rows.slots.lane_capacity != state.max_seq {
+        return Err("gemma4 lane capacity differs from the resident KV".into());
+    }
+    let LaneCapture::Head { output, .. } = rows.capture else {
+        return Err("gemma4 mixed prefill+lanes requires an AR lane head".into());
+    };
+    forward::forward_mixed_prefill_lanes_device(
+        cfg,
+        weights,
+        state,
+        gpu,
+        tokens,
+        prefill_rows,
+        start_pos,
+        last_logits,
+        &forward::LaneRows {
+            kv_sliding,
+            kv_full,
+            positions: rows.positions,
+            active_mask: rows.active_mask,
+            row_lanes: rows.row_slot,
+            head: Some(output),
+        },
+    )
+}
+
 /// Bind the lane epoch's forward and capture: one shared
 /// forward ([`EpochRecipe::LaneRows`]), or each row as the one-row decode on
 /// its lane's caches ([`EpochRecipe::ExactLaneRows`]).

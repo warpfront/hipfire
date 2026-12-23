@@ -118,6 +118,7 @@ impl MeshFamily for RaonBundle {
         prompt: &[u32],
         _limit: usize,
     ) -> Result<usize> {
+        // Keep the singleton prefill steps and their armed snapshot cuts.
         let pos = self.n_tokens();
         Ok(self.session_piece_end(pos, prompt.len())? - pos)
     }

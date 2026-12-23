@@ -378,6 +378,7 @@ developer_callsite	*	HIPFIRE_MINIMAX_EXPERT_MQ2L#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_MINIMAX_EXPERT_MQ3L#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_MINIMAX_EXPERT_MQ6#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_MINIMAX_GRAPH#developer_var=ok.as_deref
+developer_callsite	*	HIPFIRE_MIXED_PREFILL_LANES#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_MODULE_LOAD_AUDIT#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_MOE_CODEBOOK_BATCHED#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_MOE_COMBINE_V2#developer_typed_bool=-

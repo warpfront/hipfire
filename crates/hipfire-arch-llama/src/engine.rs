@@ -14,8 +14,8 @@ use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::llama::{self, KvCache, PrefillBatchScratch};
 use hipfire_runtime::mesh_family::{
-    dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
-    MeshLanes,
+    adaptive_prompt_limit, dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick,
+    LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -246,6 +246,33 @@ impl LlamaBundle {
     }
 }
 
+// Avoid cuts that force a sub-4-row prefill onto Llama's per-token fallback.
+fn llama_prefill_rows(rem: usize, limit: usize) -> usize {
+    let legacy_max = llama::PREFILL_MAX_BATCH;
+    let legacy_rows = if rem > legacy_max && rem - legacy_max < 4 {
+        legacy_max - 4
+    } else {
+        rem.min(legacy_max)
+    };
+    let rows = rem.min(legacy_max.min(limit));
+    let tail = rem - rows;
+    if rows < 4 && tail > 0 {
+        return legacy_rows;
+    }
+    if tail == 0 || tail >= 4 {
+        return rows;
+    }
+    if rows == legacy_max {
+        return legacy_max - 4;
+    }
+    let adjusted = rows - (4 - tail);
+    if adjusted >= 4 {
+        adjusted
+    } else {
+        legacy_rows
+    }
+}
+
 impl MeshFamily for LlamaBundle {
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
         dense_kv_step_graph(
@@ -321,21 +348,10 @@ impl MeshFamily for LlamaBundle {
         &mut self,
         _gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
+        limit: usize,
     ) -> Result<usize> {
         let rem = prompt.len().saturating_sub(self.n_tokens);
-        if rem == 0 {
-            return Ok(0);
-        }
-        let max = llama::PREFILL_MAX_BATCH;
-        // Avoid leaving a 1..3-token tail below `forward_prefill_batch`'s
-        // MIN_BATCH=4 threshold so chunk boundaries stay on the same batched
-        // kernel path as legacy single-call prefill.
-        if rem > max && rem - max < 4 {
-            Ok(max - 4)
-        } else {
-            Ok(rem.min(max))
-        }
+        Ok(llama_prefill_rows(rem, adaptive_prompt_limit(limit)))
     }
 
     fn prompt_rows_done(&mut self, _gpus: &mut Gpus, _prompt: &[u32], _end: usize) -> Result<()> {
@@ -909,5 +925,16 @@ mod tests {
             .unwrap();
             split_program(&graph, &planned, &mesh).unwrap();
         }
+    }
+
+    #[test]
+    fn adaptive_prefill_limit_preserves_llama_minimum_batch_tail() {
+        let max = super::llama::PREFILL_MAX_BATCH;
+        assert_eq!(super::llama_prefill_rows(max + 3, usize::MAX), max - 4);
+        assert_eq!(super::llama_prefill_rows(max + 1, max - 1), max - 3);
+        // A cap below MIN_BATCH cannot split safely, so retain the legacy chunk.
+        assert_eq!(super::llama_prefill_rows(6, 5), 6);
+        assert_eq!(super::llama_prefill_rows(10, 3), 10);
+        assert_eq!(super::llama_prefill_rows(max + 1, 3), max - 4);
     }
 }

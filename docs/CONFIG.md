@@ -1291,6 +1291,7 @@ Collapse `\n{3,}` → `\n\n` at engine entry. Legacy alias:
 | `serve.allow_request_paths` | `false` | bool. Let a chat request load any readable file it names; off → only installed models (models directory, catalog paths, the pre-warm model). Env: `HIPFIRE_SERVE_ALLOW_REQUEST_PATHS`. |
 | `serve.max_queue_bytes` | `268435456` | int 1–1TiB. Multi-slot route: total request bytes allowed to wait in the admission queue |
 | `serve.max_batch_tokens` | `4096` | int 1–1048576 (global trunk-row budget). The daemon clamps unsigned `serve_vmm_batch.max_batch_tokens` load values to this range. |
+| `serve.target_itl_ms` | `220` | int 0–10000 — experimental. The engine budgets prompt rows beside AR decode lanes from measured time and queue pressure. `0` or an exact batch mode disables adaptation. Qwen3.5 keeps its requantization schedule. Raon keeps its session steps. The engine never splits paired NPU work. Shorter chunks can increase first-token latency. The target is not a deadline. Env: `HIPFIRE_SERVE_TARGET_ITL_MS`. |
 | `serve.prefill_min_tokens` | `1` | int 1–1048576 (prefill quantum) |
 | `serve.lane_prefill_step_ms` | `350` | int 0–60000 (`0` = off; non-zero values below 50 are refused by the CLI and raised to 50 by the daemon). Qwen4-35B-A3B lanes on Strix Halo (gfx1151, `serve.vmm_batch`): while other lanes decode, a long prompt's prefill tile runs a few trunk layers per lane step, sized so a step lasts about this long, and the decoding lanes advance between slices instead of waiting seconds for the whole tile. The prompt's chunk grid and every token are unchanged. Other models and GPUs keep whole tiles. Process-wide, sent with `serve_vmm_batch`. |
 | `serve.prefix_cache` | `false` | bool — experimental; off by default. When on, live sessions' published prefixes are soft-protected across the paged idle reclaim (unreferenced cache is evicted first; close/TTL releases). |
@@ -3175,6 +3176,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `serve.swap_dir` | `swap_dir` | `HIPFIRE_SWAP_DIR` | experimental |
 | `serve.swap_disk_bytes` | `swap_disk_bytes` | `HIPFIRE_SWAP_DISK_BYTES` | experimental |
 | `serve.swap_host_bytes` | `swap_host_bytes` | `HIPFIRE_SWAP_HOST_BYTES` | experimental |
+| `serve.target_itl_ms` | `target_itl_ms` | `HIPFIRE_SERVE_TARGET_ITL_MS` | experimental |
 | `serve.ui` | `serve_ui` | `HIPFIRE_SERVE_UI` | stable |
 | `serve.vmm_batch` | `serve_vmm_batch` | `HIPFIRE_SERVE_VMM_BATCH` | experimental |
 | `speculation.dflash` | `dflash_mode` | `HIPFIRE_DFLASH_MODE` | stable |

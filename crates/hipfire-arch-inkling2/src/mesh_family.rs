@@ -28,7 +28,7 @@ use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::mesh_family::{EpochHead, EpochInput, MeshFamily};
+use hipfire_runtime::mesh_family::{adaptive_prompt_limit, EpochHead, EpochInput, MeshFamily};
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
     BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
@@ -200,12 +200,7 @@ impl MeshFamily for Inkling2Bundle {
 
     /// The legacy chunk (the load's prefill block rows, one row without the
     /// blocked prefill), cut at the next snapshot boundary.
-    fn next_prompt_rows(
-        &mut self,
-        gpus: &mut Gpus,
-        prompt: &[u32],
-        _limit: usize,
-    ) -> Result<usize> {
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         let chunk = prefill_chunk_rows(self, gpu).max(1);
         let position = self.position();
@@ -214,7 +209,9 @@ impl MeshFamily for Inkling2Bundle {
             .and_then(SessionDriver::next_boundary)
             .unwrap_or(prompt.len())
             .min(prompt.len());
-        Ok(chunk.min(stop.saturating_sub(position)))
+        Ok(chunk
+            .min(stop.saturating_sub(position))
+            .min(adaptive_prompt_limit(limit)))
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {

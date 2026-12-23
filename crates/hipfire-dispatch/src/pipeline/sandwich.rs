@@ -1051,6 +1051,22 @@ pub enum KvRoute<'a> {
         /// `positions`. `None` attends through `positions`.
         through: Option<&'a GpuTensor>,
     },
+    /// Mixed prefill and decode lanes in one forward: rows `0..prefill_rows`
+    /// attend the resident Q8 KV cache (`kv.k_cache` / `kv.v_cache`) from
+    /// `position`, and rows `prefill_rows..stream.rows` attend the lane-major
+    /// Q8 KV arenas (`lanes_k_cache` / `lanes_v_cache`).
+    MixedPrefillLanes {
+        prefill_rows: usize,
+        tier: KvTierInputs,
+        flash_partials: &'a GpuTensor,
+        lanes_k_cache: &'a GpuTensor,
+        lanes_v_cache: &'a GpuTensor,
+        lanes_physical_cap: usize,
+        lane_capacity: usize,
+        active_mask: u64,
+        row_lanes: Option<RowLanes<'a>>,
+        lane_flash_partials: Option<&'a GpuTensor>,
+    },
 }
 
 /// The lane of each row of a [`KvRoute::Lanes`] attention, so a lane can take
@@ -1396,6 +1412,53 @@ impl SandwichAttentionOp<'_> {
                 }
                 Ok(())
             }
+            KvRoute::MixedPrefillLanes {
+                prefill_rows,
+                tier,
+                lanes_physical_cap,
+                lane_capacity,
+                active_mask,
+                row_lanes,
+                ..
+            } => {
+                if !s.batched() || *prefill_rows == 0 || *prefill_rows >= rows {
+                    return Err(invalid(format!(
+                        "{L}: mixed prefill+lanes needs 0 < prefill_rows ({prefill_rows}) < rows ({rows})"
+                    )));
+                }
+                if !tier.quant_q8 {
+                    return Err(invalid(format!(
+                        "{L}: mixed prefill+lanes needs a Q8 resident KV cache"
+                    )));
+                }
+                if self.position.saturating_add(*prefill_rows) > kv.physical_cap {
+                    return Err(invalid(format!(
+                        "{L}: {} + {prefill_rows} exceeds resident KV capacity {}",
+                        self.position, kv.physical_cap
+                    )));
+                }
+                let lane_rows = rows - *prefill_rows;
+                if lane_rows > 64 {
+                    return Err(invalid(format!(
+                        "{L}: mixed lane tail needs 1..=64 rows, got {lane_rows}"
+                    )));
+                }
+                if let Some(m) = row_lanes {
+                    need(m.map, lane_rows, L, "row lanes")?;
+                }
+                let lanes = row_lanes.map_or(lane_rows, |m| m.lanes);
+                if *lane_capacity == 0 || lanes * lane_capacity > *lanes_physical_cap {
+                    return Err(invalid(format!(
+                        "{L}: {lanes} lanes of {lane_capacity} rows outside a lane cache of {lanes_physical_cap} rows"
+                    )));
+                }
+                if lane_rows < 64 && active_mask >> lane_rows != 0 {
+                    return Err(invalid(format!(
+                        "{L}: active mask {active_mask:#x} names rows past {lane_rows}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1644,6 +1707,61 @@ impl SandwichAttentionOp<'_> {
                 *flash_partials,
                 *through,
             ),
+            KvRoute::MixedPrefillLanes {
+                prefill_rows,
+                tier,
+                flash_partials,
+                lanes_k_cache,
+                lanes_v_cache,
+                lane_capacity,
+                active_mask,
+                row_lanes,
+                lane_flash_partials,
+                ..
+            } => {
+                let positions = self.positions()?;
+                let q_dim = self.n_heads * self.head_dim;
+                let kv_dim = self.n_kv_heads * self.head_dim;
+                let p = *prefill_rows;
+                let l = self.stream.rows - p;
+                let q_pre = self.q.sub_offset(0, p * q_dim);
+                let k_pre = self.k.sub_offset(0, p * kv_dim);
+                let v_pre = self.v.sub_offset(0, p * kv_dim);
+                let out_pre = self.attn_out.sub_offset(0, p * q_dim);
+                let pos_pre = positions.sub_offset(0, p);
+                self.attend_rows_slice(
+                    gpu,
+                    tier,
+                    flash_partials,
+                    &q_pre,
+                    &k_pre,
+                    &v_pre,
+                    &out_pre,
+                    &pos_pre,
+                    p,
+                )?;
+                let q_lane = self.q.sub_offset(p * q_dim, l * q_dim);
+                let k_lane = self.k.sub_offset(p * kv_dim, l * kv_dim);
+                let v_lane = self.v.sub_offset(p * kv_dim, l * kv_dim);
+                let out_lane = self.attn_out.sub_offset(p * q_dim, l * q_dim);
+                let pos_lane = positions.sub_offset(p, l);
+                self.attend_lanes_slice(
+                    gpu,
+                    lanes_k_cache,
+                    lanes_v_cache,
+                    &q_lane,
+                    &k_lane,
+                    &v_lane,
+                    &out_lane,
+                    &pos_lane,
+                    l,
+                    *lane_capacity,
+                    *active_mask,
+                    row_lanes.map(|m| m.map),
+                    *lane_flash_partials,
+                    None,
+                )
+            }
         }
     }
 
@@ -1710,20 +1828,45 @@ impl SandwichAttentionOp<'_> {
         tier: &KvTierInputs,
         flash_partials: &GpuTensor,
     ) -> Result<(), DispatchError> {
+        let positions = self.positions()?;
+        self.attend_rows_slice(
+            gpu,
+            tier,
+            flash_partials,
+            self.q,
+            self.k,
+            self.v,
+            self.attn_out,
+            positions,
+            self.stream.rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_rows_slice(
+        &self,
+        gpu: &mut Gpu,
+        tier: &KvTierInputs,
+        flash_partials: &GpuTensor,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        attn_out: &GpuTensor,
+        positions: &GpuTensor,
+        rows: usize,
+    ) -> Result<(), DispatchError> {
         let kv = &self.kv;
         if !tier.quant_q8 {
             return Err(DispatchError::Hip(
                 "sandwich attention: batched rows need a Q8 KV cache".into(),
             ));
         }
-        let rows = self.stream.rows;
-        let positions = self.positions()?;
         let (n_heads, n_kv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
         let seq_len = self.position + rows;
         if self.kv_proj.is_some() {
-            gpu.kv_cache_write_q8_0_batched(kv.k_cache, self.k, positions, n_kv, hd, rows)
+            gpu.kv_cache_write_q8_0_batched(kv.k_cache, k, positions, n_kv, hd, rows)
                 .map_err(hip)?;
-            gpu.kv_cache_write_q8_0_batched(kv.v_cache, self.v, positions, n_kv, hd, rows)
+            gpu.kv_cache_write_q8_0_batched(kv.v_cache, v, positions, n_kv, hd, rows)
                 .map_err(hip)?;
         }
         // Prefill is not tree verification: the native causal kernels, and the
@@ -1731,10 +1874,10 @@ impl SandwichAttentionOp<'_> {
         // GQA-shared WMMA flash kernel for every layer.
         if gpu.attention_q8_0_prefill_gqa_wmma_admitted(n_heads, n_kv, hd) {
             gpu.attention_q8_0_prefill_gqa_wmma(
-                self.q,
+                q,
                 kv.k_cache,
                 kv.v_cache,
-                self.attn_out,
+                attn_out,
                 positions,
                 n_heads,
                 n_kv,
@@ -1744,10 +1887,10 @@ impl SandwichAttentionOp<'_> {
             )
         } else if kv.window > 0 {
             gpu.attention_flash_q8_0_batched_masked_windowed(
-                self.q,
+                q,
                 kv.k_cache,
                 kv.v_cache,
-                self.attn_out,
+                attn_out,
                 positions,
                 n_heads,
                 n_kv,
@@ -1763,10 +1906,10 @@ impl SandwichAttentionOp<'_> {
             )
         } else if seq_len > 8_192 {
             gpu.attention_flash_q8_0_batched_masked(
-                self.q,
+                q,
                 kv.k_cache,
                 kv.v_cache,
-                self.attn_out,
+                attn_out,
                 positions,
                 n_heads,
                 n_kv,
@@ -1781,10 +1924,10 @@ impl SandwichAttentionOp<'_> {
             )
         } else {
             gpu.attention_q8_0_kv_batched_masked(
-                self.q,
+                q,
                 kv.k_cache,
                 kv.v_cache,
-                self.attn_out,
+                attn_out,
                 positions,
                 n_heads,
                 n_kv,
@@ -2010,15 +2153,46 @@ impl SandwichAttentionOp<'_> {
         flash_partials: Option<&GpuTensor>,
         through: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
-        let kv = &self.kv;
-        let (n_heads, n_kv, hd, rows) = (
-            self.n_heads,
-            self.n_kv_heads,
-            self.head_dim,
-            self.stream.rows,
-        );
         let positions = self.positions()?;
-        let writes = [(kv.k_cache, self.k), (kv.v_cache, self.v)];
+        self.attend_lanes_slice(
+            gpu,
+            self.kv.k_cache,
+            self.kv.v_cache,
+            self.q,
+            self.k,
+            self.v,
+            self.attn_out,
+            positions,
+            self.stream.rows,
+            lane_capacity,
+            active_mask,
+            row_lane,
+            flash_partials,
+            through,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_lanes_slice(
+        &self,
+        gpu: &mut Gpu,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        attn_out: &GpuTensor,
+        positions: &GpuTensor,
+        rows: usize,
+        lane_capacity: usize,
+        active_mask: u64,
+        row_lane: Option<&GpuTensor>,
+        flash_partials: Option<&GpuTensor>,
+        through: Option<&GpuTensor>,
+    ) -> Result<(), DispatchError> {
+        let kv = &self.kv;
+        let (n_heads, n_kv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
+        let writes = [(k_cache, k), (v_cache, v)];
         for (cache, src) in writes.into_iter().filter(|_| self.kv_proj.is_some()) {
             gpu.kv_cache_write_q8_0_independent_masked(
                 cache,
@@ -2043,10 +2217,10 @@ impl SandwichAttentionOp<'_> {
         ) {
             return gpu
                 .attention_flash_q8_0_lanes_gemma(
-                    self.q,
-                    kv.k_cache,
-                    kv.v_cache,
-                    self.attn_out,
+                    q,
+                    k_cache,
+                    v_cache,
+                    attn_out,
                     last_keys,
                     n_heads,
                     n_kv,
@@ -2060,10 +2234,10 @@ impl SandwichAttentionOp<'_> {
                 .map_err(hip);
         }
         gpu.attention_q8_0_kv_independent_masked_windowed(
-            self.q,
-            kv.k_cache,
-            kv.v_cache,
-            self.attn_out,
+            q,
+            k_cache,
+            v_cache,
+            attn_out,
             last_keys,
             n_heads,
             n_kv,
@@ -3869,5 +4043,70 @@ mod validation_tests {
         assert!(split_k_lanes_partials(Some(&partials), Some(&map), true).is_none());
         assert!(split_k_lanes_partials(Some(&partials), None, false).is_none());
         assert!(split_k_lanes_partials(None, None, true).is_none());
+    }
+
+    #[test]
+    fn mixed_prefill_lanes_validates_split_and_bounds() {
+        let partials = tensor(64);
+        let lanes_k = tensor(16 * DIM * CAP);
+        let lanes_v = tensor(16 * DIM * CAP);
+        let q8 = KvTierInputs {
+            quant_asym4: false,
+            quant_asym3: false,
+            quant_asym2: false,
+            quant_q8: true,
+            quant_fwht: false,
+            quant_hfq4: false,
+            quant_q4: false,
+            quant_int8: false,
+            quant_hfq8: false,
+            quant_bf16: false,
+            quant_fp8: false,
+            f32_policy: crate::families::kv_tier::F32AttnPolicy::Simple,
+            v_mode_bits: 0,
+            pos: 0,
+            flash_mode: 0,
+            capture_mode: false,
+            batch_size: 4,
+            is_tree: false,
+            is_boundary: false,
+            q8_windowed: false,
+            window: 0,
+        };
+        let mixed = |prefill_rows, lane_capacity, lanes_physical_cap, active_mask, tier| {
+            KvRoute::MixedPrefillLanes {
+                prefill_rows,
+                tier,
+                flash_partials: &partials,
+                lanes_k_cache: &lanes_k,
+                lanes_v_cache: &lanes_v,
+                lanes_physical_cap,
+                lane_capacity,
+                active_mask,
+                row_lanes: None,
+                lane_flash_partials: Some(&partials),
+            }
+        };
+        // Valid: 4 prefill rows + 2 lane rows = 6 batched rows.
+        assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 6, mixed(4, 16, 32, 0b11, q8)).is_ok());
+        // Invalid: prefill_rows == 0 or >= total rows.
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 6, mixed(0, 16, 32, 0b11, q8)),
+            "0 < prefill_rows",
+        );
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 6, mixed(6, 16, 32, 0b11, q8)),
+            "0 < prefill_rows",
+        );
+        // Invalid: active_mask names lane row past lane_rows (2).
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 6, mixed(4, 16, 32, 0b100, q8)),
+            "names rows past 2",
+        );
+        // Invalid: lanes exceed lanes_physical_cap.
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 6, mixed(4, 20, 32, 0b11, q8)),
+            "outside a lane cache of 32 rows",
+        );
     }
 }

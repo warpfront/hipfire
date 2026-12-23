@@ -55,8 +55,8 @@
 use crate::config::Gemma4Config;
 use crate::gemma4::{Gemma4State, Gemma4Weights, LayerWeights, GEMMA4_FORWARD_BATCH_MAX};
 use crate::program::{
-    eager_layer_kv, head, Geometry, LaneKv, LayerRefs, LayerScratch, PleScratch, ProgramBinding,
-    Resident, RowActivations, RowBuffers, RowWidths,
+    eager_layer_kv, head, Geometry, LaneKv, LayerRefs, LayerScratch, MixedLanesKv, PleScratch,
+    ProgramBinding, Resident, RowActivations, RowBuffers, RowWidths,
 };
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::sandwich::RowLanes;
@@ -569,6 +569,7 @@ fn eager_resident(state: &Gemma4State) -> Resident<'_> {
         v_norm_ones: &state.v_norm_ones,
         flash_partials: &state.q8_flash_partials,
         lanes: None,
+        mixed: None,
     }
 }
 
@@ -933,6 +934,37 @@ pub fn forward_lane_rows(
     )
 }
 
+/// One mixed forward over `prefill_rows` resident prompt rows starting at
+/// `start_pos` followed by `lanes.positions.len()` AR decode lane rows
+/// (`tokens` holds both concatenated, weights read once).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_mixed_prefill_lanes_device(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    prefill_rows: usize,
+    start_pos: usize,
+    last_logits: bool,
+    lanes: &LaneRows<'_>,
+) -> Result<(), String> {
+    forward_rows_impl(
+        cfg,
+        weights,
+        state,
+        gpu,
+        tokens,
+        prefill_rows,
+        start_pos,
+        None,
+        None,
+        None,
+        last_logits,
+        Some(lanes),
+    )
+}
+
 /// The batched program over `tokens` at `[start_pos, start_pos + B)` (or,
 /// with `lanes`, each row at its lane's position); with `last_logits` the
 /// last row's logits are computed into `state.logits`.
@@ -945,6 +977,38 @@ fn forward_rows(
     tokens: &[u32],
     start_pos: usize,
     per_token_hidden_out: Option<&GpuTensor>,
+    per_pos_argmax_out: Option<&mut Vec<u32>>,
+    per_pos_logits_out: Option<&mut Vec<f32>>,
+    last_logits: bool,
+    lanes: Option<&LaneRows<'_>>,
+) -> Result<(), String> {
+    let prefill_rows = if lanes.is_some() { 0 } else { tokens.len() };
+    forward_rows_impl(
+        cfg,
+        weights,
+        state,
+        gpu,
+        tokens,
+        prefill_rows,
+        start_pos,
+        per_token_hidden_out,
+        per_pos_argmax_out,
+        per_pos_logits_out,
+        last_logits,
+        lanes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_rows_impl(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    prefill_rows: usize,
+    start_pos: usize,
+    per_token_hidden_out: Option<&GpuTensor>,
     mut per_pos_argmax_out: Option<&mut Vec<u32>>,
     mut per_pos_logits_out: Option<&mut Vec<f32>>,
     last_logits: bool,
@@ -954,7 +1018,20 @@ fn forward_rows(
     if b == 0 {
         return Err("gemma4 forward_batch: empty token slice".to_string());
     }
-    if b > GEMMA4_FORWARD_BATCH_MAX {
+    let lane_rows = lanes.map_or(0, |l| l.positions.len());
+    let is_mixed = prefill_rows > 0 && lanes.is_some();
+    if is_mixed {
+        if prefill_rows > GEMMA4_FORWARD_BATCH_MAX || lane_rows == 0 || lane_rows > 64 {
+            return Err(format!(
+                "gemma4 mixed forward: prefill_rows={prefill_rows} lane_rows={lane_rows} out of bounds"
+            ));
+        }
+        if b != prefill_rows + lane_rows {
+            return Err(format!(
+                "gemma4 mixed forward: B={b} != prefill_rows ({prefill_rows}) + lane_rows ({lane_rows})"
+            ));
+        }
+    } else if b > GEMMA4_FORWARD_BATCH_MAX {
         return Err(format!(
             "gemma4 forward_batch: B={b} exceeds kernel cap {GEMMA4_FORWARD_BATCH_MAX}"
         ));
@@ -970,23 +1047,22 @@ fn forward_rows(
     let ple_packed = cfg.n_layers * ple_dim;
     // Lanes of the arenas: each holds `max_seq` rows.
     let arena_lanes = lanes.map_or(0, |l| l.kv_sliding.max_seq / state.max_seq);
-    match lanes {
-        Some(l) => {
-            let rows_ok = l.positions.len() == b && (b >= 64 || l.active_mask >> b == 0);
-            let past = l.positions.iter().find(|&&p| p >= state.max_seq);
-            let map_ok = l
-                .row_lanes
-                .is_none_or(|m| m.len() == b && m.iter().all(|&lane| lane < arena_lanes));
-            if !rows_ok || past.is_some() || !map_ok {
-                return Err(format!(
-                    "gemma4 lane rows: {b} rows, positions {:?}, lanes {:?}, mask {:#x} outside {arena_lanes} lanes of {} rows",
-                    l.positions, l.row_lanes, l.active_mask, state.max_seq
-                ));
-            }
-        }
-        // seq_len after this batch = absolute positions [start_pos, start_pos+B).
-        None => {
-            checked_batch_seq_len(start_pos, b, state.max_seq)?;
+    if prefill_rows > 0 {
+        checked_batch_seq_len(start_pos, prefill_rows, state.max_seq)?;
+    }
+    if let Some(l) = lanes {
+        let rows_ok = (lane_rows > 0 && lane_rows <= 64)
+            && (is_mixed || l.positions.len() == b)
+            && (lane_rows >= 64 || l.active_mask >> lane_rows == 0);
+        let past = l.positions.iter().find(|&&p| p >= state.max_seq);
+        let map_ok = l
+            .row_lanes
+            .is_none_or(|m| m.len() == lane_rows && m.iter().all(|&lane| lane < arena_lanes));
+        if !rows_ok || past.is_some() || !map_ok {
+            return Err(format!(
+                "gemma4 lane rows: {lane_rows} rows (B={b}), positions {:?}, lanes {:?}, mask {:#x} outside {arena_lanes} lanes of {} rows",
+                l.positions, l.row_lanes, l.active_mask, state.max_seq
+            ));
         }
     }
     if !(state.kv_sliding.quant_q8 && state.kv_full.quant_q8) {
@@ -1004,7 +1080,7 @@ fn forward_rows(
     let row_lanes = match lanes.and_then(|l| l.row_lanes) {
         None => None,
         Some(map) => {
-            let t = bufs.alloc(b, "lane_row_lanes")?;
+            let t = bufs.alloc(lane_rows, "lane_row_lanes")?;
             let bytes: Vec<u8> = map.iter().flat_map(|&l| (l as i32).to_ne_bytes()).collect();
             gpu.hip
                 .memcpy_htod(&t.buf, &bytes)
@@ -1013,11 +1089,17 @@ fn forward_rows(
         }
     };
     if let Some(l) = lanes {
-        let bytes: Vec<u8> = l
-            .positions
-            .iter()
-            .flat_map(|&p| (p as i32).to_ne_bytes())
-            .collect();
+        let bytes: Vec<u8> = if is_mixed {
+            (start_pos..start_pos + prefill_rows)
+                .chain(l.positions.iter().copied())
+                .flat_map(|p| (p as i32).to_ne_bytes())
+                .collect()
+        } else {
+            l.positions
+                .iter()
+                .flat_map(|&p| (p as i32).to_ne_bytes())
+                .collect()
+        };
         gpu.hip
             .memcpy_htod(&acts.positions.buf, &bytes)
             .map_err(|e| format!("gemma4 lane rows htod positions: {e:?}"))?;
@@ -1116,7 +1198,7 @@ fn forward_rows(
     // tile. halo 26B-A4B lane forward: 2 rows 39.7 -> 36.6 ms, 3 rows 48.1
     // -> 45.5, 4 rows 55.7 -> 54.6, 8 rows 80.7 -> 90.0 (HIPF-545).
     const LANE_ROW_MOE_MAX: usize = 4;
-    let grouped = batched && !(lanes.is_some() && b <= LANE_ROW_MOE_MAX);
+    let grouped = batched && !(lanes.is_some() && prefill_rows == 0 && b <= LANE_ROW_MOE_MAX);
     let routed_batch = match state.moe.as_ref() {
         Some(_) if grouped => {
             let (k, ne, mi) = (
@@ -1172,6 +1254,23 @@ fn forward_rows(
     let binding = ProgramBinding {
         geo: Geometry::eager(cfg),
         resident: match lanes {
+            Some(l) if is_mixed => Resident {
+                mixed: Some(MixedLanesKv {
+                    prefill_rows,
+                    kv_sliding: l.kv_sliding,
+                    kv_full: l.kv_full,
+                    lanes: LaneKv {
+                        capacity: state.max_seq,
+                        active_mask: l.active_mask,
+                        row_lanes: row_lanes.as_ref().map(|map| RowLanes {
+                            map,
+                            lanes: arena_lanes,
+                        }),
+                        through: None,
+                    },
+                }),
+                ..eager_resident(state)
+            },
             Some(l) => Resident {
                 kv_sliding: l.kv_sliding,
                 kv_full: l.kv_full,
@@ -1204,44 +1303,52 @@ fn forward_rows(
     }
     execute_steps(gpu, &ctx, &steps).map_err(|e| format!("gemma4 forward_batch: {e}"))?;
     drop(steps);
-    if lanes.is_none() {
-        state.n_tokens = start_pos + b;
-    } else if per_token_hidden_out.is_none() {
-        // Lane rows take the one-row decode's head per row (its gemv, not the
-        // batched/per-row-download head below): 2.4 ms a row instead of 7.6
-        // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
-        let out = lanes
-            .and_then(|l| l.head)
-            .ok_or("gemma4 lane rows without hidden rows take a head")?;
-        let vocab = cfg.vocab_size;
-        let lm_head = weights.lm_head.dispatch_ref();
-        let geo = Geometry::eager(cfg);
-        let rows = (0..b)
-            .map(|i| {
-                Ok((
-                    x.sub_offset(i * dim, dim),
-                    out.logits.try_sub_offset(i * vocab, vocab)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut head_steps = Vec::with_capacity(3 * b);
-        for (x_row, logits_row) in &rows {
-            head(
-                &geo,
-                &weights.final_norm,
-                &lm_head,
-                x_row,
-                &state.tmp,
-                logits_row,
-                &mut head_steps,
-            );
+    if prefill_rows > 0 {
+        state.n_tokens = start_pos + prefill_rows;
+    }
+    if let Some(l) = lanes {
+        if per_token_hidden_out.is_none() {
+            // Lane rows take the one-row decode's head per row (its gemv, not the
+            // batched/per-row-download head below): 2.4 ms a row instead of 7.6
+            // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
+            let out = l
+                .head
+                .ok_or("gemma4 lane rows without hidden rows take a head")?;
+            let vocab = cfg.vocab_size;
+            let lm_head = weights.lm_head.dispatch_ref();
+            let geo = Geometry::eager(cfg);
+            let rows = (0..lane_rows)
+                .map(|i| {
+                    Ok((
+                        x.sub_offset((prefill_rows + i) * dim, dim),
+                        out.logits.try_sub_offset(i * vocab, vocab)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut head_steps = Vec::with_capacity(3 * lane_rows);
+            for (i, (x_row, logits_row)) in rows.iter().enumerate() {
+                if i < 64 && (l.active_mask & (1u64 << i)) == 0 {
+                    continue;
+                }
+                head(
+                    &geo,
+                    &weights.final_norm,
+                    &lm_head,
+                    x_row,
+                    &state.tmp,
+                    logits_row,
+                    &mut head_steps,
+                );
+            }
+            execute_steps(gpu, &ctx, &head_steps).map_err(|e| format!("gemma4 lane head: {e}"))?;
+            if let Some(top1) = out.top1 {
+                gpu.argmax_f32_batched(out.logits, top1, vocab, lane_rows)
+                    .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
+            }
+            if prefill_rows == 0 {
+                return Ok(());
+            }
         }
-        execute_steps(gpu, &ctx, &head_steps).map_err(|e| format!("gemma4 lane head: {e}"))?;
-        if let Some(top1) = out.top1 {
-            gpu.argmax_f32_batched(out.logits, top1, vocab, b)
-                .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
-        }
-        return Ok(());
     }
 
     // ── Spec-decode out-params (ADDITIVE; all default-off). ──
@@ -1389,7 +1496,13 @@ fn forward_rows(
     // Spec verify skips this row; its per-position outputs already include it.
     let x_last = bufs.alloc(dim, "x_last")?;
     gpu.hip
-        .memcpy_dtod_at(&x_last.buf, 0, &x.buf, (b - 1) * dim * 4, dim * 4)
+        .memcpy_dtod_at(
+            &x_last.buf,
+            0,
+            &x.buf,
+            (prefill_rows - 1) * dim * 4,
+            dim * 4,
+        )
         .map_err(|e| format!("gemma4 forward_batch last copy: {e:?}"))?;
     gpu.rmsnorm_f32(&x_last, &weights.final_norm, &state.tmp, eps)
         .map_err(|e| format!("gemma4 forward_batch final rmsnorm: {e:?}"))?;

@@ -1767,6 +1767,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Experimental: global trunk-row budget enforced per step (sum of prefill + decode + verify + forced rows); 4096 is a conservative planner-derived default, validate against slot count and scratch limits (spec §5.2, §9.1)."
     ),
     field!(
+        "serve.target_itl_ms",
+        "target_itl_ms",
+        Serve,
+        Process,
+        DefaultValue::Integer(SERVE_TARGET_ITL_MS_DEFAULT as i64),
+        ValueRule::Integer { min: 0, max: 10_000 },
+        true,
+        true,
+        Some("HIPFIRE_SERVE_TARGET_ITL_MS"),
+        "Experimental: inter-token latency target (ms) for concurrent prefill with AR decode lanes. Set 0 to disable adaptation. Exact modes keep the operator budget. Shorter chunks can increase first-token latency."
+    ),
+    field!(
         "serve.prefill_min_tokens",
         "prefill_min_tokens",
         Serve,
@@ -8745,6 +8757,31 @@ pub fn qwen4_lane_row_exact() -> LaneRowExact {
     static MODE: LazyLock<LaneRowExact> =
         LazyLock::new(|| parse_lane_row_exact(process_value(QWEN4_LANE_ROW_EXACT_ENV).as_deref()));
     *MODE
+}
+
+/// `HIPFIRE_SERVE_TARGET_ITL_MS` (`serve.target_itl_ms`): target inter-token
+/// latency in milliseconds for active decode lanes during concurrent prefill.
+/// `0` disables dynamic prompt chunk capping.
+pub const SERVE_TARGET_ITL_MS_ENV: &str = "HIPFIRE_SERVE_TARGET_ITL_MS";
+
+/// Default `serve.target_itl_ms` (ms).
+pub const SERVE_TARGET_ITL_MS_DEFAULT: u64 = 220;
+
+/// Parse `serve.target_itl_ms` from a raw string (`0..=10_000`); unset or
+/// unparsable returns [`SERVE_TARGET_ITL_MS_DEFAULT`].
+pub fn parse_serve_target_itl_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.min(10_000))
+        .unwrap_or(SERVE_TARGET_ITL_MS_DEFAULT)
+}
+
+/// `serve.target_itl_ms` as the process snapshot renders it
+/// ([`SERVE_TARGET_ITL_MS_ENV`]), read once per process.
+pub fn serve_target_itl_ms() -> u64 {
+    static TARGET: LazyLock<u64> = LazyLock::new(|| {
+        parse_serve_target_itl_ms(process_value(SERVE_TARGET_ITL_MS_ENV).as_deref())
+    });
+    *TARGET
 }
 
 /// `HIPFIRE_QWEN4_LANE_PAGE_BUDGET_MARGIN_MIB` (developer): free device memory, in MiB, the lane
@@ -17899,4 +17936,26 @@ pub fn layer_set_grammar_error(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod target_itl_tests {
+    use super::{parse_serve_target_itl_ms, SERVE_TARGET_ITL_MS_DEFAULT};
+
+    #[test]
+    fn parse_serve_target_itl_ms_handles_bounds_and_invalid() {
+        assert_eq!(parse_serve_target_itl_ms(None), SERVE_TARGET_ITL_MS_DEFAULT);
+        assert_eq!(parse_serve_target_itl_ms(Some("0")), 0);
+        assert_eq!(parse_serve_target_itl_ms(Some(" 220 ")), 220);
+        assert_eq!(parse_serve_target_itl_ms(Some("10000")), 10_000);
+        assert_eq!(parse_serve_target_itl_ms(Some("99999")), 10_000);
+        assert_eq!(
+            parse_serve_target_itl_ms(Some("-5")),
+            SERVE_TARGET_ITL_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_serve_target_itl_ms(Some("abc")),
+            SERVE_TARGET_ITL_MS_DEFAULT
+        );
+    }
 }

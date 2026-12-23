@@ -274,6 +274,19 @@ pub(crate) struct Resident<'a> {
     /// lane `r` (or the lane `row_lanes` names) at its own position
     /// (`KvRoute::Lanes`); `None` = one position-indexed sequence.
     pub lanes: Option<LaneKv<'a>>,
+    /// Mixed prefill + decode lanes in one forward: resident `kv_sliding` /
+    /// `kv_full` serve rows `0..mixed.prefill_rows` and `mixed.kv_sliding` /
+    /// `mixed.kv_full` serve the lane rows after them (`KvRoute::MixedPrefillLanes`).
+    pub mixed: Option<MixedLanesKv<'a>>,
+}
+
+/// Mixed prefill + lane arenas for [`Resident::mixed`].
+#[derive(Clone, Copy)]
+pub(crate) struct MixedLanesKv<'a> {
+    pub prefill_rows: usize,
+    pub kv_sliding: &'a KvCache,
+    pub kv_full: &'a KvCache,
+    pub lanes: LaneKv<'a>,
 }
 
 /// Lane layout of [`Resident::lanes`]: lane `l` owns the `capacity` rows
@@ -609,8 +622,26 @@ impl<'a> ProgramBinding<'a> {
                 v_cache: &kv.v_gpu[kv_slot.slot],
                 physical_cap: kv.physical_cap,
                 window: attn.window,
-                route: match r.lanes {
-                    Some(lanes) => KvRoute::Lanes {
+                route: match (r.mixed, r.lanes) {
+                    (Some(mixed), _) => {
+                        let lane_kv = match w.layer_type {
+                            LayerType::Sliding => mixed.kv_sliding,
+                            LayerType::Full => mixed.kv_full,
+                        };
+                        KvRoute::MixedPrefillLanes {
+                            prefill_rows: mixed.prefill_rows,
+                            tier: kv.tier_inputs(),
+                            flash_partials: r.flash_partials,
+                            lanes_k_cache: &lane_kv.k_gpu[kv_slot.slot],
+                            lanes_v_cache: &lane_kv.v_gpu[kv_slot.slot],
+                            lanes_physical_cap: lane_kv.physical_cap,
+                            lane_capacity: mixed.lanes.capacity,
+                            active_mask: mixed.lanes.active_mask,
+                            row_lanes: mixed.lanes.row_lanes,
+                            lane_flash_partials: Some(r.flash_partials),
+                        }
+                    }
+                    (None, Some(lanes)) => KvRoute::Lanes {
                         lane_capacity: lanes.capacity,
                         active_mask: lanes.active_mask,
                         row_lanes: lanes.row_lanes,
@@ -618,7 +649,7 @@ impl<'a> ProgramBinding<'a> {
                         flash_partials: Some(r.flash_partials),
                         through: lanes.through,
                     },
-                    None => KvRoute::Tier {
+                    (None, None) => KvRoute::Tier {
                         tier: kv.tier_inputs(),
                         givens_cos: kv.givens_cos.as_ref(),
                         givens_sin: kv.givens_sin.as_ref(),
