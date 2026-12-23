@@ -802,6 +802,10 @@ name = "test_hfq4_residual_dp4a"
 required-features = ["lab"]
 
 [[example]]
+name = "test_gemv_wave64_rows"
+required-features = ["lab"]
+
+[[example]]
 name = "test_hfq4g256_mmq_portable"
 required-features = ["lab"]
 
