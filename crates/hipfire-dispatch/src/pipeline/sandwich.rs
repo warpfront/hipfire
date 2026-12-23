@@ -3925,9 +3925,16 @@ mod validation_tests {
         kv_route: KvRoute<'_>,
         query_only: bool,
     ) -> Result<(), DispatchError> {
-        with_attention(route, kernels, position, rows, rope, kv_route, |op| {
-            op.validate()
-        })
+        with_attention(
+            route,
+            kernels,
+            position,
+            rows,
+            rope,
+            kv_route,
+            query_only,
+            |op| op.validate(),
+        )
     }
 
     fn with_attention<T>(
@@ -3937,6 +3944,7 @@ mod validation_tests {
         rows: usize,
         rope: RopeKind,
         kv_route: KvRoute<'_>,
+        query_only: bool,
         check: impl FnOnce(SandwichAttentionOp<'_>) -> T,
     ) -> T {
         let big = tensor(16 * DIM * CAP);
@@ -4239,6 +4247,7 @@ mod validation_tests {
             4,
             RopeKind::NoPe,
             slots(CAP),
+            false,
             |op| {
                 let row = tensor(4 * DIM);
                 let half = GpuTensor {
