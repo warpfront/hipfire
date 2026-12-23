@@ -7,8 +7,9 @@
 //! ([`rdna_compute::exactness_toolchain`]).
 //!
 //! Every claim here ran on HIP 7.16.26385 / AMD clang 24 (ROCm 10.1.0 packages); the gfx1201
-//! 35B cells also ran on ROCm 7.2.0 and 7.2.1 (see below). An entry adds what the version
-//! line does not pin:
+//! 35B cells also ran on ROCm 7.2.0, 7.2.1 and HIP 7.17.26434, and the gfx1151 35B
+//! single-device lane rows on HIP 7.17.26434 (see below). An entry adds what the version line
+//! does not pin:
 //!
 //! - **compile environment** (gfx1151, gfx1201): the digest of the compile inputs of a machine
 //!   whose hipcc objects are the receipts' (`exactness_identity <arch>`: compiler build, the
@@ -37,12 +38,16 @@
 //! and the sampled law under each, with each release's own compile environment; both build
 //! the gfx1201 gate/up pair to the same `.text` ([`GFX1201_PAIR_72`]). Not measured on gfx1151.
 //!
-//! **HIP 7.17** (ROCm 10.2.0 at `/opt/rocm/core`, HIP 7.17.26434, clang build `bdc35841c97f`):
-//! the gfx1201 35B cells (F32 and Q8 GDN) passed G1/G2, the sampled law and the code24 digests
-//! under it with its own compile environment and gate/up objects ([`GFX1201_PAIR_717`]). They
-//! need the few-row BF16 GEMV module (`qwen4_gemv_bf16_xf32_otile`) built without SLP
-//! vectorization (`compiler.rs` module flags): with it, 7.17 spilled `_k4_rows_otile_o1_r4`
-//! ..`r8`, the PM4 tape refused them and verify windows of 4 to 8 rows ran eager.
+//! **HIP 7.17** (ROCm 10.2.0 at `/opt/rocm/core`, HIP 7.17.26434, clang build `bdc35841c97f`),
+//! each architecture with its own compile environment and gate/up objects:
+//!
+//! - gfx1151: the 35B single-device lane rows passed the lane oracle ([`GFX1151_HIP717_BOUND`]).
+//!   The gfx1151 35B cells are not qualified under it: their sampled law run is incomplete.
+//! - gfx1201: the 35B cells (F32 and Q8 GDN) passed G1/G2, the sampled law and the code24
+//!   digests ([`GFX1201_PAIR_717`]). They need the few-row BF16 GEMV module
+//!   (`qwen4_gemv_bf16_xf32_otile`) built without SLP vectorization (`compiler.rs` module
+//!   flags): without it, 7.17 spilled `_k4_rows_otile_o1_r4`..`r8`, the PM4 tape refused them
+//!   and verify windows of 4 to 8 rows ran eager.
 
 #[cfg(test)]
 use rdna_compute::exactness_toolchain::ExactnessToolchain;
@@ -120,17 +125,47 @@ const GFX1201_PAIR_717: &[QualifiedObject] = &[
     },
 ];
 
+/// Compile-input digest of the HIP 7.17 toolchain for gfx1151.
+const GFX1151_INPUTS_717: &[&str] =
+    &["ddcd21f9c5a5ecbf5ae169927611842e79c4d5b6d8befb76f868cf4b0ffb0a00"];
+
+/// The gfx1151 gate/up pair as HIP 7.17 builds it.
+const GFX1151_PAIR_717: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+        text_sha256: "0d9d82e4ccae85c691dfeeadc083b9479dd82e2e4f3d54a09f93f20f83bc437a",
+    },
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
+        text_sha256: "255754b12397226cc06f19fbaf236f3b880f2de186988eb1a37559436e22522d",
+    },
+];
+
+const GFX1151_717: QualifiedToolchain = QualifiedToolchain {
+    version: HIP_7_17_26434,
+    inputs: QualifiedInputs::Digests(GFX1151_INPUTS_717),
+    objects: GFX1151_PAIR_717,
+};
+
+const GFX1151_716: QualifiedToolchain = QualifiedToolchain {
+    version: HIP_7_16_26385,
+    inputs: QualifiedInputs::Digests(GFX1151_INPUTS),
+    objects: GFX1151_PAIR,
+};
+
+/// The 35B single-device lane rows of the HIP 7.17 receipt, one per shared stage
+/// (object-bound). The stages' 7.16 rows evidence Flash-Next and the 35B together; the 7.17
+/// oracle ran the 35B alone, so these rows are the 35B's own.
+pub(crate) const GFX1151_HIP717_BOUND: &[QualifiedToolchain] = &[GFX1151_717];
+
 const GFX1151_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
     inputs: QualifiedInputs::Digests(GFX1151_INPUTS),
     objects: &[],
 }];
 
-const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[QualifiedToolchain {
-    version: HIP_7_16_26385,
-    inputs: QualifiedInputs::Digests(GFX1151_INPUTS),
-    objects: GFX1151_PAIR,
-}];
+/// The gfx1151 35B cells and the 35B single-device Moe lane row of the HIP 7.16 L1 receipt.
+const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[GFX1151_716];
 
 const GFX1201_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
@@ -172,9 +207,9 @@ const VERSION_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
 
 /// The toolchains the receipts of `arch` were measured under. `bind_objects` adds the
 /// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1201_PAIR_72`]
-/// under ROCm 7.2.x, [`GFX1201_PAIR_717`] under HIP 7.17) for the claims that run it (the 35B
-/// cells and the 35B lane Moe row); an architecture without a recorded environment has none to
-/// bind.
+/// under ROCm 7.2.x and [`GFX1201_PAIR_717`] under HIP 7.17) for the claims that run it (the
+/// 35B cells and the 35B lane Moe row); an architecture without a recorded environment has
+/// none to bind.
 pub(crate) const fn release_toolchains(
     arch: &str,
     bind_objects: bool,
@@ -231,6 +266,7 @@ mod tests {
         let inputs = [
             GFX1151_INPUTS,
             GFX1201_INPUTS,
+            GFX1151_INPUTS_717,
             GFX1201_INPUTS_720,
             GFX1201_INPUTS_721,
             GFX1201_INPUTS_717,
@@ -244,6 +280,7 @@ mod tests {
         for (pair, base) in [
             (GFX1151_PAIR, GFX1151_PAIR),
             (GFX1201_PAIR, GFX1201_PAIR),
+            (GFX1151_PAIR_717, GFX1151_PAIR),
             (GFX1201_PAIR_72, GFX1201_PAIR),
             (GFX1201_PAIR_717, GFX1201_PAIR),
         ] {
@@ -318,5 +355,33 @@ mod tests {
             release_toolchains("gfx942", true)[0].inputs,
             QualifiedInputs::VersionOnly
         ));
+    }
+
+    /// HIP 7.17 on gfx1151 is admitted by the 35B-only 7.17 lane rows (object-bound) only,
+    /// never by the gfx1151 cells, the 7.16 lane rows or gfx1201; its own objects are
+    /// required, the 7.16 pair is not one of them.
+    #[test]
+    fn hip717_is_admitted_only_where_its_gates_ran() {
+        let hip717 = ExactnessToolchain::matching(&GFX1151_717);
+        assert_eq!(hip717.admitted_by(GFX1151_HIP717_BOUND), Ok(()));
+        for bind in [false, true] {
+            assert!(hip717
+                .admitted_by(release_toolchains("gfx1151", bind))
+                .is_err());
+        }
+        for bind in [false, true] {
+            assert!(hip717
+                .admitted_by(release_toolchains("gfx1201", bind))
+                .is_err());
+        }
+        assert!(release_identity("gfx1151")
+            .admitted_by(GFX1151_HIP717_BOUND)
+            .is_err());
+        let with_716_pair = GFX1151_PAIR
+            .iter()
+            .fold(hip717.clone(), |identity, object| {
+                identity.with_object(object.module, Ok(object.text_sha256.to_owned()))
+            });
+        assert!(with_716_pair.admitted_by(GFX1151_HIP717_BOUND).is_err());
     }
 }

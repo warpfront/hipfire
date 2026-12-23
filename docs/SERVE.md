@@ -1211,8 +1211,9 @@ prefill, independent of the share policy.
   Other cards run every stage per lane until their own G0 run.
   The lane proof rows carry the toolchains their receipts ran under (`toolchains` of each
   `LANE_ROW_TWIN_PROOFS` row, data in `crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`):
-  the `hipcc --version` first line (today `HIP version: 7.16.26385-0000000`), the digest of the
-  compile environment behind it (gfx1151, gfx1201) and, for the gfx1151 35B Moe row, the `.text`
+  the `hipcc --version` first line (`HIP version: 7.16.26385-0000000`; the gfx1151 35B
+  single-device rows also `HIP version: 7.17.26434-0000000`, ROCm 10.2.0), the digest of the
+  compile environment behind it (gfx1151, gfx1201) and, for the gfx1151 35B rows, the `.text`
   digests of the gate/up pair. A load whose hipcc kernels come from another compiler, another
   compile environment, a non-default compile recipe (`HIPFIRE_HIPCC_EXTRA_FLAGS`,
   `HIPFIRE_SCHED_PROFILE`, `HIPFIRE_GFX1151_CUMODE_MODULES`) or moved gate/up objects runs every
