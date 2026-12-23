@@ -3719,6 +3719,7 @@ fn load_with_lane_reservation(
         // `--spec mtp` stages spec lanes: the EP plan charges that store.
         spec_k: (args.spec == SpecMode::Mtp).then(|| args.k.unwrap_or(DEFAULT_K)),
         spec_copy: args.spec == SpecMode::Mtp && args.copy,
+        prefill_slicing: false,
     };
     let warning = legacy_warning(admission.kv_backend, admission.kv_backend_reason.as_deref());
     let loaded = hipfire_loader::load_admitted_with_gemma4_drafter(

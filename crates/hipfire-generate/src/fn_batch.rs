@@ -88,6 +88,7 @@ use hipfire_arch_qwen4::lane::{LaneSampling, LaneSpecStats, LaneStatus};
 use hipfire_arch_qwen4::lane_exec::{
     LaneDraft, LaneRoute, Qwen4LaneExecutor, PROVISION_MAP_REFUSED,
 };
+use hipfire_arch_qwen4::lane_slice::PrefillSlicing;
 use hipfire_engine::emit::*;
 use hipfire_engine::scheduler::*;
 use hipfire_engine::terminal::*;
@@ -158,6 +159,9 @@ struct LaneCtl {
     decode_start: Option<Instant>,
     prefill_ms: f64,
     cache: Option<(TurnCacheAction, Vec<u32>)>,
+    /// The prompt rows the last `prefill_progress` event reported: a step that leaves the
+    /// lane's tile unfinished (layer slicing) emits no repeat.
+    progress_done: Option<usize>,
     /// A promoted lane's pending seed was already streamed by the singleton:
     /// its first decode advance does not emit the plan seed again.
     skip_first_forward: bool,
@@ -390,6 +394,23 @@ impl LaneExec<'_> {
             Self::Pp(executor) => executor.abort_step(plan),
         }
     }
+
+    /// Layer-sliced prompt tiles from the next step on (a pipeline-parallel mesh keeps whole
+    /// tiles: its band programs are already segments).
+    fn set_prefill_slicing(&mut self, policy: Option<PrefillSlicing>) -> Result<(), String> {
+        match self {
+            Self::Single(executor, gpu) => executor.set_prefill_slicing(policy, &gpu.arch_caps),
+            Self::Pp(_) => Ok(()),
+        }
+    }
+
+    /// Free a layer-sliced prompt's HC streams stash left allocated with no tile in flight.
+    fn release_prefill_stash(&mut self) -> Result<(), String> {
+        match self {
+            Self::Single(executor, gpu) => executor.release_prefill_stash(gpu),
+            Self::Pp(_) => Ok(()),
+        }
+    }
 }
 
 /// The tokens a decode advance forwarded: the plan seed, then every committed
@@ -566,6 +587,7 @@ fn adopt_promoted(
         decode_start: Some(decode_start),
         prefill_ms,
         cache: None,
+        progress_done: None,
         skip_first_forward: seed_emitted,
         mapped_ahead: false,
         _serving: model.ple_serving_guard(),
@@ -1592,7 +1614,10 @@ fn emit_tick(
                 let cell = owner.bundle.lanes()?.lane(&advance.epoch)?;
                 Some((cell.host.prefilled, cell.host.prompt.len()))
             });
-            if let Some((done, total)) = progress {
+            let repeat = controls[idx]
+                .as_ref()
+                .is_some_and(|c| c.progress_done == progress.map(|(done, _)| done));
+            if let (Some((done, total)), false) = (progress, repeat) {
                 crate::common::emit_prefill_progress(
                     stdout,
                     &lane.key.id,
@@ -1600,6 +1625,9 @@ fn emit_tick(
                     done,
                     total,
                 );
+                if let Some(ctl) = controls[idx].as_mut() {
+                    ctl.progress_done = Some(done);
+                }
             }
         }
         if !advance.committed_ids.is_empty() {
@@ -1769,6 +1797,15 @@ pub fn drive_qwen4_lane_batch(
             return Err(BatchDriveError::Gpu(message.into()));
         }
     };
+    // Layer-sliced prompt tiles (`serve.lane_prefill_step_ms`, 0 = whole tiles): while lanes
+    // decode, a long prompt's tile advances a few trunk layers per lane step.
+    let slicing = (params.lane_prefill_step_ms > 0)
+        .then(|| PrefillSlicing::StepMs(params.lane_prefill_step_ms as f64));
+    if let Err(error) =
+        Owner::of(m, gpu).and_then(|mut owner| owner.executor()?.set_prefill_slicing(slicing))
+    {
+        eprintln!("  qwen4 lanes: prompt tiles stay whole ({error})");
+    }
     let mut controls: Vec<Option<LaneCtl>> = (0..sched.max_batch).map(|_| None).collect();
     let mut cursor = 0;
     let mut trace = StepTrace::new();
@@ -2174,6 +2211,7 @@ pub fn drive_qwen4_lane_batch(
                     decode_start: None,
                     prefill_ms: 0.0,
                     cache: None,
+                    progress_done: None,
                     skip_first_forward: false,
                     mapped_ahead: false,
                     _serving: m.ple_serving_guard(),
@@ -2400,6 +2438,13 @@ pub fn drive_qwen4_lane_batch(
         }
     })();
     mix.report();
+    // A cancel mid-tile can leave the sliced prompt's stash allocated; the batch loop is done
+    // with it.
+    if let Err(error) =
+        Owner::of(m, gpu).and_then(|mut owner| owner.executor()?.release_prefill_stash())
+    {
+        eprintln!("  qwen4 lanes: prefill slice stash release failed ({error})");
+    }
     if let Err(error) = result {
         let mut cleanup_error = None;
         for idx in 0..sched.max_batch {
@@ -2675,6 +2720,7 @@ mod tests {
             decode_start: None,
             prefill_ms: 0.0,
             cache: None,
+            progress_done: None,
             skip_first_forward: false,
             mapped_ahead: false,
             _serving: serving,

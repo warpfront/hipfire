@@ -6923,6 +6923,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            lane_prefill_step_ms: 0,
             sampled: false,
         };
         qwen4_lane_ack_fields(
@@ -7083,6 +7084,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            lane_prefill_step_ms: 0,
             sampled: true,
         };
         let mut v = serde_json::json!({});
@@ -9176,6 +9178,7 @@ mod tests {
                 sampled: false,
                 max_batch_tokens: 32,
                 prefill_min_tokens: 1,
+                lane_prefill_step_ms: 0,
             }),
             &model
         ));

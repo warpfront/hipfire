@@ -1263,6 +1263,7 @@ fn load_model(
         row_budget: lanes,
         spec_k: Some(spec_k),
         spec_copy: false,
+        prefill_slicing: false,
     };
     hipfire_loader::load_admitted_with_gemma4_drafter(
         admission,

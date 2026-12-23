@@ -431,6 +431,8 @@ struct PlanAux {
     hessian_truncated: bool,
     cut_steps: [usize; MAX_CUT_LAYERS],
     cut_count: usize,
+    /// The steps of a prefill slice's layers ([`Qwen4GpuForward::prefill_slice`]).
+    slice_steps: Option<std::ops::Range<usize>>,
 }
 
 /// The QSA commits a program's `IndexedAttention` steps declare, read off the
@@ -683,6 +685,18 @@ pub fn qwen4_forward_device_bytes(
     let scratch = Qwen4GpuForwardScratch::device_bytes(config, rows, mode).ok()?;
     let [logits, argmax] = qwen4_spec_buffer_bytes(config, rows)?;
     scratch.checked_add(logits)?.checked_add(argmax)
+}
+
+/// Device bytes of the HC streams stash a layer-sliced lane prompt tile keeps between its
+/// slices (`serve.lane_prefill_step_ms`) on a forward of `rows`-row prompt chunks: the
+/// forward's F32 streams buffer, `rows * hc_count * hidden` elements. Allocated only while a
+/// sliced tile is in flight; the single-device lane reservation charges it. `None` on overflow.
+pub fn qwen4_prefill_slice_stash_bytes(config: &Qwen4Config, rows: usize) -> Option<u64> {
+    let bytes = rows
+        .checked_mul(config.hc_count)?
+        .checked_mul(config.hidden_size)?
+        .checked_mul(std::mem::size_of::<f32>())?;
+    u64::try_from(bytes).ok()
 }
 
 /// Bytes of the two speculative buffers `Qwen4Bundle::attach_forward`
@@ -12594,6 +12608,13 @@ pub struct Qwen4GpuForward {
     mesh_route_rows: Option<usize>,
     /// `Some` only inside [`Self::forward_mesh_chunk`]: the segment it runs.
     mesh_segment: Option<MeshSegment>,
+    /// `Some` only inside a sliced lane prefill tile ([`Qwen4Bundle::with_prefill_slice`]):
+    /// the trunk layers this call runs of the tile's whole program, as one segment of it.
+    /// The slice holding layer 0 embeds the tokens and runs the PLE layer; the one ending at
+    /// the last layer runs the head and the wide capture and commits positions, QSA marks and
+    /// PLE history; every slice continues on the HC streams the previous one left (the lane
+    /// executor restores them around the decode windows in between).
+    pub(crate) prefill_slice: Option<std::ops::Range<usize>>,
     /// The first op of the next segment while a mesh band program is part
     /// way through; `None` between programs.
     mesh_next_op: Option<u32>,
@@ -15185,6 +15206,7 @@ impl Qwen4GpuForward {
             scope,
             mesh_route_rows: None,
             mesh_segment: None,
+            prefill_slice: None,
             mesh_next_op: None,
             mesh_tokens: PleHostStage::new(max_chunk * std::mem::size_of::<i32>()),
             lane_tokens: crate::lane_token_ring::LaneTokenRing::new(
@@ -15286,6 +15308,75 @@ impl Qwen4GpuForward {
                  (its prefill must be planned GPU-only)",
             ));
         }
+        if self.prefill_slice.is_some() {
+            return Err(invalid(
+                "a lane prefill slice cannot run the NPU trunk pair route",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Why this forward cannot run a lane prefill tile in layer slices
+    /// ([`Self::prefill_slice`]); `None` when it can. A slice re-enters the plain single-card
+    /// chunk program for a layer range, so every route that runs the program another way, owns
+    /// state across the whole forward or splits it itself is refused.
+    pub(crate) fn prefill_slice_refusal(&self) -> Option<&'static str> {
+        if !(self.scope.input && self.scope.output) {
+            return Some("a pipeline band");
+        }
+        if self.ep.is_some() || self.ep_reserve.is_some() || self.ep_tail_borrow.is_some() {
+            return Some("expert parallelism");
+        }
+        if self.mesh_route_rows.is_some() || self.mesh_segment.is_some() {
+            return Some("a mesh forward");
+        }
+        if self.share.is_some() || !self.moe_borrow.is_empty() {
+            return Some("decode-share");
+        }
+        if self.expert_cache.is_some() || self.expert_stage.is_some() || self.cpu_deferred_experts {
+            return Some("an expert cache, expert stage or CPU expert route");
+        }
+        if self.cut_layers.is_some() {
+            return Some(CUT_LAYERS_ENV);
+        }
+        if self.layer_capture.is_some()
+            || self.hessian.is_some()
+            || self.qsa_tap.is_some()
+            || self.route_trace.is_some()
+            || crate::chunk_dump::config().is_some()
+        {
+            return Some("a layer capture, tap, trace or dump");
+        }
+        None
+    }
+
+    /// Copy the HC streams of a `rows`-row prefill tile (`wide` elements per row, F32 bound:
+    /// a BF16 stream fits in it) into `stash`, or back from it (`restore`): the only state of a
+    /// sliced tile that lives in the forward's scratch between two slices. Stream ordered.
+    pub(crate) fn copy_prefill_streams(
+        &self,
+        gpu: &Gpu,
+        stash: &GpuTensor,
+        rows: usize,
+        wide: usize,
+        restore: bool,
+    ) -> Result<(), Qwen4GpuForwardError> {
+        let bytes = rows
+            .checked_mul(wide)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .map(|bytes| bytes.min(self.scratch.streams.buf.size()))
+            .filter(|&bytes| bytes <= stash.buf.size())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "prefill slice stash of {rows} rows exceeds the stash buffer"
+                ))
+            })?;
+        let (src, dst) = if restore {
+            (stash, &self.scratch.streams)
+        } else {
+            (&self.scratch.streams, stash)
+        };
+        gpu.copy_d2d(src, dst, bytes)?;
         Ok(())
     }
 
@@ -17405,7 +17496,9 @@ impl Qwen4GpuForward {
         self.plan_npu_trunk_request(gpu, tokens.len(), bundle.state.position)?;
         // Start the first tile's PLE rows now, ahead of the output-resource
         // preflight.
-        self.prefetch_first_tile_ple(bundle, tokens);
+        if self.slice_prefetches_ple(tokens.len())? {
+            self.prefetch_first_tile_ple(bundle, tokens);
+        }
         let vocab = bundle.config.vocab_size;
         let max_chunk = self.prompt_chunk_rows();
         let preflight_rows = if output_rows == Qwen4OutputRows::Final {
@@ -17570,7 +17663,9 @@ impl Qwen4GpuForward {
                 )));
             }
         }
-        self.prefetch_first_tile_ple(bundle, tokens);
+        if self.slice_prefetches_ple(tokens.len())? {
+            self.prefetch_first_tile_ple(bundle, tokens);
+        }
         let max_chunk = self.prompt_chunk_rows();
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -17669,6 +17764,19 @@ impl Qwen4GpuForward {
             row * id_bytes,
             tokens.len() * id_bytes,
         ))
+    }
+
+    /// A lane prefill slice ([`Self::prefill_slice`]) runs one prompt tile; whether this call
+    /// starts the tile's PLE rows (a slice past the band's first layer runs no input layer, so
+    /// it has none to start).
+    fn slice_prefetches_ple(&self, rows: usize) -> Result<bool, Qwen4GpuForwardError> {
+        match self.prefill_slice.as_ref() {
+            None => Ok(true),
+            Some(_) if rows > self.prompt_chunk_rows() => Err(invalid(format!(
+                "a lane prefill slice runs one prompt tile, not {rows} rows"
+            ))),
+            Some(layers) => Ok(layers.start == self.scope.band.start),
+        }
     }
 
     /// Start the first tile's PLE rows now, unless a retained lookahead
@@ -19312,9 +19420,38 @@ impl Qwen4GpuForward {
         );
         self.ensure_cpu_splice_eager(gpu, host_arith_call)?;
         let cpu_deferred_experts = host_arith_call;
-        // A mesh segment runs part of the program (see `MeshSegment`); every
-        // other forward is one whole segment.
-        let segment = self.mesh_segment.clone();
+        // A mesh segment runs part of the program (see `MeshSegment`), and so
+        // does a lane prefill slice (`prefill_slice`: its steps are resolved
+        // once the program is built); every other forward is one whole segment.
+        let slice = self.prefill_slice.clone();
+        let mut segment = match (self.mesh_segment.clone(), slice.as_ref()) {
+            (Some(_), Some(_)) => {
+                return Err(invalid("a mesh segment cannot run a lane prefill slice"));
+            }
+            (segment, None) => segment,
+            (None, Some(layers)) => {
+                let band = &self.scope.band;
+                if let Some(why) = self.prefill_slice_refusal() {
+                    return Err(invalid(format!(
+                        "a lane prefill slice cannot run with {why}"
+                    )));
+                }
+                if !self.prefill_scope
+                    || layers.is_empty()
+                    || layers.start < band.start
+                    || layers.end > band.end
+                {
+                    return Err(invalid(format!(
+                        "lane prefill slice {layers:?} is not a prefill layer range of {band:?}"
+                    )));
+                }
+                Some(MeshSegment {
+                    steps: 0..0,
+                    first: layers.start == band.start,
+                    last: layers.end == band.end,
+                })
+            }
+        };
         let (first, last) = segment.as_ref().map_or((true, true), |s| (s.first, s.last));
         let ple_lookahead = if last {
             std::mem::take(&mut self.ple_lookahead)
@@ -19493,6 +19630,16 @@ impl Qwen4GpuForward {
         } else {
             None
         };
+        // The PLE rows are staged by the first slice and read only at the PLE layer: a later
+        // slice must start after it (as `HIPFIRE_QWEN4_CUT_LAYERS` cuts do).
+        if let (Some(layers), Some(ple)) = (slice.as_ref(), ple_layer_index) {
+            if layers.start != band.start && layers.start <= ple {
+                return Err(invalid(format!(
+                    "lane prefill slice {layers:?} must start at layer {} or after the PLE layer {ple}",
+                    band.start
+                )));
+            }
+        }
         let (ple_head_count, ple_row_width) = config
             .ple
             .as_ref()
@@ -20085,11 +20232,22 @@ impl Qwen4GpuForward {
             let mut cut_steps = [0usize; MAX_CUT_LAYERS];
             let mut cut_count = 0usize;
             let mut capture_at: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+            // A lane prefill slice: the step at which its first layer starts and, unless it
+            // runs to the band's end, the step at which the layer after it starts.
+            let (mut slice_start, mut slice_end) = (0usize, None::<usize>);
             for layer_index in band.clone() {
                 if let Some(cuts) = cut_layers.as_ref() {
                     if cuts.contains(layer_index) {
                         cut_steps[cut_count] = steps.len();
                         cut_count += 1;
+                    }
+                }
+                if let Some(layers) = slice.as_ref() {
+                    if layer_index == layers.start {
+                        slice_start = steps.len();
+                    }
+                    if layer_index == layers.end {
+                        slice_end = Some(steps.len());
                     }
                 }
                 let layer = bundle.weights.layer(layer_index).ok_or_else(|| {
@@ -20314,6 +20472,9 @@ impl Qwen4GpuForward {
             validate_steps(gpu, &steps).map_err(|error| {
                 Qwen4GpuForwardError::Dispatch(format!("preflight Qwen4 typed program: {error:?}"))
             })?;
+            let slice_steps = slice
+                .as_ref()
+                .map(|_| slice_start..slice_end.unwrap_or(steps.len()));
             Ok((
                 steps,
                 PlanAux {
@@ -20323,6 +20484,7 @@ impl Qwen4GpuForward {
                     hessian_truncated,
                     cut_steps,
                     cut_count,
+                    slice_steps,
                 },
             ))
         };
@@ -20393,8 +20555,12 @@ impl Qwen4GpuForward {
         } else {
             qsa_commits_from_steps(&steps)?
         };
-        // A mesh segment executes only its steps; the QSA commit above is of
-        // the whole program and lands with the last segment.
+        // A lane prefill slice's segment is its layers' steps of the program just built.
+        if let (Some(segment), Some(slice_steps)) = (segment.as_mut(), aux.slice_steps.take()) {
+            segment.steps = slice_steps;
+        }
+        // A mesh segment (or a lane prefill slice) executes only its steps; the QSA commit
+        // above is of the whole program and lands with the last segment.
         if let Some(segment) = segment.as_ref().filter(|s| !(s.first && s.last)) {
             if segment.steps.end > steps.len() || (segment.last && segment.steps.end != steps.len())
             {

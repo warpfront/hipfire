@@ -244,6 +244,14 @@ Config and env owners for bind, idle, queue, and body limits:
    generation (known gap). The fixed-slot `serve.multi_slot` engine below is
    the legacy route.
 
+   On Qwen4-35B-A3B lanes on Strix Halo (gfx1151), a long prompt that arrives
+   while other requests decode prefills a few model layers per batch step
+   (`serve.lane_prefill_step_ms`, default 350 ms per step, `0` = off, other
+   values at least 50), so the decoding requests keep streaming instead of
+   pausing for each whole prompt chunk; the prompt's own first token comes a
+   little later, and every token is unchanged. Other models and GPUs prefill
+   whole chunks.
+
 With `serve.multi_slot = true`, up to `serve.multi_slot_slots` requests
    decode at once on the experimental multi-slot engine. Concurrent requests
    can produce different greedy text than serial requests at ≥4 slots; output

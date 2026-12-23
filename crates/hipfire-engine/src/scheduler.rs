@@ -905,6 +905,9 @@ pub struct VmmBatchParams {
     pub sampled: bool,
     pub max_batch_tokens: usize,
     pub prefill_min_tokens: usize,
+    /// `serve.lane_prefill_step_ms`: target lane step while a prompt prefills next to decoding
+    /// lanes (layer-sliced prompt tiles); 0 = whole tiles.
+    pub lane_prefill_step_ms: u64,
 }
 
 pub fn parse_vmm_batch_params(params: Option<&serde_json::Value>) -> Option<VmmBatchParams> {
@@ -918,6 +921,17 @@ pub fn parse_vmm_batch_params(params: Option<&serde_json::Value>) -> Option<VmmB
         max_batch_tokens: num("max_batch_tokens", 4096)
             .clamp(1, hipfire_config::MAX_SERVE_BATCH_TOKENS) as usize,
         prefill_min_tokens: num("prefill_min_tokens", 1).max(1) as usize,
+        // 0 is off; any other value is raised to the minimum step.
+        lane_prefill_step_ms: match num(
+            "lane_prefill_step_ms",
+            hipfire_config::LANE_PREFILL_STEP_MS_DEFAULT,
+        ) {
+            0 => 0,
+            ms => ms.clamp(
+                hipfire_config::LANE_PREFILL_STEP_MS_MIN,
+                hipfire_config::LANE_PREFILL_STEP_MS_MAX,
+            ),
+        },
     })
 }
 

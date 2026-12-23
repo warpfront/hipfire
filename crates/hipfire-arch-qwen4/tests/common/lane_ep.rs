@@ -841,6 +841,7 @@ fn load_ep(
         // The reservation the serve makes for the copy lane it stages by
         // default; the other arms stage none, so reserve none.
         spec_copy: kind == ArmKind::Copy,
+        prefill_slicing: false,
     };
     let warning = legacy_warning(admission.kv_backend, admission.kv_backend_reason.as_deref());
     let loaded = hipfire_loader::load_admitted_with_gemma4_drafter(

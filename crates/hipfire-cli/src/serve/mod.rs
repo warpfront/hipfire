@@ -411,6 +411,8 @@ pub(crate) struct VmmBatchFlags {
     pub(crate) sampled: bool,
     /// `serve.prefill_min_tokens`: the VMM route's rotating prefill quantum.
     pub(crate) prefill_min_tokens: u64,
+    /// `serve.lane_prefill_step_ms`: Qwen4 lanes' layer-sliced prompt tiles (0 = off).
+    pub(crate) lane_prefill_step_ms: u64,
 }
 
 impl VmmBatchFlags {
@@ -418,12 +420,20 @@ impl VmmBatchFlags {
     /// / `serve.batch_sampled` / `serve.prefill_min_tokens` switches of a
     /// resolved configuration.
     pub(crate) fn from_config(resolved: &hipfire_config::ResolvedConfig) -> Result<Self> {
+        let lane_prefill_step_ms = config_u64(resolved, "serve.lane_prefill_step_ms")?;
+        if (1..hipfire_config::LANE_PREFILL_STEP_MS_MIN).contains(&lane_prefill_step_ms) {
+            bail!(
+                "serve.lane_prefill_step_ms = {lane_prefill_step_ms}: use 0 (off) or at least {}",
+                hipfire_config::LANE_PREFILL_STEP_MS_MIN
+            );
+        }
         Ok(Self {
             enabled: config_bool(resolved, "serve.vmm_batch")?,
             spec: config_bool(resolved, "serve.batch_spec")?,
             nonexact: config_bool(resolved, "serve.batch_nonexact")?,
             sampled: config_bool(resolved, "serve.batch_sampled")?,
             prefill_min_tokens: config_u64(resolved, "serve.prefill_min_tokens")?,
+            lane_prefill_step_ms,
         })
     }
 
@@ -438,6 +448,7 @@ impl VmmBatchFlags {
             "sampled": self.sampled,
             "max_batch_tokens": max_batch_tokens,
             "prefill_min_tokens": self.prefill_min_tokens,
+            "lane_prefill_step_ms": self.lane_prefill_step_ms,
         })
     }
 }

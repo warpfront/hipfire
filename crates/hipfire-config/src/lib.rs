@@ -48,6 +48,14 @@ pub const MAX_CONTINUOUS_BATCH_SIZE: u64 = 256;
 /// Largest `serve.max_batch_tokens` accepted by config and the daemon wire
 /// parser.
 pub const MAX_SERVE_BATCH_TOKENS: u64 = 1_048_576;
+/// Default `serve.lane_prefill_step_ms` (also the daemon's when a load does not name it).
+pub const LANE_PREFILL_STEP_MS_DEFAULT: u64 = 350;
+/// Largest `serve.lane_prefill_step_ms` accepted by config and the daemon wire parser.
+pub const LANE_PREFILL_STEP_MS_MAX: u64 = 60_000;
+/// Smallest non-zero `serve.lane_prefill_step_ms`: below it a step runs one layer of a long
+/// prompt and its time to first token grows two- to threefold. The CLI rejects smaller
+/// non-zero values; the daemon raises them to this.
+pub const LANE_PREFILL_STEP_MS_MIN: u64 = 50;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -1769,6 +1777,18 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         Some("HIPFIRE_SERVE_PREFILL_MIN_TOKENS"),
         "Experimental: minimum service quantum when prefill is runnable; positive in mixed mode so an endless decode stream cannot starve prefill (spec §5.3, §9.1)."
+    ),
+    field!(
+        "serve.lane_prefill_step_ms",
+        "lane_prefill_step_ms",
+        Serve,
+        Process,
+        DefaultValue::Integer(LANE_PREFILL_STEP_MS_DEFAULT as i64),
+        ValueRule::Integer { min: 0, max: LANE_PREFILL_STEP_MS_MAX as i64 },
+        false,
+        true,
+        None,
+        "Qwen4-35B-A3B lanes on Strix Halo (gfx1151): while other lanes decode, a long prompt's prefill tile runs in trunk-layer slices sized so one lane step lasts about this many milliseconds, and the decoding lanes advance between slices (the prompt's chunk grid and every token are unchanged). 0 is the kill switch: whole tiles, decoding lanes wait for each. Non-zero values start at 50. Other models and GPUs keep whole tiles."
     ),
     field!(
         "serve.max_queue_bytes",

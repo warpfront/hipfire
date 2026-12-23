@@ -121,11 +121,15 @@ use crate::lane::{
     StepParts,
 };
 use crate::lane_rank::{plan_and_draft, DecodeAdmission, LaneProto, LocalLaneRank};
+use crate::lane_slice::{
+    fitted_slice_end, slice_budget_ms, slice_end, PrefillSlicing, SliceCursor,
+};
 use crate::mesh_lane_protocol::{
     ConfirmOutcome, ControllerInterval, GreedyRule, LaneMeshExecutor, ProposalSource,
 };
 use crate::mtp_lanes::{
-    fill_head_after_wave, fill_heads_after_wave, prefill_tile, wave_heads_batchable, WaveHeadFill,
+    fill_head_after_wave, fill_heads_after_wave, prefill_tile, prefill_trunk_slice,
+    wave_heads_batchable, WaveHeadFill,
 };
 use hipfire_runtime::mesh_family::DecodeOut;
 use hipfire_runtime::slot_batch::{
@@ -701,6 +705,39 @@ impl Qwen4LaneExecutor<'_> {
             .ok_or_else(|| "Qwen4 lanes are not staged".to_string())
     }
 
+    /// Set how prompt tiles are layer-sliced from the next step on ([`crate::lane_slice`];
+    /// `None`: whole tiles). A tile already in flight finishes its slices either way. The serve
+    /// policy ([`PrefillSlicing::StepMs`]) takes effect only on the measured cell
+    /// ([`crate::lane_slice::serve_slicing_cell`]); elsewhere tiles stay whole.
+    pub fn set_prefill_slicing(
+        &mut self,
+        policy: Option<PrefillSlicing>,
+        caps: &rdna_compute::arch_caps::ArchCaps,
+    ) -> Result<(), String> {
+        let cell = crate::lane_slice::serve_slicing_cell(&self.bundle.config.profile, caps);
+        let store = self
+            .bundle
+            .lanes
+            .as_mut()
+            .ok_or_else(|| "Qwen4 lanes are not staged".to_string())?;
+        store.slicer.policy = policy.filter(|p| cell || matches!(p, PrefillSlicing::Layers(_)));
+        Ok(())
+    }
+
+    /// Free the HC streams stash when no sliced tile is in flight (the batch loop is exiting,
+    /// for example after a cancel mid-tile left it allocated).
+    pub fn release_prefill_stash(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let Some(store) = self.bundle.lanes.as_mut() else {
+            return Ok(());
+        };
+        if store.slicer.cursor.is_none() {
+            if let Some(stash) = store.slicer.stash.take() {
+                gpu.free_tensor(stash).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The singleton tile length the lane's next prefill step must use.
     pub fn exact_prefill_chunk_len(&self, epoch: &RequestEpoch) -> Result<usize, String> {
         let lane = self
@@ -1060,6 +1097,7 @@ impl Qwen4LaneExecutor<'_> {
                 proto.discard(&epochs);
             }
             store.step_started = None;
+            store.slicer.held.clear();
             store.phase = LanePhase::Idle;
         }
     }
@@ -1315,8 +1353,10 @@ fn forward_with_proto(
         }
     }
 
-    // Prefill tiles.
-    run_prefill_tiles(bundle, gpu, store, plan, &mut picks)?;
+    // Prefill tiles. The decode rows above ended on a pick download, so `started` measures
+    // the step's decode part (draft included), the budget a layer slice takes the rest of.
+    let decode_ms = (decode_lanes > 0).then(|| started.elapsed().as_secs_f64() * 1e3);
+    run_prefill_tiles(bundle, gpu, store, plan, &mut picks, decode_ms)?;
     let prefill_ran = n_prefill > 0;
 
     // The step's wall clock feeds the cost model only on a pure-decode step
@@ -1395,13 +1435,16 @@ pub(crate) fn step_prefill_parts(
 /// 65..=511-row lane tiles as EXACT joint prefill waves ([`plan_prefill_parts`]: one
 /// [`Qwen4Bundle::prefill_wave`] per wave, every lane's rows forwarded together
 /// with the MoE once over all rows); the prompt-completing tile's pick lands in
-/// `picks`.
+/// `picks`. Under layer slicing ([`crate::lane_slice`], `decode_ms`: the step's decode part,
+/// `None` without decode rows) the step runs one tile's next slice (or one tile whole) and
+/// holds every other planned tile.
 fn run_prefill_tiles(
     bundle: &mut Qwen4Bundle,
     gpu: &mut Gpu,
     store: &mut Qwen4LaneStore,
     plan: &BatchStepPlan,
     picks: &mut [u32],
+    decode_ms: Option<f64>,
 ) -> Result<(), String> {
     let tiles: Vec<&RequestRows> = plan
         .requests
@@ -1409,6 +1452,13 @@ fn run_prefill_tiles(
         .filter(|r| r.kind == RequestStepKind::Prefill)
         .collect();
     if tiles.is_empty() {
+        // No prompt is planned: the HC streams stash (kept between a prompt's tiles, or left
+        // behind by a lane released mid-tile) goes back.
+        if store.slicer.cursor.is_none() {
+            if let Some(stash) = store.slicer.stash.take() {
+                gpu.free_tensor(stash).map_err(|e| e.to_string())?;
+            }
+        }
         // A step with no prefill tile and no lane left prefilling: an EP tail-borrow epoch a
         // continuing lane prompt left open (the lane was cancelled or released before its next
         // tile) is closed here, so decode does not run on canonical host-read tables for
@@ -1421,6 +1471,46 @@ fn run_prefill_tiles(
         }
         return Ok(());
     }
+    // Layer slicing: the one tile this step runs (with its layers); every other planned tile
+    // waits for a later step. A slice that leaves layers for later needs the HC streams stash.
+    let layer_count = bundle.config.num_hidden_layers;
+    let mut slice = plan_slice(bundle, store, &tiles, decode_ms)?;
+    if slice
+        .as_ref()
+        .is_some_and(|s| s.layers.end < layer_count && store.slicer.stash.is_none())
+    {
+        let allocated = bundle
+            .lane_prefill_stash_bytes()
+            .ok_or_else(|| "no forward attached, or the stash size overflows".to_string())
+            .and_then(|bytes| {
+                gpu.alloc_tensor(&[bytes.div_ceil(4)], rdna_compute::DType::F32)
+                    .map_err(|error| error.to_string())
+            });
+        match allocated {
+            Ok(stash) => store.slicer.stash = Some(stash),
+            Err(error) if slice.as_ref().is_some_and(|s| s.layers.start == 0) => {
+                eprintln!("  qwen4 lane prefill slice: no HC streams stash ({error}); the tile runs whole");
+                slice = None;
+            }
+            Err(error) => return Err(format!("lane prefill slice: stash lost mid-tile: {error}")),
+        }
+    }
+    let stash = store
+        .slicer
+        .stash
+        .as_ref()
+        .map(|stash| stash.sub_offset(0, stash.numel()));
+    store.slicer.held = match &slice {
+        Some(s) => tiles
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != s.owner || s.layers.end < layer_count)
+            .map(|(_, r)| r.epoch)
+            .collect(),
+        None => Vec::new(),
+    };
+    let held = store.slicer.held.clone();
+    let mut slice_ms: Option<f64> = None;
     let vocab = bundle.lane_vocab();
     let spec_config = store.spec();
     let lane_eos = store.lane_eos(bundle.config.eos_token_id);
@@ -1445,9 +1535,10 @@ fn run_prefill_tiles(
     let n_prefill = tiles.len();
     // (prefill ordinal, plan row of its pick) of AR-lane completing tiles.
     let mut final_tiles: Vec<(usize, usize)> = Vec::new();
-    // Prefill ordinals whose tile completes the lane's prompt (AR and MTP lanes, serial or wave).
+    // Prefill ordinals whose tile completes the lane's prompt this step (AR and MTP lanes,
+    // serial or wave; a held tile completes nothing).
     let completing: Vec<usize> = (0..n_prefill)
-        .filter(|&i| wants_pick(&lanes[i].host, tiles[i]))
+        .filter(|&i| !held.contains(&tiles[i].epoch) && wants_pick(&lanes[i].host, tiles[i]))
         .collect();
     // A step's prefill tiles are one whole-prompt entry: on an EP
     // reserve-sharing load the donors are borrowed by every tile of more than
@@ -1484,6 +1575,11 @@ fn run_prefill_tiles(
         g942_wave::plan_parts(&tile_rows, &eligible, g942_wave::wave_cap(bundle, any_mtp))
     } else {
         parts
+    };
+    // Slicing: the step's one prompt unit.
+    let parts = match &slice {
+        Some(s) => vec![PrefillPart::Serial(s.owner)],
+        None => parts,
     };
     let tiles_ran: Result<(), String> = (|| {
         for part in parts {
@@ -1606,21 +1702,46 @@ fn run_prefill_tiles(
             let (r, lane) = (&tiles[i], &mut lanes[i]);
             let tokens = &plan.batch.tokens[r.rows.begin..r.rows.end()];
             let tile_clock = (*LANE_TILE_PHASES).then(Instant::now);
-            let completes = wants_pick(&lane.host, r);
-            if lane.spec.is_some() {
+            // This tile's layer slice (`None`: the whole tile program).
+            let layers = slice
+                .as_ref()
+                .filter(|s| s.owner == i)
+                .map(|s| s.layers.clone());
+            let last = layers.as_ref().is_none_or(|l| l.end == layer_count);
+            let slice_clock = match &layers {
+                Some(l) => {
+                    gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+                    if l.start > 0 {
+                        let stash = stash.as_ref().ok_or("lane prefill slice: no stash")?;
+                        bundle.lane_prefill_streams(gpu, stash, tokens.len(), true)?;
+                    }
+                    Some(Instant::now())
+                }
+                None => None,
+            };
+            let completes = last && wants_pick(&lane.host, r);
+            if lane.spec.is_some() && !last {
+                bundle.with_prefill_slice(layers.clone(), |b| {
+                    prefill_trunk_slice(b, gpu, &mut **lane, tokens)
+                })?;
+            } else if lane.spec.is_some() {
                 let scratch = append.as_deref_mut().and_then(Option::as_mut);
-                if tile_clock.is_some() {
+                if tile_clock.is_some() && layers.is_none() {
                     crate::mtp_spec::lane_fill_split_arm();
                 }
-                let pick = prefill_tile(
-                    bundle,
-                    gpu,
-                    &mut **lane,
-                    tokens,
-                    scratch,
-                    sample_host,
-                    sample_arena,
-                )?;
+                let sliced = layers.is_some();
+                let pick = bundle.with_prefill_slice(layers.clone(), |b| {
+                    prefill_tile(
+                        b,
+                        gpu,
+                        &mut **lane,
+                        tokens,
+                        scratch,
+                        sample_host,
+                        sample_arena,
+                        sliced,
+                    )
+                })?;
                 if completes {
                     picks[r.rows.end() - 1] = pick
                         .ok_or_else(|| "the prompt-completing tile produced no pick".to_string())?;
@@ -1628,7 +1749,9 @@ fn run_prefill_tiles(
             } else if completes {
                 let row = logits.sub_offset((rows_cap + i) * vocab, vocab);
                 bundle
-                    .lane_prefill_tile(gpu, &mut lane.state, tokens, Some(&row))
+                    .with_prefill_slice(layers.clone(), |b| {
+                        b.lane_prefill_tile(gpu, &mut lane.state, tokens, Some(&row))
+                    })
                     .map_err(|e| e.to_string())?;
                 let slot = top1.sub_offset(
                     (rows_cap + i) * std::mem::size_of::<i32>(),
@@ -1647,8 +1770,32 @@ fn run_prefill_tiles(
                 final_tiles.push((i, r.rows.end() - 1));
             } else {
                 bundle
-                    .lane_prefill_tile(gpu, &mut lane.state, tokens, None)
+                    .with_prefill_slice(layers.clone(), |b| {
+                        b.lane_prefill_tile(gpu, &mut lane.state, tokens, None)
+                    })
                     .map_err(|e| e.to_string())?;
+            }
+            if let (Some(clock), Some(l)) = (slice_clock, layers.as_ref()) {
+                if !last {
+                    let stash = stash.as_ref().ok_or("lane prefill slice: no stash")?;
+                    bundle.lane_prefill_streams(gpu, stash, tokens.len(), false)?;
+                }
+                gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+                let ms = clock.elapsed().as_secs_f64() * 1e3;
+                slice_ms = Some(ms);
+                if *LANE_TILE_PHASES {
+                    eprintln!(
+                        "[fn-lane-slice] dev={} tile={i}/{n_prefill} rows={} layers={}..{} of {layer_count} ms={ms:.1} decode_ms={} held={} mtp={}",
+                        gpu.device_id,
+                        tokens.len(),
+                        l.start,
+                        l.end,
+                        decode_ms.map_or_else(|| "none".to_string(), |d| format!("{d:.1}")),
+                        held.len(),
+                        lane.spec.is_some(),
+                    );
+                }
+                continue;
             }
             if let Some(clock) = tile_clock {
                 // Synchronized wall of this one tile (`HIPFIRE_CB_PHASES=1` only: the device
@@ -1776,7 +1923,174 @@ fn run_prefill_tiles(
             }
         }
     }
+    // The slice's bookkeeping: its measured cost sizes the next one (a slice short of the
+    // tile's last layer prices a layer; the last slice of a tile that sliced prices the tail
+    // beyond its layers); the tile stays in flight until its last layer ran, then its stash
+    // goes back.
+    if let Some(s) = slice {
+        let r = tiles[s.owner];
+        if let Some(ms) = slice_ms {
+            let units = (r.rows.len * s.layers.len()).max(1) as f64;
+            if s.layers.end < layer_count {
+                store.slicer.row_layer_ms = Some(ms / units);
+            } else if let Some(layer_ms) = store.slicer.row_layer_ms.filter(|_| s.layers.start > 0)
+            {
+                let spec = store.lane(&r.epoch).is_some_and(|lane| lane.spec.is_some());
+                store.slicer.tail_row_ms[usize::from(spec)] =
+                    Some((ms - layer_ms * units).max(0.0) / r.rows.len.max(1) as f64);
+            }
+        }
+        if s.layers.end < layer_count {
+            store.slicer.cursor = Some(SliceCursor {
+                epoch: r.epoch,
+                start: s.start,
+                rows: r.rows.len,
+                next_layer: s.layers.end,
+            });
+        } else {
+            store.slicer.cursor = None;
+            // The stash stays for the prompt's next tile, so no other allocation can take
+            // the reserved bytes between tiles; it goes back with the prompt's last tile.
+            let prompt_done = store
+                .lane(&r.epoch)
+                .is_some_and(|lane| wants_pick(&lane.host, r));
+            if prompt_done {
+                if let Some(stash) = store.slicer.stash.take() {
+                    gpu.free_tensor(stash).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// The step's layer slice ([`crate::lane_slice`]).
+struct StepSlice {
+    /// The sliced tile's ordinal among the step's prefill tiles.
+    owner: usize,
+    /// The tile's first prompt row.
+    start: usize,
+    layers: std::ops::Range<usize>,
+}
+
+/// The tile a step slices and the layers of its slice; `None`: every planned tile runs whole,
+/// as without slicing. The tile in flight continues; otherwise the next tile of the oldest
+/// waiting prompt starts ([`crate::lane_slice::TileQueue`]), under the serve policy only while
+/// some lane decodes (`decode_ms`), only when the planned tiles do not all fit the step's
+/// budget whole (they then run as without slicing, waves included), and only where the
+/// forward admits slices.
+fn plan_slice(
+    bundle: &Qwen4Bundle,
+    store: &mut Qwen4LaneStore,
+    tiles: &[&RequestRows],
+    decode_ms: Option<f64>,
+) -> Result<Option<StepSlice>, String> {
+    // Slicing turned off with a tile in flight: its remaining layers run as one last slice
+    // (its first layers already ran; the tile can never restart).
+    let policy = match (store.slicer.policy, store.slicer.cursor) {
+        (Some(policy), _) => policy,
+        (None, Some(_)) => PrefillSlicing::Layers(bundle.config.num_hidden_layers),
+        (None, None) => return Ok(None),
+    };
+    let layer_count = bundle.config.num_hidden_layers;
+    let prefilled = |store: &Qwen4LaneStore, epoch: &RequestEpoch| {
+        store.lane(epoch).map(|lane| lane.host.prefilled)
+    };
+    // The measured tail (heads) of `r`'s last slice: its lane kind's per-row cost.
+    let tail_ms = |store: &Qwen4LaneStore, r: &RequestRows| {
+        let spec = store.lane(&r.epoch).is_some_and(|lane| lane.spec.is_some());
+        store.slicer.tail_row_ms[usize::from(spec)].map_or(0.0, |ms| ms * r.rows.len as f64)
+    };
+    let (owner, start, next) = match store.slicer.cursor {
+        Some(cursor) => match tiles.iter().position(|r| r.epoch == cursor.epoch) {
+            Some(i) => {
+                if prefilled(store, &cursor.epoch) != Some(cursor.start)
+                    || tiles[i].rows.len != cursor.rows
+                {
+                    return Err(format!(
+                        "lane prefill slice: {:?} planned another tile while its tile is in flight",
+                        cursor.epoch
+                    ));
+                }
+                (i, cursor.start, cursor.next_layer)
+            }
+            // The tile in flight is not planned this step: no other tile may slice (the stash
+            // is its), so the planned ones run whole.
+            None => return Ok(None),
+        },
+        None => {
+            if matches!(policy, PrefillSlicing::StepMs(_)) && decode_ms.is_none() {
+                return Ok(None);
+            }
+            // Whether each planned tile runs whole within the step's budget (serve policy
+            // with a measured cost only).
+            let fits_step = |store: &Qwen4LaneStore, r: &RequestRows| match (
+                policy,
+                decode_ms,
+                store.slicer.row_layer_ms,
+            ) {
+                (PrefillSlicing::StepMs(step_ms), Some(decode_ms), Some(ms)) => {
+                    ms * (r.rows.len * layer_count) as f64 + tail_ms(store, r)
+                        <= slice_budget_ms(step_ms, decode_ms)
+                }
+                _ => false,
+            };
+            if let (PrefillSlicing::StepMs(step_ms), Some(decode_ms), Some(ms)) =
+                (policy, decode_ms, store.slicer.row_layer_ms)
+            {
+                let whole: f64 = tiles
+                    .iter()
+                    .map(|r| ms * (r.rows.len * layer_count) as f64 + tail_ms(store, r))
+                    .sum();
+                if whole <= slice_budget_ms(step_ms, decode_ms) {
+                    return Ok(None);
+                }
+            }
+            // A prompt may go ahead of older ones only when its whole remainder runs in
+            // this one step.
+            let planned: Vec<(RequestEpoch, bool)> = tiles
+                .iter()
+                .map(|r| {
+                    let last = store
+                        .lane(&r.epoch)
+                        .is_some_and(|lane| wants_pick(&lane.host, r));
+                    (r.epoch, last && fits_step(store, r))
+                })
+                .collect();
+            let owner = store
+                .slicer
+                .queue
+                .pick(&planned)
+                .ok_or("lane prefill slice: no planned tile")?;
+            let r = tiles[owner];
+            let start =
+                prefilled(store, &r.epoch).ok_or("lane prefill slice: a planned lane vanished")?;
+            if !bundle.lane_prefill_slice_admits(start, r.rows.len) {
+                return Ok(None);
+            }
+            (owner, start, 0)
+        }
+    };
+    let rows = tiles[owner].rows.len as f64;
+    let min_cut = bundle.prefill_slice_min_cut();
+    let end = match (policy, decode_ms) {
+        (PrefillSlicing::Layers(layers), _) => slice_end(next, layer_count, min_cut, layers),
+        // The decoding lanes finished: the rest of the tile at once.
+        (PrefillSlicing::StepMs(_), None) => layer_count,
+        (PrefillSlicing::StepMs(step_ms), Some(decode_ms)) => fitted_slice_end(
+            next,
+            layer_count,
+            min_cut,
+            slice_budget_ms(step_ms, decode_ms),
+            store.slicer.row_layer_ms.map(|ms| ms * rows),
+            tail_ms(store, tiles[owner]),
+        ),
+    };
+    Ok(Some(StepSlice {
+        owner,
+        start,
+        layers: next..end,
+    }))
 }
 
 /// Apply a published step's lane bookkeeping: the prefill tiles' commits, the
@@ -1809,7 +2123,10 @@ fn commit_inner(
         if r.rows.len == 0 || r.rows.end() > output.target_picks.len() {
             return Err(format!("commit_step: bad row range {:?}", r.rows));
         }
-        if wants_pick(&lane.host, r) && output.target_picks[r.rows.end() - 1] == u32::MAX {
+        if !store.slicer.held.contains(&r.epoch)
+            && wants_pick(&lane.host, r)
+            && output.target_picks[r.rows.end() - 1] == u32::MAX
+        {
             return Err("commit_step: head row without a target pick".to_string());
         }
         if r.kind != RequestStepKind::Prefill {
@@ -1833,6 +2150,7 @@ fn commit_inner(
     if result.is_ok() {
         store.step_started = None;
         store.phase = LanePhase::Idle;
+        store.slicer.held.clear();
     }
     result
 }
@@ -1962,8 +2280,11 @@ fn commit_with_proto(
     let mut advances = Vec::with_capacity(plan.requests.len());
     for r in &plan.requests {
         let pick = output.target_picks[r.rows.end() - 1];
+        // A tile the step's layer slicing left unfinished (or held) commits nothing.
+        let held = store.slicer.held.contains(&r.epoch);
         let lane = store.lane_mut(&r.epoch).expect("validated above");
         let (committed_ids, accepted_drafts, verified_rows) = match r.kind {
+            RequestStepKind::Prefill if held => (Vec::new(), 0, 0),
             RequestStepKind::Prefill => {
                 let completes = wants_pick(&lane.host, r);
                 let ids: Vec<u32> = commit_host(&mut lane.host, r, pick).into_iter().collect();
@@ -3119,7 +3440,10 @@ mod wave_tests {
         let seal = body.find(".seal_state_gdn_streams(gpu, &mut lanes[i].state)");
         let picks = body.find("gpu.dtoh_stream_ordered(&mut top1_host").unwrap();
         assert!(seal.is_some_and(|seal| end < seal && seal < picks));
-        assert!(body.contains(".filter(|&i| wants_pick(&lanes[i].host, tiles[i]))"));
+        // A tile the step's layer slicing held completes nothing and is never sealed.
+        assert!(body.contains(
+            ".filter(|&i| !held.contains(&tiles[i].epoch) && wants_pick(&lanes[i].host, tiles[i]))"
+        ));
         let joint = fn_src(src, "pub(crate) fn prefill_joint(");
         let joint_seal = joint.find(".seal_state_gdn_streams(gpu, &mut lane.state)");
         let joint_picks = joint.find("gpu.dtoh_stream_ordered(&mut picks").unwrap();

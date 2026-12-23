@@ -1684,6 +1684,38 @@ pub(crate) fn ar_synced_head(
         .map_err(|e| format!("ar_synced_head: pending hidden copy: {e}"))
 }
 
+/// A layer slice of a spec lane's prompt tile short of the tile's last layer
+/// (`Qwen4Bundle::with_prefill_slice`): the trunk forward of [`prefill_tile`]
+/// on the lane's own states, without a head, capture or pick (the last slice
+/// runs those, through [`prefill_tile`]). Nothing commits: the trunk and head
+/// positions stay at the tile's start.
+pub(crate) fn prefill_trunk_slice(
+    bundle: &mut Qwen4Bundle,
+    gpu: &mut Gpu,
+    lane: &mut Qwen4LaneState,
+    tokens: &[u32],
+) -> Result<(), String> {
+    let Qwen4LaneState {
+        host, state, spec, ..
+    } = lane;
+    let LaneSpec { head, draft, .. } = spec
+        .as_mut()
+        .ok_or_else(|| "prefill_trunk_slice: lane has no MTP state".to_string())?;
+    let start = host.prefilled;
+    if state.position != start || head.position() != start {
+        return Err(format!(
+            "prefill_trunk_slice: I1: trunk position {}, head position {}, prefilled {start}",
+            state.position,
+            head.position()
+        ));
+    }
+    lane_call(bundle.with_lane(state, Some((head, draft)), |b| {
+        b.poll_npu_trunk(gpu)?;
+        b.spec_prefill_rows_silent(gpu, tokens)
+    }))
+    .map_err(|e| format!("prefill_trunk_slice: {e}"))
+}
+
 /// One prompt tile of a spec lane: the singleton `mtp_prefill` chunk body on
 /// the lane's own states. Returns the trunk pick when the tile asks for one
 /// (always on the prompt-completing tile). On a sampled lane's
@@ -1692,7 +1724,12 @@ pub(crate) fn ar_synced_head(
 /// tile's forward left in row 0 of the bundle's spec logits, downloaded with
 /// one D2H into `sample_host`, exactly as the singleton draws its first
 /// token; the device argmax is returned for a greedy lane and for the tiles
-/// that do not complete the prompt.
+/// that do not complete the prompt. `sliced`: the bundle's forward runs only
+/// the last layer slice of the tile (`Qwen4Bundle::with_prefill_slice`; the
+/// earlier slices ran through [`prefill_trunk_slice`]), whose token ids
+/// upload no longer holds the tile's rows: the head uploads its own (the same
+/// bytes), whatever the trunk-id reuse lever says.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prefill_tile(
     bundle: &mut Qwen4Bundle,
     gpu: &mut Gpu,
@@ -1701,6 +1738,7 @@ pub(crate) fn prefill_tile(
     append_scratch: Option<&mut MtpAppendScratch>,
     sample_host: &mut crate::lane::SampleScratch,
     sample_arena: &mut Option<hipfire_runtime::lane_draw::LaneDrawArena>,
+    sliced: bool,
 ) -> Result<Option<u32>, String> {
     let Qwen4LaneState {
         host, state, spec, ..
@@ -1725,7 +1763,7 @@ pub(crate) fn prefill_tile(
     let end = start + tokens.len();
     let needs_pick = mtp_prefill_chunk_needs_pick(end, host.prompt.len());
     // `mtp_prefill_chunk` applies batched fill / the DET prompt fill to the scratch.
-    let reuse = mtp_reuse_prefill_ids_enabled();
+    let reuse = !sliced && mtp_reuse_prefill_ids_enabled();
     let pick = lane_call(bundle.with_lane(state, Some((head, draft)), |b| {
         b.poll_npu_trunk(gpu)?;
         let filled = mtp_prefill_chunk(

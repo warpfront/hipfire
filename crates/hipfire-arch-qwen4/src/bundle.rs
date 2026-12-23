@@ -6796,6 +6796,79 @@ impl Qwen4Bundle {
         })?
     }
 
+    /// Run `f` with the forward's lane prefill slice set to `layers` (`None`: the whole tile
+    /// program; see `Qwen4GpuForward::prefill_slice`), restoring the prior value on return.
+    pub(crate) fn with_prefill_slice<R>(
+        &mut self,
+        layers: Option<std::ops::Range<usize>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prior = self
+            .execution
+            .as_mut()
+            .map(|forward| std::mem::replace(&mut forward.prefill_slice, layers));
+        let result = f(self);
+        if let (Some(forward), Some(prior)) = (self.execution.as_mut(), prior) {
+            forward.prefill_slice = prior;
+        }
+        result
+    }
+
+    /// Whether a lane prompt tile of `rows` rows starting at `position` may run in layer
+    /// slices: a single-card load whose forward takes the plain chunk program
+    /// (`Qwen4GpuForward::prefill_slice_refusal`), a tile of at most one prompt chunk, and no
+    /// NPU trunk pair planned for it.
+    pub(crate) fn lane_prefill_slice_admits(&self, position: usize, rows: usize) -> bool {
+        self.ep.is_none()
+            && self.pp.is_none()
+            && self.pp_band.is_none()
+            && self.execution.as_ref().is_some_and(|forward| {
+                let chunk = forward.prompt_chunk_rows();
+                rows <= chunk
+                    && forward.prefill_slice_refusal().is_none()
+                    && forward.npu_trunk_pair(position, rows, chunk).is_none()
+            })
+    }
+
+    /// The first layer a lane prefill slice other than the first may start at: past the PLE
+    /// layer, whose rows only the first slice stages.
+    pub(crate) fn prefill_slice_min_cut(&self) -> usize {
+        self.config
+            .ple
+            .as_ref()
+            .and_then(|_| self.config.ple_layer_ids.first())
+            .map_or(1, |&id| id.max(1))
+    }
+
+    /// Stash the HC streams of a sliced `rows`-row lane prompt tile into `stash` (`restore`:
+    /// copy them back), around the decode windows that run between its slices.
+    pub(crate) fn lane_prefill_streams(
+        &self,
+        gpu: &Gpu,
+        stash: &GpuTensor,
+        rows: usize,
+        restore: bool,
+    ) -> Result<(), String> {
+        let wide = self.config.hc_count * self.config.hidden_size;
+        self.execution
+            .as_ref()
+            .ok_or_else(|| "Qwen4 forward resources are not attached".to_string())?
+            .copy_prefill_streams(gpu, stash, rows, wide, restore)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Bytes of the stash a sliced lane prompt tile keeps its HC streams in
+    /// ([`crate::gpu_forward::qwen4_prefill_slice_stash_bytes`] of the forward's prompt chunk,
+    /// the bytes the single-device lane reservation charges).
+    pub(crate) fn lane_prefill_stash_bytes(&self) -> Option<usize> {
+        let forward = self.execution.as_ref()?;
+        crate::gpu_forward::qwen4_prefill_slice_stash_bytes(
+            &self.config,
+            forward.prompt_chunk_rows(),
+        )
+        .and_then(|bytes| usize::try_from(bytes).ok())
+    }
+
     /// The route the most recent EP lane prefill tile took on this forward
     /// ([`crate::gpu_forward::ep_reserve_forward::LaneTileNote`]), `None` before one ran and
     /// outside EP. Diagnostic only (the `HIPFIRE_CB_PHASES` per-tile line).

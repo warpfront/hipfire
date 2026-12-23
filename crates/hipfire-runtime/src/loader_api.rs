@@ -138,6 +138,10 @@ pub struct BatchLoadRequest {
     /// the reservation charges the widened verify rows, rings and head-lag
     /// storage (`stage_lanes_with_copy`).
     pub spec_copy: bool,
+    /// Lane prompt tiles may run in layer slices (`serve.lane_prefill_step_ms` above 0): a
+    /// single-device Qwen4 lane reservation also charges the HC streams stash a sliced tile
+    /// holds while it is in flight.
+    pub prefill_slicing: bool,
 }
 
 impl BatchLoadRequest {
@@ -321,6 +325,7 @@ mod ep_lane_reservation_request_tests {
             row_budget: 4096,
             spec_k: None,
             spec_copy: false,
+            prefill_slicing: false,
         };
         assert_eq!(one.lanes(), None);
         let no_vmm = BatchLoadRequest {
@@ -329,6 +334,7 @@ mod ep_lane_reservation_request_tests {
             row_budget: 4096,
             spec_k: None,
             spec_copy: false,
+            prefill_slicing: false,
         };
         assert_eq!(no_vmm.lanes(), None);
         let zero = BatchLoadRequest {
@@ -337,6 +343,7 @@ mod ep_lane_reservation_request_tests {
             row_budget: 0,
             spec_k: None,
             spec_copy: false,
+            prefill_slicing: false,
         };
         assert_eq!(zero.lanes(), None);
         let on = BatchLoadRequest {
@@ -345,6 +352,7 @@ mod ep_lane_reservation_request_tests {
             row_budget: 0,
             spec_k: None,
             spec_copy: false,
+            prefill_slicing: false,
         };
         assert_eq!(on.lanes(), Some(4));
     }

@@ -131,6 +131,7 @@ fn load(model: &Path, gpu: &mut Gpu) -> Result<hipfire_loader::LoadedModel, Stri
         row_budget: LANES,
         spec_k: None,
         spec_copy: false,
+        prefill_slicing: false,
     };
     let warning = legacy_warning(admission.kv_backend, admission.kv_backend_reason.as_deref());
     let loaded = hipfire_loader::load_admitted_with_gemma4_drafter(

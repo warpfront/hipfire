@@ -2470,6 +2470,9 @@ pub struct Qwen4LaneStore {
     /// it; with the reserve a rank is warm exactly while the long-prefill caches are resident
     /// ([`pages::lane_warm`]).
     pub(crate) long_prefill_seen: std::sync::atomic::AtomicBool,
+    /// Layer-sliced prompt tiles ([`crate::lane_slice`]): the policy the serve loop set, the
+    /// tile in flight and its HC streams stash. Off (`policy: None`) by default.
+    pub(crate) slicer: crate::lane_slice::PrefillSlicer,
 }
 
 impl Qwen4LaneStore {
@@ -2764,6 +2767,7 @@ impl Qwen4LaneStore {
             copy: copy_arming,
             page_reserved: vec![0; max_lanes],
             long_prefill_seen: std::sync::atomic::AtomicBool::new(false),
+            slicer: crate::lane_slice::PrefillSlicer::default(),
         };
         // Exact gfx942 single device: every slot's payload exists before the first
         // admission, so the opening burst's TTFT path pays no per-lane allocation
@@ -3248,6 +3252,7 @@ impl Qwen4LaneStore {
         if let Some(slot) = slot {
             self.page_reserved[slot] = 0;
         }
+        self.slicer.drop_lane(epoch);
         if let Some(proto) = self.proto.as_mut() {
             proto.release(epoch);
         }
@@ -3262,6 +3267,7 @@ impl Qwen4LaneStore {
             lane.window = None;
             lane.retained = None;
         }
+        self.slicer.drop_lane(epoch);
         self.table.poison(epoch);
     }
 
@@ -3861,12 +3867,18 @@ impl Qwen4LaneStore {
             top1,
             spec,
             sample_arena,
+            slicer,
             ..
         } = self;
         if let Some(arena) = sample_arena {
             arena.free_gpu(gpu);
         }
         let mut first: Option<String> = None;
+        if let Some(stash) = slicer.stash {
+            if let Err(error) = gpu.free_tensor(stash) {
+                first.get_or_insert(format!("lane prefill slice stash: {error}"));
+            }
+        }
         for lane in table.into_cells() {
             let Qwen4LaneState { state, spec, .. } = lane;
             if let Err(error) = state.free_gpu(gpu) {

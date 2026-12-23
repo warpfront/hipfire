@@ -1565,6 +1565,7 @@ fn load_admitted_model(args: &Args, gpu: &mut Gpu) -> R<hipfire_loader::LoadedMo
             row_budget: LANES,
             spec_k: Some(k),
             spec_copy: false,
+            prefill_slicing: false,
         };
     }
     admission.ep_ar_wire = args.ep_ar_wire;

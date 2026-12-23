@@ -1292,6 +1292,7 @@ Collapse `\n{3,}` → `\n\n` at engine entry. Legacy alias:
 | `serve.max_queue_bytes` | `268435456` | int 1–1TiB. Multi-slot route: total request bytes allowed to wait in the admission queue |
 | `serve.max_batch_tokens` | `4096` | int 1–1048576 (global trunk-row budget). The daemon clamps unsigned `serve_vmm_batch.max_batch_tokens` load values to this range. |
 | `serve.prefill_min_tokens` | `1` | int 1–1048576 (prefill quantum) |
+| `serve.lane_prefill_step_ms` | `350` | int 0–60000 (`0` = off; non-zero values below 50 are refused by the CLI and raised to 50 by the daemon). Qwen4-35B-A3B lanes on Strix Halo (gfx1151, `serve.vmm_batch`): while other lanes decode, a long prompt's prefill tile runs a few trunk layers per lane step, sized so a step lasts about this long, and the decoding lanes advance between slices instead of waiting seconds for the whole tile. The prompt's chunk grid and every token are unchanged. Other models and GPUs keep whole tiles. Process-wide, sent with `serve_vmm_batch`. |
 | `serve.prefix_cache` | `false` | bool — experimental; off by default. When on, live sessions' published prefixes are soft-protected across the paged idle reclaim (unreferenced cache is evicted first; close/TTL releases). |
 | `serve.prefix_cache_max_bytes` | `0` | int 0–1TiB (0 = no retained cache). Bounds retained page bytes and the checkpoint pool. |
 | `serve.structured_jump_forward` | `false` | bool — experimental |
@@ -3146,6 +3147,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `serve.default_model` | `default_model` | `HIPFIRE_MODEL` | stable |
 | `serve.host` | `host` | `HIPFIRE_HOST` | stable |
 | `serve.idle_timeout_seconds` | `idle_timeout` | `HIPFIRE_IDLE_TIMEOUT` | stable |
+| `serve.lane_prefill_step_ms` | `lane_prefill_step_ms` |  | experimental |
 | `serve.local` | `local` | `HIPFIRE_LOCAL` | stable |
 | `serve.max_batch_tokens` | `max_batch_tokens` | `HIPFIRE_SERVE_MAX_BATCH_TOKENS` | experimental |
 | `serve.max_queue` | `serve_max_queue` | `HIPFIRE_SERVE_MAX_QUEUE` | stable |

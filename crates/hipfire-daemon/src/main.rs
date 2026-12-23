@@ -2433,6 +2433,9 @@ fn main() {
                     row_budget: parsed_vmm_batch.map_or(0, |params| params.max_batch_tokens),
                     spec_k: ep_spec_k,
                     spec_copy: ep_spec_copy,
+                    // A single-device Qwen4 lane reservation charges the sliced-prefill stash.
+                    prefill_slicing: parsed_vmm_batch
+                        .is_some_and(|params| params.lane_prefill_step_ms > 0),
                 };
                 admission.ep_ar_wire = ep_ar_wire;
                 // Only tp>1 EP loads defer prior retirement. Every single-device

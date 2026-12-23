@@ -96,6 +96,7 @@ pub mod lab_window;
 pub mod lane;
 pub mod lane_exec;
 pub(crate) mod lane_rank;
+pub mod lane_slice;
 pub mod lane_switch;
 mod lane_token_ring;
 pub mod measured_identity;

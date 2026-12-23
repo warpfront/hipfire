@@ -245,6 +245,7 @@ fn load_with_lane_reservation(
         row_budget: lanes,
         spec_k: None,
         spec_copy: false,
+        prefill_slicing: false,
     };
     hipfire_loader::load_admitted_with_gemma4_drafter(
         admission,

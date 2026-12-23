@@ -5101,12 +5101,16 @@ fn qwen4_ep_lane_request(
 /// staging builds: native-MTP lanes of draft depth `max_k` clamped to the lane ring when the load
 /// attaches the MTP head (`native_mtp`; a developer `serve.batch_spec=false` then stages the
 /// smaller AR store inside the reservation), no copy lane (single-card lanes stay copy-off).
+/// With layer-sliced lane prompt tiles on (`BatchLoadRequest::prefill_slicing`) it adds the HC
+/// streams stash a sliced tile holds
+/// ([`hipfire_arch_qwen4::gpu_forward::qwen4_prefill_slice_stash_bytes`] of the prefill chunk).
 fn qwen4_single_lane_store_bytes(
     shared: &Qwen4RankShared,
     config: &hipfire_arch_qwen4::Qwen4Config,
     state_format: hipfire_arch_qwen4::Qwen4StateFormat,
     chunk_rows: usize,
     native_mtp: bool,
+    arch_caps: &rdna_compute::arch_caps::ArchCaps,
 ) -> Result<u64, String> {
     let Some(lanes) = shared.batch.lanes() else {
         return Ok(0);
@@ -5135,10 +5139,23 @@ fn qwen4_single_lane_store_bytes(
         None,
     )
     .ok_or("qwen4: single-device lane store device bytes overflow")?;
+    // Only a load that can slice (`serve_slicing_cell`) holds the stash.
+    let stash = if shared.batch.prefill_slicing
+        && hipfire_arch_qwen4::lane_slice::serve_slicing_cell(&config.profile, arch_caps)
+    {
+        hipfire_arch_qwen4::gpu_forward::qwen4_prefill_slice_stash_bytes(config, chunk_rows)
+            .ok_or("qwen4: lane prefill slice stash bytes overflow")?
+    } else {
+        0
+    };
+    let bytes = bytes
+        .checked_add(stash)
+        .ok_or("qwen4: single-device lane store device bytes overflow")?;
     eprintln!(
-        "  qwen4 lane store: {} MiB reserved beside the census for {lanes} lanes ({charge_rows} rows charged per lane context, {}, row budget {row_budget})",
+        "  qwen4 lane store: {} MiB reserved beside the census for {lanes} lanes ({charge_rows} rows charged per lane context, {}, row budget {row_budget}, prefill slice stash {} MiB)",
         bytes >> 20,
         spec_k.map_or_else(|| "AR lanes".to_string(), |k| format!("MTP lanes K={k}")),
+        stash >> 20,
     );
     Ok(bytes)
 }
@@ -7841,6 +7858,7 @@ fn load_qwen4_rank_unscoped(
             state_format,
             placement_chunk,
             placement_native_mtp,
+            &ctx.gpu.arch_caps,
         )?
     } else {
         0
@@ -8218,6 +8236,7 @@ fn load_qwen4_rank_unscoped(
                     state_format,
                     rows,
                     placement_native_mtp,
+                    &ctx.gpu.arch_caps,
                 )?,
             );
             Ok(census)
@@ -18050,6 +18069,7 @@ mod ep_lane_reservation_tests {
             row_budget,
             spec_k: None,
             spec_copy: false,
+            prefill_slicing: false,
         }
     }
 

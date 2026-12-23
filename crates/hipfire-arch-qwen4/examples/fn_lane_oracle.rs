@@ -157,6 +157,7 @@ use hipfire_arch_qwen4::lane::{
     LabHeadFacts, LabRoutes, LaneCopyConfig, LaneSpecConfig, LaneSpecStats,
 };
 use hipfire_arch_qwen4::lane_exec::{LaneDraft, LaneRoute};
+use hipfire_arch_qwen4::lane_slice::PrefillSlicing;
 use hipfire_arch_qwen4::mesh_lane_protocol::HeadState;
 use hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter;
 use hipfire_arch_qwen4::state::Qwen4State;
@@ -233,6 +234,10 @@ struct Args {
     /// `--lag-rows N`: owed head rows a retired lane holds before the root
     /// flushes them (`LaneCopyConfig.head_lag_rows`).
     lag_rows: usize,
+    /// `--slice-layers N`: the executor runs every prompt tile in layer slices of `N` layers
+    /// (`lane_slice::PrefillSlicing::Layers`), one slice per step with the decoding lanes' rows
+    /// in between; every comparison is unchanged, so the run proves sliced tiles byte-identical.
+    slice_layers: Option<usize>,
     /// `--control-ks`: lane counts the negative controls run at (default 2: the plan-level swaps
     /// and the wrong position need only two lanes; a wide k puts them on the all-rows segment).
     control_ks: Vec<usize>,
@@ -261,7 +266,7 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
                  [--steps 64] [--max-seq 16384] [--policy production|per-lane|bound|<spec>] [--g0] [--controls] [--bench N] \
                  [--control-ks 2] [--g0-probe-ks 2,8] \
                  [--spec ar|mtp] [--k K] [--routes floor|cycle|batched] [--promote P] [--lane-capacity N] \
-                 [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--joint] [--decode-rows N]";
+                 [--copy [--repeat P] [--lag-rows N]] [--wave-prefill] [--joint] [--decode-rows N] [--slice-layers N]";
     let mut pos = Vec::new();
     let mut a = Args {
         model: PathBuf::new(),
@@ -287,6 +292,7 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
         copy: false,
         repeat: None,
         lag_rows: 8,
+        slice_layers: None,
         control_ks: vec![2],
         probe_ks: vec![2, 8],
     };
@@ -337,6 +343,9 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
             "--copy" => a.copy = true,
             "--repeat" => a.repeat = Some(value(&mut i, "--repeat")?.parse().map_err(e)?),
             "--lag-rows" => a.lag_rows = value(&mut i, "--lag-rows")?.parse().map_err(e)?,
+            "--slice-layers" => {
+                a.slice_layers = Some(value(&mut i, "--slice-layers")?.parse().map_err(e)?)
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{usage}")),
             other => pos.push(other.to_string()),
         }
@@ -1088,6 +1097,17 @@ fn lane_items(w: &World, l: &Lane) -> R<Vec<Item>> {
     capture(&w.gpu, &lane.state)
 }
 
+/// Whether the executor's layer slicing (`--slice-layers`) left `epoch`'s planned prompt tile
+/// unfinished this step: the lane still starts the tile at `prefilled`.
+fn tile_held(w: &World, epoch: &RequestEpoch, prefilled: usize) -> R<bool> {
+    let lane = w
+        .bundle
+        .lanes()
+        .and_then(|s| s.lane(epoch))
+        .ok_or("a prefilling lane vanished")?;
+    Ok(lane.host.prefilled == prefilled)
+}
+
 /// Compare one committed step with the references.
 fn absorb(
     w: &World,
@@ -1125,6 +1145,15 @@ fn absorb(
         };
         match rr.kind {
             RequestStepKind::Prefill => {
+                if tile_held(w, &rr.epoch, run.lanes[idx].prefilled)? {
+                    if !adv.committed_ids.is_empty() {
+                        run.diff.note(format!(
+                            "req {req}: an unfinished sliced tile committed {:?}",
+                            adv.committed_ids
+                        ));
+                    }
+                    continue;
+                }
                 run.lanes[idx].prefilled += rr.rows.len;
                 if run.lanes[idx].prefilled < prompt_len {
                     if !adv.committed_ids.is_empty() {
@@ -2202,6 +2231,15 @@ fn absorb_spec(
         let l = &mut lanes[idx];
         match rr.kind {
             RequestStepKind::Prefill => {
+                if tile_held(w, &rr.epoch, l.prefilled)? {
+                    if !adv.committed_ids.is_empty() {
+                        diff.note(format!(
+                            "req {}: an unfinished sliced tile committed {:?}",
+                            l.req, adv.committed_ids
+                        ));
+                    }
+                    continue;
+                }
                 l.prefilled += rr.rows.len;
                 if l.prefilled < l.prompt_len {
                     if !adv.committed_ids.is_empty() {
@@ -3985,6 +4023,15 @@ fn real_main() -> R<bool> {
         attach_mtp,
     )?;
     log.say(format!("gpu arch: {}", w.gpu.arch));
+    if let Some(layers) = args.slice_layers {
+        w.bundle
+            .lane_executor()
+            .map_err(e)?
+            .set_prefill_slicing(Some(PrefillSlicing::Layers(layers)), &w.gpu.arch_caps)?;
+        log.say(format!(
+            "prompt tiles run in layer slices of {layers} layers"
+        ));
+    }
     log.say(format!(
         "model: {} ({file_size} bytes)",
         args.model.display()
