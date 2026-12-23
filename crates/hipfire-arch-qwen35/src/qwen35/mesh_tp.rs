@@ -1211,7 +1211,11 @@ impl<'a> Qwen35TpBindings<'a> {
                         q8,
                         q8,
                         BatchEpilogue::Partial(&rank.partial),
-                        DflashFusionCtx::Off,
+                        if epoch.route == MeshRoute::Verify {
+                            DflashFusionCtx::TpVerify
+                        } else {
+                            DflashFusionCtx::Off
+                        },
                         GdnPrefillRoute::Legacy,
                     )
                     .map_err(hip)
