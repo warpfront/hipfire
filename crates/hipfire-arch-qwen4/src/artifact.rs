@@ -2302,6 +2302,25 @@ pub fn load_requant() -> Option<String> {
     hipfire_config::developer_var("HIPFIRE_QWEN4_REQUANT").ok()
 }
 
+/// Shared by the single-device target loader (AR or native MTP) and the
+/// decode evaluator. Decide before placement so the census and the attached
+/// forward use the same plan. This does not select copies for the MTP head.
+pub fn admits_trunk_q8g_phase(
+    gpu: &Gpu,
+    config: &Qwen4Config,
+    manifest: &Qwen4Manifest,
+    hc8_sidecar: Option<&crate::Qwen4Hc8Sidecar>,
+    trunk_overlay: Option<&crate::Qwen4TrunkOverlay>,
+) -> bool {
+    config.profile.is_moe_35b()
+        && hc8_sidecar.is_none()
+        && trunk_overlay.is_none()
+        && load_requant().is_none()
+        && crate::gpu_forward::q8g_phase_device(gpu)
+        && crate::expert_residency::packed_q8g_charge(&manifest.weights, config.num_hidden_layers)
+            .is_some()
+}
+
 /// The forward scratch plan one artifact is first admitted to, decided before
 /// any placement or allocation and without touching the payload: the aggregate
 /// (non-slab) route is optimistic (the artifact is assumed symmetric IU4), so
@@ -2312,8 +2331,7 @@ pub fn load_requant() -> Option<String> {
 /// [`crate::weights`] replaces every trunk routed aggregate by its layer's
 /// arena or refuses the manifest, so every routed trunk layer is a slab arena
 /// (the MTP head's experts live in the separate MTP forward).  Every
-/// real-model caller (the loader and the oracle examples) charges and attaches
-/// exactly this mode.
+/// caller without a dedicated trunk plan charges and attaches this mode.
 pub fn source_forward_scratch_mode(
     gpu: &Gpu,
     _hfq: &HfqFile,

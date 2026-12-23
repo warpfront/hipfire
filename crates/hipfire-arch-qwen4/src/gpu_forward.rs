@@ -500,8 +500,8 @@ fn qwen4_scoped_verify_rows(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4ForwardScratchMode {
     Full,
-    /// Single-device gfx1100 Qwen4-35B AR: full-sized scratch shared only
-    /// between disjoint steps, together with packed trunk decode copies.
+    /// Single-device gfx1100 Qwen4-35B target (AR or native MTP): full-sized
+    /// scratch shared between disjoint steps, plus packed trunk decode copies.
     Q8gPhase,
     FnSymGfx1201,
 }
