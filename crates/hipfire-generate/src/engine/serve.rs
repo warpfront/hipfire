@@ -877,11 +877,21 @@ impl Driver {
                 return Err("engine lanes need a model that declares its eos".into());
             }
             let relative_pos = route == GenerationRoute::LlamaAr;
-            if relative_pos || request_route == GenerationRoute::MiniMaxSpec {
+            if relative_pos
+                || route == GenerationRoute::QwenAr
+                || request_route == GenerationRoute::MiniMaxSpec
+            {
                 if let Some(tok) = m.tokenizer.as_ref() {
                     let im_end = tok.encode("<|im_end|>");
                     if im_end.len() == 1 && !eos.contains(&im_end[0]) {
                         eos.push(im_end[0]);
+                    }
+                    if route == GenerationRoute::QwenAr {
+                        for id in tok.terminator_ids() {
+                            if !eos.contains(&id) {
+                                eos.push(id);
+                            }
+                        }
                     }
                 }
             } else {
@@ -1454,23 +1464,41 @@ pub(super) fn plan_reuse_media(
     gpus: &mut Gpus,
     prompt: &[u32],
     media: Option<&hipfire_runtime::vision::MediaIdentity>,
-    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<usize, LaneTransferError> {
+    plan_reuse_media_with_resume(state, records, gpus, prompt, media, drafter)
+        .map(|(reused, _)| reused)
+}
+
+/// Media-aware prefix reuse on the resident state, plus any divergent-render
+/// checkpoint position `resume_from` that the drafter must rewind to before
+/// suffix prefill.
+pub(super) fn plan_reuse_media_with_resume(
+    state: &mut dyn ArchModel,
+    records: &mut Vec<LaneRecord>,
+    gpus: &mut Gpus,
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<(usize, Option<usize>), LaneTransferError> {
     if let [gpu] = &mut gpus.devices[..] {
         gpu.resume_eager()
             .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
     }
     let plan = |state: &dyn ArchModel, drafter: Option<&dyn Speculator>| match drafter {
-        Some(drafter) => Plan::reuse_media(state, drafter, prompt, media),
-        None => state.session_plan_media(prompt, SessionRoute::Ar, media),
+        Some(drafter) => Plan::reuse_with_resume_media(state, drafter, prompt, media),
+        None => (
+            state.session_plan_media(prompt, SessionRoute::Ar, media),
+            None,
+        ),
     };
-    let resident = plan(&*state, drafter.as_deref());
+    let (resident, resident_resume) = plan(&*state, drafter.as_deref());
     let Some((at, rows)) = continued_record_media(records, prompt, media) else {
-        return Ok(resident);
+        return Ok((resident, resident_resume));
     };
     // A parked lane must not displace a longer resident continuation.
     if resident > rows {
-        return Ok(resident);
+        return Ok((resident, resident_resume));
     }
     let record = records.remove(at);
     if let Some(lanes) = state.engine_lanes() {
@@ -2072,8 +2100,8 @@ impl<'a> Ctx<'a> {
         // A speculative request's drafter goes back to the load, its windows
         // stamped on a finished request's `done`.
         let (done_spec, spec_reset) = match drafting {
-            Some(drafting) => {
-                let done_spec = (SpecDone::of(&drafting), drafting.invalidated);
+            Some(mut drafting) => {
+                let done_spec = (SpecDone::finish(&mut drafting), drafting.invalidated);
                 *self.speculator = Some(drafting.drafter);
                 (Some(done_spec), true)
             }
@@ -2350,7 +2378,16 @@ impl Batch for Ctx<'_> {
         }
         if let Some(spec) = live.spec.as_ref() {
             let drafter = self.speculator.as_deref_mut().expect("checked above");
-            let plan = Plan::new(drafter, reused, &spec.config, live.sampler.temperature)?;
+            let think_close = self.tokenizer.special_token_id("</think>");
+            let plan = Plan::new(
+                drafter,
+                reused,
+                None,
+                &spec.config,
+                live.sampler.temperature,
+                self.gpus.devices.first(),
+                think_close,
+            )?;
             let drafter = self.speculator.take().expect("checked above");
             live.reused = plan.reused;
             live.spec_route = plan.route;
@@ -2663,6 +2700,7 @@ impl Batch for Ctx<'_> {
                         block,
                         stats: None,
                         fields: None,
+                        floor: None,
                     });
                     Next::Top1(seed)
                 }
@@ -2952,6 +2990,7 @@ impl Batch for Ctx<'_> {
             id: &live.key.id,
             prompt: &live.prompt,
             route: live.spec_route,
+            resume_from: None,
             budget: live.budget,
             temperature: live.sampler.temperature,
             prompt_done: &mut live.prompt_done,

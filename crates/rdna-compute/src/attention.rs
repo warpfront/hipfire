@@ -688,6 +688,19 @@ fn q8_decode_attn_gqa_gfx1151_admitted(
         && tile_size == 128
 }
 
+/// Pure route selector for Q8 VMM flash decode: exact singleton parity refuses
+/// a `gfx1151` singleton route without a VMM twin, while non-exact shared lane
+/// epochs admit [`VmmFlashDecodeRoute::Q8Generic`].
+fn vmm_q8_decode_route(
+    exact_singleton: bool,
+    singleton_uses_gfx1151_twinless: bool,
+) -> Result<VmmFlashDecodeRoute, &'static str> {
+    if exact_singleton && singleton_uses_gfx1151_twinless {
+        return Err("singleton q8 decode uses a gfx1151 route without a VMM twin");
+    }
+    Ok(VmmFlashDecodeRoute::Q8Generic)
+}
+
 /// gfx1151 Q8_0 decode attention for the Gemma 4 26B-A4B shapes through a
 /// GQA-shared, 8-wave tile (`attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip`):
 /// head_dim 256 with GQA group 2 (sliding layers) and head_dim 512 with group
@@ -4689,6 +4702,53 @@ impl Gpu {
         model_max_seq: usize,
         max_ctx: usize,
     ) -> HipResult<VmmFlashDecodePlan> {
+        self.vmm_flash_decode_plan_inner(
+            format,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            model_max_seq,
+            max_ctx,
+            true,
+        )
+    }
+
+    /// Non-exact twin of [`Self::vmm_flash_decode_plan`] for shared multi-lane
+    /// epochs (`serve.batch_exact = off`). Admits [`VmmFlashDecodeRoute::Q8Generic`]
+    /// on Q8 VMM KV even when singleton decode uses a `gfx1151` GQA or DPP route
+    /// without a bitwise-exact VMM twin, because non-exact lane epochs do not
+    /// require singleton-identical floating-point summation order.
+    pub fn vmm_flash_decode_plan_nonexact(
+        &self,
+        format: VmmKvFormat,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        model_max_seq: usize,
+        max_ctx: usize,
+    ) -> HipResult<VmmFlashDecodePlan> {
+        self.vmm_flash_decode_plan_inner(
+            format,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            model_max_seq,
+            max_ctx,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vmm_flash_decode_plan_inner(
+        &self,
+        format: VmmKvFormat,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        model_max_seq: usize,
+        max_ctx: usize,
+        exact_singleton: bool,
+    ) -> HipResult<VmmFlashDecodePlan> {
         let refuse = |why: &str| {
             Err(hip_bridge::HipError::new(
                 0,
@@ -4715,14 +4775,14 @@ impl Gpu {
                     && hipfire_config::developer_var("HIPFIRE_GFX1151_ATTENTION_TILE_DPP")
                         .as_deref()
                         == Ok("1");
-                if gfx1151_dpp
+                let twinless = gfx1151_dpp
                     || q8_decode_attn_gqa_gfx1151_admitted(
                         self, n_heads, n_kv_heads, head_dim, tile_size, 0,
-                    )
-                {
-                    return refuse("singleton q8 decode uses a gfx1151 route without a VMM twin");
+                    );
+                match vmm_q8_decode_route(exact_singleton, twinless) {
+                    Ok(route) => route,
+                    Err(why) => return refuse(why),
                 }
-                VmmFlashDecodeRoute::Q8Generic
             }
         };
         let max_tiles = max_ctx.div_ceil(tile_size);
@@ -24517,5 +24577,25 @@ mod recorded_kv_writer_tests {
                 "{name} lost its recorded launch"
             );
         }
+    }
+
+    #[test]
+    fn vmm_q8_decode_route_distinguishes_exact_and_nonexact() {
+        assert_eq!(
+            super::vmm_q8_decode_route(true, true),
+            Err("singleton q8 decode uses a gfx1151 route without a VMM twin")
+        );
+        assert_eq!(
+            super::vmm_q8_decode_route(false, true),
+            Ok(super::VmmFlashDecodeRoute::Q8Generic)
+        );
+        assert_eq!(
+            super::vmm_q8_decode_route(true, false),
+            Ok(super::VmmFlashDecodeRoute::Q8Generic)
+        );
+        assert_eq!(
+            super::vmm_q8_decode_route(false, false),
+            Ok(super::VmmFlashDecodeRoute::Q8Generic)
+        );
     }
 }

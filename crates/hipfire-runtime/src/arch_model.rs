@@ -251,6 +251,25 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
+    /// Plan speculative prefix reuse `(reused_prefix, resume_checkpoint)`
+    /// against this model's resident state and `drafter`'s checkpoints
+    /// (for hybrid recurrent families such as Qwen3.5). `None`: use the
+    /// default `session_plan` / `spec_session_reuse` path.
+    fn spec_reuse_plan(
+        &self,
+        _prompt: &[u32],
+        _drafter: &dyn crate::spec::Speculator,
+    ) -> Option<(usize, Option<usize>)> {
+        None
+    }
+
+    /// Whether a speculative client abort past the prompt keeps the fed
+    /// rows live in the resident session (so a retry can hit prompt-end or
+    /// checkpoint reuse). Defaults to [`Self::spec_session_reuse`].
+    fn keeps_spec_abort_session(&self) -> bool {
+        self.spec_session_reuse()
+    }
+
     /// Stage `n` engine lanes on `gpu` (`serve.vmm_batch` on the engine loop);
     /// `sampled` admits sampled requests and `drafter` attaches the load's
     /// speculator when `serve.batch_spec` is on. `None` when this family does

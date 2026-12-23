@@ -13,18 +13,22 @@
 //! arch-INvariant adaptation (prefill→`PrefillOutcome`, window→`SpecStep`) lives
 //! in `MtpSpeculator<A>`; here we only implement the four fused operations.
 
+use crate::carrier::Qwen35Bundle;
 use crate::mtp_head::{MtpKvMode, Qwen35MtpHead};
 use crate::mtp_spec::{
-    prefill_trunk_and_mtp_cache, prefill_trunk_and_mtp_cache_with_boundary_deferred,
-    sample_from_logits, spec_step_mtp_compressed_serial_with_k,
-    spec_step_mtp_compressed_serial_with_takeover_candidates, MtpPromptRoute, MtpSamplingConfig,
-    MtpSpecResult, MtpSpecState, PendingMtpFill, PENALTY_REPEAT_CAP,
+    prefill_trunk_and_mtp_cache_parts, prefill_trunk_and_mtp_cache_parts_impl, sample_from_logits,
+    spec_step_mtp_compressed_serial_inner,
+    spec_step_mtp_compressed_serial_with_takeover_candidates_inner, MtpPrefillTarget,
+    MtpPromptRoute, MtpSamplingConfig, MtpSpecResult, MtpSpecState, PendingMtpFill,
+    PENALTY_REPEAT_CAP,
 };
+use crate::qwen35::{DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights};
 use crate::speculative::{
     checkpoint_fits_admitted_context, take_dn_boundary_checkpoint, take_turn_checkpoint,
     DeltaNetSnapshot, ModelSlot, TurnCheckpoint,
 };
 use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
+use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::ngram_mod::{MtpNgramContext, NgramModConfig};
 use hipfire_runtime::spec::{
     terminal_prefix_replay, MtpDrafter, MtpRequestStats, MtpSpeculator, MtpWindow, PrefillOutcome,
@@ -32,6 +36,16 @@ use hipfire_runtime::spec::{
 };
 use hipfire_runtime::spec_sampling::PenaltyHistory;
 use rdna_compute::Gpu;
+
+/// Borrowed trunk target for `Qwen35MtpDrafter` (legacy `ModelSlot` or
+/// engine-loop `Qwen35Bundle`).
+struct MtpTargetSlot<'a> {
+    weights: &'a Qwen35Weights,
+    config: &'a Qwen35Config,
+    kv_cache: &'a mut KvCache,
+    dn_state: &'a mut DeltaNetState,
+    scratch: &'a mut Qwen35Scratch,
+}
 
 /// `HIPFIRE_NGRAM_MOD_{N_MATCH,N_MIN,N_MAX}` with production defaults.
 /// `None` when the triple is invalid (max>64, zero match/max, or min>max).
@@ -300,12 +314,33 @@ impl Qwen35MtpDrafter {
         Ok((head, tp, runtime.as_mut().expect("built above")))
     }
 
-    /// Downcast the generic target to a qwen35 `ModelSlot` (same as DflashSpeculator).
-    fn slot(target: &mut dyn SpecTarget) -> Result<&mut ModelSlot, String> {
-        target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or_else(|| "Qwen35MtpDrafter: target is not a Qwen3.5 ModelSlot".to_string())
+    /// Downcast the generic target to a qwen35 `ModelSlot` or `Qwen35Bundle`.
+    fn slot(target: &mut dyn SpecTarget) -> Result<MtpTargetSlot<'_>, String> {
+        let any = target.as_any_mut();
+        if any.is::<ModelSlot>() {
+            let slot = any.downcast_mut::<ModelSlot>().expect("checked");
+            return Ok(MtpTargetSlot {
+                weights: &slot.weights,
+                config: &slot.config,
+                kv_cache: &mut slot.kv_cache,
+                dn_state: &mut slot.dn_state,
+                scratch: &mut slot.scratch,
+            });
+        }
+        if any.is::<Qwen35Bundle>() {
+            let bundle = any.downcast_mut::<Qwen35Bundle>().expect("checked");
+            return Ok(MtpTargetSlot {
+                weights: &bundle.weights,
+                config: &bundle.config,
+                kv_cache: &mut bundle.kv_cache,
+                dn_state: &mut bundle.dn_state,
+                scratch: &mut bundle.scratch,
+            });
+        }
+        Err(
+            "Qwen35MtpDrafter: target is neither a Qwen3.5 ModelSlot nor a Qwen35Bundle"
+                .to_string(),
+        )
     }
 
     /// Qwen3.x AR penalty window for `cfg`: the GPU sampler's history is the
@@ -371,7 +406,7 @@ impl Qwen35MtpDrafter {
     /// process explicitly enables the modifier. This preserves normal MTP's
     /// smaller allocation while allowing a later eligible request to arm
     /// n-gram-mod without reallocating/destroying warm prefix state.
-    fn ensure_state(&mut self, gpu: &mut Gpu, slot: &ModelSlot) -> Result<(), String> {
+    fn ensure_state(&mut self, gpu: &mut Gpu, slot: &MtpTargetSlot<'_>) -> Result<(), String> {
         // AR's penalty window is bounded by this slot's `repeat_buf`; refresh
         // it and re-bind the penalty only if the capacity changed.
         let slot_cap = slot.scratch.repeat_buf.buf.size() / 4;
@@ -383,9 +418,10 @@ impl Qwen35MtpDrafter {
         }
         if self.state.is_none() {
             let verify_capacity = mtp_verify_capacity(self.max_n);
-            let mut st = MtpSpecState::new_for_slot_with_kv_mode_and_verify_capacity(
+            let mut st = MtpSpecState::new_for_parts_with_kv_mode_and_verify_capacity(
                 gpu,
-                slot,
+                slot.config,
+                slot.dn_state,
                 &self.head,
                 self.max_n,
                 verify_capacity,
@@ -612,7 +648,7 @@ impl Qwen35MtpDrafter {
     fn capture_prompt_end(
         payload: &mut Option<PromptEndPayload>,
         gpu: &mut Gpu,
-        slot: &ModelSlot,
+        slot: &MtpTargetSlot<'_>,
         state: &MtpSpecState,
         prompt_tokens: &[u32],
         logits: &[f32],
@@ -626,10 +662,10 @@ impl Qwen35MtpDrafter {
         }
         let started = std::time::Instant::now();
         if payload.is_none() {
-            if !checkpoint_fits_admitted_context(gpu, &slot.kv_cache, &slot.dn_state) {
+            if !checkpoint_fits_admitted_context(gpu, slot.kv_cache, slot.dn_state) {
                 return;
             }
-            match DeltaNetSnapshot::new_for(gpu, &slot.dn_state) {
+            match DeltaNetSnapshot::new_for(gpu, slot.dn_state) {
                 Ok(snapshot) => {
                     *payload = Some(PromptEndPayload {
                         snapshot,
@@ -654,7 +690,7 @@ impl Qwen35MtpDrafter {
                 return;
             }
         };
-        if let Err(e) = payload.snapshot.save_from(&slot.dn_state, gpu) {
+        if let Err(e) = payload.snapshot.save_from(slot.dn_state, gpu) {
             eprintln!("qwen35 MTP prompt-end capture skipped: snapshot save failed: {e}");
             return;
         }
@@ -705,7 +741,7 @@ impl Qwen35MtpDrafter {
             );
         }
         let slot = Self::slot(target)?;
-        self.ensure_state(gpu, slot)?;
+        self.ensure_state(gpu, &slot)?;
         let state = self.state.as_mut().expect("ensure_state set it");
         let payload = self
             .prompt_end
@@ -739,7 +775,7 @@ impl Qwen35MtpDrafter {
         let started = std::time::Instant::now();
         payload
             .snapshot
-            .restore_to(&mut slot.dn_state, gpu)
+            .restore_to(slot.dn_state, gpu)
             .map_err(|e| format!("qwen35 MTP prompt-end DeltaNet restore: {e}"))?;
         gpu.hip
             .memcpy_htod(&slot.scratch.logits.buf, logits_bytes)
@@ -813,7 +849,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
             return Ok(PrefillOutcome::Ready { first_token });
         }
         let slot = Self::slot(target)?;
-        self.ensure_state(gpu, slot)?;
+        self.ensure_state(gpu, &slot)?;
         let state = self.state.as_mut().expect("ensure_state set it");
         if !cache_hit {
             // Clear the head KV so its absolute positions start clean too.
@@ -841,9 +877,16 @@ impl MtpDrafter for Qwen35MtpDrafter {
         };
         let end_pos = start_pos + fill_tokens.len();
         let ring_had_end = checkpoints.iter().any(|(position, _)| *position == end_pos);
-        let prefill = prefill_trunk_and_mtp_cache_with_boundary_deferred(
+        let mut parts = MtpPrefillTarget {
+            weights: slot.weights,
+            config: slot.config,
+            kv_cache: slot.kv_cache,
+            dn_state: slot.dn_state,
+            scratch: slot.scratch,
+        };
+        let prefill = prefill_trunk_and_mtp_cache_parts_impl(
             gpu,
-            slot,
+            &mut parts,
             &self.head,
             state,
             fill_tokens,
@@ -913,7 +956,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
             Self::capture_prompt_end(
                 &mut self.prompt_end,
                 gpu,
-                &*slot,
+                &slot,
                 &*state,
                 prompt_tokens,
                 &logits,
@@ -996,9 +1039,13 @@ impl MtpDrafter for Qwen35MtpDrafter {
             let r = if used_ngram {
                 // The takeover fills the head KV for every row it commits, so
                 // native MTP stays live for the next pool miss.
-                spec_step_mtp_compressed_serial_with_takeover_candidates(
+                spec_step_mtp_compressed_serial_with_takeover_candidates_inner(
                     gpu,
-                    slot,
+                    slot.weights,
+                    slot.config,
+                    slot.kv_cache,
+                    slot.dn_state,
+                    slot.scratch,
                     &self.head,
                     state,
                     position,
@@ -1007,8 +1054,20 @@ impl MtpDrafter for Qwen35MtpDrafter {
                     &self.ngram_candidates,
                 )
             } else {
-                spec_step_mtp_compressed_serial_with_k(
-                    gpu, slot, &self.head, state, position, seed, eos, native_k,
+                spec_step_mtp_compressed_serial_inner(
+                    gpu,
+                    slot.weights,
+                    slot.config,
+                    slot.kv_cache,
+                    slot.dn_state,
+                    slot.scratch,
+                    &self.head,
+                    state,
+                    position,
+                    seed,
+                    eos,
+                    native_k,
+                    false,
                 )
             }
             .map_err(|e| e.to_string())?;
@@ -1096,11 +1155,28 @@ impl MtpDrafter for Qwen35MtpDrafter {
             return Ok(true);
         }
         let slot = Self::slot(target)?;
-        self.ensure_state(gpu, slot)?;
+        self.ensure_state(gpu, &slot)?;
         let state = self.state.as_mut().expect("ensure_state set it");
         let route = self.prompt_route;
-        prefill_trunk_and_mtp_cache(gpu, slot, &self.head, state, tokens, start_pos, route)
-            .map_err(|e| format!("qwen35 MTP forced advance: {e}"))?;
+        let mut parts = MtpPrefillTarget {
+            weights: slot.weights,
+            config: slot.config,
+            kv_cache: slot.kv_cache,
+            dn_state: slot.dn_state,
+            scratch: slot.scratch,
+        };
+        prefill_trunk_and_mtp_cache_parts(
+            gpu,
+            &mut parts,
+            &self.head,
+            state,
+            tokens,
+            start_pos,
+            route,
+            None,
+            |_, _, _, _, _| Ok(()),
+        )
+        .map_err(|e| format!("qwen35 MTP forced advance: {e}"))?;
         Ok(true)
     }
 
@@ -1147,7 +1223,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
         };
         state
             .trunk_snap
-            .restore_to(&mut slot.dn_state, gpu)
+            .restore_to(slot.dn_state, gpu)
             .map_err(|e| format!("qwen35 MTP terminal repair restore: {e}"))?;
 
         let replay = terminal_prefix_replay(window_seed, consumed);
@@ -1155,8 +1231,25 @@ impl MtpDrafter for Qwen35MtpDrafter {
             return Ok(true);
         }
         let route = self.prompt_route;
-        prefill_trunk_and_mtp_cache(gpu, slot, &self.head, state, &replay, window_start, route)
-            .map_err(|e| format!("qwen35 MTP terminal repair replay: {e}"))?;
+        let mut parts = MtpPrefillTarget {
+            weights: slot.weights,
+            config: slot.config,
+            kv_cache: slot.kv_cache,
+            dn_state: slot.dn_state,
+            scratch: slot.scratch,
+        };
+        prefill_trunk_and_mtp_cache_parts(
+            gpu,
+            &mut parts,
+            &self.head,
+            state,
+            &replay,
+            window_start,
+            route,
+            None,
+            |_, _, _, _, _| Ok(()),
+        )
+        .map_err(|e| format!("qwen35 MTP terminal repair replay: {e}"))?;
         Ok(true)
     }
 
@@ -1260,7 +1353,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
         let slot = Self::slot(target)?;
         self.checkpoints[index]
             .1
-            .restore_to(&mut slot.dn_state, gpu)
+            .restore_to(slot.dn_state, gpu)
             .map_err(|e| format!("qwen35 MTP checkpoint restore at {position}: {e}"))?;
         for (_, snapshot) in self.checkpoints.drain(index + 1..) {
             snapshot.free_gpu(gpu);

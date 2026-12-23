@@ -55,21 +55,13 @@ pub mod dflash;
 mod exact;
 pub mod spec;
 
-/// Load-time admission for the VMM executor on this resident model: the
-/// exact predicates `forward_step` enforces (Q8_0 embedding table, an
-/// admitted lm_head dtype, every layer batchable by the shared slots body,
-/// a `_vmm` KV route and a VMM flash decode plan). Stage the store only when
-/// this is `Ok`; otherwise the request path stays on the singleton route.
-pub fn vmm_executor_supports(
+/// Weight, embedding, lm_head and per-layer batchability check shared by
+/// [`vmm_executor_supports`] and the engine's non-exact shared lane path.
+pub(crate) fn vmm_executor_supports_weights(
     gpu: &Gpu,
     weights: &Qwen35Weights,
     config: &Qwen35Config,
-    kv: &KvCache,
-    route: VmmRoute,
 ) -> Result<(), String> {
-    if route == VmmRoute::Exact {
-        exact::supports(gpu, weights, config)?;
-    }
     slots_embed_format_admitted(weights.embd_format).map_err(|e| format!("VMM executor: {e}"))?;
     if !lm_head_slots_admissible(weights.output.gpu_dtype) {
         return Err(format!(
@@ -98,6 +90,25 @@ pub fn vmm_executor_supports(
         };
         r.map_err(|e| format!("VMM executor: layer {i}: {e}"))?;
     }
+    Ok(())
+}
+
+/// Load-time admission for the VMM executor on this resident model: the
+/// exact predicates `forward_step` enforces (Q8_0 embedding table, an
+/// admitted lm_head dtype, every layer batchable by the shared slots body,
+/// a `_vmm` KV route and a VMM flash decode plan). Stage the store only when
+/// this is `Ok`; otherwise the request path stays on the singleton route.
+pub fn vmm_executor_supports(
+    gpu: &Gpu,
+    weights: &Qwen35Weights,
+    config: &Qwen35Config,
+    kv: &KvCache,
+    route: VmmRoute,
+) -> Result<(), String> {
+    if route == VmmRoute::Exact {
+        exact::supports(gpu, weights, config)?;
+    }
+    vmm_executor_supports_weights(gpu, weights, config)?;
     let format = vmm_format_of(kv)?;
     gpu.vmm_flash_decode_plan(
         format,
@@ -389,12 +400,12 @@ pub(super) fn vmm_kv_write_attend_out(
 
 /// Map a resolved KV owner to its validated `_vmm` format, or refuse
 /// (legacy arena, rotated/bf16 modes and compacted owners have none).
-fn vmm_format_of(kv: &KvCache) -> Result<VmmKvFormat, String> {
+pub(crate) fn vmm_format_of(kv: &KvCache) -> Result<VmmKvFormat, String> {
     kv.vmm_kv_format()
         .map_err(|e| format!("VMM executor: request KV has no _vmm route: {e}"))
 }
 
-fn mode_of(format: VmmKvFormat) -> KvMode {
+pub(crate) fn mode_of(format: VmmKvFormat) -> KvMode {
     match format {
         VmmKvFormat::Fp8E4M3 => KvMode::Fp8,
         VmmKvFormat::Q8 => KvMode::Q8,

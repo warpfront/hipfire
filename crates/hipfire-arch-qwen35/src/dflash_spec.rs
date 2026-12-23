@@ -908,7 +908,7 @@ impl PromptEndStore {
     fn capture(
         &mut self,
         gpu: &mut Gpu,
-        slot: &ModelSlot,
+        slot: &DflashTargetParts<'_>,
         df: &DflashState,
         prompt: &[u32],
         first_logits: &[f32],
@@ -928,7 +928,7 @@ impl PromptEndStore {
     fn try_capture(
         &mut self,
         gpu: &mut Gpu,
-        slot: &ModelSlot,
+        slot: &DflashTargetParts<'_>,
         df: &DflashState,
         prompt: &[u32],
         first_logits: &[f32],
@@ -1048,7 +1048,7 @@ impl PromptEndStore {
     fn restore(
         &mut self,
         gpu: &mut Gpu,
-        slot: &mut ModelSlot,
+        slot: &mut DflashTargetParts<'_>,
         df: &mut DflashState,
         prompt: &[u32],
     ) -> Result<Vec<f32>, String> {
@@ -2815,14 +2815,11 @@ impl Speculator for DflashSpeculator {
             lk.end_request();
         }
         self.last_window = None;
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
 
         // Rebuild the lane state when a VMM promotion moved it out (the
         // conversation caches were cleared with it, so this is a cold prefill).
-        self.ensure_live(gpu, &slot.config, &slot.dn_state)?;
+        self.ensure_live(gpu, slot.config, slot.dn_state)?;
         let df = self
             .df
             .as_mut()
@@ -2836,7 +2833,7 @@ impl Speculator for DflashSpeculator {
             // ended in (the first token below is drawn from the restored
             // logits through the same `dflash_first_token` call a fresh
             // prefill makes).
-            let logits = self.prompt_end.restore(gpu, slot, df, prompt_tokens)?;
+            let logits = self.prompt_end.restore(gpu, &mut slot, df, prompt_tokens)?;
             // The request's one-shot turn boundary is consumed as a fresh seed
             // consumes it. Checkpoints above the prompt end belong to the
             // superseded answer, and a pin on one of them goes with it.
@@ -2884,9 +2881,9 @@ impl Speculator for DflashSpeculator {
             };
             let ckpt_sink = Some(&mut self.checkpoints);
             let aborted = if cache_hit {
-                seed_target_hidden_suffix_abortable(
+                crate::speculative::seed_target_hidden_suffix_abortable_parts(
                     gpu,
-                    slot,
+                    &mut slot,
                     &mut df.hidden_rb,
                     prefill_tokens,
                     prefill_start,
@@ -2898,9 +2895,9 @@ impl Speculator for DflashSpeculator {
                     &mut turn,
                 )
             } else {
-                seed_target_hidden_from_prompt_abortable(
+                crate::speculative::seed_target_hidden_from_prompt_abortable_parts(
                     gpu,
-                    slot,
+                    &mut slot,
                     &mut df.hidden_rb,
                     capture_host.then_some(&mut host_hidden),
                     prefill_tokens,
@@ -2948,7 +2945,7 @@ impl Speculator for DflashSpeculator {
             // added): a later exact retry of this prompt restores it.
             if !cache_hit && prefill_tokens == prompt_tokens {
                 self.prompt_end
-                    .capture(gpu, slot, df, prompt_tokens, &first_logits);
+                    .capture(gpu, &slot, df, prompt_tokens, &first_logits);
             }
             first_logits
         };
@@ -3004,17 +3001,14 @@ impl Speculator for DflashSpeculator {
             return Ok(true);
         }
         self.prompt_end.note_write(start_pos);
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
         let df = self
             .df
             .as_mut()
             .ok_or_else(|| SINGLETON_VACANT.to_string())?;
-        let aborted = seed_target_hidden_suffix_abortable(
+        let aborted = crate::speculative::seed_target_hidden_suffix_abortable_parts(
             gpu,
-            slot,
+            &mut slot,
             &mut df.hidden_rb,
             tokens,
             start_pos,
@@ -3041,7 +3035,7 @@ impl Speculator for DflashSpeculator {
             df.draft_scratch.ctx_modulus(),
         )
         .map_err(|e| e.to_string())?;
-        let co = slot.kv_cache_mut().map(|kv| kv.compact_offset).unwrap_or(0) as i32;
+        let co = slot.kv_cache.compact_offset as i32;
         df.draft_scratch
             .thlog
             .append_committed(start_pos, tokens.len(), co);
@@ -3092,10 +3086,7 @@ impl Speculator for DflashSpeculator {
         _emitted: &[u32],
     ) -> Result<u32, String> {
         self.prompt_end.note_write(position);
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
+        let slot = DflashTargetParts::from_spec_target(target)?;
         let df = self
             .df
             .as_mut()
@@ -3108,13 +3099,13 @@ impl Speculator for DflashSpeculator {
         self.last_window = None;
         qwen35::forward_scratch(
             gpu,
-            &slot.weights,
-            &slot.config,
+            slot.weights,
+            slot.config,
             seed,
             position,
-            &mut slot.kv_cache,
-            &mut slot.dn_state,
-            &slot.scratch,
+            slot.kv_cache,
+            slot.dn_state,
+            slot.scratch,
         )
         .map_err(|e| e.to_string())?;
         staging
@@ -3176,10 +3167,7 @@ impl Speculator for DflashSpeculator {
         enter_non_ar_target_work(&mut gpu.replay);
         self.prompt_end.note_write(position);
         let t0 = cycle_trace::enabled().then(std::time::Instant::now);
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
         let df = self
             .df
             .as_mut()
@@ -3313,9 +3301,9 @@ impl Speculator for DflashSpeculator {
                 _ => None,
             };
             let call_t0 = ran.is_some().then(std::time::Instant::now);
-            let res = spec_step_dflash_with_railgun(
+            let res = crate::speculative::spec_step_dflash_with_railgun_parts(
                 gpu,
-                slot,
+                &mut slot,
                 &df.draft_weights,
                 &df.draft_config,
                 &mut df.draft_scratch,
@@ -3544,11 +3532,7 @@ impl Speculator for DflashSpeculator {
             ));
         }
 
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
-        let mut parts = DflashTargetParts::from_slot(slot);
+        let mut parts = DflashTargetParts::from_spec_target(target)?;
         let policy = DflashCheckpointPolicy {
             resume_enabled: true,
             interval: self.ck_interval,
@@ -3638,14 +3622,11 @@ impl Speculator for DflashSpeculator {
         // `position` and drop the now-stale tail of the ring (mirrors the old
         // divergent-render resume at generate_dflash 4021-4036). Caller rewinds
         // seq_pos / conversation_tokens to match.
-        let slot = target
-            .as_any_mut()
-            .downcast_mut::<ModelSlot>()
-            .ok_or("DflashSpeculator: target is not a Qwen3.5 ModelSlot")?;
+        let slot = DflashTargetParts::from_spec_target(target)?;
         if let Some(idx) = self.checkpoints.iter().rposition(|(p, _)| *p == position) {
             self.checkpoints[idx]
                 .1
-                .restore_to(&mut slot.dn_state, gpu)
+                .restore_to(slot.dn_state, gpu)
                 .map_err(|e| format!("DeltaNetSnapshot::restore_to: {e}"))?;
             for (_, snap) in self.checkpoints.drain(idx + 1..) {
                 snap.free_gpu(gpu);

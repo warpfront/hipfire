@@ -839,6 +839,15 @@ pub fn ckpt_interval() -> usize {
         .unwrap_or(2048)
         .max(256)
 }
+
+fn qwen35_grammar_enabled(model_path: &str) -> bool {
+    hipfire_runtime::prompt_frame::qwen35_grammar_on(
+        hipfire_config::developer_var("HIPFIRE_QWEN35_GRAMMAR")
+            .ok()
+            .as_deref(),
+        model_path,
+    )
+}
 pub fn ckpt_max() -> usize {
     hipfire_config::developer_var("HIPFIRE_CACHE_CKPT_MAX")
         .ok()
@@ -4099,6 +4108,144 @@ pub fn generate(
         }
     }
 
+    // G12: single-device Qwen3.5 text AR (arch 5 and arch 6) runs on the
+    // engine loop when enabled; a decline (nothing emitted) keeps the legacy
+    // AR path below.
+    if m.qwen35().is_some()
+        && m.pp <= 1
+        && m.ep.is_none()
+        && crate::engine::runs_on_engine(GenerationRoute::QwenAr)
+    {
+        let tool_grammar_active = tools.is_some_and(|t| {
+            t.iter().any(|entry| {
+                let func = entry.get("function").unwrap_or(entry);
+                func.get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            })
+        }) && qwen35_grammar_enabled(&m.model_path);
+        let no_admit_reason = if logprobs_top_k.is_some() {
+            Some("logprobs requested")
+        } else if budget_alert_at_tok != 0 {
+            Some("budget_alert is active")
+        } else if tool_grammar_active {
+            Some("tool grammar is active")
+        } else {
+            None
+        };
+        if let Some(reason) = no_admit_reason {
+            crate::engine::fell_back(id, crate::engine::Fallback::NoAdmission, reason);
+        } else {
+            let rendered = crate::qwen::render_qwen4_prompt(
+                m,
+                crate::qwen::Qwen4PromptRoute::Ar,
+                system_prompt,
+                prompt,
+                assistant_prefix,
+                tools,
+                messages_history,
+                enable_thinking,
+                reasoning_effort,
+            );
+            match rendered {
+                Err((message, class)) => {
+                    crate::dense::emit_active_attempt_error(
+                        stdout,
+                        Some(id),
+                        &message,
+                        class,
+                        false,
+                        false,
+                    );
+                    let _ = stdout.flush();
+                    return;
+                }
+                Ok((prompt_tokens, started_in_think)) => {
+                    let turn_boundary = m.tokenizer.as_ref().and_then(|tok| {
+                        hipfire_runtime::prompt_frame::user_turn_resume_boundary(
+                            tok,
+                            messages_history,
+                            &prompt_tokens,
+                        )
+                    });
+                    let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+                    if let Some(tok) = m.tokenizer.as_ref() {
+                        let im_end = tok.encode("<|im_end|>");
+                        if im_end.len() == 1 && !eos.contains(&im_end[0]) {
+                            eos.push(im_end[0]);
+                        }
+                        for id in tok.terminator_ids() {
+                            if !eos.contains(&id) {
+                                eos.push(id);
+                            }
+                        }
+                    }
+                    let kv_adaptive = m.kv_adaptive.take();
+                    if let Some(bundle) = m.qwen35_mut() {
+                        bundle.engine.ckpt_interval = ckpt_interval();
+                        bundle.engine.ckpt_max = ckpt_max();
+                        bundle.set_engine_turn_boundary(turn_boundary);
+                        bundle.engine.kv_adaptive = kv_adaptive;
+                    }
+                    let protocol = crate::engine::chatml::ChatMl {
+                        started_in_think,
+                        tools: tools.is_some(),
+                        stop,
+                        min_tokens,
+                        max_think_tokens,
+                        eos: &eos,
+                    };
+                    let request = crate::engine::run::Request {
+                        sampler: hipfire_runtime::sampler::SamplerConfig {
+                            temperature: temp,
+                            top_p,
+                            repeat_penalty,
+                            repeat_window,
+                            presence_penalty,
+                            frequency_penalty,
+                            blocked_tokens: Vec::new(),
+                            top_k,
+                            min_p,
+                        },
+                        max_tokens,
+                        seed: request_seed,
+                        opened: false,
+                        context_fit: false,
+                        spec: None,
+                        generated_only_penalties: false,
+                    };
+                    let outcome = crate::engine::run::run(
+                        m,
+                        gpu,
+                        stdout,
+                        id,
+                        GenerationRoute::QwenAr,
+                        &prompt_tokens,
+                        &protocol,
+                        request,
+                    );
+                    let restored_adaptive =
+                        m.qwen35_mut().and_then(|b| b.engine.kv_adaptive.take());
+                    m.kv_adaptive = restored_adaptive;
+                    match outcome {
+                        crate::engine::run::Outcome::Served => return,
+                        crate::engine::run::Outcome::Declined(reason) => {
+                            crate::engine::fell_back(
+                                id,
+                                crate::engine::Fallback::EngineToLegacy,
+                                &reason,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Legacy writes the resident KV/DN without updating the engine's token record.
+        if let Some(state) = m.state.as_deref_mut() {
+            state.session_commit_live(&[]);
+        }
+    }
+
     // Auto-reset on multi-turn rollover: physical grows up to max_seq; reset
     // when we'd overrun.
     // Borrow `tokenizer` per-use (never held across whole-`m` calls): the
@@ -5344,12 +5491,7 @@ pub fn generate(
         // structurally-similar DSML grammar.
         //
         // Disable with `HIPFIRE_QWEN35_GRAMMAR=0` for A/B comparison.
-        let grammar_enabled = hipfire_runtime::prompt_frame::qwen35_grammar_on(
-            hipfire_config::developer_var("HIPFIRE_QWEN35_GRAMMAR")
-                .ok()
-                .as_deref(),
-            &m.model_path,
-        );
+        let grammar_enabled = qwen35_grammar_enabled(&m.model_path);
         let tool_schemas_qwen: Vec<saddle_core::grammar::json::ToolSchema> = if grammar_enabled {
             tools
                 .map(|arr| {
