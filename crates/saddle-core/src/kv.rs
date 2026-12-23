@@ -4768,6 +4768,19 @@ mod vmm_layout_tests {
         // An admitted context moves the endpoint.
         assert_eq!(grow(Some(7000), gran, 7000), Ok(6 * MIB));
         assert_eq!(grow(Some(7000), 0, 7001), refused(7001, 6023));
+        // A finer granule changes the round-up of the rest of the reserve.
+        assert_eq!(
+            vmm_tensor_growth_bytes(reserve, stride, MIB, cap, None, 0, 8192),
+            Ok(7 * MIB)
+        );
+        // The chunk plan horizon keeps a mapping already past the admitted
+        // context, so it is not refused as larger than the reserve.
+        assert_eq!(grow(Some(1000), 4 * MIB, 1000), Ok(0));
+        // Rounding the reserve up to the granule can overflow.
+        assert_eq!(
+            vmm_tensor_growth_bytes(usize::MAX, 2, gran, usize::MAX, None, 0, usize::MAX / 2 + 1),
+            Err(KvChunkPlanError::Overflow)
+        );
         // A granule boundary between encoding_cap * stride and the reserve:
         // encoding_cap itself stays on the chunk plan.
         let edge = 2 * MIB + 100;
