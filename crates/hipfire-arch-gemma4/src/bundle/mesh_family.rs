@@ -289,8 +289,7 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
-        (self.is_gfx1151 && self.prefill_rows >= CAP_GRID * 2)
-            .then_some((CAP_GRID, self.prefill_rows))
+        Some((CAP_GRID, self.prefill_rows))
     }
 }
 

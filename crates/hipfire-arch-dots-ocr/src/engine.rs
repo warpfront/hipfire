@@ -17,7 +17,8 @@ use crate::spec_impl::DotsOcrBundle;
 use hipfire_arch_qwen2::engine::{device, qwen2_step_graph};
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
 use hipfire_runtime::mesh_family::{
-    DecodeOut, EpochInput, LanePick, LaneTransferError, MeshFamily, MeshLanes,
+    adaptive_prompt_limit, DecodeOut, EpochInput, LanePick, LaneTransferError, MeshFamily,
+    MeshLanes,
 };
 use hipfire_runtime::multi_gpu::executor::{MeshRoute, MeshStepBindings, Result};
 use hipfire_runtime::multi_gpu::Gpus;
@@ -218,9 +219,12 @@ impl MeshFamily for DotsOcrBundle {
         &mut self,
         _gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
+        limit: usize,
     ) -> Result<usize> {
-        Ok(self.engine.next_prompt_rows(&self.state, prompt))
+        Ok(self
+            .engine
+            .next_prompt_rows(&self.state, prompt)
+            .min(adaptive_prompt_limit(limit)))
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {

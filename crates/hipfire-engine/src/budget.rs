@@ -95,10 +95,10 @@ impl PromptBudget {
         elapsed_ms: f64,
         grid_step: usize,
     ) {
-        if rows < 16 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+        let step = grid_step.max(1);
+        if rows < step || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
             return;
         }
-        let step = grid_step.max(1);
         let slot = active_lanes.min(MAX_TRACKED_LANES - 1);
         let t0_prior = self.t0_estimate(mixed, slot);
 
@@ -128,13 +128,8 @@ impl PromptBudget {
             }
         }
 
-        // Single-point slope update on full grid-aligned chunks.
-        if rows >= step {
-            let c_obs = ((elapsed_ms - t0_prior) / rows as f64).max(MIN_SLOPE_MS_PER_ROW);
-            if c_obs.is_finite() {
-                ewma_update(&mut self.c_ms_per_row, c_obs);
-            }
-        }
+        let c_obs = ((elapsed_ms - t0_prior) / rows as f64).max(MIN_SLOPE_MS_PER_ROW);
+        ewma_update(&mut self.c_ms_per_row, c_obs);
         self.last_sample = Some((mixed, slot, rows, elapsed_ms));
     }
 
@@ -160,10 +155,13 @@ impl PromptBudget {
         }
 
         let Some(c) = self.c_ms_per_row else {
-            // Cold start before any prefill chunk ran on this loaded model:
-            // probe at a safe middle grid step (192 rows) to calibrate `c`,
-            // strictly clamped to `ceiling <= op_cap`.
-            let probe = snap_grid_floor(COLD_PROBE_ROWS.min(ceiling) as f64, step).min(ceiling);
+            // Generic routes use their full operator limit until calibrated;
+            // Gemma keeps its conservative 192-row probe on the 64-row grid.
+            let probe = if step == 1 {
+                ceiling
+            } else {
+                snap_grid_floor(COLD_PROBE_ROWS.min(ceiling) as f64, step).min(ceiling)
+            };
             self.last_decision = Some((q.active_lanes, q.queued_prompts, q.mixed, probe));
             return probe.max(1);
         };
@@ -195,9 +193,11 @@ impl PromptBudget {
                 && prev_p <= max_chunk
             {
                 let pred_prev = fixed_ms + c * prev_p as f64;
-                let pred_new = fixed_ms + c * chosen as f64;
+                // The largest fitting width nearly always touches the target
+                // on a fine grid. Test headroom for the first step instead.
+                let pred_next = pred_prev + c * step as f64;
                 let keep_prev = (prev_p > chosen && pred_prev <= b_eff + HYSTERESIS_MS)
-                    || (prev_p < chosen && pred_new > b_eff - HYSTERESIS_MS);
+                    || (prev_p < chosen && pred_next > b_eff - HYSTERESIS_MS);
                 if keep_prev {
                     chosen = prev_p;
                 }
@@ -291,6 +291,37 @@ mod tests {
             grid_step: 64,
             max_chunk: 256,
         }
+    }
+
+    fn generic_query(operator_cap: usize) -> BudgetQuery {
+        BudgetQuery {
+            mixed: false,
+            operator_cap,
+            grid_step: 1,
+            max_chunk: operator_cap,
+            ..query(4, 0)
+        }
+    }
+
+    #[test]
+    fn tiny_generic_chunks_are_calibrated() {
+        let mut b = PromptBudget::new();
+        let q = generic_query(8);
+
+        assert_eq!(b.choose(q), 8);
+        b.observe_decode(4, 4.0);
+        b.observe_prefill(false, 4, 8, 9.0, 1);
+        assert_eq!(b.slope_ms_per_row(), Some(0.5));
+    }
+
+    #[test]
+    fn wide_generic_chunks_use_operator_limit_and_grow_past_256() {
+        let mut b = PromptBudget::new();
+        let q = generic_query(1024);
+
+        assert_eq!(b.choose(q), 1024);
+        b.observe_prefill(false, 4, 512, 120.0, 1);
+        assert_eq!(b.choose(q), 1024);
     }
 
     #[test]

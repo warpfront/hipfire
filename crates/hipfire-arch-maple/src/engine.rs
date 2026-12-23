@@ -32,8 +32,8 @@ use hipfire_runtime::batch_exact::{class_row_exact, ExactAck, LanePhase, Request
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::mesh_family::{
-    dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows,
-    LaneSlots, LaneTransferError, MeshFamily, MeshLanes,
+    adaptive_prompt_limit, dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture,
+    LanePick, LaneRows, LaneSlots, LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -447,11 +447,12 @@ impl MeshFamily for MapleBundle {
         &mut self,
         _gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
+        limit: usize,
     ) -> Result<usize> {
         let rest = prompt.len().saturating_sub(self.state.n_tokens);
+        let limit = adaptive_prompt_limit(limit);
         Ok(if forward_batch_supported(&self.weights) {
-            rest.min(crate::batch::MAPLE_PREFILL_CHUNK)
+            rest.min(crate::batch::MAPLE_PREFILL_CHUNK).min(limit)
         } else {
             rest.min(1)
         })

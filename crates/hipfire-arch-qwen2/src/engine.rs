@@ -18,8 +18,8 @@ use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, StepGraph};
 use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
 use hipfire_runtime::mesh_family::{
-    dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick, LaneTransferError, MeshFamily,
-    MeshLanes,
+    adaptive_prompt_limit, dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick,
+    LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -874,9 +874,12 @@ impl MeshFamily for Qwen2Bundle {
         &mut self,
         _gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
+        limit: usize,
     ) -> Result<usize> {
-        Ok(self.engine.next_prompt_rows(&self.state, prompt))
+        Ok(self
+            .engine
+            .next_prompt_rows(&self.state, prompt)
+            .min(adaptive_prompt_limit(limit)))
     }
 
     fn prompt_rows_done(&mut self, _gpus: &mut Gpus, _prompt: &[u32], _end: usize) -> Result<()> {

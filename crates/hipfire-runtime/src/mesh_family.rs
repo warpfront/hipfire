@@ -26,6 +26,19 @@ use rdna_compute::{DType, GpuTensor};
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Families with cut-sensitive kernels keep their singleton schedule in exact
+/// modes. When the controller is off, preserve their original chunk widths.
+pub fn adaptive_prompt_limit(limit: usize) -> usize {
+    if limit != usize::MAX
+        && hipfire_config::serve_target_itl_ms() != 0
+        && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off
+    {
+        limit
+    } else {
+        usize::MAX
+    }
+}
+
 /// Whether a lane-transfer operation refused before ownership moved or failed
 /// after its owners may have been modified.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,8 +335,8 @@ pub trait MeshFamily {
     /// Exact-grid step and natural uncapped chunk width `(grid_step, max_chunk)`
     /// for closed-loop dynamic prompt chunk capping.
     ///
-    /// Defaults to `None`: families that do not declare validated exact-grid
-    /// capping keep the operator's `serve.max_batch_tokens` budget unchanged.
+    /// `None` uses individual rows up to the operator limit. The family still
+    /// determines safe cuts in `next_prompt_rows`.
     fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
         None
     }

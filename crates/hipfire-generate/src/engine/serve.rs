@@ -475,8 +475,7 @@ struct Driver {
     /// Requests handed to the singleton at assignment, in assignment order;
     /// published to the inbox front when the batch drains ([`publish_handoffs`]).
     handoffs: Vec<DaemonMsg>,
-    /// Start time and rows of a separate prefill chunk that ran earlier in
-    /// the current tick, paired with `step_lanes` for exact tick timing.
+    /// Total separate prompt rows and the first start time in this tick.
     sep_prefill_tick: Option<(usize, Instant)>,
 }
 
@@ -2470,6 +2469,7 @@ impl Batch for Ctx<'_> {
             .ok_or("prefill of a missing request")?;
         let _progress =
             hipfire_runtime::prefill_progress::scope(&live.key.id, Some(live.key.attempt_id));
+        let t0 = Instant::now();
         if self.route == GenerationRoute::Deepseek4Ar {
             let b = g9(self.state)?;
             let logits = hipfire_arch_deepseek4::forward::forward_prefill_batch_chunked(
@@ -2481,6 +2481,7 @@ impl Batch for Ctx<'_> {
                 rows.start as u32,
                 b.pbs.as_mut().ok_or("missing G9 prompt scratch")?,
             )?;
+            record_prefill(self.sep_prefill_tick, rows.len(), t0);
             b.state.n_tokens = rows.end as u64;
             hipfire_runtime::prefill_progress::report(
                 rows.end - live.reused,
@@ -2501,7 +2502,6 @@ impl Batch for Ctx<'_> {
             .mesh_family()
             .ok_or("the model declares no engine family")?;
         let prefill_start = rows.start;
-        let t0 = Instant::now();
         let done = {
             let mut forwards = super::mesh::MeshForwards {
                 runner: &mut *self.runner,
@@ -2522,9 +2522,7 @@ impl Batch for Ctx<'_> {
         // returns, when no scope is installed (the batch thread serves many requests).
         if let Ok((end, _)) = &done.0 {
             let ran = end.saturating_sub(prefill_start);
-            if ran > 0 {
-                *self.sep_prefill_tick = Some((ran, t0));
-            }
+            record_prefill(self.sep_prefill_tick, ran, t0);
             hipfire_runtime::prefill_progress::report(
                 end.saturating_sub(live.reused),
                 live.prompt.len().saturating_sub(live.reused),
@@ -2617,19 +2615,14 @@ impl Batch for Ctx<'_> {
             return Ok(None);
         };
         let ran = end.saturating_sub(rows.start);
-        if let Some((grid_step, _)) = self
-            .state
-            .mesh_family()
-            .and_then(|f| f.dynamic_prompt_chunk_bounds())
-        {
-            self.sched.prompt_budget.observe_prefill(
-                true,
-                lane_rows.len(),
-                ran,
-                t0.elapsed().as_secs_f64() * 1000.0,
-                grid_step,
-            );
-        }
+        let (grid_step, _) = prompt_bounds(self.state, self.max_batch_tokens);
+        self.sched.prompt_budget.observe_prefill(
+            true,
+            lane_rows.len(),
+            ran,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            grid_step,
+        );
         if logits.is_some() {
             if let Some(live) = self.lives[idx].as_mut() {
                 live.prompt_done = Some(Instant::now());
@@ -2830,6 +2823,7 @@ impl Batch for Ctx<'_> {
                 (live.tag, live.prompt.as_slice(), live.budget)
             })
             .collect();
+        let t0 = Instant::now();
         let outs = match lanes.prefill_joint(self.gpus, &prompts) {
             Ok(outs) => outs,
             Err(LaneTransferError::Refused(error)) => {
@@ -2840,6 +2834,7 @@ impl Batch for Ctx<'_> {
         };
         let done = Instant::now();
         let total: usize = prompts.iter().map(|(_, prompt, _)| prompt.len()).sum();
+        record_prefill(self.sep_prefill_tick, total, t0);
         eprintln!(
             "[engine] joint prefill: {} prompts, {total} rows",
             idxs.len()
@@ -3002,26 +2997,19 @@ impl Batch for Ctx<'_> {
                     }
                 }
             })?;
-        if let Some((grid_step, _)) = self
-            .state
-            .mesh_family()
-            .and_then(|f| f.dynamic_prompt_chunk_bounds())
-        {
-            if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
-                self.sched.prompt_budget.observe_prefill(
-                    false,
-                    rows.len(),
-                    pre_rows,
-                    pre_t0.elapsed().as_secs_f64() * 1000.0,
-                    grid_step,
-                );
-            } else {
-                self.sched
-                    .prompt_budget
-                    .observe_decode(rows.len(), t0.elapsed().as_secs_f64() * 1000.0);
-            }
+        if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
+            let (grid_step, _) = prompt_bounds(self.state, self.max_batch_tokens);
+            self.sched.prompt_budget.observe_prefill(
+                false,
+                rows.len(),
+                pre_rows,
+                pre_t0.elapsed().as_secs_f64() * 1000.0,
+                grid_step,
+            );
         } else {
-            self.sep_prefill_tick.take();
+            self.sched
+                .prompt_budget
+                .observe_decode(rows.len(), t0.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(outs
             .into_iter()
@@ -3195,6 +3183,17 @@ fn supports_mixed_for_state(
     })
 }
 
+fn record_prefill(tick: &mut Option<(usize, Instant)>, rows: usize, start: Instant) {
+    tick.get_or_insert((0, start)).0 += rows;
+}
+
+fn prompt_bounds(state: &mut dyn ArchModel, operator_cap: usize) -> (usize, usize) {
+    state
+        .mesh_family()
+        .and_then(|family| family.dynamic_prompt_chunk_bounds())
+        .unwrap_or((1, operator_cap))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prompt_row_budget_for_state(
     route: GenerationRoute,
@@ -3206,15 +3205,7 @@ fn prompt_row_budget_for_state(
     queued_prompts: usize,
     target_itl_ms: u64,
 ) -> usize {
-    if route == GenerationRoute::Deepseek4Ar {
-        return max_batch_tokens;
-    }
-    let Some((grid_step, max_chunk)) = state
-        .mesh_family()
-        .and_then(|f| f.dynamic_prompt_chunk_bounds())
-    else {
-        return max_batch_tokens;
-    };
+    let (grid_step, max_chunk) = prompt_bounds(state, max_batch_tokens);
     let mixed = supports_mixed_for_state(route, state, mixed_disabled);
     sched
         .prompt_budget
@@ -3984,7 +3975,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_route_and_dynamic_budget_guards_exclude_non_opted_families_and_kills() {
+    fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
         use hipfire_dispatch::pipeline::step_graph::StepGraph;
         use hipfire_runtime::arch_model::ArchModel;
         use hipfire_runtime::llama::KvCache;
@@ -3994,6 +3985,7 @@ mod tests {
         use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
         struct StubModel {
+            has_mesh: bool,
             bounds: Option<(usize, usize)>,
             supports_mixed: bool,
             admits_mixed: bool,
@@ -4123,13 +4115,14 @@ mod tests {
                 None
             }
             fn mesh_family(&mut self) -> Option<&mut dyn MeshFamily> {
-                Some(self)
+                self.has_mesh.then_some(self)
             }
             fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
         }
 
         let mut sched = ContinuousBatchScheduler::new(4, 4096);
         let mut opted = StubModel {
+            has_mesh: true,
             bounds: Some((64, 256)),
             supports_mixed: true,
             admits_mixed: true,
@@ -4150,7 +4143,7 @@ mod tests {
             false
         ));
 
-        // Opted-in family delegates to PromptBudget::choose (cold probe 192 at k=4, Q=0).
+        // Only a family with this grid uses the 192-row probe.
         assert_eq!(
             prompt_row_budget_for_state(
                 GenerationRoute::Gemma4Ar,
@@ -4164,23 +4157,8 @@ mod tests {
             ),
             192
         );
-        // DeepSeek4 route always stays at operator max_batch_tokens.
-        assert_eq!(
-            prompt_row_budget_for_state(
-                GenerationRoute::Deepseek4Ar,
-                &mut opted,
-                &mut sched,
-                4096,
-                false,
-                4,
-                0,
-                220
-            ),
-            4096
-        );
-        // Non-opted family (bounds = None: e.g. Qwen4, MiniMax, Gemma4 non-gfx1151)
-        // always stays at operator max_batch_tokens.
         let mut non_opted = StubModel {
+            has_mesh: true,
             bounds: None,
             supports_mixed: false,
             admits_mixed: true,
@@ -4190,21 +4168,24 @@ mod tests {
             &mut non_opted,
             false
         ));
-        assert_eq!(
-            prompt_row_budget_for_state(
-                GenerationRoute::Qwen4Ar,
-                &mut non_opted,
-                &mut sched,
-                4096,
-                false,
-                4,
-                0,
-                220
-            ),
-            4096
-        );
+        for route in [GenerationRoute::Qwen4Ar, GenerationRoute::Deepseek4Ar] {
+            non_opted.has_mesh = route != GenerationRoute::Deepseek4Ar;
+            let mut sched = ContinuousBatchScheduler::new(4, 4096);
+            let mut choose = |sched: &mut ContinuousBatchScheduler, target| {
+                prompt_row_budget_for_state(route, &mut non_opted, sched, 4096, false, 4, 0, target)
+            };
+            sched.prompt_budget.observe_decode(4, 20.0);
+            sched
+                .prompt_budget
+                .observe_prefill(false, 4, 1024, 1049.0, 1);
+            let slow = choose(&mut sched, 220);
+            assert!((1..256).contains(&slow), "{route:?}: {slow}");
+            assert!(choose(&mut sched, 600) > 256);
+            assert_eq!(choose(&mut sched, 0), 4096);
+        }
         // Exact / non-admitting lanes decline mixed execution.
         let mut exact_lanes = StubModel {
+            has_mesh: true,
             bounds: Some((64, 256)),
             supports_mixed: true,
             admits_mixed: false,

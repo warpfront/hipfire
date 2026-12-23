@@ -376,14 +376,29 @@ impl Scheduler {
     /// two or more (one alone takes the resident state). Each one's first
     /// token streams with the tick's burst.
     fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
-        let held = self.lanes().count() + usize::from(self.resident.is_some());
+        let lane_count = self.lanes().count();
+        let held = lane_count + usize::from(self.resident.is_some());
         let free = b.lane_capacity().saturating_sub(held);
         // A lone queued prompt never joins: it starts on the resident state
         // without the per-prompt admission checks.
         if self.queue.len() < 2 || free < 2 {
             return;
         }
-        let budget = b.row_budget().saturating_sub(self.prompt_rows);
+        let has_window_lanes = self
+            .lanes()
+            .any(|l| self.reqs[l].as_ref().is_some_and(|r| r.window));
+        let resident_spec = self
+            .resident
+            .is_some_and(|idx| self.run_mut(idx).drafting().is_some());
+        let row_budget = b.row_budget();
+        let dynamic_budget = if lane_count > 0 && !has_window_lanes && !resident_spec {
+            b.prompt_row_budget(lane_count, self.queue.len())
+        } else {
+            row_budget
+        };
+        let budget = row_budget
+            .min(dynamic_budget)
+            .saturating_sub(self.prompt_rows);
         let (mut picked, mut rows) = (Vec::new(), 0);
         let queue: Vec<usize> = self.queue.iter().copied().collect();
         for idx in queue {
@@ -393,7 +408,7 @@ impl Scheduler {
             let Some(n) = b.joins(idx) else {
                 continue;
             };
-            if rows + n > budget {
+            if n > budget - rows {
                 break;
             }
             rows += n;
@@ -418,7 +433,7 @@ impl Scheduler {
                 return;
             }
         };
-        self.prompt_rows += rows;
+        self.prompt_rows = self.prompt_rows.saturating_add(rows);
         self.queue.retain(|idx| !picked.contains(idx));
         for (idx, (run, first)) in picked.into_iter().zip(runs) {
             let req = self.reqs[idx].as_mut().expect("a queued request is live");
@@ -528,22 +543,31 @@ impl Scheduler {
             .lanes()
             .any(|l| self.reqs[l].as_ref().is_some_and(|r| r.window));
         let resident_spec = self.run_mut(idx).drafting().is_some();
-        let cap = if has_lanes {
-            if has_window_lanes || resident_spec {
-                b.row_budget().max(1)
-            } else {
-                b.prompt_row_budget(lane_count, self.queue.len()).max(1)
-            }
-        } else {
-            usize::MAX
-        };
         let prompt_range = match self.run_mut(idx).next_work() {
             Work::Prefill { rows } => Some(rows),
             _ => None,
         };
+        let row_budget = b.row_budget();
+        let cap = if has_lanes {
+            if has_window_lanes || resident_spec {
+                row_budget.max(1)
+            } else {
+                let budget = b.prompt_row_budget(lane_count, self.queue.len()).max(1);
+                if budget < row_budget.max(1) {
+                    if prompt_range.is_some() && self.prompt_rows >= budget {
+                        return false;
+                    }
+                    budget.saturating_sub(self.prompt_rows).max(1)
+                } else {
+                    budget
+                }
+            }
+        } else {
+            usize::MAX
+        };
+        let prompt_position = prompt_range.as_ref().map(|rows| rows.start);
         let prompt = prompt_range.as_ref().map(|rows| rows.len().min(cap));
-        // The tick's first prompt streams its first token at once; later
-        // ones hold theirs for the burst ([`Emit::holds_first`]).
+        // Only the first prompt streams its first token before the burst.
         let later = self.prompt_rows > 0;
         if let Some(rows) = prompt {
             // Stream before a snapshot drain, but not when an early token
@@ -551,10 +575,7 @@ impl Scheduler {
             if has_lanes && b.lane_capacity() <= b.lane_rows().max(1) {
                 self.stream_ready_ar(b);
             }
-            // First tokens held for this tick's burst go out before a prompt
-            // epoch that takes the tick past its row budget.
-            self.prompt_rows += rows;
-            if self.prompt_rows > b.row_budget() {
+            if self.prompt_rows.saturating_add(rows) > row_budget {
                 self.stream_fresh(b, ended);
             }
         }
@@ -663,6 +684,10 @@ impl Scheduler {
                 ended.push(self.end(idx, Exit::Failed(error)));
                 return false;
             }
+        }
+        if let Some(before) = prompt_position {
+            let rows = self.run_mut(idx).position.saturating_sub(before);
+            self.prompt_rows = self.prompt_rows.saturating_add(rows);
         }
         let run = self.run_mut(idx);
         if run.interrupted {
@@ -3204,5 +3229,68 @@ mod tests {
             req0_asks.first() == Some(&2) && req0_asks.iter().any(|&r| r > 2),
             "expected req 0 to start capped (2) and widen mid-prompt (>2) once lanes drain, got {req0_asks:?}"
         );
+    }
+
+    #[test]
+    fn adaptive_budget_bounds_joint_admissions_and_preserves_progress() {
+        let prompts = vec![vec![10], vec![20], vec![30, 31], vec![40, 41], vec![50, 51]];
+        let mut b = fake(&prompts, 5, 5);
+        b.budget = 10;
+        b.eos = u32::MAX;
+        b.joint = true;
+        b.row_budget = 8;
+        b.prompt_budget_override = Some(4);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        s.tick(&mut b);
+
+        b.calls.clear();
+        for idx in 2..5 {
+            s.admit(idx);
+        }
+        s.prompts(&mut b);
+        assert_eq!(joints(&b), [vec![2, 3]]);
+        assert!(
+            !b.calls.contains(&Call::Prefill(4)),
+            "joint rows spent the dynamic tick budget"
+        );
+
+        s.lanes_step(&mut b);
+        let ended = run_all(&mut s, &mut b);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert_eq!(b.emitted.len(), prompts.len());
+    }
+
+    #[test]
+    fn adaptive_budget_accumulates_actual_resident_rows() {
+        let prompts = vec![
+            vec![10],
+            vec![20],
+            vec![30, 31, 32, 33],
+            vec![40, 41, 42, 43],
+            vec![50, 51, 52, 53],
+        ];
+        let mut b = fake(&prompts, 5, 5);
+        b.budget = 10;
+        b.eos = u32::MAX;
+        b.joint = true;
+        b.row_budget = 8;
+        b.prompt_budget_override = Some(5);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        s.tick(&mut b);
+
+        b.asks.clear();
+        for idx in 2..5 {
+            s.admit(idx);
+        }
+        s.prompts(&mut b);
+        assert_eq!(b.asks, [(2, 4)]);
+        assert_eq!(b.state[&2].len(), CHUNK);
+        s.prompts(&mut b);
+        assert_eq!(b.asks, [(2, 4), (2, 1), (3, 1)]);
+        assert_eq!(b.state[&2].len() + b.state[&3].len(), 5);
     }
 }

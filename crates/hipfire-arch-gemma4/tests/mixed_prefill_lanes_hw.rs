@@ -704,7 +704,7 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
     ];
     let real_lane_prompts: Vec<Vec<u32>> = real_lane_texts
         .iter()
-        .map(|s| tokenizer.encode(s, true))
+        .map(|s| tokenizer.encode(s))
         .collect();
     let standalone_logits =
         one_step_lane_logits(&mut gpu, &mut bundle, &mesh, &real_lane_prompts, None).unwrap();
