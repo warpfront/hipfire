@@ -211,6 +211,7 @@ impl LaneDrafter for NgramLane {
         _gpu: &mut Gpu,
         from: &mut dyn Speculator,
         emitted: &[u32],
+        _position: usize,
     ) -> Result<(), String> {
         let from = chain(from).ok_or("not an n-gram chain")?;
         if from.sample_temp > 1e-6 {

@@ -1038,7 +1038,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
             .and_then(|s| s.windows.as_mut())
             .ok_or("these lanes run no windows")?;
         let fork = &mut pool.drafters[lane];
-        fork.park(one_owner(gpus)?, spec, emitted)?;
+        fork.park(one_owner(gpus)?, spec, emitted, position)?;
         let rows = position + usize::from(fork.cached_seed());
         if let Err(error) = family.transfer_to_lane(gpus, lane, rows, prompt, ran) {
             return Err(refuse_park(error, || {
@@ -1686,6 +1686,7 @@ mod tests {
                 _gpu: &mut Gpu,
                 _from: &mut dyn Speculator,
                 _emitted: &[u32],
+                _position: usize,
             ) -> Result<()> {
                 unreachable!("park is not called on the rollback stub")
             }

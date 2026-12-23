@@ -491,6 +491,7 @@ impl LaneDrafter for EagleDrafter {
         gpu: &mut Gpu,
         from: &mut dyn Speculator,
         _emitted: &[u32],
+        _position: usize,
     ) -> Result<(), String> {
         self.adopt_window(gpu, eagle(from)?)
     }

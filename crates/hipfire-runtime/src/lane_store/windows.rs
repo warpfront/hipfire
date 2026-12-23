@@ -22,7 +22,15 @@ pub enum WindowCapture {
 
 /// One request's draft state. The target owns KV; the store owns positions.
 pub trait LaneDrafter: Send {
-    fn park(&mut self, gpu: &mut Gpu, from: &mut dyn Speculator, emitted: &[u32]) -> Result<()>;
+    /// Take `from`'s window state: the resident request committed `position`
+    /// rows (its prompt and every `emitted` token but the last, its seed).
+    fn park(
+        &mut self,
+        gpu: &mut Gpu,
+        from: &mut dyn Speculator,
+        emitted: &[u32],
+        position: usize,
+    ) -> Result<()>;
     fn unpark(&mut self, gpu: &mut Gpu, to: &mut dyn Speculator) -> Result<()>;
     fn cached_seed(&self) -> bool {
         false
