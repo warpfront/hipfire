@@ -18058,7 +18058,13 @@ impl Qwen4GpuForward {
             }
             None => return,
         };
-        let outgoing = std::mem::replace(&mut gpu.replay, incoming);
+        let mut outgoing = std::mem::replace(&mut gpu.replay, incoming);
+        // The observation window belongs to the request, not to the tape. Move
+        // the open window (and its `failed` flag) to the incoming controller,
+        // and drop the stale window the incoming tape kept from its last active
+        // time (HIPF-1572). The re-arm path above keeps its reset: it drops the
+        // prepared route, so the window starts at 0 for the fresh recording.
+        gpu.replay.move_replay_observation_from(&mut outgoing);
         parked.push((active, ParkedTape(outgoing)));
         *active_tape = Some(current);
     }

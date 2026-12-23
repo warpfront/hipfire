@@ -46,9 +46,11 @@
 //! each, the AR chain is `forward_token` teacher-forced on the greedy continuation
 //! (three fresh passes, bit-equal to each other). The retained AR replay count of the
 //! three passes is 0 under `hip` and exactly `3 x rows - 1` under `auto`: the first
-//! forward records the tape, and each later forward replays it. One forward with a clean
-//! observation window that adds more than one replay fails (see `ar_step` for the limit
-//! after a tape swap). Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
+//! forward records the tape, and each later forward replays it. One forward whose
+//! observation window adds more than one replay fails, and a single replay must sit at
+//! the position of the forward: a tape swap moves the open window to the incoming
+//! controller (HIPF-1572), so every replay in the window belongs to the forward (see
+//! `ar_step`). Then, for R = 1..=8, `WINDOWS` consecutive native verify windows
 //! of R rows (intent `NativeExact`, verify keys armed: the first of each ring half
 //! records, later ones replay), each committed at keep 1 (the shape of the RCA
 //! history), compare every raw `f32::to_bits` of R x vocab logits and every wide
@@ -503,15 +505,11 @@ impl Rig {
     fn ar_step(&mut self, token: u32) -> (Vec<u32>, Vec<u32>) {
         // One observation window per forward, opened before it and closed after it. A re-arm
         // (`rearm_after_layout_growth`, the longctx4k QSA growth) inside the forward starts
-        // at 0 too. A tape that `select_retained_tape` swaps in keeps its own window, which
-        // can hold replays of forwards outside `ar_step` (a G2 window). Each replay records
-        // the position of its forward, so only replays at `position` count. A one-row
-        // forward replays at most once, so a count above 1 is a miscount.
-        // ponytail: after a swap the window is per controller, so the filter cannot tell a
-        // double replay at `position` that follows a stale replay (`[Q, P, P]`) from one
-        // replay; it counts 1. G1 has no stale window and its exact total catches a miscount;
-        // G2 checks no total. Drop the filter when the swap moves the open window to the
-        // incoming controller (HIPF-1572).
+        // at 0 too: it drops the prepared route, so the fresh recording counts from 0. A tape
+        // swap (`select_retained_tape`) moves the open window to the incoming controller
+        // (HIPF-1572), so every replay in the window belongs to this forward. A one-row
+        // forward replays at most once, so a count above 1 is a miscount, and a single replay
+        // must sit at `position`.
         let position = self.position();
         self.gpu.replay.begin_replay_observation_window();
         self.bundle
@@ -519,25 +517,21 @@ impl Rig {
             .expect("forward_token");
         let obs = self.gpu.replay.replay_observation();
         self.gpu.replay.begin_replay_observation_window();
-        let replays = if obs.last_position != Some(position) {
-            0
-        } else if obs.first_position == Some(position) {
-            obs.count
-        } else {
-            // Replays of other forwards come before the replay of this one.
-            1
-        };
-        if obs.count != replays {
-            self.emit(format!(
-                "AR-STALE-WINDOW token={token} position={position} counted={replays} {obs:?}"
-            ));
-        }
-        if replays > 1 {
+        if obs.count > 1 {
             self.fail(format!(
-                "AR forward of token {token} at {position}: {replays} retained replays in one forward ({obs:?})"
+                "AR forward of token {token} at {position}: {} retained replays in one forward ({obs:?})",
+                obs.count
             ));
         }
-        self.ar_replays += replays;
+        if obs.count == 1
+            && (obs.first_position != Some(position) || obs.last_position != Some(position))
+        {
+            self.fail(format!(
+                "AR forward of token {token} at {position}: replay at {:?}..{:?}, not at {position} ({obs:?})",
+                obs.first_position, obs.last_position
+            ));
+        }
+        self.ar_replays += obs.count;
         let logits = self
             .gpu
             .download_f32(&self.logits)
