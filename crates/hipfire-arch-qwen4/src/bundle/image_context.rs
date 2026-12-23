@@ -561,4 +561,66 @@ mod tests {
         let plan = plan_for(&doubled, vec![whole_span()], true);
         assert!(image_rows_from_plan(&doubled, &plan, 6).is_err());
     }
+
+    /// Each plan check alone refuses a plan the other checks would accept.
+    #[test]
+    fn engine_plan_checks_each_bound_alone() {
+        let (prompt, span) = fixture();
+        let schedule = |base: usize, n: usize, section: [usize; 3]| {
+            MropeSchedule::from_positions(base, build_mrope_positions(n, &[span], 2), section)
+        };
+        let build = |spans: Vec<SpliceSpan>, start, len, mrope| {
+            EmbedSplicePlan::new(spans, start, len, Some(mrope)).unwrap()
+        };
+        let n = prompt.len();
+        // Two spans whose first span alone matches the encoded rows.
+        let second = SpliceSpan {
+            slot_start: 9,
+            len: 1,
+            emb_row_start: 6,
+        };
+        let plan = build(
+            vec![whole_span(), second],
+            0,
+            n,
+            schedule(0, n, DEFAULT_MROPE_SECTION),
+        );
+        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        // A plan that starts after slot 0 (a reused prefix); it still ends at
+        // the prompt end and its schedule still has a row per prompt token.
+        let plan = build(
+            vec![whole_span()],
+            1,
+            n - 1,
+            schedule(1, n, DEFAULT_MROPE_SECTION),
+        );
+        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        // A plan that ends before the prompt end.
+        let plan = build(
+            vec![whole_span()],
+            0,
+            n - 1,
+            schedule(0, n, DEFAULT_MROPE_SECTION),
+        );
+        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        // A position schedule shorter than the prompt.
+        let plan = build(
+            vec![whole_span()],
+            0,
+            n,
+            schedule(0, n - 1, DEFAULT_MROPE_SECTION),
+        );
+        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        // A section other than the one the QSA mRoPE kernels read.
+        let plan = build(vec![whole_span()], 0, n, schedule(0, n, [16, 8, 8]));
+        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        // The same plan with every bound right is accepted.
+        let plan = build(
+            vec![whole_span()],
+            0,
+            n,
+            schedule(0, n, DEFAULT_MROPE_SECTION),
+        );
+        assert_eq!(image_rows_from_plan(&prompt, &plan, 6).unwrap(), (2, 6));
+    }
 }
