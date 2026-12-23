@@ -6221,6 +6221,442 @@ mod tests {
                 Some(2)
             );
         }
+
+        /// HIPF-1595 (M4): an empty `rank_archs` hint slice must fall through to
+        /// primary/KFD fallback rather than returning an empty rank list that
+        /// causes `.iter().any(...)` checks (such as the gfx1151 FWHT K override
+        /// refusal) to pass vacuously.
+        #[test]
+        fn empty_rank_archs_hint_falls_back_to_primary_arch_and_keeps_fwht_refusal() {
+            use super::super::participating_rank_archs;
+
+            assert_eq!(
+                participating_rank_archs("gfx1151", 1, Some(&[])),
+                vec!["gfx1151"]
+            );
+            assert_eq!(
+                participating_rank_archs("gfx9999", 2, Some(&[])),
+                vec!["gfx9999"]
+            );
+            let empty_tp2 = participating_rank_archs("gfx1151", 2, Some(&[]));
+            assert_eq!(empty_tp2, participating_rank_archs("gfx1151", 2, None));
+            assert_eq!(empty_tp2.first().map(String::as_str), Some("gfx1151"));
+            if hipfire_config::devices::startup_devices().is_none() {
+                assert_eq!(empty_tp2, vec!["gfx1151"]);
+            }
+
+            let trunk = write_hfq("kv-empty-rank-archs-fwht", 5, false);
+            let path = trunk.to_str().unwrap();
+            let hints = KvBackendHints {
+                kv_mode: Some("q8"),
+                kv_k: Some("fwht3"),
+                kv_v: None,
+                qwen_default_q8: true,
+                kv_adaptive: None,
+                deepseek4_heterogeneous: false,
+                vmm_runtime_refusal: None,
+                free_vram_bytes: None,
+                unified_memory: false,
+                rank_archs: Some(&[]),
+            };
+            for tp in [1usize, 2] {
+                for request in [
+                    KvBackendRequest::Automatic,
+                    KvBackendRequest::Explicit(KvBackend::Vmm),
+                ] {
+                    let err = super::super::admit_source(
+                        path, tp, 1, request, None, "gfx1151", None, "auto", None, 4096, hints,
+                    )
+                    .map(|_| ())
+                    .expect_err("empty rank_archs hint must still refuse gfx1151 FWHT K override");
+                    assert!(
+                        err.contains("no certified gfx1151 VMM FWHT path"),
+                        "tp={tp} request={request:?}: {err}"
+                    );
+                }
+            }
+            cleanup(&trunk);
+        }
+
+        /// HIPF-1595 (M11): `qwen4_vmm_ranks_refusal` must sort participating
+        /// ranks so two distinct unsupported architectures produce the same
+        /// refusal regardless of rank order.
+        #[test]
+        fn qwen4_vmm_ranks_refusal_is_order_invariant_across_distinct_unsupported_archs() {
+            use super::super::qwen4_vmm_ranks_refusal;
+
+            let ab = qwen4_vmm_ranks_refusal("gfx906", &["gfx906", "gfx940"], true);
+            let ba = qwen4_vmm_ranks_refusal("gfx940", &["gfx940", "gfx906"], true);
+            assert!(ab.is_some());
+            assert_eq!(ab, ba);
+            assert!(
+                ab.as_deref().is_some_and(|msg| msg.contains("gfx906")),
+                "expected sorted refusal naming gfx906, got {ab:?}"
+            );
+
+            let three_ab =
+                qwen4_vmm_ranks_refusal("gfx1151", &["gfx1151", "gfx940", "gfx906"], true);
+            let three_ba =
+                qwen4_vmm_ranks_refusal("gfx906", &["gfx906", "gfx1151", "gfx940"], true);
+            assert_eq!(three_ab, three_ba);
+            assert_eq!(three_ab, ab);
+        }
+
+        /// Write a sparse production Flash-Next (`QWEN4_ARCH_ID`) HFQM file
+        /// with exact manifest headers and canonical PLE i64 records so
+        /// `admit_source` passes full artifact admission on CPU without writing
+        /// multi-gigabyte weight payloads.
+        fn write_sparse_qwen4_flash_next_hfq(name: &str) -> std::path::PathBuf {
+            use hipfire_arch_qwen4::{
+                PleHashMetadata, Qwen4Config, ARCHITECTURE_NAME, ARCH_ID as QWEN4_ARCH, MODEL_TYPE,
+                TEXT_MODEL_TYPE,
+            };
+            use hipfire_runtime::weight_manifest::ShardPolicy;
+            use rdna_compute::DType;
+            use std::io::{Seek, SeekFrom, Write};
+
+            let dir = std::env::temp_dir().join(format!(
+                "hipfire-qwen4-vmm-admit-{}-{}",
+                std::process::id(),
+                name
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{name}.hfq"));
+
+            let layers: Vec<_> = (0..48)
+                .map(|idx| {
+                    if idx % 4 == 3 {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    }
+                })
+                .collect();
+            let canonical = PleHashMetadata::qwen4();
+            let mtp = serde_json::json!({
+                "hybrid": true,
+                "layer_types": ["full_attention"],
+                "num_hidden_layers": 1,
+                "rope_theta": 10000000.0
+            });
+            let mut text_config = serde_json::json!({
+                "model_type": TEXT_MODEL_TYPE,
+                "dtype": "bfloat16",
+                "hidden_size": 2560,
+                "vocab_size": 248320,
+                "num_hidden_layers": 48,
+                "max_position_embeddings": 262144,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "rope_parameters": {"rope_theta": 10000000.0},
+                "attention_bias": false,
+                "layer_types": layers,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "mamba_ssm_dtype": "float32",
+            });
+            let extra = serde_json::json!({
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640,
+                "norm_topk_prob": true,
+                "hc_count": 4,
+                "hc_lowrank": 320,
+                "ple_layer_ids": [2],
+                "ple_conv_kernel_size": 4,
+                "ple_embed_dim": 2560,
+                "split_ngram_parts": 128,
+                "heads_per_ngram": 8,
+                "ngram_size": 3,
+                "ngram_vocab_size_base": 20000000,
+                "make_ngram_vocab_size_divisible_by": 128,
+                "eos_token_id": 248044,
+                "tie_word_embeddings": false,
+                "mtp_num_hidden_layers": 1,
+                "mtp_use_dedicated_embeddings": false,
+                "output_gate_type": "sigmoid",
+                "mtp": mtp,
+            });
+            text_config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let metadata_value = serde_json::json!({
+                "architectures": [ARCHITECTURE_NAME],
+                "model_type": MODEL_TYPE,
+                "text_config": text_config,
+                "qwen4_ple": {
+                    "version": 1,
+                    "multipliers": canonical.multipliers(),
+                    "head_vocab_sizes": canonical.head_vocab_sizes(),
+                    "head_offsets": canonical.head_offsets(),
+                    "padded_rows": canonical.padded_rows(),
+                }
+            });
+            let metadata_json = metadata_value.to_string();
+            let config = Qwen4Config::from_metadata_json(&metadata_json)
+                .expect("canonical Flash-Next config");
+            let manifest = hipfire_arch_qwen4::weights::Qwen4Manifest::build(&config)
+                .expect("canonical Flash-Next manifest");
+
+            struct SparseEntry {
+                name: String,
+                quant_type: u8,
+                shape: Vec<u32>,
+                group_size: u32,
+                data_len: u64,
+                payload: Option<Vec<u8>>,
+            }
+
+            let mut entries = Vec::new();
+            for entry in &manifest.weights {
+                if matches!(entry.policy, ShardPolicy::Tied { .. }) {
+                    continue;
+                }
+                let (&k, lead) = entry.logical_shape.split_last().expect("non-empty shape");
+                let rows: usize = lead.iter().product();
+                let (quant_type, group_size, bytes) = match entry.dtype {
+                    DType::BF16 => (16u8, 0u32, rows * k * 2),
+                    DType::Q8_0 => (3, 32, rows * (k / 32) * 34),
+                    DType::MQ4G256V2 => (44, 256, rows * (k / 256) * 136),
+                    DType::MQ4G128V2 => (53, 128, rows * (k / 128) * 68),
+                    DType::MQ6G256V2 => (47, 256, rows * (k / 256) * 200),
+                    DType::FP8E4M3B128 => {
+                        let [experts, r] = lead[..] else {
+                            panic!("FP8E4M3B128 needs [E, R, K]")
+                        };
+                        let block = r * k + 2 * r.div_ceil(128) * k.div_ceil(128);
+                        (55, 128, experts * block.div_ceil(256) * 256)
+                    }
+                    DType::FP8E4M3PT => (56, 0, 16 + rows * k),
+                    other => panic!("unexpected Flash-Next manifest dtype {other:?}"),
+                };
+                entries.push(SparseEntry {
+                    name: entry.name.clone(),
+                    quant_type,
+                    shape: entry.logical_shape.iter().map(|&d| d as u32).collect(),
+                    group_size,
+                    data_len: bytes as u64,
+                    payload: None,
+                });
+            }
+
+            let i64_bytes = |values: &[i64]| -> Vec<u8> {
+                values.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let offsets_i64: Vec<i64> =
+                canonical.head_offsets().iter().map(|&v| v as i64).collect();
+            let vocab_i64: Vec<i64> = canonical
+                .head_vocab_sizes()
+                .iter()
+                .map(|&v| v as i64)
+                .collect();
+            for record in &manifest.metadata {
+                let payload = if record.name.ends_with(".layer_multipliers") {
+                    i64_bytes(canonical.multipliers())
+                } else if record.name.ends_with(".ngram_heads_offsets") {
+                    i64_bytes(&offsets_i64)
+                } else if record.name.ends_with(".ngram_heads_vocab_sizes") {
+                    i64_bytes(&vocab_i64)
+                } else {
+                    panic!("unexpected Qwen4 metadata tensor {}", record.name);
+                };
+                entries.push(SparseEntry {
+                    name: record.name.clone(),
+                    quant_type: 54,
+                    shape: record.shape.iter().map(|&d| d as u32).collect(),
+                    group_size: 0,
+                    data_len: payload.len() as u64,
+                    payload: Some(payload),
+                });
+            }
+
+            let meta = metadata_json.as_bytes();
+            let metadata_offset = 32u64;
+            let mut index = Vec::new();
+            index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for entry in &entries {
+                let nb = entry.name.as_bytes();
+                index.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                index.extend_from_slice(nb);
+                index.push(entry.quant_type);
+                index.push(entry.shape.len() as u8);
+                for &d in &entry.shape {
+                    index.extend_from_slice(&d.to_le_bytes());
+                }
+                index.extend_from_slice(&entry.group_size.to_le_bytes());
+                index.extend_from_slice(&entry.data_len.to_le_bytes());
+            }
+            let data_start = metadata_offset + meta.len() as u64 + index.len() as u64;
+            let data_offset = (data_start + 4095) & !4095;
+
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"HFQM").unwrap();
+            file.write_all(&1u32.to_le_bytes()).unwrap();
+            file.write_all(&QWEN4_ARCH.to_le_bytes()).unwrap();
+            file.write_all(&(entries.len() as u32).to_le_bytes())
+                .unwrap();
+            file.write_all(&metadata_offset.to_le_bytes()).unwrap();
+            file.write_all(&data_offset.to_le_bytes()).unwrap();
+            file.write_all(meta).unwrap();
+            file.write_all(&index).unwrap();
+
+            let mut cursor = data_offset;
+            for entry in &entries {
+                if let Some(payload) = &entry.payload {
+                    file.seek(SeekFrom::Start(cursor)).unwrap();
+                    file.write_all(payload).unwrap();
+                }
+                cursor = cursor.checked_add(entry.data_len).unwrap();
+            }
+            file.set_len(cursor).unwrap();
+            file.flush().unwrap();
+            path
+        }
+
+        /// HIPF-1595 (M12): `admit_source` for `QWEN4_ARCH_ID` on a multi-rank
+        /// load must check every participating rank via `qwen4_vmm_ranks_refusal`
+        /// rather than `qwen4_vmm_refusal(gpu_arch, ...)`, so an unsupported
+        /// rank > 0 falls back to legacy under `Automatic` and refuses under
+        /// `Explicit(Vmm)`.
+        #[test]
+        fn qwen4_multi_rank_admit_source_checks_every_participating_rank() {
+            struct EpOverrideGuard(Option<usize>);
+            impl EpOverrideGuard {
+                fn set(ep: usize) -> Self {
+                    let prev = super::super::TEST_EP_OVERRIDE.with(|cell| cell.replace(Some(ep)));
+                    Self(prev)
+                }
+            }
+            impl Drop for EpOverrideGuard {
+                fn drop(&mut self) {
+                    let prev = self.0;
+                    super::super::TEST_EP_OVERRIDE.with(|cell| cell.set(prev));
+                }
+            }
+            struct CleanupGuard(std::path::PathBuf);
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    cleanup(&self.0);
+                }
+            }
+
+            let fixture = CleanupGuard(write_sparse_qwen4_flash_next_hfq("multi-rank-vmm"));
+            let path = fixture.0.to_str().unwrap();
+
+            let admit = |ep: usize, request: KvBackendRequest, ranks: &[&str]| {
+                let _ep = EpOverrideGuard::set(ep);
+                let hints = KvBackendHints {
+                    kv_mode: None,
+                    kv_k: None,
+                    kv_v: None,
+                    qwen_default_q8: false,
+                    kv_adaptive: None,
+                    deepseek4_heterogeneous: false,
+                    vmm_runtime_refusal: None,
+                    free_vram_bytes: None,
+                    unified_memory: false,
+                    rank_archs: Some(ranks),
+                };
+                super::super::admit_source(
+                    path, 1, 1, request, None, ranks[0], None, "off", None, 2048, hints,
+                )
+            };
+
+            // Multi-rank EP=2 where rank 0 supports Qwen4 VMM (gfx1100 or
+            // gfx1201) and rank 1 does not (gfx906): automatic falls back to
+            // legacy naming gfx906, explicit VMM refuses naming gfx906, and
+            // explicit legacy succeeds with no fallback reason.
+            for ranks in [&["gfx1100", "gfx906"][..], &["gfx1201", "gfx906"][..]] {
+                let auto = admit(2, KvBackendRequest::Automatic, ranks)
+                    .expect("multi-rank Qwen4 with unsupported rank 1 admits with legacy fallback");
+                assert_eq!(auto.kv_backend, KvBackend::Legacy, "{ranks:?}");
+                assert!(
+                    auto.kv_backend_reason
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("gfx906")),
+                    "{ranks:?}: {:?}",
+                    auto.kv_backend_reason
+                );
+
+                let err = admit(2, KvBackendRequest::Explicit(KvBackend::Vmm), ranks)
+                    .map(|_| ())
+                    .expect_err("explicit vmm must refuse when Qwen4 rank 1 lacks VMM support");
+                assert!(
+                    err.contains("gfx906") && err.contains("--kv-backend legacy"),
+                    "{ranks:?}: {err}"
+                );
+
+                let legacy = admit(2, KvBackendRequest::Explicit(KvBackend::Legacy), ranks)
+                    .expect("explicit legacy admits");
+                assert_eq!(legacy.kv_backend, KvBackend::Legacy, "{ranks:?}");
+                assert!(legacy.kv_backend_reason.is_none(), "{ranks:?}");
+            }
+
+            // Reversed order with gfx906 at rank 0 is also never granted VMM
+            // (refused pre-allocation by Qwen4 EP geometry).
+            let rev_err = admit(2, KvBackendRequest::Automatic, &["gfx906", "gfx1100"])
+                .map(|_| ())
+                .expect_err("EP=2 with gfx906 at rank 0 must refuse");
+            assert!(rev_err.contains("gfx906"), "{rev_err}");
+
+            // Both orders of two VMM-certified EP architectures keep automatic
+            // VMM.
+            for ranks in [&["gfx1100", "gfx1201"][..], &["gfx1201", "gfx1100"][..]] {
+                let admitted = admit(2, KvBackendRequest::Automatic, ranks)
+                    .expect("all-supported multi-rank Qwen4 admits VMM");
+                assert_eq!(admitted.kv_backend, KvBackend::Vmm, "{ranks:?}");
+                assert!(admitted.kv_backend_reason.is_none(), "{ranks:?}");
+            }
+
+            // Participating rank truncation: idle gfx906 at rank 2 does not
+            // veto EP=2 VMM, while EP=3 includes rank 2 and falls back to
+            // legacy.
+            let three_visible = &["gfx1100", "gfx1201", "gfx906"][..];
+            let ep2 = admit(2, KvBackendRequest::Automatic, three_visible)
+                .expect("EP=2 on first two certified ranks admits VMM");
+            assert_eq!(ep2.kv_backend, KvBackend::Vmm);
+            let ep3 = admit(3, KvBackendRequest::Automatic, three_visible)
+                .expect("EP=3 including rank 2 gfx906 falls back to legacy");
+            assert_eq!(ep3.kv_backend, KvBackend::Legacy);
+            assert!(
+                ep3.kv_backend_reason
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("gfx906")),
+                "{:?}",
+                ep3.kv_backend_reason
+            );
+
+            // Single-device EP=1 on ["gfx1151", "gfx906"] vs ["gfx906", "gfx1151"]:
+            // rank 0 alone participates, so gfx1151 keeps VMM and gfx906 falls
+            // back to legacy.
+            let single_1151 = admit(1, KvBackendRequest::Automatic, &["gfx1151", "gfx906"])
+                .expect("single-GPU gfx1151 with idle gfx906 admits VMM");
+            assert_eq!(single_1151.kv_backend, KvBackend::Vmm);
+            let single_906 = admit(1, KvBackendRequest::Automatic, &["gfx906", "gfx1151"])
+                .expect("single-GPU gfx906 falls back to legacy");
+            assert_eq!(single_906.kv_backend, KvBackend::Legacy);
+            assert!(
+                single_906
+                    .kv_backend_reason
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("gfx906")),
+                "{:?}",
+                single_906.kv_backend_reason
+            );
+        }
         /// #1058: a runtime whose `hipMemAddressReserve` fails must resolve the
         /// automatic backend to legacy at admission (before any weight is
         /// uploaded), with the failure in the reason, instead of choosing VMM
