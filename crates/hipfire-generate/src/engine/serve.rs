@@ -3075,6 +3075,126 @@ mod tests {
         assert_eq!(continued_record_media(&records, &followup, None), None);
     }
 
+    #[test]
+    fn peek_reuse_media_matches_resident_record_and_spec_paths() {
+        use hipfire_runtime::llama::KvCache;
+        use hipfire_runtime::vision::{ImageFingerprint, MediaIdentity, MediaSlot};
+        use rdna_compute::Gpu;
+
+        struct StubMediaModel {
+            resident_media: MediaIdentity,
+            resident_len: usize,
+        }
+
+        impl ArchModel for StubMediaModel {
+            fn dim(&self) -> usize {
+                16
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                32
+            }
+            fn arch_key(&self) -> &'static str {
+                "stub_media"
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
+                None
+            }
+            fn free_gpu(self: Box<Self>, _gpu: &mut Gpu) {}
+            fn session_plan_media_capped(
+                &self,
+                _prompt: &[u32],
+                _route: SessionRoute,
+                media: Option<&MediaIdentity>,
+                cap: usize,
+            ) -> usize {
+                let empty = MediaIdentity::empty();
+                let incoming = media.unwrap_or(&empty);
+                if self.resident_media.is_empty() != incoming.is_empty() {
+                    return 0;
+                }
+                let n = self.resident_len.min(cap);
+                if n > 0
+                    && self.resident_media.prefix_matches(incoming, n)
+                    && (incoming.is_empty() || incoming.has_covered_slot(n))
+                {
+                    n
+                } else {
+                    0
+                }
+            }
+        }
+
+        let fp_a = ImageFingerprint::from_bytes(b"img-A");
+        let fp_b = ImageFingerprint::from_bytes(b"img-B");
+        let media_a = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: fp_a,
+            slot_start: 2,
+            len: 3,
+        }]);
+        let media_b = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: fp_b,
+            slot_start: 2,
+            len: 3,
+        }]);
+        let prompt = [220, 151666, 151665, 151665, 151665, 151667, 99, 100];
+        let model = StubMediaModel {
+            resident_media: media_a.clone(),
+            resident_len: 6,
+        };
+
+        // Resident AR hit returns the resident length (kills L11).
+        assert_eq!(
+            peek_reuse_media(&model, &[], &prompt, Some(&media_a), None),
+            6
+        );
+        // Swapped image and text-only turn return 0.
+        assert_eq!(
+            peek_reuse_media(&model, &[], &prompt, Some(&media_b), None),
+            0
+        );
+        assert_eq!(peek_reuse_media(&model, &[], &prompt, None, None), 0);
+
+        // Speculative path (`drafter = Some`) delegates through Plan::reuse_media.
+        let drafter = super::super::spec::NoDrafter;
+        assert_eq!(
+            peek_reuse_media(&model, &[], &prompt, Some(&media_a), Some(&drafter)),
+            6
+        );
+        assert_eq!(
+            peek_reuse_media(&model, &[], &prompt, Some(&media_b), Some(&drafter)),
+            0
+        );
+
+        // Longer matching parked record wins over shorter resident prefix.
+        let model_short = StubMediaModel {
+            resident_media: media_a.clone(),
+            resident_len: 5,
+        };
+        let records = [LaneRecord {
+            tag: 9,
+            tokens: vec![220, 151666, 151665, 151665, 151665, 151667, 99, 43],
+            required: 6,
+            prompt_len: 7,
+            media: media_a.clone(),
+        }];
+        assert_eq!(
+            peek_reuse_media(&model_short, &records, &prompt, Some(&media_a), None),
+            7
+        );
+        // Longer resident prefix beats shorter parked record.
+        let model_long = StubMediaModel {
+            resident_media: media_a.clone(),
+            resident_len: 8,
+        };
+        assert_eq!(
+            peek_reuse_media(&model_long, &records, &prompt, Some(&media_a), None),
+            8
+        );
+    }
+
     /// HIPF-1404 S1: handoffs of two assignment passes reach the singleton
     /// first handed off first, ahead of the inbox; while one is pending the
     /// driver takes no arrival behind it.

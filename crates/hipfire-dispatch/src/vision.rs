@@ -108,6 +108,15 @@ pub fn plan_splice_copies(
     Ok(copies)
 }
 
+/// Logical F32 payload size in bytes for a tensor, capped at the backing
+/// device buffer size so `GpuPool` bucket slack never widens copy bounds.
+fn logical_f32_bytes(tensor: &GpuTensor) -> usize {
+    tensor
+        .numel()
+        .saturating_mul(std::mem::size_of::<f32>())
+        .min(tensor.buf.size())
+}
+
 /// Splice visual embeddings into `x_batch` (`[batch, dim]` F32) on-device via
 /// stream-ordered DtoD copies.
 ///
@@ -120,7 +129,12 @@ pub fn splice_visual_rows(
     ranges: &[RowCopy],
     dim: usize,
 ) -> HipResult<()> {
-    let copies = plan_splice_copies(x_batch.buf.size(), visual_embeds.buf.size(), ranges, dim)?;
+    let copies = plan_splice_copies(
+        logical_f32_bytes(x_batch),
+        logical_f32_bytes(visual_embeds),
+        ranges,
+        dim,
+    )?;
     for copy in copies {
         gpu.memcpy_dtod_at_auto(
             &x_batch.buf,
@@ -354,18 +368,77 @@ mod tests {
         // Row-bytes overflow rejected.
         assert!(plan_splice_copies(128, 128, &[valid_span], usize::MAX).is_err());
 
-        // Offset overflow rejected.
-        assert!(plan_splice_copies(
-            usize::MAX,
-            usize::MAX,
+        // dst_off overflow rejected (wraps to 0 under wrapping_mul).
+        let wrap_to_zero = (usize::MAX / row_bytes) + 1;
+        let err_dst_off = plan_splice_copies(
+            128,
+            128,
             &[RowCopy {
-                dst_row: usize::MAX,
+                dst_row: wrap_to_zero,
                 emb_row: 0,
                 rows: 1,
             }],
             dim,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(err_dst_off.message.contains("dst offset overflow"));
+
+        // src_off overflow rejected (kills L1: wraps to 0 under wrapping_mul).
+        let err_src_off = plan_splice_copies(
+            128,
+            128,
+            &[RowCopy {
+                dst_row: 0,
+                emb_row: wrap_to_zero,
+                rows: 1,
+            }],
+            dim,
+        )
+        .unwrap_err();
+        assert!(err_src_off.message.contains("src offset overflow"));
+
+        // copy_bytes overflow rejected (kills L2: wraps to 0 under wrapping_mul).
+        let err_copy_bytes = plan_splice_copies(
+            128,
+            128,
+            &[RowCopy {
+                dst_row: 0,
+                emb_row: 0,
+                rows: wrap_to_zero,
+            }],
+            dim,
+        )
+        .unwrap_err();
+        assert!(err_copy_bytes.message.contains("copy size overflow"));
+
+        // dst_end overflow rejected (kills L3: dst_off valid, dst_off + copy_bytes wraps).
+        let max_valid_row = usize::MAX / row_bytes;
+        let err_dst_end = plan_splice_copies(
+            usize::MAX,
+            usize::MAX,
+            &[RowCopy {
+                dst_row: max_valid_row,
+                emb_row: 0,
+                rows: 2,
+            }],
+            dim,
+        )
+        .unwrap_err();
+        assert!(err_dst_end.message.contains("dst end overflow"));
+
+        // src_end overflow rejected (kills L4: src_off valid, src_off + copy_bytes wraps).
+        let err_src_end = plan_splice_copies(
+            usize::MAX,
+            usize::MAX,
+            &[RowCopy {
+                dst_row: 0,
+                emb_row: max_valid_row,
+                rows: 2,
+            }],
+            dim,
+        )
+        .unwrap_err();
+        assert!(err_src_end.message.contains("src end overflow"));
 
         // Multi-span failure: valid first span + OOB second dst span rejects the whole plan.
         let err_dst = plan_splice_copies(
@@ -400,5 +473,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_src.message.contains("exceeds visual_embeds"));
+    }
+
+    #[test]
+    fn logical_f32_bytes_caps_pooled_slack_to_tensor_numel() {
+        let mk = |shape: Vec<usize>, buf_bytes: usize| GpuTensor {
+            // SAFETY: null pointer is never dereferenced in this CPU test.
+            buf: unsafe { hip_bridge::DeviceBuffer::from_raw(std::ptr::null_mut(), buf_bytes) },
+            shape,
+            dtype: DType::F32,
+        };
+        // Pooled bucket is larger than numel * 4: cap at logical payload size.
+        let pooled = mk(vec![4, 8], 4096);
+        assert_eq!(
+            logical_f32_bytes(&pooled),
+            4 * 8 * std::mem::size_of::<f32>()
+        );
+        // Exact buffer returns exact size.
+        let exact = mk(vec![4, 8], 128);
+        assert_eq!(logical_f32_bytes(&exact), 128);
+        // Undersized buffer never exceeds backing allocation.
+        let undersized = mk(vec![4, 8], 64);
+        assert_eq!(logical_f32_bytes(&undersized), 64);
     }
 }

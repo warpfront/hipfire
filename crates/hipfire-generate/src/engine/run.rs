@@ -23,7 +23,7 @@ use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::mesh_family::MeshRunner;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
-use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload};
+use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload, PrefillMedia};
 use std::io::Stdout;
 use std::time::Instant;
 
@@ -62,6 +62,42 @@ pub struct Request {
 pub(super) struct MultimodalInput<'a> {
     pub expanded: &'a ExpandedPrompt,
     pub payloads: &'a [ImagePayload],
+}
+
+/// Result of applying [`MediaPrep`] to the wire output before running prefill.
+pub(super) enum MediaPrepStep {
+    /// Encoded visual embeddings ready for `begin_multimodal_prompt`.
+    Ready(Box<PrefillMedia>),
+    /// Request terminated cleanly on the wire (`"validation"` error or cancel)
+    /// without resetting live GPU/KV state.
+    Terminated,
+    /// Device fault routed into the engine's fail-closed rollback (`"gpu"`).
+    Rollback(String),
+}
+
+/// Apply a [`MediaPrep`] result to the wire stream.
+///
+/// Shared by both AR (`Job::serve`) and speculative (`Job::serve_spec`) paths
+/// so validation failures always emit `class = "validation"` without touching
+/// live state and device faults always trigger fail-closed rollback.
+pub(super) fn apply_media_prep(
+    prep: MediaPrep,
+    route: GenerationRoute,
+    out: &mut impl std::io::Write,
+    id: &str,
+) -> MediaPrepStep {
+    match prep {
+        MediaPrep::Ready(pm) => MediaPrepStep::Ready(pm),
+        MediaPrep::Validation(err) => {
+            emit_active_attempt_error(out, Some(id), &err, "validation", false, false);
+            MediaPrepStep::Terminated
+        }
+        MediaPrep::Aborted => {
+            emit_engine_cancel(route, out, id, 0);
+            MediaPrepStep::Terminated
+        }
+        MediaPrep::DeviceError(err) => MediaPrepStep::Rollback(err),
+    }
 }
 
 /// Serve `prompt` on the engine loop.
@@ -306,37 +342,43 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
-        let t0 = Instant::now();
+        let media_t0 = multimodal.map(|_| Instant::now());
         let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
-        // Validate and encode unencoded images BEFORE mutating session or
-        // parked lane state (`plan_reuse_media`), so corrupt images return a
-        // `"validation"` error and preserve the live conversation.
-        let reused_est =
-            super::serve::peek_reuse_media(&*state, &runner.records, prompt, media_id, None);
         let mut pre_media_err: Option<String> = None;
+        let mut reused_est = 0;
         let mut prefill_media = match multimodal {
-            Some(mm) => match prepare_prefill_media(
-                &*state,
-                &mut gpus.devices[0],
-                mm.expanded,
-                mm.payloads,
-                reused_est,
-                id,
-            ) {
-                MediaPrep::Ready(pm) => Some(pm),
-                MediaPrep::Validation(err) => {
-                    emit_active_attempt_error(stdout, Some(id), &err, "validation", false, false);
-                    return Outcome::Served;
+            Some(mm) => {
+                // Validate and encode unencoded images BEFORE mutating session or
+                // parked lane state (`plan_reuse_media`), so corrupt images return a
+                // `"validation"` error and preserve the live conversation.
+                reused_est = super::serve::peek_reuse_media(
+                    &*state,
+                    &runner.records,
+                    prompt,
+                    media_id,
+                    None,
+                );
+                match apply_media_prep(
+                    prepare_prefill_media(
+                        &*state,
+                        &mut gpus.devices[0],
+                        mm.expanded,
+                        mm.payloads,
+                        reused_est,
+                        id,
+                    ),
+                    route,
+                    stdout,
+                    id,
+                ) {
+                    MediaPrepStep::Ready(pm) => Some(*pm),
+                    MediaPrepStep::Terminated => return Outcome::Served,
+                    MediaPrepStep::Rollback(err) => {
+                        pre_media_err = Some(err);
+                        None
+                    }
                 }
-                MediaPrep::Aborted => {
-                    emit_engine_cancel(route, stdout, id, 0);
-                    return Outcome::Served;
-                }
-                MediaPrep::DeviceError(err) => {
-                    pre_media_err = Some(err);
-                    None
-                }
-            },
+            }
             None => None,
         };
         let reused = if pre_media_err.is_none() {
@@ -359,39 +401,31 @@ impl Job<'_> {
         } else {
             0
         };
-        if pre_media_err.is_none() && reused != reused_est {
-            if let Some(pm) = prefill_media.take() {
-                pm.free_gpu(&mut gpus.devices[0]);
-            }
-            if let Some(mm) = multimodal {
-                match prepare_prefill_media(
-                    &*state,
-                    &mut gpus.devices[0],
-                    mm.expanded,
-                    mm.payloads,
-                    reused,
+        if let Some(mm) = multimodal {
+            if pre_media_err.is_none() && reused != reused_est {
+                if let Some(pm) = prefill_media.take() {
+                    pm.free_gpu(&mut gpus.devices[0]);
+                }
+                match apply_media_prep(
+                    prepare_prefill_media(
+                        &*state,
+                        &mut gpus.devices[0],
+                        mm.expanded,
+                        mm.payloads,
+                        reused,
+                        id,
+                    ),
+                    route,
+                    stdout,
                     id,
                 ) {
-                    MediaPrep::Ready(pm) => prefill_media = Some(pm),
-                    MediaPrep::Validation(err) => {
-                        emit_active_attempt_error(
-                            stdout,
-                            Some(id),
-                            &err,
-                            "validation",
-                            false,
-                            false,
-                        );
-                        return Outcome::Served;
-                    }
-                    MediaPrep::Aborted => {
-                        emit_engine_cancel(route, stdout, id, 0);
-                        return Outcome::Served;
-                    }
-                    MediaPrep::DeviceError(err) => pre_media_err = Some(err),
+                    MediaPrepStep::Ready(pm) => prefill_media = Some(*pm),
+                    MediaPrepStep::Terminated => return Outcome::Served,
+                    MediaPrepStep::Rollback(err) => pre_media_err = Some(err),
                 }
             }
         }
+        let t0 = media_t0.unwrap_or_else(Instant::now);
         state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let mut emitter = protocol.open(Host {
             id,
@@ -659,43 +693,45 @@ impl Job<'_> {
                 prompt.len()
             ));
         }
-        let t0 = Instant::now();
+        let media_t0 = multimodal.map(|_| Instant::now());
         let temperature = request.sampler.temperature;
         let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
-        // Validate and encode unencoded images BEFORE mutating session or
-        // parked lane state (`plan_reuse_media_with_resume`), so corrupt images
-        // return a `"validation"` error without resetting the live conversation.
-        let reused_est = super::serve::peek_reuse_media(
-            &*model,
-            &runner.records,
-            prompt,
-            media_id,
-            Some(&**drafter),
-        );
         let mut pre_media_err: Option<String> = None;
+        let mut reused_est = 0;
         let mut prefill_media = match multimodal {
-            Some(mm) => match prepare_prefill_media(
-                &*model,
-                &mut gpus.devices[0],
-                mm.expanded,
-                mm.payloads,
-                reused_est,
-                id,
-            ) {
-                MediaPrep::Ready(pm) => Some(pm),
-                MediaPrep::Validation(err) => {
-                    emit_active_attempt_error(stdout, Some(id), &err, "validation", false, false);
-                    return Outcome::Served;
+            Some(mm) => {
+                // Validate and encode unencoded images BEFORE mutating session or
+                // parked lane state (`plan_reuse_media_with_resume`), so corrupt
+                // images return a `"validation"` error without resetting the live
+                // conversation.
+                reused_est = super::serve::peek_reuse_media(
+                    &*model,
+                    &runner.records,
+                    prompt,
+                    media_id,
+                    Some(&**drafter),
+                );
+                match apply_media_prep(
+                    prepare_prefill_media(
+                        &*model,
+                        &mut gpus.devices[0],
+                        mm.expanded,
+                        mm.payloads,
+                        reused_est,
+                        id,
+                    ),
+                    route,
+                    stdout,
+                    id,
+                ) {
+                    MediaPrepStep::Ready(pm) => Some(*pm),
+                    MediaPrepStep::Terminated => return Outcome::Served,
+                    MediaPrepStep::Rollback(err) => {
+                        pre_media_err = Some(err);
+                        None
+                    }
                 }
-                MediaPrep::Aborted => {
-                    emit_engine_cancel(route, stdout, id, 0);
-                    return Outcome::Served;
-                }
-                MediaPrep::DeviceError(err) => {
-                    pre_media_err = Some(err);
-                    None
-                }
-            },
+            }
             None => None,
         };
         let (reused, resume_from) = if pre_media_err.is_none() {
@@ -737,39 +773,31 @@ impl Job<'_> {
             }
         };
         let reused = plan.reused;
-        if pre_media_err.is_none() && reused != reused_est {
-            if let Some(pm) = prefill_media.take() {
-                pm.free_gpu(&mut gpus.devices[0]);
-            }
-            if let Some(mm) = multimodal {
-                match prepare_prefill_media(
-                    &*model,
-                    &mut gpus.devices[0],
-                    mm.expanded,
-                    mm.payloads,
-                    reused,
+        if let Some(mm) = multimodal {
+            if pre_media_err.is_none() && reused != reused_est {
+                if let Some(pm) = prefill_media.take() {
+                    pm.free_gpu(&mut gpus.devices[0]);
+                }
+                match apply_media_prep(
+                    prepare_prefill_media(
+                        &*model,
+                        &mut gpus.devices[0],
+                        mm.expanded,
+                        mm.payloads,
+                        reused,
+                        id,
+                    ),
+                    route,
+                    stdout,
                     id,
                 ) {
-                    MediaPrep::Ready(pm) => prefill_media = Some(pm),
-                    MediaPrep::Validation(err) => {
-                        emit_active_attempt_error(
-                            stdout,
-                            Some(id),
-                            &err,
-                            "validation",
-                            false,
-                            false,
-                        );
-                        return Outcome::Served;
-                    }
-                    MediaPrep::Aborted => {
-                        emit_engine_cancel(route, stdout, id, 0);
-                        return Outcome::Served;
-                    }
-                    MediaPrep::DeviceError(err) => pre_media_err = Some(err),
+                    MediaPrepStep::Ready(pm) => prefill_media = Some(*pm),
+                    MediaPrepStep::Terminated => return Outcome::Served,
+                    MediaPrepStep::Rollback(err) => pre_media_err = Some(err),
                 }
             }
         }
+        let t0 = media_t0.unwrap_or_else(Instant::now);
         let mut emitter = protocol.open(Host {
             id,
             out: stdout,
@@ -1022,5 +1050,108 @@ impl SpecEnd<'_> {
         emitter.commit_turn(asst_turn_cache);
         emit_active_route_done_value(emitter.out(), &done);
         Outcome::Served
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hipfire_engine::terminal::{
+        activate_terminal_control, clear_terminal_control, set_active_attempt_id,
+    };
+    use hipfire_runtime::vision::{EmbedSplicePlan, MediaIdentity};
+
+    struct AttemptGuard;
+    impl AttemptGuard {
+        fn enter(id: &str, attempt: u64) -> Self {
+            set_active_attempt_id(attempt);
+            activate_terminal_control(id, attempt);
+            Self
+        }
+    }
+    impl Drop for AttemptGuard {
+        fn drop(&mut self) {
+            clear_terminal_control();
+            set_active_attempt_id(0);
+        }
+    }
+
+    #[test]
+    fn apply_media_prep_emits_validation_class_and_routes_device_error_to_rollback() {
+        let _lock = crate::ar::generation_test_lock();
+
+        // Validation error emits class="validation", rolled_back=false and terminates
+        // without routing into fail-closed rollback (kills L9 and L10).
+        let mut sink = Vec::new();
+        {
+            let _attempt = AttemptGuard::enter("media-prep-val", 98_101);
+            let step = apply_media_prep(
+                MediaPrep::Validation("corrupt png".into()),
+                GenerationRoute::DotsOcr,
+                &mut sink,
+                "media-prep-val",
+            );
+            assert!(matches!(step, MediaPrepStep::Terminated));
+        }
+        let val_json: serde_json::Value =
+            serde_json::from_slice(&sink).expect("validation wire json");
+        assert_eq!(val_json["type"], "error");
+        assert_eq!(val_json["class"], "validation");
+        assert_eq!(val_json["rolled_back"], false);
+        assert_eq!(val_json["message"], "corrupt png");
+
+        // Device error writes nothing to wire here and routes into fail-closed rollback.
+        let mut dev_sink = Vec::new();
+        {
+            let _attempt = AttemptGuard::enter("media-prep-dev", 98_102);
+            let step = apply_media_prep(
+                MediaPrep::DeviceError("hip OOM".into()),
+                GenerationRoute::DotsOcr,
+                &mut dev_sink,
+                "media-prep-dev",
+            );
+            match step {
+                MediaPrepStep::Rollback(msg) => assert_eq!(msg, "hip OOM"),
+                _ => panic!("DeviceError must route to MediaPrepStep::Rollback"),
+            }
+        }
+        assert!(dev_sink.is_empty());
+
+        // Abort emits engine cancel with 0 completion tokens and terminates.
+        let mut abort_sink = Vec::new();
+        {
+            let _attempt = AttemptGuard::enter("media-prep-abort", 98_103);
+            let step = apply_media_prep(
+                MediaPrep::Aborted,
+                GenerationRoute::DotsOcr,
+                &mut abort_sink,
+                "media-prep-abort",
+            );
+            assert!(matches!(step, MediaPrepStep::Terminated));
+        }
+        let abort_events: Vec<serde_json::Value> = std::str::from_utf8(&abort_sink)
+            .expect("cancel utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("cancel wire json"))
+            .collect();
+        let abort_done = abort_events.last().expect("cancel done event");
+        assert_eq!(abort_done["finish_reason"], "aborted");
+        assert_eq!(abort_done["loop"], "engine");
+
+        // Ready hands PrefillMedia straight through without emitting wire events.
+        let mut ready_sink = Vec::new();
+        let pm = PrefillMedia {
+            plan: EmbedSplicePlan::new(Vec::new(), 0, 4, None).unwrap(),
+            visual_embeds: None,
+            identity: MediaIdentity::empty(),
+        };
+        let step = apply_media_prep(
+            MediaPrep::Ready(Box::new(pm)),
+            GenerationRoute::DotsOcr,
+            &mut ready_sink,
+            "media-prep-ready",
+        );
+        assert!(matches!(step, MediaPrepStep::Ready(_)));
+        assert!(ready_sink.is_empty());
     }
 }
