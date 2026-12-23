@@ -43,6 +43,8 @@
 //! behavior (restore + full eager replay through the batched forward). It is
 //! read once per process through the `[developer]` namespace;
 //! [`RaonBundle::set_dflash_rollback_mode`] overrides it per bundle (oracle).
+//! On an arch without the RDA lane rollback (every non-wave32 arch, HIPF-942)
+//! `recurrence` resolves to `replay` ([`RollbackMode::on_arch`]).
 
 use std::sync::LazyLock;
 
@@ -54,7 +56,8 @@ use crate::spec_impl::RaonSpecState;
 use crate::state::RaonStateSnapshot;
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::rda::{
-    RdaGeometry, RdaRollbackLayer, RdaRollbackOp, RdaSlabLayer, RdaStage, RecLane,
+    rda_lanes_supported, RdaGeometry, RdaRollbackLayer, RdaRollbackOp, RdaSlabLayer, RdaStage,
+    RecLane,
 };
 use hipfire_dispatch::pipeline::Step;
 
@@ -95,6 +98,17 @@ impl RollbackMode {
             )
         });
         MODE.clone()
+    }
+
+    /// The mode this arch runs: `Recurrence` needs the RDA lane rollback step,
+    /// which refuses every non-wave32 arch (HIPF-942), so there it falls back
+    /// to `Replay`.
+    pub fn on_arch(self, arch_caps: &rdna_compute::arch_caps::ArchCaps) -> Self {
+        if self == Self::Recurrence && !rda_lanes_supported(arch_caps) {
+            Self::Replay
+        } else {
+            self
+        }
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -194,12 +208,14 @@ impl RaonBundle {
         self.spec.rollback = Some(mode);
     }
 
-    /// The effective rollback mode: the per-bundle override, else the process default.
-    pub fn dflash_rollback_mode(&self) -> Result<RollbackMode, String> {
+    /// The effective rollback mode: the per-bundle override, else the process
+    /// default, resolved for the arch of `gpu` ([`RollbackMode::on_arch`]).
+    pub fn dflash_rollback_mode(&self, gpu: &Gpu) -> Result<RollbackMode, String> {
         match self.spec.rollback {
             Some(m) => Ok(m),
             None => RollbackMode::process_default(),
         }
+        .map(|m| m.on_arch(&gpu.arch_caps))
     }
 
     /// Size the recurrence-input ring for verify blocks of up to `rows` rows
@@ -232,7 +248,7 @@ impl RaonBundle {
         position: usize,
         capture_row0: Option<usize>,
     ) -> Result<(), String> {
-        let arm = self.dflash_rollback_mode()? == RollbackMode::Recurrence;
+        let arm = self.dflash_rollback_mode(gpu)? == RollbackMode::Recurrence;
         if arm && self.spec.ring.is_none() {
             return Err("raon1_mini verify: the RDA rollback ring is not allocated \
                         (new_spec_scratch not called)"
@@ -348,5 +364,46 @@ impl RaonBundle {
         crate::forward::run(gpu, &ctx, &program)
             .map_err(|e| format!("raon1_mini rollback: {e}"))?;
         self.state.set_n_tokens(gpu, position + keep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RollbackMode;
+    use rdna_compute::arch_caps::ArchCaps;
+    use rdna_compute::feature_flags::FeatureFlags;
+    use std::sync::Arc;
+
+    #[test]
+    fn recurrence_falls_back_to_replay_off_wave32() {
+        let caps = |arch: &str| ArchCaps::new(arch, Arc::new(FeatureFlags::for_test(arch)));
+        for arch in [
+            "gfx1010", "gfx1030", "gfx1036", "gfx1100", "gfx1151", "gfx1201",
+        ] {
+            let c = caps(arch);
+            assert_eq!(
+                RollbackMode::Recurrence.on_arch(&c),
+                RollbackMode::Recurrence,
+                "{arch}"
+            );
+            assert_eq!(
+                RollbackMode::Replay.on_arch(&c),
+                RollbackMode::Replay,
+                "{arch}"
+            );
+        }
+        for arch in ["gfx906", "gfx908", "gfx90a", "gfx90c", "gfx942", "gfx9999"] {
+            let c = caps(arch);
+            assert_eq!(
+                RollbackMode::Recurrence.on_arch(&c),
+                RollbackMode::Replay,
+                "{arch}"
+            );
+            assert_eq!(
+                RollbackMode::Replay.on_arch(&c),
+                RollbackMode::Replay,
+                "{arch}"
+            );
+        }
     }
 }
