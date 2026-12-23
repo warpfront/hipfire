@@ -854,6 +854,9 @@ pub struct ModelSlot {
     /// tower while the bundle is out of `ModelState`.
     pub vision_config: Option<hipfire_arch_qwen35_vl::qwen35_vl::VisionConfig>,
     pub vision_weights: Option<hipfire_arch_qwen35_vl::qwen35_vl::VisionWeights>,
+    /// Engine-loop state carried through the slot guard so `Qwen35Bundle`
+    /// round-trips without dropping engine checkpoints or metadata.
+    pub engine: Option<crate::engine::Qwen35EngineState>,
 }
 
 impl ModelSlot {
@@ -878,7 +881,10 @@ impl ModelSlot {
         // singleton spec route first swaps its owners into the bundle
         // (`Qwen35RequestState::swap_with_bundle`) and the driver parks the
         // store before entering this seam.
-        if bundle.qwen35_decode_batch.is_some() || bundle.vmm_store.is_some() {
+        if bundle.qwen35_decode_batch.is_some()
+            || bundle.vmm_store.is_some()
+            || bundle.engine.has_lanes()
+        {
             return Err((
                 bundle,
                 "ModelSlot::from_bundle: batch state is staged on the bundle; park it before speculative takeover"
@@ -904,6 +910,7 @@ impl ModelSlot {
             qwen35_decode_batch: _,
             vmm_store: _,
             weight_lease: _,
+            engine,
         } = bundle;
         debug_assert!(
             pp_scratch_set.is_none(),
@@ -922,6 +929,7 @@ impl ModelSlot {
             dspark_extract_layers: Vec::new(),
             vision_config,
             vision_weights,
+            engine: Some(engine),
         })
     }
 
@@ -930,6 +938,9 @@ impl ModelSlot {
     /// bundle. The inverse of [`from_bundle`](Self::from_bundle); the loader's
     /// guard calls this on `Drop` to restore `ModelState`.
     pub fn into_bundle(self) -> Qwen35Bundle {
+        let engine = self
+            .engine
+            .unwrap_or_else(|| crate::engine::Qwen35EngineState::new(&self.config));
         Qwen35Bundle {
             config: self.config,
             weights: self.weights,
@@ -944,6 +955,7 @@ impl ModelSlot {
             qwen35_decode_batch: None,
             vmm_store: None,
             weight_lease: None,
+            engine,
         }
     }
 }
@@ -1060,6 +1072,7 @@ impl ModelSlot {
             dspark_extract_layers: Vec::new(),
             vision_config: None,
             vision_weights: None,
+            engine: None,
         })
     }
 
@@ -1127,6 +1140,34 @@ impl<'a> DflashTargetParts<'a> {
             dn_state: &mut slot.dn_state,
             scratch: &slot.scratch,
         }
+    }
+
+    /// Borrow a [`Qwen35Bundle`]'s trunk owners.
+    pub fn from_bundle(bundle: &'a mut Qwen35Bundle) -> Self {
+        Self {
+            weights: &bundle.weights,
+            config: &bundle.config,
+            kv_cache: &mut bundle.kv_cache,
+            dn_state: &mut bundle.dn_state,
+            scratch: &bundle.scratch,
+        }
+    }
+
+    /// Borrow trunk owners from either a legacy [`ModelSlot`] or an engine-loop
+    /// [`Qwen35Bundle`] behind `&mut dyn SpecTarget`.
+    pub fn from_spec_target(
+        target: &'a mut dyn hipfire_runtime::spec::SpecTarget,
+    ) -> Result<Self, String> {
+        let any = target.as_any_mut();
+        if any.is::<ModelSlot>() {
+            let slot = any.downcast_mut::<ModelSlot>().expect("checked");
+            return Ok(Self::from_slot(slot));
+        }
+        if any.is::<Qwen35Bundle>() {
+            let bundle = any.downcast_mut::<Qwen35Bundle>().expect("checked");
+            return Ok(Self::from_bundle(bundle));
+        }
+        Err("DflashSpeculator: target is neither a Qwen3.5 ModelSlot nor a Qwen35Bundle".into())
     }
 
     /// Same as [`ModelSlot::reset_state`]: zero the DeltaNet recurrent state
@@ -6150,6 +6191,30 @@ pub fn verify_dflash_block(
     want_full_logits: bool,
     verify_scratch: &VerifyScratch,
 ) -> HipResult<DflashVerifyOutput> {
+    let mut parts = DflashTargetParts::from_slot(target);
+    verify_dflash_block_parts(
+        gpu,
+        &mut parts,
+        draft_tokens,
+        start_pos,
+        hidden_rb,
+        gdn_tape,
+        want_full_logits,
+        verify_scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dflash_block_parts(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    draft_tokens: &[u32],
+    start_pos: usize,
+    hidden_rb: &mut HiddenStateRingBuffer,
+    gdn_tape: Option<&mut GdnTape>,
+    want_full_logits: bool,
+    verify_scratch: &VerifyScratch,
+) -> HipResult<DflashVerifyOutput> {
     verify_dflash_block_inner(
         gpu,
         target,
@@ -6210,7 +6275,7 @@ pub(crate) fn iu4_verify_scoped<T>(
 #[allow(clippy::too_many_arguments)]
 fn verify_dflash_block_inner(
     gpu: &mut Gpu,
-    target: &mut ModelSlot,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
@@ -6219,13 +6284,13 @@ fn verify_dflash_block_inner(
     verify_scratch: &VerifyScratch,
     retained: Option<&mut RetainedCtx<'_>>,
 ) -> HipResult<DflashVerifyOutput> {
-    let fp8 = fp8_verify_target(&target.weights, &target.config, &target.kv_cache);
+    let fp8 = fp8_verify_target(target.weights, target.config, target.kv_cache);
     // A retained route that stands down (`HipAuto`, e.g. PM4 disabled) runs
     // the ordinary HIP body; prime/capture/PM4 windows are never IU4-scoped.
     let iu4 = retained
         .as_ref()
         .is_none_or(|c| c.selected == DflashVerifyRoute::HipAuto)
-        && qwen35::prefill::multi::dflash_iu4_verify_admitted(gpu, &target.weights, &target.config);
+        && qwen35::prefill::multi::dflash_iu4_verify_admitted(gpu, target.weights, target.config);
     let prev = gpu.fp8_verify_enter(fp8)?;
     let prev_iu4 = gpu.iu4_verify_enter(iu4);
     let r = verify_dflash_block_inner_body(
@@ -6252,13 +6317,13 @@ fn verify_dflash_block_inner(
 /// and the railgun plan emitter so both read one decision.
 pub(crate) fn dflash_verify_fusion_ctx(
     gpu: &Gpu,
-    target: &ModelSlot,
+    target: &DflashTargetParts<'_>,
     b: usize,
     required_tokens: usize,
 ) -> qwen35::DflashFusionCtx {
     if qwen35::prefill::gfx1100_split_verify_admitted(
         gpu,
-        &target.config,
+        target.config,
         target.kv_cache.quant_q8 && matches!(target.kv_cache.v_mode, llama::VMode::Q8),
         target.kv_cache.uses_vmm_backend(),
         b,
@@ -6280,7 +6345,7 @@ pub(crate) fn dflash_verify_fusion_ctx(
 /// the route.
 fn dflash_fp8_split_verify_class(
     gpu: &Gpu,
-    target: &ModelSlot,
+    target: &DflashTargetParts<'_>,
     start_pos: usize,
     b: usize,
 ) -> bool {
@@ -6302,7 +6367,7 @@ fn dflash_fp8_split_verify_class(
 /// the verify body and the railgun plan emitter so both read one decision.
 pub(crate) fn dflash_verify_hip_graph_route_ok(
     gpu: &Gpu,
-    target: &ModelSlot,
+    target: &DflashTargetParts<'_>,
     verify_scratch: &VerifyScratch,
     b: usize,
 ) -> bool {
@@ -6322,9 +6387,9 @@ pub(crate) fn dflash_verify_hip_graph_route_ok(
         .map(|pbs| pbs.moe_router_logits_batch.is_some())
         .unwrap_or(true);
     let pbs_eligible = qwen35::prefill_batch_pbs_eligible(
-        &target.weights,
-        &target.config,
-        &target.dn_state,
+        target.weights,
+        target.config,
+        target.dn_state,
         b,
         gpu.arch.as_str(),
         moe_router_logits_present,
@@ -6350,7 +6415,7 @@ pub(crate) fn dflash_verify_hip_graph_route_ok(
 #[allow(clippy::too_many_arguments)]
 fn verify_dflash_block_inner_body(
     gpu: &mut Gpu,
-    target: &mut ModelSlot,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
@@ -6845,7 +6910,7 @@ struct RetainedCtx<'a> {
 /// the retained tape depends on. Bases and shapes only — never buffer contents,
 /// which change every cycle by design.
 fn dflash_verify_fingerprint(
-    target: &ModelSlot,
+    target: &DflashTargetParts<'_>,
     hidden_rb: &HiddenStateRingBuffer,
     verify_scratch: &VerifyScratch,
     gdn_tape: Option<&GdnTape>,
@@ -6905,7 +6970,7 @@ fn dflash_verify_fingerprint(
 fn build_dflash_verify_binding(
     b: usize,
     arch: &str,
-    target: &ModelSlot,
+    target: &DflashTargetParts<'_>,
     hidden_rb: &HiddenStateRingBuffer,
     verify_scratch: &VerifyScratch,
     gdn_tape: Option<&GdnTape>,
@@ -6938,7 +7003,7 @@ fn build_dflash_verify_binding(
 #[allow(clippy::too_many_arguments)]
 fn dflash_direct_verify_forward(
     gpu: &mut Gpu,
-    target: &mut ModelSlot,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
@@ -6949,13 +7014,13 @@ fn dflash_direct_verify_forward(
 ) -> HipResult<()> {
     qwen35::forward_prefill_batch_single_chunk_captured_opts(
         gpu,
-        &target.weights,
-        &target.config,
+        target.weights,
+        target.config,
         draft_tokens,
         start_pos,
-        &mut target.kv_cache,
-        &mut target.dn_state,
-        &target.scratch,
+        target.kv_cache,
+        target.dn_state,
+        target.scratch,
         pbs,
         Some(hidden_rb),
         Some(final_hidden),
@@ -6974,7 +7039,7 @@ fn dflash_direct_verify_forward(
 #[allow(clippy::too_many_arguments)]
 fn run_retained_verify_forward(
     gpu: &mut Gpu,
-    target: &mut ModelSlot,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
@@ -7022,6 +7087,32 @@ fn run_retained_verify_forward(
 pub fn verify_dflash_block_retained(
     gpu: &mut Gpu,
     target: &mut ModelSlot,
+    draft_tokens: &[u32],
+    start_pos: usize,
+    hidden_rb: &mut HiddenStateRingBuffer,
+    gdn_tape: Option<&mut GdnTape>,
+    want_full_logits: bool,
+    verify_scratch: &VerifyScratch,
+    route: &mut DflashVerifyPm4,
+) -> HipResult<DflashVerifyOutput> {
+    let mut parts = DflashTargetParts::from_slot(target);
+    verify_dflash_block_retained_parts(
+        gpu,
+        &mut parts,
+        draft_tokens,
+        start_pos,
+        hidden_rb,
+        gdn_tape,
+        want_full_logits,
+        verify_scratch,
+        route,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dflash_block_retained_parts(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &mut HiddenStateRingBuffer,
@@ -8973,6 +9064,70 @@ pub fn spec_step_dflash_with_railgun(
     position: usize,
     seed_token: u32,
     ctx_slice: Option<usize>,
+    gdn_tape: Option<&mut GdnTape>,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng_state: &mut u64,
+    block_size_override: Option<usize>,
+    ngram_cache: Option<&NgramCache>,
+    prev_committed: &[u32],
+    cactus_delta: f32,
+    pld_spine: Option<&[u32]>,
+    repeat_penalty: f32,
+    repeat_window: usize,
+    max_accept: Option<usize>,
+    verify_pm4: Option<&mut DflashVerifyPm4>,
+    lookup: Option<DflashLookup<'_>>,
+    railgun: Option<RailgunStep<'_>>,
+) -> HipResult<SpecStepResult> {
+    let mut parts = DflashTargetParts::from_slot(target);
+    spec_step_dflash_with_railgun_parts(
+        gpu,
+        &mut parts,
+        draft_weights,
+        draft_cfg,
+        draft_scratch,
+        hidden_rb,
+        target_hidden_host,
+        target_snap,
+        verify_scratch,
+        position,
+        seed_token,
+        ctx_slice,
+        gdn_tape,
+        temp,
+        top_p,
+        top_k,
+        rng_state,
+        block_size_override,
+        ngram_cache,
+        prev_committed,
+        cactus_delta,
+        pld_spine,
+        repeat_penalty,
+        repeat_window,
+        max_accept,
+        verify_pm4,
+        lookup,
+        railgun,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_step_dflash_with_railgun_parts(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    draft_weights: &DflashWeights,
+    draft_cfg: &DflashConfig,
+    draft_scratch: &mut DflashScratch,
+    hidden_rb: &mut HiddenStateRingBuffer,
+    target_hidden_host: &mut Vec<f32>,
+    target_snap: &mut DeltaNetSnapshot,
+    verify_scratch: &VerifyScratch,
+    position: usize,
+    seed_token: u32,
+    ctx_slice: Option<usize>,
     mut gdn_tape: Option<&mut GdnTape>,
     temp: f32,
     top_p: f32,
@@ -9938,7 +10093,7 @@ pub fn spec_step_dflash_with_railgun(
                 let hip_windows =
                     |r: &DflashVerifyPm4| r.counters().full_hip + r.counters().partial_hip;
                 let hip_windows_before = hip_windows(route);
-                match verify_dflash_block_retained(
+                match verify_dflash_block_retained_parts(
                     gpu,
                     target,
                     &block,
@@ -9971,9 +10126,9 @@ pub fn spec_step_dflash_with_railgun(
                         // final_hidden, and the GDN tape are all overwritten by the
                         // retry, and the ring is committed exactly once because the
                         // failed attempt never committed.
-                        target_snap.restore_to(&mut target.dn_state, gpu)?;
+                        target_snap.restore_to(target.dn_state, gpu)?;
                         route.note_safe_hip_retry();
-                        verify_dflash_block(
+                        verify_dflash_block_parts(
                             gpu,
                             target,
                             &block,
@@ -9986,7 +10141,7 @@ pub fn spec_step_dflash_with_railgun(
                     }
                 }
             }
-            None => verify_dflash_block(
+            None => verify_dflash_block_parts(
                 gpu,
                 target,
                 &block,
@@ -10364,10 +10519,9 @@ pub fn spec_step_dflash_with_railgun(
         committed_len: accept_len + 2,
     };
     let (committed, commit_times) = {
-        let mut target_parts = DflashTargetParts::from_slot(target);
         dflash_commit_decision_borrowed(
             gpu,
-            &mut target_parts,
+            target,
             DflashBorrowedCommit {
                 hidden_rb: &*hidden_rb,
                 draft_scratch: &mut *draft_scratch,

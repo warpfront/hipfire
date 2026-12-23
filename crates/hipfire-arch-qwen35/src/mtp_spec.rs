@@ -866,6 +866,26 @@ impl MtpSpecState {
         verify_capacity: usize,
         kv_mode: crate::mtp_head::MtpKvMode,
     ) -> HipResult<Self> {
+        Self::new_for_parts_with_kv_mode_and_verify_capacity(
+            gpu,
+            &target.config,
+            &target.dn_state,
+            head,
+            max_n,
+            verify_capacity,
+            kv_mode,
+        )
+    }
+
+    pub fn new_for_parts_with_kv_mode_and_verify_capacity(
+        gpu: &mut Gpu,
+        config: &Qwen35Config,
+        dn_state: &DeltaNetState,
+        head: &Qwen35MtpHead,
+        max_n: usize,
+        verify_capacity: usize,
+        kv_mode: crate::mtp_head::MtpKvMode,
+    ) -> HipResult<Self> {
         assert!(
             max_n >= 1,
             "MtpSpecState::new_for_slot: max_n must be ≥ 1 (chain depth)"
@@ -874,8 +894,8 @@ impl MtpSpecState {
             verify_capacity >= max_n,
             "MtpSpecState: verify_capacity {verify_capacity} must be >= max_n {max_n}"
         );
-        let dim = target.config.dim;
-        let vocab = target.config.vocab_size;
+        let dim = config.dim;
+        let vocab = config.vocab_size;
         assert_eq!(
             head.config.n_embd, dim,
             "MtpSpecState: trunk dim={dim} but head n_embd={}",
@@ -892,7 +912,7 @@ impl MtpSpecState {
         let verify_logits = gpu.alloc_tensor(&[(verify_capacity + 1) * vocab], DType::F32)?;
         let verify_rot = gpu.alloc_tensor(&[(verify_capacity + 1) * dim], DType::F32)?;
         let verify_argmax = gpu.alloc_tensor(&[verify_capacity + 1], DType::F32)?;
-        let trunk_snap = DeltaNetSnapshot::new_for(gpu, &target.dn_state)?;
+        let trunk_snap = DeltaNetSnapshot::new_for(gpu, dn_state)?;
         // Snapshot overlap resources are construction-time only; set the env
         // before creating MtpSpecState when comparing the opt-in path.
         let (trunk_snap_stream, trunk_snap_start_event) = if mtp_snapshot_overlap_enabled_from_env()
@@ -904,8 +924,8 @@ impl MtpSpecState {
         } else {
             (None, None)
         };
-        let trunk_pbs = qwen35::PrefillBatchScratch::new(gpu, &target.config, verify_capacity + 1)?;
-        let trunk_gdn_tape = GdnTape::new_for_config(gpu, &target.config, verify_capacity + 1)?;
+        let trunk_pbs = qwen35::PrefillBatchScratch::new(gpu, config, verify_capacity + 1)?;
+        let trunk_gdn_tape = GdnTape::new_for_config(gpu, config, verify_capacity + 1)?;
         let mtp_scratch = Qwen35MtpHeadScratch::new(gpu, &head.config)?;
         let mtp_kv = Qwen35MtpHeadKvCache::new_with_kv_mode(gpu, &head.config, kv_mode)?;
 
@@ -3917,7 +3937,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prefill_trunk_and_mtp_cache_parts_impl<F>(
+pub(crate) fn prefill_trunk_and_mtp_cache_parts_impl<F>(
     gpu: &mut Gpu,
     target: &mut MtpPrefillTarget<'_>,
     head: &Qwen35MtpHead,
@@ -6031,6 +6051,37 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
     eos_token_id: u32,
     candidates: &[u32],
 ) -> HipResult<MtpSpecResult> {
+    spec_step_mtp_compressed_serial_with_takeover_candidates_inner(
+        gpu,
+        &target.weights,
+        &target.config,
+        &mut target.kv_cache,
+        &mut target.dn_state,
+        &mut target.scratch,
+        head,
+        state,
+        cur_pos,
+        last_committed,
+        eos_token_id,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_step_mtp_compressed_serial_with_takeover_candidates_inner(
+    gpu: &mut Gpu,
+    weights: &Qwen35Weights,
+    config: &Qwen35Config,
+    kv_cache: &mut KvCache,
+    dn_state: &mut DeltaNetState,
+    scratch: &mut Qwen35Scratch,
+    head: &Qwen35MtpHead,
+    state: &mut MtpSpecState,
+    cur_pos: usize,
+    last_committed: u32,
+    eos_token_id: u32,
+    candidates: &[u32],
+) -> HipResult<MtpSpecResult> {
     assert!(
         mtp_external_candidates_within_capacity(candidates, state.verify_capacity),
         "spec_step_mtp_compressed_serial_with_takeover_candidates: candidates len {} out of bounds (must be 1..=verify_capacity {}, verify_capacity={}, max_n={})",
@@ -6043,7 +6094,7 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
     assert!(
         candidates
             .iter()
-            .all(|&token| (token as usize) < target.config.vocab_size),
+            .all(|&token| (token as usize) < config.vocab_size),
         "spec_step_mtp_compressed_serial_with_takeover_candidates: candidate token out of vocabulary"
     );
     let verify_end = cur_pos
@@ -6062,7 +6113,7 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
     let drafts_generated = candidates.len();
     let chain_truncated = false;
 
-    let dim = target.config.dim;
+    let dim = config.dim;
     let dim_bytes = dim * 4;
 
     // Shared verify overwrites `state.prev_hidden` with verify row advance-1.
@@ -6087,9 +6138,13 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
     // deterministic draft's point mass (draft_prob 1.0, no draft softmax).
     let use_sampling = !verify_sampling.is_greedy();
     let draft_probs = vec![1.0f32; drafts_generated];
-    let mut result = mtp_shared_verify_accept_rollback(
+    let mut result = mtp_shared_verify_accept_rollback_inner(
         gpu,
-        target,
+        weights,
+        config,
+        kv_cache,
+        dn_state,
+        scratch,
         state,
         cur_pos,
         last_committed,
@@ -6110,7 +6165,7 @@ pub fn spec_step_mtp_compressed_serial_with_takeover_candidates(
         gpu,
         head,
         state,
-        &target.weights,
+        weights,
         cur_pos,
         &mtp_takeover_fill_tokens(last_committed, candidates, result.advance),
     )?;

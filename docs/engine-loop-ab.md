@@ -133,7 +133,7 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   on EOS, the legacy loop of the route keeps one more row of the next prompt
   (the template's row after the EOS) than the engine. The engine then reuses
   exactly one token fewer of the same prompt, which is `intended`. Set it on
-  the LLaMA and Qwen2 routes (HIPF-986).
+  the LLaMA, Qwen2 and Qwen3.5 AR routes (HIPF-986, HIPF-1286).
 - `legacy_spec_eos` (default false): the legacy speculative window of the
   route commits and counts the terminal EOS that it ends on (intended diff 8).
   Set it on the Muse Glimmer DFlash route (HIPF-1363).
@@ -167,8 +167,13 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 
 The aborted stream's length is not compared, because the abort lands
 asynchronously and a run may emit a few more tokens before it sees it. Done
-fields are compared except timing keys (`*_ms`, `*_s`, `*tok_s`, `*timings`,
-`dflash_profit_ratio` (a wall-time ratio), ..., at any nesting depth) and `loop`.
+fields are compared except timing keys (`*_ms`, `*_s`, `*tok_s`, `*_us`,
+`*_us_per_token`, `*timings`, `dflash_profit_ratio` (a wall-time ratio), ...,
+at any nesting depth), `floor.source` (cold vs cached floor snapshot provenance),
+`floor.cold_windows` (first-use graph/JIT/VMM timing counter)
+and `loop`. On `load`, live free-RAM `card_cap` (and the `card <N>` clause of
+`load_summary`) is normalized so unified-memory page churn does not flake the
+comparison while `max_seq` and all static load fields stay strictly compared.
 
 **Scenario status** is `equal`, `intended` (only whitelisted diffs),
 `unexercised` or `diff`. Only `diff` fails a scenario. `unexercised` means the

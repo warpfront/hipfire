@@ -12023,6 +12023,7 @@ fn load_qwen35_pp(
         ctx.max_seq,
     )
     .map_err(|e| format!("{e}"))?;
+    let engine = hipfire_arch_qwen35::engine::Qwen35EngineState::new(&config);
     let bundle = hipfire_arch_qwen35::Qwen35Bundle {
         config,
         weights,
@@ -12037,6 +12038,7 @@ fn load_qwen35_pp(
         qwen35_decode_batch: None,
         vmm_store: None,
         weight_lease: None,
+        engine,
     };
     Ok(LoadedModel {
         state: Some(Box::new(bundle)),

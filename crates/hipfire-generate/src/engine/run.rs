@@ -620,7 +620,8 @@ impl Job<'_> {
             |n, used, cap| {
                 if matches!(
                     route,
-                    GenerationRoute::Qwen4Spec
+                    GenerationRoute::QwenDflash
+                        | GenerationRoute::Qwen4Spec
                         | GenerationRoute::RaonSpec
                         | GenerationRoute::LlamaSpec
                         | GenerationRoute::Qwen2Spec
@@ -662,8 +663,8 @@ impl Job<'_> {
         let temperature = request.sampler.temperature;
         let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
         // Validate and encode unencoded images BEFORE mutating session or
-        // parked lane state (`plan_reuse_media`), so corrupt images return a
-        // `"validation"` error without resetting the live conversation.
+        // parked lane state (`plan_reuse_media_with_resume`), so corrupt images
+        // return a `"validation"` error without resetting the live conversation.
         let reused_est = super::serve::peek_reuse_media(
             &*model,
             &runner.records,
@@ -697,8 +698,8 @@ impl Job<'_> {
             },
             None => None,
         };
-        let reused = if pre_media_err.is_none() {
-            match super::serve::plan_reuse_media(
+        let (reused, resume_from) = if pre_media_err.is_none() {
+            match super::serve::plan_reuse_media_with_resume(
                 &mut *model,
                 &mut runner.records,
                 gpus,
@@ -706,7 +707,7 @@ impl Job<'_> {
                 media_id,
                 Some(&mut **drafter),
             ) {
-                Ok(reused) => reused,
+                Ok(plan) => plan,
                 Err(error) => {
                     if let Some(pm) = prefill_media.take() {
                         pm.free_gpu(&mut gpus.devices[0]);
@@ -715,9 +716,18 @@ impl Job<'_> {
                 }
             }
         } else {
-            0
+            (0, None)
         };
-        let plan = match Plan::new(&mut **drafter, reused, &spec.config, temperature) {
+        let think_close = tokenizer.special_token_id("</think>");
+        let plan = match Plan::new(
+            &mut **drafter,
+            reused,
+            resume_from,
+            &spec.config,
+            temperature,
+            gpus.devices.first(),
+            think_close,
+        ) {
             Ok(plan) => plan,
             Err(reason) => {
                 if let Some(pm) = prefill_media.take() {
@@ -805,6 +815,7 @@ impl Job<'_> {
                         id,
                         prompt,
                         route: plan.route,
+                        resume_from: plan.resume_from,
                         budget,
                         temperature,
                         prompt_done: &mut prompt_done,
@@ -995,8 +1006,8 @@ impl SpecEnd<'_> {
         };
         let mut done = metrics.done_value(id, finish_reason);
         protocol.stamp_done(&mut done, &metrics);
-        let d = run.drafting().expect("a speculative request");
-        stamp(&mut done, &SpecDone::of(d));
+        let d = run.draft.as_mut().expect("a speculative request");
+        stamp(&mut done, &SpecDone::finish(d));
         let invalidated = d.invalidated;
         stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
         if await_client_terminal_commit(emitter.out(), id, &done) != ClientTerminalDecision::Commit

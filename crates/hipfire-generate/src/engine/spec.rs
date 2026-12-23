@@ -42,6 +42,9 @@ pub struct Drafting {
     /// Decode tokens committed so far: the drafter's repeat / n-gram context.
     pub(super) emitted: Vec<u32>,
     pub(super) retire: SpecRetire,
+    pub(super) floor_owner: crate::qwen::FloorOwner,
+    pub(super) floor_policy: crate::qwen::SpecFloorPolicy,
+    pub(super) floor_run: crate::qwen::SpecFloorRun,
     pub(super) tally: Tally,
     /// An unrepaired terminal window reset the live state: nothing to flush,
     /// nothing to keep live.
@@ -51,11 +54,44 @@ pub struct Drafting {
 impl Drafting {
     /// `retire`: the spec → AR count line (`None` never retires).
     pub fn new(drafter: Box<dyn Speculator>, retire: Option<BreakEven>) -> Self {
+        let floor_policy = retire.map_or(
+            crate::qwen::SpecFloorPolicy::Off,
+            crate::qwen::SpecFloorPolicy::CountsLine,
+        );
         Self {
             drafter,
             owed: Vec::new(),
             emitted: Vec::new(),
             retire: SpecRetire::new(retire),
+            floor_owner: crate::qwen::FloorOwner::Unsupported,
+            floor_policy,
+            floor_run: crate::qwen::SpecFloorRun::new(floor_policy, None),
+            tally: Tally::default(),
+            invalidated: false,
+        }
+    }
+
+    pub(crate) fn with_floor(
+        mut drafter: Box<dyn Speculator>,
+        retire: Option<BreakEven>,
+        floor_owner: crate::qwen::FloorOwner,
+        floor_policy: crate::qwen::SpecFloorPolicy,
+        think_close: Option<u32>,
+    ) -> Self {
+        let mut floor_run = crate::qwen::SpecFloorRun::new(floor_policy, think_close);
+        if floor_policy.driver() {
+            if let FloorControl::Driver(df) = drafter.floor_control() {
+                floor_run.start(df);
+            }
+        }
+        Self {
+            drafter,
+            owed: Vec::new(),
+            emitted: Vec::new(),
+            retire: SpecRetire::new(retire),
+            floor_owner,
+            floor_policy,
+            floor_run,
             tally: Tally::default(),
             invalidated: false,
         }
@@ -110,19 +146,45 @@ pub struct SpecDone {
     pub stats: Option<MtpRequestStats>,
     /// The drafter's own done fields ([`Speculator::done_fields`]).
     pub fields: Option<serde_json::Value>,
+    /// Driver-owned spec floor report (`done["floor"]`), when `FloorControl::Driver`.
+    pub floor: Option<serde_json::Value>,
 }
 
 impl SpecDone {
     pub fn of(d: &Drafting) -> Self {
+        let retired_at = if d.floor_policy.driver() {
+            d.floor_run.retired_at
+        } else {
+            d.retire.retired_at()
+        };
         Self {
             drafter: d.drafter.name(),
             tally: Tally {
-                retired_at: d.retire.retired_at(),
+                retired_at,
                 ..d.tally
             },
             block: d.drafter.block_size(),
             stats: Some(d.drafter.request_stats()),
             fields: d.drafter.done_fields(),
+            floor: None,
+        }
+    }
+
+    /// Build `SpecDone` and finalize any driver-owned spec floor snapshot
+    /// (retiring stale price cells once at request end and emitting `floor`).
+    pub fn finish(d: &mut Drafting) -> Self {
+        let floor = (d.floor_owner == crate::qwen::FloorOwner::Driver).then(|| {
+            match d.drafter.floor_control() {
+                FloorControl::Driver(df) => {
+                    df.retire_stale_snapshot();
+                    d.floor_run.report(Some(df))
+                }
+                _ => d.floor_run.report(None),
+            }
+        });
+        Self {
+            floor,
+            ..Self::of(d)
         }
     }
 }
@@ -131,13 +193,37 @@ impl SpecDone {
 /// runs: the reused prompt prefix and the drafter's session route.
 pub struct Plan {
     pub reused: usize,
+    pub resume_from: Option<usize>,
     pub route: Option<SessionRoute>,
     retire: Option<BreakEven>,
+    floor_owner: crate::qwen::FloorOwner,
+    floor_policy: crate::qwen::SpecFloorPolicy,
+    think_close: Option<u32>,
 }
 
 impl Plan {
-    pub(super) fn reuse(model: &dyn ArchModel, drafter: &dyn Speculator, prompt: &[u32]) -> usize {
-        Self::reuse_media(model, drafter, prompt, None)
+    pub(super) fn reuse_with_resume_media(
+        model: &dyn ArchModel,
+        drafter: &dyn Speculator,
+        prompt: &[u32],
+        media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    ) -> (usize, Option<usize>) {
+        let has_media = media.is_some_and(|m| !m.is_empty());
+        if !has_media {
+            if let Some(plan) = model.spec_reuse_plan(prompt, drafter) {
+                return plan;
+            }
+        }
+        let reused = if model.spec_session_reuse() && !has_media {
+            crate::qwen::plan_spec_session(model, drafter, prompt).map_or(0, |(_, start)| start)
+        } else {
+            model.session_plan_media(
+                prompt,
+                drafter.session_route().unwrap_or(SessionRoute::Mtp),
+                media,
+            )
+        };
+        (reused, None)
     }
 
     pub(super) fn reuse_media(
@@ -146,58 +232,83 @@ impl Plan {
         prompt: &[u32],
         media: Option<&hipfire_runtime::vision::MediaIdentity>,
     ) -> usize {
-        if model.spec_session_reuse() && !media.is_some_and(|m| !m.is_empty()) {
-            crate::qwen::plan_spec_session(model, drafter, prompt).map_or(0, |(_, start)| start)
-        } else {
-            model.session_plan_media(
-                prompt,
-                drafter.session_route().unwrap_or(SessionRoute::Mtp),
-                media,
-            )
-        }
+        Self::reuse_with_resume_media(model, drafter, prompt, media).0
+    }
+
+    pub(super) fn reuse(model: &dyn ArchModel, drafter: &dyn Speculator, prompt: &[u32]) -> usize {
+        Self::reuse_media(model, drafter, prompt, None)
     }
 
     /// The drafter takes the request's configuration; `reused` is the session
-    /// point it can resume. The count line is enabled for greedy or sampled AR
-    /// steps the drafter supports; a producer-owned floor decides inside its
-    /// own step. `Err`: the engine cannot serve this drafter (nothing changed).
+    /// point it can resume. The count line or driver-owned floor is enabled
+    /// identically to legacy `generate_spec`; a producer-owned floor decides
+    /// inside its own step.
     pub fn new(
         drafter: &mut dyn Speculator,
         reused: usize,
+        resume_from: Option<usize>,
         config: &SpecRequestConfig,
         temperature: f32,
+        gpu: Option<&rdna_compute::Gpu>,
+        think_close: Option<u32>,
     ) -> Result<Self, String> {
-        let producer_floor = match drafter.floor_control() {
-            FloorControl::Driver(_) => {
-                return Err("a driver-owned spec floor keeps the legacy loop".into())
+        let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
+        let retire_armed = (temperature <= 1e-6 || drafter.supports_sampled_ar_step())
+            && drafter.supports_ar_step();
+        let retire_line = retire_armed
+            .then(|| {
+                crate::qwen::spec_retire_break_even(
+                    retire_raw.as_deref(),
+                    drafter.retire_break_even(),
+                )
+            })
+            .flatten();
+        let (floor_owner, floor_snapshot) = match drafter.floor_control() {
+            FloorControl::Driver(df) => {
+                if let Some(gpu) = gpu {
+                    df.prices.set_route(crate::qwen::spec_floor_route_key(gpu));
+                }
+                (
+                    crate::qwen::FloorOwner::Driver,
+                    df.snapshot().map(|(prices, _)| prices),
+                )
             }
-            FloorControl::Producer => true,
-            FloorControl::Unsupported => false,
+            FloorControl::Producer => (crate::qwen::FloorOwner::Producer, None),
+            FloorControl::Unsupported => (crate::qwen::FloorOwner::Unsupported, None),
         };
+        let floor_policy = crate::qwen::select_spec_floor_policy(
+            floor_owner,
+            retire_armed,
+            retire_raw.is_some(),
+            retire_line,
+            floor_snapshot,
+        );
         let route = drafter.session_route();
         drafter.configure_request(*config);
-        let retire = (!producer_floor
-            && (temperature <= 1e-6 || drafter.supports_sampled_ar_step())
-            && drafter.supports_ar_step())
-        .then(|| {
-            crate::qwen::spec_retire_break_even(
-                hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE")
-                    .ok()
-                    .as_deref(),
-                drafter.retire_break_even(),
-            )
-        })
-        .flatten();
+        let retire = match floor_policy {
+            crate::qwen::SpecFloorPolicy::CountsLine(line) => Some(line),
+            _ => None,
+        };
         Ok(Self {
             reused,
+            resume_from,
             route,
             retire,
+            floor_owner,
+            floor_policy,
+            think_close,
         })
     }
 
     /// The request's [`Drafting`] over the drafter it now owns.
     pub fn drafting(&self, drafter: Box<dyn Speculator>) -> Drafting {
-        Drafting::new(drafter, self.retire)
+        Drafting::with_floor(
+            drafter,
+            self.retire,
+            self.floor_owner,
+            self.floor_policy,
+            self.think_close,
+        )
     }
 }
 
@@ -212,7 +323,7 @@ pub fn keep_fed(
     fed: usize,
     prompt_len: usize,
 ) -> bool {
-    if !state.spec_session_reuse() || !fed_keepable(history.len(), fed, prompt_len) {
+    if !state.keeps_spec_abort_session() || !fed_keepable(history.len(), fed, prompt_len) {
         return false;
     }
     if !crate::common::fail_closed_device_sync(&mut gpus.devices[0]).rolled_back {
@@ -237,6 +348,8 @@ pub struct DraftForwards<'a> {
     /// The session route the drafter resumes on (it begins its own on `Mtp`;
     /// the target begins an `Ar` one).
     pub route: Option<SessionRoute>,
+    /// Divergent-render checkpoint position to rewind to before suffix prefill.
+    pub resume_from: Option<usize>,
     /// Decode tokens the request may emit (maps the target's context ahead).
     pub budget: usize,
     pub temperature: f32,
@@ -263,6 +376,10 @@ fn set_prefill_rewind(d: &mut dyn Speculator, start: Option<usize>) {
 }
 
 impl Forwards for DraftForwards<'_> {
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        Some(self.gpu.first_use_marker())
+    }
+
     fn prefill(&mut self, _rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
         Err("a speculative prompt runs through its drafter".into())
     }
@@ -295,6 +412,9 @@ impl Forwards for DraftForwards<'_> {
         if batch_admission.is_some() && start > 0 {
             set_prefill_rewind(d, Some(start));
         }
+        if let Some(ckpt) = self.resume_from {
+            d.rewind_to(self.gpu, self.target, ckpt)?;
+        }
         let abort = || abort_requested(id, batch_admission);
         let outcome = spec_prefill(
             None,
@@ -306,7 +426,7 @@ impl Forwards for DraftForwards<'_> {
             &prompt[start..],
             start,
             start > 0,
-            None,
+            self.resume_from,
             &abort,
         );
         d.defer_prefill_tail(false);
@@ -945,5 +1065,91 @@ mod tests {
         assert!(
             hipfire_engine::terminal::batch_clear_terminal_at_generation(&id, attempt_id, current)
         );
+    }
+
+    #[test]
+    fn driver_owned_floor_admits_retires_and_stamps_floor_report() {
+        use hipfire_runtime::spec::{DriverFloor, FloorControl, FloorSnapshotSource};
+        use hipfire_runtime::spec_prices::{PinnedPrices, LOAD_PRICE_WINDOW_ROWS};
+
+        struct DriverFloorDrafter {
+            floor: DriverFloor,
+        }
+        impl Speculator for DriverFloorDrafter {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<SpecStep, String> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                unreachable!()
+            }
+            fn block_size(&self) -> usize {
+                4
+            }
+            fn ctx_capacity(&self) -> usize {
+                1 << 20
+            }
+            fn supports_ar_step(&self) -> bool {
+                true
+            }
+            fn floor_control(&mut self) -> FloorControl<'_> {
+                FloorControl::Driver(&mut self.floor)
+            }
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let mut drafter = DriverFloorDrafter {
+            floor: DriverFloor::new(4, false),
+        };
+        let mut window_us = [0.0f32; LOAD_PRICE_WINDOW_ROWS + 1];
+        window_us[4] = 1000.0;
+        drafter.floor.freeze_snapshot(
+            PinnedPrices {
+                ar_us: 100.0,
+                window_us,
+                full_rows: 4,
+            },
+            FloorSnapshotSource::LoadCalibrated,
+        );
+        let cfg = SpecRequestConfig::default();
+        let plan = Plan::new(&mut drafter, 0, None, &cfg, 0.0, None, None)
+            .expect("driver-owned floor must be admitted on the engine loop");
+        assert!(plan.floor_policy.driver());
+        let mut m = model(4, true);
+        let mut wire = Wire::default();
+        let mut run = RequestRun::new(m.prompt.len(), 0, 50, greedy(), 1)
+            .with_drafting(plan.drafting(Box::new(drafter)));
+        assert_eq!(
+            drive(&mut run, &mut m, &mut wire),
+            Exit::Finished(Finish::Length)
+        );
+        let done = SpecDone::finish(run.draft.as_mut().unwrap());
+        assert!(done.floor.is_some(), "driver floor must emit floor report");
+        let mut wire_done = serde_json::json!({});
+        crate::qwen::qwen_spec_engine_done(&mut wire_done, &done);
+        assert_eq!(wire_done["floor"]["policy"], "counts-pinned");
+        assert_eq!(wire_done["floor"]["source"], "load-calibrated");
     }
 }

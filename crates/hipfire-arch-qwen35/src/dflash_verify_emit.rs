@@ -44,7 +44,8 @@ use crate::qwen35::{self, prefill::fp8_verify_target};
 use crate::speculative::{
     dflash_batched_lm_head_supported, dflash_enqueue_verify_lm_head_argmax,
     dflash_moe_verify_graph_lmhead_eligible, dflash_verify_fusion_ctx,
-    dflash_verify_hip_graph_route_ok, GdnTape, HiddenStateRingBuffer, ModelSlot, VerifyScratch,
+    dflash_verify_hip_graph_route_ok, DflashTargetParts, GdnTape, HiddenStateRingBuffer, ModelSlot,
+    VerifyScratch,
 };
 use hipfire_dispatch::pipeline::batched::verify_dense_math;
 use railgun::kernel::{DeclaredWord, Expr, PatchKind, ScalarField};
@@ -166,6 +167,28 @@ pub fn plan_dflash_verify_full(
     gdn_tape: Option<&mut GdnTape>,
     verify_scratch: &VerifyScratch,
 ) -> Result<DflashVerifyPlan, String> {
+    let mut parts = DflashTargetParts::from_slot(target);
+    plan_dflash_verify_full_parts(
+        gpu,
+        &mut parts,
+        draft_tokens,
+        start_pos,
+        hidden_rb,
+        gdn_tape,
+        verify_scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_dflash_verify_full_parts(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    draft_tokens: &[u32],
+    start_pos: usize,
+    hidden_rb: &HiddenStateRingBuffer,
+    gdn_tape: Option<&mut GdnTape>,
+    verify_scratch: &VerifyScratch,
+) -> Result<DflashVerifyPlan, String> {
     if gpu.plan_mode_active() {
         return Err("plan_dflash_verify: a plan sink is already active".into());
     }
@@ -255,7 +278,7 @@ pub fn plan_dflash_verify_full(
 #[allow(clippy::too_many_arguments)]
 fn plan_phases(
     gpu: &mut Gpu,
-    target: &mut ModelSlot,
+    target: &mut DflashTargetParts<'_>,
     draft_tokens: &[u32],
     start_pos: usize,
     hidden_rb: &HiddenStateRingBuffer,

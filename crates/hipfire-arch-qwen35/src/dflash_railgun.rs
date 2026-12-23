@@ -38,7 +38,8 @@ use rdna_compute::Gpu;
 
 use crate::dflash_draft_emit::{draft_family_key, DraftFamilyKey};
 use crate::speculative::{
-    DeltaNetSnapshot, GdnTape, HiddenCommitDelta, HiddenStateRingBuffer, ModelSlot, VerifyScratch,
+    DeltaNetSnapshot, DflashTargetParts, GdnTape, HiddenCommitDelta, HiddenStateRingBuffer,
+    VerifyScratch,
 };
 
 /// The developer variable (read once at speculator build; `1` enables).
@@ -300,9 +301,9 @@ impl RailgunCounters {
 
 /// Everything a [`WindowBuilder`] may touch for one window. `gpu`/owners are
 /// the live singleton's; the builder plans nothing it cannot undo.
-pub struct WindowRequest<'a> {
+pub struct WindowRequest<'a, 't> {
     pub gpu: &'a mut Gpu,
-    pub target: &'a mut ModelSlot,
+    pub target: &'a mut DflashTargetParts<'t>,
     pub draft_weights: &'a DflashWeights,
     pub draft_cfg: &'a DflashConfig,
     pub draft_scratch: &'a mut DflashScratch,
@@ -357,7 +358,7 @@ pub trait WindowBuilder: Send {
     fn prepare<'c>(
         &mut self,
         cache: &'c mut WindowCache,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
     ) -> Result<(&'c mut PreparedWindow, PreparedInputs), WindowRefusal>;
 
     /// Manifest admission of this window's plan and (assumed) bind witnesses.
@@ -393,7 +394,7 @@ pub trait WindowBuilder: Send {
     /// `await_staged` and before `submit`.
     fn seal_positions(
         &mut self,
-        request: &mut WindowRequest<'_>,
+        request: &mut WindowRequest<'_, '_>,
         prepared: &PreparedWindow,
         bound: &mut BoundWindow,
         inputs: &WindowInputs,
@@ -461,9 +462,9 @@ pub struct RailgunWindowOwner {
 }
 
 /// Borrowed pieces of the live window, owned by `spec_step_dflash`.
-pub struct WindowOwners<'a> {
+pub struct WindowOwners<'a, 't> {
     pub gpu: &'a mut Gpu,
-    pub target: &'a mut ModelSlot,
+    pub target: &'a mut crate::speculative::DflashTargetParts<'t>,
     pub draft_weights: &'a DflashWeights,
     pub draft_cfg: &'a DflashConfig,
     pub draft_scratch: &'a mut DflashScratch,
@@ -612,7 +613,7 @@ impl RailgunWindowOwner {
     /// quiescence propagates the error (no automatic retry).
     pub fn run(
         &mut self,
-        owners: WindowOwners<'_>,
+        owners: WindowOwners<'_, '_>,
         execution: WindowExecution,
     ) -> HipResult<RailgunAttempt> {
         if let Some(why) = &self.quarantined {

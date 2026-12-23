@@ -49,6 +49,9 @@ pub struct Qwen35Bundle {
     /// owners are freed and VMM teardown is clean; dropping it closes the
     /// lease without a release acknowledgement.
     pub weight_lease: Option<SharedWeightLease>,
+    /// G12 shared engine-loop state (mesh state manifest, resident AR
+    /// checkpoints, live token cursor, and `DescriptorSwap` AR lanes).
+    pub engine: crate::engine::Qwen35EngineState,
 }
 /// Device bytes one MTP head file will take, estimated the way the loader's
 /// own admission once estimated a weight file: file bytes + 1/8 for the
@@ -866,6 +869,7 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, 
         rdna_compute::load_phases::add(name, (ms * 1e6) as u64, 0);
     }
 
+    let engine = crate::engine::Qwen35EngineState::new(&config);
     Ok(Qwen35Bundle {
         config,
         weights,
@@ -879,6 +883,7 @@ pub fn load_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Qwen35Bundle, 
         qwen35_decode_batch: None,
         vmm_store: None,
         weight_lease,
+        engine,
     })
 }
 
@@ -1265,12 +1270,14 @@ pub fn free_qwen35_bundle(bundle: Qwen35Bundle, gpu: &mut rdna_compute::Gpu) -> 
         qwen35_decode_batch,
         vmm_store,
         weight_lease,
+        engine,
     } = bundle;
     debug_assert!(
         pp_scratch_set.is_none(),
         "free_qwen35_bundle: pp_scratch_set must be None on single-GPU free"
     );
     let _ = pp_scratch_set;
+    engine.free_gpu(gpu);
     if let Some(store) = vmm_store {
         if let Err(e) = store.free_gpu(gpu) {
             eprintln!("free_qwen35_bundle: VMM batch store free: {e}");
