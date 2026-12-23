@@ -207,6 +207,12 @@ impl MeshFamily for Gemma4Bundle {
         let limit = if prompt.len() <= self.short_ar_prefill_limit {
             usize::MAX
         } else {
+            if limit < CAP_GRID && self.prefill_rows >= CAP_GRID && !self.warned_sub_grid_cap {
+                self.warned_sub_grid_cap = true;
+                eprintln!(
+                    "  gemma4: prompt row cap {limit} is below the {CAP_GRID}-row exact grid; falling back to uncapped chunks"
+                );
+            }
             limit
         };
         let stop = self.session.as_ref().and_then(SessionDriver::next_boundary);
@@ -274,7 +280,7 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn supports_mixed_prefill_lanes(&self) -> bool {
-        self.lanes.is_some() && self.prefill_rows > 1
+        self.is_gfx1151 && self.lanes.is_some() && self.prefill_rows >= CAP_GRID * 2
     }
 
     fn admits_mixed_prompt_chunk(&self, start: usize, rows: usize, prompt_len: usize) -> bool {
@@ -282,12 +288,9 @@ impl MeshFamily for Gemma4Bundle {
             && !(start == 0 && rows == prompt_len && prompt_len <= self.short_ar_prefill_limit)
     }
 
-    fn prompt_grid_step(&self) -> usize {
-        CAP_GRID
-    }
-
-    fn max_prefill_chunk(&self) -> usize {
-        self.prefill_rows.max(1)
+    fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
+        (self.is_gfx1151 && self.prefill_rows >= CAP_GRID * 2)
+            .then_some((CAP_GRID, self.prefill_rows))
     }
 }
 
@@ -653,9 +656,7 @@ fn capped_prompt_epoch_rows(
         stop_pos
     };
     let rem = seg_end.saturating_sub(position);
-    if rem <= cut || rem <= eff_width && rem - cut < CAP_GRID {
-        rem.min(eff_width)
-    } else if rem - cut < CAP_GRID {
+    if rem <= cut || rem - cut < CAP_GRID {
         rem.min(eff_width)
     } else {
         cut.min(eff_width)

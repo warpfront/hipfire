@@ -12,11 +12,13 @@
 //!    `T(P, k) ~= T_0(k) + c * P`, calibrated via EWMA from observed decode-only
 //!    ticks (`observe_decode`) and prefill / mixed ticks (`observe_prefill`).
 //! 2. **Workload-adaptive budget law**: computes decode-to-prefill pressure
-//!    `rho = k / (1 + Q)`. When `rho <= 1.0`, prefill stays uncapped. When
-//!    `rho > 1.0`, interpolates an effective ITL limit `B_eff(rho)` between
-//!    `target_itl_ms` (at `rho >= 4`) and a relaxed upper limit `B_max`, solves
-//!    for `P` on the family's exact grid, enforces a roofline efficiency floor
-//!    (`P >= ceil_grid(T_0 / c)`), and applies `+/-10 ms` hysteresis.
+//!    `rho = k / (1 + Q)`. When `rho <= 1.0`, returns `operator_cap` (respecting
+//!    `serve.max_batch_tokens`). When `rho > 1.0`, interpolates an effective ITL
+//!    limit `B_eff(rho) = B_slo + (B_max - B_slo) * ((4 / rho - 1) / 3).clamp(0, 1)`
+//!    (giving `B_slo` at `rho >= 4` and `B_slo + (B_max - B_slo) / 3` at `rho = 2`),
+//!    solves for `P` on the family's exact grid, enforces a roofline efficiency
+//!    floor (`P >= ceil_grid(T_0 / c)`), applies `+/-10 ms` hysteresis, and
+//!    always clamps to `operator_cap`.
 
 const MAX_TRACKED_LANES: usize = 65;
 const EWMA_ALPHA: f64 = 0.25;
@@ -138,17 +140,13 @@ impl PromptBudget {
 
     /// Choose the prompt row budget for this tick.
     pub fn choose(&mut self, q: BudgetQuery) -> usize {
-        if q.active_lanes == 0 {
+        let op_cap = q.operator_cap.max(1);
+        if q.target_itl_ms == 0 || q.active_lanes == 0 {
             self.last_decision = None;
-            return usize::MAX;
+            return op_cap;
         }
         let rho = q.active_lanes as f64 / (1 + q.queued_prompts) as f64;
         if rho <= 1.0 {
-            self.last_decision = None;
-            return usize::MAX;
-        }
-        let op_cap = q.operator_cap.max(1);
-        if q.target_itl_ms == 0 {
             self.last_decision = None;
             return op_cap;
         }
@@ -156,14 +154,18 @@ impl PromptBudget {
         let step = q.grid_step.max(1);
         let max_chunk = q.max_chunk.max(step);
         let ceiling = max_chunk.min(op_cap);
+        if ceiling < step {
+            self.last_decision = Some((q.active_lanes, q.queued_prompts, q.mixed, ceiling));
+            return ceiling;
+        }
 
         let Some(c) = self.c_ms_per_row else {
             // Cold start before any prefill chunk ran on this loaded model:
-            // probe at a safe middle grid step (192 rows) to calibrate `c`.
-            let probe = snap_grid_floor(COLD_PROBE_ROWS.min(ceiling) as f64, step);
-            let chosen = if probe >= step { probe } else { ceiling };
-            self.last_decision = Some((q.active_lanes, q.queued_prompts, q.mixed, chosen));
-            return chosen.max(1);
+            // probe at a safe middle grid step (192 rows) to calibrate `c`,
+            // strictly clamped to `ceiling <= op_cap`.
+            let probe = snap_grid_floor(COLD_PROBE_ROWS.min(ceiling) as f64, step).min(ceiling);
+            self.last_decision = Some((q.active_lanes, q.queued_prompts, q.mixed, probe));
+            return probe.max(1);
         };
 
         let slot = q.active_lanes.min(MAX_TRACKED_LANES - 1);
@@ -312,9 +314,9 @@ mod tests {
         let fixed = b.effective_fixed_ms(true, 4);
         assert!((fixed - 70.0).abs() < 5.0, "fixed={fixed}");
 
-        // Solo prompt (k=0) and 2-prompt burst P2 (k=1, Q=0) stay uncapped.
-        assert_eq!(b.choose(query(0, 0)), usize::MAX);
-        assert_eq!(b.choose(query(1, 0)), usize::MAX);
+        // Solo prompt (k=0) and 2-prompt burst P2 (k=1, Q=0) return operator_cap (4096).
+        assert_eq!(b.choose(query(0, 0)), 4096);
+        assert_eq!(b.choose(query(1, 0)), 4096);
 
         // Light decode (k=2, Q=0 -> rho=2, B_eff=253.3 ms) picks 192.
         b.observe_decode(2, 36.6);
@@ -324,8 +326,8 @@ mod tests {
         // widens back from 128 to 192.
         assert_eq!(b.choose(query(4, 1)), 192);
 
-        // Heavy decode + 3 queued prompts (k=4, Q=3 -> rho=1) uncaps.
-        assert_eq!(b.choose(query(4, 3)), usize::MAX);
+        // Heavy decode + 3 queued prompts (k=4, Q=3 -> rho=1) returns operator_cap.
+        assert_eq!(b.choose(query(4, 3)), 4096);
 
         // Heavy decode alone (k=4, Q=0 -> rho=4, B_eff=220 ms) returns to 128.
         assert_eq!(b.choose(query(4, 0)), 128);
@@ -360,17 +362,53 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_prevents_boundary_chatter() {
+    fn hysteresis_prevents_boundary_chatter_downward_and_upward() {
         let mut b = PromptBudget::new();
-        // T0=69, c=0.95 -> 192 rows predicts 251.4 ms (just under rho=2 B_eff=253.3 ms).
+        // Downward hysteresis: T0=69, c=0.95 -> 192 rows predicts 251.4 ms (< 253.3 ms).
         b.observe_decode(4, 51.1);
         b.observe_prefill(true, 4, 192, 69.0 + 0.95 * 192.0, 64);
         assert_eq!(b.choose(query(4, 1)), 192);
 
         // Tiny +4 ms jitter raises predicted 192-row time to ~255 ms (< 253.3 + 10 ms):
-        // hysteresis holds 192 instead of flapping to 128.
+        // hysteresis holds 192 instead of flapping down to 128.
         b.observe_prefill(true, 4, 192, 69.0 + 0.95 * 192.0 + 4.0, 64);
         assert_eq!(b.choose(query(4, 1)), 192);
+
+        // Upward hysteresis (kills M5): start at 128 for (k=4, Q=1, B_eff=253.33 ms).
+        let mut up = PromptBudget::new();
+        up.observe_decode(4, 50.0); // prior T0 = 67.5 ms
+        up.observe_prefill(true, 4, 128, 67.5 + 1.00 * 128.0, 64); // 192 -> 259.5 > 253.33
+        assert_eq!(up.choose(query(4, 1)), 128);
+        // Drop slope slightly so 192 rows predicts ~248.5 ms, which is under B_eff (253.33)
+        // but above B_eff - 10 ms (243.33): upward hysteresis must hold 128.
+        for _ in 0..8 {
+            up.observe_prefill(true, 4, 128, 67.5 + 0.943 * 128.0, 64);
+        }
+        assert_eq!(up.choose(query(4, 1)), 128);
+        // Drop slope further so 192 rows predicts ~230 ms (< B_eff - 10 ms): now widens to 192.
+        for _ in 0..16 {
+            up.observe_prefill(true, 4, 128, 67.5 + 0.84 * 128.0, 64);
+        }
+        assert_eq!(up.choose(query(4, 1)), 192);
+    }
+
+    #[test]
+    fn two_point_calibration_shifts_intercept_away_from_prior() {
+        let mut b = PromptBudget::new();
+        // Prior T0 = 1.35 * 50.0 = 67.5 ms. True model: T(P) = 102.0 + 1.0 * P (+34.5 ms intercept).
+        b.observe_decode(4, 50.0);
+        b.observe_prefill(true, 4, 128, 102.0 + 1.0 * 128.0, 64);
+        b.observe_prefill(true, 4, 256, 102.0 + 1.0 * 256.0, 64);
+        let fixed = b.effective_fixed_ms(true, 4);
+        assert!(
+            fixed > 95.0,
+            "two-point calibration must move intercept toward 102 ms, got {fixed}"
+        );
+        let slope = b.slope_ms_per_row().unwrap();
+        assert!(
+            (slope - 1.0).abs() < 0.25,
+            "two-point calibration must refine slope toward 1.0, got {slope}"
+        );
     }
 
     #[test]
@@ -379,14 +417,38 @@ mod tests {
         b.observe_decode(4, 15.0);
         b.observe_prefill(true, 4, 192, 77.6, 64);
 
-        // Explicit max_batch_tokens=128 clamps fast model when rho > 1.
-        let mut capped = query(4, 0);
-        capped.operator_cap = 128;
-        assert_eq!(b.choose(capped), 128);
+        // Explicit max_batch_tokens=128 clamps fast model for every (k, Q),
+        // including k=0, rho <= 1 (k=1, Q=0 and k=4, Q=3), and target_itl_ms=0.
+        for (k, q, target) in [
+            (0, 0, 220),
+            (1, 0, 220),
+            (1, 0, 0),
+            (4, 3, 220),
+            (4, 0, 220),
+            (4, 0, 0),
+        ] {
+            let mut capped = query(k, q);
+            capped.target_itl_ms = target;
+            capped.operator_cap = 128;
+            assert_eq!(
+                b.choose(capped),
+                128,
+                "operator_cap=128 must apply for k={k}, Q={q}, target={target}"
+            );
+        }
 
         // target_itl_ms=0 disables dynamic ITL capping and honors operator_cap.
         let mut off = query(4, 0);
         off.target_itl_ms = 0;
         assert_eq!(b.choose(off), 4096);
+    }
+
+    #[test]
+    fn cold_probe_never_exceeds_operator_cap_below_grid_step() {
+        let mut b = PromptBudget::new();
+        let mut q = query(4, 0);
+        q.operator_cap = 32;
+        q.grid_step = 64;
+        assert_eq!(b.choose(q), 32);
     }
 }

@@ -319,16 +319,13 @@ pub trait MeshFamily {
         rows >= 2
     }
 
-    /// Exact-grid row alignment step for dynamic prompt chunk capping.
-    /// Default: `64` rows (standard WMMA M-tile alignment).
-    fn prompt_grid_step(&self) -> usize {
-        64
-    }
-
-    /// Largest natural prefill chunk width for this loaded model.
-    /// Default: `256` rows.
-    fn max_prefill_chunk(&self) -> usize {
-        256
+    /// Exact-grid step and natural uncapped chunk width `(grid_step, max_chunk)`
+    /// for closed-loop dynamic prompt chunk capping.
+    ///
+    /// Defaults to `None`: families that do not declare validated exact-grid
+    /// capping keep the operator's `serve.max_batch_tokens` budget unchanged.
+    fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
+        None
     }
 }
 

@@ -1291,6 +1291,7 @@ Collapse `\n{3,}` → `\n\n` at engine entry. Legacy alias:
 | `serve.allow_request_paths` | `false` | bool. Let a chat request load any readable file it names; off → only installed models (models directory, catalog paths, the pre-warm model). Env: `HIPFIRE_SERVE_ALLOW_REQUEST_PATHS`. |
 | `serve.max_queue_bytes` | `268435456` | int 1–1TiB. Multi-slot route: total request bytes allowed to wait in the admission queue |
 | `serve.max_batch_tokens` | `4096` | int 1–1048576 (global trunk-row budget). The daemon clamps unsigned `serve_vmm_batch.max_batch_tokens` load values to this range. |
+| `serve.target_itl_ms` | `220` | int 0–10000 — experimental. Target inter-token latency (ms) for active decode lanes during concurrent prefill on validated families (Gemma 4 on `gfx1151`). `0` disables dynamic prompt chunk capping (also set `HIPFIRE_MIXED_PREFILL_LANES=0` to disable mixed prefill+lane forwards). Env: `HIPFIRE_SERVE_TARGET_ITL_MS`. |
 | `serve.prefill_min_tokens` | `1` | int 1–1048576 (prefill quantum) |
 | `serve.prefix_cache` | `false` | bool — experimental; off by default. When on, live sessions' published prefixes are soft-protected across the paged idle reclaim (unreferenced cache is evicted first; close/TTL releases). |
 | `serve.prefix_cache_max_bytes` | `0` | int 0–1TiB (0 = no retained cache). Bounds retained page bytes and the checkpoint pool. |
@@ -3173,7 +3174,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `serve.swap_dir` | `swap_dir` | `HIPFIRE_SWAP_DIR` | experimental |
 | `serve.swap_disk_bytes` | `swap_disk_bytes` | `HIPFIRE_SWAP_DISK_BYTES` | experimental |
 | `serve.swap_host_bytes` | `swap_host_bytes` | `HIPFIRE_SWAP_HOST_BYTES` | experimental |
-| `serve.target_itl_ms` | `target_itl_ms` |  | experimental |
+| `serve.target_itl_ms` | `target_itl_ms` | `HIPFIRE_SERVE_TARGET_ITL_MS` | experimental |
 | `serve.ui` | `serve_ui` | `HIPFIRE_SERVE_UI` | stable |
 | `serve.vmm_batch` | `serve_vmm_batch` | `HIPFIRE_SERVE_VMM_BATCH` | experimental |
 | `speculation.dflash` | `dflash_mode` | `HIPFIRE_DFLASH_MODE` | stable |

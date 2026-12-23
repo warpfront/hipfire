@@ -432,12 +432,13 @@ impl LaneStore {
 
     /// Whether this staged lane store admits mixed prefill + AR decode lanes.
     pub fn admits_mixed(&self) -> bool {
-        self.alloc.shared
-            && self.exact == LaneRowExact::Off
-            && self.alloc.policy == LaneBackingPolicy::ArenaCopy
-            && self.windows.is_none()
-            && self.head.is_some()
-            && self.vocab.is_some()
+        admits_mixed_flags(
+            self.alloc,
+            self.exact,
+            self.windows.is_some(),
+            self.head.is_some(),
+            self.vocab.is_some(),
+        )
     }
 
     fn commit(&mut self, lane: usize, committed: &[u32]) -> Result<()> {
@@ -1098,6 +1099,21 @@ impl<F: LaneStateFamily> MeshLanes for F {
     }
 }
 
+fn admits_mixed_flags(
+    alloc: LaneAlloc,
+    exact: LaneRowExact,
+    has_windows: bool,
+    has_head: bool,
+    has_vocab: bool,
+) -> bool {
+    alloc.shared
+        && exact == LaneRowExact::Off
+        && alloc.policy == LaneBackingPolicy::ArenaCopy
+        && !has_windows
+        && has_head
+        && has_vocab
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1294,6 +1310,46 @@ mod tests {
             (vec![], vec![0, 1, 2]),
             "one shared row steps alone"
         );
+    }
+
+    #[test]
+    fn admits_mixed_requires_shared_arena_ar_off_exact_with_head_and_vocab() {
+        let base = LaneAlloc {
+            policy: ArenaCopy,
+            shared: true,
+        };
+        assert!(super::admits_mixed_flags(base, Off, false, true, true));
+        assert!(!super::admits_mixed_flags(
+            LaneAlloc {
+                shared: false,
+                ..base
+            },
+            Off,
+            false,
+            true,
+            true
+        ));
+        assert!(!super::admits_mixed_flags(
+            LaneAlloc {
+                policy: DescriptorSwap,
+                ..base
+            },
+            Off,
+            false,
+            true,
+            true
+        ));
+        assert!(!super::admits_mixed_flags(base, Greedy, false, true, true));
+        assert!(!super::admits_mixed_flags(
+            base,
+            GreedySeeded,
+            false,
+            true,
+            true
+        ));
+        assert!(!super::admits_mixed_flags(base, Off, true, true, true));
+        assert!(!super::admits_mixed_flags(base, Off, false, false, true));
+        assert!(!super::admits_mixed_flags(base, Off, false, true, false));
     }
 
     #[test]

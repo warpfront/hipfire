@@ -1767,8 +1767,8 @@ pub static FIELDS: &[ConfigField] = &[
         ValueRule::Integer { min: 0, max: 10_000 },
         true,
         true,
-        Some(SERVE_TARGET_ITL_MS_ENV),
-        "Target inter-token latency (ms) for active decode lanes during concurrent prefill; 0 disables dynamic prompt chunk capping."
+        Some("HIPFIRE_SERVE_TARGET_ITL_MS"),
+        "Experimental: target inter-token latency (ms) for active decode lanes during concurrent prefill on validated families (Gemma 4 on gfx1151); 0 disables dynamic prompt chunk capping (also set HIPFIRE_MIXED_PREFILL_LANES=0 to disable mixed prefill+lane forwards)."
     ),
     field!(
         "serve.prefill_min_tokens",
@@ -17916,4 +17916,26 @@ pub fn layer_set_grammar_error(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod target_itl_tests {
+    use super::{parse_serve_target_itl_ms, SERVE_TARGET_ITL_MS_DEFAULT};
+
+    #[test]
+    fn parse_serve_target_itl_ms_handles_bounds_and_invalid() {
+        assert_eq!(parse_serve_target_itl_ms(None), SERVE_TARGET_ITL_MS_DEFAULT);
+        assert_eq!(parse_serve_target_itl_ms(Some("0")), 0);
+        assert_eq!(parse_serve_target_itl_ms(Some(" 220 ")), 220);
+        assert_eq!(parse_serve_target_itl_ms(Some("10000")), 10_000);
+        assert_eq!(parse_serve_target_itl_ms(Some("99999")), 10_000);
+        assert_eq!(
+            parse_serve_target_itl_ms(Some("-5")),
+            SERVE_TARGET_ITL_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_serve_target_itl_ms(Some("abc")),
+            SERVE_TARGET_ITL_MS_DEFAULT
+        );
+    }
 }

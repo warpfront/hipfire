@@ -517,13 +517,23 @@ impl Scheduler {
             ended.push(self.end(idx, Exit::Aborted));
             return true;
         }
-        // While lanes decode, a prompt epoch runs at most the tick's row
+        // While AR lanes decode, a prompt epoch runs at most the tick's row
         // budget, so a long prompt never stalls them past it (an AR prompt:
-        // a speculative one's drafter owns its chunking).
+        // a speculative one's drafter owns its chunking, and speculative
+        // window lanes do not calibrate the AR dynamic budget so they keep
+        // `row_budget()`).
         let lane_count = self.lanes().count();
         let has_lanes = lane_count > 0;
+        let has_window_lanes = self
+            .lanes()
+            .any(|l| self.reqs[l].as_ref().is_some_and(|r| r.window));
+        let resident_spec = self.run_mut(idx).drafting().is_some();
         let cap = if has_lanes {
-            b.prompt_row_budget(lane_count, self.queue.len()).max(1)
+            if has_window_lanes || resident_spec {
+                b.row_budget().max(1)
+            } else {
+                b.prompt_row_budget(lane_count, self.queue.len()).max(1)
+            }
         } else {
             usize::MAX
         };
@@ -1110,6 +1120,8 @@ mod tests {
         mixed_enabled: bool,
         /// Enable adaptive `prompt_row_budget` (`active_lanes <= 1 || queued > 0 => MAX`).
         adaptive_k1: bool,
+        /// Optional distinct dynamic cap returned by `prompt_row_budget` (to tell it apart from `row_budget`).
+        prompt_budget_override: Option<usize>,
         /// Each request's model state: the tokens it ran.
         state: HashMap<usize, Vec<u32>>,
         /// The device argmax a keep-mode decode left.
@@ -1341,6 +1353,9 @@ mod tests {
         }
 
         fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
+            if let Some(ov) = self.prompt_budget_override {
+                return ov;
+            }
             if self.adaptive_k1 && (active_lanes <= 1 || queued_prompts > 0) {
                 usize::MAX
             } else {
@@ -2992,23 +3007,129 @@ mod tests {
         for idx in [2, 3, 1, 0] {
             s.admit(idx);
         }
-        run_all(&mut s, &mut b);
+        let mut mixed_count = 0usize;
+        while s.busy() {
+            let start = b.calls.len();
+            for e in s.tick(&mut b) {
+                if e.place == Place::Resident {
+                    s.release_resident();
+                }
+            }
+            let tick_calls = &b.calls[start..];
+            let lane_forwards = tick_calls
+                .iter()
+                .filter(|c| matches!(c, Call::Mixed(..) | Call::Lanes(..)))
+                .count();
+            assert!(
+                lane_forwards <= 1,
+                "lanes ran more than once in one tick: {tick_calls:?}"
+            );
+            mixed_count += tick_calls
+                .iter()
+                .filter(|c| matches!(c, Call::Mixed(..)))
+                .count();
+        }
         for (idx, tokens) in reference.iter().enumerate() {
             assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
         }
-        let mixed_count = b
-            .calls
+        assert!(mixed_count > 0, "expected mixed prefill+lanes calls");
+    }
+
+    #[test]
+    fn mixed_prefill_declines_when_resident_prompt_is_speculative() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.row_budget = 2;
+        b.mixed_enabled = true;
+        b.spec.push(0);
+        let mut s = Scheduler::default();
+        s.admit(2);
+        s.admit(3);
+        for _ in 0..3 {
+            s.tick(&mut b);
+        }
+        s.admit(0);
+        run_all(&mut s, &mut b);
+        assert!(
+            !b.calls.iter().any(|c| matches!(c, Call::Mixed(0, ..))),
+            "speculative resident prompt must not run Call::Mixed: {:?}",
+            b.calls
+        );
+    }
+
+    #[test]
+    fn mixed_prefill_declines_and_keeps_row_budget_with_window_lanes() {
+        let mut ps = prompts();
+        ps[0] = (10..20).collect();
+        let mut b = fake(&ps, 4, 4);
+        b.row_budget = 4;
+        b.prompt_budget_override = Some(2);
+        b.mixed_enabled = true;
+        b.windows = true;
+        b.spec.extend([2, 3]);
+        let mut s = Scheduler::default();
+        s.admit(2);
+        s.admit(3);
+        for _ in 0..4 {
+            s.tick(&mut b);
+        }
+        // Admit AR prompt 0 while window lanes decode: must not run Call::Mixed
+        // and must use `row_budget` (4), not `prompt_row_budget` (2).
+        s.admit(0);
+        run_all(&mut s, &mut b);
+        assert!(
+            !b.calls.iter().any(|c| matches!(c, Call::Mixed(..))),
+            "window lanes must not run Call::Mixed: {:?}",
+            b.calls
+        );
+        assert!(
+            b.asks.iter().any(|&(idx, rows)| idx == 0 && rows == 4),
+            "AR prompt beside window lanes must use row_budget=4 (not prompt_budget_override=2): {:?}",
+            b.asks
+        );
+        assert!(
+            !b.asks.iter().any(|&(idx, rows)| idx == 0 && rows == 2),
+            "AR prompt beside window lanes must not call prompt_row_budget: {:?}",
+            b.asks
+        );
+    }
+
+    #[test]
+    fn mixed_prefill_runs_at_most_once_per_tick_when_second_prompt_starts() {
+        let mut ps = prompts();
+        ps[0] = vec![10, 11];
+        ps[1] = vec![20, 21];
+        ps[2] = vec![1];
+        ps[3] = vec![2];
+        let mut b = fake(&ps, 4, 4);
+        b.budget = 6;
+        b.eos = u32::MAX;
+        b.row_budget = 8;
+        b.mixed_enabled = true;
+        let mut s = Scheduler::default();
+        // Park 2 active AR lanes (requests 2 and 3).
+        s.admit(2);
+        s.tick(&mut b);
+        s.admit(3);
+        s.tick(&mut b);
+        // Queue two 2-token prompts (0 and 1): prompt 0 runs `Call::Mixed`,
+        // finishes prefill, emits first token, parks into a lane, and prompt 1
+        // starts inside the same tick. Prompt 1 MUST run separate `Call::Prefill`
+        // (not a second `Call::Mixed`) because `lanes_ran_this_tick` is already set.
+        s.admit(0);
+        s.admit(1);
+        let before = b.calls.len();
+        s.tick(&mut b);
+        let tick_calls = &b.calls[before..];
+        let mixed_in_tick = tick_calls
             .iter()
             .filter(|c| matches!(c, Call::Mixed(..)))
             .count();
-        assert!(mixed_count > 0, "expected mixed prefill+lanes calls");
-        // No tick should emit Call::Mixed immediately followed by Call::Lanes without another tick's work.
-        for win in b.calls.windows(2) {
-            assert!(
-                !(matches!(win[0], Call::Mixed(..)) && matches!(win[1], Call::Lanes(..))),
-                "lanes ran twice in one tick: {win:?}"
-            );
-        }
+        assert_eq!(
+            mixed_in_tick, 1,
+            "at most one Call::Mixed may run in a single tick: {tick_calls:?}"
+        );
+        run_all(&mut s, &mut b);
     }
 
     #[test]

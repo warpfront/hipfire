@@ -87,6 +87,11 @@ pub struct Gemma4Bundle {
     pub eos_tok: u32,
     /// Rows per prefill forward (1 = per-token decode).
     prefill_rows: usize,
+    /// Whether this bundle runs on `gfx1151` (the validated architecture for
+    /// mixed prefill + AR decode lanes and dynamic 64-row chunk capping).
+    is_gfx1151: bool,
+    /// One-shot guard so a sub-grid `max_batch_tokens < 64` warning prints once.
+    warned_sub_grid_cap: bool,
     short_ar_prefill_limit: usize,
     /// Prefill snapshot cache shared by every session plus this
     /// conversation's committed live state; `None` = off.
@@ -140,6 +145,8 @@ impl Gemma4Bundle {
             weights,
             state,
             prefill_rows,
+            is_gfx1151: prefill_rows_for_arch(&gpu.arch, None) >= 128,
+            warned_sub_grid_cap: false,
             short_ar_prefill_limit,
             session: None,
             lanes: None,

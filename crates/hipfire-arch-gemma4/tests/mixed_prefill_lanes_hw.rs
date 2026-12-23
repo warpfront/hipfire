@@ -193,11 +193,12 @@ fn mixed_prefill_with_lanes(
     mixed_prefill_with_lanes_schedule(gpu, bundle, mesh, prompt, &[limit], lane_prompts)
 }
 
-fn mixed_prefill_with_lanes_schedule(
+fn mixed_prefill_with_lanes_resume(
     gpu: &mut Gpu,
     bundle: &mut Gemma4Bundle,
     mesh: &DeviceMesh,
     prompt: &[u32],
+    resume: usize,
     limits: &[usize],
     lane_prompts: &[Vec<u32>],
 ) -> Result<(Run, Vec<Vec<u32>>), String> {
@@ -231,8 +232,12 @@ fn mixed_prefill_with_lanes_schedule(
         }
 
         poison_resident_kv(&mut gpus.devices[0], &mut bundle.state, 0xA5);
+        if resume > 0 {
+            bundle.prefill(&mut gpus.devices[0], &prompt[..resume], 0, SessionRoute::Ar)?;
+        }
         let request = runner.begin(&*bundle, gpus)?;
-        bundle.begin_prompt(gpus, prompt, 0)?;
+        let reused = if resume > 0 { resume } else { 0 };
+        bundle.begin_prompt(gpus, prompt, reused)?;
         let (mut start, mut chunks, mut step) = (bundle.position(), Vec::new(), 0usize);
         let mut lane_tokens: Vec<Vec<u32>> = seeds.iter().map(|&s| vec![s]).collect();
         let mut cur_toks = seeds;
@@ -281,6 +286,89 @@ fn mixed_prefill_with_lanes_schedule(
             },
             lane_tokens,
         ))
+    })
+}
+
+fn mixed_prefill_with_lanes_schedule(
+    gpu: &mut Gpu,
+    bundle: &mut Gemma4Bundle,
+    mesh: &DeviceMesh,
+    prompt: &[u32],
+    limits: &[usize],
+    lane_prompts: &[Vec<u32>],
+) -> Result<(Run, Vec<Vec<u32>>), String> {
+    mixed_prefill_with_lanes_resume(gpu, bundle, mesh, prompt, 0, limits, lane_prompts)
+}
+
+/// Compare full lane logits from one mixed step (`P + 4`) against one
+/// standalone `LaneRows` step (`4`) on the exact same parked lane states.
+fn one_step_lane_logits(
+    gpu: &mut Gpu,
+    bundle: &mut Gemma4Bundle,
+    mesh: &DeviceMesh,
+    lane_prompts: &[Vec<u32>],
+    mixed_prompt: Option<(&[u32], usize)>,
+) -> Result<Vec<Vec<f32>>, String> {
+    let n_layers = bundle.config.n_layers;
+    Gpus::lend_single(gpu, mesh, n_layers, |gpus| {
+        let mut runner = MeshRunner::new(mesh.clone())?;
+        let mut seeds = Vec::with_capacity(lane_prompts.len());
+        for (i, lp) in lane_prompts.iter().enumerate() {
+            let req = runner.begin(&*bundle, gpus)?;
+            bundle.begin_prompt(gpus, lp, 0)?;
+            let logits = loop {
+                let (_, logits) = runner.prompt_epoch(&req, &mut *bundle, gpus, lp, usize::MAX)?;
+                if let Some(l) = logits {
+                    break l;
+                }
+            };
+            let first = logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(idx, _)| idx as u32)
+                .unwrap();
+            let tag = (i + 1) as u64;
+            bundle
+                .mesh_lanes()
+                .ok_or("no lanes")?
+                .park(gpus, tag, lp, &[], first, 64)
+                .map_err(|e| format!("park lane {tag}: {e}"))?;
+            seeds.push(first);
+            runner.end(req, gpus)?;
+        }
+        let lane_rows: Vec<(u64, u32, LanePick)> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, &tok)| ((i + 1) as u64, tok, LanePick::GreedyLogits))
+            .collect();
+        let outs = if let Some((prompt, limit)) = mixed_prompt {
+            let req = runner.begin(&*bundle, gpus)?;
+            bundle.begin_prompt(gpus, prompt, 0)?;
+            let Some((_, outs)) = bundle
+                .mesh_lanes()
+                .ok_or("no lanes")?
+                .step_lanes_with_prompt(gpus, &req, prompt, limit, &lane_rows)?
+            else {
+                return Err("expected mixed step to admit".into());
+            };
+            runner.end(req, gpus)?;
+            outs
+        } else {
+            bundle
+                .mesh_lanes()
+                .ok_or("no lanes")?
+                .step_lanes(gpus, &lane_rows)?
+        };
+        for i in 0..lane_prompts.len() {
+            bundle.mesh_lanes().unwrap().free_lane((i + 1) as u64);
+        }
+        outs.into_iter()
+            .map(|out| match out {
+                DecodeOut::Logits(v) => Ok(v),
+                _ => Err("expected GreedyLogits output".into()),
+            })
+            .collect()
     })
 }
 
@@ -562,4 +650,88 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
         "E1_MIX_DYN expected mixed steps on every multi-row chunk, got {steps} of {}",
         mix_dyn.chunks.len()
     );
+
+    // Part 4 (N5): Off-grid resume (pos=100 -> 2330) mixed with 4 active AR lanes.
+    let offgrid_prompt = tokens(4100, 2330);
+    poison_resident_kv(&mut gpu, &mut bundle.state, 0x5A);
+    bundle
+        .prefill(&mut gpu, &offgrid_prompt[..100], 0, SessionRoute::Ar)
+        .unwrap();
+    let offgrid_ref = engine_prefill(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &offgrid_prompt,
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    let (offgrid_mix, offgrid_lanes) = mixed_prefill_with_lanes_resume(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &offgrid_prompt,
+        100,
+        &[128],
+        &lane_prompts,
+    )
+    .unwrap();
+    let kv_diff = first_kv_diff(&offgrid_ref, &offgrid_mix);
+    let (l_exact, l_diffs, l_max, kld, top1) =
+        logit_stats(&offgrid_ref.logits, &offgrid_mix.logits);
+    let offgrid_steps = offgrid_lanes[0].len() - 1;
+    println!(
+        "E1_MIX_OFFGRID|resume 100 to 2330|limit=128|u_chunks={:?}|c_chunks={:?}|kv_exact={}|kv_diff={:?}|logits_exact={l_exact}|l_diffs={l_diffs}|max_abs={l_max:.3e}|kld={kld:.3e}|top1_eq={top1}|lane_steps={offgrid_steps}",
+        offgrid_ref.chunks,
+        offgrid_mix.chunks,
+        kv_diff.is_none(),
+        kv_diff,
+    );
+    assert!(kv_diff.is_none(), "E1_MIX_OFFGRID KV diff: {kv_diff:?}");
+    assert!(l_exact, "E1_MIX_OFFGRID logits diff max={l_max}");
+    assert!(
+        offgrid_steps >= offgrid_mix.chunks.len() - 1,
+        "E1_MIX_OFFGRID expected mixed steps on multi-row chunks, got {offgrid_steps}"
+    );
+
+    // Part 5 (S3): Assert per-lane logit KLD and top-1 agreement of mixed P+4
+    // decode rows against standalone 4-lane decode on 4 real English prompts.
+    let real_lane_texts = [
+        "Explain the difference between a mutex and a semaphore in one short paragraph.",
+        "Write a concise Rust function that computes the greatest common divisor of two u64 integers.",
+        "List three reasons why paged KV caches reduce memory fragmentation during LLM serving.",
+        "Summarize how rotary position embeddings encode relative token distances in attention.",
+    ];
+    let real_lane_prompts: Vec<Vec<u32>> = real_lane_texts
+        .iter()
+        .map(|s| tokenizer.encode(s, true))
+        .collect();
+    let standalone_logits =
+        one_step_lane_logits(&mut gpu, &mut bundle, &mesh, &real_lane_prompts, None).unwrap();
+    let real_mix_prompt = tokens(4200, 512);
+    for limit in [128usize, 192, 256] {
+        let mixed_logits = one_step_lane_logits(
+            &mut gpu,
+            &mut bundle,
+            &mesh,
+            &real_lane_prompts,
+            Some((&real_mix_prompt, limit)),
+        )
+        .unwrap();
+        assert_eq!(mixed_logits.len(), standalone_logits.len());
+        for (i, (ref_row, mix_row)) in standalone_logits.iter().zip(&mixed_logits).enumerate() {
+            let (_exact, _diffs, max_abs, lane_kld, lane_top1) = logit_stats(ref_row, mix_row);
+            println!(
+                "E1_MIX_LANE_LOGITS|limit={limit}|lane={i}|max_abs={max_abs:.3e}|kld={lane_kld:.3e}|top1_eq={lane_top1}"
+            );
+            assert!(
+                lane_top1,
+                "E1_MIX_LANE_LOGITS limit={limit} lane={i}: top1 mismatch (max_abs={max_abs:.3e}, kld={lane_kld:.3e})"
+            );
+            assert!(
+                lane_kld <= 1e-2,
+                "E1_MIX_LANE_LOGITS limit={limit} lane={i}: KLD {lane_kld:.3e} exceeds 1e-2"
+            );
+        }
+    }
 }

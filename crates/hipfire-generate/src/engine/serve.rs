@@ -496,6 +496,8 @@ struct Ctx<'a> {
     speculator: &'a mut Option<Box<dyn Speculator>>,
     max_batch_tokens: usize,
     route: GenerationRoute,
+    /// Cached `HIPFIRE_MIXED_PREFILL_LANES=0` kill-switch for this tick.
+    mixed_prefill_lanes_disabled: bool,
     /// State moved and its reset did not complete. Stop before the next epoch.
     transfer_failure: Option<String>,
     sep_prefill_tick: &'a mut Option<(usize, Instant)>,
@@ -2061,6 +2063,12 @@ impl<'a> Ctx<'a> {
             speculator,
             max_batch_tokens,
             route,
+            mixed_prefill_lanes_disabled: hipfire_config::developer_var(
+                "HIPFIRE_MIXED_PREFILL_LANES",
+            )
+            .ok()
+            .as_deref()
+                == Some("0"),
             transfer_failure: None,
             sep_prefill_tick,
         })
@@ -2324,39 +2332,20 @@ impl Batch for Ctx<'_> {
     }
 
     fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
-        let mixed = self.supports_mixed_prefill_lanes();
-        let (grid_step, max_chunk) = self
-            .state
-            .mesh_family()
-            .map_or((64, 256), |f| (f.prompt_grid_step(), f.max_prefill_chunk()));
-        self.sched
-            .prompt_budget
-            .choose(hipfire_engine::budget::BudgetQuery {
-                active_lanes,
-                queued_prompts,
-                mixed,
-                target_itl_ms: hipfire_config::serve_target_itl_ms(),
-                operator_cap: self.max_batch_tokens,
-                grid_step,
-                max_chunk,
-            })
+        prompt_row_budget_for_state(
+            self.route,
+            self.state,
+            self.sched,
+            self.max_batch_tokens,
+            self.mixed_prefill_lanes_disabled,
+            active_lanes,
+            queued_prompts,
+            hipfire_config::serve_target_itl_ms(),
+        )
     }
 
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
-        if hipfire_config::developer_var("HIPFIRE_MIXED_PREFILL_LANES")
-            .ok()
-            .as_deref()
-            == Some("0")
-            || self.route == GenerationRoute::Deepseek4Ar
-        {
-            return false;
-        }
-        self.state.mesh_family().is_some_and(|family| {
-            family.supports_mixed_prefill_lanes()
-                && family
-                    .mesh_lanes()
-                    .is_some_and(|lanes| lanes.admits_mixed())
-        })
+        supports_mixed_for_state(self.route, self.state, self.mixed_prefill_lanes_disabled)
     }
 
     /// The singleton's request start on the resident state: the session plan
@@ -2550,13 +2539,11 @@ impl Batch for Ctx<'_> {
         rows: Range<usize>,
         lane_rows: &[(usize, u32, bool)],
     ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<Next>)>, String> {
-        if hipfire_config::developer_var("HIPFIRE_MIXED_PREFILL_LANES")
-            .ok()
-            .as_deref()
-            == Some("0")
-            || self.route == GenerationRoute::Deepseek4Ar
-        {
+        if self.mixed_prefill_lanes_disabled || self.route == GenerationRoute::Deepseek4Ar {
             return Ok(None);
+        }
+        if let Some(reason) = self.runner.quarantined() {
+            return Err(reason.to_owned());
         }
         let tagged: Vec<_> = lane_rows
             .iter()
@@ -2604,23 +2591,45 @@ impl Batch for Ctx<'_> {
             else {
                 return Ok(None);
             };
-            lanes.step_lanes_with_prompt(self.gpus, request, &live.prompt, rows.len(), &tagged)?
+            match lanes.step_lanes_with_prompt(
+                self.gpus,
+                request,
+                &live.prompt,
+                rows.len(),
+                &tagged,
+            ) {
+                Ok(out) => out,
+                Err(error) => {
+                    // A partial mixed forward may have touched both resident
+                    // and lane state after AR tokens already streamed; drain
+                    // and quarantine on drain failure rather than re-running.
+                    if let Err(drain_err) = self.gpus.drain_mesh_edges() {
+                        self.runner.quarantine(
+                            self.gpus,
+                            format!("mixed prefill+lanes drain: {drain_err}"),
+                        );
+                    }
+                    return Err(error);
+                }
+            }
         };
         let Some(((end, logits), lane_outs)) = out else {
             return Ok(None);
         };
         let ran = end.saturating_sub(rows.start);
-        let grid_step = self
+        if let Some((grid_step, _)) = self
             .state
             .mesh_family()
-            .map_or(64, |f| f.prompt_grid_step());
-        self.sched.prompt_budget.observe_prefill(
-            true,
-            lane_rows.len(),
-            ran,
-            t0.elapsed().as_secs_f64() * 1000.0,
-            grid_step,
-        );
+            .and_then(|f| f.dynamic_prompt_chunk_bounds())
+        {
+            self.sched.prompt_budget.observe_prefill(
+                true,
+                lane_rows.len(),
+                ran,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                grid_step,
+            );
+        }
         if logits.is_some() {
             if let Some(live) = self.lives[idx].as_mut() {
                 live.prompt_done = Some(Instant::now());
@@ -2993,22 +3002,26 @@ impl Batch for Ctx<'_> {
                     }
                 }
             })?;
-        let grid_step = self
+        if let Some((grid_step, _)) = self
             .state
             .mesh_family()
-            .map_or(64, |f| f.prompt_grid_step());
-        if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
-            self.sched.prompt_budget.observe_prefill(
-                false,
-                rows.len(),
-                pre_rows,
-                pre_t0.elapsed().as_secs_f64() * 1000.0,
-                grid_step,
-            );
+            .and_then(|f| f.dynamic_prompt_chunk_bounds())
+        {
+            if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
+                self.sched.prompt_budget.observe_prefill(
+                    false,
+                    rows.len(),
+                    pre_rows,
+                    pre_t0.elapsed().as_secs_f64() * 1000.0,
+                    grid_step,
+                );
+            } else {
+                self.sched
+                    .prompt_budget
+                    .observe_decode(rows.len(), t0.elapsed().as_secs_f64() * 1000.0);
+            }
         } else {
-            self.sched
-                .prompt_budget
-                .observe_decode(rows.len(), t0.elapsed().as_secs_f64() * 1000.0);
+            self.sep_prefill_tick.take();
         }
         Ok(outs
             .into_iter()
@@ -3164,6 +3177,56 @@ impl Batch for Ctx<'_> {
             batch_admission: Some((&live.key, live.admission)),
         })
     }
+}
+
+fn supports_mixed_for_state(
+    route: GenerationRoute,
+    state: &mut dyn ArchModel,
+    mixed_disabled: bool,
+) -> bool {
+    if mixed_disabled || route == GenerationRoute::Deepseek4Ar {
+        return false;
+    }
+    state.mesh_family().is_some_and(|family| {
+        family.supports_mixed_prefill_lanes()
+            && family
+                .mesh_lanes()
+                .is_some_and(|lanes| lanes.admits_mixed())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_row_budget_for_state(
+    route: GenerationRoute,
+    state: &mut dyn ArchModel,
+    sched: &mut ContinuousBatchScheduler,
+    max_batch_tokens: usize,
+    mixed_disabled: bool,
+    active_lanes: usize,
+    queued_prompts: usize,
+    target_itl_ms: u64,
+) -> usize {
+    if route == GenerationRoute::Deepseek4Ar {
+        return max_batch_tokens;
+    }
+    let Some((grid_step, max_chunk)) = state
+        .mesh_family()
+        .and_then(|f| f.dynamic_prompt_chunk_bounds())
+    else {
+        return max_batch_tokens;
+    };
+    let mixed = supports_mixed_for_state(route, state, mixed_disabled);
+    sched
+        .prompt_budget
+        .choose(hipfire_engine::budget::BudgetQuery {
+            active_lanes,
+            queued_prompts,
+            mixed,
+            target_itl_ms,
+            operator_cap: max_batch_tokens,
+            grid_step,
+            max_chunk,
+        })
 }
 
 #[cfg(test)]
@@ -3918,5 +3981,238 @@ mod tests {
             wire.iter().any(|line| line["finish_reason"] == "aborted"),
             "{wire:?}"
         );
+    }
+
+    #[test]
+    fn mixed_route_and_dynamic_budget_guards_exclude_non_opted_families_and_kills() {
+        use hipfire_dispatch::pipeline::step_graph::StepGraph;
+        use hipfire_runtime::arch_model::ArchModel;
+        use hipfire_runtime::llama::KvCache;
+        use hipfire_runtime::mesh_family::{EpochInput, LaneTransferError, MeshFamily, MeshLanes};
+        use hipfire_runtime::multi_gpu::executor::{MeshRoute, MeshStepBindings};
+        use hipfire_runtime::spec::Speculator;
+        use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
+
+        struct StubModel {
+            bounds: Option<(usize, usize)>,
+            supports_mixed: bool,
+            admits_mixed: bool,
+        }
+
+        impl MeshLanes for StubModel {
+            fn lane_capacity(&self) -> usize {
+                4
+            }
+            fn free_lanes(&self) -> usize {
+                4
+            }
+            fn lane_rows(&self) -> usize {
+                4
+            }
+            fn admits_mixed(&self) -> bool {
+                self.admits_mixed
+            }
+            fn park(
+                &mut self,
+                _: &mut Gpus,
+                _: u64,
+                _: &[u32],
+                _: &[u32],
+                _: u32,
+                _: usize,
+            ) -> std::result::Result<(), LaneTransferError> {
+                unreachable!()
+            }
+            fn unpark(
+                &mut self,
+                _: &mut Gpus,
+                _: u64,
+                _: &[u32],
+                _: Option<&mut dyn Speculator>,
+            ) -> std::result::Result<(), LaneTransferError> {
+                unreachable!()
+            }
+            fn step_lanes(
+                &mut self,
+                _: &mut Gpus,
+                _: &[(u64, u32, LanePick)],
+            ) -> Result<Vec<DecodeOut>, String> {
+                unreachable!()
+            }
+            fn free_lane(&mut self, _: u64) {}
+        }
+
+        impl MeshFamily for StubModel {
+            fn step_graph(&self, _: bool, _: bool) -> Result<StepGraph, String> {
+                unreachable!()
+            }
+            fn manifest(&self) -> (&[WeightEntry], &[StateEntry]) {
+                (&[], &[])
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn admit(&self, _: &Gpus) -> Result<(), String> {
+                Ok(())
+            }
+            fn position(&self) -> usize {
+                0
+            }
+            fn begin_prompt(&mut self, _: &mut Gpus, _: &[u32], _: usize) -> Result<(), String> {
+                unreachable!()
+            }
+            fn next_prompt_rows(
+                &mut self,
+                _: &mut Gpus,
+                _: &[u32],
+                _: usize,
+            ) -> Result<usize, String> {
+                unreachable!()
+            }
+            fn prompt_rows_done(
+                &mut self,
+                _: &mut Gpus,
+                _: &[u32],
+                _: usize,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            fn prepare_epoch(
+                &mut self,
+                _: &mut Gpus,
+                _: MeshRoute,
+                _: usize,
+            ) -> Result<usize, String> {
+                unreachable!()
+            }
+            fn with_bindings(
+                &mut self,
+                _: EpochInput<'_>,
+                _: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<(), String>,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+                Some(self)
+            }
+            fn supports_mixed_prefill_lanes(&self) -> bool {
+                self.supports_mixed
+            }
+            fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
+                self.bounds
+            }
+        }
+
+        impl ArchModel for StubModel {
+            fn dim(&self) -> usize {
+                16
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "stub"
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
+                None
+            }
+            fn mesh_family(&mut self) -> Option<&mut dyn MeshFamily> {
+                Some(self)
+            }
+            fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let mut sched = ContinuousBatchScheduler::new(4, 4096);
+        let mut opted = StubModel {
+            bounds: Some((64, 256)),
+            supports_mixed: true,
+            admits_mixed: true,
+        };
+        assert!(supports_mixed_for_state(
+            GenerationRoute::Gemma4Ar,
+            &mut opted,
+            false
+        ));
+        assert!(!supports_mixed_for_state(
+            GenerationRoute::Gemma4Ar,
+            &mut opted,
+            true
+        ));
+        assert!(!supports_mixed_for_state(
+            GenerationRoute::Deepseek4Ar,
+            &mut opted,
+            false
+        ));
+
+        // Opted-in family delegates to PromptBudget::choose (cold probe 192 at k=4, Q=0).
+        assert_eq!(
+            prompt_row_budget_for_state(
+                GenerationRoute::Gemma4Ar,
+                &mut opted,
+                &mut sched,
+                4096,
+                false,
+                4,
+                0,
+                220
+            ),
+            192
+        );
+        // DeepSeek4 route always stays at operator max_batch_tokens.
+        assert_eq!(
+            prompt_row_budget_for_state(
+                GenerationRoute::Deepseek4Ar,
+                &mut opted,
+                &mut sched,
+                4096,
+                false,
+                4,
+                0,
+                220
+            ),
+            4096
+        );
+        // Non-opted family (bounds = None: e.g. Qwen4, MiniMax, Gemma4 non-gfx1151)
+        // always stays at operator max_batch_tokens.
+        let mut non_opted = StubModel {
+            bounds: None,
+            supports_mixed: false,
+            admits_mixed: true,
+        };
+        assert!(!supports_mixed_for_state(
+            GenerationRoute::Qwen4Ar,
+            &mut non_opted,
+            false
+        ));
+        assert_eq!(
+            prompt_row_budget_for_state(
+                GenerationRoute::Qwen4Ar,
+                &mut non_opted,
+                &mut sched,
+                4096,
+                false,
+                4,
+                0,
+                220
+            ),
+            4096
+        );
+        // Exact / non-admitting lanes decline mixed execution.
+        let mut exact_lanes = StubModel {
+            bounds: Some((64, 256)),
+            supports_mixed: true,
+            admits_mixed: false,
+        };
+        assert!(!supports_mixed_for_state(
+            GenerationRoute::Gemma4Ar,
+            &mut exact_lanes,
+            false
+        ));
     }
 }
