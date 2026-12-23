@@ -95,6 +95,7 @@ impl VisionEncoder for DotsOcrBundle {
         &self,
         gpu: &mut Gpu,
         payload: &ImagePayload,
+        _sole_image: bool,
         abort: &dyn Fn() -> bool,
     ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
         let img = preprocess_dots_ocr_payload(payload)?;
@@ -446,8 +447,8 @@ mod tests {
                     "unexpected message: {msg}"
                 );
             }
-            Err(VisionEncodeError::Device(msg)) => {
-                panic!("corrupt image bytes misclassified as Device error: {msg}");
+            Err(e @ (VisionEncodeError::Device(_) | VisionEncodeError::TerminalSync(_))) => {
+                panic!("corrupt image bytes misclassified as a device error: {e:?}");
             }
             Ok(_) => panic!("corrupt image bytes must fail preprocess"),
         }

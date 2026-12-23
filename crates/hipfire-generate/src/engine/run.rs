@@ -157,7 +157,7 @@ fn prepare_reuse(
         super::serve::peek_reuse_media,
         |model, gpu, mm, estimate, stdout| {
             apply_media_prep(
-                prepare_prefill_media(model, gpu, mm.expanded, mm.payloads, estimate, id),
+                prepare_prefill_media(model, gpu, stdout, mm.expanded, mm.payloads, estimate, id),
                 route,
                 stdout,
                 id,
@@ -488,6 +488,7 @@ impl Job<'_> {
                     prepare_prefill_media(
                         &*state,
                         &mut gpus.devices[0],
+                        stdout,
                         mm.expanded,
                         mm.payloads,
                         reused,
@@ -824,6 +825,7 @@ impl Job<'_> {
                     prepare_prefill_media(
                         &*model,
                         &mut gpus.devices[0],
+                        stdout,
                         mm.expanded,
                         mm.payloads,
                         reused,

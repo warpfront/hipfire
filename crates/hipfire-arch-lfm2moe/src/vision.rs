@@ -32,6 +32,7 @@ impl VisionEncoder for Lfm2MoeBundle {
         &self,
         gpu: &mut Gpu,
         payload: &ImagePayload,
+        _sole_image: bool,
         abort: &dyn Fn() -> bool,
     ) -> Result<Option<GpuTensor>, VisionEncodeError> {
         let (Some(cfg), Some(weights)) = (&self.vision_config, &self.vision_weights) else {
