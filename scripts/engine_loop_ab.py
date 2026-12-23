@@ -838,18 +838,23 @@ def miscounted(rows, eos_ids):
 
 
 def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False,
-            eos_row=False, spec_eos=False):
+            eos_row=False, spec_eos=False, eos_drift=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
     the legacy loop restarts every turn cold (route key `legacy_cold`), so the
     multi_turn reuse is judged on the engine arm, as MORE_REUSE. eos_row (route
     key `multi_turn_eos_row`): after a turn that stopped on EOS the legacy loop
     keeps one more row of the next prompt than the engine (the template's row
-    after the EOS), so the engine reuses exactly one token fewer. spec_eos (route
-    key `legacy_spec_eos`, intended diff 8): the legacy speculative window commits
-    and counts the terminal EOS; the engine ends on it uncommitted."""
+    after the EOS), so the engine reuses exactly one token fewer. eos_drift (route
+    key `multi_turn_eos_row_drift`): on such a turn the engine prefills the row
+    after the EOS that legacy decoded through its one-row path, so its tokens may
+    differ; that turn and the later turns (another history) are not compared.
+    spec_eos (route key `legacy_spec_eos`, intended diff 8): the legacy
+    speculative window commits and counts the terminal EOS; the engine ends on it
+    uncommitted."""
     notes = []
     more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
+    drift_at = None
 
     def note(kind, text):
         notes.append([kind, text])
@@ -878,6 +883,12 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             note(UNEXERCISED, "the probe hit its budget before EOS")
         if sc == "multi_turn" and i > 0 and not legacy_cold and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
+        if drift_at is not None:
+            if not dy.get("cached_tokens"):
+                note(UNEXERCISED, f"[{i}] the engine reused no prefix")
+            note(INTENDED, f"[{i}] follows the EOS-row drift of [{drift_at}]: not compared")
+            continue
+        eos_row_turn = False
         # reuse the legacy loop may lack (one live session record): judged on the
         # engine arm; more reuse than legacy over the same prompt is intended
         if sc in more_reuse and i >= more_reuse[sc]:
@@ -892,6 +903,7 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             cx, cy = dx.get("cached_tokens") or 0, dy.get("cached_tokens") or 0
             if cx == cy + 1 and cx + (dx.get("prefill_tokens") or 0) == cy + (dy.get("prefill_tokens") or 0):
                 note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx} (the row after EOS)")
+                eos_row_turn = True
                 dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
         if sc == "abort_prefill" and i == 0 and x["events"]:
             note(UNEXERCISED, f"abort landed after {len(x['events'])} decode events, not in prefill")
@@ -906,6 +918,11 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             for f, xs, ys in (("events", x["events"], y["events"]), ("ids", toks(x), toks(y))):
                 if xs[:len(ys)] != ys[:len(xs)]:
                     note(DIFF, f"{f} diverge before the abort")
+            continue
+        if eos_drift and eos_row_turn and x["events"] != y["events"]:
+            note(INTENDED, f"[{i}] tokens differ after the EOS row ({x['sha']} vs {y['sha']}): "
+                           "legacy decoded the row, the engine prefilled it")
+            drift_at = i
             continue
         if x["events"] != y["events"]:
             note(DIFF, f"[{i}] tokens differ ({x['sha']} vs {y['sha']})")
@@ -1013,7 +1030,7 @@ def judge(res, route, tvd_max, perf=None):
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
                                 "drafter" in route.get("load", {}), route.get("eos_ids", ()),
                                 route.get("legacy_cold", False), route.get("multi_turn_eos_row", False),
-                                route.get("legacy_spec_eos", False))
+                                route.get("legacy_spec_eos", False), route.get("multi_turn_eos_row_drift", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1315,6 +1332,17 @@ def self_test():
     assert st("multi_turn", ms, m1, eos_row=True) == "intended"
     assert st("multi_turn", ms, [ms[0], r("b", cached_tokens=6, prefill_tokens=3)], eos_row=True) == "diff"
     assert st("multi_turn", mw, [mw[0], r("b", cached_tokens=7, prefill_tokens=2)], eos_row=True) == "diff"
+    # multi_turn_eos_row_drift: the turn after the EOS row may decode other tokens; later turns are not compared
+    m3 = [*ms, r("c", cached_tokens=12, prefill_tokens=3)]
+    d3 = [ms[0], r("x", cached_tokens=7, prefill_tokens=2, finish_reason="length"), r("y", cached_tokens=10, prefill_tokens=6)]
+    drift = {"eos_row": True, "eos_drift": True}
+    assert st("multi_turn", m3, d3, eos_row=True) == "diff"
+    assert st("multi_turn", m3, d3, **drift) == "intended"
+    assert st("multi_turn", m3, [*d3[:2], r("y", cached_tokens=0, prefill_tokens=16)], **drift) == "unexercised"
+    assert st("multi_turn", m3, [ms[0], r("x", cached_tokens=6, prefill_tokens=3), d3[2]], **drift) == "diff"  # not the EOS row
+    assert st("multi_turn", m3, [*m1, r("y", cached_tokens=11, prefill_tokens=4)], **drift) == "diff"  # equal turn, then a diff
+    m3l = [r("a", cached_tokens=0, prefill_tokens=5, finish_reason="length"), *m3[1:]]
+    assert st("multi_turn", m3l, [m3l[0], *d3[1:]], **drift) == "diff"  # no EOS before the turn
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 
@@ -2100,6 +2128,14 @@ def conc_self_test():
     def turn0_ok(a):  # turn 0 equal to C1: the follow-up's first id must match
         a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
     assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
+    # lane_drift_after_length (HIPF-1600): a follow-up to a C1 turn cut at the token cap skips the check
+    def turn0_stop(a):
+        turn0_ok(a)
+        for key in ("multiturn/1/1/0/0", "multiturn/4/1/0/0"):
+            a["reqs"][key]["done"]["finish_reason"] = "stop"
+    cut = {**lane_drift, "lane_drift_max_frac": 0.9, "lane_drift_after_length": True}
+    assert dj(turn0_ok, cut)["ok"] and dj(turn0_ok, cut)["engine"]["engine-noslots"]["lane_drift"]["c1_ne_cn"] == 1
+    assert bad_req in dj(turn0_stop, cut)["fails"]  # turn 0 stopped before the cap: still checked
     def k1_drift(a):
         a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
     # the k=1 request is also the C1 of its k=4 twin, which then no longer starts like it
@@ -4121,6 +4157,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
                 wl, kk, rnd, conv, turn = k.split("/")
                 # a follow-up whose earlier turn drifted answers another prompt than its C1 twin
                 if not drift_k(k) or any(f"{wl}/{kk}/{rnd}/{conv}/{t}" in r["c1_ne_cn"] for t in range(int(turn))):
+                    continue
+                # route key: a follow-up to a turn cut at the token cap is an open prompt whose first id can tie
+                prev = (reqs.get(f"{wl}/1/{rnd}/{conv}/{int(turn) - 1}") or {}).get("done") or {}
+                if c.get("lane_drift_after_length") and int(turn) > 0 and prev.get("finish_reason") == "length":
                     continue
                 (f, l, n_, fin), (f1, l1, n1, fin1) = first_last(reqs[k]), first_last(reqs[at(k, 1)])
                 if f != f1 or fin != fin1 or (fin == "stop" and l != l1) or (fin == "length" and n_ != n1):

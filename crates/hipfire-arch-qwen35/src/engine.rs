@@ -592,6 +592,33 @@ fn descs_as_bytes(v: &[VmmKvSlotDesc]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnparkRestore {
+    None,
+    TurnStart,
+    Ring(usize),
+}
+
+fn select_unpark_restore(
+    keep: usize,
+    expected_hash: u64,
+    turn_start: Option<(usize, u64)>,
+    checkpoints: impl DoubleEndedIterator<Item = (usize, u64)> + ExactSizeIterator,
+) -> Option<UnparkRestore> {
+    if let Some((pos, hash)) = turn_start {
+        if pos == keep && (hash == 0 || hash == expected_hash) {
+            return Some(UnparkRestore::TurnStart);
+        }
+    }
+    checkpoints
+        .enumerate()
+        .rev()
+        .find_map(|(idx, (pos, hash))| {
+            (pos == keep && (hash == 0 || hash == expected_hash))
+                .then_some(UnparkRestore::Ring(idx))
+        })
+}
+
 /// Run one lane epoch over the staged `DescriptorSwap` lanes.
 fn run_lane_epoch(
     cfg: &Qwen35Config,
@@ -1441,11 +1468,6 @@ impl LaneStateFamily for Qwen35Bundle {
                 "compacted lane KV cannot unpark".into(),
             ));
         }
-        enum UnparkRestore {
-            None,
-            TurnStart,
-            Ring(usize),
-        }
         let keep = tokens.len().min(lane_pos);
         // DeltaNet is non-reversible: if the caller asks for fewer tokens than
         // the lane's committed position, we can only unpark if the lane has a
@@ -1453,18 +1475,22 @@ impl LaneStateFamily for Qwen35Bundle {
         // leaves the resident state intact.
         let restore = if keep < lane_pos {
             let expected_hash = prefix_fingerprint(&tokens[..keep]);
-            if src.turn_start_ckpt.as_ref().is_some_and(|(pos, snap)| {
-                *pos == keep && (snap.prefix_hash == 0 || snap.prefix_hash == expected_hash)
-            }) {
-                UnparkRestore::TurnStart
-            } else if let Some(idx) = src.checkpoints.iter().rposition(|(pos, snap)| {
-                *pos == keep && (snap.prefix_hash == 0 || snap.prefix_hash == expected_hash)
-            }) {
-                UnparkRestore::Ring(idx)
-            } else {
-                return Err(LaneTransferError::Refused(format!(
-                    "qwen35 lane {lane} at {lane_pos} has no DeltaNet checkpoint at {keep}"
-                )));
+            match select_unpark_restore(
+                keep,
+                expected_hash,
+                src.turn_start_ckpt
+                    .as_ref()
+                    .map(|(pos, snap)| (*pos, snap.prefix_hash)),
+                src.checkpoints
+                    .iter()
+                    .map(|(pos, snap)| (*pos, snap.prefix_hash)),
+            ) {
+                Some(restore) => restore,
+                None => {
+                    return Err(LaneTransferError::Refused(format!(
+                        "qwen35 lane {lane} at {lane_pos} has no DeltaNet checkpoint at {keep}"
+                    )));
+                }
             }
         } else {
             UnparkRestore::None
@@ -1941,20 +1967,23 @@ impl LaneStateFamily for Qwen35Bundle {
     }
 }
 
+fn qwen35_ffn_op_kind(num_experts: usize) -> OpKind {
+    if num_experts > 0 {
+        OpKind::Moe
+    } else {
+        OpKind::GatedMlp
+    }
+}
+
 impl MeshFamily for Qwen35Bundle {
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
-        let ffn_kind = if self.config.num_experts > 0 {
-            OpKind::Moe
-        } else {
-            OpKind::GatedMlp
-        };
         hipfire_runtime::mesh_family::dense_kv_step_graph(
             "Qwen35",
             self.config.n_layers,
             self.config.dim,
             self.config.n_kv_heads * self.config.head_dim,
             self.config.vocab_size,
-            ffn_kind,
+            qwen35_ffn_op_kind(self.config.num_experts),
             head,
             top1,
         )
@@ -2281,6 +2310,64 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestSpeculator {
+        prompt_end: Option<(usize, u64)>,
+        checkpoints: Vec<(usize, u64)>,
+    }
+
+    impl Speculator for TestSpeculator {
+        fn prefill(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: Option<usize>,
+            _: &dyn Fn() -> bool,
+        ) -> std::result::Result<hipfire_runtime::spec::PrefillOutcome, String> {
+            unreachable!()
+        }
+
+        fn step(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: usize,
+            _: u32,
+            _: &[u32],
+            _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+            _: f32,
+            _: usize,
+        ) -> std::result::Result<hipfire_runtime::spec::SpecStep, String> {
+            unreachable!()
+        }
+
+        fn reset(&mut self, _: &mut Gpu) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn block_size(&self) -> usize {
+            1
+        }
+
+        fn ctx_capacity(&self) -> usize {
+            usize::MAX
+        }
+
+        fn checkpoint_prefix_hashes(&self) -> Vec<(usize, u64)> {
+            self.checkpoints.clone()
+        }
+
+        fn prompt_end_checkpoint(&self) -> Option<(usize, u64)> {
+            self.prompt_end
+        }
+
+        fn free(self: Box<Self>, _: &mut Gpu) {}
+    }
+
     #[test]
     fn state_manifest_matches_hybrid_layer_types() {
         let cfg = test_config(false);
@@ -2309,33 +2396,70 @@ mod tests {
     }
 
     #[test]
-    fn step_graph_uses_gated_mlp_for_dense_and_moe_for_moe() {
+    fn spec_reuse_plans_whole_prompt_continuation_and_checkpoints() {
+        let cfg = test_config(false);
+        let mut engine = Qwen35EngineState::new(&cfg);
+        let whole_prompt = [10, 20, 30, 40];
+        engine.commit_live(&whole_prompt);
+        let mut drafter = TestSpeculator {
+            prompt_end: Some((whole_prompt.len(), prefix_fingerprint(&whole_prompt))),
+            ..TestSpeculator::default()
+        };
+        assert_eq!(
+            engine.plan_spec_reuse(&whole_prompt, &drafter, 0),
+            (whole_prompt.len(), None)
+        );
+        drafter.prompt_end = None;
+        assert_eq!(
+            engine.plan_spec_reuse(&whole_prompt, &drafter, 0),
+            (0, None)
+        );
+
+        let continuation = [10, 20, 30, 40, 50];
+        assert_eq!(
+            engine.plan_spec_reuse(&continuation, &drafter, 0),
+            (whole_prompt.len(), None)
+        );
+
+        let divergent = [10, 20, 99, 40];
+        let one_hash = prefix_fingerprint(&divergent[..1]);
+        let two_hash = prefix_fingerprint(&divergent[..2]);
+        let wrong_two_hash = if two_hash ^ 1 == 0 { 2 } else { two_hash ^ 1 };
+        drafter.checkpoints = vec![(1, one_hash), (2, two_hash), (2, wrong_two_hash)];
+        assert_eq!(
+            engine.plan_spec_reuse(&divergent, &drafter, 0),
+            (2, Some(2))
+        );
+    }
+
+    #[test]
+    fn unpark_restore_prefers_matching_turn_start_then_ring_or_refuses() {
+        let hash = 0x1234;
+        assert_eq!(
+            select_unpark_restore(4, hash, Some((4, hash)), [(4, hash)].into_iter()),
+            Some(UnparkRestore::TurnStart)
+        );
+        assert_eq!(
+            select_unpark_restore(
+                4,
+                hash,
+                Some((4, hash + 1)),
+                [(4, hash), (4, hash)].into_iter()
+            ),
+            Some(UnparkRestore::Ring(1))
+        );
+        assert_eq!(
+            select_unpark_restore(4, hash, None, [(4, hash + 1)].into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn step_graph_selects_gated_mlp_for_dense_and_moe_for_moe() {
         let dense = test_config(false);
-        let g_dense = hipfire_runtime::mesh_family::dense_kv_step_graph(
-            "Qwen35",
-            dense.n_layers,
-            dense.dim,
-            dense.n_kv_heads * dense.head_dim,
-            dense.vocab_size,
-            OpKind::GatedMlp,
-            true,
-            false,
-        )
-        .expect("dense step graph");
-        assert!(g_dense.ops().iter().any(|op| op.kind == OpKind::GatedMlp));
+        assert_eq!(qwen35_ffn_op_kind(dense.num_experts), OpKind::GatedMlp);
 
         let moe = test_config(true);
-        let g_moe = hipfire_runtime::mesh_family::dense_kv_step_graph(
-            "Qwen35",
-            moe.n_layers,
-            moe.dim,
-            moe.n_kv_heads * moe.head_dim,
-            moe.vocab_size,
-            OpKind::Moe,
-            true,
-            true,
-        )
-        .expect("moe step graph");
-        assert!(g_moe.ops().iter().any(|op| op.kind == OpKind::Moe));
+        assert_eq!(qwen35_ffn_op_kind(moe.num_experts), OpKind::Moe);
     }
 }
