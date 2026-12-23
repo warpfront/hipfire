@@ -4174,20 +4174,24 @@ mod tests {
         ));
 
         // Only a family with this grid uses the 192-row probe.
-        assert_eq!(
-            prompt_row_budget_for_state(
-                GenerationRoute::Gemma4Ar,
-                &mut opted,
-                &mut sched,
-                4096,
-                false,
-                4,
-                0,
-                220,
-                hipfire_config::LaneRowExact::Off,
-            ),
-            192
-        );
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        for (mode, expected) in [(Off, 192), (Greedy, 4096), (GreedySeeded, 4096)] {
+            assert_eq!(
+                prompt_row_budget_for_state(
+                    GenerationRoute::Gemma4Ar,
+                    &mut opted,
+                    &mut sched,
+                    4096,
+                    false,
+                    4,
+                    0,
+                    220,
+                    mode,
+                ),
+                expected,
+                "{mode:?}"
+            );
+        }
         let mut non_opted = StubModel {
             has_mesh: true,
             bounds: None,
@@ -4199,7 +4203,6 @@ mod tests {
             &mut non_opted,
             false
         ));
-        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
         for route in [
             GenerationRoute::Qwen4Ar,
             GenerationRoute::Deepseek4Ar,
@@ -4227,6 +4230,8 @@ mod tests {
             let slow = choose(&mut sched, 220, Off);
             assert!((1..256).contains(&slow), "{route:?}: {slow}");
             assert!(choose(&mut sched, 600, Off) > 256);
+            let rows = choose(&mut sched, 1, Off);
+            assert!((1..4096).contains(&rows), "{route:?}: {rows}");
             assert_eq!(choose(&mut sched, 0, Off), 4096);
             for mode in [Greedy, GreedySeeded] {
                 for target in [20, 220] {
