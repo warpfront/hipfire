@@ -2157,6 +2157,8 @@ impl KvCache {
     /// Physical bytes the next `ensure_mapped_capacity` would map. Used by
     /// optional caches to yield memory to KV before mapping, with the same
     /// per-tensor chunk plan and current encoding strides as actual growth.
+    /// Past the current encoding's capacity (adaptive KV before a downshift)
+    /// it is the rest of the reserve: the most any tier can map.
     pub fn planned_mapped_growth_bytes(
         &self,
         gpu: &Gpu,
@@ -2208,29 +2210,39 @@ impl KvCache {
                 let granularity = gpu.vmm_granularity(tensor).ok_or_else(|| {
                     hip_bridge::HipError::new(0, "VMM KV tensor has no allocation granularity")
                 })?;
-                let side_cap = vmm_side_cap(
-                    tensor.byte_size(),
-                    stride,
-                    self.physical_cap,
-                    self.admitted_tokens,
-                    mapped,
-                );
-                let plan = KvChunkPlan::new(
-                    stride,
-                    side_cap,
-                    DEFAULT_KV_CHUNK_TOKENS,
-                    granularity,
-                    DEFAULT_VMM_PHYSICAL_CHUNK_BYTES,
-                )
-                .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
-                if let Some(growth) = plan
-                    .growth(mapped, required_tokens)
-                    .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?
+                let encoding_cap = tensor.byte_size() / stride;
+                let growth = if required_tokens > encoding_cap
+                    && required_tokens <= self.context_capacity()
                 {
-                    bytes = bytes.checked_add(growth.size_bytes).ok_or_else(|| {
-                        hip_bridge::HipError::new(0, "VMM KV planned growth overflows usize")
-                    })?;
-                }
+                    // Adaptive KV: the reserve is sized at the floor tier, so tokens
+                    // past what it holds at the current encoding arrive only after a
+                    // downshift, and no tier maps past the reserve. Plan all of it.
+                    let reserve = checked_round_up(tensor.byte_size(), granularity)
+                        .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
+                    reserve.saturating_sub(mapped)
+                } else {
+                    let side_cap = vmm_side_cap(
+                        tensor.byte_size(),
+                        stride,
+                        self.physical_cap,
+                        self.admitted_tokens,
+                        mapped,
+                    );
+                    let plan = KvChunkPlan::new(
+                        stride,
+                        side_cap,
+                        DEFAULT_KV_CHUNK_TOKENS,
+                        granularity,
+                        DEFAULT_VMM_PHYSICAL_CHUNK_BYTES,
+                    )
+                    .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
+                    plan.growth(mapped, required_tokens)
+                        .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?
+                        .map_or(0, |growth| growth.size_bytes)
+                };
+                bytes = bytes.checked_add(growth).ok_or_else(|| {
+                    hip_bridge::HipError::new(0, "VMM KV planned growth overflows usize")
+                })?;
             }
         }
         Ok(bytes)
