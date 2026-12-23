@@ -275,7 +275,7 @@ pub fn glimmer_spec_admission(
     if temp <= 0.01 {
         return GlimmerSpecMode::Greedy;
     }
-    if temp > 1e-6 && min_p.map_or(true, |p| p <= 0.0) && batched_logits_available {
+    if temp > 0.01 && min_p.map_or(true, |p| p <= 0.0) && batched_logits_available {
         return GlimmerSpecMode::ChainSampled;
     }
     GlimmerSpecMode::Off
