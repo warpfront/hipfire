@@ -66,6 +66,11 @@ use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::llama::{weight_gemv, WeightTensor};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+/// Lane rows up to this width run the one-row indexed expert kernels instead
+/// of the grouped routed-expert batch (HIPF-545): the rows rarely share an
+/// expert, and the grouped kernel pads each expert to a 16-slot tile.
+pub(crate) const LANE_ROW_MOE_MAX: usize = 4;
+
 /// Decode one token (eager); returns the full logits vector. Used for prefill,
 /// the warm pass, and wherever a captured decode is not exact.
 pub fn decode_step(
@@ -1197,7 +1202,6 @@ fn forward_rows_impl(
     // share an expert, and the grouped kernel pads each expert to a 16-slot
     // tile. halo 26B-A4B lane forward: 2 rows 39.7 -> 36.6 ms, 3 rows 48.1
     // -> 45.5, 4 rows 55.7 -> 54.6, 8 rows 80.7 -> 90.0 (HIPF-545).
-    const LANE_ROW_MOE_MAX: usize = 4;
     let grouped = batched && !(lanes.is_some() && prefill_rows == 0 && b <= LANE_ROW_MOE_MAX);
     let routed_batch = match state.moe.as_ref() {
         Some(_) if grouped => {

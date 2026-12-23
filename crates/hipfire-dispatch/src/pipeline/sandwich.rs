@@ -27,7 +27,9 @@ use crate::families::gemm::{GemmFamily, GemmParams};
 use crate::families::gemv::{GemvFamily, GemvParams, WeightRef};
 use crate::families::kv_tier::{KvTierInputs, KvTierPlan};
 use crate::families::rotation::{RotationFamily, RotationParams};
-use crate::pipeline::gated_mlp::{execute_gated_mlp, GatedMlpOp, MlpOutput};
+use crate::pipeline::gated_mlp::{
+    execute_gated_mlp, GatedMlpOp, GatedMlpScratch, MlpOutput, RmsNorm,
+};
 use crate::pipeline::steps::{execute_steps, GemvInput, Step};
 use crate::pipeline::RowsRoute;
 use crate::types::{
@@ -2963,6 +2965,10 @@ pub struct ParallelMoeMlpOp<'a> {
     pub post_norm: &'a GpuTensor,
     pub experts: RoutedExperts<'a>,
     pub scratch: RoutedScratch<'a>,
+    /// First row that runs the one-row indexed experts instead of the
+    /// grouped batch (the lane rows of a mixed prefill + lanes forward).
+    /// `None`: every row takes the route the batch admits.
+    pub per_row_from: Option<usize>,
 }
 
 impl ParallelMoeMlpOp<'_> {
@@ -3005,6 +3011,14 @@ impl ParallelMoeMlpOp<'_> {
                 e.gate_up_dtype, e.down_dtype
             )));
         }
+        if let Some(from) = self.per_row_from {
+            if from == 0 || from >= s.rows {
+                return Err(DispatchError::Hip(format!(
+                    "parallel MoE MLP: per_row_from={from} outside 1..{}",
+                    s.rows
+                )));
+            }
+        }
         mlp.validate_layout()
     }
 }
@@ -3029,17 +3043,90 @@ pub fn execute_parallel_moe_mlp(
         gpu.add_f32(r.dense_normed, r.out, s.normed).map_err(hip)?;
         s.norm(gpu, s.normed, op.post_norm, s.normed)?;
     } else {
-        s.norm(gpu, dense_out, op.dense_post_norm, dense_out)?;
-        match r.batch.filter(|_| {
+        let grouped = r.batch.filter(|_| {
             gpu.arch_caps.is_gfx1151() && RoutedExperts::grouped_rows(e.gate_up_dtype, e.down_dtype)
-        }) {
-            Some(b) => {
-                routed_rows_grouped(gpu, ctx, e, &b, s)?;
+        });
+        // HIPF-1666: where the block splits the lane rows off (above), re-run
+        // their dense half as its own `lanes`-row batch on the same ladder.
+        // The call above selects its projection routes by the chunk's full
+        // row count (the MQ4G256V2 tiers admit the bulk prefill block from 64
+        // rows and key the small-batch tiers on the row count too), so the
+        // lane rows would otherwise take different kernels than a standalone
+        // lane forward of the same width, which runs exactly `lanes` rows.
+        // The prompt rows keep the full-batch bytes; only the lane rows'
+        // output rows are overwritten.
+        if let (Some(_), Some(from)) = (grouped, op.per_row_from) {
+            let lanes = s.rows - from;
+            let sc = &op.mlp.scratch;
+            // Each plane is row-major over the stream's rows; the window is
+            // the lane rows' own slice of every plane, so the re-run sees the
+            // same row stride and the same `lanes`-row batch a standalone
+            // lane forward sees.
+            let win = |t: &GpuTensor| -> Result<GpuTensor, DispatchError> {
+                if t.numel() % s.rows != 0 {
+                    return Err(DispatchError::Hip(format!(
+                        "parallel MoE MLP: lane window needs whole rows, got {} elements over {} rows",
+                        t.numel(),
+                        s.rows
+                    )));
+                }
+                let stride = t.numel() / s.rows;
+                t.try_sub_offset(from * stride, lanes * stride)
+                    .map_err(DispatchError::Hip)
+            };
+            let x_w = win(op.mlp.x)?;
+            let gate_w = win(sc.gate)?;
+            let up_w = win(sc.up)?;
+            let act_w = win(sc.act)?;
+            let rot_w = win(sc.x_rot)?;
+            let out_w = win(dense_out)?;
+            let normed_w = op.mlp.pre_norm.map(|n| win(n.normed)).transpose()?;
+            let pre_norm_w = op.mlp.pre_norm.map(|n| RmsNorm {
+                weight: n.weight,
+                eps: n.eps,
+                normed: normed_w.as_ref().expect("pre-norm window view"),
+            });
+            let window = GatedMlpOp {
+                rows: lanes,
+                x: &x_w,
+                pre_norm: pre_norm_w,
+                scratch: GatedMlpScratch {
+                    gate: &gate_w,
+                    up: &up_w,
+                    act: &act_w,
+                    x_rot: &rot_w,
+                },
+                output: MlpOutput::Write(&out_w),
+                ..op.mlp
+            };
+            execute_gated_mlp(gpu, ctx, &window)?;
+        }
+        s.norm(gpu, dense_out, op.dense_post_norm, dense_out)?;
+        match (grouped, op.per_row_from) {
+            (Some(b), Some(from)) => {
+                // A mixed prefill + lanes forward: the prompt rows [0..from)
+                // keep the grouped route, so their bytes stay the plain
+                // prefill's, and the lane rows [from..s.rows) run the one-row
+                // indexed experts, as a pure lane forward of the same width
+                // does (HIPF-1666).
+                routed_rows_grouped(gpu, ctx, e, &b, s, from)?;
+                let n = from * s.hidden;
+                gpu.add_inplace_f32(&dense_out.sub_offset(0, n), &b.out.sub_offset(0, n))
+                    .map_err(hip)?;
+                for row in from..s.rows {
+                    let residual = s.residual.sub_offset(row * s.hidden, s.hidden);
+                    routed_row(gpu, ctx, e, r, &residual, s.hidden, s.eps)?;
+                    let out = dense_out.sub_offset(row * s.hidden, s.hidden);
+                    gpu.add_inplace_f32(&out, r.out).map_err(hip)?;
+                }
+            }
+            (Some(b), None) => {
+                routed_rows_grouped(gpu, ctx, e, &b, s, s.rows)?;
                 gpu.add_inplace_f32(dense_out, b.out).map_err(hip)?;
             }
             // The indexed expert kernels are single-row: route row by row
             // and accumulate into the normed dense output.
-            None => {
+            (None, _) => {
                 for row in 0..s.rows {
                     let residual = s.residual.sub_offset(row * s.hidden, s.hidden);
                     routed_row(gpu, ctx, e, r, &residual, s.hidden, s.eps)?;
@@ -3067,21 +3154,34 @@ pub fn execute_parallel_moe_mlp(
     gpu.add_inplace_f32(s.x, s.normed).map_err(hip)
 }
 
-/// `b.out = experts.post_norm(moe(pre_norm(residual)))` for all `s.rows`
-/// rows: batched router, then the routed slots sorted by expert so each
-/// expert's gate/up and down weights are read once per 16-slot tile.
+/// `b.out[0..rows)` = experts.post_norm(moe(pre_norm(residual[0..rows)])) for
+/// the first `rows` rows: batched router, then the routed slots sorted by
+/// expert so each expert's gate/up and down weights are read once per 16-slot
+/// tile. `rows` may be a prefix of the stream's rows (a mixed prefill + lanes
+/// forward runs the prompt rows grouped and the lane rows per row).
 fn routed_rows_grouped(
     gpu: &mut Gpu,
     ctx: &DispatchCtx,
     e: &RoutedExperts<'_>,
     b: &RoutedBatch<'_>,
     s: SandwichStream<'_>,
+    rows: usize,
 ) -> Result<(), DispatchError> {
     use crate::families::moe::MOE_GROUPED_BLOCK_M;
-    let (rows, hidden, mi, k) = (s.rows, s.hidden, e.hidden_dim, e.top_k);
-    gpu.rmsnorm_batched(s.residual, e.router_norm, b.input, rows, hidden, s.eps)
+    let (hidden, mi, k) = (s.hidden, e.hidden_dim, e.top_k);
+    let residual = s.residual.sub_offset(0, rows * hidden);
+    let input = b.input.sub_offset(0, rows * hidden);
+    let input_rot = b.input_rot.sub_offset(0, rows * hidden);
+    let router_logits = b.router_logits.sub_offset(0, rows * e.n_experts);
+    let topk_indices = b.topk_indices.sub_offset(0, rows * k);
+    let topk_weights = b.topk_weights.sub_offset(0, rows * k);
+    let inverse_perm = b.inverse_perm.sub_offset(0, rows * k);
+    let gate = b.gate.sub_offset(0, rows * k * mi);
+    let up = b.up.sub_offset(0, rows * k * mi);
+    let out = b.out.sub_offset(0, rows * hidden);
+    gpu.rmsnorm_batched(&residual, e.router_norm, &input, rows, hidden, s.eps)
         .map_err(hip)?;
-    scale(gpu, b.input, e.router_input_scale)?;
+    scale(gpu, &input, e.router_input_scale)?;
     // Expert selection is tie-sensitive: the F16-input Q8 WMMA GEMM moves
     // router logits by ~1e-3, which flips near-tied experts and costs
     // prefill KL 0.16 -> 1.19 on 26B-A4B. The batched Q8 GEMV keeps F32
@@ -3089,8 +3189,8 @@ fn routed_rows_grouped(
     if e.router.dtype == DType::Q8_0 {
         gpu.gemm_q8_0_batched_wide_exact(
             e.router.buf,
-            b.input,
-            b.router_logits,
+            &input,
+            &router_logits,
             e.router.m,
             e.router.k,
             rows,
@@ -3101,34 +3201,34 @@ fn routed_rows_grouped(
             gpu,
             ctx,
             &e.router,
-            b.input,
-            b.router_logits,
-            b.input_rot,
+            &input,
+            &router_logits,
+            &input_rot,
             rows,
         )?;
     }
     gpu.moe_softmax_topk_renorm_k8_batched(
-        b.router_logits,
-        b.topk_indices,
-        b.topk_weights,
+        &router_logits,
+        &topk_indices,
+        &topk_weights,
         e.n_experts,
         true,
         rows,
     )
     .map_err(hip)?;
 
-    gpu.rmsnorm_batched(s.residual, e.pre_norm, b.input, rows, hidden, s.eps)
+    gpu.rmsnorm_batched(&residual, e.pre_norm, &input, rows, hidden, s.eps)
         .map_err(hip)?;
-    gpu.rotate_x_mq_batched(b.input, b.input_rot, hidden, rows)
+    gpu.rotate_x_mq_batched(&input, &input_rot, hidden, rows)
         .map_err(hip)?;
     let m_total = RoutedBatch::m_total(rows, k, e.n_experts);
     gpu.moe_scatter_fused_k8(
-        b.topk_indices,
+        &topk_indices,
         b.counts,
         b.offsets,
         b.sorted_slots,
         b.tile_ids,
-        b.inverse_perm,
+        &inverse_perm,
         rows * k,
         e.n_experts,
         m_total,
@@ -3142,7 +3242,7 @@ fn routed_rows_grouped(
         e.gate_up_ptrs,
         b.tile_ids,
         b.sorted_slots,
-        b.input_rot,
+        &input_rot,
         b.gate_up_grouped,
         2 * mi,
         hidden,
@@ -3156,40 +3256,40 @@ fn routed_rows_grouped(
     gpu.moe_gate_up_unscatter_k8(
         b.gate_up_grouped,
         b.sorted_slots,
-        b.gate,
-        b.up,
+        &gate,
+        &up,
         mi,
         k,
         m_total,
     )
     .map_err(hip)?;
-    gpu.gelu_tanh_f32(b.gate, b.gate, rows * k * mi)
+    gpu.gelu_tanh_f32(&gate, &gate, rows * k * mi)
         .map_err(hip)?;
-    gpu.mul_f32(b.gate, b.up, b.gate).map_err(hip)?;
+    gpu.mul_f32(&gate, &up, &gate).map_err(hip)?;
     gpu.gemv_hfq4g128_moe_down_grouped(
         e.down_ptrs,
         b.tile_ids,
         b.sorted_slots,
         e.per_expert_scale,
-        b.gate,
+        &gate,
         b.gate_up_grouped,
         hidden,
         mi,
         m_total,
     )
     .map_err(hip)?;
-    gpu.zero_f32(b.out).map_err(hip)?;
+    gpu.zero_f32(&out).map_err(hip)?;
     gpu.moe_down_combine_grouped_k8(
         b.gate_up_grouped,
-        b.inverse_perm,
-        b.topk_weights,
-        b.out,
+        &inverse_perm,
+        &topk_weights,
+        &out,
         hidden,
         k,
         rows,
     )
     .map_err(hip)?;
-    gpu.rmsnorm_batched(b.out, e.post_norm, b.out, rows, hidden, s.eps)
+    gpu.rmsnorm_batched(&out, e.post_norm, &out, rows, hidden, s.eps)
         .map_err(hip)
 }
 
@@ -3596,6 +3696,7 @@ mod tests {
                 dense_normed: t,
                 batch: None,
             },
+            per_row_from: None,
         }
     }
 
@@ -3663,6 +3764,27 @@ mod tests {
             residual: &t,
         };
         assert!(refusal(&bad).contains("write its own output"));
+    }
+
+    #[test]
+    fn parallel_moe_per_row_from_must_split_the_stream() {
+        let (t, x, normed) = (tensor(1024, 0x1000), tensor(32, 0x2000), tensor(32, 0x3000));
+        let refusal = |o: &ParallelMoeMlpOp<'_>| o.validate_layout().unwrap_err().to_string();
+        // The test op has 2 rows: a split at 1 is valid, 0 and past the end
+        // are not.
+        assert!(op(&t, &x, &normed).validate_layout().is_ok());
+        let mut split = op(&t, &x, &normed);
+        split.per_row_from = Some(1);
+        assert!(split.validate_layout().is_ok());
+        for bad in [0usize, 2, 3] {
+            let mut o = op(&t, &x, &normed);
+            o.per_row_from = Some(bad);
+            let message = refusal(&o);
+            assert!(
+                message.contains("per_row_from"),
+                "per_row_from={bad}: {message}"
+            );
+        }
     }
 
     #[test]
