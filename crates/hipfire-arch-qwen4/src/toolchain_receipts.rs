@@ -7,9 +7,9 @@
 //! ([`rdna_compute::exactness_toolchain`]).
 //!
 //! Every claim here ran on HIP 7.16.26385 / AMD clang 24 (ROCm 10.1.0 packages); the gfx1201
-//! 35B cells also ran on ROCm 7.2.0, 7.2.1 and HIP 7.17.26434, and the gfx1151 35B
-//! single-device lane rows on HIP 7.17.26434 (see below). An entry adds what the version line
-//! does not pin:
+//! 35B cells also ran on ROCm 7.2.0 and 7.2.1, and the 35B cells on both architectures and the
+//! gfx1151 35B single-device lane rows on HIP 7.17.26434 (see below). An entry adds what the
+//! version line does not pin:
 //!
 //! - **compile environment** (gfx1151, gfx1201): the digest of the compile inputs of a machine
 //!   whose hipcc objects are the receipts' (`exactness_identity <arch>`: compiler build, the
@@ -41,8 +41,9 @@
 //! **HIP 7.17** (ROCm 10.2.0 at `/opt/rocm/core`, HIP 7.17.26434, clang build `bdc35841c97f`),
 //! each architecture with its own compile environment and gate/up objects:
 //!
-//! - gfx1151: the 35B single-device lane rows passed the lane oracle ([`GFX1151_HIP717_BOUND`]).
-//!   The gfx1151 35B cells are not qualified under it: their sampled law run is incomplete.
+//! - gfx1151: the 35B cells (F32 and Q8 GDN) passed G1/G2, the sampled law (0/60 each), greedy
+//!   MTP identity and the code24 digests ([`GFX1151_PAIR_717`]), and the 35B single-device lane
+//!   rows passed the lane oracle ([`GFX1151_HIP717_BOUND`]).
 //! - gfx1201: the 35B cells (F32 and Q8 GDN) passed G1/G2, the sampled law and the code24
 //!   digests ([`GFX1201_PAIR_717`]). They need the few-row BF16 GEMV module
 //!   (`qwen4_gemv_bf16_xf32_otile`) built without SLP vectorization (`compiler.rs` module
@@ -153,6 +154,9 @@ const GFX1151_716: QualifiedToolchain = QualifiedToolchain {
     objects: GFX1151_PAIR,
 };
 
+/// The 35B single-device Moe lane row of the HIP 7.16 L1 receipt (object-bound).
+pub(crate) const GFX1151_HIP716_BOUND: &[QualifiedToolchain] = &[GFX1151_716];
+
 /// The 35B single-device lane rows of the HIP 7.17 receipt, one per shared stage
 /// (object-bound). The stages' 7.16 rows evidence Flash-Next and the 35B together; the 7.17
 /// oracle ran the 35B alone, so these rows are the 35B's own.
@@ -164,8 +168,8 @@ const GFX1151_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     objects: &[],
 }];
 
-/// The gfx1151 35B cells and the 35B single-device Moe lane row of the HIP 7.16 L1 receipt.
-const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[GFX1151_716];
+/// The gfx1151 35B cells: HIP 7.16 and HIP 7.17, each with its own pair.
+const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[GFX1151_716, GFX1151_717];
 
 const GFX1201_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
@@ -206,10 +210,10 @@ const VERSION_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
 }];
 
 /// The toolchains the receipts of `arch` were measured under. `bind_objects` adds the
-/// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1201_PAIR_72`]
-/// under ROCm 7.2.x and [`GFX1201_PAIR_717`] under HIP 7.17) for the claims that run it (the
-/// 35B cells and the 35B lane Moe row); an architecture without a recorded environment has
-/// none to bind.
+/// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1151_PAIR_717`]
+/// under HIP 7.17 on gfx1151, [`GFX1201_PAIR_72`] under ROCm 7.2.x and [`GFX1201_PAIR_717`]
+/// under HIP 7.17 on gfx1201) for the claims that run it (the 35B cells); an architecture
+/// without a recorded environment has none to bind.
 pub(crate) const fn release_toolchains(
     arch: &str,
     bind_objects: bool,
@@ -357,18 +361,21 @@ mod tests {
         ));
     }
 
-    /// HIP 7.17 on gfx1151 is admitted by the 35B-only 7.17 lane rows (object-bound) only,
-    /// never by the gfx1151 cells, the 7.16 lane rows or gfx1201; its own objects are
-    /// required, the 7.16 pair is not one of them.
+    /// HIP 7.17 on gfx1151 is admitted by the gfx1151 cells (object-bound) and the 35B-only
+    /// 7.17 lane rows, never by the env-only rows, the 7.16 lane rows or gfx1201; its own
+    /// objects are required, the 7.16 pair is not one of them.
     #[test]
     fn hip717_is_admitted_only_where_its_gates_ran() {
         let hip717 = ExactnessToolchain::matching(&GFX1151_717);
         assert_eq!(hip717.admitted_by(GFX1151_HIP717_BOUND), Ok(()));
-        for bind in [false, true] {
-            assert!(hip717
-                .admitted_by(release_toolchains("gfx1151", bind))
-                .is_err());
-        }
+        assert_eq!(
+            hip717.admitted_by(release_toolchains("gfx1151", true)),
+            Ok(())
+        );
+        assert!(hip717.admitted_by(GFX1151_HIP716_BOUND).is_err());
+        assert!(hip717
+            .admitted_by(release_toolchains("gfx1151", false))
+            .is_err());
         for bind in [false, true] {
             assert!(hip717
                 .admitted_by(release_toolchains("gfx1201", bind))
@@ -383,5 +390,8 @@ mod tests {
                 identity.with_object(object.module, Ok(object.text_sha256.to_owned()))
             });
         assert!(with_716_pair.admitted_by(GFX1151_HIP717_BOUND).is_err());
+        assert!(with_716_pair
+            .admitted_by(release_toolchains("gfx1151", true))
+            .is_err());
     }
 }

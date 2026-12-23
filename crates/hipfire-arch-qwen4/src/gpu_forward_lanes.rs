@@ -804,7 +804,7 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
             LANE_SINGLE_ONLY,
             GFX1151_MOE35B_LANE_RECEIPT,
         ),
-        crate::toolchain_receipts::release_toolchains("gfx1151", true),
+        crate::toolchain_receipts::GFX1151_HIP716_BOUND,
     ),
     proof(
         "gfx1151",

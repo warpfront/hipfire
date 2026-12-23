@@ -1,0 +1,3 @@
+### Changed: Strix Halo (gfx1151) 35B exact sampled verify applies under HIP 7.17
+
+- **Changed (Strix Halo, gfx1151, ROCm 10.2.0 / HIP 7.17.26434): the 35B row-exact verify cells (F32 and Q8 GDN) now apply under HIP 7.17.** Before, a HIP 7.17 load refused the cell: sampled requests ran AR, and multi-client lanes ran without MTP. Under HIP 7.17's own compile environment and gate/up objects, the cells passed G1/G2 and the sampled law (0/60 for F32 and for Q8). Greedy MTP output equals AR output on the six reference texts and 30 prompts, and the code24 digests match the HIP 7.16 references. Sampled requests and 4-client lanes now run native MTP under HIP 7.17, as they do under HIP 7.16.
