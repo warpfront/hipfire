@@ -42,6 +42,37 @@ pub fn stamp_chain_sampled(done: &mut serde_json::Value, s: &super::spec::SpecDo
     stamp(done, s, "chain_sampled");
 }
 
+/// The DFlash-2 (`arch_id` 20) fields of a greedy speculative Glimmer `done`.
+pub fn stamp_dflash2_greedy(done: &mut serde_json::Value, s: &super::spec::SpecDone) {
+    stamp_dflash2(done, s, "dflash2_greedy");
+}
+
+/// The DFlash-2 (`arch_id` 20) fields of a sampled speculative Glimmer `done`.
+pub fn stamp_dflash2_sampled(done: &mut serde_json::Value, s: &super::spec::SpecDone) {
+    stamp_dflash2(done, s, "dflash2_sampled");
+}
+
+fn stamp_dflash2(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: &str) {
+    done["dflash_mode"] = mode.into();
+    let windows = s.tally.windows;
+    let accepted = s.tally.accepted;
+    let tau = if windows > 0 {
+        (accepted + windows) as f64 / windows as f64
+    } else {
+        1.0
+    };
+    done["cycles"] = windows.into();
+    done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
+    done["dflash_windows"] = windows.into();
+    done["dflash_accepted"] = accepted.into();
+    done["dflash_block"] = s.block.into();
+    if let Some(serde_json::Value::Object(fields)) = &s.fields {
+        for (key, value) in fields {
+            done[key] = value.clone();
+        }
+    }
+}
+
 fn stamp(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: &str) {
     done["dflash_mode"] = mode.into();
     // `cycles`, `tau` and the profit guard's fields (`GlimmerDflash::done_fields`):

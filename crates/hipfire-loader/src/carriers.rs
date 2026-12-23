@@ -15684,24 +15684,58 @@ impl Carrier for MuseGlimmerCarrier {
                         tok
                     }
                 };
-                // Optional DFlash drafter (arch 23). OFF by default — daemon
-                // only populates ctx.draft_path when HIPFIRE_DFLASH_DRAFT is set
-                // (or params.draft) and dflash_mode != "off". When present, load
-                // the 5-layer diffusion draft head (encoder.fc / layers.* / norm)
-                // and stash it on the bundle for the speculator to consume.
-                // On any failure, log and fall back to AR-only (never fail the
-                // target load because the draft is auxiliary).
+                // Optional DFlash drafter: arch 23 (`muse_glimmer_assistant`,
+                // Muse Glimmer 1.0) lives on the bundle; arch 20 (`DFlash2DraftModel`,
+                // Muse Glimmer 1.5) builds the shared DFlash-2 speculator on
+                // `LoadedModel.speculator`. OFF by default — daemon only populates
+                // `ctx.draft_path` when `HIPFIRE_DFLASH_DRAFT` (or `params.draft`)
+                // is set and `dflash_mode != "off"`. On any failure, log and fall
+                // back to AR-only.
+                let mut dflash2_draft_path: Option<(String, usize)> = None;
                 let drafter: Option<crate::GlimmerDrafterBundle> = if let Some(dp) =
                     ctx.draft_path.clone()
                 {
-                    match (|| -> Result<crate::GlimmerDrafterBundle, String> {
+                    match (|| -> Result<Option<crate::GlimmerDrafterBundle>, String> {
                         let dhfq = hipfire_runtime::hfq::HfqFile::open(std::path::Path::new(&dp))
                             .map_err(|e| format!("open glimmer drafter '{dp}': {e}"))?;
+                        if dhfq.arch_id == 20 {
+                            let dcfg = hipfire_runtime::dflash::DflashConfig::from_hfq(&dhfq)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "glimmer DFlash-2 drafter '{dp}': missing or malformed `dflash` metadata"
+                                    )
+                                })?;
+                            if dcfg.hidden != config.dim {
+                                return Err(format!(
+                                    "glimmer DFlash-2 drafter hidden size {} does not match the target model's {}; use the drafter made for this model",
+                                    dcfg.hidden, config.dim
+                                ));
+                            }
+                            if dcfg.vocab_size > 0 && dcfg.vocab_size != config.vocab_size {
+                                return Err(format!(
+                                    "glimmer DFlash-2 drafter vocab size {} does not match the target model's {}; use the drafter made for this model",
+                                    dcfg.vocab_size, config.vocab_size
+                                ));
+                            }
+                            let default_block = dcfg.block_size.clamp(
+                                2,
+                                hipfire_arch_muse_glimmer::glimmer::GLIMMER_MAX_SPEC_BLOCK,
+                            );
+                            let block = match ctx.spec.dflash_block {
+                                Some(b) if !ctx.spec.dflash_block_auto => b.clamp(
+                                    2,
+                                    hipfire_arch_muse_glimmer::glimmer::GLIMMER_MAX_SPEC_BLOCK,
+                                ),
+                                _ => default_block,
+                            };
+                            dflash2_draft_path = Some((dp.to_string(), block));
+                            return Ok(None);
+                        }
                         if dhfq.arch_id
                             != hipfire_arch_muse_glimmer::drafter::GLIMMER_DRAFTER_ARCH_ID
                         {
                             return Err(format!(
-                                "glimmer drafter '{}' has arch_id {} but a Muse Glimmer drafter must be arch_id {} (muse_glimmer_assistant); DFlash drafts (arch 20) and Gemma 4 drafts (arch 22) do not work here",
+                                "glimmer drafter '{}' has arch_id {} but a Muse Glimmer drafter must be arch_id {} (muse_glimmer_assistant, 1.0) or arch_id 20 (DFlash2DraftModel, 1.5); Gemma 4 drafts (arch 22) do not work here",
                                 dp, dhfq.arch_id, hipfire_arch_muse_glimmer::drafter::GLIMMER_DRAFTER_ARCH_ID
                             ));
                         }
@@ -15753,13 +15787,13 @@ impl Carrier for MuseGlimmerCarrier {
                             "  glimmer DFlash drafter loaded: {} (layers={}, hidden={}, block={}, mask={}, ctx_cap={})",
                             dp, dcfg.n_layers, dcfg.hidden, dcfg.block_size, dcfg.mask_token_id, ctx_cap
                         );
-                        Ok(crate::GlimmerDrafterBundle {
+                        Ok(Some(crate::GlimmerDrafterBundle {
                             config: dcfg,
                             weights: dweights,
                             scratch: dscratch,
-                        })
+                        }))
                     })() {
-                        Ok(b) => Some(b),
+                        Ok(b) => b,
                         Err(e) => {
                             eprintln!("  glimmer DFlash drafter load failed ({}): {} — falling back to AR only", ctx.draft_path.as_deref().unwrap_or(""), e);
                             None
@@ -15811,13 +15845,6 @@ impl Carrier for MuseGlimmerCarrier {
                         }
                     }
                 }
-                let speculator = crate::spec_build::build_speculator(
-                    meta.arch_id,
-                    None,
-                    None,
-                    ctx.max_seq,
-                    ctx.spec,
-                );
                 let chat_template = match meta.chat_template {
                     Some(t) => match crate::rewrite_muse_glimmer_onyx_template(&t) {
                         Ok(rewritten) => Some(rewritten),
@@ -15833,13 +15860,50 @@ impl Carrier for MuseGlimmerCarrier {
                     },
                     None => None,
                 };
+                let mut bundle =
+                    crate::MuseGlimmerBundle::new(config, weights, state, eos_tok, drafter);
+                let speculator = if let Some((dp, block)) = dflash2_draft_path {
+                    match hipfire_runtime::dflash2_spec::build_dflash2_speculator(
+                        ctx.gpu,
+                        &dp,
+                        &mut bundle,
+                        ctx.max_seq,
+                        block,
+                    ) {
+                        Ok(spec) => {
+                            eprintln!(
+                                "  glimmer DFlash-2 speculator loaded: {} (block={}, ctx_cap={})",
+                                dp, block, ctx.max_seq
+                            );
+                            Some(spec)
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "  glimmer DFlash-2 speculator load failed ({dp}): {e} — falling back to AR only"
+                            );
+                            crate::spec_build::build_speculator(
+                                meta.arch_id,
+                                None,
+                                None,
+                                ctx.max_seq,
+                                ctx.spec,
+                            )
+                        }
+                    }
+                } else {
+                    crate::spec_build::build_speculator(
+                        meta.arch_id,
+                        None,
+                        None,
+                        ctx.max_seq,
+                        ctx.spec,
+                    )
+                };
                 let chat_template_source = meta
                     .chat_template_source
                     .map(|s| format!("{s} (muse-glimmer onyx rewrite)"));
                 Ok(LoadedModel {
-                    state: Some(Box::new(crate::MuseGlimmerBundle::new(
-                        config, weights, state, eos_tok, drafter,
-                    ))),
+                    state: Some(Box::new(bundle)),
                     speculator,
                     ..LoadedModel::skeleton(
                         meta.arch_id,

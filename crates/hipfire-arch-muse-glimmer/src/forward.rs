@@ -912,6 +912,74 @@ pub fn glimmer_lm_head_picks(
     Ok(host_idx.into_iter().map(|v| v as u32).collect())
 }
 
+/// Apply Muse Glimmer's raw untied `lm_head` projection over `batch`
+/// already-RMSNormed F32 rows on device, returning a `[batch, vocab]` F32 view
+/// into `state.logits_batch` (valid until the next verify or head call).
+///
+/// Used by `SpecTarget::lm_head_logits_device` for DFlash-2 candidate selection.
+/// Intentionally omits the target's `output_multiplier` (0.196116) and
+/// `final_logit_softcapping` (20.0): matching upstream SGLang (`dflash.py`) and
+/// llama.cpp (`dflash.cpp`), the Muse Glimmer 1.5 DFlash-2 candidate selector
+/// is trained on raw `lm_head` unary logits (its `dflash_config` sets neither).
+pub fn glimmer_lm_head_logits_device(
+    gpu: &mut Gpu,
+    cfg: &GlimmerConfig,
+    weights: &GlimmerWeights,
+    state: &mut GlimmerState,
+    hidden_batch: &GpuTensor,
+    batch: usize,
+) -> Result<GpuTensor, String> {
+    let dim = cfg.dim;
+    let vocab = cfg.vocab_size;
+    if batch == 0 || batch > GLIMMER_MAX_SPEC_BLOCK {
+        return Err(format!(
+            "glimmer lm_head_logits_device: batch {batch} outside 1..={GLIMMER_MAX_SPEC_BLOCK}"
+        ));
+    }
+    if hidden_batch.dtype != DType::F32 || hidden_batch.numel() < batch * dim {
+        return Err(format!(
+            "glimmer lm_head_logits_device: needs {batch} F32 rows of {dim} (got {} {:?})",
+            hidden_batch.numel(),
+            hidden_batch.dtype
+        ));
+    }
+    let ctx = DispatchCtx::new(gpu);
+    let lm_head = weights.lm_head.dispatch_ref();
+    let mut logits_b = state.logits_batch.sub_offset(0, batch * vocab);
+    if glimmer_batched_logits_available(cfg, weights) {
+        let rows_view = hidden_batch.sub_offset(0, batch * dim);
+        gemm_rows(
+            gpu,
+            &ctx,
+            &lm_head,
+            GemvInput::Raw(&rows_view),
+            &logits_b,
+            &rows_view,
+            None,
+            batch,
+            Ladder::Route(RowsRoute::Verify),
+        )
+        .map_err(|e| format!("glimmer lm_head_logits_device batched: {e:?}"))?;
+    } else {
+        for i in 0..batch {
+            let hidden_row = hidden_batch.sub_offset(i * dim, dim);
+            let out_row = logits_b.sub_offset(i * vocab, vocab);
+            execute_steps(
+                gpu,
+                &ctx,
+                &[hipfire_dispatch::pipeline::Step::Gemv {
+                    w: &lm_head,
+                    input: GemvInput::Raw(&hidden_row),
+                    out: &out_row,
+                }],
+            )
+            .map_err(|e| format!("glimmer lm_head_logits_device row {i}: {e:?}"))?;
+        }
+    }
+    logits_b.shape = vec![batch, vocab];
+    Ok(logits_b)
+}
+
 // ─── Batched verify core ─────────────────────────────────────────────
 
 /// Block verify that also captures hidden at `capture_layers` for each
@@ -1382,7 +1450,7 @@ pub(crate) fn stage_rows(
     let b = tokens.len();
     htod_i32(gpu, &s.positions, (0..b).map(|i| (position + i) as i32))?;
     htod_i32(gpu, &s.token_ids, tokens.iter().map(|&t| t as i32))?;
-    if route == RowsRoute::Prefill {
+    if matches!(route, RowsRoute::Prefill | RowsRoute::Verify) {
         let window = cfg.sliding_window;
         let origin = windowed_q8_rows_origin(position, b, window);
         if origin > 0 {

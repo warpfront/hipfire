@@ -2224,35 +2224,39 @@ pub fn rewrite_muse_glimmer_onyx_template(template: &str) -> Result<String, Stri
             "muse_glimmer Onyx template rewrite: expected 1 `render_atem` header, found {header_count}; upstream template drift?"
         ));
     }
-    let tail = "{{- '</atem:invoke>\\n</atem:function_calls>' -}}{%- endmacro -%}";
-    let tail_count = template.matches(tail).count();
-    if tail_count != 2 {
-        return Err(format!(
-            "muse_glimmer Onyx template rewrite: expected 2 ATEM tails, found {tail_count}; upstream template drift?"
-        ));
+    let endmacro = "{%- endmacro -%}";
+    let atem_close = "{{- '</atem:invoke>\\n</atem:function_calls>' -}}";
+    let header_idx = template.find(header).expect("verified count == 1");
+    let body_start = header_idx + header.len();
+    let endmacro_rel = template[body_start..].find(endmacro).ok_or_else(|| {
+        "muse_glimmer Onyx template rewrite: missing `render_atem` endmacro; upstream template drift?"
+            .to_string()
+    })?;
+    let macro_body = &template[body_start..body_start + endmacro_rel];
+    if !macro_body.trim_end().ends_with(atem_close) {
+        return Err(
+            "muse_glimmer Onyx template rewrite: `render_atem` body does not end with expected ATEM close; upstream template drift?"
+                .into(),
+        );
     }
 
-    // Flat accessors.
-    let mut out = template
+    // Wrap `render_atem`'s body with the verbatim splice branch, then flatten
+    // `tc.function.*` accessors across the whole template. Putting `{%- endif -%}`
+    // directly before `{%- endmacro -%}` keeps 1.0 byte-identical and supports
+    // 1.5's multiline formatting cleanly.
+    let endmacro_abs = body_start + endmacro_rel;
+    let mut out = String::with_capacity(template.len() + 128);
+    out.push_str(&template[..body_start]);
+    out.push_str(
+        "{%- if tc.rendered_body is defined and tc.rendered_body -%}{{- tc.rendered_body -}}{%- else -%}",
+    );
+    out.push_str(&template[body_start..endmacro_abs]);
+    out.push_str("{%- endif -%}");
+    out.push_str(&template[endmacro_abs..]);
+
+    let out = out
         .replace("tc.function.name", "tc.name")
         .replace("tc.function.arguments", "tc.arguments");
-
-    // Verbatim splice branch: if a cached body was spliced as `rendered_body`,
-    // emit it directly, otherwise render the ATEM XML.
-    out = out.replacen(
-        header,
-        &format!(
-            "{}{}",
-            header,
-            "{%- if tc.rendered_body is defined and tc.rendered_body -%}{{- tc.rendered_body -}}{%- else -%}"
-        ),
-        1,
-    );
-    out = out.replacen(
-        tail,
-        "{{- '</atem:invoke>\\n</atem:function_calls>' -}}{%- endif -%}{%- endmacro -%}",
-        1,
-    );
 
     // Post-condition: no leftover nested accessor, branch present.
     if out.contains("tc.function.") {
@@ -7722,6 +7726,135 @@ mod registry_tests {
             err.contains("expected 3 occurrences"),
             "unexpected error for drifted template: {err}"
         );
+    }
+
+    const ONYX_1_5_TEMPLATE: &str =
+        include_str!("../../hipfire-runtime/templates/muse-glimmer-1.5-onyx.jinja");
+
+    #[test]
+    fn muse_glimmer_1_5_onyx_template_rewrite_and_render() {
+        use super::rewrite_muse_glimmer_onyx_template;
+        use hipfire_runtime::prompt_frame::{JinjaChatFrame, Message, Role, ToolCall};
+        use hipfire_runtime::tokenizer::Tokenizer;
+
+        let out = rewrite_muse_glimmer_onyx_template(ONYX_1_5_TEMPLATE)
+            .expect("the checked-in Muse Glimmer 1.5 template must rewrite");
+        assert_eq!(out.matches("tc.function.").count(), 0);
+        assert_eq!(out.matches("tc.rendered_body").count(), 3);
+        assert_eq!(out.matches("{%- endif -%}{%- endmacro -%}").count(), 1);
+
+        // Drift inside render_atem tail must fail closed.
+        let drifted = ONYX_1_5_TEMPLATE.replace(
+            "{{- '</atem:invoke>\\n</atem:function_calls>' -}}\n{%- endmacro -%}",
+            "{{- '</atem:other>' -}}\n{%- endmacro -%}",
+        );
+        let err = rewrite_muse_glimmer_onyx_template(&drifted).unwrap_err();
+        assert!(
+            err.contains("does not end with expected ATEM close"),
+            "unexpected drift error: {err}"
+        );
+
+        let tok = Tokenizer::from_hf_json(
+            r#"{
+                "model": { "type": "BPE", "vocab": { "<|begin_of_text|>": 0, "<|end_of_text|>": 1, "hello": 2 }, "merges": [] },
+                "added_tokens": [
+                    { "id": 0, "content": "<|begin_of_text|>", "special": true },
+                    { "id": 1, "content": "<|end_of_text|>", "special": true }
+                ]
+            }"#,
+        )
+        .expect("minimal test tokenizer");
+        let render = |effort: Option<&str>,
+                      msgs: Option<&[Message]>,
+                      tools: Option<&[serde_json::Value]>| {
+            let frame = JinjaChatFrame {
+                tokenizer: &tok,
+                template: &out,
+                system: None,
+                user: "hello",
+                enable_thinking: true,
+                bos_token: Some("<|begin_of_text|>"),
+                reasoning_strength: Some("high"),
+                reasoning_effort: effort,
+            };
+            match msgs {
+                Some(m) => frame.render_messages(m, tools, None),
+                None => frame.render(),
+            }
+            .expect("1.5 template must render cleanly in minijinja")
+        };
+
+        // Default effort on 1.5 is xhigh (512); explicit rungs map to 8/32/256/512.
+        assert!(render(None, None, None).contains("Reasoning strength: 512."));
+        assert!(render(Some("low"), None, None).contains("Reasoning strength: 8."));
+        assert!(render(Some("medium"), None, None).contains("Reasoning strength: 32."));
+        assert!(render(Some("high"), None, None).contains("Reasoning strength: 256."));
+        assert!(render(Some("xhigh"), None, None).contains("Reasoning strength: 512."));
+
+        // Multi-turn with reasoning, commentary + tool call (structured + spliced), and tool result.
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Lookup weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        })];
+        let msgs = vec![
+            Message {
+                role: Role::User,
+                content: "Weather in Berlin?".into(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::Assistant,
+                content: "Checking Berlin now.".into(),
+                reasoning_content: Some("Need to call get_weather.".into()),
+                name: None,
+                rendered_name: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("c1".into()),
+                        name: "get_weather".into(),
+                        arguments: serde_json::json!({"city": "Berlin"}),
+                        rendered_body: None,
+                    },
+                    ToolCall {
+                        id: Some("c2".into()),
+                        name: "get_weather".into(),
+                        arguments: serde_json::json!({"city": "Munich"}),
+                        rendered_body: Some(
+                            "<atem:function_calls>\nSPLICED\n</atem:function_calls>".into(),
+                        ),
+                    },
+                ],
+                tool_call_id: None,
+                tool_plan: String::new(),
+            },
+            Message {
+                role: Role::Tool,
+                content: "18C sunny".into(),
+                reasoning_content: None,
+                name: None,
+                rendered_name: Some("get_weather".into()),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c1".into()),
+                tool_plan: String::new(),
+            },
+        ];
+        let rendered = render(Some("high"), Some(&msgs), Some(&tools));
+        assert!(rendered
+            .contains("<|start|>assistant to=self<|message|>Need to call get_weather.<|eom|>"));
+        assert!(rendered
+            .contains("<|start|>assistant to=commentary<|message|>Checking Berlin now.<|eom|>"));
+        assert!(rendered.contains("<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Berlin</atem:parameter>"));
+        assert!(rendered.contains("<atem:function_calls>\nSPLICED\n</atem:function_calls>"));
+        assert!(rendered.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n18C sunny\n</tool_output><|eot|>"));
     }
 
     #[test]
