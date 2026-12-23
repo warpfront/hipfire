@@ -290,6 +290,25 @@ impl VlPrefill {
             let _ = gpu.free_tensor(t);
         }
     }
+
+    /// Run one batched `forward` with the plan and embeddings installed
+    /// ([`vl_prefill::enter`]); both come back to `self` on every return.
+    fn in_scope(&mut self, dim: usize, forward: impl FnOnce() -> Result<()>) -> Result<()> {
+        let plan = self.plan.take().ok_or("qwen35 image prefill has no plan")?;
+        let scope = match vl_prefill::enter(plan, self.embeds.take(), dim) {
+            Ok(scope) => scope,
+            Err((error, plan, embeds)) => {
+                self.plan = Some(plan);
+                self.embeds = embeds;
+                return Err(error);
+            }
+        };
+        let res = forward();
+        let (plan, embeds) = scope.exit();
+        self.plan = Some(plan);
+        self.embeds = embeds;
+        res
+    }
 }
 
 /// Slot-indexed DeltaNet view for `run_layers_slots`.
@@ -454,6 +473,11 @@ impl Qwen35EngineState {
         !self.live_media.is_empty()
     }
 
+    /// Whether an image prompt's prefill inputs are still held.
+    pub fn has_vl_prefill(&self) -> bool {
+        self.vl_prefill.is_some()
+    }
+
     /// Free the pending image prompt's device embeddings, if any.
     pub fn release_vl_prefill(&mut self, gpu: &mut Gpu) {
         if let Some(vl) = self.vl_prefill.take() {
@@ -508,8 +532,13 @@ impl Qwen35EngineState {
     /// DeltaNet resume checkpoints. Pure forward continuation returns `lcp`
     /// when `lcp == live_tokens.len() && lcp < prompt.len()`; a divergent
     /// render returns the highest verified checkpoint `<= lcp` (and `< prompt.len()`).
+    /// A text prompt never continues an image conversation's 3D phases.
     pub fn plan_ar_reuse(&self, prompt: &[u32], kv_compact_offset: usize) -> usize {
-        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+        if prompt.is_empty()
+            || kv_compact_offset != 0
+            || self.live_tokens.is_empty()
+            || self.live_has_media()
+        {
             return 0;
         }
         let lcp = hipfire_runtime::prefix::lcp(&self.live_tokens, prompt);
@@ -554,7 +583,11 @@ impl Qwen35EngineState {
         drafter: &dyn Speculator,
         kv_compact_offset: usize,
     ) -> (usize, Option<usize>) {
-        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+        if prompt.is_empty()
+            || kv_compact_offset != 0
+            || self.live_tokens.is_empty()
+            || self.live_has_media()
+        {
             return (0, None);
         }
         let live = &self.live_tokens;
@@ -1249,17 +1282,8 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
                     }
                     // Batched image prompt: the plan and embeddings are in
                     // scope for exactly this forward.
-                    Some(vl) => {
-                        let plan = vl.plan.take().ok_or("qwen35 image prefill has no plan")?;
-                        let scope = match vl_prefill::enter(plan, vl.embeds.take(), self.cfg.dim) {
-                            Ok(scope) => scope,
-                            Err((error, plan, embeds)) => {
-                                vl.plan = Some(plan);
-                                vl.embeds = embeds;
-                                return Err(error);
-                            }
-                        };
-                        let res = qwen35::forward_prefill_batch_ordinary(
+                    Some(vl) => vl.in_scope(self.cfg.dim, || {
+                        qwen35::forward_prefill_batch_ordinary(
                             gpu,
                             self.weights,
                             self.cfg,
@@ -1268,12 +1292,9 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
                             self.kv_cache,
                             self.dn_state,
                             self.scratch,
-                        );
-                        let (plan, embeds) = scope.exit();
-                        vl.plan = Some(plan);
-                        vl.embeds = embeds;
-                        res.map_err(|e| format!("qwen35 batch image prefill: {e}"))?;
-                    }
+                        )
+                        .map_err(|e| format!("qwen35 batch image prefill: {e}"))
+                    })?,
                 }
                 *position = epoch.start_position + self.tokens.len();
             }
@@ -2290,10 +2311,11 @@ impl MeshFamily for Qwen35Bundle {
         // An image prompt cuts its chunks as legacy VL: the exact planner never
         // leaves the singleton tail the batched entry hands to the per-token
         // fallback; no DeltaNet checkpoints (an image turn only ever
-        // continues as a pure extension).
+        // continues as a pure extension). The per-token route runs one row
+        // per epoch, so the driver polls a cancel before every row (legacy).
         if let Some(vl) = &self.engine.vl_prefill {
             return if vl.host.is_some() {
-                Ok(remaining.min(chunk_max))
+                Ok(1)
             } else {
                 qwen35::prefill::next_exact_prefill_chunk_len(remaining, chunk_max).ok_or_else(
                     || {
@@ -2734,6 +2756,7 @@ impl VisionEncoder for Qwen35Bundle {
         &self,
         gpu: &mut Gpu,
         payload: &ImagePayload,
+        sole_image: bool,
         abort: &dyn Fn() -> bool,
     ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
         let (Some(cfg), Some(weights)) = (&self.vision_config, &self.vision_weights) else {
@@ -2746,8 +2769,7 @@ impl VisionEncoder for Qwen35Bundle {
             cfg.spatial_merge_size,
         )
         .map_err(VisionEncodeError::Validation)?;
-        // The VCN lease is single-holder; `vcn_to_patches` releases it before
-        // the tower runs, so the images of one request take it in turn.
+        // VCN decode only for the sole image a request encodes, as legacy.
         let rows = match qwen35_vl::encode_image(
             gpu,
             weights,
@@ -2755,7 +2777,7 @@ impl VisionEncoder for Qwen35Bundle {
             &payload.bytes,
             img_h,
             img_w,
-            true,
+            sole_image,
             abort,
         ) {
             Ok(Some(rows)) => rows,
@@ -2765,10 +2787,7 @@ impl VisionEncoder for Qwen35Bundle {
                 return Err(VisionEncodeError::Device(format!("{phase}: {e}")))
             }
             Err(qwen35_vl::EncodeFail::TerminalSync(msg)) => {
-                // Outstanding, uncancelled GPU work: terminate without GPU
-                // cleanup, as the legacy route; the supervisor restarts.
-                eprintln!("[engine/vl] {msg}");
-                std::process::exit(1);
+                return Err(VisionEncodeError::TerminalSync(msg))
             }
         };
         let dim = self.config.dim;
@@ -3010,6 +3029,11 @@ mod tests {
             engine.plan_media_reuse(&[1, 9, 9, 9, 2, 3, 9, 9], &plus_b, 0),
             6
         );
+        // A text mismatch with the same images never reuses.
+        assert_eq!(
+            engine.plan_media_reuse(&[1, 9, 9, 9, 2, 7, 4, 5], &live_a, 0),
+            0
+        );
         // A replaced image with the same pad tokens never aliases.
         assert_eq!(
             engine.plan_media_reuse(&next, &media(vec![slot(0xB, 1, 3)]), 0),
@@ -3020,18 +3044,63 @@ mod tests {
         assert_eq!(engine.plan_media_reuse(&next, &live_a, 1), 0);
         engine.position = 5;
         assert_eq!(engine.plan_media_reuse(&next, &live_a, 0), 0);
-        // A text conversation is a prefix; an image may not straddle its end.
+        // A text conversation is a prefix.
         engine.commit_live(&[1, 2, 3]);
         engine.live_media = MediaIdentity::empty();
         let after = media(vec![slot(0xA, 3, 2)]);
         assert_eq!(engine.plan_media_reuse(&[1, 2, 3, 9, 9, 4], &after, 0), 3);
-        let straddle = media(vec![slot(0xA, 2, 2)]);
-        assert_eq!(engine.plan_media_reuse(&[1, 2, 9, 9, 4], &straddle, 0), 0);
+        // An image may not straddle the live end, even with equal tokens and
+        // images.
+        engine.commit_live(&[1, 9, 9]);
+        engine.live_media = live_a.clone();
+        assert_eq!(engine.plan_media_reuse(&[1, 9, 9, 9, 5], &live_a, 0), 0);
         // A cancel clears the record and the phases with it.
         engine.live_media = live_a.clone();
         engine.mrope = Some(MropeCtx::new(&cfg, 0, vec![[0; 3]; 3], 0));
         engine.commit_live(&[]);
         assert!(!engine.live_has_media() && engine.mrope.is_none());
+    }
+
+    #[test]
+    fn text_and_spec_reuse_never_continue_an_image_conversation() {
+        use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+        use hipfire_runtime::vision::{ImageFingerprint, MediaSlot};
+        let cfg = test_config(false);
+        let mut engine = Qwen35EngineState::new(&cfg);
+        let drafter = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 64, false);
+        let next = [1, 9, 9, 9, 2, 3, 4, 5];
+        engine.commit_live(&next[..6]);
+        // A text conversation continues on both routes.
+        assert_eq!(engine.plan_ar_reuse(&next, 0), 6);
+        assert_eq!(engine.plan_spec_reuse(&next, &drafter, 0), (6, None));
+        engine.live_media = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint([0xA; 32]),
+            slot_start: 1,
+            len: 3,
+        }]);
+        assert_eq!(engine.plan_ar_reuse(&next, 0), 0);
+        assert_eq!(engine.plan_spec_reuse(&next, &drafter, 0), (0, None));
+    }
+
+    #[test]
+    fn image_prefill_scope_returns_the_plan_on_every_exit() {
+        let mut vl = VlPrefill {
+            plan: Some(VlPlan::new(Vec::new(), 0, 4, None).unwrap()),
+            embeds: None,
+            host: None,
+        };
+        // A forward error inside the scope.
+        let err = vl.in_scope(8, || {
+            assert!(vl_prefill::is_active());
+            Err("forward failed".into())
+        });
+        assert_eq!(err, Err("forward failed".to_string()));
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        // A refused entry (dim 0) hands the plan back too.
+        assert!(vl.in_scope(0, || Ok(())).is_err());
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        assert_eq!(vl.in_scope(8, || Ok(())), Ok(()));
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
     }
 
     #[test]

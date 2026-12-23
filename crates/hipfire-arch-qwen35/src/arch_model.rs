@@ -60,10 +60,6 @@ impl ArchModel for Qwen35Bundle {
     }
 
     fn session_plan_capped(&self, prompt: &[u32], _route: SessionRoute, cap: usize) -> usize {
-        // A text prompt never continues an image conversation's 3D phases.
-        if self.engine.live_has_media() {
-            return 0;
-        }
         let planned = self
             .engine
             .plan_ar_reuse(prompt, self.kv_cache.compact_offset);
@@ -117,9 +113,6 @@ impl ArchModel for Qwen35Bundle {
         prompt: &[u32],
         drafter: &dyn Speculator,
     ) -> Option<(usize, Option<usize>)> {
-        if self.engine.live_has_media() {
-            return Some((0, None));
-        }
         Some(
             self.engine
                 .plan_spec_reuse(prompt, drafter, self.kv_cache.compact_offset),

@@ -39,7 +39,7 @@ use hipfire_runtime::vision::{
     VisionEncoder, MAX_BASE64_ENCODED_LEN, MAX_IMAGE_FILE_BYTES,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
-use std::io::Stdout;
+use std::io::{Stdout, Write};
 
 /// Sentinel token ID used during template tokenization before placeholder expansion.
 const IMAGE_SLOT_SENTINEL: u32 = u32::MAX;
@@ -61,7 +61,10 @@ pub(super) enum MediaPrep {
 pub(super) fn classify_encode_error(err: VisionEncodeError) -> MediaPrep {
     match err {
         VisionEncodeError::Validation(e) => MediaPrep::Validation(e),
-        VisionEncodeError::Device(e) => MediaPrep::DeviceError(e),
+        // `prepare_prefill_media` exits on `TerminalSync` before it classifies.
+        VisionEncodeError::Device(e) | VisionEncodeError::TerminalSync(e) => {
+            MediaPrep::DeviceError(e)
+        }
     }
 }
 
@@ -271,6 +274,7 @@ pub(crate) fn remap_unencoded_spans(
 pub(super) fn prepare_prefill_media(
     state: &dyn ArchModel,
     gpu: &mut Gpu,
+    stdout: &mut Stdout,
     expanded: &ExpandedPrompt,
     payloads: &[ImagePayload],
     reused: usize,
@@ -324,7 +328,9 @@ pub(super) fn prepare_prefill_media(
             .get(img_idx)
             .map(|r| expanded.splice_spans[r.clone()].iter().map(|s| s.len).sum())
             .unwrap_or(0);
-        match encoder.encode(gpu, &payloads[img_idx], &|| check_abort(id)) {
+        match encoder.encode(gpu, &payloads[img_idx], unencoded.len() == 1, &|| {
+            check_abort(id)
+        }) {
             Ok(Some(tensor)) => {
                 if let Err(err) =
                     check_encoded_visual_shape(tensor.numel(), tensor.buf.size(), img_rows, dim)
@@ -338,6 +344,14 @@ pub(super) fn prepare_prefill_media(
             Ok(None) => {
                 free_encoded(gpu, encoded);
                 return MediaPrep::Aborted;
+            }
+            Err(VisionEncodeError::TerminalSync(msg)) => {
+                // Outstanding, uncancelled GPU work: report, flush and exit
+                // WITHOUT GPU cleanup, as legacy; the supervisor restarts.
+                eprintln!("[engine/vl] {msg}");
+                emit_active_attempt_error(stdout, Some(id), &msg, "internal", false, false);
+                let _ = stdout.flush();
+                std::process::exit(1);
             }
             Err(err) => {
                 free_encoded(gpu, encoded);
