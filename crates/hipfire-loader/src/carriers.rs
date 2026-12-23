@@ -7476,7 +7476,12 @@ fn load_qwen4_rank_unscoped(
                     );
                 }
             }
-            false
+            if ctx.gpu.arch_caps.is_gfx1201() && hipfire_runtime::config::get().embed_host {
+                hipfire_arch_qwen4::expert_residency::place_embedding_host(&mut manifest.weights)
+                    > 0
+            } else {
+                false
+            }
         }
     };
     let metadata = receipt.ple;
@@ -7685,15 +7690,24 @@ fn load_qwen4_rank_unscoped(
     } else {
         0
     };
-    if let (true, Some(placement)) = (embed_host, ep) {
-        eprintln!(
-            "  qwen4 EP rank {}/{}: embedding table host-mapped ({:.2} GiB pinned host RAM, \
-             {} MiB device bytes freed)",
-            placement.rank,
-            placement.ranks,
-            embed_pinned_bytes as f64 / (1u64 << 30) as f64,
-            (embed_pinned_bytes - residency::HOST_MAPPED_PAD_BYTES) / MIB,
-        );
+    if embed_host {
+        if let Some(placement) = ep {
+            eprintln!(
+                "  qwen4 EP rank {}/{}: embedding table host-mapped ({:.2} GiB pinned host RAM, \
+                 {} MiB device bytes freed)",
+                placement.rank,
+                placement.ranks,
+                embed_pinned_bytes as f64 / (1u64 << 30) as f64,
+                (embed_pinned_bytes - residency::HOST_MAPPED_PAD_BYTES) / MIB,
+            );
+        } else {
+            eprintln!(
+                "  qwen4: embedding table host-mapped (memory.embed_host: {:.2} GiB pinned host RAM, \
+                 {} MiB VRAM freed)",
+                embed_pinned_bytes as f64 / (1u64 << 30) as f64,
+                (embed_pinned_bytes - residency::HOST_MAPPED_PAD_BYTES) / MIB,
+            );
+        }
     }
     // `native_mtp` as the placement sees it: the later host-spill decline
     // must not move the reserve the placement was sized with.
