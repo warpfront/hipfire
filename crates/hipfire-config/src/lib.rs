@@ -2112,7 +2112,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         "HIPFIRE_EMBED_HOST",
-        "Keep the Qwen3.5/3.6/3.8 token embedding table in pinned host RAM instead of VRAM on a discrete GPU (default on; the gather kernels read one row per token over PCIe, byte-identical output). A tied lm_head, a widen-to-f32 table and unified-memory GPUs keep the device copy; false restores it everywhere."
+        "Keep the token embedding table in pinned host RAM instead of VRAM on Qwen3.5/3.6/3.8 discrete GPUs and single-card Qwen4 on gfx1201 (default on; 0.50 GiB on Qwen4 35B, 0.63 GiB on Flash-Next; gather kernels read one row per token over PCIe, byte-identical output). A tied lm_head, a widen-to-f32 table, unified-memory GPUs, and Qwen4 loads short of pinnable host RAM or in an unarmed daemon keep the device copy; false restores it everywhere."
     ),
     field!(
         "speculation.mtp",

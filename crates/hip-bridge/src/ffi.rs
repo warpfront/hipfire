@@ -1075,6 +1075,16 @@ pub fn declare_qwen4_host_mapping(what: &str) {
     }
 }
 
+/// Whether this process can host-map Qwen4 pages without tripping
+/// [`check_qwen4_host_map_reclaim`]: `true` when the HIP runtime has not loaded
+/// yet (so [`declare_qwen4_host_mapping`] can still arm it) or loaded with
+/// `HSA_USERPTR_FOR_PAGED_MEM` set (armed or explicit operator choice), and
+/// `false` when the runtime already loaded unarmed (e.g. a daemon started for
+/// another model before switching to Qwen4).
+pub fn qwen4_host_mapping_permitted() -> bool {
+    RECLAIM_AT_RUNTIME_LOAD.load(Ordering::Acquire) != RECLAIM_UNARMED
+}
+
 /// `Err` when this process declared Qwen4 host mapping and its HIP runtime loaded without
 /// `HSA_USERPTR_FOR_PAGED_MEM=0`.
 fn check_qwen4_host_map_reclaim(size: usize) -> HipResult<()> {
