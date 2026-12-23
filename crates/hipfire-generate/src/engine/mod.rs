@@ -2029,7 +2029,9 @@ mod tests {
     fn qwen35_routes_are_opt_in_only_and_do_not_flip_auto() {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenAr));
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
-        // Slice 1 keeps `auto` on legacy for Qwen3.5 (gemma4=false, maple=false, qwen4=None, ds4=false).
-        assert!(!auto_runs_engine(false, false, None, "gfx1151", false));
+        // Slice 1 keeps `auto` on legacy for Qwen3.5: no family condition holds for it.
+        assert!(!auto_runs_engine(
+            false, false, None, "gfx1151", false, false, false
+        ));
     }
 }
