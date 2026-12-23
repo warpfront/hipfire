@@ -232,7 +232,10 @@ struct AutoLoopLoad<'a> {
 }
 
 /// Pure carrier- and route-selection wiring for [`select_auto_loop`].
-fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
+fn auto_loop_for_load(
+    load: Option<AutoLoopLoad<'_>>,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
     load.is_some_and(|load| {
         let deepseek4_ar = load.deepseek4.is_some_and(|(supported, admitted)| {
             deepseek4_auto_ar(
@@ -251,7 +254,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             load.is_gemma4,
             load.is_maple,
             load.qwen4_profile,
-            gpu_arch,
+            caps,
             deepseek4_ar,
             qwen2_ar,
             dots_ocr_text_ar,
@@ -260,7 +263,10 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
     })
 }
 
-fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) -> bool {
+fn auto_loop_for_model(
+    model: Option<&hipfire_loader::LoadedModel>,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
     auto_loop_for_load(
         model.map(|m| AutoLoopLoad {
             arch_id: m.arch_id,
@@ -282,14 +288,17 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
         }),
-        gpu_arch,
+        caps,
     )
 }
 
 /// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
-/// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
-pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
-    hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(model, gpu_arch));
+/// `None`) on a device with `caps` by [`auto_runs_engine`].
+pub fn select_auto_loop(
+    model: Option<&hipfire_loader::LoadedModel>,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) {
+    hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(model, caps));
 }
 
 /// Whether `auto` runs a single-device DeepSeek V4 load on the engine: only
@@ -342,11 +351,14 @@ fn lfm2_auto_text(
 /// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
 /// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
+/// Qwen2 and dots-ocr text join on WMMA archs (RDNA3/RDNA4) only: on gfx906
+/// their lanes decode slower than one request at a time (HIPF-1618; the batched
+/// Q8_0 GEMM there has no WMMA route).
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
     qwen4: Option<&hipfire_arch_qwen4::config::Qwen4Profile>,
-    gpu_arch: &str,
+    caps: &rdna_compute::arch_caps::ArchCaps,
     deepseek4_ar: bool,
     qwen2_ar: bool,
     dots_ocr_text_ar: bool,
@@ -354,9 +366,8 @@ fn auto_runs_engine(
 ) -> bool {
     gemma4
         || deepseek4_ar
-        || qwen2_ar
-        || dots_ocr_text_ar
-        || ((maple || lfm2_text) && gpu_arch == "gfx1151")
+        || ((qwen2_ar || dots_ocr_text_ar) && caps.has_wmma())
+        || ((maple || lfm2_text) && caps.is_gfx1151())
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
@@ -375,7 +386,7 @@ pub fn configure_load_replay_and_lanes(
 ) {
     // A Glimmer drafter lives on its bundle; the engine drives it as a speculator.
     glimmer_spec::attach(m, gpu);
-    select_auto_loop(Some(m), &gpu.arch);
+    select_auto_loop(Some(m), &gpu.arch_caps);
     if gpu.replay.configure_model_default(redline_default) && redline_default {
         eprintln!(
             "[redline] enabling fail-closed retained default on {} \
@@ -1530,15 +1541,23 @@ impl<F, E: Emit + ?Sized> Emit for Both<'_, F, E> {
 mod tests {
     use super::*;
 
+    fn caps(arch: &str) -> rdna_compute::arch_caps::ArchCaps {
+        rdna_compute::arch_caps::ArchCaps::new(
+            arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+        )
+    }
+
     #[test]
     fn auto_runs_engine_only_for_gated_routes() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
         };
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
+            let c = &caps(arch);
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
+                    auto_runs_engine(false, false, Some(&p), c, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1548,39 +1567,55 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
+                    !auto_runs_engine(false, false, Some(&p), c, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false, false),
+                auto_runs_engine(true, false, None, c, false, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false, false),
+                auto_runs_engine(false, true, None, c, false, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, true),
+                auto_runs_engine(false, false, None, c, false, false, false, true),
                 arch == "gfx1151",
                 "LFM2 text {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false, false),
+                auto_runs_engine(false, false, None, c, true, false, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false, false),
+                auto_runs_engine(false, false, None, c, false, true, false, false),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true, false),
+                auto_runs_engine(false, false, None, c, false, false, true, false),
                 "dots-ocr {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false, false, false, false),
+                !auto_runs_engine(false, false, None, c, false, false, false, false),
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
+            );
+        }
+        // HIPF-1618: no WMMA, so Qwen2 and dots-ocr text lanes lose to one request at a time.
+        for arch in ["gfx906", "gfx908", "gfx942", "gfx1030", "gfx1036"] {
+            let c = &caps(arch);
+            assert!(
+                !auto_runs_engine(false, false, None, c, false, true, false, false),
+                "Qwen2 {arch}"
+            );
+            assert!(
+                !auto_runs_engine(false, false, None, c, false, false, true, false),
+                "dots-ocr {arch}"
+            );
+            assert!(
+                auto_runs_engine(true, false, None, c, false, false, false, false),
+                "Gemma 4 {arch}"
             );
         }
     }
@@ -1632,23 +1667,26 @@ mod tests {
         };
 
         for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
-            assert!(!auto_loop_for_load(None, gpu_arch), "no model {gpu_arch}");
+            let c = &caps(gpu_arch);
+            assert!(!auto_loop_for_load(None, c), "no model {gpu_arch}");
 
             // LLaMA / Mistral (arch 0) and dense Qwen3 (arch 1) share the llama carrier
             // and must stay on legacy under `auto`.
             assert!(
-                !auto_loop_for_load(Some(plain(0)), gpu_arch),
+                !auto_loop_for_load(Some(plain(0)), c),
                 "LLaMA/Mistral (arch 0) must stay legacy on {gpu_arch}"
             );
             assert!(
-                !auto_loop_for_load(Some(plain(1)), gpu_arch),
+                !auto_loop_for_load(Some(plain(1)), c),
                 "dense Qwen3 (arch 1) must stay legacy on {gpu_arch}"
             );
 
-            // Qwen2 (arch 7) opts in via Carrier::engine_loop_auto without a speculator.
-            assert!(
-                auto_loop_for_load(Some(plain(7)), gpu_arch),
-                "Qwen2 AR (arch 7) must select engine on {gpu_arch}"
+            // Qwen2 (arch 7) opts in via Carrier::engine_loop_auto without a speculator,
+            // on WMMA archs only (HIPF-1618).
+            assert_eq!(
+                auto_loop_for_load(Some(plain(7)), c),
+                c.has_wmma(),
+                "Qwen2 AR (arch 7) selects engine only with WMMA on {gpu_arch}"
             );
             assert!(
                 !auto_loop_for_load(
@@ -1656,25 +1694,26 @@ mod tests {
                         has_speculator: true,
                         ..plain(7)
                     }),
-                    gpu_arch
+                    c
                 ),
                 "Qwen2 with speculator must stay legacy on {gpu_arch}"
             );
 
             // dots-ocr (arch 8) selects engine only with a dots-ocr bundle and no speculator.
             assert!(
-                !auto_loop_for_load(Some(plain(8)), gpu_arch),
+                !auto_loop_for_load(Some(plain(8)), c),
                 "arch 8 without dots-ocr bundle must stay legacy on {gpu_arch}"
             );
-            assert!(
+            assert_eq!(
                 auto_loop_for_load(
                     Some(AutoLoopLoad {
                         is_dots_ocr: true,
                         ..plain(8)
                     }),
-                    gpu_arch
+                    c
                 ),
-                "dots-ocr text AR must select engine on {gpu_arch}"
+                c.has_wmma(),
+                "dots-ocr text AR selects engine only with WMMA on {gpu_arch}"
             );
             assert!(
                 !auto_loop_for_load(
@@ -1683,7 +1722,7 @@ mod tests {
                         has_speculator: true,
                         ..plain(8)
                     }),
-                    gpu_arch
+                    c
                 ),
                 "dots-ocr with speculator must stay legacy on {gpu_arch}"
             );
@@ -1694,7 +1733,7 @@ mod tests {
                     is_gemma4: true,
                     ..plain(13)
                 }),
-                gpu_arch
+                c
             ));
             assert_eq!(
                 auto_loop_for_load(
@@ -1702,7 +1741,7 @@ mod tests {
                         is_maple: true,
                         ..plain(15)
                     }),
-                    gpu_arch
+                    c
                 ),
                 gpu_arch == "gfx1151",
                 "Maple-Preview {gpu_arch}"
@@ -1712,21 +1751,21 @@ mod tests {
                     qwen4_profile: Some(&P::FlashNext),
                     ..plain(16)
                 }),
-                gpu_arch
+                c
             ));
             assert!(!auto_loop_for_load(
                 Some(AutoLoopLoad {
                     qwen4_profile: Some(&P::Moe35bA3b),
                     ..plain(16)
                 }),
-                gpu_arch
+                c
             ));
             assert!(auto_loop_for_load(
                 Some(AutoLoopLoad {
                     deepseek4: Some((true, true)),
                     ..plain(9)
                 }),
-                gpu_arch
+                c
             ));
             assert!(!auto_loop_for_load(
                 Some(AutoLoopLoad {
@@ -1734,27 +1773,27 @@ mod tests {
                     has_speculator: true,
                     ..plain(9)
                 }),
-                gpu_arch
+                c
             ));
             assert!(!auto_loop_for_load(
                 Some(AutoLoopLoad {
                     deepseek4: Some((false, true)),
                     ..plain(9)
                 }),
-                gpu_arch
+                c
             ));
             assert!(!auto_loop_for_load(
                 Some(AutoLoopLoad {
                     deepseek4: Some((true, false)),
                     ..plain(9)
                 }),
-                gpu_arch
+                c
             ));
 
             // Every other arch id (known or unknown) without a gated bundle stays legacy.
             for arch_id in (0u32..=64).chain([0xFF]).filter(|&id| id != 7) {
                 assert!(
-                    !auto_loop_for_load(Some(plain(arch_id)), gpu_arch),
+                    !auto_loop_for_load(Some(plain(arch_id)), c),
                     "plain arch_id {arch_id} must stay legacy on {gpu_arch}"
                 );
             }
@@ -1798,38 +1837,39 @@ mod tests {
         let qwen2_spec = make_model(7, true);
         let mistral_or_llama = make_model(0, false);
         let dense_qwen3 = make_model(1, false);
+        let gfx1151 = &caps("gfx1151");
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), gfx1151);
         assert!(
             auto_cfg.effective_engine_loop(),
             "Qwen2 AR must set engine_loop auto to true"
         );
 
-        select_auto_loop(Some(&qwen2_spec), "gfx1151");
+        select_auto_loop(Some(&qwen2_spec), gfx1151);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Qwen2 with speculator must set engine_loop auto to false"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), gfx1151);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&mistral_or_llama), "gfx1151");
+        select_auto_loop(Some(&mistral_or_llama), gfx1151);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Mistral/LLaMA (arch 0) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), gfx1151);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&dense_qwen3), "gfx1151");
+        select_auto_loop(Some(&dense_qwen3), gfx1151);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "dense Qwen3 (arch 1) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), gfx1151);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(None, "gfx1151");
+        select_auto_loop(None, gfx1151);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "None model must clear engine_loop auto to false"
@@ -2510,7 +2550,14 @@ mod tests {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
         // Slice 1 keeps `auto` on legacy for Qwen3.5: no family condition holds for it.
         assert!(!auto_runs_engine(
-            false, false, None, "gfx1151", false, false, false, false
+            false,
+            false,
+            None,
+            &caps("gfx1151"),
+            false,
+            false,
+            false,
+            false
         ));
     }
 }

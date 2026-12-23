@@ -2732,7 +2732,7 @@ fn main() {
                                 // A deferred tp>1 prior keeps its own loop.
                                 hipfire_generate::engine::select_auto_loop(
                                     model.as_ref(),
-                                    &gpu.arch,
+                                    &gpu.arch_caps,
                                 );
                                 let mut msg = format!(
                                     "load failed: continuous batch staging failed: {stage_err}. GPU: {}{}",
@@ -2789,7 +2789,10 @@ fn main() {
                             )
                         {
                             let rollback_err = hipfire_loader::unload_model(m, &mut gpu).err();
-                            hipfire_generate::engine::select_auto_loop(model.as_ref(), &gpu.arch);
+                            hipfire_generate::engine::select_auto_loop(
+                                model.as_ref(),
+                                &gpu.arch_caps,
+                            );
                             let mut msg = format!(
                                 "load failed: {floor_err}{}",
                                 no_model_loaded_suffix(model.is_some())
@@ -2817,7 +2820,7 @@ fn main() {
                                         hipfire_loader::unload_model(m, &mut gpu).err();
                                     hipfire_generate::engine::select_auto_loop(
                                         model.as_ref(),
-                                        &gpu.arch,
+                                        &gpu.arch_caps,
                                     );
                                     let mut msg = format!(
                                         "load failed: {prep_err}{}",

@@ -1,0 +1,3 @@
+### Fixes: engine loop
+
+- **Fixed: `generation.engine_loop = auto` keeps Qwen2 and dots-ocr text on the legacy loop without WMMA (HIPF-1618).** On gfx906 (MI50), engine lanes for these families decoded slower than one request at a time: Qwen2.5 0.5B `mq4` gave 131 to 138 tok/s at k=1 and 89 to 128 tok/s at k=2..4 (stateless), and dots-ocr `q8` gave 27 to 33 tok/s at k=1 and 11 to 17 tok/s at k=2..4. `auto` now selects the engine for these routes only on RDNA3 and RDNA4 (gfx11, gfx12), where the batched Q8_0 GEMM takes the WMMA route. Greedy output on the MI50 was equal on both loops and equal to gfx1151. Explicit `engine` is unchanged.
