@@ -29,10 +29,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Families with cut-sensitive kernels keep their singleton schedule in exact
 /// modes. When the controller is off, preserve their original chunk widths.
 pub fn adaptive_prompt_limit(limit: usize) -> usize {
-    if limit != usize::MAX
-        && hipfire_config::serve_target_itl_ms() != 0
-        && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off
-    {
+    if limit == usize::MAX {
+        return limit;
+    }
+    adaptive_prompt_limit_for(
+        limit,
+        hipfire_config::serve_target_itl_ms(),
+        hipfire_config::qwen4_lane_row_exact(),
+    )
+}
+
+fn adaptive_prompt_limit_for(
+    limit: usize,
+    target_ms: u64,
+    exact: hipfire_config::LaneRowExact,
+) -> usize {
+    if target_ms != 0 && exact == hipfire_config::LaneRowExact::Off {
         limit
     } else {
         usize::MAX
@@ -1143,6 +1155,18 @@ mod dense_kv_graph_tests {
         assert_eq!(dense_turn_mark(0, &ran), None);
         assert_eq!(dense_turn_mark(5, &ran), None);
         assert_eq!(dense_turn_mark(4, &ran[..3]), None);
+    }
+
+    #[test]
+    fn cut_sensitive_families_keep_their_schedule_without_adaptation() {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        assert_eq!(super::adaptive_prompt_limit_for(8, 220, Off), 8);
+        for (target, mode) in [(0, Off), (220, Greedy), (220, GreedySeeded)] {
+            assert_eq!(
+                super::adaptive_prompt_limit_for(8, target, mode),
+                usize::MAX
+            );
+        }
     }
 
     #[test]

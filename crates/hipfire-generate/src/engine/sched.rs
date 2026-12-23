@@ -93,6 +93,10 @@ pub trait Batch {
     fn prompt_row_budget(&mut self, _active_lanes: usize, _queued_prompts: usize) -> usize {
         self.row_budget()
     }
+    /// Minimum prompt-row grid step for adaptive leftovers after earlier rows ran.
+    fn prompt_grid_step(&mut self) -> usize {
+        1
+    }
     /// Whether [`Self::prefill_with_lanes`] may run on this backend.
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
         false
@@ -554,10 +558,14 @@ impl Scheduler {
             } else {
                 let budget = b.prompt_row_budget(lane_count, self.queue.len()).max(1);
                 if budget < row_budget.max(1) {
-                    if prompt_range.is_some() && self.prompt_rows >= budget {
+                    let remaining = budget.saturating_sub(self.prompt_rows);
+                    if prompt_range.is_some()
+                        && self.prompt_rows > 0
+                        && remaining < b.prompt_grid_step().max(1)
+                    {
                         return false;
                     }
-                    budget.saturating_sub(self.prompt_rows).max(1)
+                    remaining.max(1)
                 } else {
                     budget
                 }
@@ -1147,6 +1155,8 @@ mod tests {
         adaptive_k1: bool,
         /// Optional distinct dynamic cap returned by `prompt_row_budget` (to tell it apart from `row_budget`).
         prompt_budget_override: Option<usize>,
+        /// Fake model prompt grid step (zero uses the one-row default).
+        grid_step: usize,
         /// Each request's model state: the tokens it ran.
         state: HashMap<usize, Vec<u32>>,
         /// The device argmax a keep-mode decode left.
@@ -1386,6 +1396,9 @@ mod tests {
             } else {
                 self.row_budget
             }
+        }
+        fn prompt_grid_step(&mut self) -> usize {
+            self.grid_step.max(1)
         }
 
         fn supports_mixed_prefill_lanes(&mut self) -> bool {
@@ -3191,6 +3204,59 @@ mod tests {
         for idx in [2, 1, 0] {
             assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
         }
+    }
+
+    #[test]
+    fn adaptive_grid_remainder_defers_until_next_tick_and_keeps_lanes_running() {
+        let prompts = vec![(10..42).collect(), (50..82).collect(), (100..170).collect()];
+        let mut b = fake(&prompts, 3, 3);
+        b.eos = u32::MAX;
+        b.row_budget = 128;
+        b.prompt_budget_override = Some(127);
+        b.grid_step = 64;
+        b.joint = true;
+        b.no_join = vec![2];
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+
+        s.tick(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]]);
+        assert!(
+            !b.asks.iter().any(|&(idx, _)| idx == 2),
+            "the 63-row adaptive remainder is smaller than the 64-row grid"
+        );
+        assert!(
+            b.calls.contains(&Call::Lanes(vec![0, 1])),
+            "joint lanes still run while resident prefill is deferred"
+        );
+
+        s.tick(&mut b);
+        assert_eq!(b.state[&2].len(), CHUNK, "prefill progresses next tick");
+    }
+
+    #[test]
+    fn adaptive_budget_below_grid_progresses_before_any_rows_are_spent() {
+        let prompts = vec![vec![], vec![], (100..110).collect()];
+        let mut b = fake(&prompts, 3, 3);
+        b.eos = u32::MAX;
+        b.row_budget = 128;
+        b.prompt_budget_override = Some(32);
+        b.grid_step = 64;
+        b.joint = true;
+        b.no_join = vec![2];
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+
+        s.tick(&mut b);
+        assert!(
+            b.asks.iter().any(|&(idx, _)| idx == 2),
+            "a sub-grid adaptive budget must not starve a prompt at tick start"
+        );
+        assert_eq!(b.state[&2].len(), CHUNK);
     }
 
     #[test]

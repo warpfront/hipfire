@@ -207,7 +207,11 @@ impl MeshFamily for Gemma4Bundle {
         let limit = if prompt.len() <= self.short_ar_prefill_limit {
             usize::MAX
         } else {
-            if limit < CAP_GRID && self.prefill_rows >= CAP_GRID && !self.warned_sub_grid_cap {
+            if limit < CAP_GRID
+                && prompt.len().saturating_sub(self.position()) > limit
+                && self.prefill_rows >= CAP_GRID
+                && !self.warned_sub_grid_cap
+            {
                 self.warned_sub_grid_cap = true;
                 eprintln!(
                     "  gemma4: prompt row cap {limit} is below the {CAP_GRID}-row exact grid; falling back to uncapped chunks"
@@ -289,7 +293,9 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn dynamic_prompt_chunk_bounds(&self) -> Option<(usize, usize)> {
-        Some((CAP_GRID, self.prefill_rows))
+        // Interior snapshot segments can use the full forward width even
+        // when the final segment has a smaller device-specific width.
+        Some((CAP_GRID, GEMMA4_FORWARD_BATCH_MAX))
     }
 }
 

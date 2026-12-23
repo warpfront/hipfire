@@ -495,7 +495,7 @@ struct Ctx<'a> {
     speculator: &'a mut Option<Box<dyn Speculator>>,
     max_batch_tokens: usize,
     route: GenerationRoute,
-    /// Cached `HIPFIRE_MIXED_PREFILL_LANES=0` kill-switch for this tick.
+    /// Fusion is experimental: its lane logits differ from standalone decode.
     mixed_prefill_lanes_disabled: bool,
     /// State moved and its reset did not complete. Stop before the next epoch.
     transfer_failure: Option<String>,
@@ -2062,12 +2062,11 @@ impl<'a> Ctx<'a> {
             speculator,
             max_batch_tokens,
             route,
-            mixed_prefill_lanes_disabled: hipfire_config::developer_var(
-                "HIPFIRE_MIXED_PREFILL_LANES",
-            )
-            .ok()
-            .as_deref()
-                == Some("0"),
+            mixed_prefill_lanes_disabled: !mixed_prefill_enabled(
+                hipfire_config::developer_var("HIPFIRE_MIXED_PREFILL_LANES")
+                    .ok()
+                    .as_deref(),
+            ),
             transfer_failure: None,
             sep_prefill_tick,
         })
@@ -2330,6 +2329,10 @@ impl Batch for Ctx<'_> {
         self.max_batch_tokens
     }
 
+    fn prompt_grid_step(&mut self) -> usize {
+        prompt_bounds(self.state, self.max_batch_tokens).0
+    }
+
     fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
         prompt_row_budget_for_state(
             self.route,
@@ -2340,6 +2343,7 @@ impl Batch for Ctx<'_> {
             active_lanes,
             queued_prompts,
             hipfire_config::serve_target_itl_ms(),
+            hipfire_config::qwen4_lane_row_exact(),
         )
     }
 
@@ -3183,6 +3187,10 @@ fn supports_mixed_for_state(
     })
 }
 
+fn mixed_prefill_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn record_prefill(tick: &mut Option<(usize, Instant)>, rows: usize, start: Instant) {
     tick.get_or_insert((0, start)).0 += rows;
 }
@@ -3204,7 +3212,12 @@ fn prompt_row_budget_for_state(
     active_lanes: usize,
     queued_prompts: usize,
     target_itl_ms: u64,
+    exact: hipfire_config::LaneRowExact,
 ) -> usize {
+    // A changed prefill cut can change the singleton's tokens even if lane decode is exact.
+    if exact != hipfire_config::LaneRowExact::Off || target_itl_ms == 0 {
+        return max_batch_tokens;
+    }
     let (grid_step, max_chunk) = prompt_bounds(state, max_batch_tokens);
     let mixed = supports_mixed_for_state(route, state, mixed_disabled);
     sched
@@ -3975,6 +3988,23 @@ mod tests {
     }
 
     #[test]
+    fn fusion_requires_explicit_opt_in() {
+        for value in [None, Some("0"), Some("invalid")] {
+            assert!(!mixed_prefill_enabled(value));
+        }
+        assert!(mixed_prefill_enabled(Some("1")));
+    }
+
+    #[test]
+    fn tick_feedback_counts_all_rows_from_the_first_prefill() {
+        let start = Instant::now();
+        let mut tick = None;
+        record_prefill(&mut tick, 96, start);
+        record_prefill(&mut tick, 32, start + std::time::Duration::from_millis(50));
+        assert_eq!(tick, Some((128, start)));
+    }
+
+    #[test]
     fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
         use hipfire_dispatch::pipeline::step_graph::StepGraph;
         use hipfire_runtime::arch_model::ArchModel;
@@ -4153,7 +4183,8 @@ mod tests {
                 false,
                 4,
                 0,
-                220
+                220,
+                hipfire_config::LaneRowExact::Off,
             ),
             192
         );
@@ -4168,20 +4199,40 @@ mod tests {
             &mut non_opted,
             false
         ));
-        for route in [GenerationRoute::Qwen4Ar, GenerationRoute::Deepseek4Ar] {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        for route in [
+            GenerationRoute::Qwen4Ar,
+            GenerationRoute::Deepseek4Ar,
+            GenerationRoute::MiniMaxAr,
+        ] {
             non_opted.has_mesh = route != GenerationRoute::Deepseek4Ar;
             let mut sched = ContinuousBatchScheduler::new(4, 4096);
-            let mut choose = |sched: &mut ContinuousBatchScheduler, target| {
-                prompt_row_budget_for_state(route, &mut non_opted, sched, 4096, false, 4, 0, target)
+            let mut choose = |sched: &mut ContinuousBatchScheduler, target, exact| {
+                prompt_row_budget_for_state(
+                    route,
+                    &mut non_opted,
+                    sched,
+                    4096,
+                    false,
+                    4,
+                    0,
+                    target,
+                    exact,
+                )
             };
             sched.prompt_budget.observe_decode(4, 20.0);
             sched
                 .prompt_budget
                 .observe_prefill(false, 4, 1024, 1049.0, 1);
-            let slow = choose(&mut sched, 220);
+            let slow = choose(&mut sched, 220, Off);
             assert!((1..256).contains(&slow), "{route:?}: {slow}");
-            assert!(choose(&mut sched, 600) > 256);
-            assert_eq!(choose(&mut sched, 0), 4096);
+            assert!(choose(&mut sched, 600, Off) > 256);
+            assert_eq!(choose(&mut sched, 0, Off), 4096);
+            for mode in [Greedy, GreedySeeded] {
+                for target in [20, 220] {
+                    assert_eq!(choose(&mut sched, target, mode), 4096, "{route:?}");
+                }
+            }
         }
         // Exact / non-admitting lanes decline mixed execution.
         let mut exact_lanes = StubModel {

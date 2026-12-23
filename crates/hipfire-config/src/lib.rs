@@ -1768,7 +1768,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         true,
         Some("HIPFIRE_SERVE_TARGET_ITL_MS"),
-        "Experimental: target inter-token latency (ms) for concurrent prefill with AR decode lanes in the engine loop. Each family keeps its required chunk boundaries. Set 0 to disable the dynamic budget. HIPFIRE_MIXED_PREFILL_LANES=0 disables mixed forwards separately."
+        "Experimental: inter-token latency target (ms) for concurrent prefill with AR decode lanes. Set 0 to disable adaptation. Exact modes keep the operator budget. Shorter chunks can increase first-token latency."
     ),
     field!(
         "serve.prefill_min_tokens",

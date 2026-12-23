@@ -25,6 +25,21 @@ use hipfire_runtime::{
 use rdna_compute::Gpu;
 
 const MAX_SEQ: usize = 4608;
+fn hardware_fixture() -> (Gpu, Gemma4Bundle, DeviceMesh, Tokenizer, CacheDomain) {
+    let path = std::env::var_os("HIPFIRE_GEMMA4_CACHE_MODEL").unwrap();
+    let mut gpu = Gpu::init().unwrap();
+    assert!(!gpu.arch.is_empty());
+    println!("E1_GPU|arch={}", gpu.arch);
+    let hfq = HfqFile::open(std::path::Path::new(&path)).unwrap();
+    let cfg = Gemma4Config::from_hfq(&hfq).unwrap();
+    let weights = Gemma4Weights::load(&hfq, &cfg, &mut gpu).unwrap();
+    let state = Gemma4State::new_with_max_seq(&mut gpu, &cfg, MAX_SEQ).unwrap();
+    let bundle = Gemma4Bundle::new(cfg, weights, state, &gpu);
+    let mesh = DeviceMesh::single().unwrap();
+    let tokenizer = Tokenizer::from_hfq_metadata(&hfq.metadata_json).unwrap();
+    let domain = CacheDomain::for_model(&hfq, &tokenizer, None, "gemma4", 0);
+    (gpu, bundle, mesh, tokenizer, domain)
+}
 
 fn tokens(seed: u64, n: usize) -> Vec<u32> {
     let mut s = seed;
@@ -236,9 +251,17 @@ fn mixed_prefill_with_lanes_resume(
             bundle.prefill(&mut gpus.devices[0], &prompt[..resume], 0, SessionRoute::Ar)?;
         }
         let request = runner.begin(&*bundle, gpus)?;
-        let reused = if resume > 0 { resume } else { 0 };
-        bundle.begin_prompt(gpus, prompt, reused)?;
-        let (mut start, mut chunks, mut step) = (bundle.position(), Vec::new(), 0usize);
+        // `prefill` leaves a live prefix, not a session snapshot for reused>0.
+        if resume == 0 {
+            bundle.begin_prompt(gpus, prompt, 0)?;
+        }
+        let mut start = bundle.position();
+        if start != resume {
+            return Err(format!(
+                "E1_MIX_RESUME expected production prefill at {resume}, got {start}"
+            ));
+        }
+        let (mut chunks, mut step) = (Vec::new(), 0usize);
         let mut lane_tokens: Vec<Vec<u32>> = seeds.iter().map(|&s| vec![s]).collect();
         let mut cur_toks = seeds;
         let logits = loop {
@@ -300,15 +323,19 @@ fn mixed_prefill_with_lanes_schedule(
     mixed_prefill_with_lanes_resume(gpu, bundle, mesh, prompt, 0, limits, lane_prompts)
 }
 
-/// Compare full lane logits from one mixed step (`P + 4`) against one
-/// standalone `LaneRows` step (`4`) on the exact same parked lane states.
+/// Compare one mixed `P + 4` step with a standalone `LaneRows` step (`4`),
+/// replaying the reference lane seeds so both forwards consume identical tokens.
 fn one_step_lane_logits(
     gpu: &mut Gpu,
     bundle: &mut Gemma4Bundle,
     mesh: &DeviceMesh,
     lane_prompts: &[Vec<u32>],
     mixed_prompt: Option<(&[u32], usize)>,
-) -> Result<Vec<Vec<f32>>, String> {
+    seed_tokens: Option<&[u32]>,
+) -> Result<(Vec<Vec<f32>>, Vec<u32>), String> {
+    if seed_tokens.is_some_and(|seeds| seeds.len() != lane_prompts.len()) {
+        return Err("lane seed count differs from prompt count".into());
+    }
     let n_layers = bundle.config.n_layers;
     Gpus::lend_single(gpu, mesh, n_layers, |gpus| {
         let mut runner = MeshRunner::new(mesh.clone())?;
@@ -322,12 +349,15 @@ fn one_step_lane_logits(
                     break l;
                 }
             };
-            let first = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(idx, _)| idx as u32)
-                .unwrap();
+            let first = match seed_tokens {
+                Some(seeds) => seeds[i],
+                None => logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(idx, _)| idx as u32)
+                    .unwrap(),
+            };
             let tag = (i + 1) as u64;
             bundle
                 .mesh_lanes()
@@ -363,12 +393,14 @@ fn one_step_lane_logits(
         for i in 0..lane_prompts.len() {
             bundle.mesh_lanes().unwrap().free_lane((i + 1) as u64);
         }
-        outs.into_iter()
+        let logits = outs
+            .into_iter()
             .map(|out| match out {
                 DecodeOut::Logits(v) => Ok(v),
                 _ => Err("expected GreedyLogits output".into()),
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok((logits, seeds))
     })
 }
 
@@ -435,18 +467,8 @@ fn standalone_lanes_decode(
 
 #[test]
 #[ignore = "needs gfx1151 and HIPFIRE_GEMMA4_CACHE_MODEL"]
-fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
-    let path = std::env::var_os("HIPFIRE_GEMMA4_CACHE_MODEL").unwrap();
-    let mut gpu = Gpu::init().unwrap();
-    assert!(!gpu.arch.is_empty());
-    println!("E1_GPU|arch={}", gpu.arch);
-    let hfq = HfqFile::open(std::path::Path::new(&path)).unwrap();
-    let cfg = Gemma4Config::from_hfq(&hfq).unwrap();
-    let weights = Gemma4Weights::load(&hfq, &cfg, &mut gpu).unwrap();
-    let state = Gemma4State::new_with_max_seq(&mut gpu, &cfg, MAX_SEQ).unwrap();
-    let mut bundle = Gemma4Bundle::new(cfg, weights, state, &gpu);
-    let mesh = DeviceMesh::single().unwrap();
-    let tokenizer = Tokenizer::from_hfq_metadata(&hfq.metadata_json).unwrap();
+fn e1_separate_128_192_exactness() {
+    let (mut gpu, mut bundle, mesh, _, domain) = hardware_fixture();
 
     // Part 1: Separate capped prefill (128 and 192 direct stride) vs uncapped 256,
     // with KV sentinel poison between runs.
@@ -488,7 +510,6 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
     }
 
     // Attach session cache and test cached cases for 128 and 192.
-    let domain = CacheDomain::for_model(&hfq, &tokenizer, None, "gemma4", 0);
     let budget = u64::try_from(8 * bundle.session_snapshot_bytes()).unwrap();
     bundle.attach_session_cache(SessionCache::new(domain, budget));
 
@@ -523,6 +544,49 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
         }
     }
 
+    // Part 3: Dynamic mid-prompt width switching across the snapshot boundary.
+    // The separate-path schedule stays in this default E1 test.
+    let dyn_prompt = tokens(4000, 2200);
+    poison_resident_kv(&mut gpu, &mut bundle.state, 0x5A);
+    let dyn_ref = engine_prefill(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &dyn_prompt,
+        Some(0),
+        usize::MAX,
+    )
+    .unwrap();
+
+    let sep_schedule = [256usize, 128, 192, 64, 128, 256];
+    poison_resident_kv(&mut gpu, &mut bundle.state, 0xA5);
+    let sep_dyn = engine_prefill_schedule(
+        &mut gpu,
+        &mut bundle,
+        &mesh,
+        &dyn_prompt,
+        Some(0),
+        &sep_schedule,
+    )
+    .unwrap();
+    let kv_diff = first_kv_diff(&dyn_ref, &sep_dyn);
+    let (l_exact, l_diffs, l_max, kld, top1) = logit_stats(&dyn_ref.logits, &sep_dyn.logits);
+    println!(
+        "E1_SEP_DYN|dyn 2200|schedule={sep_schedule:?}|chunks={:?}|kv_exact={}|kv_diff={:?}|logits_exact={l_exact}|l_diffs={l_diffs}|max_abs={l_max:.3e}|kld={kld:.3e}|top1_eq={top1}",
+        sep_dyn.chunks,
+        kv_diff.is_none(),
+        kv_diff,
+    );
+    assert!(kv_diff.is_none(), "E1_SEP_DYN KV diff: {kv_diff:?}");
+    assert!(l_exact, "E1_SEP_DYN logits diff max={l_max}");
+}
+
+#[test]
+#[ignore = "experimental fused-only gates; needs gfx1151 and HIPFIRE_GEMMA4_CACHE_MODEL"]
+fn e1_experimental_mixed_prefill_lanes_exactness() {
+    let (mut gpu, mut bundle, mesh, tokenizer, domain) = hardware_fixture();
+    let budget = u64::try_from(8 * bundle.session_snapshot_bytes()).unwrap();
+    bundle.attach_session_cache(SessionCache::new(domain, budget));
     // Part 2: Mixed prefill + 4 active AR decode lanes (128+4, 192+4, 256+4),
     // with the session cache attached (so 1024/2048 snapshot boundaries are active!).
     stage_lanes(&mut bundle, &mut gpu, 8, false, None).unwrap();
@@ -580,9 +644,7 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
         }
     }
 
-    // Part 3: Dynamic mid-prompt width switching (separate and mixed with 4 active lanes)
-    // across the 1024-row snapshot boundary to prove bit-exactness when the dynamic
-    // budget controller changes chunk width mid-prompt.
+    // Compare the mixed dynamic schedule with a separate uncapped reference.
     let dyn_prompt = tokens(4000, 2200);
     poison_resident_kv(&mut gpu, &mut bundle.state, 0x5A);
     let dyn_ref = engine_prefill(
@@ -594,29 +656,6 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
         usize::MAX,
     )
     .unwrap();
-
-    let sep_schedule = [256usize, 128, 192, 64, 128, 256];
-    poison_resident_kv(&mut gpu, &mut bundle.state, 0xA5);
-    let sep_dyn = engine_prefill_schedule(
-        &mut gpu,
-        &mut bundle,
-        &mesh,
-        &dyn_prompt,
-        Some(0),
-        &sep_schedule,
-    )
-    .unwrap();
-    let kv_diff = first_kv_diff(&dyn_ref, &sep_dyn);
-    let (l_exact, l_diffs, l_max, kld, top1) = logit_stats(&dyn_ref.logits, &sep_dyn.logits);
-    println!(
-        "E1_SEP_DYN|dyn 2200|schedule={sep_schedule:?}|chunks={:?}|kv_exact={}|kv_diff={:?}|logits_exact={l_exact}|l_diffs={l_diffs}|max_abs={l_max:.3e}|kld={kld:.3e}|top1_eq={top1}",
-        sep_dyn.chunks,
-        kv_diff.is_none(),
-        kv_diff,
-    );
-    assert!(kv_diff.is_none(), "E1_SEP_DYN KV diff: {kv_diff:?}");
-    assert!(l_exact, "E1_SEP_DYN logits diff max={l_max}");
-
     let mix_schedule = [192usize, 128, 256, 64, 128, 192];
     let (mix_dyn, mix_dyn_lanes) = mixed_prefill_with_lanes_schedule(
         &mut gpu,
@@ -706,18 +745,23 @@ fn e1_separate_128_192_and_mixed_prefill_lanes_exactness() {
         .iter()
         .map(|s| tokenizer.encode(s))
         .collect();
-    let standalone_logits =
-        one_step_lane_logits(&mut gpu, &mut bundle, &mesh, &real_lane_prompts, None).unwrap();
+    let (standalone_logits, lane_seeds) =
+        one_step_lane_logits(&mut gpu, &mut bundle, &mesh, &real_lane_prompts, None, None).unwrap();
     let real_mix_prompt = tokens(4200, 512);
     for limit in [128usize, 192, 256] {
-        let mixed_logits = one_step_lane_logits(
+        let (mixed_logits, mixed_seeds) = one_step_lane_logits(
             &mut gpu,
             &mut bundle,
             &mesh,
             &real_lane_prompts,
             Some((&real_mix_prompt, limit)),
+            Some(&lane_seeds),
         )
         .unwrap();
+        assert_eq!(
+            mixed_seeds, lane_seeds,
+            "mixed lanes must replay reference seeds"
+        );
         assert_eq!(mixed_logits.len(), standalone_logits.len());
         for (i, (ref_row, mix_row)) in standalone_logits.iter().zip(&mixed_logits).enumerate() {
             let (_exact, _diffs, max_abs, lane_kld, lane_top1) = logit_stats(ref_row, mix_row);
