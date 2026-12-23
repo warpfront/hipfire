@@ -2147,6 +2147,13 @@ and each rank's `whole-token graph epochs` counts, and asserts at least one
 capture and two replays among the 14 decode epochs; where the graph is not
 admitted (TP4) it asserts that decode ran no graphs.
 
+**Dense Qwen TP admission.** For `hipfire run`, `serve` and `bench`, `--tp N`
+requires at least N visible physical GPUs. The loader checks the device count
+before it selects `mesh`, `auto` or `hand`. `HIPFIRE_EMULATE_GPUS` lets the
+hardware test above run on one card. It does not bypass this check.
+To compare TP3 loader routes, unset `HIPFIRE_EMULATE_GPUS` and expose three
+physical GPUs.
+
 Loader route (developer): `HIPFIRE_DENSE_TP_ROUTE` picks the route
 `hipfire serve --tp N` loads for a dense Qwen3.5/3.6/3.8 model. `auto` (the
 default; also unset or empty) loads the generic mesh route whenever it admits
