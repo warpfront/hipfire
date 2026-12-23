@@ -573,8 +573,10 @@ pub struct LaneRecord {
     /// `required` stops before the generation header (MiniMax). 0 for a
     /// prefix record (a cancel), which a retry of its turn continues.
     pub prompt_len: usize,
-    /// Content-addressed media identity of the parked conversation (empty for
-    /// text-only turns), checked before reusing the lane record.
+    /// Content-addressed media identity of the parked conversation. Production
+    /// records are always empty; `continued_record_media` checks
+    /// `r.media.is_empty() == prompt_media.is_empty()` so a multimodal prompt
+    /// never continues a parked lane record.
     pub media: crate::vision::MediaIdentity,
 }
 

@@ -20,7 +20,7 @@ use hipfire_engine::emit::{emit_active_attempt_error, stage_terminal_tool_calls}
 use hipfire_engine::terminal::{await_client_terminal_commit, ClientTerminalDecision};
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::device_mesh::DeviceMesh;
-use hipfire_runtime::mesh_family::MeshRunner;
+use hipfire_runtime::mesh_family::{LaneTransferError, MeshRunner};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload, PrefillMedia};
@@ -97,6 +97,39 @@ pub(super) fn apply_media_prep(
             MediaPrepStep::Terminated
         }
         MediaPrep::DeviceError(err) => MediaPrepStep::Rollback(err),
+    }
+}
+
+#[derive(Default)]
+struct SpecMedia {
+    reused_est: usize,
+    prefill_media: Option<PrefillMedia>,
+    pre_media_err: Option<String>,
+}
+
+impl SpecMedia {
+    // Validate before the planner can move a parked lane. Only a device
+    // failure needs rollback; validation and cancellation end on the wire.
+    fn plan<C, M>(
+        &mut self,
+        mut ctx: C,
+        media: Option<M>,
+        peek: impl FnOnce(&mut C) -> usize,
+        prepare: impl FnOnce(&mut C, M, usize) -> MediaPrepStep,
+        plan: impl FnOnce(C) -> Result<(usize, Option<usize>), LaneTransferError>,
+    ) -> Result<Option<(usize, Option<usize>)>, LaneTransferError> {
+        if let Some(mm) = media {
+            self.reused_est = peek(&mut ctx);
+            match prepare(&mut ctx, mm, self.reused_est) {
+                MediaPrepStep::Ready(pm) => self.prefill_media = Some(*pm),
+                MediaPrepStep::Terminated => return Ok(None),
+                MediaPrepStep::Rollback(err) => {
+                    self.pre_media_err = Some(err);
+                    return Ok(Some((0, None)));
+                }
+            }
+        }
+        plan(ctx).map(Some)
     }
 }
 
@@ -696,65 +729,60 @@ impl Job<'_> {
         }
         let media_t0 = multimodal.map(|_| Instant::now());
         let temperature = request.sampler.temperature;
-        let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
-        let mut pre_media_err: Option<String> = None;
-        let mut reused_est = 0;
-        let mut prefill_media = match multimodal {
-            Some(mm) => {
-                // Validate and encode unencoded images BEFORE mutating session or
-                // parked lane state (`plan_reuse_media_with_resume`), so corrupt
-                // images return a `"validation"` error without resetting the live
-                // conversation.
-                reused_est = super::serve::peek_reuse_media(
-                    &*model,
-                    &runner.records,
+        let media_id = multimodal.map(|mm| &mm.expanded.media);
+        let mut media = SpecMedia::default();
+        let (reused, resume_from) = match media.plan(
+            (&mut *model, &mut runner.records, &mut *gpus, &mut **drafter),
+            multimodal,
+            |(model, records, _, drafter)| {
+                super::serve::peek_reuse_media(
+                    &**model,
+                    records,
                     prompt,
                     media_id,
                     Some(&**drafter),
-                );
-                match apply_media_prep(
+                )
+            },
+            |(model, _, gpus, _), mm, estimate| {
+                apply_media_prep(
                     prepare_prefill_media(
-                        &*model,
+                        &**model,
                         &mut gpus.devices[0],
                         mm.expanded,
                         mm.payloads,
-                        reused_est,
+                        estimate,
                         id,
                     ),
                     route,
                     stdout,
                     id,
-                ) {
-                    MediaPrepStep::Ready(pm) => Some(*pm),
-                    MediaPrepStep::Terminated => return Outcome::Served,
-                    MediaPrepStep::Rollback(err) => {
-                        pre_media_err = Some(err);
-                        None
-                    }
+                )
+            },
+            |(model, records, gpus, drafter)| {
+                super::serve::plan_reuse_media_with_resume(
+                    model,
+                    records,
+                    gpus,
+                    prompt,
+                    media_id,
+                    Some(drafter),
+                )
+            },
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Outcome::Served,
+            Err(error) => {
+                if let Some(pm) = media.prefill_media {
+                    pm.free_gpu(&mut gpus.devices[0]);
                 }
+                return unattested_record(stdout, id, runner, gpus, error);
             }
-            None => None,
         };
-        let (reused, resume_from) = if pre_media_err.is_none() {
-            match super::serve::plan_reuse_media_with_resume(
-                &mut *model,
-                &mut runner.records,
-                gpus,
-                prompt,
-                media_id,
-                Some(&mut **drafter),
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    if let Some(pm) = prefill_media.take() {
-                        pm.free_gpu(&mut gpus.devices[0]);
-                    }
-                    return unattested_record(stdout, id, runner, gpus, error);
-                }
-            }
-        } else {
-            (0, None)
-        };
+        let SpecMedia {
+            reused_est,
+            mut prefill_media,
+            mut pre_media_err,
+        } = media;
         let think_close = tokenizer.special_token_id("</think>");
         let plan = match Plan::new(
             &mut **drafter,
@@ -1078,6 +1106,44 @@ mod tests {
     }
 
     #[test]
+    fn spec_media_plans_text_once_and_stops_before_mutation_on_errors() {
+        for (input, expected, calls, error) in [
+            (None, Some((7, Some(3))), (0, 1), None),
+            (
+                Some(MediaPrepStep::Rollback("OOM".into())),
+                Some((0, None)),
+                (1, 0),
+                Some("OOM"),
+            ),
+            (Some(MediaPrepStep::Terminated), None, (1, 0), None),
+        ] {
+            let mut counts = (0, 0);
+            let mut media = SpecMedia::default();
+            let result = media
+                .plan(
+                    &mut counts,
+                    input,
+                    |counts| {
+                        counts.0 += 1;
+                        5
+                    },
+                    |_, step, estimate| {
+                        assert_eq!(estimate, 5);
+                        step
+                    },
+                    |counts| {
+                        counts.1 += 1;
+                        Ok((7, Some(3)))
+                    },
+                )
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(counts, calls);
+            assert_eq!(media.pre_media_err.as_deref(), error);
+        }
+    }
+
+    #[test]
     fn apply_media_prep_emits_validation_class_and_routes_device_error_to_rollback() {
         let _lock = crate::ar::generation_test_lock();
 
@@ -1097,7 +1163,9 @@ mod tests {
         let val_json: serde_json::Value =
             serde_json::from_slice(&sink).expect("validation wire json");
         assert_eq!(val_json["type"], "error");
+        assert_eq!(val_json["id"], "media-prep-val");
         assert_eq!(val_json["class"], "validation");
+        assert_eq!(val_json["retryable"], false);
         assert_eq!(val_json["rolled_back"], false);
         assert_eq!(val_json["message"], "corrupt png");
 
@@ -1137,6 +1205,7 @@ mod tests {
             .collect();
         let abort_done = abort_events.last().expect("cancel done event");
         assert_eq!(abort_done["finish_reason"], "aborted");
+        assert_eq!(abort_done["completion_tokens"], 0);
         assert_eq!(abort_done["loop"], "engine");
 
         // Ready hands PrefillMedia straight through without emitting wire events.
