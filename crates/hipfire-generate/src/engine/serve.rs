@@ -791,9 +791,10 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
+        // Qwen3.5 DFlash/MTP windows (HIPF-1597) route per request as Qwen4's.
         let qwen_inputs = (matches!(
             route,
-            GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr | GenerationRoute::LfmAr
+            GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr | GenerationRoute::LfmAr | GenerationRoute::QwenAr
         ) && drafter.is_some())
         .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
@@ -1429,7 +1430,10 @@ fn speculative(
         });
     }
     match route {
-        GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec => {
+        GenerationRoute::Qwen4Spec
+        | GenerationRoute::MiniMaxSpec
+        | GenerationRoute::LfmSpec
+        | GenerationRoute::QwenDflash => {
             if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
                 return Err(Some(reason));
             }
@@ -2406,6 +2410,10 @@ impl<'a> Ctx<'a> {
 }
 
 impl Batch for Ctx<'_> {
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        self.gpus.devices.first().map(|gpu| gpu.first_use_marker())
+    }
+
     /// The lanes minus those finished requests hold until their terminal
     /// settles (records give their lane up on demand).
     fn lane_capacity(&mut self) -> usize {
@@ -3006,8 +3014,13 @@ impl Batch for Ctx<'_> {
     /// A minimum token count or a think budget keeps a speculative request
     /// resident: the lane's windows stop at EOS and are never forced.
     fn lane_takes(&mut self, idx: usize) -> bool {
-        let (windows, sampled, ar) = self.lanes().map_or((false, false, false), |lanes| {
-            (lanes.windows(), lanes.sampled_windows(), lanes.ar_lanes())
+        let (windows, sampled, ar, room) = self.lanes().map_or((false, false, false, 0), |lanes| {
+            (
+                lanes.windows(),
+                lanes.sampled_windows(),
+                lanes.ar_lanes(),
+                lanes.window_room(),
+            )
         });
         let live = self.live(idx);
         let declined = match &live.spec {
@@ -3022,6 +3035,9 @@ impl Batch for Ctx<'_> {
             }
             Some(_) if live.wire.forces_tokens() => {
                 Some("a minimum token count or think budget forces tokens, lane windows do not")
+            }
+            Some(_) if live.prompt.len().saturating_add(live.budget) > room => {
+                Some("the request does not fit a window lane")
             }
             Some(_) => None,
         };

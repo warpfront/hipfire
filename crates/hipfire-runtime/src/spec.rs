@@ -1354,6 +1354,17 @@ pub trait Speculator {
         None
     }
 
+    /// A drafter for one engine window lane
+    /// ([`crate::lane_store::LaneDrafter`]): it takes a parked request's
+    /// window state from this speculator. `None`: this drafter forks no lane
+    /// drafter of its own (n-gram and EAGLE fork through their own paths).
+    fn fork_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
+        None
+    }
+
     /// The raw target logit row (full vocabulary, before penalties and
     /// truncation) that produced token `index` of the most recent emission:
     /// index 0 is the prefill's first token right after [`Self::prefill`],
@@ -1959,6 +1970,14 @@ pub trait MtpDrafter {
     fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         None
     }
+
+    /// [`Speculator::fork_lane`] of this drafter. Default `None`.
+    fn mtp_fork_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
+        None
+    }
 }
 
 /// Generic adapter driving any [`MtpDrafter`] through the [`Speculator`]
@@ -2172,6 +2191,13 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(&mut self.arch)
+    }
+
+    fn fork_lane(
+        &mut self,
+        gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
+        self.arch.mtp_fork_lane(gpu)
     }
 
     fn requires_greedy(&self) -> bool {

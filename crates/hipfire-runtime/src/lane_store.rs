@@ -151,6 +151,18 @@ pub trait LaneStateFamily: LaneEpoch {
     fn prefers_lane_prefill(&self) -> bool {
         false
     }
+    /// Whether [`Self::verify_window_lanes`] equals each lane's singleton
+    /// verify at any lane count and in every `serve.batch_exact` mode. Window
+    /// epochs then share it (one lane included), and the load acknowledges
+    /// its verify rows as exact.
+    fn exact_window_verify(&self) -> bool {
+        false
+    }
+    /// The resident's committed rows at a window park. `None`: only the
+    /// request's drafter knows them, and its [`LaneDrafter::park`] checks them.
+    fn window_park_position(&self) -> Option<usize> {
+        Some(self.resident_position())
+    }
     /// The resident target, for one draft round over the caches of every
     /// window lane ([`crate::spec_eagle::draft_lanes`]). `None` drafts each
     /// lane in turn on its swapped-in caches.
@@ -228,6 +240,32 @@ pub trait LaneStateFamily: LaneEpoch {
         Err(LaneTransferError::Refused(
             "family does not support joint prefill".into(),
         ))
+    }
+    /// [`Self::verify_lanes`] of a window epoch. `drafters` holds the drafter of
+    /// each verified lane in row order, for a family that keeps verify inputs
+    /// or outputs in their state ([`WindowCapture::Own`]).
+    fn verify_window_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        rows: &LaneRows<'_>,
+        picks: &mut Vec<u32>,
+        _drafters: &mut [&mut dyn LaneDrafter],
+    ) -> Result<()> {
+        self.verify_lanes(gpu, tokens, rows, picks)
+    }
+    /// Accept and commit lane `lane`'s verified window `block` (`[seed,
+    /// drafts..]`) with its drafter: the window's committed tokens (the last is
+    /// the next seed) and accepted drafts. Only for [`WindowCapture::Own`]
+    /// drafters; the store accepts every other window itself.
+    fn accept_window(
+        &mut self,
+        _gpu: &mut Gpu,
+        lane: usize,
+        _drafter: &mut dyn LaneDrafter,
+        _block: &[u32],
+    ) -> Result<crate::spec::GreedyAccept> {
+        Err(format!("lane {lane}: the family accepts no windows"))
     }
 }
 
@@ -325,15 +363,20 @@ fn supports_host_head(alloc: LaneAlloc, exact: LaneRowExact) -> bool {
 }
 
 /// Load acknowledgement for the store's admitted classes and row budget.
+/// `exact_verify`: the windows verify like each lane's singleton
+/// ([`LaneStateFamily::exact_window_verify`]).
 pub fn lane_rows_exact(
     shared: bool,
     windows: bool,
+    exact_verify: bool,
     sampled: bool,
     exact: LaneRowExact,
     row_budget: usize,
 ) -> ExactAck {
     ExactAck::of(sampled, row_budget, |phase, rows, class| match phase {
-        LanePhase::Verify => !(windows && shared && exact == LaneRowExact::Off && rows >= 2),
+        LanePhase::Verify => {
+            exact_verify || !(windows && shared && exact == LaneRowExact::Off && rows >= 2)
+        }
         LanePhase::Decode if windows => true,
         _ => decode_lane_row_exact(shared, exact, phase, rows, class),
     })
@@ -459,6 +502,7 @@ impl LaneStore {
         lane_rows_exact(
             self.alloc.shared,
             self.windows.is_some(),
+            self.windows.as_ref().is_some_and(|pool| pool.exact),
             self.sampled,
             self.exact,
             row_budget,
@@ -970,11 +1014,15 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
     let position = prompt.len().checked_add(ran.len()).ok_or_else(|| {
         LaneTransferError::Refused("park: token count overflows lane position".into())
     })?;
-    let resident_position = family.resident_position();
-    if resident_position != position {
+    // A drafter that alone tracks the resident's committed rows checks them
+    // in its `park` ([`LaneStateFamily::window_park_position`]).
+    let resident_position = match &window {
+        Some(_) => family.window_park_position(),
+        None => Some(family.resident_position()),
+    };
+    if let Some(resident_position) = resident_position.filter(|&at| at != position) {
         return Err(LaneTransferError::Refused(format!(
-            "park: the resident state sits at {}, not after its {position} tokens",
-            resident_position
+            "park: the resident state sits at {resident_position}, not after its {position} tokens"
         )));
     }
     // The transfer resets the resident state, its turn start included.
@@ -1569,10 +1617,20 @@ mod tests {
     #[test]
     fn a_single_row_budget_never_shares_decode_or_verify() {
         for windows in [false, true] {
-            let ack = lane_rows_exact(true, windows, true, Off, 1);
+            let ack = lane_rows_exact(true, windows, false, true, Off, 1);
             assert!(ack.exact && ack.exact_greedy);
-            let ack = lane_rows_exact(true, windows, true, Off, 2);
+            let ack = lane_rows_exact(true, windows, false, true, Off, 2);
             assert!(!ack.exact && !ack.exact_greedy);
+        }
+    }
+
+    /// Windows whose shared verify equals each lane's singleton verify stay
+    /// exact at every row count; their lanes decode no AR rows.
+    #[test]
+    fn exact_window_verify_acknowledges_shared_windows_exact() {
+        for rows in [1, 2, 64] {
+            let ack = lane_rows_exact(true, true, true, true, Off, rows);
+            assert!(ack.exact && ack.exact_greedy, "{rows} rows");
         }
     }
 

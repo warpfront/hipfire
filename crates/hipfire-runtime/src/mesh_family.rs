@@ -180,6 +180,9 @@ pub enum LaneCapture<'a> {
         picks: &'a [LanePick],
     },
     Hidden(&'a GpuTensor),
+    /// A window verify whose outputs the family keeps in its lane drafters
+    /// ([`crate::lane_store::WindowCapture::Own`]).
+    Own,
 }
 
 /// The rows of a lane epoch ([`EpochInput::lanes`]). The store owns the
@@ -507,6 +510,11 @@ pub trait MeshLanes {
     /// (the lane continues its seeded stream).
     fn sampled_windows(&self) -> bool {
         false
+    }
+    /// Most rows (prompt, output and one window) a window lane holds: a
+    /// longer request stays resident.
+    fn window_room(&self) -> usize {
+        usize::MAX
     }
     /// [`Self::park`] of a speculative request at a window boundary: it ran
     /// `prompt` and every `emitted` token but the last, its next window's

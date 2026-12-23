@@ -12,9 +12,12 @@ use hipfire_config::LaneRowExact;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Picks alone take the one-row head. Hidden rows need the batched verify head.
+/// `Own`: the family keeps the verify outputs in the drafters' state and
+/// accepts each window itself ([`LaneStateFamily::accept_window`]).
 pub enum WindowCapture {
     Picks,
     Hidden { dim: usize },
+    Own,
 }
 
 /// One request's draft state. The target owns KV; the store owns positions.
@@ -26,6 +29,10 @@ pub trait LaneDrafter: Send {
     }
     fn capture(&self) -> WindowCapture;
     fn max_drafts(&self) -> usize;
+    /// The concrete drafter, for the family hooks of [`WindowCapture::Own`].
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
     /// Return `[seed, drafts..]` without a target forward.
     fn draft(
         &mut self,
@@ -108,6 +115,8 @@ pub(super) struct WindowPool {
     pub(super) drafters: Vec<Box<dyn LaneDrafter>>,
     last_windows: Vec<Option<LastWindow>>,
     output: Option<Output>,
+    /// [`LaneStateFamily::exact_window_verify`].
+    pub(super) exact: bool,
 }
 
 impl WindowPool {
@@ -122,7 +131,7 @@ impl WindowPool {
     }
 
     pub(super) fn new(
-        _family: &impl LaneStateFamily,
+        family: &impl LaneStateFamily,
         gpu: &mut Gpu,
         spec: &mut dyn Speculator,
         n: usize,
@@ -133,24 +142,27 @@ impl WindowPool {
             drafters: Vec::with_capacity(n),
             last_windows: vec![None; n],
             output: None,
+            exact: family.exact_window_verify(),
         };
         for _ in 0..n {
-            let fork: Box<dyn LaneDrafter> = if let Some(ngram) = crate::spec_ngram::fork_lane(spec)
-            {
-                Box::new(ngram)
-            } else {
-                let eagle = crate::spec_eagle::eagle(spec)
-                    .map_err(|_| "window lanes require EAGLE or n-gram".to_string())
-                    .and_then(|eagle| eagle.fork(gpu));
-                match eagle {
-                    Ok(fork) => Box::new(fork),
-                    Err(error) => {
-                        pool.free(gpu);
-                        return Err(error);
-                    }
+            let fork: Result<Box<dyn LaneDrafter>> =
+                if let Some(ngram) = crate::spec_ngram::fork_lane(spec) {
+                    Ok(Box::new(ngram))
+                } else if let Some(fork) = spec.fork_lane(gpu) {
+                    fork
+                } else {
+                    crate::spec_eagle::eagle(spec)
+                        .map_err(|_| "window lanes require a forkable drafter".to_string())
+                        .and_then(|eagle| eagle.fork(gpu))
+                        .map(|fork| Box::new(fork) as Box<dyn LaneDrafter>)
+                };
+            match fork {
+                Ok(fork) => pool.drafters.push(fork),
+                Err(error) => {
+                    pool.free(gpu);
+                    return Err(error);
                 }
-            };
-            pool.drafters.push(fork);
+            }
         }
         if shared && n >= 2 {
             let first = &pool.drafters[0];
@@ -160,20 +172,21 @@ impl WindowPool {
             let output = match first.capture() {
                 WindowCapture::Hidden { dim } => gpu
                     .zeros(&[count * dim], DType::F32)
-                    .map(|rows| Output::Hidden { rows, dim }),
+                    .map(|rows| Some(Output::Hidden { rows, dim })),
                 WindowCapture::Picks => {
                     gpu.alloc_tensor(&[count * vocab], DType::F32)
                         .and_then(|logits| match gpu.alloc_tensor(&[count], DType::F32) {
-                            Ok(top1) => Ok(Output::Picks(ArHead { logits, top1 })),
+                            Ok(top1) => Ok(Some(Output::Picks(ArHead { logits, top1 }))),
                             Err(error) => {
                                 let _ = gpu.free_tensor(logits);
                                 Err(error)
                             }
                         })
                 }
+                WindowCapture::Own => Ok(None),
             };
             match output {
-                Ok(output) => pool.output = Some(output),
+                Ok(output) => pool.output = output,
                 Err(error) => {
                     pool.free(gpu);
                     return Err(format!("lane verify capture: {error:?}"));
@@ -229,7 +242,7 @@ impl LaneStore {
             count += k + 1;
             blocks.push((lane, k));
         }
-        let shared = shares_verify(self.shared(), self.exact(), blocks.len(), count);
+        let shared = pool.exact || shares_verify(self.shared(), self.exact(), blocks.len(), count);
         let resident = family.resident_position();
         let mut windows = Vec::with_capacity(blocks.len());
         let capacity = if shared { count } else { 0 };
@@ -284,14 +297,25 @@ impl LaneStore {
             return Ok(windows);
         }
         let n = tokens.len();
-        let output = pool.output.as_ref().ok_or("missing lane verify capture")?;
+        let own = matches!(
+            blocks
+                .first()
+                .map(|&(lane, _)| pool.drafters[lane].capture()),
+            Some(WindowCapture::Own)
+        );
+        let output = if own {
+            None
+        } else {
+            Some(pool.output.as_ref().ok_or("missing lane verify capture")?)
+        };
         let hidden;
         let capture = match output {
-            Output::Hidden { rows, dim, .. } => {
+            None => LaneCapture::Own,
+            Some(Output::Hidden { rows, dim, .. }) => {
                 hidden = rows.try_sub_offset(0, n * dim)?;
                 LaneCapture::Hidden(&hidden)
             }
-            Output::Picks(head) => LaneCapture::Head {
+            Some(Output::Picks(head)) => LaneCapture::Head {
                 output: EpochHead {
                     logits: &head.logits,
                     top1: Some(&head.top1),
@@ -300,20 +324,33 @@ impl LaneStore {
             },
         };
         let mut picks = Vec::with_capacity(n);
-        family.verify_lanes(
-            gpu,
-            &tokens,
-            &LaneRows {
-                recipe: EpochRecipe::LaneRows,
-                slots: self.slots(),
-                capture,
-                positions: &positions,
-                row_slot: Some(&slots),
-                active_mask: u64::MAX >> (64 - n),
-            },
-            &mut picks,
-        )?;
-        if let Output::Picks(head) = output {
+        {
+            // Each lane's drafter in row order (lanes are distinct).
+            let mut by_lane: Vec<Option<&mut Box<dyn LaneDrafter>>> =
+                pool.drafters.iter_mut().map(Some).collect();
+            let mut drafters: Vec<&mut dyn LaneDrafter> = Vec::with_capacity(blocks.len());
+            for &(lane, _) in &blocks {
+                let drafter = by_lane[lane]
+                    .take()
+                    .ok_or("a lane appears twice in a window")?;
+                drafters.push(&mut **drafter);
+            }
+            family.verify_window_lanes(
+                gpu,
+                &tokens,
+                &LaneRows {
+                    recipe: EpochRecipe::LaneRows,
+                    slots: self.slots(),
+                    capture,
+                    positions: &positions,
+                    row_slot: Some(&slots),
+                    active_mask: u64::MAX >> 64usize.saturating_sub(n).min(63),
+                },
+                &mut picks,
+                &mut drafters,
+            )?;
+        }
+        if let Some(Output::Picks(head)) = output {
             let bytes = gpu
                 .download_raw_bytes(&head.top1.try_sub_offset(0, n)?)
                 .map_err(|error| format!("lane verify argmax: {error:?}"))?;
@@ -326,6 +363,27 @@ impl LaneStore {
                     .map(u32::from_le_bytes),
             );
         }
+        if own {
+            let mut start = 0;
+            for &(lane, len) in &blocks {
+                let end = start + len;
+                let accept = family.accept_window(
+                    gpu,
+                    lane,
+                    &mut *pool.drafters[lane],
+                    &tokens[start..end],
+                )?;
+                self.commit(lane, &accept.committed)?;
+                windows.push(LaneWindow {
+                    committed: accept.committed,
+                    accepted: accept.accepted,
+                    ar: false,
+                });
+                start = end;
+            }
+            return Ok(windows);
+        }
+        let output = output.ok_or("missing lane verify capture")?;
         if picks.len() != n {
             return Err("lane verify needs one pick per row".into());
         }
@@ -609,6 +667,7 @@ mod tests {
                     }),
                 ],
                 output: None,
+                exact: false,
             }),
         };
 
@@ -750,6 +809,7 @@ mod tests {
             drafters: vec![Box::new(StubDrafter), Box::new(StubDrafter)],
             last_windows: vec![None, None],
             output: None,
+            exact: false,
         };
         let single_win = LaneWindow {
             committed: vec![51, 52, 53],

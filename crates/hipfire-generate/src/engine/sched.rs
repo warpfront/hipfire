@@ -113,6 +113,8 @@ pub trait Batch {
     ) -> Result<Option<((usize, Option<Vec<f32>>), Vec<Next>)>, String> {
         Ok(None)
     }
+    /// Marker for first-use costs on the resident device's driver-owned spec floor.
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker>;
     /// Begin `idx` on the resident state (session restore or reset).
     /// `concurrent` excludes idle slots and completed conversation records.
     fn begin(&mut self, idx: usize, concurrent: bool) -> Result<RequestRun, String>;
@@ -1024,6 +1026,10 @@ struct One<'a, B> {
 }
 
 impl<B: Batch> Forwards for One<'_, B> {
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        self.b.first_use_marker()
+    }
+
     fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
         let end = rows.end.min(rows.start.saturating_add(self.cap));
         self.b.prefill(self.idx, rows.start..end)
@@ -1118,6 +1124,26 @@ mod tests {
     use super::*;
     use hipfire_runtime::sampler::SamplerConfig;
     use std::collections::HashMap;
+
+    const FIRST_USE_MARKER: rdna_compute::FirstUseMarker = rdna_compute::FirstUseMarker {
+        kernels: 3,
+        recorded_launches: 5,
+        graph_blobs: 7,
+        replay_state: rdna_compute::replay::ReplayState::Captured,
+    };
+
+    #[test]
+    fn resident_forwards_first_use_marker() {
+        let mut batch = fake(&[vec![1]], 0, 0);
+        let one = One {
+            b: &mut batch,
+            idx: 0,
+            keep: false,
+            hold: false,
+            cap: 0,
+        };
+        assert_eq!(one.first_use_marker(), Some(FIRST_USE_MARKER));
+    }
 
     const VOCAB: usize = 40;
     const CHUNK: usize = 3;
@@ -1332,6 +1358,10 @@ mod tests {
     }
 
     impl Batch for Fake {
+        fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+            Some(FIRST_USE_MARKER)
+        }
+
         fn lane_capacity(&mut self) -> usize {
             self.capacity
         }
