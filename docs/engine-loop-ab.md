@@ -143,9 +143,13 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   the turn that reuses one row fewer, the engine prefills the row after the EOS
   in its prompt batch. The legacy loop decoded that row through its one-row
   path. The different numerics can change the tokens of that turn. A token
-  diff on that turn is then `intended`. The later turns answer another
-  history: the harness does not compare them, and it reports them as
-  unexercised when the engine reuses no prefix. Set it on the
+  diff on that turn is then `intended` when both arms end it on a normal
+  finish and both the text and the token ids differ (other event boundaries
+  with the same text resend the same history, so the later turns stay
+  compared). The later turns answer another history: the harness does not
+  compare them, it fails one that does not end on a normal finish on both
+  arms, and it reports one as unexercised when the engine reuses no prefix.
+  Set it on the
   `qwen38-27b-ar` route (HIPF-1600). On MQ4G256V2 its `mt1` reused 47 rows
   against 48 and gave other text. The legacy loop on the engine `mt0` state
   gave the engine text, and a cold engine prefill gave the legacy text

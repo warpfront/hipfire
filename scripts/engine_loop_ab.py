@@ -816,6 +816,12 @@ def toks(r):
     return [t for t, _ in (r or {}).get("ids", [])]
 
 
+def history_text(r):
+    """The text a multi_turn run resends as the assistant turn (the joined events
+    when a result carries no `text`)."""
+    return r.get("text", "".join(e[1] for e in r["events"]))
+
+
 def terminal_eos(r, eos_ids):
     """The request ends on an EOS the engine does not count: the last id is in
     `eos_ids` and the run is past the request's `min_tokens` (below it an EOS is
@@ -883,7 +889,13 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             note(UNEXERCISED, "the probe hit its budget before EOS")
         if sc == "multi_turn" and i > 0 and not legacy_cold and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
+        # an exemption below holds only for turns that both arms finished normally
+        normal = all(r["type"] == "done" and r["done"].get("finish_reason") in NORMAL_FINISH for r in (x, y))
         if drift_at is not None:
+            if not normal:
+                note(DIFF, f"[{i}] finish_reason {dx.get('finish_reason')} vs {dy.get('finish_reason')} "
+                           f"after the EOS-row drift of [{drift_at}]")
+                continue
             if not dy.get("cached_tokens"):
                 note(UNEXERCISED, f"[{i}] the engine reused no prefix")
             note(INTENDED, f"[{i}] follows the EOS-row drift of [{drift_at}]: not compared")
@@ -919,7 +931,9 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 if xs[:len(ys)] != ys[:len(xs)]:
                     note(DIFF, f"{f} diverge before the abort")
             continue
-        if eos_drift and eos_row_turn and x["events"] != y["events"]:
+        # the next turn's history is the text: only a changed text and changed ids drift it
+        if (eos_drift and eos_row_turn and normal and toks(x) != toks(y)
+                and history_text(x) != history_text(y)):
             note(INTENDED, f"[{i}] tokens differ after the EOS row ({x['sha']} vs {y['sha']}): "
                            "legacy decoded the row, the engine prefilled it")
             drift_at = i
@@ -1333,16 +1347,29 @@ def self_test():
     assert st("multi_turn", ms, [ms[0], r("b", cached_tokens=6, prefill_tokens=3)], eos_row=True) == "diff"
     assert st("multi_turn", mw, [mw[0], r("b", cached_tokens=7, prefill_tokens=2)], eos_row=True) == "diff"
     # multi_turn_eos_row_drift: the turn after the EOS row may decode other tokens; later turns are not compared
-    m3 = [*ms, r("c", cached_tokens=12, prefill_tokens=3)]
-    d3 = [ms[0], r("x", cached_tokens=7, prefill_tokens=2, finish_reason="length"), r("y", cached_tokens=10, prefill_tokens=6)]
+    def t(text, fin="length", **done):  # a finished turn with ids
+        g = r(text, finish_reason=fin, **done)
+        g["ids"] = [[ord(c), i] for i, c in enumerate(text)]
+        return g
+    e0 = t("a", "stop", cached_tokens=0, prefill_tokens=5)
+    m3 = [e0, t("bc", cached_tokens=8, prefill_tokens=1), t("d", cached_tokens=12, prefill_tokens=3)]
+    d3 = [e0, t("xy", cached_tokens=7, prefill_tokens=2), t("z", cached_tokens=10, prefill_tokens=6)]
     drift = {"eos_row": True, "eos_drift": True}
     assert st("multi_turn", m3, d3, eos_row=True) == "diff"
     assert st("multi_turn", m3, d3, **drift) == "intended"
-    assert st("multi_turn", m3, [*d3[:2], r("y", cached_tokens=0, prefill_tokens=16)], **drift) == "unexercised"
-    assert st("multi_turn", m3, [ms[0], r("x", cached_tokens=6, prefill_tokens=3), d3[2]], **drift) == "diff"  # not the EOS row
-    assert st("multi_turn", m3, [*m1, r("y", cached_tokens=11, prefill_tokens=4)], **drift) == "diff"  # equal turn, then a diff
-    m3l = [r("a", cached_tokens=0, prefill_tokens=5, finish_reason="length"), *m3[1:]]
+    assert st("multi_turn", m3, [*d3[:2], t("z", cached_tokens=0, prefill_tokens=16)], **drift) == "unexercised"
+    assert st("multi_turn", m3, [e0, t("xy", cached_tokens=6, prefill_tokens=3), d3[2]], **drift) == "diff"  # not the EOS row
+    assert st("multi_turn", m3, [e0, t("bc", cached_tokens=7, prefill_tokens=2), d3[2]], **drift) == "diff"  # equal turn, then a diff
+    m3l = [t("a", cached_tokens=0, prefill_tokens=5), *m3[1:]]
     assert st("multi_turn", m3l, [m3l[0], *d3[1:]], **drift) == "diff"  # no EOS before the turn
+    # an abort on the drift turn or on a later turn is a diff (HIPF-1665 B1)
+    assert st("multi_turn", m3, [e0, t("xy", "aborted", cached_tokens=7, prefill_tokens=2), d3[2]], **drift) == "diff"
+    assert st("multi_turn", m3, [*d3[:2], t("z", "aborted", cached_tokens=10, prefill_tokens=6)], **drift) == "diff"
+    # equal text and ids in other event boundaries resend the same history: turn 2 is compared (HIPF-1665 B2)
+    merged = t("bc", cached_tokens=7, prefill_tokens=2)
+    merged["events"] = [["t", "bc"]]
+    notes = compare("multi_turn", m3, [e0, merged, d3[2]], **drift)[1]
+    assert [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 
@@ -2129,13 +2156,15 @@ def conc_self_test():
         a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
     assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
     # lane_drift_after_length (HIPF-1600): a follow-up to a C1 turn cut at the token cap skips the check
-    def turn0_stop(a):
+    def turn0_stop(a):  # only the k=1 twin stopped before the cap; the k=4 turn 0 still ends on length
         turn0_ok(a)
-        for key in ("multiturn/1/1/0/0", "multiturn/4/1/0/0"):
-            a["reqs"][key]["done"]["finish_reason"] = "stop"
+        a["reqs"]["multiturn/1/1/0/0"]["done"]["finish_reason"] = "stop"
     cut = {**lane_drift, "lane_drift_max_frac": 0.9, "lane_drift_after_length": True}
     assert dj(turn0_ok, cut)["ok"] and dj(turn0_ok, cut)["engine"]["engine-noslots"]["lane_drift"]["c1_ne_cn"] == 1
-    assert bad_req in dj(turn0_stop, cut)["fails"]  # turn 0 stopped before the cap: still checked
+    assert bad_req in dj(turn0_stop, cut)["fails"]  # the k=1 turn 0 stopped before the cap: still checked
+    # the exempt follow-up still counts in the bound: 1 of 3 drifted is over 30 % (HIPF-1665 S1)
+    capped = dj(turn0_ok, {**cut, "lane_drift_max_frac": 0.3})
+    assert capped["fails"] == ["engine-noslots: drifted k>1 requests over 30%"], capped["fails"]
     def k1_drift(a):
         a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
     # the k=1 request is also the C1 of its k=4 twin, which then no longer starts like it

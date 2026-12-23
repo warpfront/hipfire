@@ -25,7 +25,10 @@
   turn. `serve.batch_exact = off` (default) decodes all active rows in one
   shared `run_layers_slots` pass so weights read once per epoch. `greedy` and
   `seeded` keep exact-class rows on the singleton decode path. A load with a
-  drafter stages no engine lanes in Slice 1.
+  drafter stages no engine lanes in Slice 1, and it does not fall back to the
+  legacy VMM lanes: its concurrent DFlash/MTP requests run one at a time until
+  HIPF-1597. Only a load whose default engine route is declined keeps the
+  legacy VMM lanes.
 - **engine_loop_ab: Qwen3.5 load and floor judgment** (HIPF-1286). The
   harness ignores `spec_us_per_token` (a wall-time rate), `floor.source`
   (cold vs cached floor snapshot provenance) and `floor.cold_windows`
