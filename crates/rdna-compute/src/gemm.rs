@@ -27113,6 +27113,23 @@ impl Gpu {
             }
             return Ok(());
         }
+        // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all
+        // 64 predicated batch slots per weight load at any `batch_size`, so a
+        // few-row call costs up to ~30x the singleton GEMV per weight byte
+        // (HIPF-1663 rocprofv3 trace on the MI50: the qwen25 lm_head at k=2
+        // took 10.4 ms per launch against 0.35 ms for `gemv_q8_0_wide` at
+        // k=1). Route few-row calls to the per-row singleton GEMV: on gfx906
+        // `gemv_q8_0_rows_exact` is `Q8RowsExactRoute::PerRowSingleton`, one
+        // tuned `gemv_q8_0` launch per row, bitwise the singleton decode for
+        // each row. One row keeps the scalar kernel, so the greedy singleton
+        // bytes do not change. Larger batches keep the scalar kernel, which
+        // amortizes its slots there.
+        if self.arch_caps.is_gfx906()
+            && (2..=self.few_row_limit()).contains(&route_rows)
+            && n <= self.few_row_limit()
+        {
+            return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
+        }
         self.gemm_q8_0_batched(a_raw, x, y, m, k, n)
     }
 
