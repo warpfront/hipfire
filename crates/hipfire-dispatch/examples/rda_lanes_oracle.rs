@@ -36,9 +36,9 @@ use hipfire_dispatch::ops::delta_net::{
     execute_gated_delta, DecayAxis, GatedDeltaOp, GatedDeltaStrides,
 };
 use hipfire_dispatch::pipeline::rda::{
-    execute_rda, execute_rda_lanes, execute_rda_rollback, RdaGeometry, RdaLanesOp, RdaLayer,
-    RdaLayerState, RdaOp, RdaProjected, RdaRollbackLayer, RdaRollbackOp, RdaScratch, RdaSlabLayer,
-    RdaTape, RecLane,
+    execute_rda, execute_rda_lanes, execute_rda_rollback, rda_lanes_supported, RdaGeometry,
+    RdaLanesOp, RdaLayer, RdaLayerState, RdaOp, RdaProjected, RdaRollbackLayer, RdaRollbackOp,
+    RdaScratch, RdaSlabLayer, RdaTape, RecLane,
 };
 use rdna_compute::{Gpu, GpuTensor};
 use std::time::Instant;
@@ -987,6 +987,15 @@ fn main() {
     }
     let mut gpu = Gpu::init().expect("Gpu::init");
     println!("rda_lanes_oracle on {} (seed {seed})", gpu.arch);
+    if !rda_lanes_supported(&gpu.arch_caps) {
+        // The lane steps refuse this arch before any launch (HIPF-942); the
+        // oracle reports the refusal instead of panicking on the first case.
+        println!(
+            "REFUSED rda_lanes_oracle: no wave32 lane path on {}",
+            gpu.arch
+        );
+        return;
+    }
     let mut rng = Rng(seed);
     let mut rep = Report { fails: 0 };
     let raon = |layers| Shape {

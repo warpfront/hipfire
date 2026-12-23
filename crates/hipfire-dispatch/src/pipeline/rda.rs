@@ -25,6 +25,7 @@
 use super::layer_ops::{checked_mul, require_tensor};
 use crate::ops::delta_net::{execute_gated_delta, DecayAxis, GatedDeltaOp, GatedDeltaStrides};
 use crate::types::DispatchError;
+use rdna_compute::arch_caps::ArchCaps;
 use rdna_compute::gated_delta_vector::{
     rda_conv_prepare_rows_per_wave, CausalConvRowsGeom, GatedRmsnormRowsGeom, RdaConvPrepareLaunch,
     RdaPrepareLaunch, GATED_DELTA_VECTOR_HEAD_DIM,
@@ -919,6 +920,28 @@ fn rda_conv_lanes<'a>(
     }
 }
 
+/// True when the RDA lane steps ([`RdaLanesOp`], [`RdaRollbackOp`]) may
+/// launch on this arch. The lane recurrence has no wave64 path: on gfx906
+/// (MI50 oracle, HIPF-942, beta `b3ffccddfd`) the lane state is not
+/// byte-equal to the one-lane route from step 0 and the cause is open, so
+/// every arch that is not wave32 refuses before any launch. Family callers
+/// (the Raon DFlash2 rollback) select the one-lane route with this
+/// predicate instead of matching the refusal error.
+pub fn rda_lanes_supported(arch_caps: &ArchCaps) -> bool {
+    arch_caps.is_wave32()
+}
+
+/// The typed refusal both lane ops return on an arch without a wave32
+/// path. Callers match on `family`/`variant`, never on a message string.
+fn rda_lanes_arch_refusal() -> DispatchError {
+    DispatchError::UnsupportedVariant {
+        family: "rda",
+        variant: "lanes_wave32_only",
+        arch: "non-wave32",
+        quant: "fp32",
+    }
+}
+
 /// One RDA layer core over the rows of several lanes (one lane epoch): the
 /// three convs of every lane in one launch, the row-local prepare over all
 /// rows, the recurrence of every lane in one launch, then the row-local gated
@@ -943,20 +966,19 @@ pub struct RdaLanesOp<'a> {
 
 impl RdaLanesOp<'_> {
     pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
-        // The lane kernels (`gated_delta_net_vector_lanes_f32`,
-        // `causal_conv_depthwise_rows_lanes_f32`) use __shfl_xor with width 32
-        // and block 32, a wave32 assumption. On wave64-native archs (gfx906,
-        // gfx908, CDNA3) the MI50 oracle (HIPF-942, beta b3ffccddfd) shows the
-        // lane route diverging from the one-lane route from step 0. Refuse
-        // here until the kernels have a wave64 path; the one-lane route
-        // remains correct on every arch.
-        if gpu.arch_caps.is_wave64_native() {
-            return Err(DispatchError::Hip(
-                "rda lanes: wave64-native arch (gfx906/gfx908/CDNA3) not yet supported; \
-                 the lane kernels assume wave32 (__shfl_xor width 32, block 32). \
-                 Use the one-lane route on this arch. See HIPF-942 MI50 oracle receipt."
-                    .into(),
-            ));
+        self.validate_for_arch(&gpu.arch_caps)
+    }
+
+    /// [`Self::validate_for_gpu`] with the arch caps only (host tests).
+    pub fn validate_for_arch(&self, arch_caps: &ArchCaps) -> Result<(), DispatchError> {
+        // The lane recurrence has no wave64 path: on gfx906 the lane state is
+        // not byte-equal to the one-lane route from step 0 (HIPF-942 MI50
+        // oracle, beta b3ffccddfd; cause open -- the serial kernel shares the
+        // same reduction and ISA, and the conv lane kernel is exact on
+        // gfx906). Every non-wave32 arch refuses before any launch; the
+        // one-lane route stays available on every arch.
+        if !rda_lanes_supported(arch_caps) {
+            return Err(rda_lanes_arch_refusal());
         }
         self.validate()
     }
@@ -1070,15 +1092,15 @@ pub struct RdaRollbackOp<'a> {
 
 impl RdaRollbackOp<'_> {
     pub fn validate_for_gpu(&self, gpu: &Gpu) -> Result<(), DispatchError> {
-        // Same wave64 gate as RdaLanesOp::validate_for_gpu: the rollback
-        // launches the same lane kernels, which assume wave32.
-        if gpu.arch_caps.is_wave64_native() {
-            return Err(DispatchError::Hip(
-                "rda rollback: wave64-native arch (gfx906/gfx908/CDNA3) not yet supported; \
-                 the lane kernels assume wave32 (__shfl_xor width 32, block 32). \
-                 Use the one-lane route on this arch. See HIPF-942 MI50 oracle receipt."
-                    .into(),
-            ));
+        self.validate_for_arch(&gpu.arch_caps)
+    }
+
+    /// [`Self::validate_for_gpu`] with the arch caps only (host tests).
+    pub fn validate_for_arch(&self, arch_caps: &ArchCaps) -> Result<(), DispatchError> {
+        // Same arch refusal as [`RdaLanesOp::validate_for_arch`]: the rollback
+        // launches the same lane recurrence, which has no wave64 path.
+        if !rda_lanes_supported(arch_caps) {
+            return Err(rda_lanes_arch_refusal());
         }
         self.validate()
     }
@@ -1459,5 +1481,118 @@ mod validate_tests {
         assert!(check(&[a], 5).is_err());
         assert!(check(&[a, RecLane { src: &small, ..b }], 4).is_err());
         assert!(check(&[a, RecLane { dst: &small, ..b }], 4).is_err());
+    }
+
+    /// The wave64 refusal is pinned on the arch caps alone: both lane ops
+    /// refuse every non-wave32 arch before any launch -- including the wave64
+    /// archs `is_wave64_native` misses (gfx90c, gfx900, gfx90a, gfx950) and
+    /// unknown archs -- and accept the wave32 archs. The one-lane [`RdaOp`]
+    /// carries no arch gate (`RdaOp::validate_for_gpu` ignores the device).
+    #[test]
+    fn lanes_refuse_every_non_wave32_arch_before_any_launch() {
+        let p = planes(4);
+        let (slab, bytes) = slab_layer(&p.geom);
+        let n = bytes / 4;
+        let (a, b) = (f32(n), f32(n));
+        let base = op(&p, 4, &p.wide);
+        let lanes = [
+            RecLane {
+                src: &a,
+                dst: &a,
+                row0: 0,
+                rows: 1,
+            },
+            RecLane {
+                src: &b,
+                dst: &b,
+                row0: 1,
+                rows: 3,
+            },
+        ];
+        let lanes_op = RdaLanesOp {
+            geom: p.geom,
+            layer: base.layer,
+            slab,
+            lanes: &lanes,
+            x: base.x,
+            scratch: &p.scratch,
+            gated: base.gated,
+            rows: 4,
+            tape: None,
+        };
+        let rows4 = || f32(4 * p.geom.proj());
+        let tape = RdaTape {
+            q_raw: rows4(),
+            k_raw: rows4(),
+            v_raw: rows4(),
+            q: rows4(),
+            k: rows4(),
+            vprime: rows4(),
+            log_alpha: rows4(),
+            beta: rows4(),
+        };
+        let layers = [RdaRollbackLayer { tape: &tape, slab }];
+        let (snap, live, other, next) = (f32(n), f32(n), f32(n), f32(n));
+        let rlanes = [
+            RecLane {
+                src: &snap,
+                dst: &live,
+                row0: 0,
+                rows: 2,
+            },
+            RecLane {
+                src: &other,
+                dst: &next,
+                row0: 2,
+                rows: 2,
+            },
+        ];
+        let rollback_op = RdaRollbackOp {
+            geom: p.geom,
+            layers: &layers,
+            lanes: &rlanes,
+            rows: 4,
+        };
+        // Both ops are geometrically valid, so a wave32 arch reaches Ok and
+        // only the arch refusal can fail a non-wave32 arch.
+        assert!(lanes_op.validate().is_ok());
+        assert!(rollback_op.validate().is_ok());
+        let caps = |arch: &str| {
+            ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
+        for arch in [
+            "gfx906", "gfx908", "gfx940", "gfx941", "gfx942", "gfx90c", "gfx900", "gfx90a",
+            "gfx950", "gfx9999",
+        ] {
+            let c = caps(arch);
+            assert!(!rda_lanes_supported(&c), "{arch}");
+            for (name, result) in [
+                ("lanes", lanes_op.validate_for_arch(&c)),
+                ("rollback", rollback_op.validate_for_arch(&c)),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(DispatchError::UnsupportedVariant {
+                            family: "rda",
+                            variant: "lanes_wave32_only",
+                            ..
+                        })
+                    ),
+                    "{arch} {name}: {result:?}"
+                );
+            }
+        }
+        for arch in [
+            "gfx1010", "gfx1030", "gfx1036", "gfx1100", "gfx1151", "gfx1201",
+        ] {
+            let c = caps(arch);
+            assert!(rda_lanes_supported(&c), "{arch}");
+            assert!(lanes_op.validate_for_arch(&c).is_ok(), "{arch} lanes");
+            assert!(rollback_op.validate_for_arch(&c).is_ok(), "{arch} rollback");
+        }
     }
 }
