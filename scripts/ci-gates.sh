@@ -66,7 +66,7 @@ run python3 scripts/promotion-lane/lane.py --self-test
 run python3 scripts/promotion-lane/lane.py check
 run python3 scripts/check-attribution.py --self-test
 # Engine-loop A/B harness: its gates and capture checks (tap seals, wire parsing) run on fakes.
-# Needs bash, tee and sha256sum for the wire tap; no GPU, no daemon.
+# Needs bash, tee, sha256sum and python3 on PATH for the wire tap; no GPU, no daemon.
 run python3 -B scripts/engine_loop_ab.py --self-test
 if [[ -n "${1:-}" ]]; then
     run bash scripts/ratchet-diff.sh "$1"

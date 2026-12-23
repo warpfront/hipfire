@@ -1452,7 +1452,8 @@ def run_perf_self_test():
 
     class FakeDaemon:
         def __init__(self, _binary, env, _log_prefix, _timeout):
-            assert env.get("HIPFIRE_CHAT_CURRENT_DATE") == CHAT_DATE, "the perf daemon env has no chat date pin"
+            want = route.get("env", {}).get("HIPFIRE_CHAT_CURRENT_DATE", CHAT_DATE)  # a route date replaces the pin
+            assert env.get("HIPFIRE_CHAT_CURRENT_DATE") == want, f"the perf daemon env has no chat date {want}"
             assert "HIPFIRE_EMIT_TOKEN_IDS" not in env, "the perf daemon env emits token ids"
             self.arm = env["HIPFIRE_ENGINE_LOOP"]
             self.p = argparse.Namespace(pid=0, returncode=0)
@@ -1472,45 +1473,45 @@ def run_perf_self_test():
             return 0
 
     old_daemon, old_host_state = Daemon, host_state
-    caller_env = mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"})  # the pin replaces it
-    caller_env.start()
     try:
-        os.environ.pop("HIPFIRE_EMIT_TOKEN_IDS", None)  # a caller value reaches every env: the id check needs none
         globals()["Daemon"] = FakeDaemon
         globals()["host_state"] = lambda _pid: {}
-        args = argparse.Namespace(perf_reps=3, daemon="fake", timeout=1)
-        route = {"name": "self-test", "model": "fake", "perf_decode_gain": True}
-        for engine, expected in (
-            (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
-            (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
-            # decode median ratio is 101 %: a gain under 102 % is True, not "intended"
-            (((103.0, 50.5), (104.0, 52.0), (102.0, 49.0)), True),
-            # a gain of x3 on both metrics passes
-            (((300.0, 150.0), (309.0, 154.5), (291.0, 145.5)), "intended"),
-            # all three reps under 98 % (97.996, 100.9 and 94.0 of legacy 100, 103 and 97): the median ratio is 97.96 %
-            (((97.996, 53.0), (100.9, 55.0), (94.0, 54.0)), False),
-            # prefill gains, decode median ratio is 97.09 %: one metric cannot offset the other
-            (((103.0, 48.998), (104.0, 50.0), (102.0, 45.0)), False),
-        ):
-            rates["engine"] = engine
+        with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):  # the pin replaces it
+            os.environ.pop("HIPFIRE_EMIT_TOKEN_IDS", None)  # a caller value reaches every env: the id check needs none
+            args = argparse.Namespace(perf_reps=3, daemon="fake", timeout=1)
+            route = {"name": "self-test", "model": "fake", "perf_decode_gain": True}
+            for engine, expected in (
+                (((103.0, 53.0), (104.0, 54.0), (102.0, 52.0)), "intended"),
+                (((98.0, 49.0), (99.0, 50.0), (97.0, 48.0)), True),
+                # decode median ratio is 101 %: a gain under 102 % is True, not "intended"
+                (((103.0, 50.5), (104.0, 52.0), (102.0, 49.0)), True),
+                # a gain of x3 on both metrics passes
+                (((300.0, 150.0), (309.0, 154.5), (291.0, 145.5)), "intended"),
+                # all three reps under 98 % (97.996, 100.9 and 94.0 of legacy 100, 103 and 97): the median ratio is 97.96 %
+                (((97.996, 53.0), (100.9, 55.0), (94.0, 54.0)), False),
+                # prefill gains, decode median ratio is 97.09 %: one metric cannot offset the other
+                (((103.0, 48.998), (104.0, 50.0), (102.0, 45.0)), False),
+            ):
+                rates["engine"] = engine
+                median = run_perf(args, route, "unused")["median"]
+                assert median["g_perf"] == expected, (engine, median)
+            rates["engine"] = ((97.9996, 53.0), (97.9996, 54.0), (110.0, 55.0))
             median = run_perf(args, route, "unused")["median"]
-            assert median["g_perf"] == expected, (engine, median)
-        rates["engine"] = ((97.9996, 53.0), (97.9996, 54.0), (110.0, 55.0))
-        median = run_perf(args, route, "unused")["median"]
-        assert median["g_perf"] is False, median
-        assert median["prefill_tok_s_delta_pct"] == -2.0004, median
-        # one rep under 98 %, two over: the median of the paired ratios is +1.0268 %, so the gate passes. The
-        # arm medians (97.996 against 100) would fail it. The receipt keeps the paired deltas to four decimals.
-        rates["engine"] = ((97.996, 53.0), (110.0, 55.0), (97.996, 54.0))
-        median = run_perf(args, route, "unused")["median"]
-        assert median["g_perf"] == "intended", median
-        assert median["prefill_tok_s_delta_pct"] == 1.0268, median
-        assert median["paired_delta_pct"] == {"prefill_tok_s": [-2.004, 6.7961, 1.0268],
-                                              "decode_tok_s": [6.0, 6.7961, 11.3402]}, median
-        # PERF_EPS: 41.16 / 42.0 is 0.9799999999999999, one ulp under 98 %, and it passes
-        assert perf_ok({"prefill_tok_s": 1.0, "decode_tok_s": 1.0}, {"prefill_tok_s": 41.16 / 42.0, "decode_tok_s": 1.0}) is True
+            assert median["g_perf"] is False, median
+            assert median["prefill_tok_s_delta_pct"] == -2.0004, median
+            # one rep under 98 %, two over: the median of the paired ratios is +1.0268 %, so the gate passes. The
+            # arm medians (97.996 against 100) would fail it. The receipt keeps the paired deltas to four decimals.
+            rates["engine"] = ((97.996, 53.0), (110.0, 55.0), (97.996, 54.0))
+            median = run_perf(args, route, "unused")["median"]
+            assert median["g_perf"] == "intended", median
+            assert median["prefill_tok_s_delta_pct"] == 1.0268, median
+            assert median["paired_delta_pct"] == {"prefill_tok_s": [-2.004, 6.7961, 1.0268],
+                                                  "decode_tok_s": [6.0, 6.7961, 11.3402]}, median
+            route["env"] = {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}  # FakeDaemon wants it at both perf daemons
+            run_perf(args, route, "unused")
+            # PERF_EPS: 41.16 / 42.0 is 0.9799999999999999, one ulp under 98 %, and it passes
+            assert perf_ok({"prefill_tok_s": 1.0, "decode_tok_s": 1.0}, {"prefill_tok_s": 41.16 / 42.0, "decode_tok_s": 1.0}) is True
     finally:
-        caller_env.stop()
         globals()["Daemon"], globals()["host_state"] = old_daemon, old_host_state
 
 
@@ -2695,30 +2696,36 @@ def run_timed(cmd, env, stdout, stderr, period=1.0):
 
 def conc_phases_self_test():
     """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only. The env
-    of each bench pins the chat date over another caller date (HIPF-1557, HIPF-1559)."""
+    of each bench pins the chat date over another caller date, and a route `env` replaces the pin (HIPF-1557,
+    HIPF-1559, HIPF-1593)."""
     global foreign_build_running, wait_gpu_released
     from unittest import mock
     saved = foreign_build_running, wait_gpu_released
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         fake = tmp / "hipfire"
+        # the legacy arm only records its date: the phase check reads the engine arm
         fake.write_text('#!/bin/sh\nk=""; while [ $# -gt 0 ]; do [ "$1" = --concurrency ] && k=$2; shift; done\n'
-                        f'echo "$HIPFIRE_CHAT_CURRENT_DATE" >> {tmp}/date; [ "$k" = 2 ] && touch {tmp}/busy\n'
-                        f'sleep 2.5; rm -f {tmp}/busy; exit 1\n')
+                        f'echo "$HIPFIRE_CHAT_CURRENT_DATE" >> {tmp}/date; [ "$HIPFIRE_ENGINE_LOOP" = engine ] || exit 1\n'
+                        f'[ "$k" = 2 ] && touch {tmp}/busy; sleep 2.5; rm -f {tmp}/busy; exit 1\n')
         fake.chmod(0o755)
         foreign_build_running, wait_gpu_released = (lambda: (tmp / "busy").exists()), (lambda *a, **k: None)
         try:
-            route = {"model": "m", "name": "t", "chat_system": True, "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"]],
-                                                         "args": ["--num-prompts", "1"]}}
+            route = {"model": "m", "name": "t", "chat_system": True,
+                     "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"], ["legacy", "noslots"]],
+                              "args": ["--num-prompts", "1"]}}
             route["conc"]["ack_exact_greedy"] = False
+            args = types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true")
             with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):  # the pin replaces it
-                arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
+                arms = run_conc(args, route, tmp)
+                route["env"] = {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}  # and a route date replaces the pin
+                run_conc(args, route, tmp)
         finally:
             foreign_build_running, wait_gpu_released = saved
         dates = (tmp / "date").read_text().split()
     phases = arms["engine-batch"]["phases"]
     assert phases["k1"]["foreign_build_s"] == 0.0 and 2.0 <= phases["k2"]["foreign_build_s"] <= 3.0, phases
-    assert dates == [CHAT_DATE] * 2, dates  # one bench per k (chat_system)
+    assert dates == [CHAT_DATE] * 4 + ["2026-12-21"] * 4, dates  # one bench per arm and k (chat_system)
 
 
 def host_state(own_pid=None):

@@ -33,6 +33,11 @@ Exit code `0` means every gate passed (see Gates). `1` means a gate failed, and
 `--self-test` checks the diff rules and gates without a GPU. `--conc` also runs
 the route's concurrency matrix (see Concurrency), `--conc-only` runs only that;
 both need the `hipfire` CLI (`--hipfire`, default: next to `--daemon`).
+`--conc`, `--conc-only` and `--self-test` also need `bash`, `tee`, `sha256sum`
+and `python3` on `PATH`. The wire tap (`daemon-tap.sh`) runs them from `PATH`;
+it does not use the interpreter that runs the harness. Without `python3` on
+`PATH`, the tap sends no request to the daemon, and `--self-test` fails with a
+`JSONDecodeError`.
 `--batch` also runs the batch-path cache scenario (see Batch-path cache
 scenario), `--batch-only` runs only that; `--conc-only --batch` runs both
 without the A/B scenarios. Outputs in `--out`:
