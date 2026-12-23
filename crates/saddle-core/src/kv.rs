@@ -255,6 +255,52 @@ fn vmm_side_cap(
     }
 }
 
+/// Tokens a cache may hold: `physical_cap`, lowered to the admitted context.
+fn admitted_context_capacity(physical_cap: usize, admitted: Option<usize>) -> usize {
+    admitted.map_or(physical_cap, |admitted| admitted.min(physical_cap))
+}
+
+/// Physical bytes one VMM tensor maps to grow from `mapped_bytes` to hold
+/// `required_tokens` at `bytes_per_token`. Past the reserve's capacity at
+/// this stride (adaptive KV before a downshift) and up to the context
+/// capacity it is the rest of the reserve: no tier maps past the reserve.
+fn vmm_tensor_growth_bytes(
+    reserve_bytes: usize,
+    bytes_per_token: usize,
+    granularity: usize,
+    physical_cap: usize,
+    admitted: Option<usize>,
+    mapped_bytes: usize,
+    required_tokens: usize,
+) -> Result<usize, KvChunkPlanError> {
+    let encoding_cap = reserve_bytes / bytes_per_token;
+    if required_tokens > encoding_cap
+        && required_tokens <= admitted_context_capacity(physical_cap, admitted)
+    {
+        // Adaptive KV: the reserve is sized at the floor tier, so tokens
+        // past what it holds at the current encoding arrive only after a
+        // downshift. Plan all of it.
+        return Ok(checked_round_up(reserve_bytes, granularity)?.saturating_sub(mapped_bytes));
+    }
+    let side_cap = vmm_side_cap(
+        reserve_bytes,
+        bytes_per_token,
+        physical_cap,
+        admitted,
+        mapped_bytes,
+    );
+    let plan = KvChunkPlan::new(
+        bytes_per_token,
+        side_cap,
+        DEFAULT_KV_CHUNK_TOKENS,
+        granularity,
+        DEFAULT_VMM_PHYSICAL_CHUNK_BYTES,
+    )?;
+    Ok(plan
+        .growth(mapped_bytes, required_tokens)?
+        .map_or(0, |growth| growth.size_bytes))
+}
+
 impl std::fmt::Display for ParseKvBackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.value == "contiguous" {
@@ -2003,9 +2049,7 @@ impl KvCache {
     /// context once [`Self::admit_context`] published one. Request admission
     /// and every KV write compare against this, never the bare `physical_cap`.
     pub fn context_capacity(&self) -> usize {
-        self.admitted_tokens.map_or(self.physical_cap, |admitted| {
-            admitted.min(self.physical_cap)
-        })
+        admitted_context_capacity(self.physical_cap, self.admitted_tokens)
     }
 
     /// Publish the load's admitted context (the measured post-load fit).
@@ -2210,36 +2254,16 @@ impl KvCache {
                 let granularity = gpu.vmm_granularity(tensor).ok_or_else(|| {
                     hip_bridge::HipError::new(0, "VMM KV tensor has no allocation granularity")
                 })?;
-                let encoding_cap = tensor.byte_size() / stride;
-                let growth = if required_tokens > encoding_cap
-                    && required_tokens <= self.context_capacity()
-                {
-                    // Adaptive KV: the reserve is sized at the floor tier, so tokens
-                    // past what it holds at the current encoding arrive only after a
-                    // downshift, and no tier maps past the reserve. Plan all of it.
-                    let reserve = checked_round_up(tensor.byte_size(), granularity)
-                        .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
-                    reserve.saturating_sub(mapped)
-                } else {
-                    let side_cap = vmm_side_cap(
-                        tensor.byte_size(),
-                        stride,
-                        self.physical_cap,
-                        self.admitted_tokens,
-                        mapped,
-                    );
-                    let plan = KvChunkPlan::new(
-                        stride,
-                        side_cap,
-                        DEFAULT_KV_CHUNK_TOKENS,
-                        granularity,
-                        DEFAULT_VMM_PHYSICAL_CHUNK_BYTES,
-                    )
-                    .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
-                    plan.growth(mapped, required_tokens)
-                        .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?
-                        .map_or(0, |growth| growth.size_bytes)
-                };
+                let growth = vmm_tensor_growth_bytes(
+                    tensor.byte_size(),
+                    stride,
+                    granularity,
+                    self.physical_cap,
+                    self.admitted_tokens,
+                    mapped,
+                    required_tokens,
+                )
+                .map_err(|err| hip_bridge::HipError::new(0, &err.to_string()))?;
                 bytes = bytes.checked_add(growth).ok_or_else(|| {
                     hip_bridge::HipError::new(0, "VMM KV planned growth overflows usize")
                 })?;
@@ -4697,6 +4721,77 @@ mod vmm_layout_tests {
             vmm_side_cap(100 * stride, stride, 61_768, Some(15_420), 0),
             100
         );
+    }
+
+    #[test]
+    fn vmm_tensor_growth_plans_rest_of_floor_reserve_past_encoding_cap() {
+        // HIPF-1660 repro: adaptive start FWHT4/Q8 over a Fwht3/Lloyd3 floor
+        // reserve at max_seq 16384. The V tensor binds: start_cap 6023.
+        const MIB: usize = 1 << 20;
+        let gran = 2 * MIB;
+        let cap = 16_384;
+        let layout = KvCache::vmm_layout_with_reserve(
+            KvMode::Fwht4,
+            VMode::Q8,
+            4,
+            256,
+            cap,
+            expected_k_bph(KvMode::Fwht3, 256),
+            VMode::Lloyd3,
+        )
+        .unwrap();
+        let (reserve, stride) = (layout.v_reserve_bytes, layout.v_bytes_per_token);
+        assert_eq!((reserve, stride), (6_553_600, 1088));
+        assert_eq!(reserve / stride, 6023);
+        // Reserve 3.125 granules: rounds up to 4 (non-aligned).
+        let full = 8 * MIB;
+        let grow = |admitted, mapped, tokens| {
+            vmm_tensor_growth_bytes(reserve, stride, gran, cap, admitted, mapped, tokens)
+        };
+        let refused = |required, max| Err(KvChunkPlanError::RequiredTokens { required, max });
+
+        // Inside the start encoding: the chunk plan, granule by granule.
+        assert_eq!(grow(None, 0, 1), Ok(gran));
+        assert_eq!(grow(None, 0, 2000), Ok(4 * MIB));
+        assert_eq!(grow(None, gran, 2000), Ok(gran));
+        assert_eq!(grow(None, 4 * MIB, 2000), Ok(0));
+        // encoding_cap + 1 and the 8192 repro (beta refused 8192 > 6023):
+        // the rest of the rounded reserve, from zero and partial mappings.
+        for tokens in [6024, 8192, cap] {
+            assert_eq!(grow(None, 0, tokens), Ok(full), "{tokens}");
+            assert_eq!(grow(None, gran, tokens), Ok(6 * MIB), "{tokens}");
+            assert_eq!(grow(None, 6 * MIB, tokens), Ok(gran), "{tokens}");
+            assert_eq!(grow(None, full, tokens), Ok(0), "{tokens}");
+        }
+        // One token past context_capacity refuses (physical_cap endpoint).
+        assert_eq!(grow(None, 0, cap + 1), refused(cap + 1, 6023));
+        // An admitted context moves the endpoint.
+        assert_eq!(grow(Some(7000), gran, 7000), Ok(6 * MIB));
+        assert_eq!(grow(Some(7000), 0, 7001), refused(7001, 6023));
+        // A granule boundary between encoding_cap * stride and the reserve:
+        // encoding_cap itself stays on the chunk plan.
+        let edge = 2 * MIB + 100;
+        assert_eq!(edge / stride, 1927);
+        assert_eq!(
+            vmm_tensor_growth_bytes(edge, stride, gran, cap, None, 0, 1927),
+            Ok(gran)
+        );
+        assert_eq!(
+            vmm_tensor_growth_bytes(edge, stride, gran, cap, None, 0, 1928),
+            Ok(4 * MIB)
+        );
+
+        // Non-adaptive: the reserve holds physical_cap at the current stride,
+        // so tokens past encoding_cap are past context_capacity and refuse,
+        // and an admitted context caps the chunk plan, never the reserve.
+        let static_reserve = cap * stride; // 8.5 granules
+        let grow_static = |admitted, tokens| {
+            vmm_tensor_growth_bytes(static_reserve, stride, gran, cap, admitted, 0, tokens)
+        };
+        assert_eq!(grow_static(None, cap), Ok(18 * MIB));
+        assert_eq!(grow_static(None, cap + 1), refused(cap + 1, cap));
+        assert_eq!(grow_static(Some(15_000), 15_000), Ok(16 * MIB));
+        assert_eq!(grow_static(Some(15_000), 15_001), refused(15_001, 15_000));
     }
 
     fn vmm_mask_dims(
