@@ -791,7 +791,18 @@ impl Qwen4LaneExecutor<'_> {
             }
             return self.bundle.ep_lane_draft_step(gpu, requests);
         }
-        self.draft_step_local(gpu, requests, forced, &[])
+        // Native-MTP draft windows only where this load drafts at this lane count
+        // ([`crate::lane_switch::single_card_native`]); AR windows with a lagging head otherwise.
+        let native = crate::lane_switch::single_card_native(
+            &self.bundle.config.profile,
+            &gpu.arch_caps,
+            requests.len(),
+        );
+        if let Some(store) = self.bundle.lanes.as_mut() {
+            store.proto_mut()?.root.set_ar_step(!native);
+        }
+        let requests = crate::lane_switch::window_budgets(requests, native);
+        self.draft_step_local(gpu, &requests, forced, &[])
     }
 
     /// [`Self::draft_step`] on an external-verify store

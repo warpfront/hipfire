@@ -1974,6 +1974,8 @@ pub struct MeshRoot {
     /// Greedy lanes are row-exact whatever `serve.batch_exact` says
     /// ([`Self::pin_greedy_exact`]).
     greedy_exact_pinned: bool,
+    /// The next planned step runs AR windows only ([`Self::set_ar_step`]).
+    ar_step: bool,
 }
 
 impl MeshRoot {
@@ -2016,6 +2018,7 @@ impl MeshRoot {
             vocab_shard_rows: 0,
             draft_vocab_shard_rows: 0,
             greedy_exact_pinned: false,
+            ar_step: false,
         })
     }
 
@@ -2024,6 +2027,16 @@ impl MeshRoot {
     /// ([`crate::state::lanes_prompt_exact`]).
     pub(crate) fn pin_greedy_exact(&mut self) {
         self.greedy_exact_pinned = true;
+    }
+
+    /// Plan the next steps as AR-only steps (`true`) or by each lane's policy (`false`): the
+    /// single-card step switch ([`crate::lane_switch::single_card_native`]). An AR-only step
+    /// routes every policy lane `ArRetired` where the store holds owed head rows, so its head
+    /// lags (no per-token head work) and catches up before the lane next drafts; the lane's
+    /// policy is neither consulted nor observed, so it is not retired. Without owed-row storage
+    /// the lane keeps its policy's route (a zero-draft budget routes `ArSynced`).
+    pub(crate) fn set_ar_step(&mut self, on: bool) {
+        self.ar_step = on;
     }
 
     /// The name of the lane cost profile lanes are admitted under.
@@ -2664,6 +2677,7 @@ impl MeshRoot {
         let mut plans: Vec<LanePlan> = Vec::with_capacity(requests.len());
         let mut total_rows = 0usize;
         let copy_step = requests.len() <= self.copy_max_lanes;
+        let ar_step = self.ar_step;
         for (lane_index, r) in requests.iter().enumerate() {
             // The copy context proposes from committed history only: asking
             // it touches scratch, never the state a window publishes.
@@ -2753,7 +2767,11 @@ impl MeshRoot {
             } else if let Some(policy) = sl.policy.as_mut() {
                 let budget = max_drafts.min(policy.max_k());
                 plan.budget = budget;
-                let route = policy.route(max_drafts, budgets.lab, depth_costs);
+                let route = if ar_step && budgets.head_lag_rows > 0 {
+                    LaneRoute::ArRetired
+                } else {
+                    policy.route(max_drafts, budgets.lab, depth_costs)
+                };
                 if lane_cost_trace_enabled() {
                     policy.trace_route(
                         &RouteTraceCtx {
@@ -8862,6 +8880,51 @@ mod tests {
         m.root.test_set_policy(e, retired_policy());
         assert_eq!(m.root.lane_retired(e), Some(true));
         e
+    }
+
+    /// The single-card step switch: an AR-only step routes the lane `ArRetired` with a lagging
+    /// head (no head round, its policy untouched), and the next native step catches the owed rows
+    /// up before drafting (2 -> 3 -> 2 lanes).
+    #[test]
+    fn mesh_lane_protocol_ar_step_lags_the_head_and_the_next_native_window_catches_up() {
+        let b = cycle_budgets();
+        for kind in BOTH {
+            let mut m = Mesh::new(kind, false);
+            let e = m.admit_with(1, 120, 20, None, Some(3), cycle_prompt(), false);
+            m.root.set_ar_step(true);
+            for (seq, pick) in [21u32, 22].into_iter().enumerate() {
+                m.script_window(1, seq as u64, &[], &[pick]);
+                let (start, out) = m.step(&[req(1, 99)], &b);
+                assert_eq!(start.lanes[0].route, LaneRoute::ArRetired, "{kind:?}");
+                assert!(start.lanes[0].catch_up.is_none());
+                assert_eq!(lane_out(&out, 1).source.source, ProposalSource::None);
+            }
+            let head_rank = m.ranks.iter().find(|r| r.ownership().head).unwrap();
+            assert!(
+                !head_rank.calls.iter().any(|c| matches!(c, Call::Draft(..))),
+                "an AR step runs no head round"
+            );
+            let (head, owed) = m.root.head_state(e).unwrap();
+            assert!(matches!(head, HeadState::Lag { .. }), "{kind:?}: {head:?}");
+            assert_eq!(owed.len(), 2, "{kind:?}");
+            assert_eq!(
+                m.root.lane_retired(e),
+                Some(false),
+                "the policy is not retired"
+            );
+            m.root.set_ar_step(false);
+            script_cycle(&m, 1, 2, 30);
+            let start = m.s_plan(None, &[req(1, 99)], &b).unwrap();
+            assert!(
+                matches!(start.lanes[0].route, LaneRoute::Batched { .. }),
+                "{kind:?}: {:?}",
+                start.lanes[0].route
+            );
+            assert_eq!(
+                start.lanes[0].catch_up.as_ref().map(|c| c.tokens.len()),
+                Some(2)
+            );
+        }
     }
 
     #[test]

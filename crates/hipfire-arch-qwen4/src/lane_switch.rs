@@ -112,9 +112,78 @@ pub fn spec_lane_count(max_lanes: usize, max_active: usize) -> usize {
     max_active.min(max_lanes)
 }
 
+/// Native-MTP lanes of Qwen4-35B-A3B on one gfx1201 run draft windows only while at most this
+/// many lanes decode in a step; above it every lane takes AR windows. Measured: MTP lanes beat AR
+/// lanes at 2 clients (+17% easy, -1.2% mixed, -2.7% hard) and lose from 4 (-8.5..-24%).
+pub const MOE35B_GFX1201_NATIVE_MAX: usize = 2;
+
+/// Whether a single-card native-MTP lane step carrying `active` decoding lanes drafts: always,
+/// except Qwen4-35B-A3B on gfx1201 above [`MOE35B_GFX1201_NATIVE_MAX`]. Decided afresh each
+/// step (no hysteresis), so lanes switch as others join and leave; an AR window is the
+/// protocol's one-token window (the head stays aligned), so a lane crossing loses no state and
+/// its ids are unchanged.
+pub fn single_card_native(
+    profile: &crate::config::Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    active: usize,
+) -> bool {
+    !(profile.is_moe_35b() && caps.is_gfx1201()) || active <= MOE35B_GFX1201_NATIVE_MAX
+}
+
+/// The `(tag, drafts)` window budgets of a step: unchanged on a native step, every lane's
+/// drafts zero (an AR window) otherwise.
+pub fn window_budgets<T: Copy>(
+    rows: &[(T, usize)],
+    native: bool,
+) -> std::borrow::Cow<'_, [(T, usize)]> {
+    if native {
+        std::borrow::Cow::Borrowed(rows)
+    } else {
+        std::borrow::Cow::Owned(rows.iter().map(|&(tag, _)| (tag, 0)).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn caps(arch: &str) -> rdna_compute::arch_caps::ArchCaps {
+        rdna_compute::arch_caps::ArchCaps::new(
+            arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+        )
+    }
+
+    /// Rule (2): the 35B on gfx1201 drafts at 1 and 2 lanes, takes AR windows from 3, and
+    /// switches back the step the third lane leaves (2 -> 3 -> 2), with no hysteresis.
+    #[test]
+    fn the_35b_on_gfx1201_drafts_only_up_to_two_lanes_and_switches_each_step() {
+        use crate::config::Qwen4Profile::Moe35bA3b;
+        let r9700 = caps("gfx1201");
+        let modes: Vec<bool> = [1, 2, 3, 2, 3, 4, 8, 3, 2, 1]
+            .into_iter()
+            .map(|active| single_card_native(&Moe35bA3b, &r9700, active))
+            .collect();
+        assert_eq!(
+            modes,
+            [true, true, false, true, false, false, false, false, true, true]
+        );
+        let rows = [(7u64, 5usize), (9, 3), (11, 4)];
+        assert_eq!(&*window_budgets(&rows, true), &rows);
+        assert_eq!(&*window_budgets(&rows, false), &[(7, 0), (9, 0), (11, 0)]);
+    }
+
+    /// Halo (gfx1151) and Flash-Next keep native windows at every lane count.
+    #[test]
+    fn halo_and_flash_next_lanes_always_draft() {
+        use crate::config::Qwen4Profile::{FlashNext, Moe35bA3b};
+        let (r9700, halo) = (caps("gfx1201"), caps("gfx1151"));
+        for active in 1..=8 {
+            assert!(single_card_native(&Moe35bA3b, &halo, active));
+            assert!(single_card_native(&FlashNext, &r9700, active));
+            assert!(single_card_native(&FlashNext, &halo, active));
+        }
+    }
 
     #[test]
     fn native_up_to_max_active_ar_from_two_above_and_held_between() {
