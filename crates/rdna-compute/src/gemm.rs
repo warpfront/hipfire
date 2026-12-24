@@ -24519,10 +24519,16 @@ impl Gpu {
         // Zero-init Y and run the residual MMQ kernel
         // (Y += collapses to =); the mmq_screen consult mirrors the
         // residual dispatcher so rejected weights keep the current path.
-        // The MMQ route changes the logits (Q8_1 activation quantize and a
-        // different summation order, ~1e-6 relative drift); greedy ids
-        // stayed equal to the pre-change route on the tested prompts
-        // (HIPF-1678 evidence), which is not a byte-equality guarantee.
+        // The MMQ route changes the logits: a different kernel and
+        // summation order (~3e-7 relative L2 on the real .mq4r projection
+        // weights, HIPF-1678/1733 probes). Both routes already consume
+        // Q8_1-quantized activations on gfx906 — the old `gemm_hfq4g256`
+        // fallthrough takes the dp4a route, which quantizes x to Q8_1 —
+        // so the drift is NOT a new quantize step. Greedy ids stayed
+        // equal to the pre-change route on the tested prompts up to 64
+        // tokens (HIPF-1678 evidence), which is not a byte-equality
+        // guarantee; at 128 tokens the DF2-long run flips one argmax
+        // (accepted drift, HIPF-1678 maintainer decision).
         if hfq4g256_gfx906_mmq_selected(
             self.arch_caps.is_gfx906(),
             batch_size,
@@ -27229,6 +27235,14 @@ impl Gpu {
         // names the lm_head shape class (wide M, K above the wide-GEMV domain)
         // so the HIPF-1663 few-row per-row arm keeps every other shape
         // untouched; this arm must sit before that arm when both are present.
+        // The gate is shape-only, so it also fires on every other gfx906
+        // Q8_0 head of this shape class (other model families, engine lane
+        // rows, strict EAGLE) — those calls change bytes too: wide_exact
+        // uses the four-chain `gemv_q8_0_wide` summation order, not the
+        // scalar order (component-level KLD on real lm_head weights
+        // <= 9e-13 nats, 0 top-1 flips on the probed rows; greedy ids
+        // equal up to 64 tokens on the tested prompts — accepted drift,
+        // HIPF-1678 maintainer decision, not a byte-equality guarantee).
         if q8_0_gfx906_wide_head_selected(self.arch_caps.is_gfx906(), n, m, k) {
             return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);
         }
@@ -55449,10 +55463,11 @@ mod tests {
 
     #[test]
     fn q8_0_gfx906_wide_head_gate_boundaries_and_call_site() {
-        // Exhaustive over the boundary space against an independently
-        // written expression: every single-condition mutant (arch, n bound,
-        // m bound, k bound, alignment) flips at least one cell (HIPF-1726
-        // reviewer mutant kill: 5/5 head mutants over 5,712 cases).
+        // Exhaustive over the boundary space (2*8*6*8 = 768 cases) against an
+        // independently written expression: every single-condition mutant
+        // (arch, n bound, m bound, k bound, alignment) flips at least one
+        // cell (verified by the HIPF-1733 re-review: 8/8 gate mutants
+        // killed across both gate tests).
         for is_gfx906 in [false, true] {
             for n in [0, 1, 2, 8, 16, 17, 64, usize::MAX] {
                 for m in [0, 32767, 32768, 32769, 202048, usize::MAX] {
@@ -55472,10 +55487,12 @@ mod tests {
             }
         }
         // Call-site pin: the arm fires inside `gemm_q8_0_batched_f32_chunked`
-        // BEFORE the scalar fallthrough, so a future few-row per-row arm
-        // merged at the same fallthrough (HIPF-1663) cannot silently take
-        // the lm_head class first; the GPU contract test pins the byte-level
-        // order against that arm.
+        // BEFORE the scalar fallthrough. The few-row pin below is a no-op
+        // until HIPF-1663 (#1435) lands; once it does, it kills the wrong
+        // merge order (few-row arm above this arm) on CPU — verified by the
+        // HIPF-1733 re-review, which found the wrong order otherwise passes
+        // these tests 25/0 and only the ignored MI50 GPU contract test
+        // catches it.
         let source = include_str!("gemm.rs");
         let method = source
             .split("pub fn gemm_q8_0_batched_f32_chunked(")
@@ -55493,13 +55510,19 @@ mod tests {
             "head arm must sit before the scalar fallthrough"
         );
         assert!(method.contains("return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);"));
+        if let Some(few_row) = method.find("if q8_0_gfx906_few_row_selected(") {
+            assert!(
+                arm < few_row,
+                "head arm must sit before the HIPF-1663 few-row arm"
+            );
+        }
     }
 
     #[test]
     fn hfq4g256_gfx906_mmq_gate_boundaries_and_call_site() {
-        // Exhaustive over the boundary space against an independently
-        // written expression (HIPF-1726 reviewer mutant kill: 7/7 MQ4
-        // mutants — arch, both batch limits, m, k, alignment, capture).
+        // Exhaustive over the boundary space (2*9*6*7*2*2 = 3,024 cases)
+        // against an independently written expression (verified by the
+        // HIPF-1733 re-review: all single-condition gate mutants killed).
         for is_gfx906 in [false, true] {
             for b in [0, 1, 3, 4, 5, 16, 17, 192, usize::MAX] {
                 for m in [0, 6655, 6656, 6657, 19968, usize::MAX] {
@@ -55553,6 +55576,11 @@ mod tests {
             "MQ4 arm must sit before the scalar fallthrough"
         );
         assert!(method.contains("self.graphs.capture_mode"));
+        // Arch-atom pin (HIPF-1733 N1): kills a call-site swap of
+        // `is_gfx906()` for another wave64 capability (e.g.
+        // `is_wave64_native()`, which differs on CDNA).
+        assert!(method
+            .contains("hfq4g256_gfx906_mmq_selected(\n            self.arch_caps.is_gfx906(),"));
         assert!(method.contains(
             "return self.gemm_hfq4g256_residual_mmq_gfx906(a_raw, x, y, m, k, batch_size);"
         ));
