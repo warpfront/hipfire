@@ -3082,6 +3082,15 @@ impl Qwen4Bundle {
             .and_then(|forward| forward.moe35b_cell_toolchain_refusal())
     }
 
+    /// Whether this load's 35B MoE has a row-exact few-row route (verify plan `GroupedExact`
+    /// or `BatchedRows`): a lane MoE call of two or more rows equals the AR decode only then.
+    /// `false` without an attached forward.
+    pub fn moe35b_rows_exact(&self) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(|forward| forward.moe35b_verify_plan().exact_max_rows().is_some())
+    }
+
     /// Lab: replace the verify plan after load, before the first verify key records.
     /// `Unqualified` always; `DecodeRows` and `BatchedRows` only up to what the load qualified
     /// (`BatchedRows`), with every check of the load-time qualification except the cell table.

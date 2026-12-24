@@ -2497,6 +2497,15 @@ impl Qwen4LaneStore {
             lane_topology(bundle),
         )
         .map_err(|error| format!("lane store: {error}"))?;
+        if spec.is_some() || external_rows > 0 {
+            if let Some(why) = crate::gpu_forward_lanes::moe35b_multi_row_lane_refusal(
+                &bundle.config.profile,
+                &gpu.arch,
+                bundle.moe35b_rows_exact(),
+            ) {
+                return Err(format!("lane store: {why}"));
+            }
+        }
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"
