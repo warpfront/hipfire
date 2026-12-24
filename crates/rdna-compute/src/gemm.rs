@@ -8,6 +8,7 @@ use crate::dispatch::{
     launch_params_blob, DType, Gpu, GpuTensor, FP8_WMMA_MIN_BATCH, LLOYD_MQ3_GROUP_BYTES,
     LLOYD_MQ4_GROUP_BYTES,
 };
+use crate::gemm_q8_mmq_gfx906::q8_0_gfx906_mmq_head_selected;
 use crate::kernel_abi;
 use crate::kernels;
 use hip_bridge::{DeviceBuffer, HipResult};
@@ -27228,6 +27229,32 @@ impl Gpu {
                 self.gemv_q8_0(a_raw, &x_row, &y_row, m, k)?;
             }
             return Ok(());
+        }
+        // gfx906 (wave64, no WMMA) HIPF-1727 head arm: at the lm_head
+        // class with K % 128 == 0, route to the wave64 dp4a Q8_0 MMQ
+        // kernel (`gemm_q8_0_mmq_gfx906_batched`) instead of the
+        // wide_exact arm below. The MMQ kernel streams the weight once
+        // per call (mmq_x >= n) and computes the dots with dp4a instead
+        // of scalar FMA, attacking the compute/latency bound the
+        // HIPF-1678 microbench measured (wide_exact 14-116 ms at B=1..16
+        // against a ~2 ms HBM2 bound at 728 GB/s). The gate refines the
+        // wide arm's class (adds k % 128 == 0, the 4-byte weight-base
+        // alignment the kernel's dword loads need, and the capture
+        // exclusion the Q8_1 pre-quantize requires), so its reach is a
+        // subset of the arm it precedes. Numerics change by design: the
+        // activation is quantized to Q8_1 and the per-32-K fold order
+        // changes (kernel header invariant 6; bit-identical to the gfx11
+        // Q8_0 MMQ kernels on the same quantized activations). Expected
+        // drift and greedy-id comparisons are stated in the HIPF-1727 PR.
+        if q8_0_gfx906_mmq_head_selected(
+            self.arch_caps.is_gfx906(),
+            n,
+            m,
+            k,
+            (a_raw.buf.as_ptr() as usize) % 4 == 0,
+            self.graphs.capture_mode,
+        ) {
+            return self.gemm_q8_0_mmq_gfx906_batched(a_raw, x, y, m, k, n);
         }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all 64
         // predicated batch slots per weight load at any `n`, so a small-batch
