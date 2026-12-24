@@ -280,6 +280,13 @@ enum Wire {
         eos: Vec<u32>,
         stream: super::lfm2::Lfm2Stream,
     },
+    /// Cohere2MoE AR and greedy n-gram streams.
+    Cohere {
+        started_in_think: bool,
+        began: bool,
+        stream: Option<hipfire_arch_cohere2moe::spec_emit::Cohere2MoeStream>,
+        tool_calls: Vec<hipfire_runtime::prompt_frame::ToolCall>,
+    },
 }
 
 impl Wire {
@@ -372,6 +379,49 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Cohere {
+                began,
+                stream,
+                tool_calls,
+                ..
+            } => {
+                let stream = stream.as_mut().ok_or("Cohere emit after finish")?;
+                let outcome = if *began {
+                    stream.observe(host.tokenizer, token)
+                } else {
+                    *began = true;
+                    stream.begin(host.tokenizer, token)
+                };
+                for event in &outcome.events {
+                    if let hipfire_runtime::spec::ClientEvent::Committed { id, .. } = event {
+                        crate::ar::qwen_ar_raw_commit_token(
+                            host.conversation,
+                            streamed,
+                            host.seq_pos,
+                            *id,
+                            crate::ar::QwenArRawCommitDisposition::ClassifiedVisible,
+                        );
+                    }
+                }
+                render_cohere_events(
+                    host.out,
+                    host.id,
+                    &outcome.events,
+                    host.t0.elapsed().as_millis() as u64,
+                    tool_calls,
+                );
+                let forced = stream.take_forced();
+                let verdict = if !forced.is_empty() {
+                    Verdict::Continue
+                } else {
+                    match outcome.stop {
+                        Some(hipfire_runtime::spec::StopReason::Eos) => Verdict::Eos,
+                        Some(_) => Verdict::Stop,
+                        None => Verdict::Continue,
+                    }
+                };
+                Ok((verdict, forced))
+            }
             Wire::Deepseek4 { stream } => stream.emit(host, streamed, token),
             Wire::Glimmer { spec, stream } => {
                 let out = stream.emit(spec, host, token)?;
@@ -387,6 +437,10 @@ impl Wire {
         match self {
             Wire::MiniMax { stream, .. } => stream.emit_think_opener(host),
             Wire::Lfm2 { stream, .. } => stream.emit_think_opener(host),
+            Wire::Cohere {
+                started_in_think: true,
+                ..
+            } => emit_visible_token(host.out, host.id, "<think>\n"),
             _ => {}
         }
     }
@@ -405,6 +459,7 @@ impl Wire {
             | Wire::Deepseek4 { .. }
             | Wire::MiniMax { .. }
             | Wire::Glimmer { .. }
+            | Wire::Cohere { .. }
             | Wire::Lfm2 { .. } => None,
         }
     }
@@ -421,6 +476,21 @@ impl Wire {
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
             Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
+            Wire::Cohere {
+                stream, tool_calls, ..
+            } => {
+                let summary = stream.take().ok_or("Cohere finish after finish")?.finish();
+                render_cohere_events(out, id, &summary.events, 0, tool_calls);
+                let calls = std::mem::take(tool_calls);
+                let finish_reason = if !calls.is_empty() {
+                    "tool_calls"
+                } else if length {
+                    "length"
+                } else {
+                    "stop"
+                };
+                Ok((finish_reason, calls))
+            }
         }
     }
 
@@ -495,6 +565,30 @@ impl Wire {
                 done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
             }
             _ => {}
+        }
+    }
+}
+fn render_cohere_events(
+    out: &mut impl Write,
+    id: &str,
+    events: &[hipfire_runtime::spec::ClientEvent],
+    t_ms: u64,
+    tool_calls: &mut Vec<hipfire_runtime::prompt_frame::ToolCall>,
+) {
+    for event in events {
+        match event {
+            hipfire_runtime::spec::ClientEvent::Committed { id: token, idx } => {
+                crate::common::emit_committed_event(out, id, *token, *idx, t_ms);
+            }
+            hipfire_runtime::spec::ClientEvent::Token(text) => {
+                crate::dense::emit_cohere_token(out, id, text, false);
+            }
+            hipfire_runtime::spec::ClientEvent::Reasoning(text) => {
+                crate::dense::emit_cohere_token(out, id, text, true);
+            }
+            hipfire_runtime::spec::ClientEvent::ToolCalls(calls) => {
+                tool_calls.extend(calls.iter().cloned());
+            }
         }
     }
 }
@@ -832,6 +926,14 @@ impl Driver {
                 },
             );
         };
+        // A running speculative request holds the load's drafter.
+        let drafter = m.speculator.as_deref().or(self.core.drafter());
+        // An image request decodes AR, as the singleton vision route does.
+        let qwen_inputs = (!hipfire_engine::prompt::wire_has_image(&req.original_msg)
+            && routes_per_request(route)
+            && drafter.is_some())
+        .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         // An image request (eligible only on a family that opts in,
         // `ArchModel::engine_lanes_take_images`): the singleton vision render.
         let mut media = None;
@@ -851,6 +953,7 @@ impl Driver {
             GenerationRoute::RaonAr | GenerationRoute::RaonSpec => {
                 crate::raon::render_engine_request(m, &req)
             }
+            GenerationRoute::CohereAr => render_cohere_request(m, &req, request_route),
             GenerationRoute::Gemma4Ar => {
                 super::gemma::render_request(m, &req).map(|ids| (ids, false))
             }
@@ -902,12 +1005,6 @@ impl Driver {
             self.handoffs.push(handoff);
             return Ok(());
         }
-        // A running speculative request holds the load's drafter.
-        let drafter = m.speculator.as_deref().or(self.core.drafter());
-        // An image request decodes AR, as the singleton vision route does.
-        let qwen_inputs = (media.is_none() && routes_per_request(route) && drafter.is_some())
-            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
-        let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
             .original_msg
             .get("max_tokens_fit")
@@ -938,7 +1035,34 @@ impl Driver {
                 return Ok(());
             }
         };
-        let wire = if route == GenerationRoute::Deepseek4Ar {
+        let wire = if matches!(
+            request_route,
+            GenerationRoute::CohereAr | GenerationRoute::CohereSpec
+        ) {
+            let Some(eos) = m.cohere2moe().map(|bundle| bundle.eos_tok) else {
+                refuse(sched, stdout, "Cohere2MoE bundle missing", "internal");
+                return Ok(());
+            };
+            let tools = req
+                .original_msg
+                .get("tools")
+                .and_then(|value| value.as_array())
+                .map(|tools| tools.as_slice());
+            Wire::Cohere {
+                started_in_think,
+                began: false,
+                stream: Some(
+                    hipfire_arch_cohere2moe::spec_emit::Cohere2MoeStream::new_engine(
+                        m.tokenizer.as_ref().expect("rendered Cohere prompt"),
+                        eos,
+                        budget,
+                        req.max_think_tokens,
+                        tools,
+                    ),
+                ),
+                tool_calls: Vec::new(),
+            }
+        } else if route == GenerationRoute::Deepseek4Ar {
             let Some(eos_tok) = m.deepseek4().map(|bundle| bundle.eos_tok) else {
                 refuse(
                     sched,
@@ -1504,6 +1628,65 @@ fn g9(state: &mut dyn ArchModel) -> Result<&mut hipfire_arch_deepseek4::Deepseek
         .ok_or_else(|| "missing single-device DeepSeek V4 state".into())
 }
 
+fn render_cohere_request(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+    route: GenerationRoute,
+) -> Result<(Vec<u32>, bool), (String, &'static str)> {
+    let tokenizer = m
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| ("tokenizer not loaded".into(), "validation"))?;
+    let messages = hipfire_engine::prompt::parse_generate_messages(&req.original_msg)
+        .map_err(|error| (format!("invalid messages field: {error}"), "validation"))?;
+    let msg = &req.original_msg;
+    match route {
+        GenerationRoute::CohereAr => {
+            let tools = msg
+                .get("tools")
+                .and_then(|value| value.as_array())
+                .map(|tools| tools.as_slice());
+            super::plain::render_cohere_prompt(
+                tokenizer,
+                m.chat_template.as_deref(),
+                &req.prompt,
+                req.system.as_deref(),
+                tools,
+                messages.as_deref(),
+                req.max_think_tokens,
+            )
+            .map_err(|error| (error, "validation"))
+        }
+        GenerationRoute::CohereSpec => {
+            let raw_effort = msg
+                .get("reasoning_effort")
+                .or_else(|| msg.get("thinking_mode"))
+                .and_then(|value| value.as_str());
+            let thinking_enabled = msg
+                .get("thinking_enabled")
+                .and_then(|value| value.as_bool());
+            let (enable_thinking, reasoning_effort) = hipfire_engine::prompt::qwen_jinja_reasoning(
+                thinking_enabled,
+                raw_effort,
+                req.max_think_tokens,
+            );
+            hipfire_engine::prompt::batch_render_prompt_tokens(
+                &req.prompt,
+                req.system.as_deref(),
+                req.assistant_prefix,
+                tokenizer,
+                m.chat_template.as_ref(),
+                req.max_think_tokens,
+                messages.as_deref(),
+                enable_thinking,
+                reasoning_effort.as_deref(),
+            )
+            .map_err(|error| (error, "validation"))
+        }
+        _ => Err(("not a Cohere request".into(), "internal")),
+    }
+}
+
 fn admit_lane_budget(
     route: GenerationRoute,
     fit: bool,
@@ -1544,6 +1727,12 @@ fn admit_lane_budget(
 /// The sampler of a lane request, as its singleton route samples.
 fn lane_sampler(route: GenerationRoute, s: &BatchSampling) -> SamplerConfig {
     match route {
+        // Cohere's singleton calls `sample_token(temp, 0, top_p)` and ignores penalties.
+        GenerationRoute::CohereAr | GenerationRoute::CohereSpec => SamplerConfig {
+            temperature: s.temp,
+            top_p: s.top_p,
+            ..SamplerConfig::greedy()
+        },
         // `generate_maple` ignores the sampling fields: greedy.
         GenerationRoute::MapleAr => SamplerConfig::greedy(),
         GenerationRoute::GlimmerAr => super::glimmer::sampler(s.temp, s.top_p, s.top_k),
@@ -1752,7 +1941,7 @@ fn lane_budget(
 }
 
 /// Greedy n-gram-only gate for speculative routes that have no sampled or
-/// learned-draft verify implementation (`MiniMaxSpec`, `LfmSpec`).
+/// learned-draft verify implementation (`MiniMaxSpec`, `LfmSpec`, `CohereSpec`).
 fn ngram_only_spec_gate(
     route: GenerationRoute,
     drafter_name: &str,
@@ -1760,13 +1949,13 @@ fn ngram_only_spec_gate(
 ) -> Result<(), String> {
     if matches!(
         route,
-        GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+        GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec | GenerationRoute::CohereSpec
     ) && (drafter_name != "ngram" || temperature > 1e-6)
     {
-        let label = if route == GenerationRoute::LfmSpec {
-            "LFM2"
-        } else {
-            "MiniMax"
+        let label = match route {
+            GenerationRoute::LfmSpec => "LFM2",
+            GenerationRoute::MiniMaxSpec => "MiniMax",
+            _ => "Cohere2MoE",
         };
         return Err(format!(
             "{label} engine speculation supports greedy n-gram only"
@@ -1848,7 +2037,8 @@ fn speculative(
         | GenerationRoute::MiniMaxSpec
         | GenerationRoute::LfmSpec
         | GenerationRoute::QwenDflash
-        | GenerationRoute::RaonSpec => {
+        | GenerationRoute::RaonSpec
+        | GenerationRoute::CohereSpec => {
             if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
                 return Err(Some(reason));
             }
@@ -2333,6 +2523,7 @@ fn routes_per_request(route: GenerationRoute) -> bool {
         GenerationRoute::Qwen4Ar
             | GenerationRoute::MiniMaxAr
             | GenerationRoute::LfmAr
+            | GenerationRoute::CohereAr
             | GenerationRoute::QwenAr
             | GenerationRoute::RaonAr
     )
@@ -4044,6 +4235,10 @@ impl Batch for Ctx<'_> {
         }
         let tag = live.tag;
         self.trim_lane(tag, kept)
+    }
+    fn replace_window_seed(&mut self, idx: usize, token: u32) -> Result<(), String> {
+        let tag = self.live(idx).tag;
+        self.lanes()?.replace_window_seed(tag, token)
     }
 
     fn commit_prompt(&mut self, idx: usize) {
@@ -6731,8 +6926,12 @@ mod tests {
     }
 
     #[test]
-    fn lfm2_and_minimax_spec_gate_allows_greedy_ngram_only() {
-        for route in [GenerationRoute::LfmSpec, GenerationRoute::MiniMaxSpec] {
+    fn ngram_only_routes_require_greedy_ngram() {
+        for route in [
+            GenerationRoute::LfmSpec,
+            GenerationRoute::MiniMaxSpec,
+            GenerationRoute::CohereSpec,
+        ] {
             assert!(ngram_only_spec_gate(route, "ngram", 0.0).is_ok());
             assert!(ngram_only_spec_gate(route, "ngram", 0.7).is_err());
             assert!(ngram_only_spec_gate(route, "dflash2", 0.0).is_err());
