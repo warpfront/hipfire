@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only comparison of hipfire.tiered_prefill.v2 streaming lab receipts.
+"""Read-only comparison of hipfire.tiered_prefill.v3 streaming lab receipts.
 
 Not a serving, quality or performance gate. Inputs are never rewritten. Output
 must be a NEW file. Natural stops below 256 tokens are identified, but cannot
@@ -19,7 +19,7 @@ from compare_tiered_kv_oracles import (
 )
 
 
-SCHEMA = "hipfire.tiered_prefill.v2"
+SCHEMA = "hipfire.tiered_prefill.v3"
 ARMS = ("baseline", "identity", "bounded")
 BLOCK = 128
 STATE_HASHES = ("dn_sha256", "kv_sha256", "hidden_sha256")
@@ -196,6 +196,16 @@ def validate_oracle(data, arm):
             require(item["forward_state"] == item["state"], f"{label}: full-history GPU source changed during staging")
         start, visible = end, next_visible
     require(not bounded or saw_gap, f"{arm}: no actual absolute/packed gap during prefill")
+    require("first_fa_tail" in data, f"{arm}: missing first_fa_tail")
+    remainder = prompt % BLOCK
+    if remainder:
+        tail = obj(data["first_fa_tail"], f"{arm}.first_fa_tail")
+        equal_int(tail, "absolute_start", prompt - remainder, f"{arm}.first_fa_tail")
+        equal_int(tail, "rows", remainder, f"{arm}.first_fa_tail")
+        for field in ("first_fa_k_sha256", "first_fa_v_sha256"):
+            digest(tail.get(field), f"{arm}.first_fa_tail.{field}")
+    else:
+        require(data["first_fa_tail"] is None, f"{arm}: unexpected first_fa_tail")
     equal_int(data, "archive_committed_rows", prompt // BLOCK * BLOCK, arm)
     equal_int(data, "archive_host_bytes", prompt // BLOCK * BLOCK * row * sides, arm)
     require(data["archive_host_bytes"] <= 12 << 30, f"{arm}: host archive exceeds lab limit")
@@ -264,6 +274,12 @@ def compare_oracles(arms):
                 require(actual[start][field] == expected[field],
                         f"{arm}: S1 {field} mismatch at absolute block {start}")
         statuses[arm]["first_fa_blocks_checked"] = len(actual)
+        tail = baseline["first_fa_tail"]
+        if tail is not None:
+            for field in ("first_fa_k_sha256", "first_fa_v_sha256"):
+                require(data["first_fa_tail"][field] == tail[field],
+                        f"{arm}: S1 {field} mismatch at absolute tail {tail['absolute_start']}")
+        statuses[arm]["first_fa_tail_rows_checked"] = tail["rows"] if tail else 0
     identity = arms["identity"]
     for key in ("prefill_trace", "prefill_logits_sha256", "prefill_state", "trace", "final_state",
                 "first_new_fa_k_sha256", "text", "finish_reason", "generated_tokens", "physical_cap", "max_seq"):
@@ -278,7 +294,7 @@ def main(argv=None):
     parser.add_argument("--guard", action="append", default=[], metavar="ARM=PATH")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    report = {"schema": "hipfire.tiered_prefill_comparison.v2", "oracle_schema": SCHEMA,
+    report = {"schema": "hipfire.tiered_prefill_comparison.v3", "oracle_schema": SCHEMA,
               "scope": SCOPE, "pass": False, "state_comparison_pass": False,
               "long_decode_pass": False, "inputs": {}, "guard_evidence": {},
               "sparse_later_tokens_required_equal": False}
@@ -308,7 +324,7 @@ def main(argv=None):
                 # even after an observed successful child exit. Cleanup signals
                 # therefore do not imply a limit trip; status, both exit codes
                 # and the validated sampled peak are the authoritative contract.
-                validate_sampled_guard(guard, arm, paths[arm], arms[arm])
+                validate_sampled_guard(guard, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
                 report["guard_evidence"][arm] = "sampled_guard_passed_not_hard_cap_proof"
             report["state_comparison_pass"] = True
             report["long_decode_pass"] = all(s["long_decode_pass"] for s in statuses.values())

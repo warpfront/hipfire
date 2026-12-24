@@ -312,6 +312,23 @@ impl Qwen35EngineState {
         self.lane_store.is_some()
     }
 
+    /// The lab adapter borrows the resident KV and recurrent buffers directly.
+    /// Lane backing can exist before the runtime publishes the lane store.
+    #[cfg(feature = "lab")]
+    pub(crate) fn idle_for_tiered_kv(&self) -> bool {
+        self.lanes.is_none()
+            && self.lane_store.is_none()
+            && self.position == 0
+            && self.live_tokens.is_empty()
+            && self.chunk_max.is_none()
+            && self.resident_turn_start == 0
+            && self.checkpoints.is_empty()
+            && self.user_turn_ckpt.is_none()
+            && self.turn_start_ckpt.is_none()
+            && self.turn_boundary.is_none()
+            && self.kv_adaptive.is_none()
+    }
+
     pub fn clear_checkpoints(&mut self, gpu: &mut Gpu) {
         if let Some((_, snap)) = self.turn_start_ckpt.take() {
             snap.free_gpu(gpu);
@@ -1823,6 +1840,25 @@ mod tests {
                 LayerType::FullAttention,
             ],
         }
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn bounded_lab_requires_an_idle_engine() {
+        let mut state = Qwen35EngineState::new(&test_config(false));
+        assert!(state.idle_for_tiered_kv());
+        state.commit_live(&[1]);
+        assert!(!state.idle_for_tiered_kv());
+        state.commit_live(&[]);
+        state.user_turn_ckpt = Some(0);
+        assert!(!state.idle_for_tiered_kv());
+        state.user_turn_ckpt = None;
+        state.lanes = Some(Qwen35EngineLanes {
+            lanes: Vec::new(),
+            shared: None,
+        });
+        assert!(!state.has_lanes());
+        assert!(!state.idle_for_tiered_kv());
     }
 
     #[test]

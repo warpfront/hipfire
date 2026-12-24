@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only regression tests: python3 scripts/tiered_kv/test_tiered_kv_vram_guard.py."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -65,6 +66,8 @@ class VramGuardTests(unittest.TestCase):
         result, report = self.invoke("import time; print('raw stdout'); time.sleep(.12)")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "raw stdout\n")
+        self.assertEqual(report["counter_source"], "test")
+        self.assertNotIn("oracle_sha256", report)
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["baseline_bytes"], 100)
         self.assertEqual(report["peak_bytes"], 100)
@@ -74,6 +77,29 @@ class VramGuardTests(unittest.TestCase):
         # The unreaped leader pins the group through cleanup; signalling the
         # now-zombie leader is harmless and must not rewrite its successful code.
         self.assertEqual(report["child_exit_code"], 0)
+
+    def test_oracle_digest_covers_exact_output_bytes(self):
+        dest = self.root / "oracle.json"
+        code = "import pathlib, sys; pathlib.Path(sys.argv[-1]).write_bytes(b'{}\\n')"
+        result, report = self.invoke(command=[sys.executable, "-c", code, "--out", str(dest)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["schema_version"], 3)
+        self.assertEqual(report["oracle_sha256"], hashlib.sha256(b"{}\n").hexdigest())
+
+    def test_reused_oracle_path_rejected_before_launch(self):
+        dest = self.root / "oracle.json"
+        dest.write_text("stale")
+        result, report = self.invoke(command=[sys.executable, "-c", "pass", "--out", str(dest)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(report["child_pid"])
+        self.assertEqual(dest.read_text(), "stale")
+
+    def test_child_success_requires_declared_receipt(self):
+        dest = self.root / "missing.json"
+        result, report = self.invoke(command=[sys.executable, "-c", "pass", "--out", str(dest)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["status"], "monitor_error")
+        self.assertNotIn("oracle_sha256", report)
 
     def test_peak_is_recorded_not_just_last_sample(self):
         code = (f"from pathlib import Path; import time; p=Path({str(self.counter)!r}); "

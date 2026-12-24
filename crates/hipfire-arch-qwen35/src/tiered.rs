@@ -85,6 +85,8 @@ fn offset(
 impl Qwen35Bundle {
     /// Run one contiguous append on the ordinary execution path. The prior
     /// selected rows are already rotated; only this append needs an offset.
+    /// Before a singleton tail following batched prefill, the caller must
+    /// call `dn_state.seal_streams(gpu, absolute)` to close the GDN stream.
     pub fn forward_tiered_chunk(
         &mut self,
         gpu: &mut Gpu,
@@ -97,6 +99,7 @@ impl Qwen35Bundle {
         if self.config.num_experts != 0
             || self.vision_config.is_some()
             || self.kv_adaptive.is_some()
+            || !self.engine.idle_for_tiered_kv()
             || self.pp_scratch_set.is_some()
             || self.qwen35_decode_batch.is_some()
             || self.vmm_store.is_some()

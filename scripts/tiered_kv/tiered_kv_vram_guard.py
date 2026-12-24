@@ -14,6 +14,10 @@ ordinary descendants. Commands must not daemonize/escape that group via setsid
 or setpgid; process groups are not a containment sandbox. Child stdout/stderr are
 inherited verbatim. The required JSON output must not already exist.
 
+If COMMAND specifies --out, it must create a new regular, non-symlink receipt.
+Guard v3 binds its exact bytes by SHA-256. Commands without --out are monitor
+only; neither those runs nor custom test counters are admissible oracle evidence.
+
 Exit status preserves a finished command's code (128 + signal for signals).
 Guard trips return 125, observation/evidence/cleanup failures 124, and launch
 failures 127 (missing executable) or 126. Inspect JSON status to distinguish a
@@ -22,6 +26,7 @@ guard failure from a command that happens to use the same exit code.
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,12 +152,25 @@ def shell_exit_code(returncode):
     return 128 - returncode if returncode < 0 else returncode
 
 
+def oracle_output(command):
+    if "--out" not in command:
+        return None  # Generic monitoring, not admissible oracle evidence.
+    index = command.index("--out") + 1
+    if command.count("--out") != 1 or index == len(command):
+        raise ValueError("expected one oracle --out path")
+    path = Path(command[index])
+    if os.path.lexists(path):
+        raise ValueError("oracle --out already exists")
+    return path
+
+
 def run_guard(args, report):
     started = time.monotonic()
     process = None
     interrupted = []
     handlers = {}
-    report.update({"schema_version": 2, "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit",
+    report.update({"schema_version": 3, "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit",
+                   "counter_source": "test" if args._sysfs_root is not None else "sysfs",
                    "limitations": "Device-wide sampling can miss short spikes or "
                    "overshoot; not a hard allocation cap. Escaped process groups "
                    "are not contained. Unrelated GPU users are never signalled.",
@@ -201,7 +219,8 @@ def run_guard(args, report):
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.signal(signum, on_signal)
-        display_counter, counter = counter_for_bdf(args._sysfs_root, args.pci_bdf)
+        receipt = oracle_output(args.command)
+        display_counter, counter = counter_for_bdf(args._sysfs_root or Path("/sys/class/drm"), args.pci_bdf)
         report["sysfs_counter"] = str(display_counter)
         report["resolved_counter"] = str(counter)
         if sample(counter):
@@ -253,6 +272,14 @@ def run_guard(args, report):
                 report["cleanup_error"] = str(exc)
                 exit_code = EXIT_MONITOR
             report["child_exit_code"] = process.returncode
+            if exit_code == 0 and receipt is not None:
+                try:
+                    if receipt.is_symlink() or not receipt.is_file():
+                        raise ValueError("expected a new regular oracle receipt")
+                    report["oracle_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+                except (OSError, ValueError) as exc:
+                    report.update(status="monitor_error", error=str(exc))
+                    exit_code = EXIT_MONITOR
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
         report["elapsed_seconds"] = time.monotonic() - started
@@ -272,7 +299,7 @@ def parse_args(argv=None):
                         help="terminate above cap minus margin (default: 512 MiB)")
     parser.add_argument("--terminate-timeout-seconds", type=float, default=2.0,
                         help="SIGTERM grace, then SIGKILL (default: 2 seconds)")
-    parser.add_argument("--_sysfs-root", type=Path, default=Path("/sys/class/drm"),
+    parser.add_argument("--_sysfs-root", type=Path,
                         help=argparse.SUPPRESS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)

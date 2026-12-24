@@ -14,7 +14,8 @@ Usage: compare_tiered_kv_oracles.py --baseline baseline.json \
   [--guard baseline=baseline.vram.json ...] --out NEW_COMPARISON.json
 
 Optional guards are independent sampled-memory evidence, never model or hard-cap
-proof. Their command must explicitly select --mode and --out for the named arm.
+proof. Guard v3 must use real sysfs counters and match the receipt SHA-256.
+Its command must explicitly select --mode and --out for the named arm.
 Use absolute oracle output paths when running a guard in another working dir.
 Inputs are never written; existing output files/symlinks are always refused.
 """
@@ -172,6 +173,7 @@ def validate_oracle(data, arm):
 
 
 def compare_oracles(arms):
+    require("wrong-rope" not in arms or "bounded" in arms, "wrong-rope requires the bounded arm")
     for arm, data in arms.items():
         validate_oracle(data, arm)
     baseline = arms["baseline"]
@@ -192,8 +194,9 @@ def compare_oracles(arms):
             equal = data["first_new_fa_k_sha256"] == baseline["first_new_fa_k_sha256"]
             require(equal if arm == "bounded" else not equal,
                     f"{arm}: first forwarded FA K {'must match baseline' if arm == 'bounded' else 'negative control must differ from baseline'}")
-            if arm == "wrong-rope" and "bounded" in arms:
-                for key in ("row_bytes_per_side", "full_attention_layers"):
+            if arm == "wrong-rope":
+                for key in ("row_bytes_per_side", "full_attention_layers",
+                            "selected_block_starts", "physical_cap"):
                     require(data["tiered"][key] == arms["bounded"]["tiered"][key],
                             f"wrong-rope: bounded mismatch in {key}")
             checks.append(f"{arm}: byte-verified staged history, common prefill/first token, real gap, smaller capacity, "
@@ -207,11 +210,13 @@ def finite_number(value, label):
     return value
 
 
-def validate_guard(data, arm, oracle_path, oracle):
+def validate_guard(data, arm, oracle_path, oracle, oracle_sha256):
     obj(data, f"{arm} guard")
-    require(type(data.get("schema_version")) is int and data["schema_version"] == 2 and data.get("accounting") == "vram_plus_gtt"
+    require(type(data.get("schema_version")) is int and data["schema_version"] == 3 and data.get("accounting") == "vram_plus_gtt"
             and data.get("guard_kind") == "sampled_not_hard_limit", f"{arm}: not a VRAM guard receipt")
     require(data.get("status") == "completed", f"{arm}: VRAM guard did not complete successfully")
+    require(data.get("counter_source") == "sysfs", f"{arm}: guard must use real sysfs counters")
+    require(data.get("oracle_sha256") == oracle_sha256, f"{arm}: guard oracle SHA-256 mismatch")
     for key in ("exit_code", "child_exit_code"):
         require(type(data.get(key)) is int and data[key] == 0, f"{arm}: guard {key} is not zero")
     require(data.get("pci_bdf") == oracle["route"]["bdf"], f"{arm}: guard PCI device mismatch")
@@ -310,7 +315,7 @@ def main(argv=None):
                 report["guard_evidence"][arm] = "not_supplied"
             for arm, path in guards.items():
                 data = load_evidence(path, report, arm + "_guard")
-                validate_guard(data, arm, paths[arm], arms[arm])
+                validate_guard(data, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
                 report["guard_evidence"][arm] = "sampled_guard_passed_not_hard_cap_proof"
             report["pass"] = True
             result = 0

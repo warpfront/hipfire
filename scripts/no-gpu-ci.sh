@@ -29,18 +29,23 @@ echo "== Rust check =="
 cargo check --workspace --examples
 
 echo "== Rust no-GPU tests the ci.yml test shards do not run =="
-# ci.yml already runs every --lib unit test (lib-peacemaker-isa, with the
+# ci.yml already runs the default --lib unit tests (lib-peacemaker-isa, with the
 # peacemaker-isa `toolchain` feature; lib-rest), all_launcher_abi,
 # kernel_registry_coverage, flagship_pack_coverage and fn_route_plan
 # (rdna-compute-abi), hipfire-cli (serve) and
 # hipfire-tui's bin tests (int-rest).
-# Left here: the hipfire-config bin and peacemaker-author's integration tests.
+# Left here: hipfire-config bins, peacemaker-author integration, and tiered KV lab tests.
 cargo test -p hipfire-config --bins
 # PM typed core and its runtime driver, including the trybuild compile-fail
 # race tests: their pinned rustc diagnostics catch API changes that alter them.
 cargo test -p peacemaker-author --test '*'
 
+# The default --lib shards do not enable the tiered KV lab paths.
+cargo test --locked -p hipfire-runtime --features lab --lib -- tiered_kv::
+cargo test --locked -p hipfire-arch-qwen35 --features lab --lib -- tiered:: bounded_lab_
+
 echo "== Python CPU tests =="
+python3 -m unittest discover -s scripts/tiered_kv -p 'test_*.py'
 # Explicit paths only: scripts/*_test.py includes torch+CUDA scripts.
 PYTEST_PATHS=(
     tests scripts/test_astrea.py autoresearch/ar/tests

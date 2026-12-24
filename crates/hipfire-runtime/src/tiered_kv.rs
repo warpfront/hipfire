@@ -13,7 +13,7 @@
 //! transfers here are synchronous; async staging needs a separate lifetime
 //! and failure contract before it can replace this reference implementation.
 
-use hip_bridge::{DeviceBuffer, HipError, HipResult, HipRuntime, PinnedHostBuffer};
+use hip_bridge::{DeviceBuffer, HipError, HipResult, HipRuntime, MemoryType, PinnedHostBuffer};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -378,6 +378,16 @@ impl PinnedKvArchive {
             || source_sides.iter().any(|s| s.size() < source_end)
         {
             return Err(invalid("tiered KV: source side count or extent mismatch"));
+        }
+        let device = hip.current_device()?;
+        for source in source_sides {
+            let attrs = hip.pointer_get_attributes(source)?;
+            if attrs.device != device
+                || MemoryType::from_raw(attrs.mem_type) != Some(MemoryType::Device)
+                || attrs.is_managed != 0
+            {
+                return Err(invalid("tiered KV: expected local device memory"));
+            }
         }
         let revision = self
             .revision

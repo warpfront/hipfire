@@ -103,6 +103,9 @@ def fixture(arm, prompt=4099, chunk=127):
             "ledger": ledger, "prefill_trace": prefill, "trace": trace,
             "prefill_logits_sha256": prefill[-1]["logits_sha256"],
             "prefill_state": copy.deepcopy(prefill[-1]["state"]),
+            "first_fa_tail": ({"absolute_start": prompt - prompt % 128, "rows": prompt % 128,
+                               "first_fa_k_sha256": sha((prompt, "K")),
+                               "first_fa_v_sha256": sha((prompt, "V"))} if prompt % 128 else None),
             "selected_block_starts": policy(prompt // 128),
             "archive_committed_rows": prompt // 128 * 128,
             "archive_host_bytes": prompt // 128 * 128 * row * sides,
@@ -111,7 +114,9 @@ def fixture(arm, prompt=4099, chunk=127):
 
 
 def guard(arm, path):
-    return {"schema_version": 2, "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit", "status": "completed",
+    return {"schema_version": 3, "counter_source": "sysfs",
+            "oracle_sha256": hashlib.sha256(json.dumps(fixture(arm)).encode()).hexdigest(),
+            "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit", "status": "completed",
             "exit_code": 0, "child_exit_code": 0, "pci_bdf": "0000:03:00.0",
             "command": ["oracle", "--mode", arm, "--out", str(path)],
             "limit_bytes": 1000, "safety_margin_bytes": 100, "guard_limit_bytes": 900,
@@ -170,19 +175,37 @@ class ComparisonTests(unittest.TestCase):
         self.data["identity"]["prefill_trace"][0]["carry_sha256"] = sha("not empty")
         self.invalid("empty carry")
 
+    def test_all_partial_first_fa_rows_match_including_last_chunk(self):
+        for chunk in (257, 343):
+            self.data = {arm: fixture(arm, prompt=6175, chunk=chunk) for arm in COMPARE.ARMS}
+            statuses = COMPARE.compare_oracles(self.data)
+            self.assertEqual(statuses["bounded"]["first_fa_tail_rows_checked"], 31)
+            for key in ("first_fa_k_sha256", "first_fa_v_sha256", "absolute_start", "rows"):
+                tail = self.data["bounded"]["first_fa_tail"]
+                old = tail[key]
+                tail[key] = sha("wrong") if isinstance(old, str) else old - 1
+                self.invalid(key)
+                tail[key] = old
+
+    def test_aligned_prompt_has_no_tail(self):
+        self.data = {arm: fixture(arm, prompt=4096) for arm in COMPARE.ARMS}
+        self.assertEqual(COMPARE.compare_oracles(self.data)["bounded"]["first_fa_tail_rows_checked"], 0)
+        self.data["bounded"]["first_fa_tail"] = {}
+        self.invalid("unexpected first_fa_tail")
+
     def test_no_real_bounded_gap_or_physical_reduction_is_rejected(self):
         self.data = {arm: fixture(arm, prompt=1025, chunk=256) for arm in COMPARE.ARMS}
         self.invalid("physical cap")
 
     def test_missing_required_fields(self):
         for key in ("schema", "route", "ledger", "oracle_binary_sha256", "prefill_trace",
-                    "final_state", "initial_physical_cap", "trace"):
+                    "final_state", "initial_physical_cap", "trace", "first_fa_tail"):
             value = self.data["identity"].pop(key)
             self.invalid(key if key not in ("schema", "route") else None)
             self.data["identity"][key] = value
 
     def test_old_schema_refused(self):
-        self.data["baseline"]["schema"] = "hipfire.tiered_kv_model.v2"
+        self.data["baseline"]["schema"] = "hipfire.tiered_prefill.v2"
         self.invalid("schema")
 
     def test_booleans_are_not_integers(self):

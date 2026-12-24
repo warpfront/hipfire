@@ -8131,12 +8131,9 @@ pub(crate) fn forward_batch_chunk_impl(
     );
     // A tiered chunk writes packed KV rows, but DeltaNet advances once per
     // absolute input row. Never restart its stream at a moved window slot.
-    #[cfg(feature = "lab")]
     let gdn_start = start_pos
         .checked_add(kv_cache.compact_offset)
-        .ok_or_else(|| HipError::new(0, "tiered GDN position overflow"))?;
-    #[cfg(not(feature = "lab"))]
-    let gdn_start = start_pos;
+        .ok_or_else(|| HipError::new(0, "GDN position overflow"))?;
     with_gdn_forward(gpu, dn_state, plain, gdn_start, |gpu, dn_state, route| {
         forward_batch_chunk_body(
             gpu,

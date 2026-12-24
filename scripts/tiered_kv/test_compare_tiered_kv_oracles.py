@@ -87,7 +87,9 @@ class ComparisonTests(unittest.TestCase):
         return result, json.loads(self.out.read_text())
 
     def guard(self, arm):
-        return {"schema_version": 2, "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit", "status": "completed",
+        return {"schema_version": 3, "counter_source": "sysfs",
+                "oracle_sha256": hashlib.sha256(json.dumps(self.data[arm]).encode()).hexdigest(),
+                "accounting": "vram_plus_gtt", "guard_kind": "sampled_not_hard_limit", "status": "completed",
                 "exit_code": 0, "child_exit_code": 0, "pci_bdf": "0000:03:00.0",
                 "command": ["oracle", "--mode", arm, "--out", str(self.paths[arm])],
                 "limit_bytes": 1000, "safety_margin_bytes": 100, "guard_limit_bytes": 900,
@@ -309,6 +311,24 @@ class ComparisonTests(unittest.TestCase):
             guard = self.guard("baseline")
             guard[key] = value
             self.assert_failure(guards={"baseline": guard})
+
+    def test_wrong_rope_needs_the_same_valid_window(self):
+        self.assert_failure("requires the bounded arm", arms=("baseline", "identity", "wrong-rope"))
+        arm = self.data["wrong-rope"]
+        arm["tiered"].update(selected_block_starts=[0, 768, 896], selected_rows=384,
+                             physical_cap=640, fixed_kv_bytes=640 * 34 * 4,
+                             staged_history_verified_bytes=384 * 34 * 4)
+        arm["final_state"]["visible_rows"] = 639
+        self.assert_failure("bounded mismatch in selected_block_starts")
+
+    def test_guard_cannot_be_reused_at_the_same_path(self):
+        guard = self.guard("baseline")
+        self.data["baseline"]["scope"] += " (rerun)"
+        self.assert_failure("oracle SHA-256 mismatch", guards={"baseline": guard})
+
+    def test_guard_must_use_real_counters_and_new_schema(self):
+        for change in ({"counter_source": "test"}, {"schema_version": 2}):
+            self.assert_failure(guards={"baseline": {**self.guard("baseline"), **change}})
 
     def test_guard_command_must_bind_arm_and_input(self):
         guard = self.guard("baseline")

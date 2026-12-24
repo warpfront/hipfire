@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BLOCK: usize = 128;
-const SCHEMA: &str = "hipfire.tiered_prefill.v2";
+const SCHEMA: &str = "hipfire.tiered_prefill.v3";
 
 fn number(args: &BTreeMap<String, String>, key: &str, default: usize) -> Result<usize> {
     Ok(args
@@ -132,6 +132,9 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
         .checked_mul(BLOCK)
         .and_then(|n| n.checked_add(reserve))
         .ok_or("physical cap overflow")?;
+    if mode == "bounded" && physical >= ids.len() {
+        return Err("bounded oracle requires a physical cap smaller than the prompt".into());
+    }
     let max_seq = ids
         .len()
         .checked_add(decode)
@@ -237,6 +240,7 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
         let (mut absolute, mut visible) = stream.frontier()?;
         let mut scores = Vec::new();
         let mut prefill_trace = Vec::new();
+        let mut saw_packed_forward = false;
         while absolute < ids.len() {
             let n = chunk.min(ids.len() - absolute);
             let receipt = stream.advance(n, |step| -> Result<_> {
@@ -311,6 +315,7 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
             })?;
             (absolute, visible) = stream.frontier()?;
             let step = receipt.step;
+            saw_packed_forward |= step.packed_start < step.absolute_start;
             let forward_state = receipt.output;
             let appended: Vec<_> = receipt
                 .blocks
@@ -344,6 +349,32 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
                 eprintln!("{mode}: prefilled {absolute}/{} prompt tokens", ids.len());
             }
         }
+        if mode == "bounded" && !saw_packed_forward {
+            return Err("bounded oracle did not execute a packed prefill forward".into());
+        }
+        // Complete blocks were hashed before archiving. The final partial
+        // block instead lives at the end of the verified, restored window.
+        let tail_rows = absolute % BLOCK;
+        let first_fa_tail = if tail_rows == 0 {
+            None
+        } else {
+            let start = visible
+                .checked_sub(tail_rows)
+                .ok_or("missing partial KV block")?;
+            let tail_hash = |tensor: &GpuTensor| -> Result<String> {
+                Ok(hash(&raw_buffer(
+                    &gpu,
+                    &tensor.buf,
+                    tail_rows * row,
+                    start * row,
+                )?))
+            };
+            Some(json!({
+                "absolute_start":absolute - tail_rows, "rows":tail_rows,
+                "first_fa_k_sha256":tail_hash(&b.kv_cache.k_gpu[fa[0]])?,
+                "first_fa_v_sha256":tail_hash(&b.kv_cache.v_gpu[fa[0]])?
+            }))
+        };
         let prefill_state = state_hash(&gpu, b, visible)?;
         let prefill_logits_sha = float_hash(&scores);
         let after_prefill = ledger(&gpu)?;
@@ -413,6 +444,7 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
             "fixed_kv_bytes":layout.device_capacity_bytes(),
             "transient_kv_slabs":"at most two bounded slabs during window installation",
             "route":route,"prefill_logits_sha256":prefill_logits_sha,"prefill_state":prefill_state,
+            "first_fa_tail":first_fa_tail,
             "selected_block_starts":selected,"archive_committed_rows":archive.committed_tokens(),
             "archive_host_bytes":archive.host_bytes(),"requested_decode_tokens":decode,
             "generated_tokens":generated.len(),"finish_reason":finish,
