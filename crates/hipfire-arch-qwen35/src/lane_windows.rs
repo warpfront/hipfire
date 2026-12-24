@@ -13,7 +13,7 @@ use crate::mtp_spec::{MtpDraftOutput, MtpSpecResult, MtpSpecState};
 use crate::mtp_speculator::{release_qwen35_mtp_head, Qwen35MtpDrafter};
 use crate::speculative::DflashCbDraft;
 use hipfire_runtime::lane_store::{LaneDrafter, WindowCapture};
-use hipfire_runtime::spec::{GreedyAccept, SpecTarget, Speculator};
+use hipfire_runtime::spec::{GreedyAccept, SpecRequestConfig, SpecTarget, Speculator};
 use rdna_compute::Gpu;
 use std::sync::Arc;
 
@@ -22,6 +22,9 @@ pub(crate) struct DflashWindowDrafter {
     pub(crate) draft: Option<DflashCbDraft>,
     pub(crate) history: Vec<u32>,
     block_size: usize,
+    /// The parked state still holds the singleton scratch the first lane
+    /// draft sheds: a refused park restores it whole.
+    shed_pending: bool,
 }
 
 impl DflashWindowDrafter {
@@ -31,11 +34,17 @@ impl DflashWindowDrafter {
             draft: None,
             history: Vec::new(),
             block_size,
+            shed_pending: false,
         }
     }
 }
 
 impl LaneDrafter for DflashWindowDrafter {
+    /// The singleton's greedy test (`DflashSpeculator::window_lane_is_greedy`).
+    fn takes(&self, config: &SpecRequestConfig) -> bool {
+        config.temp <= 1e-6 && config.cactus_delta == 0.0
+    }
+
     fn park(
         &mut self,
         gpu: &mut Gpu,
@@ -75,12 +84,6 @@ impl LaneDrafter for DflashWindowDrafter {
             return Err(why.into());
         }
         let mut state = DflashVmmLaneState::from_snapshot(snapshot);
-        if let Err(error) = state.df.shed_vmm_lane_scratch(gpu) {
-            let snapshot = snapshot_from_dflash_state(state);
-            spec.restore_vmm_lane(gpu, snapshot)
-                .map_err(|restore| format!("{error}; restoring singleton: {restore}"))?;
-            return Err(error);
-        }
         state.last_window = None;
         state.last_emit.clear();
         state.last_history_len = 0;
@@ -91,6 +94,7 @@ impl LaneDrafter for DflashWindowDrafter {
         self.history.extend_from_slice(emitted);
         self.draft = None;
         self.state = Some(state);
+        self.shed_pending = true;
         Ok(())
     }
 
@@ -159,6 +163,9 @@ impl LaneDrafter for DflashWindowDrafter {
             .dflash_window_scratch
             .as_mut()
             .expect("scratch was initialized above");
+        if std::mem::take(&mut self.shed_pending) {
+            state.df.shed_vmm_lane_scratch(gpu)?;
+        }
         cb.reserve_draft(gpu, &state.df.draft_config)
             .map_err(|e| format!("DFlash window draft scratch: {e}"))?;
         let lent = cb
@@ -274,6 +281,12 @@ impl MtpWindowDrafter {
 }
 
 impl LaneDrafter for MtpWindowDrafter {
+    /// A request that may arm the n-gram modifier (`configure_request`)
+    /// stays resident: the lane drafter has no n-gram pool.
+    fn takes(&self, config: &SpecRequestConfig) -> bool {
+        !config.allow_ngram_modifier
+    }
+
     fn park(
         &mut self,
         gpu: &mut Gpu,

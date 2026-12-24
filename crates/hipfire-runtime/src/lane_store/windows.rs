@@ -31,6 +31,11 @@ pub trait LaneDrafter: Send {
         emitted: &[u32],
         position: usize,
     ) -> Result<()>;
+    /// Whether [`Self::park`] takes a request of `config`; checked before the
+    /// request leaves its resident state.
+    fn takes(&self, _config: &crate::spec::SpecRequestConfig) -> bool {
+        true
+    }
     fn unpark(&mut self, gpu: &mut Gpu, to: &mut dyn Speculator) -> Result<()>;
     fn cached_seed(&self) -> bool {
         false
@@ -930,7 +935,7 @@ mod tests {
         assert_eq!(store.lanes[0].seed, 60);
     }
 
-    fn window_store(tags: &[Option<u64>]) -> LaneStore {
+    fn window_store(tags: &[Option<u64>], exact: bool) -> LaneStore {
         LaneStore {
             lanes: tags
                 .iter()
@@ -957,14 +962,14 @@ mod tests {
                 drafters: Vec::new(),
                 last_windows: vec![None; tags.len()],
                 output: None,
-                exact: true,
+                exact,
             }),
         }
     }
 
     #[test]
     fn exact_window_pool_acknowledges_store_rows_as_exact() {
-        let store = window_store(&[Some(11)]);
+        let store = window_store(&[Some(11)], true);
         for rows in [1, 2, 64] {
             let ack = store.rows_exact(rows);
             assert!(ack.exact && ack.exact_greedy, "{rows} rows");
@@ -972,20 +977,32 @@ mod tests {
     }
 
     #[test]
-    fn free_lane_releases_a_window_tag_without_dropping_its_pool() {
-        use crate::lane_store::{LaneEpoch, LaneStateFamily, LaneStore};
-        use crate::mesh_family::{DecodeOut, LanePick, LaneRows, LaneTransferError, MeshLanes};
+    fn shared_window_pool_keeps_multi_row_verify_inexact() {
+        let store = window_store(&[Some(11)], false);
+        assert!(store.rows_exact(1).exact);
+        for rows in [2, 64] {
+            assert!(!store.rows_exact(rows).exact, "{rows} rows");
+        }
+    }
+
+    mod family {
+        use crate::lane_store::{LaneAlloc, LaneEpoch, LaneStateFamily, LaneStore};
+        use crate::mesh_family::{DecodeOut, LanePick, LaneRows, LaneTransferError};
         use crate::multi_gpu::{executor::Result, Gpus};
         use crate::spec::SpecTarget;
+        use hipfire_config::LaneRowExact;
         use rdna_compute::Gpu;
 
-        struct StoreFamily {
-            store: Option<LaneStore>,
+        /// A staged store over a resident state at `resident`; no hook that
+        /// needs a GPU runs.
+        pub(super) struct StoreFamily {
+            pub(super) store: Option<LaneStore>,
+            pub(super) resident: usize,
         }
 
         impl LaneEpoch for StoreFamily {
             fn resident_position(&self) -> usize {
-                0
+                self.resident
             }
 
             fn device_head_vocab(&self) -> Option<usize> {
@@ -999,7 +1016,7 @@ mod tests {
                 _lanes: &[usize],
                 _rows: &[(u64, u32, LanePick)],
             ) -> Result<Vec<DecodeOut>> {
-                unreachable!("freeing a lane does not run an epoch")
+                unreachable!("no epoch runs")
             }
         }
 
@@ -1009,7 +1026,7 @@ mod tests {
                 _gpu: &mut Gpu,
                 _n: usize,
             ) -> Result<crate::mesh_family::LaneSlots> {
-                unreachable!("freeing a lane does not allocate slots")
+                unreachable!("no slots are allocated")
             }
 
             fn alloc_lane_state(
@@ -1019,11 +1036,11 @@ mod tests {
                 _slots: &crate::mesh_family::LaneSlots,
                 _exact: LaneRowExact,
             ) -> Result<LaneAlloc> {
-                unreachable!("freeing a lane does not allocate state")
+                unreachable!("no state is allocated")
             }
 
             fn free_lane_state(&mut self, _gpu: &mut Gpu) {
-                unreachable!("freeing one lane does not free family state")
+                unreachable!("no family state is freed")
             }
 
             fn lane_store(&self) -> Option<&LaneStore> {
@@ -1042,11 +1059,11 @@ mod tests {
                 _prompt: &[u32],
                 _ran: &[u32],
             ) -> std::result::Result<(), LaneTransferError> {
-                unreachable!("freeing a lane does not transfer state")
+                unreachable!("no state is transferred")
             }
 
             fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
-                unreachable!("freeing a lane does not swap targets")
+                unreachable!("no target is swapped")
             }
 
             fn verify_lanes(
@@ -1056,16 +1073,43 @@ mod tests {
                 _rows: &LaneRows<'_>,
                 _picks: &mut Vec<u32>,
             ) -> Result<()> {
-                unreachable!("freeing a lane does not verify rows")
+                unreachable!("no rows are verified")
             }
         }
+    }
 
-        let mut family = StoreFamily {
-            store: Some(window_store(&[Some(11)])),
+    #[test]
+    fn free_lane_releases_a_window_tag_without_dropping_its_pool() {
+        use crate::mesh_family::MeshLanes;
+        let mut family = family::StoreFamily {
+            store: Some(window_store(&[Some(11)], true)),
+            resident: 0,
         };
         assert!(family.windows());
         family.free_lane(11);
         assert_eq!(family.free_lanes(), 1);
         assert!(family.windows(), "the shared window pool remains staged");
+    }
+
+    /// Gemma 4 EAGLE, MiniMax and n-gram windows keep the default
+    /// `window_park_position`: the resident state's own position.
+    #[test]
+    fn shared_window_park_refuses_a_resident_at_another_position() {
+        use crate::lane_store::park_index;
+        use crate::mesh_family::LaneTransferError::Refused;
+        let family = family::StoreFamily {
+            store: Some(window_store(&[Some(11), None], true)),
+            resident: 7,
+        };
+        for (position, window) in [(8, true), (6, true), (8, false)] {
+            let parked = park_index(&family, 22, position, window);
+            assert!(
+                matches!(parked, Err(Refused(_))),
+                "position {position}, window {window}"
+            );
+        }
+        for window in [true, false] {
+            assert!(matches!(park_index(&family, 22, 7, window), Ok(1)));
+        }
     }
 }

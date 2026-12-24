@@ -365,7 +365,8 @@ fn qwen35_auto_text(
 /// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
 /// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
-/// Qwen3.5 text AR, DFlash and MTP join on gfx1151 only, where their gates ran (HIPF-1597).
+/// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
+/// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
 #[allow(clippy::too_many_arguments)]
 fn auto_runs_engine(
     gemma4: bool,

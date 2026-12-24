@@ -1000,8 +1000,29 @@ fn run_mixed_epoch<F: MeshFamily + ?Sized>(
     })
 }
 
-fn park_position_mismatch(position: usize, resident_position: Option<usize>) -> Option<usize> {
-    resident_position.filter(|&at| at != position)
+/// The free lane `tag` parks into, once the resident state sits after its
+/// `position` committed rows. A drafter that alone tracks the resident's
+/// rows checks them in its `park` ([`LaneStateFamily::window_park_position`]).
+fn park_index<F: LaneStateFamily + ?Sized>(
+    family: &F,
+    tag: u64,
+    position: usize,
+    window: bool,
+) -> std::result::Result<usize, LaneTransferError> {
+    let resident_position = if window {
+        family.window_park_position()
+    } else {
+        Some(family.resident_position())
+    };
+    if let Some(at) = resident_position.filter(|&at| at != position) {
+        return Err(LaneTransferError::Refused(format!(
+            "park: the resident state sits at {at}, not after its {position} tokens"
+        )));
+    }
+    family
+        .lane_store()
+        .ok_or("no engine lanes staged")?
+        .park_lane_index(tag)
 }
 
 /// Move the resident state after `prompt` and `ran` into a free lane as `tag`,
@@ -1018,23 +1039,9 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
     let position = prompt.len().checked_add(ran.len()).ok_or_else(|| {
         LaneTransferError::Refused("park: token count overflows lane position".into())
     })?;
-    // A drafter that alone tracks the resident's committed rows checks them
-    // in its `park` ([`LaneStateFamily::window_park_position`]).
-    let resident_position = match &window {
-        Some(_) => family.window_park_position(),
-        None => Some(family.resident_position()),
-    };
-    if let Some(resident_position) = park_position_mismatch(position, resident_position) {
-        return Err(LaneTransferError::Refused(format!(
-            "park: the resident state sits at {resident_position}, not after its {position} tokens"
-        )));
-    }
     // The transfer resets the resident state, its turn start included.
     let mark = family.turn_start();
-    let lane = family
-        .lane_store()
-        .ok_or("no engine lanes staged")?
-        .park_lane_index(tag)?;
+    let lane = park_index(family, tag, position, window.is_some())?;
     if let Some((spec, emitted)) = window {
         let pool = family
             .lane_store_mut()
@@ -1318,6 +1325,14 @@ impl<F: LaneStateFamily> MeshLanes for F {
     fn windows(&self) -> bool {
         self.lane_store()
             .is_some_and(|store| store.windows.is_some())
+    }
+
+    /// All forks of one drafter decline the same requests.
+    fn windows_take(&self, config: &crate::spec::SpecRequestConfig) -> bool {
+        self.lane_store()
+            .and_then(|store| store.windows.as_ref())
+            .and_then(|pool| pool.drafters.first())
+            .is_some_and(|fork| fork.takes(config))
     }
 
     /// The request's window state moves with it; its seed (the last emitted
@@ -1636,13 +1651,6 @@ mod tests {
             let ack = lane_rows_exact(true, true, true, true, Off, rows);
             assert!(ack.exact && ack.exact_greedy, "{rows} rows");
         }
-    }
-
-    #[test]
-    fn window_park_checks_known_position_and_delegates_unknown_position() {
-        assert_eq!(super::park_position_mismatch(8, Some(7)), Some(7));
-        assert_eq!(super::park_position_mismatch(8, Some(8)), None);
-        assert_eq!(super::park_position_mismatch(8, None), None);
     }
 
     /// A refused park always hands the window state back; only a failed

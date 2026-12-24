@@ -519,15 +519,25 @@ impl Qwen35EngineState {
 
 impl Qwen35Bundle {
     /// Stage `n` concurrent Qwen3.5 lanes on the runtime lane store.
-    /// Attached DFlash/MTP drafters use own-state speculative windows.
+    /// Attached DFlash/MTP drafters use own-state speculative windows; a
+    /// DFlash drafter's lookup is disarmed once the lanes are staged
+    /// ([`crate::dflash_spec::DflashSpeculator::disarm_lookup`]).
     pub fn stage_engine_lanes(
         &mut self,
         gpu: &mut Gpu,
         n: usize,
         sampled: bool,
-        drafter: Option<&mut dyn Speculator>,
+        mut drafter: Option<&mut dyn Speculator>,
     ) -> Result<()> {
-        hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, drafter)
+        let forked = drafter.as_mut().map(|d| &mut **d as &mut dyn Speculator);
+        hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, forked)?;
+        if let Some(dflash) = drafter
+            .and_then(|d| d.drafter_any_mut())
+            .and_then(|d| d.downcast_mut::<crate::dflash_spec::DflashSpeculator>())
+        {
+            dflash.disarm_lookup("Qwen3.5 engine window lanes never run lookup");
+        }
+        Ok(())
     }
 
     pub fn engine_lanes_sampled(&self) -> Option<bool> {

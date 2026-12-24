@@ -61,13 +61,19 @@ impl MtpCbScratch {
     pub fn new(gpu: &mut Gpu, config: &Qwen35Config, max_rows: usize) -> HipResult<Self> {
         let max_rows = max_rows.clamp(2, MTP_CB_MAX_ROWS);
         let trunk = MultiChunkScratch::new(gpu, config, max_rows)?;
-        let alloc = |gpu: &mut Gpu, n: usize| gpu.zeros(&[n], DType::F32);
-        let hidden = alloc(gpu, max_rows * config.dim)?;
-        let rot = alloc(gpu, max_rows * config.dim)?;
-        let logits = alloc(gpu, max_rows * config.vocab_size)?;
-        let sampled_probs = alloc(gpu, max_rows * config.vocab_size)?;
-        let sampled_tau = alloc(gpu, max_rows)?;
-        let sampled_z = alloc(gpu, max_rows)?;
+        let (dim, vocab) = (max_rows * config.dim, max_rows * config.vocab_size);
+        let tensors = crate::speculative::alloc_f32_all(
+            gpu,
+            [dim, dim, vocab, vocab, max_rows, max_rows],
+            Gpu::zeros,
+        );
+        let [hidden, rot, logits, sampled_probs, sampled_tau, sampled_z] = match tensors {
+            Ok(tensors) => tensors,
+            Err(e) => {
+                let _ = trunk.free_gpu(gpu);
+                return Err(e);
+            }
+        };
         Ok(Self {
             max_rows,
             trunk,

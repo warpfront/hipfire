@@ -3390,6 +3390,30 @@ pub struct VerifyScratch {
     pub lookup_tail: std::sync::Mutex<Vec<u32>>,
 }
 
+/// One F32 tensor of each size in `sizes` from `alloc`; a failed allocation
+/// frees the tensors allocated before it.
+pub(crate) fn alloc_f32_all<const N: usize>(
+    gpu: &mut Gpu,
+    sizes: [usize; N],
+    alloc: fn(&mut Gpu, &[usize], rdna_compute::DType) -> HipResult<GpuTensor>,
+) -> HipResult<[GpuTensor; N]> {
+    let mut tensors = Vec::with_capacity(N);
+    for n in sizes {
+        match alloc(gpu, &[n], rdna_compute::DType::F32) {
+            Ok(t) => tensors.push(t),
+            Err(e) => {
+                for t in tensors {
+                    let _ = gpu.free_tensor(t);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(tensors
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one tensor per size")))
+}
+
 impl VerifyScratch {
     pub fn new(
         gpu: &mut Gpu,
@@ -3398,15 +3422,20 @@ impl VerifyScratch {
         vocab: usize,
         hidden_k: usize,
     ) -> HipResult<Self> {
+        let [final_hidden, logits, rot, argmax] = alloc_f32_all(
+            gpu,
+            [max_n * dim, max_n * vocab, max_n * hidden_k, max_n],
+            Gpu::alloc_tensor,
+        )?;
         Ok(Self {
             max_n,
             dim,
             vocab,
             hidden_k,
-            final_hidden: gpu.alloc_tensor(&[max_n * dim], rdna_compute::DType::F32)?,
-            logits: gpu.alloc_tensor(&[max_n * vocab], rdna_compute::DType::F32)?,
-            rot: gpu.alloc_tensor(&[max_n * hidden_k], rdna_compute::DType::F32)?,
-            argmax: gpu.alloc_tensor(&[max_n], rdna_compute::DType::F32)?,
+            final_hidden,
+            logits,
+            rot,
+            argmax,
             prefill_batch: None,
             device_accept: std::sync::Mutex::new(None),
             lookup_tail: std::sync::Mutex::new(Vec::with_capacity(DFLASH_LOOKUP_MAX_CANDIDATES)),
@@ -3427,7 +3456,13 @@ impl VerifyScratch {
         config: &qwen35::Qwen35Config,
     ) -> HipResult<Self> {
         let mut s = Self::new(gpu, max_n, dim, vocab, hidden_k)?;
-        s.prefill_batch = Some(qwen35::PrefillBatchScratch::new(gpu, config, max_n)?);
+        match qwen35::PrefillBatchScratch::new(gpu, config, max_n) {
+            Ok(pbs) => s.prefill_batch = Some(pbs),
+            Err(e) => {
+                s.free_gpu(gpu);
+                return Err(e);
+            }
+        }
         Ok(s)
     }
 

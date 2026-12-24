@@ -2772,7 +2772,6 @@ impl DflashSpeculator {
     /// armed singleton would make a request's text depend on server load
     /// (the same reason the lanes refuse the adaptive block). No-op when the
     /// lookup was never armed.
-
     pub fn disarm_lookup(&mut self, why: &str) {
         if self.lookup.take().is_some() {
             eprintln!("{}", lookup::load_line(&Err(why.to_string()), 0));
@@ -3056,14 +3055,16 @@ impl Speculator for DflashSpeculator {
         Ok(true)
     }
 
+    /// A vacant speculator (its state moved into a window lane) rebuilds it
+    /// on the next `prefill` (`ensure_live`), before any step: the request
+    /// plan treats it as live.
     fn supports_ar_step(&self) -> bool {
-        self.df.is_some()
+        self.df.is_some() || self.vacant.is_some()
     }
 
-    /// The driver owns speculate-vs-AR while the singleton lane state is
-    /// present (a vacant speculator has no AR step).
+    /// The driver owns speculate-vs-AR, as [`Self::supports_ar_step`].
     fn floor_control(&mut self) -> hipfire_runtime::spec::FloorControl<'_> {
-        if self.df.is_some() {
+        if self.supports_ar_step() {
             hipfire_runtime::spec::FloorControl::Driver(&mut self.floor)
         } else {
             hipfire_runtime::spec::FloorControl::Unsupported
@@ -3704,7 +3705,6 @@ impl Speculator for DflashSpeculator {
                 assets.block_size
             )));
         }
-        self.disarm_lookup("Qwen3.5 engine window lanes never run lookup");
         Some(Ok(Box::new(DflashWindowDrafter::new(assets.block_size))))
     }
 
