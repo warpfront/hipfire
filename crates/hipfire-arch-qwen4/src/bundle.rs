@@ -7242,6 +7242,16 @@ impl Qwen4Bundle {
     /// leases/page-cache resources, free mutable GPU state, free finalized
     /// resident weights, then drain the attached transaction/census.
     pub fn free_gpu(mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        // Attach may fail before execution is installed. The unfinished
+        // conversions can still reference weights and transaction owners.
+        if let Some(reason) = gpu.quarantined() {
+            gpu.quarantine_retained_replay_owners(reason.clone());
+            std::mem::forget(self);
+            return Err(BundleError::Hip(hip_bridge::HipError::new(
+                999,
+                &format!("Qwen4 teardown refused: {reason}; process restart required"),
+            )));
+        }
         if self.pp.is_some() {
             std::mem::forget(self);
             return Err(pp_owner_required());

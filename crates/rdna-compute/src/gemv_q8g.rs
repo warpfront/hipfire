@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Q8G256 decode-copy GEMVs (exact gfx1201): the Qwen4-35B-A3B hyper-connection mixers, shared
+//! Q8G256 decode-copy GEMVs: the Qwen4-35B-A3B hyper-connection mixers, shared
 //! expert and router at decode and in the few-row verify.
 //!
 //! [`DType::Q8G256`] holds the values the Q8_0 decode copy holds (per 32 elements an f16 scale
@@ -51,6 +51,112 @@ pub fn q8g256_bytes(m: usize, k: usize) -> Option<usize> {
         return None;
     }
     m.checked_mul(k / 256)?.checked_mul(Q8G_RECORD_BYTES)
+}
+
+// Until the whole group succeeds, the caller owns no views. Roll back all of
+// them on any launch failure, including the failed and not-yet-used views.
+fn init_packed<C, T>(
+    ctx: &mut C,
+    views: Vec<T>,
+    mut launch: impl FnMut(&mut C, usize, &T) -> HipResult<()>,
+    drain: impl FnOnce(&mut C) -> HipResult<()>,
+    mut free: impl FnMut(&mut C, T),
+) -> HipResult<Vec<T>> {
+    let result = views
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, v)| launch(ctx, i, v));
+    // Even a later allocation failure may retire this owner. Never publish
+    // or release it until every previously queued conversion has finished.
+    drain(ctx)?;
+    if let Err(error) = result {
+        for view in views {
+            free(ctx, view);
+        }
+        return Err(error);
+    }
+    Ok(views)
+}
+
+/// Checked weight-slab charge, including page spacing and device granules.
+pub fn q8g_packed_charge(sizes: &[usize]) -> Option<usize> {
+    let total = sizes.iter().try_fold(0usize, |acc, &size| {
+        let pages = size.div_ceil(hip_bridge::SLAB_ALIGN);
+        acc.checked_add(pages.checked_mul(hip_bridge::SLAB_ALIGN)?)
+    })?;
+    total.checked_add(hip_bridge::ALLOC_GRANULE - 1)?;
+    Some(hip_bridge::device_alloc_charge(total))
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    #[test]
+    fn q8g_rollback_frees_every_view_once_on_each_failure() {
+        let mut released = Vec::new();
+        for fail in 0..=72 {
+            let result = init_packed(
+                &mut released,
+                (0..72).collect::<Vec<_>>(),
+                |_, i, _| {
+                    if i == fail {
+                        Err(invalid("injected launch failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| Ok(()),
+                |freed, v| freed.push(v),
+            );
+            if fail < 72 {
+                assert!(result.is_err());
+                assert_eq!(released, (0..72).collect::<Vec<_>>());
+            } else {
+                assert_eq!(result.unwrap().len(), 72);
+                assert!(released.is_empty());
+            }
+            released.clear();
+        }
+    }
+
+    #[test]
+    fn q8g_drain_failure_never_releases_in_flight_views() {
+        let mut freed = Vec::new();
+        let result = init_packed(
+            &mut freed,
+            vec![0, 1, 2],
+            |_, i, _| {
+                if i == 1 {
+                    Err(invalid("launch"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Err(invalid("stream drain")),
+            |freed, view| freed.push(view),
+        );
+        assert!(result.is_err());
+        assert!(freed.is_empty());
+    }
+
+    #[test]
+    fn q8g_packed_charge_matches_bridge_and_checks_alignment_overflow() {
+        let layer = [
+            2228224, 2228224, 2228224, 2228224, 1114112, 1114112, 1114112, 557056, 2176,
+        ];
+        for count in 1..=8 {
+            let sizes = layer.repeat(count);
+            assert_eq!(
+                q8g_packed_charge(&sizes),
+                Some(hip_bridge::device_alloc_charge(
+                    hip_bridge::packed_layout(&sizes).total
+                ))
+            );
+        }
+        assert_eq!(q8g_packed_charge(&[usize::MAX]), None);
+        assert_eq!(q8g_packed_charge(&[usize::MAX / 2, usize::MAX / 2]), None);
+    }
 }
 
 /// Records per row of the plain rows GEMV kernels (`K = 256 G`): the HC up (`K = 256`), the shared
@@ -169,9 +275,87 @@ impl Gpu {
             kernels::QWEN4_GEMV_Q8G_SRC,
             "quantize_bf16_q8g256",
         )?;
+        let out = self.alloc_tensor(&[bytes], DType::Q8G256)?;
+        if let Err(error) = self.launch_q8g_into(weight, m, k, &out) {
+            let _ = self.free_tensor(out);
+            return Err(error);
+        }
+        Ok(out)
+    }
+
+    /// Quantize immutable decode copies directly into individually owned views.
+    /// The packed owner remains live until the last view is freed.
+    pub fn quantize_bf16_q8g256_packed(
+        &mut self,
+        weights: &[(&GpuTensor, usize, usize)],
+    ) -> HipResult<Vec<GpuTensor>> {
+        if weights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sizes: Vec<_> = weights
+            .iter()
+            .map(|&(w, m, k)| {
+                let size = q8g256_bytes(m, k).ok_or_else(|| invalid("bad Q8G256 dimensions"))?;
+                let elems = m
+                    .checked_mul(k)
+                    .ok_or_else(|| invalid("overflowing Q8G256 input"))?;
+                if w.dtype != DType::BF16 || w.numel() < elems || i32::try_from(elems / 32).is_err()
+                {
+                    return Err(invalid("Q8G256 source must be BF16 [m, k]"));
+                }
+                Ok(size)
+            })
+            .collect::<HipResult<_>>()?;
+        q8g_packed_charge(&sizes).ok_or_else(|| invalid("overflowing Q8G256 slab"))?;
+        self.bind_thread()?;
+        self.ensure_kernel(
+            Q8G_MODULE,
+            kernels::QWEN4_GEMV_Q8G_SRC,
+            "quantize_bf16_q8g256",
+        )?;
+        let outputs = self
+            .hip
+            .alloc_packed_required(&sizes)?
+            .into_iter()
+            .zip(sizes)
+            .map(|(buf, n)| GpuTensor {
+                buf,
+                shape: vec![n],
+                dtype: DType::Q8G256,
+            })
+            .collect();
+        init_packed(
+            self,
+            outputs,
+            |gpu, i, out| {
+                let (w, m, k) = weights[i];
+                gpu.launch_q8g_into(w, m, k, out)
+            },
+            |gpu| {
+                let result = match gpu.active_stream.as_ref() {
+                    Some(s) => gpu.hip.stream_synchronize(s),
+                    None => gpu.hip.stream_synchronize_default(),
+                };
+                if let Err(e) = &result {
+                    gpu.quarantine_retained_replay_owners(format!("Q8G slab drain failed: {e}"));
+                }
+                result
+            },
+            |gpu, tensor| {
+                let _ = gpu.hip.free(tensor.buf);
+            },
+        )
+    }
+
+    fn launch_q8g_into(
+        &mut self,
+        weight: &GpuTensor,
+        m: usize,
+        k: usize,
+        out: &GpuTensor,
+    ) -> HipResult<()> {
         let blocks = (m * k / 32) as i32;
         let blocks_per_row = (k / 32) as i32;
-        let out = self.alloc_tensor(&[bytes], DType::Q8G256)?;
         let w_ptr = weight.buf.as_ptr();
         let o_ptr = out.buf.as_ptr();
         let mut params: Vec<*mut c_void> = vec![
@@ -180,7 +364,7 @@ impl Gpu {
             &blocks as *const _ as *mut c_void,
             &blocks_per_row as *const _ as *mut c_void,
         ];
-        let launched = self.launch_maybe_blob(
+        self.launch_maybe_blob(
             "quantize_bf16_q8g256",
             [(blocks as u32).div_ceil(256), 1, 1],
             [256, 1, 1],
@@ -194,14 +378,7 @@ impl Gpu {
                 b.push_i32(blocks_per_row);
                 b
             },
-        );
-        match launched {
-            Ok(()) => Ok(out),
-            Err(error) => {
-                let _ = self.free_tensor(out);
-                Err(error)
-            }
-        }
+        )
     }
 
     fn q8g_check(

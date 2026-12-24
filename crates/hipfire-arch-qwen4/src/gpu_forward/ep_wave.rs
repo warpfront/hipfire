@@ -522,7 +522,7 @@ pub(crate) fn ep_wave_scratch_rows(
     reserve_resident_call_limit: Option<usize>,
 ) -> usize {
     let by_mode = match mode {
-        Qwen4ForwardScratchMode::Full => max_chunk,
+        Qwen4ForwardScratchMode::Full | Qwen4ForwardScratchMode::Q8gPhase => max_chunk,
         Qwen4ForwardScratchMode::FnSymGfx1201 => max_chunk.min(QWEN4_COMPACT_FALLBACK_ROWS),
     };
     match reserve_resident_call_limit {

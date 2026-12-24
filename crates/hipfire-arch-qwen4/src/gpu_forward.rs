@@ -502,7 +502,39 @@ fn qwen4_scoped_verify_rows(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4ForwardScratchMode {
     Full,
+    /// Single-device gfx1100 Qwen4-35B target (AR or native MTP): full-sized
+    /// scratch shared between disjoint steps, plus packed trunk decode copies.
+    Q8gPhase,
     FnSymGfx1201,
+}
+
+impl Qwen4ForwardScratchMode {
+    pub(crate) fn shares_phase_storage(self) -> bool {
+        matches!(self, Self::Q8gPhase | Self::FnSymGfx1201)
+    }
+}
+
+/// The phase arena is admitted only on eager HIP. Capture and allocation
+/// recording need their original pointer and allocation contracts.
+pub fn q8g_phase_device(gpu: &Gpu) -> bool {
+    gpu.arch_caps.is_gfx1100()
+        && rdna_compute::arch_caps::qwen4_q8g_trunk_enabled(&gpu.arch)
+        && q8g_eager(gpu)
+}
+
+fn q8g_eager(gpu: &Gpu) -> bool {
+    gpu.replay.request() == rdna_compute::replay::ReplayBackendRequest::Hip
+        && !gpu.hip.plan_active()
+        && !hip_bridge::registry::enabled()
+        && !gpu.replay.is_recording()
+        && !gpu.replay.retained_body_active()
+        && !gpu.graphs.capture_mode
+        && gpu.graphs.verify.capturing.is_none()
+        && gpu.graphs.replay.capturing.is_none()
+        && gpu
+            .active_stream
+            .as_ref()
+            .is_none_or(|s| matches!(gpu.hip.stream_is_capturing(s), Ok(false)))
 }
 
 /// Identical native trunk padding scope for sequential and paired prefill.
@@ -1991,6 +2023,8 @@ pub(crate) fn router_columns(dims: Qwen4ProgramDims) -> usize {
 /// Decode copies per layer (`Qwen4GpuForward::decode_q8`): [HC attn down, attn up, mlp down,
 /// mlp up, shared gate, up, down, router, shared-expert selector].
 pub(crate) const DECODE_Q8_PER_LAYER: usize = 9;
+/// At the 35B geometry eight complete layers fit a 98 MiB allocation.
+pub(crate) const Q8G_SLAB_LAYERS: usize = 8;
 
 /// The leading slots (HC mixers and shared expert) the `Q8_0` kind builds.
 pub(crate) const DECODE_Q8_BASE_SLOTS: usize = 7;
@@ -2002,7 +2036,7 @@ pub(crate) enum DecodeCopyKind {
     Q8Full,
     /// All [`DECODE_Q8_PER_LAYER`] sources as `Q8G256` ([`rdna_compute::gemv_q8g`]): the four HC
     /// mixers, the shared expert's gate, up and down, the router and the shared-expert selector
-    /// (exact gfx1201 and gfx1151).
+    /// (exact gfx1100, gfx1151 and gfx1201).
     Q8g,
 }
 
@@ -2028,8 +2062,9 @@ impl DecodeCopyKind {
 ///   BF16 ones on gfx1201: one byte load per lane per block; on gfx1151 the Q8G256 copies replace
 ///   the Q8_0 ones and add the router and selector), over a whole single-scope model and no
 ///   expert-parallel load (the lane routes admit BF16 HC mixers and shared experts there).
+///   On gfx1100 the loader selects the copies via the Q8gPhase mode.
 ///
-/// Every other profile or architecture (gfx1100 included) builds none. The build site still
+/// Every other profile or architecture builds none. The build site still
 /// requires every source to be BF16 with `k % 32 == 0` (`k % 256 == 0` for `Q8G256`).
 pub(crate) fn qwen4_decode_q8_copies(
     profile: &Qwen4Profile,
@@ -2038,9 +2073,9 @@ pub(crate) fn qwen4_decode_q8_copies(
 ) -> Option<DecodeCopyKind> {
     if caps.is_gfx1151() && profile.is_flash_next() {
         Some(DecodeCopyKind::Q8Full)
-    } else if (caps.is_gfx1201() || caps.is_gfx1151())
-        && profile.is_moe_35b()
+    } else if profile.is_moe_35b()
         && single_scope
+        && (caps.is_gfx1151() || caps.is_gfx1201())
         && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
     {
         Some(DecodeCopyKind::Q8g)
@@ -2076,8 +2111,8 @@ pub(crate) fn decode_q8_layer_sources(
 pub(crate) const HEAD_DECODE_Q8_SLOTS: usize = DECODE_Q8_PER_LAYER + 4;
 
 /// Whether the native MTP head of `profile` on `caps` builds [`HEAD_DECODE_Q8_SLOTS`] `Q8G256`
-/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 and gfx1151, the
-/// architectures whose trunk builds `Q8G256` copies too ([`qwen4_decode_q8_copies`]; the head step
+/// decode copies of its BF16 GEMV weights: the Qwen4-35B-A3B on exact gfx1201 and gfx1151. The
+/// head route remains narrower than the trunk ([`qwen4_decode_q8_copies`]; the head step
 /// reads them once per draft; the verify and AR trunk never bind them). The load additionally
 /// refuses them for an expert-parallel head and a batched head round (`MtpRowsScratch`), whose row
 /// stages stay bitwise the one-row step by reading the BF16 sources.
@@ -2138,6 +2173,17 @@ pub(crate) fn absent_decode_copy() -> GpuTensor {
 /// Whether `copy` is a built decode copy (not an [`absent_decode_copy`]).
 pub(crate) fn decode_copy_is_built(copy: &GpuTensor) -> bool {
     copy.buf.size() != 0
+}
+
+// The Q8G phase groups own sealed slabs, not pool entries. Release the
+// last view immediately, even when a later group failed to build.
+fn free_projection(gpu: &mut Gpu, tensor: GpuTensor) -> hip_bridge::HipResult<()> {
+    if tensor.dtype == DType::Q8G256 && tensor.buf.is_slab_view() {
+        gpu.bind_thread()?;
+        gpu.hip.free(tensor.buf)
+    } else {
+        gpu.free_tensor(tensor)
+    }
 }
 
 /// A decode-shaped forward's projection (one token, or the few rows of a
@@ -9913,7 +9959,13 @@ impl Qwen4GpuForwardScratch {
             let down_f32 = scratch_mul(fallback_grouped, hidden_f32_bytes)?;
             let down_bf16 = scratch_mul(grouped_bound, scratch_mul(hidden, bf16_bytes)?)?;
             slots[F::MoeYDownGrouped as usize].elements = facade(down_f32.max(down_bf16));
-
+        }
+        // Only share storage, without changing full-size projection and MoE capacities.
+        let phase_only = mode == Qwen4ForwardScratchMode::Q8gPhase;
+        if phase_only && (!single || !config.profile.is_moe_35b()) {
+            return Err(invalid("Q8gPhase requires the complete Qwen4-35B model"));
+        }
+        if mode.shares_phase_storage() {
             // Phase arena: `Projection` owns one allocation; every field of
             // a step-local group is a view of it at a 64-element-aligned
             // offset.  Groups never run at once, so they overlap.
@@ -9926,6 +9978,18 @@ impl Qwen4GpuForwardScratch {
                     if slots[field as usize].elements == 0 || (field == F::Projection && !has_gdn) {
                         continue;
                     }
+                    let (elements, pitch) = if phase_only {
+                        let slot = slots[field as usize];
+                        if slot.dtype != DType::F32 {
+                            continue;
+                        }
+                        (
+                            slot.elements,
+                            pitch.map(|_| slot.elements.div_ceil(max_chunk)),
+                        )
+                    } else {
+                        (elements, pitch)
+                    };
                     let offset = round_up_arena(cursor)?;
                     let extent = elements.max(match pitch {
                         Some(pitch) => scratch_mul(max_chunk, pitch)?,
@@ -9996,10 +10060,11 @@ impl Qwen4GpuForwardScratch {
             }
             if present(F::Projection) {
                 slots[F::Projection as usize].elements = owner_elements;
-                slots[F::Projection as usize].pitch = has_gdn.then_some(gdn_qkv);
+                slots[F::Projection as usize].pitch =
+                    has_gdn.then_some(if phase_only { max_projection } else { gdn_qkv });
             }
             // `PleGated` stays a view of `Rotation`.
-            if present(F::PleGated) {
+            if !phase_only && present(F::PleGated) {
                 let owner_slot = slots[F::Rotation as usize];
                 let slot = &mut slots[F::PleGated as usize];
                 if slot.dtype != owner_slot.dtype
@@ -12529,7 +12594,7 @@ pub struct Qwen4GpuForward {
     /// `DECODE_Q8_PER_LAYER` slots per layer [HC attn down, attn up, mlp down, mlp
     /// up, shared gate, up, down, router, selector]: BF16 matrices requantized for single-token forwards and the
     /// few-row verify ([`qwen4_decode_q8_copies`]: all seven as Q8_0 for Flash-Next on gfx1151;
-    /// all nine as Q8G256 for the Qwen4-35B-A3B on gfx1201 and gfx1151). Batch-1
+    /// all nine as Q8G256 for the Qwen4-35B-A3B on gfx1100, gfx1151 and gfx1201). Batch-1
     /// decode streams every weight
     /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
     /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007
@@ -14019,6 +14084,14 @@ impl Qwen4GpuForward {
         let scope = bundle.weights.band_scope().clone();
         let single_scope = scope == Qwen4BandScope::single(&bundle.config);
         check_band_admission(bundle, &scope, single_scope)?;
+        if mode == Qwen4ForwardScratchMode::Q8gPhase
+            && (!single_scope
+                || !bundle.config.profile.is_moe_35b()
+                || bundle.weights.ep_placement().is_some()
+                || !q8g_phase_device(gpu))
+        {
+            return Err(invalid("Q8gPhase needs single-device gfx1100 eager HIP"));
+        }
         let mesh_trunk_ops = mesh_trunk_op_range(&bundle.config, &scope)?;
         let flash_next = bundle.config.profile.is_flash_next();
         if let Some(plan) = ep_reserve_plan.as_ref() {
@@ -14973,11 +15046,13 @@ impl Qwen4GpuForward {
                 )?;
             }
             // Stock-FP8 always reads source BF16 for decode and prefill.
-            // The decode copies are the gfx1151 packed Flash-Next and Qwen4-35B-A3B
-            // decode bandwidth recipe, and the Qwen4-35B-A3B HC mixers and shared expert on
-            // gfx1201 ([`qwen4_decode_q8_copies`]; the census reads the same rule).
-            let copies =
-                qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope);
+            // Allocation and the expert placement census share the decode-copy rule.
+            let phase = mode == Qwen4ForwardScratchMode::Q8gPhase;
+            let copies = if phase {
+                Some(DecodeCopyKind::Q8g)
+            } else {
+                qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope)
+            };
             // The sources of the slots the kind builds (the leading `slots()` of every layer).
             let built_slots = copies.map_or(0, DecodeCopyKind::slots);
             let mut source_refs = Vec::new();
@@ -15026,7 +15101,17 @@ impl Qwen4GpuForward {
                         }
                 })
             };
-            if let Some(kind) = copies.filter(|kind| admitted(*kind)) {
+            if phase {
+                if sources.len() != bundle.config.num_hidden_layers * DECODE_Q8_PER_LAYER
+                    || !admitted(DecodeCopyKind::Q8g)
+                {
+                    return Err(invalid("Q8gPhase source layout changed after placement"));
+                }
+                for block in sources.chunks(Q8G_SLAB_LAYERS * DECODE_Q8_PER_LAYER) {
+                    let group: Vec<_> = block.iter().map(|w| (w.buf, w.m, w.k)).collect();
+                    decode_q8.extend(gpu.quantize_bf16_q8g256_packed(&group)?);
+                }
+            } else if let Some(kind) = copies.filter(|kind| admitted(*kind)) {
                 if !single_scope {
                     return Err(invalid(
                         "a pipeline-parallel band refuses the Q8 decode copies",
@@ -15092,6 +15177,28 @@ impl Qwen4GpuForward {
             Ok::<(), Qwen4GpuForwardError>(())
         })();
         if let Err(error) = result {
+            // The forward has not yet moved into the bundle. A failed stream
+            // drain leaves its readers unaccounted for; retain local owners
+            // just as the bundle retains the source weights on quarantine.
+            if gpu.quarantined().is_some() {
+                #[cfg(target_os = "linux")]
+                std::mem::forget(npu_trunk);
+                std::mem::forget((
+                    expert_stage,
+                    moe_borrow,
+                    moe,
+                    ep,
+                    decode_q8,
+                    trunk_zba,
+                    trunk_a4,
+                    route_trace,
+                    scratch,
+                    tail_borrow,
+                    share,
+                    reserve,
+                ));
+                return Err(error);
+            }
             #[cfg(target_os = "linux")]
             if let Some(npu) = npu_trunk {
                 let _ = npu.free(gpu);
@@ -15114,7 +15221,7 @@ impl Qwen4GpuForward {
                 .filter(decode_copy_is_built)
                 .chain(trunk_zba.into_iter().flatten())
             {
-                let _ = gpu.free_tensor(tensor);
+                let _ = free_projection(gpu, tensor);
             }
             if let Some(trace) = route_trace {
                 let _ = gpu.free_tensor(trace.device);
@@ -16945,6 +17052,14 @@ impl Qwen4GpuForward {
     /// Called by the bundle before it releases state, trunk weights or the
     /// weight store. Unknown PM4 quiescence must retain that whole owner set.
     pub(crate) fn preflight_free_gpu(&mut self, gpu: &mut Gpu) -> Result<(), hip_bridge::HipError> {
+        if self.scratch.mode == Qwen4ForwardScratchMode::Q8gPhase && gpu.quarantined().is_none() {
+            gpu.bind_thread()?;
+            if let Err(e) = gpu.hip.device_synchronize() {
+                gpu.quarantine_retained_replay_owners(format!(
+                    "Q8gPhase teardown could not drain: {e}"
+                ));
+            }
+        }
         if let Some(reason) = gpu.quarantined() {
             // A key release may have installed another controller after quarantine.
             gpu.quarantine_retained_replay_owners(reason.clone());
@@ -17154,7 +17269,7 @@ impl Qwen4GpuForward {
             .filter(decode_copy_is_built)
             .chain(trunk_zba.into_iter().flatten())
         {
-            if let Err(error) = gpu.free_tensor(tensor) {
+            if let Err(error) = free_projection(gpu, tensor) {
                 first.get_or_insert(error);
             }
         }
@@ -19425,6 +19540,11 @@ impl Qwen4GpuForward {
             bundle.config.moe_intermediate_size,
             bundle.config.num_experts_per_tok,
         );
+        if self.scratch.mode == Qwen4ForwardScratchMode::Q8gPhase && !q8g_eager(gpu) {
+            return Err(invalid(
+                "Q8gPhase requires eager HIP outside graph capture and replay",
+            ));
+        }
         self.ensure_cpu_splice_eager(gpu, host_arith_call)?;
         let cpu_deferred_experts = host_arith_call;
         // A mesh segment runs part of the program (see `MeshSegment`), and so
@@ -28124,6 +28244,53 @@ mod moe_35b_forward_tests {
     /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
     /// verify and prefill chunk widths with the routed buffers sized from top-8 / 512, and
     /// the 35B never takes the compact (Flash-Next-only) mode's terms.
+    #[test]
+    fn decode_q8_phase_scratch_does_not_overlap_live_members() {
+        let config = config_35b();
+        for rows in [1usize, 8, 511, 512, 1536, 2048, 4096] {
+            let (slots, _) =
+                Qwen4GpuForwardScratch::plan(&config, rows, Qwen4ForwardScratchMode::Q8gPhase)
+                    .unwrap();
+            let (original, _) =
+                Qwen4GpuForwardScratch::plan(&config, rows, Qwen4ForwardScratchMode::Full).unwrap();
+            for (a, b) in slots.iter().zip(&original) {
+                assert!(a.elements >= b.elements);
+                assert_eq!(a.dtype, b.dtype);
+            }
+            let cap = slots[ScratchField::Projection as usize].elements;
+            for group in compact_arena_groups(&config, rows, &slots).unwrap() {
+                let mut end = 0;
+                for (field, _, _) in group {
+                    let s = slots[field as usize];
+                    if s.elements == 0 || s.dtype != DType::F32 {
+                        continue;
+                    }
+                    let len = if field == ScratchField::Projection {
+                        rows * s.pitch.expect("GDN pitch")
+                    } else {
+                        assert_eq!(s.owner, Some(ScratchField::Projection));
+                        s.elements
+                    };
+                    assert_eq!(s.offset % COMPACT_ARENA_ALIGN, 0);
+                    assert!(
+                        s.offset >= end,
+                        "{field:?} overlaps its live predecessor at {rows}"
+                    );
+                    end = s.offset + len;
+                    assert!(end <= cap, "{field:?} exceeds owner at {rows}");
+                }
+            }
+            for kept in [
+                ScratchField::PleNormed,
+                ScratchField::HcMixed,
+                ScratchField::FfnOutput,
+                ScratchField::AttentionOutput,
+            ] {
+                assert_eq!(slots[kept as usize].owner, None);
+            }
+        }
+    }
+
     #[test]
     fn the_full_scratch_plan_follows_the_35b_geometry() {
         let config = config_35b();

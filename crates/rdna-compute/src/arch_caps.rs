@@ -99,6 +99,14 @@ pub fn process_gpu_arch() -> Option<&'static str> {
     PROCESS_GPU_ARCH.get().map(|s| s.as_str())
 }
 
+/// Qwen4-35B trunk decode copies, shared by placement, allocation and the
+/// precompile inventory (which only has an architecture name, not a GPU).
+/// This does not admit native MTP head copies on gfx1100.
+pub fn qwen4_q8g_trunk_enabled(arch: &str) -> bool {
+    matches!(arch, "gfx1151" | "gfx1201")
+        || (arch == "gfx1100" && hipfire_config::developer_bool("HIPFIRE_QWEN4_GFX1100_Q8G", true))
+}
+
 impl ArchCaps {
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms

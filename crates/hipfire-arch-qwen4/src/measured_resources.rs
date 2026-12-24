@@ -539,7 +539,9 @@ pub fn preload_scratch_union_extra(
     use crate::gpu_forward::Qwen4ForwardScratchMode;
     let alt_mode = match base_mode {
         Qwen4ForwardScratchMode::Full => Qwen4ForwardScratchMode::FnSymGfx1201,
-        Qwen4ForwardScratchMode::FnSymGfx1201 => Qwen4ForwardScratchMode::Full,
+        Qwen4ForwardScratchMode::FnSymGfx1201 | Qwen4ForwardScratchMode::Q8gPhase => {
+            Qwen4ForwardScratchMode::Full
+        }
     };
     let backing = |mode: Qwen4ForwardScratchMode| {
         let sizes = crate::gpu_forward::qwen4_forward_allocation_sizes(config, chunk_rows, mode)
@@ -764,7 +766,8 @@ pub fn preload_component_union(
                     crate::gpu_forward::Qwen4ForwardScratchMode::Full => {
                         crate::gpu_forward::Qwen4ForwardScratchMode::FnSymGfx1201
                     }
-                    crate::gpu_forward::Qwen4ForwardScratchMode::FnSymGfx1201 => {
+                    crate::gpu_forward::Qwen4ForwardScratchMode::FnSymGfx1201 |
+                    crate::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase => {
                         crate::gpu_forward::Qwen4ForwardScratchMode::Full
                     }
                 },

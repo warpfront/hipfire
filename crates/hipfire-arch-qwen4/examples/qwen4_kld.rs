@@ -522,6 +522,17 @@ impl Model {
         ple_hot: Option<u64>,
         pin: &HotsetPin,
     ) -> Result<Self, String> {
+        Self::load_for_route(path, n_ctx, logit_rows, ple_hot, pin, false)
+    }
+
+    fn load_for_route(
+        path: &Path,
+        n_ctx: usize,
+        logit_rows: usize,
+        ple_hot: Option<u64>,
+        pin: &HotsetPin,
+        ar_decode: bool,
+    ) -> Result<Self, String> {
         // S1 selector (`HIPFIRE_QWEN4_SLOWLINK_PREFILL` unset or `1`): the
         // shared admission-first loader runs ONLY when the same selector the
         // product uses chooses S1 for this load; otherwise (selector `0`,
@@ -661,13 +672,24 @@ impl Model {
         }
         // The loader's forward scratch plan, decided from the actual payload
         // while the mapping is readable.
-        let scratch_mode = hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
-            &gpu,
-            &hfq,
-            &receipt.config,
-            &receipt.manifest,
-        )
-        .map_err(|e| e.to_string())?;
+        let scratch_mode = if ar_decode
+            && hipfire_arch_qwen4::artifact::admits_trunk_q8g_phase(
+                &gpu,
+                &receipt.config,
+                &receipt.manifest,
+                hc8_sidecar.as_ref(),
+                trunk_overlay.as_ref(),
+            ) {
+            hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase
+        } else {
+            hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
+                &gpu,
+                &hfq,
+                &receipt.config,
+                &receipt.manifest,
+            )
+            .map_err(|e| e.to_string())?
+        };
         let untiered = match pin.untiered {
             Some(arm) => {
                 admit_untiered_arm(
@@ -990,6 +1012,12 @@ impl Model {
         bundle
             .attach_forward(&mut gpu, n_ctx, scratch_mode)
             .map_err(|e| format!("qwen4 forward setup: {e}"))?;
+        if ar_decode {
+            eprintln!(
+                "qwen4_kld: AR decode scratch: {:?}",
+                bundle.forward_scratch_mode()
+            );
+        }
         if let Some(digest) = partition_digest {
             let offload_exec = hipfire_config::memory::offload_exec();
             let has_split_layers = !bundle.split_layers().is_empty();
@@ -1428,7 +1456,7 @@ fn score(
     // the F16 route. Logit rows stay n_ctx: scores are unchanged.
     const KLD_S1_MAX_SEQ: usize = hipfire_arch_qwen4::slowlink_admission::S1_WINDOW_ROWS;
     let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
-    let mut m = Model::load(model, max_seq, n_ctx, ple_hot, pin)?;
+    let mut m = Model::load_for_route(model, max_seq, n_ctx, ple_hot, pin, decode)?;
     emit_untiered_receipt(&m, output)?;
     if m.vocab != h.n_vocab {
         return Err(format!(

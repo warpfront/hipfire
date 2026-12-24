@@ -3491,8 +3491,7 @@ fn forward_lanes_scoped(
     // Under the compact scratch plan a step that splits a mixer keeps the
     // phase outputs in dedicated buffers ([`LaneCarry`]); a step too wide for
     // them keeps its mixers whole (the singleton's op, which never splits).
-    let compact = fwd.scratch.mode == Qwen4ForwardScratchMode::FnSymGfx1201;
-    let split = compact && splits_mixers(policy);
+    let split = fwd.scratch.mode.shares_phase_storage() && splits_mixers(policy);
     let use_carry = split && fwd.lane_carry.ensure(gpu, dims, n)?;
     let whole;
     let policy = if split && !use_carry {

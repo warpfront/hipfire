@@ -1309,6 +1309,18 @@ fn qwen4_placed_verify_rows(
     }
 }
 
+/// AR and native MTP use the same single-request target. MTP head weights
+/// are chosen separately; other drafters and lane stores are not qualified.
+fn qwen4_q8g_target_route(
+    spec: SpecLoadCfg,
+    batch: &hipfire_runtime::loader_api::BatchLoadRequest,
+) -> bool {
+    batch.lanes().is_none()
+        && spec.dflash != Some(true)
+        && spec.ngram_draft != Some(true)
+        && spec.dspark != Some(true)
+}
+
 /// The explicit native MTP draft window of a Qwen4 load: the load param
 /// `speculation.mtp_k`, else the process config (`HIPFIRE_MTP_K` /
 /// `speculation.mtp_k`); `None` = `auto`.
@@ -3121,13 +3133,13 @@ type Qwen4PlacementCensus = (
     Option<u64>,
 );
 
-/// The number of trunk expert layers the unset-layer placement keeps in VRAM for `census`
-/// (`inputs.num_hidden_layers`: every trunk layer): the fully resident verdict exactly as
-/// [`qwen4_decide_placement`] takes it, else the whole-layer `auto` count
+/// The number of resident MoE layers, including the MTP experts only when the
+/// fully resident verdict covers them. Use the same fit as
+/// [`qwen4_decide_placement`], else the whole-layer `auto` count
 /// ([`qwen4_shared_auto_whole_layers`], the staged charges the load applies). `inputs` carries
 /// the load's capacity and policy facts; its census-derived fields are replaced from `census`.
 /// A census no placement can hold (even with every expert in host RAM) keeps none.
-fn qwen4_resident_trunk_layers(
+fn qwen4_resident_moe_layers(
     inputs: &Qwen4SharedPlacementInputs,
     routed_bytes: u64,
     census: &Qwen4PlacementCensus,
@@ -3160,7 +3172,7 @@ fn qwen4_resident_trunk_layers(
         reserve.bytes(),
     )?;
     if fit.fits {
-        return Ok(inputs.num_hidden_layers);
+        return Ok(inputs.moe_layers);
     }
     let charges = qwen4_shared_charges(layer_experts, true, inputs.slab_stage, 0)?;
     Ok(qwen4_shared_auto_whole_layers(&inputs, &charges)
@@ -3168,13 +3180,14 @@ fn qwen4_resident_trunk_layers(
 }
 
 /// Whether the unset-layer placement keeps every trunk expert layer in VRAM for `census`
-/// ([`qwen4_resident_trunk_layers`] covers them all).
+/// ([`qwen4_resident_moe_layers`] covers them all).
+#[cfg(test)]
 fn qwen4_places_every_layer(
     inputs: &Qwen4SharedPlacementInputs,
     routed_bytes: u64,
     census: &Qwen4PlacementCensus,
 ) -> Result<bool, String> {
-    Ok(qwen4_resident_trunk_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
+    Ok(qwen4_resident_moe_layers(inputs, routed_bytes, census)? >= inputs.num_hidden_layers)
 }
 
 /// Residency-first placement: the prefill chunk below `requested` that keeps the most trunk
@@ -3192,15 +3205,23 @@ fn qwen4_residency_first(
     policy: hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy,
     mut census_at: impl FnMut(usize) -> Result<Qwen4PlacementCensus, String>,
 ) -> Result<Option<(usize, Qwen4PlacementCensus, usize)>, String> {
+    // Even with speculation off, a trunk-only fit can leave the MTP
+    // experts mapped on the host. Layers-first can avoid that mapping
+    // by trying a smaller rung. Sealed S1 still targets the trunk only.
+    let goal = if policy.layers_first {
+        inputs.moe_layers
+    } else {
+        inputs.num_hidden_layers
+    };
     let mut judged = Vec::new();
     let rows = hipfire_arch_qwen4::expert_residency::residency_first_chunk(
         requested,
-        inputs.num_hidden_layers,
+        goal,
         policy,
         |rows| {
             let census = census_at(rows)?;
-            let layers = qwen4_resident_trunk_layers(inputs, routed_bytes, &census)?;
-            judged.push((rows, census, layers));
+            let layers = qwen4_resident_moe_layers(inputs, routed_bytes, &census)?;
+            judged.push((rows, census, layers.min(inputs.num_hidden_layers)));
             Ok(layers)
         },
     )?;
@@ -7599,6 +7620,17 @@ fn load_qwen4_rank_unscoped(
     let scratch_mode = match full_scratch_mode {
         Some(mode) => mode,
         None if ep.is_some() => qwen4_ep_scratch_mode(ctx.gpu, &hfq, &config, &manifest)?,
+        None if qwen4_q8g_target_route(ctx.spec, &shared.batch)
+            && hipfire_arch_qwen4::artifact::admits_trunk_q8g_phase(
+                ctx.gpu,
+                &config,
+                &manifest,
+                hc8_sidecar.as_ref(),
+                trunk_overlay.as_ref(),
+            ) =>
+        {
+            hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase
+        }
         None => {
             let _scan = rdna_compute::load_phases::span("qwen4_symmetry_scan");
             hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
@@ -7607,7 +7639,10 @@ fn load_qwen4_rank_unscoped(
             .map_err(|error| error.to_string())?
         }
     };
-    if scratch_mode != hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Full {
+    if scratch_mode == hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase {
+        eprintln!("  qwen4 forward scratch: full-capacity phase arena, packed Q8G256 trunk");
+    } else if scratch_mode == hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::FnSymGfx1201
+    {
         let reason = if matches!(
             manifest.identity.recipe,
             hipfire_arch_qwen4::weights::Qwen4TierRecipe::FlashNextSlab { .. }
@@ -8268,7 +8303,7 @@ fn load_qwen4_rank_unscoped(
                 .map_or(0, |(free, _)| free as u64 / MIB);
             if layers >= config.num_hidden_layers {
                 eprintln!(
-                    "  qwen4 residency-first placement: every expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    "  qwen4 residency-first placement: every trunk expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
                     census.2.bytes() / MIB,
                 );
             } else {
@@ -8301,7 +8336,7 @@ fn load_qwen4_rank_unscoped(
     let slowlink_profile = if let Some(rows) = residency_first_rows {
         if residency_first_every_layer {
             eprintln!(
-                "  qwen4 slow-link prefill (S1): not selected (every expert layer is resident at a {rows}-row prefill chunk: nothing streams); incumbent placement unchanged"
+                "  qwen4 slow-link prefill (S1): not selected (every trunk expert layer is resident at a {rows}-row prefill chunk); incumbent placement unchanged"
             );
         } else {
             eprintln!(
@@ -17584,6 +17619,42 @@ mod qwen4_pp_session_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn q8g_target_accepts_ar_and_native_mtp_but_not_lanes_or_other_drafters() {
+    use hipfire_runtime::loader_api::BatchLoadRequest;
+    let single = BatchLoadRequest::default();
+    let lanes = BatchLoadRequest {
+        vmm_batch: true,
+        continuous_batch_size: 2,
+        ..Default::default()
+    };
+    for mtp in [None, Some(false), Some(true)] {
+        let spec = SpecLoadCfg {
+            mtp,
+            ..Default::default()
+        };
+        assert!(qwen4_q8g_target_route(spec, &single));
+        assert!(!qwen4_q8g_target_route(spec, &lanes));
+        for other in [
+            SpecLoadCfg {
+                dflash: Some(true),
+                ..spec
+            },
+            SpecLoadCfg {
+                dspark: Some(true),
+                ..spec
+            },
+            SpecLoadCfg {
+                ngram_draft: Some(true),
+                ..spec
+            },
+        ] {
+            assert!(!qwen4_q8g_target_route(other, &single));
+        }
+    }
+}
+
+#[cfg(test)]
 mod qwen4_pp_native_mtp_tests {
     use super::{qwen4_pp_session_budget, qwen4_rank_native_mtp};
     use hipfire_arch_qwen4::weights::Qwen4BandScope;
@@ -21291,12 +21362,13 @@ mod qwen4_residency_first_tests {
     }
 
     fn layers_long(rows: usize, qsa_context: u64) -> usize {
-        qwen4_resident_trunk_layers(
+        qwen4_resident_moe_layers(
             &inputs(FREE_LONG),
             ROUTED,
             &census_long(rows, qsa_context).unwrap(),
         )
         .unwrap()
+        .min(TRUNK_LAYERS)
     }
 
     /// The trunk layers each chunk rung keeps at the 131K context are the ones the loads logged
@@ -21395,6 +21467,61 @@ mod qwen4_residency_first_tests {
             || false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn layers_first_keeps_the_mtp_experts_resident_if_a_smaller_phase_rung_fits() {
+        // 24 GiB gfx1100, 8K context. The 4096-row rung would map the last
+        // 408 MiB of experts on the host even though all 40 trunk layers fit.
+        let census = |rows| -> Result<Qwen4PlacementCensus, String> {
+            let (non_expert, layer, reserve, mtp, gather) = census_at(rows)?;
+            let mut terms = reserve.census;
+            terms.qsa_context = 160 * MIB;
+            terms.decode_q8_copies = 490 * MIB;
+            terms.forward =
+                qwen4_forward_device_bytes(&config(), rows, Qwen4ForwardScratchMode::Q8gPhase)
+                    .ok_or("phase bytes overflow")?;
+            Ok((
+                non_expert,
+                layer,
+                residency::AutoReserve::new(None, terms)?,
+                mtp,
+                gather,
+            ))
+        };
+        let card = inputs(FREE);
+        let held = |rows| qwen4_resident_moe_layers(&card, ROUTED, &census(rows).unwrap()).unwrap();
+        assert_eq!(held(4096), TRUNK_LAYERS);
+        assert_eq!(held(2048), TRUNK_LAYERS + 1);
+        assert!(decide(census(4096).unwrap()).policy.is_some());
+        for request in [REQUESTED, 4096] {
+            let (rows, chosen, kept) = qwen4_residency_first(request, &card, ROUTED, A3B, census)
+                .unwrap()
+                .unwrap();
+            assert_eq!((rows, kept), (2048, TRUNK_LAYERS));
+            assert_eq!(decide(chosen).policy, None);
+        }
+        assert!(qwen4_residency_first(4096, &card, ROUTED, SEALED, census)
+            .unwrap()
+            .is_none());
+
+        // Do not shrink a trunk-only request if the last rung ties it.
+        let tight = inputs(
+            NON_EXPERT
+                + ROUTED
+                + census(1024).unwrap().2.bytes()
+                + residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES
+                - MIB,
+        );
+        for rows in [1536, 1024] {
+            assert_eq!(
+                qwen4_resident_moe_layers(&tight, ROUTED, &census(rows).unwrap()).unwrap(),
+                TRUNK_LAYERS
+            );
+        }
+        assert!(qwen4_residency_first(1536, &tight, ROUTED, A3B, census)
+            .unwrap()
+            .is_none());
     }
 
     /// The placement that decides `layers 0..N in VRAM` reads the rung's census, not the
