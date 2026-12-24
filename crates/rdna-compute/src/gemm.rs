@@ -68,6 +68,24 @@ fn q8_0_exact_verify_scope(
         && rows <= verify_rows
 }
 
+/// The gfx906 few-row Q8_0 route of [`Gpu::gemm_q8_0_batched_f32_chunked`]
+/// (HIPF-1663). Pure; the single place the route is decided. When the device
+/// is gfx906 (`is_gfx906`, the `ArchCaps::is_gfx906` atom, asked by name at
+/// the call site) and a call's routing rows are 2..=`few_row_limit` with a
+/// real row count `n` of at most `few_row_limit`, the call takes the per-row
+/// singleton GEMV (`gemv_q8_0_rows_exact`) instead of the scalar
+/// `gemm_q8_0_batched`. Every other arch and shape keeps its current route.
+/// `route_rows` is [`Gpu::route_rows`] of the call and `few_row_limit` is
+/// [`Gpu::few_row_limit`].
+fn q8_0_gfx906_few_row_selected(
+    is_gfx906: bool,
+    route_rows: usize,
+    n: usize,
+    few_row_limit: usize,
+) -> bool {
+    is_gfx906 && (2..=few_row_limit).contains(&route_rows) && n <= few_row_limit
+}
+
 fn q8_0_verify_extents(m: usize, k: usize, rows: usize) -> Option<[usize; 3]> {
     if m == 0
         || m > i32::MAX as usize
@@ -27040,8 +27058,11 @@ impl Gpu {
     /// few-row route with the trunk projection; other shapes use staged / wide
     /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
     /// In admitted eager verify, the fallthrough uses a supported row tile
-    /// or [`Self::gemv_q8_0`] for each row. Every other call runs scalar
-    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
+    /// or [`Self::gemv_q8_0`] for each row. On gfx906 a call with 2..=8 route
+    /// rows and `n` at most 8 takes the per-row singleton arm
+    /// ([`Self::gemv_q8_0_rows_exact`], HIPF-1663). Every other call runs
+    /// scalar `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up
+    /// to 64 rows.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
@@ -27121,13 +27142,27 @@ impl Gpu {
         // k=1). Route few-row calls to the per-row singleton GEMV: on gfx906
         // `gemv_q8_0_rows_exact` is `Q8RowsExactRoute::PerRowSingleton`, one
         // tuned `gemv_q8_0` launch per row, bitwise the singleton decode for
-        // each row. One row keeps the scalar kernel, so the greedy singleton
-        // bytes do not change. Larger batches keep the scalar kernel, which
-        // amortizes its slots there.
-        if self.arch_caps.is_gfx906()
-            && (2..=self.few_row_limit()).contains(&route_rows)
-            && n <= self.few_row_limit()
-        {
+        // each row. The gate reads `route_rows`, so the route also takes the
+        // 2..8-row prefill, append and spec-verify calls of Qwen2, dots-ocr
+        // and every family that does not open the ordinary-prefill intent
+        // (only qwen35, qwen4, inkling2 and
+        // `pipeline::batched::with_ordinary_prefill` open that intent). At
+        // K <= 1536 those calls now return the per-row singleton bytes, which
+        // differ from the scalar bytes (HIPF-1685 probe on the MI50: qwen25
+        // lm_head n=2 differs in 234197 of 303872 words; dots q/o n=2 in 2446
+        // of 3072; dots gate/up n=8 in 57465 of 71680), so the Q8_0 row bytes
+        // depend on the call chunk size there. At K > 1536 the scalar and the
+        // narrow-singleton bytes are equal; the route only runs faster.
+        // Greedy token ids did not flip (160 of 160 rows equal head vs beta,
+        // HIPF-1685 G2). One row and larger batches keep the scalar kernel
+        // because of this gate, which amortizes its slots there; singleton
+        // decode (`forward_step`) never calls this function.
+        if q8_0_gfx906_few_row_selected(
+            self.arch_caps.is_gfx906(),
+            route_rows,
+            n,
+            self.few_row_limit(),
+        ) {
             return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
         }
         self.gemm_q8_0_batched(a_raw, x, y, m, k, n)
@@ -55268,6 +55303,50 @@ mod tests {
             .next()
             .unwrap();
         assert!(batched.contains("for (off, take) in q8_0_batched_chunks(batch_size)"));
+    }
+
+    #[test]
+    fn q8_0_gfx906_few_row_gate_covers_arch_rows_and_limits() {
+        let ok = |is_gfx906: bool, route_rows: usize, n: usize, limit: usize| {
+            q8_0_gfx906_few_row_selected(is_gfx906, route_rows, n, limit)
+        };
+        // gfx906 at the product few-row limit (8): every n from 0 through 9
+        // with the routing rows equal to n takes the per-row arm exactly for
+        // n in 2..=8. This kills a dropped n = 6 and both bound mutants.
+        for n in 0..=9usize {
+            assert_eq!(ok(true, n, n, 8), (2..=8).contains(&n), "n={n}");
+        }
+        // Off gfx906 the gate is false, also at in-range rows (the arch atom
+        // must participate).
+        assert!(!ok(false, 4, 4, 8));
+        assert!(!ok(false, 8, 2, 8));
+        assert!(!ok(false, 2, 8, 8));
+        // The ordinary-prefill intent: the routing rows are the canonical
+        // chunk, not the real row count, so a 2-row call stays scalar.
+        assert!(!ok(true, 8192, 2, 8));
+        // Over-limit real rows stay scalar even with in-range routing rows.
+        assert!(!ok(true, 8, 9, 8));
+        // The argument order is pinned: the range check reads the routing
+        // rows and the limit check reads the real rows (kills both swaps).
+        assert!(ok(true, 4, 1, 8));
+        assert!(!ok(true, 1, 4, 8));
+        // The gate honors the passed limit, not a hardcoded 8.
+        assert!(ok(true, 9, 9, 16));
+        assert!(!ok(true, 17, 9, 16));
+        assert!(!ok(true, 9, 17, 16));
+        // The call site routes through the pure predicate and asks the arch
+        // atom by name (a swapped atom, for example is_wave64_native or
+        // !has_wmma, removes the string and fails here).
+        let source = include_str!("gemm.rs");
+        let method = source
+            .split("pub fn gemm_q8_0_batched_f32_chunked(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        assert!(method.contains("q8_0_gfx906_few_row_selected("));
+        assert!(method.contains("self.arch_caps.is_gfx906()"));
     }
 
     #[test]

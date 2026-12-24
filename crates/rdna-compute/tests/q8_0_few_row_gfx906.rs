@@ -18,6 +18,11 @@
 //! K = 2560 takes the narrow `gemv_q8_0`. M is odd (97) to catch odd-row
 //! defects. Other archs skip: their few-row routes are unchanged.
 //!
+//! At K = 256 the per-row singleton bytes differ from the scalar bytes, so
+//! the few-row arm also asserts that the two routes differ (HIPF-1685 S3:
+//! at K > 1536 the bytes are equal and the equality check alone cannot
+//! detect a wrong route). At K = 2560 the bytes are equal by construction.
+//!
 //! `#[ignore]`d: needs a HIP GPU. Run explicitly on the MI50:
 //!
 //!   cargo test -p rdna-compute --release --test q8_0_few_row_gfx906 -- --ignored
@@ -78,7 +83,7 @@ fn scalar_batched(gpu: &mut Gpu, w: &GpuTensor, x: &GpuTensor, n: usize, k: usiz
     bits(gpu, &y)
 }
 
-fn check_shape(gpu: &mut Gpu, k: usize, seed: &mut u64) {
+fn check_shape(gpu: &mut Gpu, k: usize, seed: &mut u64, routes_differ: bool) {
     let w = make_weight(gpu, k, seed);
     for n in [1usize, 2, 3, 4, 8, 9] {
         let x = make_x(gpu, n, k, seed);
@@ -92,6 +97,13 @@ fn check_shape(gpu: &mut Gpu, k: usize, seed: &mut u64) {
                 got, want,
                 "K={k} n={n}: few-row chunked call must hold the per-row singleton bytes"
             );
+            if routes_differ {
+                let scalar = scalar_batched(gpu, &w, &x, n, k);
+                assert_ne!(
+                    want, scalar,
+                    "K={k} n={n}: the per-row and scalar bytes must differ, else this test cannot detect a wrong route"
+                );
+            }
         } else {
             let want = scalar_batched(gpu, &w, &x, n, k);
             assert_eq!(
@@ -111,8 +123,10 @@ fn q8_0_few_row_gfx906_routes_to_per_row_singleton() {
         return;
     }
     let mut seed = 0x1663_0906u64;
-    // K = 256: the singleton takes gemv_q8_0_wide (K <= 1536).
-    check_shape(&mut gpu, 256, &mut seed);
-    // K = 2560: the singleton takes the narrow gemv_q8_0 (K > 1536).
-    check_shape(&mut gpu, 2560, &mut seed);
+    // K = 256: the singleton takes gemv_q8_0_wide (K <= 1536). Its bytes
+    // differ from the scalar bytes, so the route check discriminates.
+    check_shape(&mut gpu, 256, &mut seed, true);
+    // K = 2560: the singleton takes the narrow gemv_q8_0 (K > 1536). Its
+    // bytes equal the scalar bytes, so only the equality check runs.
+    check_shape(&mut gpu, 2560, &mut seed, false);
 }
