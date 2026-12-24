@@ -53211,6 +53211,27 @@ impl Gpu {
         self.mq4_experts_planar
     }
 
+    /// Declare that the routed-expert tensors this device's Qwen4 MoE launchers read
+    /// are in the 6.125 bpw symmetric planar W6 layout (`W6G256` qt=62 gate/up + `W6G128` qt=63 down).
+    pub fn set_w6_experts(&mut self, w6: bool) {
+        self.w6_experts = w6;
+    }
+
+    /// Whether [`Gpu::set_w6_experts`] is in force.
+    pub fn w6_experts(&self) -> bool {
+        self.w6_experts
+    }
+
+    /// Declare that the routed-expert tensors this device's Qwen4 MoE launchers read
+    /// are in the 5.125 bpw symmetric planar W5 layout (`W5G256` qt=64 gate/up + `W5G128` qt=65 down).
+    pub fn set_w5_experts(&mut self, w5: bool) {
+        self.w5_experts = w5;
+    }
+
+    /// Whether [`Gpu::set_w5_experts`] is in force.
+    pub fn w5_experts(&self) -> bool {
+        self.w5_experts
+    }
     /// Override `HIPFIRE_QWEN4_MOE32_GU` for this device (the byte oracle toggles it in one process).
     /// `0` off, `1` the byte-equal `g32` family, `2` the `_nodz` entries (no dead-slot zero stores;
     /// live rows byte-equal, which is all the unscatter reads).

@@ -143,7 +143,15 @@ const MAX_PLE_SHARD_TENSORS: usize = 65_536;
 fn qwen4_quantized_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::MQ4G256V2 | DType::MQ4G128V2 | DType::MQ6G256V2 | DType::MFP4G32E8SOA | DType::Q8_0
+        DType::MQ4G256V2
+            | DType::MQ4G128V2
+            | DType::MQ6G256V2
+            | DType::MFP4G32E8SOA
+            | DType::Q8_0
+            | DType::W6G256
+            | DType::W6G128
+            | DType::W5G256
+            | DType::W5G128
     )
 }
 
@@ -324,7 +332,15 @@ fn qwen4_q8_source() -> DTypeConstraint {
 /// Routed experts accept the checkpoint's BF16 or the published four-bit
 /// payload at either declared geometry.
 fn qwen4_quant_source() -> DTypeConstraint {
-    DTypeConstraint::source_from_sources(vec![DType::BF16, ROUTED_GATE_UP_DTYPE, ROUTED_DOWN_DTYPE])
+    DTypeConstraint::source_from_sources(vec![
+        DType::BF16,
+        ROUTED_GATE_UP_DTYPE,
+        ROUTED_DOWN_DTYPE,
+        DType::W6G256,
+        DType::W6G128,
+        DType::W5G256,
+        DType::W5G128,
+    ])
 }
 
 /// The trunk's wide attention/GDN projections are the one packed class whose
@@ -378,7 +394,7 @@ fn qwen4_trunk_matrix(name: &str, shape: &[usize]) -> bool {
 /// [`qwen4_target_dtype`] and never reads this.
 fn qwen4_trunk_tier(value: Option<&str>, profile: &Qwen4Profile) -> DType {
     match value {
-        Some("mq6") => DType::MQ6G256V2,
+        Some("mq6") | Some("mq6sym") => DType::MQ6G256V2,
         Some("q8") => DType::Q8_0,
         _ if profile.is_moe_35b() => DType::MQ6G256V2,
         _ => DType::Q8_0,
@@ -1689,18 +1705,21 @@ impl Qwen4Manifest {
             .iter_mut()
             .filter(|entry| is_routed_expert_tensor(&entry.name) && include(entry))
         {
-            if !matches!(entry.policy, ShardPolicy::ExpertSharded { .. }) {
+            if !matches!(
+                entry.policy,
+                ShardPolicy::ExpertSharded { .. } | ShardPolicy::Replicate
+            ) {
                 return Err(refuse(format!(
-                    "{} is not expert-sharded (drop-zero repacks during the EP compact upload)",
-                    entry.name
+                    "{} has unsupported shard policy {:?} for drop-zero planar repack",
+                    entry.name, entry.policy
                 )));
             }
             let target = match (entry.dtype, &entry.logical_shape[..]) {
-                (DType::MQ4G256V2, [_, 1280, 2560]) => DType::MQ4G256V2P,
-                (DType::MQ4G128V2, [_, 2560, 640]) => DType::MQ4G128V2P,
+                (DType::MQ4G256V2, [_, _, k]) if *k > 0 && k % 256 == 0 => DType::MQ4G256V2P,
+                (DType::MQ4G128V2, [_, _, k]) if *k > 0 && k % 128 == 0 => DType::MQ4G128V2P,
                 (dtype, shape) => {
                     return Err(refuse(format!(
-                        "{} is {dtype:?} {shape:?}, not a Flash-Next QT44/QT53 routed stack",
+                        "{} is {dtype:?} {shape:?}, not a compatible QT44/QT53 routed stack",
                         entry.name
                     )))
                 }
@@ -3207,6 +3226,9 @@ impl Qwen4Weights {
             .filter(|taken| is_routed_expert_tensor(&taken.key.name))
         {
             if let WeightHandle::Resident(tensor) = &taken.handle {
+                if tensor.dtype.is_w5() || tensor.dtype.is_w6() {
+                    continue;
+                }
                 if tensor.dtype.is_mq4_planar() {
                     planar += 1;
                 } else {
@@ -5969,6 +5991,10 @@ mod tests {
             DType::BF16,
             DType::MQ4G256V2,
             DType::MQ4G128V2,
+            DType::W6G256,
+            DType::W6G128,
+            DType::W5G256,
+            DType::W5G128,
         ]);
         let col = ShardPolicy::ColumnShard { axis: 0 };
         let rep = ShardPolicy::Replicate;

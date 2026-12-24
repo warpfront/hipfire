@@ -7590,7 +7590,25 @@ fn load_qwen4_rank_unscoped(
             }
             qwen4_apply_ep_embed_host(&mut manifest.weights, placement.ranks, &ctx.gpu.arch)
         }
-        None => false,
+        None => {
+            if hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()) {
+                let (declared, drop_zero) = hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
+                    manifest,
+                    &hfq,
+                    &ctx.gpu.arch,
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
+                manifest = declared;
+                if let hipfire_arch_qwen4::artifact::ExpertDropZero::Applied { entries } = drop_zero
+                {
+                    eprintln!(
+                        "  qwen4 expert drop-zero (single-card): {entries} routed expert stacks repack planar"
+                    );
+                }
+            }
+            false
+        }
     };
     let metadata = receipt.ple;
     // A dense FFN has no routed experts: its gate/up/down are ordinary
@@ -8350,8 +8368,12 @@ fn load_qwen4_rank_unscoped(
         && hotset_path.is_none()
         && whole_first != hotsets::WholeFirstDecision::Active
         && slowlink_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Force
-        && rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
+        && (rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
             .is_some()
+            || !hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(
+                &manifest.weights,
+                &config,
+            ))
         && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
     {
         let (free, _) = ctx

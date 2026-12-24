@@ -148,6 +148,10 @@ struct SolveArgs {
     /// Replace an existing layer receipt and every record of this layer.
     #[arg(long)]
     force: bool,
+    /// Quantization bit-width: 4 = MQ4 symmetric (`s*(q-8)`), 5 = W5 planar symmetric (`s*(q-16)`),
+    /// 6 = W6 planar symmetric (`s*(q-32)`).
+    #[arg(long, default_value_t = 4)]
+    bits: u8,
 }
 
 pub(crate) fn run(argv: Vec<String>) -> i32 {
@@ -345,8 +349,127 @@ fn sym_grid(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
     (scales, codes)
 }
 
-/// `code * s + z` with `z = -8 s`; a zero scale reconstructs 0.
-fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
+/// 5-bit symmetric W5 grid (`s * (q - 16)`, `q in 0..=31`) with per-128-group clipped MSE scale.
+fn sym_grid_w5(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    const CLIPS: [f32; 5] = [0.84, 0.88, 0.92, 0.96, 1.00];
+    let groups = rows * k / GROUP;
+    let mut scales = Vec::with_capacity(groups);
+    let mut codes = vec![0u8; rows * k];
+    for (values, out_codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
+        let mut amax = 0.0f32;
+        for &v in values {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            scales.push(0u16);
+            out_codes.fill(16u8);
+            continue;
+        }
+        let mut best_bits = 0u16;
+        let mut best_err = f64::INFINITY;
+        for &clip in &CLIPS {
+            let bits = f32_to_f16((amax * clip) / 15.5);
+            let sc = f16_to_f32(bits);
+            if !(sc.is_finite() && sc > 0.0) {
+                continue;
+            }
+            let inv = 1.0 / sc;
+            let mut err = 0.0f64;
+            for &v in values {
+                let c = (v * inv + 16.0).round().clamp(0.0, 31.0);
+                let q = (c - 16.0) * sc;
+                let diff = f64::from(v - q);
+                err += diff * diff;
+            }
+            if err < best_err {
+                best_err = err;
+                best_bits = bits;
+            }
+        }
+        let sc = f16_to_f32(best_bits);
+        if !(sc.is_finite() && sc > 0.0) {
+            scales.push(0u16);
+            out_codes.fill(16u8);
+            continue;
+        }
+        scales.push(best_bits);
+        let inv = 1.0 / sc;
+        for (dst, &v) in out_codes.iter_mut().zip(values) {
+            *dst = (v * inv + 16.0).round().clamp(0.0, 31.0) as u8;
+        }
+    }
+    (scales, codes)
+}
+
+/// 6-bit symmetric W6 grid (`s * (q - 32)`, `q in 0..=63`) with per-128-group clipped MSE scale.
+fn sym_grid_w6(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    const CLIPS: [f32; 5] = [0.84, 0.88, 0.92, 0.96, 1.00];
+    let groups = rows * k / GROUP;
+    let mut scales = Vec::with_capacity(groups);
+    let mut codes = vec![0u8; rows * k];
+    for (values, out_codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
+        let mut amax = 0.0f32;
+        for &v in values {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            scales.push(0u16);
+            out_codes.fill(32u8);
+            continue;
+        }
+        let mut best_bits = 0u16;
+        let mut best_err = f64::INFINITY;
+        for &clip in &CLIPS {
+            let bits = f32_to_f16((amax * clip) / 31.5);
+            let sc = f16_to_f32(bits);
+            if !(sc.is_finite() && sc > 0.0) {
+                continue;
+            }
+            let inv = 1.0 / sc;
+            let mut err = 0.0f64;
+            for &v in values {
+                let c = (v * inv + 32.0).round().clamp(0.0, 63.0);
+                let q = (c - 32.0) * sc;
+                let diff = f64::from(v - q);
+                err += diff * diff;
+            }
+            if err < best_err {
+                best_err = err;
+                best_bits = bits;
+            }
+        }
+        let sc = f16_to_f32(best_bits);
+        if !(sc.is_finite() && sc > 0.0) {
+            scales.push(0u16);
+            out_codes.fill(32u8);
+            continue;
+        }
+        scales.push(best_bits);
+        let inv = 1.0 / sc;
+        for (dst, &v) in out_codes.iter_mut().zip(values) {
+            *dst = (v * inv + 32.0).round().clamp(0.0, 63.0) as u8;
+        }
+    }
+    (scales, codes)
+}
+
+fn sym_grid_for_bits(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u8>) {
+    match bits {
+        5 => sym_grid_w5(w, rows, k),
+        6 => sym_grid_w6(w, rows, k),
+        _ => sym_grid(w, rows, k),
+    }
+}
+
+/// `code * s + z` with `z = -8 s` (4-bit), `(code - 16) * s` (5-bit), or `(code - 32) * s` (6-bit);
+/// zero scale -> 0.
+fn dequant_for_bits(scales: &[f32], codes: &[u8], bits: u8) -> Vec<f32> {
     let mut out = vec![0.0f32; codes.len()];
     for ((codes, out), &scale) in codes
         .chunks_exact(GROUP)
@@ -356,12 +479,27 @@ fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
         if scale == 0.0 {
             continue;
         }
-        let zero = -8.0 * scale;
-        for (value, &code) in out.iter_mut().zip(codes) {
-            *value = f32::from(code) * scale + zero;
+        if bits == 5 {
+            for (value, &code) in out.iter_mut().zip(codes) {
+                *value = (f32::from(code) - 16.0) * scale;
+            }
+        } else if bits == 6 {
+            for (value, &code) in out.iter_mut().zip(codes) {
+                *value = (f32::from(code) - 32.0) * scale;
+            }
+        } else {
+            let zero = -8.0 * scale;
+            for (value, &code) in out.iter_mut().zip(codes) {
+                *value = f32::from(code) * scale + zero;
+            }
         }
     }
     out
+}
+
+/// `code * s + z` with `z = -8 s`; a zero scale reconstructs 0.
+fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
+    dequant_for_bits(scales, codes, 4)
 }
 
 fn scales_f32(bits: &[u16]) -> Vec<f32> {
@@ -472,6 +610,7 @@ fn gptq_solve(
     scales: &[f32],
     perm: &[usize],
     u: &Dense,
+    bits: u8,
 ) -> Vec<u8> {
     let groups = k / GROUP;
     let mut codes = vec![0u8; rows * k];
@@ -494,7 +633,20 @@ fn gptq_solve(
                 let scale = row_scales[perm[j] / GROUP];
                 let value = row[j];
                 let (code, quantized) = if scale == 0.0 {
-                    (8u8, 0.0f64)
+                    (
+                        match bits {
+                            5 => 16u8,
+                            6 => 32u8,
+                            _ => 8u8,
+                        },
+                        0.0f64,
+                    )
+                } else if bits == 5 {
+                    let code = (value as f32 / scale + 16.0).round().clamp(0.0, 31.0);
+                    (code as u8, f64::from((code - 16.0) * scale))
+                } else if bits == 6 {
+                    let code = (value as f32 / scale + 32.0).round().clamp(0.0, 63.0);
+                    (code as u8, f64::from((code - 32.0) * scale))
                 } else {
                     let zero = -8.0f32 * scale;
                     let code = ((value as f32 - zero) / scale + 0.5)
@@ -542,6 +694,7 @@ fn refit_scales(
     rows: usize,
     k: usize,
     h: &Dense,
+    bits: u8,
 ) -> Vec<u16> {
     let groups = k / GROUP;
     let mut out = current.to_vec();
@@ -555,7 +708,12 @@ fn refit_scales(
         }
         for r in 0..rows {
             for c in 0..GROUP {
-                centered[r * GROUP + c] = f64::from(codes[r * k + b * GROUP + c]) - 8.0;
+                let code = f64::from(codes[r * k + b * GROUP + c]);
+                centered[r * GROUP + c] = match bits {
+                    5 => code - 16.0,
+                    6 => code - 32.0,
+                    _ => code - 8.0,
+                };
             }
         }
         matmul(
@@ -596,21 +754,22 @@ struct Gptq3 {
 }
 
 /// `gptq3` on one rotated matrix with its rotated, normalized Hessian.
-fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense) -> Result<Gptq3, String> {
-    let (mut scales, _rtn_codes) = sym_grid(w, rows, k);
+fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> Result<Gptq3, String> {
+    let (mut scales, _rtn_codes) = sym_grid_for_bits(w, rows, k, bits);
     let perm = argsort_descending_diagonal(h);
     let u = {
         let permuted = permute_symmetric(h, &perm);
         inverse_cholesky_upper(&permuted)?
     };
     let objective = |q: &[f32]| trace_form(&weighted_error(w, q, rows, None), rows, h);
-    let mut codes = gptq_solve(w, rows, k, &scales_f32(&scales), &perm, &u);
-    let mut score = objective(&dequant(&scales_f32(&scales), &codes));
+    let mut codes = gptq_solve(w, rows, k, &scales_f32(&scales), &perm, &u, bits);
+    let mut score = objective(&dequant_for_bits(&scales_f32(&scales), &codes, bits));
     let mut accepted = 0;
     for round in 1..=MAX_REFIT_ROUNDS {
-        let proposal = refit_scales(w, &codes, &scales, rows, k, h);
-        let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u);
-        let candidate_score = objective(&dequant(&scales_f32(&proposal), &candidate));
+        let proposal = refit_scales(w, &codes, &scales, rows, k, h, bits);
+        let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u, bits);
+        let candidate_score =
+            objective(&dequant_for_bits(&scales_f32(&proposal), &candidate, bits));
         if candidate_score >= score {
             break;
         }
@@ -732,6 +891,7 @@ pub(crate) struct ExpertReport {
 pub(crate) struct SolverConfig {
     pub(crate) alphas: Vec<f64>,
     pub(crate) awq_groups: bool,
+    pub(crate) bits: u8,
 }
 
 /// The weights of one expert (BF16 source widened to f32).
@@ -769,8 +929,15 @@ fn pack_matrix(
     k: usize,
     scales: Vec<u16>,
     codes: &[u8],
+    bits: u8,
 ) -> Result<MatrixCodes, String> {
-    MatrixCodes::from_codes(rows, k, scales, codes)
+    if bits == 6 {
+        MatrixCodes::from_codes_w6(rows, k, scales, codes)
+    } else if bits == 5 {
+        MatrixCodes::from_codes_w5(rows, k, scales, codes)
+    } else {
+        MatrixCodes::from_codes(rows, k, scales, codes)
+    }
 }
 
 /// Symmetric RTN, no fold: the record the production symmetric encoder would
@@ -779,6 +946,15 @@ pub(crate) fn rtn_record(
     layer: u32,
     expert: u32,
     weights: &ExpertWeights<'_>,
+) -> Result<ExpertRecord, String> {
+    rtn_record_with_bits(layer, expert, weights, 4)
+}
+
+pub(crate) fn rtn_record_with_bits(
+    layer: u32,
+    expert: u32,
+    weights: &ExpertWeights<'_>,
+    bits: u8,
 ) -> Result<ExpertRecord, String> {
     weights.check()?;
     let gate_rows = weights.gate_up_rows();
@@ -789,7 +965,7 @@ pub(crate) fn rtn_record(
         GATE_UP_ROTATION,
         GATE_UP_SEEDS,
     );
-    let (gate_scales, gate_codes) = sym_grid(&gate, gate_rows, weights.hidden);
+    let (gate_scales, gate_codes) = sym_grid_for_bits(&gate, gate_rows, weights.hidden, bits);
     let down = rotate_rows(
         weights.down,
         weights.hidden,
@@ -797,21 +973,27 @@ pub(crate) fn rtn_record(
         DOWN_ROTATION,
         DOWN_SEEDS,
     );
-    let (down_scales, down_codes) = sym_grid(&down, weights.hidden, weights.inter);
+    let (down_scales, down_codes) = sym_grid_for_bits(&down, weights.hidden, weights.inter, bits);
     Ok(ExpertRecord {
         layer,
         expert,
         status: RecordStatus::RtnFallback,
         alpha: 0.0,
-        gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes)?,
-        down: pack_matrix(weights.hidden, weights.inter, down_scales, &down_codes)?,
+        gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, bits)?,
+        down: pack_matrix(
+            weights.hidden,
+            weights.inter,
+            down_scales,
+            &down_codes,
+            bits,
+        )?,
     })
 }
 
 /// RTN `tr(E H E^T)` of unfolded weights, for the baseline column.
-fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense) -> f64 {
-    let (scales, codes) = sym_grid(rotated, rows, k);
-    let q = dequant(&scales_f32(&scales), &codes);
+fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> f64 {
+    let (scales, codes) = sym_grid_for_bits(rotated, rows, k, bits);
+    let q = dequant_for_bits(&scales_f32(&scales), &codes, bits);
     trace_form(&weighted_error(rotated, &q, rows, None), rows, h)
 }
 
@@ -822,6 +1004,7 @@ fn folded_down_objective(
     h: &Dense,
     sd: &[f32],
     rotation: &Fwht,
+    bits: u8,
 ) -> f64 {
     let folded = fold_down(weights.down, weights.hidden, weights.inter, sd);
     let rotated = rotate_rows(
@@ -833,7 +1016,7 @@ fn folded_down_objective(
     );
     let mut hessian = fold_hessian(h, sd);
     rotation.rotate_symmetric(&mut hessian);
-    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian)
+    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, bits)
 }
 
 /// Calibrated solve of one expert; the full pipeline of the module docs.
@@ -851,12 +1034,13 @@ pub(crate) fn solve_expert(
     let gate_rotation = Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS);
     let down_rotation = Fwht::new(DOWN_ROTATION, DOWN_SEEDS);
 
+    let bits = config.bits;
     // ── alpha search on the train down objective ──
     let mut awq_objective = Vec::with_capacity(config.alphas.len());
     let mut best: Option<(f64, f64, Vec<f32>)> = None;
     for &alpha in &config.alphas {
         let sd = awq_scales(&train.down_diagonal_raw, alpha);
-        let loss = folded_down_objective(weights, &train.down, &sd, &down_rotation);
+        let loss = folded_down_objective(weights, &train.down, &sd, &down_rotation, bits);
         awq_objective.push((alpha, loss));
         if loss.is_finite() && best.as_ref().map_or(true, |(score, _, _)| loss < *score) {
             best = Some((loss, alpha, sd));
@@ -876,7 +1060,8 @@ pub(crate) fn solve_expert(
                     &train.down_diagonal_raw[slice.clone()],
                     candidate,
                 ));
-                let loss = folded_down_objective(weights, &train.down, &proposal, &down_rotation);
+                let loss =
+                    folded_down_objective(weights, &train.down, &proposal, &down_rotation, bits);
                 if loss < score {
                     score = loss;
                     sd = proposal;
@@ -905,7 +1090,7 @@ pub(crate) fn solve_expert(
     drop(folded_gate);
     let mut gate_h = train.gate_up.clone();
     gate_rotation.rotate_symmetric(&mut gate_h);
-    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h)?;
+    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, bits)?;
     drop(gate_h);
 
     let folded_down = fold_down(weights.down, hidden, inter, &sd);
@@ -913,15 +1098,15 @@ pub(crate) fn solve_expert(
     drop(folded_down);
     let mut down_h = fold_hessian(&train.down, &sd);
     down_rotation.rotate_symmetric(&mut down_h);
-    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h)?;
+    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, bits)?;
     drop(down_h);
 
     // ── objectives, unfolded domain ──
     let gate_row_scale: Vec<f32> = (0..gate_rows)
         .map(|row| if row < inter { 1.0 } else { sd[row - inter] })
         .collect();
-    let gate_final = dequant(&scales_f32(&gate_solved.scales), &gate_solved.codes);
-    let down_final = dequant(&scales_f32(&down_solved.scales), &down_solved.codes);
+    let gate_final = dequant_for_bits(&scales_f32(&gate_solved.scales), &gate_solved.codes, bits);
+    let down_final = dequant_for_bits(&scales_f32(&down_solved.scales), &down_solved.codes, bits);
     let unfolded_gate = rotate_rows(
         weights.gate_up,
         gate_rows,
@@ -942,11 +1127,11 @@ pub(crate) fn solve_expert(
         down_rotation.rotate_symmetric(&mut down_folded);
         SplitObjectives {
             gate_up: Objective {
-                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h),
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, bits),
                 final_: trace_form(&gate_error_final, gate_rows, &gate_h),
             },
             down: Objective {
-                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain),
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, bits),
                 final_: trace_form(&down_error_final, hidden, &down_folded),
             },
         }
@@ -959,8 +1144,14 @@ pub(crate) fn solve_expert(
         expert,
         status: RecordStatus::Measured,
         alpha: alpha as f32,
-        gate_up: pack_matrix(gate_rows, hidden, gate_solved.scales, &gate_solved.codes)?,
-        down: pack_matrix(hidden, inter, down_solved.scales, &down_solved.codes)?,
+        gate_up: pack_matrix(
+            gate_rows,
+            hidden,
+            gate_solved.scales,
+            &gate_solved.codes,
+            bits,
+        )?,
+        down: pack_matrix(hidden, inter, down_solved.scales, &down_solved.codes, bits)?,
     };
     let report = ExpertReport {
         status: RecordStatus::Measured,
@@ -1273,7 +1464,8 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
     let (record, report) = match solved {
         Some(done) => done,
         None => {
-            let record = rtn_record(layer as u32, expert as u32, &weights)?;
+            let record =
+                rtn_record_with_bits(layer as u32, expert as u32, &weights, ctx.config.bits)?;
             let report = ExpertReport {
                 status: RecordStatus::RtnFallback,
                 reason: fallback_reason,
@@ -1320,6 +1512,9 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
 fn run_solve(args: &SolveArgs) -> Result<String, String> {
     if args.workers == 0 {
         return Err("--workers must be at least 1".to_string());
+    }
+    if !matches!(args.bits, 4 | 5 | 6) {
+        return Err(format!("--bits must be 4, 5, or 6, got {}", args.bits));
     }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
         return Err("--alphas must be non-negative finite numbers".to_string());
@@ -1429,6 +1624,7 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         config: SolverConfig {
             alphas: args.alphas.clone(),
             awq_groups: args.awq_groups,
+            bits: args.bits,
         },
         train,
         test,

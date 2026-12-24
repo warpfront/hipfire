@@ -2507,6 +2507,9 @@ pub(crate) struct Qwen4MoeLayerRuntime {
     /// [`MoeRouteCapability::Qt44Qt53GroupedSymmetric`]. False unless the
     /// opt-in route was requested.
     symmetric: bool,
+    /// True wire/resident dtype of this layer's routed gate/up experts (before `.shipped_layout()`
+    /// mapping), e.g. `MQ4G256V2`, `MQ4G256V2P`, `W5G256`, or `W6G256`.
+    resource_gate_up_dtype: DType,
     /// The generic-route A8 expert prefill ([`generic_route_expert_iu4`]) is wanted for this layer:
     /// `Gpu::qwen4_generic_moe_a8_requested` at load AND the layer verified symmetric. Set once by
     /// the single-card load after [`Self::verify_symmetric`], which also reserves the int8 sidecar;
@@ -6305,6 +6308,10 @@ impl Qwen4MoeLayerRuntime {
         // per-row stride; the encoded row stride is the codes plane's (`k / 2`), the
         // scale plane rides in the encoded bytes.
         let planar = gate_up_dtype.is_mq4_planar() || down_dtype.is_mq4_planar();
+        let is_non_mq4 = gate_up_dtype.is_w5()
+            || down_dtype.is_w5()
+            || gate_up_dtype.is_w6()
+            || down_dtype.is_w6();
         if planar {
             if gate_up_dtype != DType::MQ4G256V2P || down_dtype != DType::MQ4G128V2P {
                 return Err(invalid(format!(
@@ -6318,7 +6325,7 @@ impl Qwen4MoeLayerRuntime {
                      are bound to the shipped layout"
                 )));
             }
-        } else if gpu.mq4_experts_planar() {
+        } else if !is_non_mq4 && gpu.mq4_experts_planar() {
             return Err(invalid(format!(
                 "layer {layer_label} holds shipped experts but the device launchers are bound to \
                  the drop-zero planar layout"
@@ -6451,12 +6458,20 @@ impl Qwen4MoeLayerRuntime {
         let local_host_mapped = match (tier_layer.as_ref(), unit_arenas.as_ref()) {
             (Some(view), _) => view.any_host(),
             (None, Some(arenas)) => arenas.map.count(UnitTier::Host) > 0,
-            (None, None) => gate_up_source.buf.is_host_mapped(),
+            (None, None) => gate_up_source.buf.is_host_mapped() || down_source.buf.is_host_mapped(),
         };
+        if is_non_mq4 && local_host_mapped {
+            return Err(invalid(format!(
+                "layer {layer_label} routed experts ({gate_up_resource_dtype:?}/{down_resource_dtype:?}) \
+                 are host-mapped, which is unsupported because W5/W6 codecs have no host-mapped \
+                 A4/grouped fallback; keep non-MQ4 layers device-resident"
+            )));
+        }
         if matches!(
             layout,
             Qwen4ExpertTableLayout::Ep { .. } | Qwen4ExpertTableLayout::EpUnits { .. }
-        ) && (gate_up_dtype.shipped_layout() != DType::MQ4G256V2
+        ) && (is_non_mq4
+            || gate_up_dtype.shipped_layout() != DType::MQ4G256V2
             || down_dtype.shipped_layout() != DType::MQ4G128V2)
         {
             return Err(invalid(format!(
@@ -7013,6 +7028,7 @@ impl Qwen4MoeLayerRuntime {
             expert_gate_up_entries: gate_entries,
             expert_down_entries: down_entries,
             symmetric: false,
+            resource_gate_up_dtype: gate_up_resource_dtype,
             generic_a8: false,
             generic_a4: false,
             fp8: fp8_tables.is_some(),
@@ -7466,6 +7482,7 @@ impl Qwen4MoeLayerRuntime {
             expert_gate_up_entries: gate_entries,
             expert_down_entries: down_entries,
             symmetric: false,
+            resource_gate_up_dtype: gate_up_dtypes.first().copied().unwrap_or(DType::MQ4G256V2),
             generic_a8: false,
             generic_a4: false,
             fp8: false,
@@ -7697,10 +7714,12 @@ impl Qwen4MoeLayerRuntime {
             self.symmetric = false;
             return Ok(false);
         }
-        if !self.experts.is_empty() && gpu.mq4_experts_planar() {
-            // DESIGN F1: a drop-zero planar layer is symmetric by construction (the host repack
-            // verified `zp == -8*sc` on every header and dropped the zero plane, so the
-            // `qwen4_moe_sym_check` header layout it reads no longer exists).
+        let layer_auto_sym = self.resource_gate_up_dtype.is_mq4_planar()
+            || self.resource_gate_up_dtype.is_w5()
+            || self.resource_gate_up_dtype.is_w6();
+        if layer_auto_sym {
+            // DESIGN F1 (planar), W5 (5.125 bpw planar), and W6 (6.125 bpw planar) are symmetric
+            // by construction and do not carry QT44/QT53 zero-point headers.
             self.symmetric = self.qt44_qt53_formats();
             return Ok(self.symmetric);
         }
@@ -14322,6 +14341,8 @@ impl Qwen4GpuForward {
                     .weights
                     .expert_layout_planar()
                     .map_err(|error| invalid(error.to_string()))?;
+                gpu.set_w5_experts(false);
+                gpu.set_w6_experts(false);
                 gpu.set_mq4_experts_planar(planar);
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
                 let state = ep.insert(Qwen4ForwardEp::new(gpu, &bundle.config, placement, seal)?);
@@ -14400,6 +14421,57 @@ impl Qwen4GpuForward {
                     )?;
                 }
             } else {
+                // Detect non-MQ4 routed experts (`W5` or `W6`) and
+                // bind device-wide launchers before constructing layer runtimes or prewarming.
+                let mut w5_layers = 0usize;
+                let mut w6_layers = 0usize;
+                let mut other_layers = 0usize;
+                for layer_ref in &bundle.weights.layer_refs {
+                    if let Some(moe_w) = layer_ref.ffn.moe() {
+                        if let (Ok(gu), Ok(dn)) = (
+                            bundle.weights.resident(&moe_w.experts_gate_up),
+                            bundle.weights.resident(&moe_w.experts_down),
+                        ) {
+                            if gu.dtype == DType::W5G256 && dn.dtype == DType::W5G128 {
+                                w5_layers += 1;
+                            } else if gu.dtype.is_w5() || dn.dtype.is_w5() {
+                                return Err(invalid(format!(
+                                    "layer has mismatched W5 expert dtypes {:?}/{:?}",
+                                    gu.dtype, dn.dtype
+                                )));
+                            } else if gu.dtype == DType::W6G256 && dn.dtype == DType::W6G128 {
+                                w6_layers += 1;
+                            } else if gu.dtype.is_w6() || dn.dtype.is_w6() {
+                                return Err(invalid(format!(
+                                    "layer has mismatched W6 expert dtypes {:?}/{:?}",
+                                    gu.dtype, dn.dtype
+                                )));
+                            } else {
+                                other_layers += 1;
+                            }
+                        }
+                    }
+                }
+                gpu.set_w5_experts(w5_layers > 0 && w6_layers == 0 && other_layers == 0);
+                gpu.set_w6_experts(w6_layers > 0 && w5_layers == 0 && other_layers == 0);
+                let planar = if other_layers == 0 {
+                    false
+                } else {
+                    bundle
+                        .weights
+                        .expert_layout_planar()
+                        .map_err(|error| invalid(error.to_string()))?
+                };
+                if (w5_layers > 0 || w6_layers > 0)
+                    && (other_layers > 0 || (w5_layers > 0 && w6_layers > 0))
+                {
+                    eprintln!(
+                        "  qwen4 hybrid routed experts: {other_layers} MQ4 ({}) + {w5_layers} W5 + {w6_layers} W6 layers",
+                        if planar { "planar" } else { "shipped" }
+                    );
+                }
+                gpu.set_mq4_experts_planar(planar);
+                QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
                 // Initial ctor keeps the default 4 until the real need is known;
                 // the loader's post-admission prewarm (`reserve_d2_wide_rows`)
                 // sizes armed layers to the actual need once, before the first
@@ -14787,8 +14859,18 @@ impl Qwen4GpuForward {
                 let mut spill_a4_layers = 0usize;
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
+                    let layer_is_a8_only = layer.resource_gate_up_dtype.is_w5()
+                        || layer.resource_gate_up_dtype.is_w6();
+                    if layer_is_a8_only && layer.host_mapped() {
+                        return Err(invalid(format!(
+                            "layer {} routed experts ({:?}) are host-mapped, which is unsupported \
+                             because W5/W6 codecs have no host-mapped A4/grouped fallback",
+                            layer.label, layer.resource_gate_up_dtype
+                        )));
+                    }
                     layer.generic_a8 = a8_wanted && layer.symmetric;
-                    let spill_a4 = layer.symmetric
+                    let spill_a4 = !layer_is_a8_only
+                        && layer.symmetric
                         && auto_host_mapped_a4(
                             a4_requested,
                             a4_global,
@@ -14800,7 +14882,8 @@ impl Qwen4GpuForward {
                             layer.host_mapped(),
                             layer.label,
                         );
-                    layer.generic_a4 = layer.symmetric
+                    layer.generic_a4 = !layer_is_a8_only
+                        && layer.symmetric
                         && (generic_layer_a4(a4_global, a4_set, layer.label) || spill_a4);
                     spill_a4_layers += usize::from(spill_a4);
                     // Both numerics' int8/int4 scratch is reserved below for whichever layers
@@ -14891,7 +14974,15 @@ impl Qwen4GpuForward {
             // verify every qt47 projection this device reads (z == -32*s) once, before any
             // capture; one failing tensor keeps the affine route for the whole device. Under EP
             // the trunk weights are these same resident tensors (`attach_ep` adds none).
-            crate::trunk_a8::verify_trunk_a8(gpu, &bundle.weights)?;
+            let trunk_a8 = crate::trunk_a8::verify_trunk_a8(gpu, &bundle.weights)?;
+            if trunk_a8.verified() {
+                let max_k = bundle
+                    .config
+                    .hidden_size
+                    .max(bundle.config.linear_num_value_heads * bundle.config.linear_value_head_dim)
+                    .max(bundle.config.num_attention_heads * bundle.config.head_dim);
+                let _ = gpu.reserve_int8_mmq(max_k, max_chunk.min(512));
+            }
             // Int8 routed-down route (`HIPFIRE_QWEN4_MOE_DOWN_A8`, gfx1201): one verdict per
             // device from the per-layer symmetric flags just taken (gate/up AND down verified, host-
             // mapped layers included). Under EP the verdict is taken on the full tables in `attach_ep`.
@@ -15085,13 +15176,16 @@ impl Qwen4GpuForward {
                 .into_iter()
                 .map(|reference| dense_ref(&bundle.weights, reference))
                 .collect::<Result<Vec<_>, _>>()?;
-            // Every source BF16 with `k % 32 == 0`; the `Q8G256` copies also the shapes its
-            // kernels serve (HC down `[256, 8192]`, HC up `[8192, 256]`, shared gate / up
-            // `[512, 2048]`, shared down `[2048, 512]`).
+            // Every source BF16 (or HC8E4M3Row for HC mixer slots 0..4, which run their own
+            // PeaceMaker HC8 kernels and need no Q8 decode copy) with `k % 32 == 0`; the
+            // `Q8G256` copies also match the shapes its kernels serve (HC down `[256, 8192]`,
+            // HC up `[8192, 256]`, shared gate / up `[512, 2048]`, shared down `[2048, 512]`).
             let admitted = |kind: DecodeCopyKind| {
                 sources.iter().enumerate().all(|(index, weight)| {
                     let slot = index % kind.slots();
-                    weight.dtype == DType::BF16
+                    let dtype_ok = weight.dtype == DType::BF16
+                        || (slot < 4 && weight.dtype == DType::HC8E4M3Row);
+                    dtype_ok
                         && weight.k % 32 == 0
                         && match (kind, slot) {
                             (DecodeCopyKind::Q8Full, _) => true,
@@ -15118,13 +15212,23 @@ impl Qwen4GpuForward {
                     ));
                 }
                 let built = kind.slots();
+                let has_hc8 = sources.iter().any(|w| w.dtype == DType::HC8E4M3Row);
                 for (index, weight) in sources.into_iter().enumerate() {
-                    decode_q8.push(match kind {
-                        DecodeCopyKind::Q8Full => {
-                            gpu.quantize_bf16_q8_0(weight.buf, weight.m, weight.k)?
-                        }
-                        DecodeCopyKind::Q8g => {
-                            gpu.quantize_bf16_q8g256(weight.buf, weight.m, weight.k)?
+                    let slot = index % built;
+                    // HC8 slots (0..4) use their own PeaceMaker HC8 kernels; when HC8 is active,
+                    // also keep router (slot 7) and shared-expert selector (slot 8) in exact BF16
+                    // (0 us speed delta, eliminates Q8 routing flips).
+                    let skip_copy = weight.dtype == DType::HC8E4M3Row || (slot >= 7 && has_hc8);
+                    decode_q8.push(if skip_copy {
+                        absent_decode_copy()
+                    } else {
+                        match kind {
+                            DecodeCopyKind::Q8Full => {
+                                gpu.quantize_bf16_q8_0(weight.buf, weight.m, weight.k)?
+                            }
+                            DecodeCopyKind::Q8g => {
+                                gpu.quantize_bf16_q8g256(weight.buf, weight.m, weight.k)?
+                            }
                         }
                     });
                     // The slots past the kind's own hold placeholders, so a layer's copies sit

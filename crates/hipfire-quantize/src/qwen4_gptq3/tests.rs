@@ -204,6 +204,7 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
     let config = SolverConfig {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
+        bits: 4,
     };
     let (record, report) = solve_expert(
         4,
@@ -288,8 +289,8 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let rotated = rotate_rows(&gate, rows, HIDDEN, GATE_UP_ROTATION, GATE_UP_SEEDS);
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
-    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h);
+    let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 4).unwrap();
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4);
     let q = dequant(&scales_f32(&solved.scales), &solved.codes);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
@@ -424,6 +425,7 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         awq_groups: false,
         experts: None,
         force: false,
+        bits: 4,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
     let partial = SolveArgs {
@@ -547,5 +549,53 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         awq_groups: args.awq_groups,
         experts: args.experts.clone(),
         force: args.force,
+        bits: args.bits,
+    }
+}
+
+#[test]
+fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    for (bits, group_bytes) in [(5u8, 82usize), (6u8, 98usize)] {
+        let config = SolverConfig {
+            alphas: DEFAULT_ALPHAS.to_vec(),
+            awq_groups: false,
+            bits,
+        };
+        let (record, report) = solve_expert(
+            0,
+            1,
+            &ExpertWeights {
+                gate_up: &gate,
+                down: &down,
+                hidden: HIDDEN,
+                inter: INTER,
+            },
+            &train,
+            None,
+            &config,
+        )
+        .unwrap();
+        let obj = report.train.expect("train objective present");
+        assert!(obj.gate_up.final_ < obj.gate_up.rtn, "bits={bits} gate_up");
+        assert!(obj.down.final_ < obj.down.rtn, "bits={bits} down");
+        let encoded = record.encode();
+        let decoded = ExpertRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded, record, "QXC1 roundtrip bits={bits}");
+        let packed_gu = if bits == 5 {
+            record.gate_up.pack_w5().unwrap()
+        } else {
+            record.gate_up.pack_w6().unwrap()
+        };
+        assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * group_bytes);
+        let packed_dn = if bits == 5 {
+            record.down.pack_w5().unwrap()
+        } else {
+            record.down.pack_w6().unwrap()
+        };
+        assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * group_bytes);
     }
 }
