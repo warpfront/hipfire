@@ -2154,6 +2154,24 @@ pub(crate) const MTP_TAPE_WINDOW_COST_GFX1201: [f32; 8] =
 pub(crate) const MTP_TAPE_WINDOW_COST_GFX1151: [f32; 8] =
     [1.0, 1.32, 1.50, 1.86, 2.04, 2.35, 2.66, 2.97];
 
+/// AR tokens of a tape-priced request's first chooser retirement; each further
+/// retirement before an epoch reaches [`TAPE_RETIRE_SETTLED_WINDOWS`] windows doubles
+/// it, up to [`TAPE_RETIRE_GAP_MAX`]. R9700, tuned on half of the prompts against a
+/// fixed 50: first gaps 8, 12, 16 and 25 all beat it; 8 had the best mean.
+const TAPE_RETIRE_GAP_FIRST: usize = 8;
+/// The longest chooser retirement of a tape-priced request (the count floor's
+/// shortest re-entry gap, `fixed_reentry_gap(0.0)`).
+const TAPE_RETIRE_GAP_MAX: usize = 50;
+/// Windows an epoch of a tape-priced request runs before its retirements count as
+/// isolated again.
+const TAPE_RETIRE_SETTLED_WINDOWS: usize = 8;
+
+/// The AR tokens of a tape-priced request's chooser retirement after `streak`
+/// consecutive ones: 8, 16, 32, then 50.
+fn tape_retire_gap(streak: u32) -> usize {
+    (TAPE_RETIRE_GAP_FIRST << streak.min(8)).min(TAPE_RETIRE_GAP_MAX)
+}
+
 /// `HIPFIRE_QWEN4_MTP_G942_DEPTH=<k>` (gfx942 only, developer knob): every
 /// native window drafts exactly `min(k, budget)` tokens on the batched route
 /// (`0` = the interleaved route), with no AR floor, no calibration and no
@@ -4019,6 +4037,13 @@ pub struct Qwen4MtpDrafter {
     /// request's chooser and its count-priced retire floor ([`Self::exact_cost`]). `None`
     /// otherwise; cleared by `configure_request`.
     tape_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
+    /// A tape-priced request's chooser retirement ([`Self::bind_tape_floor`]): AR tokens
+    /// left before its fresh epoch, consecutive retirements without an epoch that
+    /// reached [`TAPE_RETIRE_SETTLED_WINDOWS`] windows, and the current epoch's window
+    /// count. Cleared by `configure_request`.
+    tape_gap_left: usize,
+    tape_retire_streak: u32,
+    tape_epoch_windows: usize,
     /// The current request's count-priced retire floor is pinned from
     /// [`Self::exact_window_cost`] ([`Self::exact_retire_bind`]). The floor is
     /// `self.floor` driven through its fixed-window entry points, which read
@@ -5771,6 +5796,9 @@ impl Qwen4MtpDrafter {
             g942: false,
             exact_window_cost: None,
             tape_window_cost: None,
+            tape_gap_left: 0,
+            tape_retire_streak: 0,
+            tape_epoch_windows: 0,
             exact_retire_pinned: false,
             g942_cost_ms: MTP_WINDOW_COST_MS_GFX942,
             g942_depth: Ok(None),
@@ -6427,14 +6455,29 @@ impl Qwen4MtpDrafter {
     /// gfx942 prices every depth from its measured table from the first
     /// window (the prior agreement included): its depth >= 2 windows cost
     /// several tokens, so the K=3 start would run the request's probe
-    /// windows at a measured loss.
+    /// windows at a measured loss. A greedy request priced by the measured tape costs
+    /// ([`Self::bind_tape_floor`]) asks that table only whether any depth beats an AR
+    /// token; the depth itself stays the floor-off chooser's (its deeper picks pay on
+    /// predictable text), or the tape table's where that chooser would interleave.
     fn batched_depth(&self, k: usize) -> usize {
         if self.g942 {
             economics_batched_depth(&self.agreement, k, &g942_cost_ratios(&self.g942_cost_ms))
         } else if self.agreement.iter().all(|&entry| entry == AGREEMENT_PRIOR) {
             k.min(3)
-        } else if let Some(cost) = self.exact_cost() {
+        } else if let Some(cost) = self
+            .exact_window_cost
+            .as_ref()
+            .filter(|_| self.exact_rows_cap().is_some())
+        {
             economics_batched_depth(&self.agreement, k, cost)
+        } else if let Some(cost) = self.tape_window_cost.as_ref() {
+            match economics_batched_depth(&self.agreement, k, cost) {
+                0 => 0,
+                tape => match self.floor.provisional_depth(&self.agreement, k) {
+                    0 => tape,
+                    depth => depth,
+                },
+            }
         } else {
             self.floor.provisional_depth(&self.agreement, k)
         }
@@ -6518,6 +6561,13 @@ impl Qwen4MtpDrafter {
         });
         if !was_retired && self.floor.retired() {
             self.stats.mtp_retired = true;
+            self.tape_gap_left = 0;
+        }
+        if self.tape_window_cost.is_some() {
+            self.tape_epoch_windows += 1;
+            if self.tape_epoch_windows >= TAPE_RETIRE_SETTLED_WINDOWS {
+                self.tape_retire_streak = 0;
+            }
         }
     }
 
@@ -6534,9 +6584,16 @@ impl Qwen4MtpDrafter {
             settled: 1,
             rows: 0,
         });
+        if was_retired && self.floor.retired() && self.tape_gap_left > 0 {
+            self.tape_gap_left -= 1;
+            if self.tape_gap_left == 0 {
+                self.floor.rearm_fixed();
+            }
+        }
         if was_retired && !self.floor.retired() {
             self.agreement.fill(AGREEMENT_PRIOR);
             self.stats.mtp_retired = false;
+            self.tape_epoch_windows = 0;
         }
     }
 
@@ -9495,14 +9552,15 @@ impl Qwen4MtpDrafter {
         // A sampled request on a row-exact cell, or a greedy request priced by the
         // measured tape costs, whose chooser finds no depth worth more than one AR
         // token retires to the AR step, priced by the same count-only floor
-        // ([`Self::exact_retire_active`]). A tape request takes the rule's shortest
-        // re-entry gap (no probe deficit, 50 AR tokens): its probe windows cost
-        // ~1.6 AR tokens and its prose alternates between paying and losing
-        // stretches (R9700, tuned on half of the prompts: 50 beat 25, 35, 70, 95,
-        // 150 and 300 AR tokens).
+        // ([`Self::exact_retire_active`]). A tape request takes no probe deficit and a
+        // short first gap that doubles while its retirements follow each other
+        // ([`tape_retire_gap`]): its prose alternates between paying and losing
+        // stretches, and a short gap catches the paying ones.
         if !forced && depth == 0 && k > 0 && !ngram_hit && self.exact_retire_active() {
             let probe = k.min(3);
             let deficit = if self.tape_window_cost.is_some() {
+                self.tape_gap_left = tape_retire_gap(self.tape_retire_streak);
+                self.tape_retire_streak = self.tape_retire_streak.saturating_add(1);
                 0.0
             } else {
                 self.exact_cost()
@@ -11678,6 +11736,9 @@ impl MtpDrafter for Qwen4MtpDrafter {
         self.floor.clear_call_log();
         self.exact_retire_pinned = false;
         self.tape_window_cost = None;
+        self.tape_gap_left = 0;
+        self.tape_retire_streak = 0;
+        self.tape_epoch_windows = 0;
         self.floor.reset_request(
             singleton_floor_min_windows(),
             self.agreement_decay,
@@ -14567,8 +14628,10 @@ mod tests {
     fn greedy_tape_request_retires_to_ar_instead_of_interleaving() {
         // Nothing accepted: the measured tape prices find no depth above an AR
         // token, so the request runs head-free AR for the re-entry gap (never the
-        // interleaved route, which costs more per token than AR), then probes again.
-        let lost = tape_route_script(0, 300);
+        // interleaved route, which costs more per token than AR), then probes again;
+        // retirements that follow each other double the gap up to the floor's
+        // shortest re-entry gap.
+        let lost = tape_route_script(0, 600);
         assert_eq!(lost[0], WindowRoute::Native { depth: 3 });
         let first = lost
             .iter()
@@ -14578,12 +14641,21 @@ mod tests {
         assert!(lost[..first]
             .iter()
             .all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
-        let gap = lost[first..]
-            .iter()
-            .take_while(|r| **r == WindowRoute::ArRetired)
-            .count();
-        assert_eq!(gap, hipfire_runtime::spec_economics::fixed_reentry_gap(0.0));
-        assert_eq!(lost[first + gap], WindowRoute::Native { depth: 3 });
+        let mut gaps = Vec::new();
+        let mut i = first;
+        while i < lost.len() && gaps.len() < 5 {
+            let gap = lost[i..]
+                .iter()
+                .take_while(|r| **r == WindowRoute::ArRetired)
+                .count();
+            if gap > 0 {
+                gaps.push(gap);
+                assert_eq!(lost.get(i + gap), Some(&WindowRoute::Native { depth: 3 }));
+            }
+            i += gap.max(1);
+        }
+        let max = hipfire_runtime::spec_economics::fixed_reentry_gap(0.0);
+        assert_eq!(gaps, [8, 16, 32, max, max]);
         // A request whose drafts are accepted keeps drafting.
         assert!(tape_route_script(7, 120)
             .iter()
