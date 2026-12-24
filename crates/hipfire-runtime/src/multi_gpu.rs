@@ -510,10 +510,12 @@ impl Gpus {
                 std::process::abort();
             }
         }
-        let guard = AbortOnUnwind;
         // SAFETY: the value is written back below before `gpu` is observable
         // again; any unwind in between aborts instead of dropping it twice.
         let mut gpus = Self::single(unsafe { std::ptr::read(gpu) }, n_layers);
+        // Declared after `gpus` so that it drops first: an unwind aborts
+        // before the copy's `Gpu::drop` can run.
+        let guard = AbortOnUnwind;
         gpus.mesh = mesh.clone();
         // A quarantine leaves the device here, so it always goes back.
         gpus.mesh_execution.lent = true;
