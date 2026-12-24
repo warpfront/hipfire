@@ -24472,15 +24472,19 @@ impl Gpu {
         // attn_gate/k/v shapes and at B=2..3 — the m/k gate names exactly
         // the gate/up/down class (both dims >= 6656) so those keep the
         // current route. `k % 256 == 0` below is the MMQ body's
-        // group-stride invariant (the caller's job, not asserted at
-        // runtime). The batch upper bound keeps prefill chunks (batch
-        // above 16) on the current route: the microbench measured only
-        // B = 1..16, and the win is the verify window (trace B = 2..9).
+        // group-stride invariant (always true for this format; kept as
+        // documentation). The batch upper bound keeps prefill chunks
+        // (batch above 16) on the current route: the microbench measured
+        // only B = 1..9 and 16, and the win is the verify window
+        // (trace B = 2..9). NOTE: prefill tail chunks of 4..16 rows and
+        // short prompts also fall in this batch range and take MMQ here.
         // Zero-init Y and run the residual MMQ kernel
         // (Y += collapses to =); the mmq_screen consult mirrors the
         // residual dispatcher so rejected weights keep the current path.
-        // Greedy ids stay byte-equal to the pre-change route (hardware
-        // check, HIPF-1678 evidence).
+        // The MMQ route changes the logits (Q8_1 activation quantize and a
+        // different summation order, ~1e-6 relative drift); greedy ids
+        // stayed equal to the pre-change route on the tested prompts
+        // (HIPF-1678 evidence), which is not a byte-equality guarantee.
         if (4..=16).contains(&batch_size)
             && m >= 6_656
             && k >= 6_656

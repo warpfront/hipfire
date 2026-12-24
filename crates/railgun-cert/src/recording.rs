@@ -3981,6 +3981,12 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "rdna-compute/src/gemm.rs",
+        function: "gemm_hfq4g256_batched_lmhead",
+        occurrences: 1,
+        decisions: &["gfx906-cdna3-prefill-routes"],
+    },
+    Site {
+        file: "rdna-compute/src/gemm.rs",
         function: "gemm_hfq4g256_mmq_set_gfx906",
         occurrences: 2,
         decisions: &["gfx906-mmq-debug-assert"],

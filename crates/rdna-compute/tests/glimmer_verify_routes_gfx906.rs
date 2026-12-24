@@ -9,11 +9,14 @@
 //!
 //! - HEAD: `gemm_q8_0_batched_f32_chunked` at the lm_head class
 //!   (n <= 16, m >= 32768, k > Q8_0_DECODE_WIDE_MAX_K, k % 32 == 0) holds
-//!   the exact bytes of a direct `gemm_q8_0_batched_wide_exact` call.
+//!   the exact bytes of a direct `gemm_q8_0_batched_wide_exact` call, and
+//!   those bytes differ from the old scalar `gemm_q8_0_batched` route (the
+//!   arm must actually fire; a vacuous pass is a failure).
 //!   Out-of-class calls keep the scalar `gemm_q8_0_batched` bytes.
 //! - MQ4: `gemm_hfq4g256_batched_lmhead` at the wide-projection class
 //!   (batch in 4..=16, m >= 6656, k >= 6656, k % 256 == 0) holds the bytes
-//!   of zero-init Y plus a direct `gemm_hfq4g256_residual_mmq_gfx906` call.
+//!   of zero-init Y plus a direct `gemm_hfq4g256_residual_mmq_gfx906` call,
+//!   and those bytes differ from the old `gemm_hfq4g256` route.
 //!   Below the cutoff, above the measured batch range, and on the narrower
 //!   q/o/attn_gate/k/v shapes it keeps the current `gemm_hfq4g256` bytes.
 //!
@@ -102,6 +105,18 @@ fn check_head_class(gpu: &mut Gpu, seed: &mut u64) {
             got, want,
             "head class n={n}: chunked call must hold the wide_exact bytes \
              (pins the arm order against the HIPF-1663 few-row arm at n in 2..=8)"
+        );
+        // The arm must actually fire: the wide_exact bytes differ from the
+        // old scalar route on this input (HIPF-1726 probe: 82-89 % of words
+        // differ at these shapes), so a route regression cannot pass
+        // vacuously through the assert_eq above.
+        let y_old = gpu.zeros(&[n * M_HEAD], DType::F32).expect("alloc y old");
+        gpu.gemm_q8_0_batched(&w, &x, &y_old, M_HEAD, K_HEAD, n)
+            .expect("scalar call");
+        assert_ne!(
+            got,
+            bits(gpu, &y_old),
+            "head class n={n}: wide_exact bytes must differ from the old scalar route"
         );
     }
     // n = 17: above the arm's n <= 16 bound, scalar in every arm order.
@@ -204,6 +219,14 @@ fn check_mq4_class(gpu: &mut Gpu, seed: &mut u64) {
             got, want,
             "MQ4 wide-projection class B={b}: lmhead call must hold the \
              zero-init + direct MMQ gfx906 bytes"
+        );
+        // The arm must actually fire: the MMQ bytes differ from the old
+        // scalar route on this input (HIPF-1726 probe: 80-92 % of words
+        // differ at these shapes).
+        assert_ne!(
+            got,
+            direct_scalar_hfq4(gpu, &w, &x, M_MQ4, K_MQ4, b),
+            "MQ4 wide-projection class B={b}: MMQ bytes must differ from the old route"
         );
     }
 }
