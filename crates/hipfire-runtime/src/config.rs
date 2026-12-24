@@ -602,8 +602,10 @@ pub struct RuntimeConfig {
     /// re-read from the environment on hot paths.
     pub npu_spillover: bool,
     /// `memory.embed_host` / `HIPFIRE_EMBED_HOST` (default on): a Qwen3.5-family
-    /// load on a discrete GPU places its untied passthrough token embedding in
-    /// pinned host RAM. Read by the loader and the capacity projection.
+    /// load on a discrete GPU, or a single-card Qwen4 load on gfx1201 (0.50 GiB
+    /// for 35B, 0.63 GiB for Flash-Next), places its untied passthrough token
+    /// embedding in pinned host RAM. Read by the loader and the capacity
+    /// projection.
     pub embed_host: bool,
     /// `generation.engine_loop` / `HIPFIRE_ENGINE_LOOP`: `Some(true)` =
     /// `engine`, `Some(false)` = `legacy`, `None` = `auto` (default), which

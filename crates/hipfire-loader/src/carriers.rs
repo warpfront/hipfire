@@ -5085,6 +5085,73 @@ fn qwen4_apply_ep_embed_host(
     qwen4_place_ep_embed_host(weights, ranks, arch, env.as_deref())
 }
 
+/// Pure predicate for single-card Qwen4 embedding-table host placement
+/// (`memory.embed_host` / `HIPFIRE_EMBED_HOST`): applies only on `gfx1201`
+/// single-card loads (no EP, no PP band) when `memory.embed_host` is enabled
+/// and the HIP runtime is armed (or not yet loaded) so `hipHostMalloc` will
+/// not trip `check_qwen4_host_map_reclaim`.
+fn qwen4_single_card_embed_host(
+    is_gfx1201: bool,
+    ep: bool,
+    band: bool,
+    embed_host_cfg: bool,
+    reclaim_armed: bool,
+) -> bool {
+    is_gfx1201 && !ep && !band && embed_host_cfg && reclaim_armed
+}
+
+/// Apply [`qwen4_single_card_embed_host`] to a single-card manifest. Leaves
+/// `weights` untouched when the predicate is false. Returns whether the table
+/// was moved to pinned host RAM.
+fn qwen4_place_single_card_embed_host(
+    weights: &mut [hipfire_runtime::weight_manifest::WeightEntry],
+    is_gfx1201: bool,
+    ep: bool,
+    band: bool,
+    embed_host_cfg: bool,
+    reclaim_armed: bool,
+) -> bool {
+    qwen4_single_card_embed_host(is_gfx1201, ep, band, embed_host_cfg, reclaim_armed)
+        && hipfire_arch_qwen4::expert_residency::place_embedding_host(weights) > 0
+}
+
+/// Move a host-mapped Qwen4 embedding table back to device VRAM. Used when a
+/// single-card load that only host-maps the table falls back to VRAM because
+/// host RAM/GTT cannot accommodate it or `hipHostMalloc` fails.
+fn qwen4_restore_embedding_resident(
+    weights: &mut [hipfire_runtime::weight_manifest::WeightEntry],
+) -> bool {
+    let mut restored = false;
+    for entry in weights.iter_mut() {
+        if entry.name == hipfire_arch_qwen4::weights::QWEN4_EMBED
+            && entry.residency == hipfire_runtime::weight_manifest::WeightResidency::HostMapped
+            && !matches!(
+                entry.policy,
+                hipfire_runtime::weight_manifest::ShardPolicy::Tied { .. }
+            )
+        {
+            entry.residency = hipfire_runtime::weight_manifest::WeightResidency::Resident;
+            restored = true;
+        }
+    }
+    restored
+}
+
+/// Whether the embedding table is the only `HostMapped` entry in `weights`.
+fn qwen4_only_embed_host_mapped(weights: &[hipfire_runtime::weight_manifest::WeightEntry]) -> bool {
+    let mut saw_embed = false;
+    for entry in weights {
+        if entry.residency == hipfire_runtime::weight_manifest::WeightResidency::HostMapped {
+            if entry.name == hipfire_arch_qwen4::weights::QWEN4_EMBED {
+                saw_embed = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_embed
+}
+
 /// The AR-lane reservation a load's [`BatchLoadRequest`] asks of an
 /// expert-parallel split, resolved to one rank's lane-store bytes
 /// (`lane_bytes(lanes, row_budget)`, `None` on overflow). `None` when the
@@ -7495,8 +7562,11 @@ fn load_qwen4_rank_unscoped(
     let mut manifest = receipt.manifest;
     // Expert parallelism: the routed expert stacks (trunk and MTP head)
     // are declared expert-sharded; rank `r` uploads experts `e % N == r`
-    // compactly. The single-device manifest is not touched.
-    let embed_host = match ep {
+    // compactly, and EP on gfx1201 places the embedding table in host RAM here.
+    // Single-card gfx1201 (`ep.is_none() && band.is_none()`) checks
+    // `memory.embed_host`, process reclaim arming, and host RAM/GTT headroom
+    // below before sizing `placement_inputs`.
+    let mut embed_host = match ep {
         Some(placement) => {
             manifest = manifest
                 .with_expert_parallel(placement)
@@ -7730,13 +7800,13 @@ fn load_qwen4_rank_unscoped(
             .map(|info| info.data_size as u64)
         })
     };
-    // Expert parallelism with the embedding table in pinned host RAM
-    // ([`qwen4_apply_ep_embed_host`], applied to the manifest above): the
-    // placement census below leaves it out of the non-expert device bytes and
-    // the host RAM/GTT checks count it in every rank's pinned bytes.
-    // Only the embedding table is host-mapped in this manifest so far (the
-    // routed experts are placed below), so its pinned bytes are the whole sum.
-    let embed_pinned_bytes = if embed_host {
+    // Embedding table in pinned host RAM (EP via [`qwen4_apply_ep_embed_host`]
+    // above, or single-card gfx1201 via [`qwen4_place_single_card_embed_host`]
+    // right after host RAM/GTT headroom is sampled below): the placement census
+    // leaves it out of non-expert device bytes and the host RAM/GTT checks
+    // count it in pinned bytes. Only the embedding table is host-mapped in this
+    // manifest so far (routed experts are placed below).
+    let mut embed_pinned_bytes = if embed_host {
         residency::host_mapped_bytes(&manifest.weights, bytes_of)
             .map_err(|error| format!("qwen4: {error}"))?
     } else {
@@ -7815,6 +7885,77 @@ fn load_qwen4_rank_unscoped(
         .ok();
     let preallocation_host_ram = hipfire_runtime::offload::pinnable_host_ram(Some(&*ctx.gpu));
     let preallocation_gtt = hipfire_runtime::offload::gtt_budget();
+    // Single-card gfx1201 embedding-table host placement (`memory.embed_host`):
+    // decided here, after host RAM/GTT headroom is sampled and before
+    // `placement_inputs` sizes VRAM residency. If the daemon's HIP runtime
+    // loaded unarmed (e.g. after switching from another model) or the pinned
+    // table does not fit in host RAM/GTT, keep the table in VRAM with one log
+    // line instead of refusing a load that fits on the card.
+    if qwen4_single_card_embed_host(
+        ctx.gpu.arch_caps.is_gfx1201(),
+        ep.is_some(),
+        band.is_some(),
+        hipfire_runtime::config::get().embed_host,
+        true,
+    ) {
+        let reclaim_armed = hip_bridge::qwen4_host_mapping_permitted();
+        if !reclaim_armed {
+            eprintln!(
+                "  qwen4: embedding table stays in VRAM (memory.embed_host: HIP runtime loaded \
+                 without HSA_USERPTR_FOR_PAGED_MEM=0)"
+            );
+        } else if let Some(candidate_bytes) = manifest
+            .weights
+            .iter()
+            .find(|entry| {
+                entry.name == hipfire_arch_qwen4::weights::QWEN4_EMBED
+                    && entry.residency
+                        == hipfire_runtime::weight_manifest::WeightResidency::Resident
+                    && !matches!(
+                        entry.policy,
+                        hipfire_runtime::weight_manifest::ShardPolicy::Tied { .. }
+                    )
+            })
+            .and_then(&bytes_of)
+            .map(|bytes| bytes + residency::HOST_MAPPED_PAD_BYTES)
+        {
+            let fits_host = residency::check_host_ram(candidate_bytes, preallocation_host_ram)
+                .and_then(|()| residency::check_gtt_cap(candidate_bytes, preallocation_gtt))
+                .and_then(|()| {
+                    ctx.gpu
+                        .emu_check_host_allocation(candidate_bytes, true)
+                        .map_err(|error| error.to_string())
+                });
+            match fits_host {
+                Ok(()) => {
+                    if qwen4_place_single_card_embed_host(
+                        &mut manifest.weights,
+                        ctx.gpu.arch_caps.is_gfx1201(),
+                        ep.is_some(),
+                        band.is_some(),
+                        hipfire_runtime::config::get().embed_host,
+                        reclaim_armed,
+                    ) {
+                        embed_host = true;
+                        embed_pinned_bytes = candidate_bytes;
+                        eprintln!(
+                            "  qwen4: embedding table host-mapped (memory.embed_host: {:.2} GiB \
+                             pinned host RAM, {} MiB VRAM freed)",
+                            embed_pinned_bytes as f64 / (1u64 << 30) as f64,
+                            (embed_pinned_bytes - residency::HOST_MAPPED_PAD_BYTES) / MIB,
+                        );
+                    }
+                }
+                Err(_) => {
+                    eprintln!(
+                        "  qwen4: embedding table stays in VRAM (memory.embed_host: {:.2} GiB \
+                         table does not fit in pinnable host RAM/GTT)",
+                        candidate_bytes as f64 / (1u64 << 30) as f64,
+                    );
+                }
+            }
+        }
+    }
     // The `.hc8` sidecar's per-tensor sizes, resolved once above (`hc8_sidecar`): the expert-
     // parallel census charges the HC mixers at their E4M3 size (`qwen4_ep_hc8_saving`). A
     // pipeline band (and an EP-less load, whose saving is 0) charges nothing.
@@ -9437,9 +9578,11 @@ fn load_qwen4_rank_unscoped(
             );
         }
     } else if embed_host {
-        // A fully resident EP split pins only the embedding table, one copy per
-        // rank that has not pinned yet: the same host RAM/GTT checks the
-        // spilled placement above makes.
+        // A fully resident load pins only the embedding table (one copy per
+        // rank that has not pinned yet on EP, or one copy on single-card
+        // gfx1201): run the same host RAM/GTT checks as the spilled placement
+        // above. On single-card loads where only the table is host-mapped,
+        // fall back to VRAM with a log line instead of failing the load.
         let rank_host_bytes =
             residency::host_mapped_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
                 .map_err(|error| format!("qwen4: {error}"))?;
@@ -9447,13 +9590,26 @@ fn load_qwen4_rank_unscoped(
         let host_check_bytes;
         (host_check_bytes, ep_later_host_bytes) =
             qwen4_ep_host_ledger(&rank_host_bytes, own_rank, ep_reserve_mirror_bytes);
-        residency::check_host_ram(host_check_bytes, preallocation_host_ram)
-            .map_err(|error| format!("qwen4: {error}"))?;
-        residency::check_gtt_cap(host_check_bytes, preallocation_gtt)
-            .map_err(|error| format!("qwen4: {error}"))?;
-        ctx.gpu
-            .emu_check_host_allocation(host_check_bytes, true)
-            .map_err(|error| format!("qwen4: {error}"))?;
+        let host_ok = residency::check_host_ram(host_check_bytes, preallocation_host_ram)
+            .and_then(|()| residency::check_gtt_cap(host_check_bytes, preallocation_gtt))
+            .and_then(|()| {
+                ctx.gpu
+                    .emu_check_host_allocation(host_check_bytes, true)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = host_ok {
+            if ep.is_none() && qwen4_restore_embedding_resident(&mut manifest.weights) {
+                embed_host = false;
+                embed_pinned_bytes = 0;
+                eprintln!(
+                    "  qwen4: embedding table stays in VRAM (memory.embed_host: {:.2} GiB \
+                     table does not fit in pinnable host RAM/GTT)",
+                    host_check_bytes as f64 / (1u64 << 30) as f64,
+                );
+            } else {
+                return Err(format!("qwen4: {error}"));
+            }
+        }
     }
     if expert_cache.is_none() && placement.is_none() && moe_layers > 0 {
         hipfire_config::load_summary::note(
@@ -10123,15 +10279,42 @@ fn load_qwen4_rank_unscoped(
             payload_source,
         )
     } else {
-        hipfire_runtime::weight_store::fulfill_manifest_from_payloads_direct(
+        match hipfire_runtime::weight_store::fulfill_manifest_from_payloads_direct(
             &manifest.weights,
             &mesh,
             config.num_hidden_layers,
             ctx.gpu,
             expected,
             direct_source.as_ref(),
-            payload_source,
-        )
+            &payload_source,
+        ) {
+            Ok(tx) => Ok(tx),
+            Err(error)
+                if embed_host
+                    && ep.is_none()
+                    && band.is_none()
+                    && qwen4_only_embed_host_mapped(&manifest.weights)
+                    && error
+                        .to_string()
+                        .contains(hipfire_arch_qwen4::weights::QWEN4_EMBED) =>
+            {
+                qwen4_restore_embedding_resident(&mut manifest.weights);
+                eprintln!(
+                    "  qwen4: pinned host allocation failed for embedding table ({error}); \
+                     falling back to VRAM"
+                );
+                hipfire_runtime::weight_store::fulfill_manifest_from_payloads_direct(
+                    &manifest.weights,
+                    &mesh,
+                    config.num_hidden_layers,
+                    ctx.gpu,
+                    expected,
+                    direct_source.as_ref(),
+                    &payload_source,
+                )
+            }
+            Err(error) => Err(error),
+        }
     }
     .map_err(|error| format!("qwen4: manifest fulfillment failed: {error}"))?;
     if let Some(path) = digest_path.as_deref() {
@@ -18399,7 +18582,11 @@ mod qwen4_backing_tests {
 
 #[cfg(test)]
 mod qwen4_ep_embed_host_tests {
-    use super::{qwen4_ep_embed_host, qwen4_place_ep_embed_host};
+    use super::{
+        qwen4_ep_embed_host, qwen4_only_embed_host_mapped, qwen4_place_ep_embed_host,
+        qwen4_place_single_card_embed_host, qwen4_restore_embedding_resident,
+        qwen4_single_card_embed_host,
+    };
     use hipfire_arch_qwen4::expert_residency as residency;
     use hipfire_arch_qwen4::weights::QWEN4_EMBED;
     use hipfire_runtime::weight_manifest::{PinTarget, ShardPolicy, WeightEntry, WeightResidency};
@@ -18500,6 +18687,55 @@ mod qwen4_ep_embed_host_tests {
             Ok(vec![pinned; 2])
         );
         assert_eq!(residency::host_mapped_bytes(&weights, bytes_of), Ok(pinned));
+    }
+
+    #[test]
+    fn qwen4_single_card_embed_host_predicate_gates_arch_topology_config_and_reclaim() {
+        assert!(qwen4_single_card_embed_host(true, false, false, true, true));
+        // Non-gfx1201, EP, PP band, config off, or unarmed daemon all stay in VRAM.
+        assert!(!qwen4_single_card_embed_host(
+            false, false, false, true, true
+        ));
+        assert!(!qwen4_single_card_embed_host(true, true, false, true, true));
+        assert!(!qwen4_single_card_embed_host(true, false, true, true, true));
+        assert!(!qwen4_single_card_embed_host(
+            true, false, false, false, true
+        ));
+        assert!(!qwen4_single_card_embed_host(
+            true, false, false, true, false
+        ));
+    }
+
+    #[test]
+    fn qwen4_single_card_embed_host_places_and_restores_only_the_embed_entry() {
+        let mut weights = manifest();
+        assert!(!qwen4_place_single_card_embed_host(
+            &mut weights,
+            true,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert_eq!(weights, manifest());
+        assert!(qwen4_place_single_card_embed_host(
+            &mut weights,
+            true,
+            false,
+            false,
+            true,
+            true
+        ));
+        assert_eq!(weights[0].residency, WeightResidency::HostMapped);
+        assert_eq!(weights[1], manifest()[1], "the tied MTP alias is untouched");
+        assert_eq!(weights[2], manifest()[2], "routed experts are untouched");
+        assert!(qwen4_only_embed_host_mapped(&weights));
+
+        // Fallback back to VRAM restores only the embedding table.
+        assert!(qwen4_restore_embedding_resident(&mut weights));
+        assert_eq!(weights, manifest());
+        assert!(!qwen4_only_embed_host_mapped(&weights));
+        assert!(!qwen4_restore_embedding_resident(&mut weights));
     }
 }
 

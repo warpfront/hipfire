@@ -1466,8 +1466,13 @@ no-op off Linux.
 
 On a discrete GPU a Qwen3.5/3.6/3.8 load (dense and MoE, `HfqSource`) keeps
 its token embedding table in pinned host RAM instead of VRAM. On the default
-`qwen3.8:27b` that is the 1,288 MiB Q8_0 table (248,320 x 5,120). Every reader
-is a row gather, so a token reads one row (5,440 B) over PCIe through the
+`qwen3.8:27b` that is the 1,288 MiB Q8_0 table (248,320 x 5,120). On `gfx1201`
+a single-card Qwen4 load (no EP, no PP band) also honors `memory.embed_host`,
+freeing 0.50 GiB on Qwen4 35B and 0.63 GiB on Flash-Next; if the daemon's HIP
+runtime loaded without `HSA_USERPTR_FOR_PAGED_MEM=0` (e.g. after switching from
+another model) or the pinned table does not fit in host RAM/GTT, single-card
+Qwen4 falls back to the device copy with a log line instead of failing the load.
+Every reader is a row gather, so a token reads one row (5,440 B on 27B) over PCIe through the
 pinned allocation's device alias and the output is byte-identical; an
 8,192-token prefill reads about 42.5 MiB. The table stays in VRAM on a
 unified-memory GPU (`hipDeviceAttributeIntegrated`, e.g. Strix Halo: its VRAM
@@ -1475,7 +1480,8 @@ is already system RAM), when `lm_head` is tied to it (the output GEMV would
 stream the whole table per token), for a widen-to-f32 table, for a dense
 tensor-parallel load and in `hipfire-weight-host` (the shared seal holds
 device-resident owners only). The load logs `token_embd: N GiB in pinned host
-memory (memory.embed_host)`.
+memory (memory.embed_host)` (Qwen3.x) or `qwen4: embedding table host-mapped
+(memory.embed_host: ...)` (single-card Qwen4).
 
 The capacity projection (`hipfire fit`, the load's pre-load context check) and
 the `HIPFIRE_EMU` budget charge the table to host, not VRAM: `fit` prints it as
