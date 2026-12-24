@@ -740,7 +740,13 @@ mod tests {
     fn window_epoch_recording_feeds_exact_singleton_and_shared_trims() {
         struct StubDrafter;
         impl LaneDrafter for StubDrafter {
-            fn park(&mut self, _: &mut Gpu, _: &mut dyn Speculator, _: &[u32]) -> Result<()> {
+            fn park(
+                &mut self,
+                _: &mut Gpu,
+                _: &mut dyn Speculator,
+                _: &[u32],
+                _: usize,
+            ) -> Result<()> {
                 unreachable!()
             }
             fn unpark(&mut self, _: &mut Gpu, _: &mut dyn Speculator) -> Result<()> {
@@ -910,5 +916,144 @@ mod tests {
         );
         assert_eq!(store.lanes[0].position, 13);
         assert_eq!(store.lanes[0].seed, 60);
+    }
+
+    fn window_store(tags: &[Option<u64>]) -> LaneStore {
+        LaneStore {
+            lanes: tags
+                .iter()
+                .map(|&tag| Lane {
+                    tag,
+                    position: 0,
+                    seed: 0,
+                    mark: 0,
+                })
+                .collect(),
+            alloc: LaneAlloc {
+                policy: LaneBackingPolicy::DescriptorSwap,
+                shared: true,
+            },
+            slots: LaneSlots {
+                arenas: Vec::new(),
+                lane_capacity: 64,
+            },
+            sampled: true,
+            exact: LaneRowExact::Off,
+            vocab: None,
+            head: None,
+            windows: Some(WindowPool {
+                drafters: Vec::new(),
+                last_windows: vec![None; tags.len()],
+                output: None,
+                exact: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn exact_window_pool_acknowledges_store_rows_as_exact() {
+        let store = window_store(&[Some(11)]);
+        for rows in [1, 2, 64] {
+            let ack = store.rows_exact(rows);
+            assert!(ack.exact && ack.exact_greedy, "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn free_lane_releases_a_window_tag_without_dropping_its_pool() {
+        use crate::lane_store::{LaneEpoch, LaneStateFamily, LaneStore};
+        use crate::mesh_family::{DecodeOut, LanePick, LaneRows, LaneTransferError, MeshLanes};
+        use crate::multi_gpu::{executor::Result, Gpus};
+        use crate::spec::SpecTarget;
+        use rdna_compute::Gpu;
+
+        struct StoreFamily {
+            store: Option<LaneStore>,
+        }
+
+        impl LaneEpoch for StoreFamily {
+            fn resident_position(&self) -> usize {
+                0
+            }
+
+            fn device_head_vocab(&self) -> Option<usize> {
+                None
+            }
+
+            fn run_lane_step(
+                &mut self,
+                _store: &LaneStore,
+                _gpus: &mut Gpus,
+                _lanes: &[usize],
+                _rows: &[(u64, u32, LanePick)],
+            ) -> Result<Vec<DecodeOut>> {
+                unreachable!("freeing a lane does not run an epoch")
+            }
+        }
+
+        impl LaneStateFamily for StoreFamily {
+            fn lane_slots(
+                &self,
+                _gpu: &mut Gpu,
+                _n: usize,
+            ) -> Result<crate::mesh_family::LaneSlots> {
+                unreachable!("freeing a lane does not allocate slots")
+            }
+
+            fn alloc_lane_state(
+                &mut self,
+                _gpu: &mut Gpu,
+                _n: usize,
+                _slots: &crate::mesh_family::LaneSlots,
+                _exact: LaneRowExact,
+            ) -> Result<LaneAlloc> {
+                unreachable!("freeing a lane does not allocate state")
+            }
+
+            fn free_lane_state(&mut self, _gpu: &mut Gpu) {
+                unreachable!("freeing one lane does not free family state")
+            }
+
+            fn lane_store(&self) -> Option<&LaneStore> {
+                self.store.as_ref()
+            }
+
+            fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+                &mut self.store
+            }
+
+            fn transfer_to_lane(
+                &mut self,
+                _gpus: &mut Gpus,
+                _lane: usize,
+                _rows: usize,
+                _prompt: &[u32],
+                _ran: &[u32],
+            ) -> std::result::Result<(), LaneTransferError> {
+                unreachable!("freeing a lane does not transfer state")
+            }
+
+            fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+                unreachable!("freeing a lane does not swap targets")
+            }
+
+            fn verify_lanes(
+                &mut self,
+                _gpu: &mut Gpu,
+                _tokens: &[u32],
+                _rows: &LaneRows<'_>,
+                _picks: &mut Vec<u32>,
+            ) -> Result<()> {
+                unreachable!("freeing a lane does not verify rows")
+            }
+        }
+
+        let mut family = StoreFamily {
+            store: Some(window_store(&[Some(11)])),
+        };
+        assert!(family.windows());
+        family.free_lane(11);
+        assert_eq!(family.free_lanes(), 1);
+        assert!(family.windows(), "the shared window pool remains staged");
     }
 }

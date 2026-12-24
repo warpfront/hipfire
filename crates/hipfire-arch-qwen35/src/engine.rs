@@ -11,13 +11,22 @@
 //! resume checkpoints and adaptive KV downshift.
 //!
 //! Concurrent AR lanes use [`LaneBackingPolicy::DescriptorSwap`]: each lane
-//! owns its own VMM [`KvCache`] and [`DeltaNetState`] (identical owner types
-//! to the resident bundle). Parking and unparking swap owners with zero GPU
-//! copies and invalidate captured decode graphs. [`EpochRecipe::LaneRows`]
-//! executes one shared [`run_layers_slots`] pass over all active rows (weights
-//! read once per epoch); [`EpochRecipe::ExactLaneRows`] runs each row on its
-//! own swapped-in state through [`qwen35::forward_scratch`] for singleton-exact
-//! bits.
+//! owns its own VMM [`KvCache`] and [`DeltaNetState`]. Parking and unparking
+//! swap owners with zero GPU copies and invalidate captured decode graphs.
+//! Attached DFlash/MTP lanes keep their speculative state per lane and run
+//! exact shared verify windows over those same lane owners.
+//! [`EpochRecipe::LaneRows`] executes one shared [`run_layers_slots`] pass over
+//! active AR rows (weights read once per epoch); [`EpochRecipe::ExactLaneRows`]
+//! runs each AR row on its own swapped-in state through
+//! [`qwen35::forward_scratch`] for singleton-exact bits.
+
+use crate::dflash_cb::{self, DflashCbScratch, DflashCbVerifyLane};
+use crate::dflash_spec::DflashWindowMark;
+use crate::lane_windows::{
+    mtp_result_to_greedy, split_lane_blocks, DflashWindowDrafter, MtpWindowDrafter,
+};
+use crate::mtp_spec::cb::{self as mtp_cb, MtpCbScratch, MtpCbVerified, MtpCbVerifyLane};
+use crate::speculative::{DflashTargetParts, DflashVerifyOutput};
 
 use crate::carrier::Qwen35Bundle;
 use crate::forward_slots::vmm::{
@@ -37,7 +46,9 @@ use hipfire_runtime::batch_exact::ExactAck;
 use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
 use hipfire_runtime::kv_adaptive::KvAdaptive;
 use hipfire_runtime::kv_backend::KvBackend;
-use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
+use hipfire_runtime::lane_store::{
+    LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
+};
 use hipfire_runtime::llama::{KvCache, KvCacheExt, KvDims, KvLayers, KvTarget};
 use hipfire_runtime::mesh_family::{
     EpochHead, EpochInput, EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots,
@@ -50,7 +61,7 @@ use hipfire_runtime::multi_gpu::executor::{
 };
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::slot_batch::SlotBatch;
-use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::spec::{GreedyAccept, SpecTarget, Speculator};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::attention::VmmKvFormat;
 use rdna_compute::kv_slots::{validate_vmm_rows, VmmKvSlotDesc};
@@ -227,7 +238,7 @@ impl SharedLaneScratch {
     }
 }
 
-/// Staged concurrent AR lanes for Qwen3.5.
+/// Staged Qwen3.5 lane owners for AR and own-state speculative windows.
 struct Qwen35EngineLanes {
     lanes: Vec<Qwen35LaneOwner>,
     shared: Option<SharedLaneScratch>,
@@ -283,6 +294,8 @@ pub struct Qwen35EngineState {
     pub kv_adaptive: Option<KvAdaptive>,
     /// DSpark residual-hidden extract layers (mirrors `ModelSlot`).
     pub dspark_extract_layers: Vec<usize>,
+    pub(crate) dflash_window_scratch: Option<DflashCbScratch>,
+    pub(crate) mtp_window_scratch: Option<MtpCbScratch>,
     lanes: Option<Qwen35EngineLanes>,
     lane_store: Option<LaneStore>,
 }
@@ -303,8 +316,62 @@ impl Qwen35EngineState {
             chunk_max: None,
             kv_adaptive: None,
             dspark_extract_layers: Vec::new(),
+            dflash_window_scratch: None,
+            mtp_window_scratch: None,
             lanes: None,
             lane_store: None,
+        }
+    }
+
+    pub(crate) fn ensure_dflash_window_scratch(
+        &mut self,
+        gpu: &mut Gpu,
+        weights: &Qwen35Weights,
+        config: &Qwen35Config,
+        rows_per_lane: usize,
+    ) -> Result<()> {
+        if self.dflash_window_scratch.is_none() {
+            let lanes = self
+                .lanes
+                .as_ref()
+                .ok_or("qwen35 DFlash window scratch without staged lanes")?
+                .lanes
+                .len();
+            let planned_rows = lanes.saturating_mul(rows_per_lane);
+            let scratch = DflashCbScratch::new(gpu, weights, config, planned_rows)
+                .map_err(|e| format!("qwen35 DFlash window scratch: {e}"))?;
+            self.dflash_window_scratch = Some(scratch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_mtp_window_scratch(
+        &mut self,
+        gpu: &mut Gpu,
+        config: &Qwen35Config,
+        rows_per_lane: usize,
+    ) -> Result<()> {
+        if self.mtp_window_scratch.is_none() {
+            let lanes = self
+                .lanes
+                .as_ref()
+                .ok_or("qwen35 MTP window scratch without staged lanes")?
+                .lanes
+                .len();
+            self.mtp_window_scratch = Some(
+                MtpCbScratch::new(gpu, config, lanes.saturating_mul(rows_per_lane))
+                    .map_err(|e| format!("qwen35 MTP window scratch: {e}"))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn free_window_scratch(&mut self, gpu: &mut Gpu) {
+        if let Some(scratch) = self.dflash_window_scratch.take() {
+            let _ = scratch.free_gpu(gpu);
+        }
+        if let Some(scratch) = self.mtp_window_scratch.take() {
+            let _ = scratch.free_gpu(gpu);
         }
     }
 
@@ -331,7 +398,7 @@ impl Qwen35EngineState {
     }
 
     /// Free every device owner held by the engine state (lanes, store,
-    /// checkpoints). Must run before resident KV/weights are freed.
+    /// checkpoints and window scratch). Must run before resident KV/weights are freed.
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
         self.clear_checkpoints(gpu);
         if let Some(lanes) = self.lanes.take() {
@@ -340,6 +407,7 @@ impl Qwen35EngineState {
         if let Some(store) = self.lane_store.take() {
             store.free_gpu(gpu);
         }
+        self.free_window_scratch(gpu);
     }
 
     /// Plan AR prefix reuse for `prompt` against resident live state and
@@ -450,8 +518,8 @@ impl Qwen35EngineState {
 }
 
 impl Qwen35Bundle {
-    /// Stage `n` concurrent AR lanes on the runtime lane store.
-    /// Slice 1 supports AR lanes only (`runs_windows() == false`).
+    /// Stage `n` concurrent Qwen3.5 lanes on the runtime lane store.
+    /// Attached DFlash/MTP drafters use own-state speculative windows.
     pub fn stage_engine_lanes(
         &mut self,
         gpu: &mut Gpu,
@@ -1253,6 +1321,7 @@ impl LaneStateFamily for Qwen35Bundle {
         if let Some(lanes) = self.engine.lanes.take() {
             lanes.free_gpu(gpu);
         }
+        self.engine.free_window_scratch(gpu);
     }
 
     fn lane_store(&self) -> Option<&LaneStore> {
@@ -1315,11 +1384,19 @@ impl LaneStateFamily for Qwen35Bundle {
     }
 
     fn keeps_records(&self) -> bool {
-        true
+        !MeshLanes::windows(self)
     }
 
     fn runs_windows(&self) -> bool {
-        false
+        true
+    }
+
+    fn exact_window_verify(&self) -> bool {
+        true
+    }
+
+    fn window_park_position(&self) -> Option<usize> {
+        None
     }
 
     fn turn_start(&self) -> usize {
@@ -1471,7 +1548,8 @@ impl LaneStateFamily for Qwen35Bundle {
     }
 
     fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
-        unreachable!("qwen35 Slice 1 engine lanes do not run speculative windows")
+        // Drafts read shared weights and only mutate their own lane state.
+        self
     }
 
     fn verify_lanes(
@@ -1481,7 +1559,375 @@ impl LaneStateFamily for Qwen35Bundle {
         _rows: &LaneRows<'_>,
         _picks: &mut Vec<u32>,
     ) -> Result<()> {
-        Err("qwen35 Slice 1 engine lanes do not run speculative windows".into())
+        Err("qwen35 window lanes require own-window verification".into())
+    }
+    fn verify_window_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        rows: &LaneRows<'_>,
+        picks: &mut Vec<u32>,
+        drafters: &mut [&mut dyn LaneDrafter],
+    ) -> Result<()> {
+        picks.clear();
+        if !matches!(rows.capture, LaneCapture::Own) {
+            return Err("qwen35 window lanes require own-state capture".into());
+        }
+        if tokens.len() != rows.positions.len() {
+            return Err("qwen35 window token and position rows differ".into());
+        }
+        let row_slots = rows
+            .row_slot
+            .ok_or("qwen35 window rows have no lane slots")?;
+        let blocks = split_lane_blocks(row_slots, rows.positions)?;
+        if blocks.is_empty() || blocks.len() != drafters.len() {
+            return Err(format!(
+                "qwen35 window blocks ({}) differ from drafters ({})",
+                blocks.len(),
+                drafters.len()
+            ));
+        }
+        let staged_lanes = self
+            .engine
+            .lanes
+            .as_ref()
+            .ok_or("qwen35 window verify without staged lanes")?
+            .lanes
+            .len();
+        let mut seen = [false; 64];
+        for block in &blocks {
+            if block.lane >= staged_lanes || seen[block.lane] {
+                return Err(format!(
+                    "qwen35 window lane {} is invalid or repeated",
+                    block.lane
+                ));
+            }
+            seen[block.lane] = true;
+        }
+
+        let dflash_epoch = drafters.iter_mut().all(|drafter| {
+            drafter
+                .as_any_mut()
+                .is_some_and(|any| any.is::<DflashWindowDrafter>())
+        });
+        let mtp_epoch = drafters.iter_mut().all(|drafter| {
+            drafter
+                .as_any_mut()
+                .is_some_and(|any| any.is::<MtpWindowDrafter>())
+        });
+        if !dflash_epoch && !mtp_epoch {
+            return Err("qwen35 window epoch mixes or contains unsupported drafter kinds".into());
+        }
+
+        let weights = &self.weights;
+        let config = &self.config;
+        let trunk_scratch = &self.scratch;
+        if dflash_epoch {
+            let mut typed = Vec::with_capacity(drafters.len());
+            for drafter in drafters.iter_mut() {
+                let any = drafter
+                    .as_any_mut()
+                    .ok_or("qwen35 DFlash window drafter has no Any view")?;
+                typed.push(
+                    any.downcast_mut::<DflashWindowDrafter>()
+                        .ok_or("qwen35 window epoch mixes DFlash and MTP drafters")?,
+                );
+            }
+            let rows_per_lane = typed
+                .iter()
+                .map(|drafter| drafter.max_drafts().saturating_add(1))
+                .max()
+                .unwrap_or(1);
+            self.engine
+                .ensure_dflash_window_scratch(gpu, weights, config, rows_per_lane)?;
+            for (block, drafter) in blocks.iter().zip(&typed) {
+                let state = drafter
+                    .state
+                    .as_ref()
+                    .ok_or("qwen35 DFlash window lane is not parked")?;
+                let draft = drafter
+                    .draft
+                    .as_ref()
+                    .ok_or("qwen35 DFlash window has no draft")?;
+                if state.position != block.position
+                    || draft.position != block.position
+                    || draft.verify_tokens.as_slice() != &tokens[block.start..block.end]
+                {
+                    return Err(format!(
+                        "qwen35 DFlash lane {} verify block mismatch",
+                        block.lane
+                    ));
+                }
+            }
+            let engine = &mut self.engine;
+            let staged = engine
+                .lanes
+                .as_mut()
+                .ok_or("qwen35 DFlash verify without staged lanes")?;
+            let cb = engine
+                .dflash_window_scratch
+                .as_mut()
+                .ok_or("qwen35 DFlash verify scratch was not initialized")?;
+            let mut owners: Vec<_> = staged.lanes.iter_mut().map(Some).collect();
+            let mut verify_lanes = Vec::with_capacity(blocks.len());
+            for (block, drafter) in blocks.iter().zip(typed.iter_mut()) {
+                let owner = owners
+                    .get_mut(block.lane)
+                    .and_then(Option::take)
+                    .ok_or("qwen35 DFlash window lane owner is unavailable")?;
+                let end = block
+                    .position
+                    .checked_add(block.end - block.start)
+                    .ok_or("qwen35 DFlash window position overflow")?;
+                provision_lane_kv(gpu, &mut owner.kv, end)?;
+                let state = drafter
+                    .state
+                    .as_mut()
+                    .ok_or("qwen35 DFlash window lane is not parked")?;
+                let draft = drafter
+                    .draft
+                    .as_ref()
+                    .ok_or("qwen35 DFlash window has no draft")?;
+                verify_lanes.push(DflashCbVerifyLane {
+                    kv_cache: &mut owner.kv,
+                    dn_state: &mut owner.dn,
+                    state,
+                    draft,
+                });
+            }
+            dflash_cb::dflash_cb_verify(gpu, weights, config, trunk_scratch, cb, &mut verify_lanes)
+                .map_err(|e| format!("qwen35 DFlash window verify: {e}"))?;
+            return Ok(());
+        }
+
+        let mut typed = Vec::with_capacity(drafters.len());
+        for drafter in drafters.iter_mut() {
+            let any = drafter
+                .as_any_mut()
+                .ok_or("qwen35 MTP window drafter has no Any view")?;
+            typed.push(
+                any.downcast_mut::<MtpWindowDrafter>()
+                    .ok_or("qwen35 window epoch mixes DFlash and MTP drafters")?,
+            );
+        }
+        let rows_per_lane = typed
+            .iter()
+            .map(|drafter| drafter.max_drafts().saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        self.engine
+            .ensure_mtp_window_scratch(gpu, config, rows_per_lane)?;
+        for (block, drafter) in blocks.iter().zip(&typed) {
+            let state = drafter
+                .state
+                .as_ref()
+                .ok_or("qwen35 MTP window lane is not parked")?;
+            let draft = drafter
+                .draft
+                .as_ref()
+                .ok_or("qwen35 MTP window has no draft")?;
+            let actual = &tokens[block.start..block.end];
+            if drafter.position != block.position
+                || state.prev_hidden_pos != block.position.checked_sub(1)
+                || actual.len() != draft.candidates.len().saturating_add(1)
+                || actual.first() != Some(&draft.last_committed)
+                || actual.get(1..) != Some(draft.candidates.as_slice())
+            {
+                return Err(format!(
+                    "qwen35 MTP lane {} verify block mismatch",
+                    block.lane
+                ));
+            }
+        }
+        let engine = &mut self.engine;
+        let staged = engine
+            .lanes
+            .as_mut()
+            .ok_or("qwen35 MTP verify without staged lanes")?;
+        let cb = engine
+            .mtp_window_scratch
+            .as_ref()
+            .ok_or("qwen35 MTP verify scratch was not initialized")?;
+        let mut owners: Vec<_> = staged.lanes.iter_mut().map(Some).collect();
+        let mut verify_lanes = Vec::with_capacity(blocks.len());
+        for (block, drafter) in blocks.iter().zip(typed.iter_mut()) {
+            let owner = owners
+                .get_mut(block.lane)
+                .and_then(Option::take)
+                .ok_or("qwen35 MTP window lane owner is unavailable")?;
+            let end = block
+                .position
+                .checked_add(block.end - block.start)
+                .ok_or("qwen35 MTP window position overflow")?;
+            provision_lane_kv(gpu, &mut owner.kv, end)?;
+            let state = drafter
+                .state
+                .as_mut()
+                .ok_or("qwen35 MTP window lane is not parked")?;
+            let draft = drafter
+                .draft
+                .as_ref()
+                .ok_or("qwen35 MTP window has no draft")?;
+            verify_lanes.push(MtpCbVerifyLane {
+                kv_cache: &mut owner.kv,
+                dn_state: &mut owner.dn,
+                state,
+                draft,
+                eos_token_id: config.eos_token,
+            });
+        }
+        let verified =
+            mtp_cb::mtp_cb_verify(gpu, weights, config, trunk_scratch, cb, &mut verify_lanes)
+                .map_err(|e| format!("qwen35 MTP window verify: {e}"))?;
+        drop(verify_lanes);
+        if verified.len() != typed.len() {
+            return Err("qwen35 MTP verify returned a different lane count".into());
+        }
+        for (drafter, result) in typed.into_iter().zip(verified) {
+            drafter.verified = Some(result);
+        }
+        Ok(())
+    }
+
+    fn accept_window(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: usize,
+        drafter: &mut dyn LaneDrafter,
+        block: &[u32],
+    ) -> Result<GreedyAccept> {
+        if let Some(window) = drafter
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<DflashWindowDrafter>())
+        {
+            let staged = self
+                .engine
+                .lanes
+                .as_mut()
+                .ok_or("qwen35 DFlash accept without staged lanes")?;
+            let owner = staged
+                .lanes
+                .get_mut(lane)
+                .ok_or_else(|| format!("qwen35 DFlash lane {lane} out of range"))?;
+            let state = window
+                .state
+                .as_mut()
+                .ok_or("qwen35 DFlash window lane is not parked")?;
+            let draft = window
+                .draft
+                .take()
+                .ok_or("qwen35 DFlash window has no draft")?;
+            if draft.position != state.position
+                || draft.verify_tokens.as_slice() != block
+                || !state.verified
+            {
+                return Err("qwen35 DFlash accepted block differs from verified window".into());
+            }
+            let verified = DflashVerifyOutput {
+                argmax_per_pos: std::mem::take(&mut state.picks),
+                logits_per_pos: Vec::new(),
+            };
+            let result = {
+                let mut target = DflashTargetParts {
+                    weights: &self.weights,
+                    config: &self.config,
+                    kv_cache: &mut owner.kv,
+                    dn_state: &mut owner.dn,
+                    scratch: &self.scratch,
+                };
+                speculative::dflash_greedy_accept_commit_parts(
+                    gpu,
+                    &mut target,
+                    &mut state.df,
+                    &draft,
+                    &verified,
+                )
+                .map_err(|e| format!("qwen35 DFlash window accept: {e}"))?
+            };
+            if result.committed.first() != Some(&draft.seed) {
+                return Err("qwen35 DFlash accept did not retain the window seed".into());
+            }
+            let accepted = result.accepted;
+            let committed: Vec<u32> = result.committed.into_iter().skip(1).collect();
+            if committed.len() != accepted.saturating_add(1) {
+                return Err("qwen35 DFlash commit length differs from accepted drafts".into());
+            }
+            let next_position = state
+                .position
+                .checked_add(committed.len())
+                .ok_or("qwen35 DFlash committed position overflow")?;
+            state.last_history_len = window.history.len();
+            window.history.extend_from_slice(&committed);
+            state.last_emit.clear();
+            state.last_emit.extend_from_slice(&committed);
+            state.last_window = Some(DflashWindowMark {
+                position: draft.position,
+                seed: draft.seed,
+                target_hidden: draft.thlog_mark,
+            });
+            state.position = next_position;
+            state.max_emit = 0;
+            state.verified = false;
+            state.picks.clear();
+            return Ok(GreedyAccept {
+                committed,
+                accepted,
+                hit_eos: false,
+            });
+        }
+        let window = drafter
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<MtpWindowDrafter>())
+            .ok_or("qwen35 window accept received an unsupported drafter")?;
+        let staged = self
+            .engine
+            .lanes
+            .as_mut()
+            .ok_or("qwen35 MTP accept without staged lanes")?;
+        let owner = staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("qwen35 MTP lane {lane} out of range"))?;
+        let draft = window
+            .draft
+            .take()
+            .ok_or("qwen35 MTP window has no draft")?;
+        if draft.cur_pos != window.position
+            || block.len() != draft.candidates.len().saturating_add(1)
+            || block.first() != Some(&draft.last_committed)
+            || block.get(1..) != Some(draft.candidates.as_slice())
+        {
+            return Err("qwen35 MTP accepted block differs from drafted window".into());
+        }
+        let verified = window
+            .verified
+            .take()
+            .ok_or("qwen35 MTP window was not verified")?;
+        let result = match verified {
+            MtpCbVerified::Done(result) => result,
+            MtpCbVerified::Pending => {
+                let state = window
+                    .state
+                    .as_mut()
+                    .ok_or("qwen35 MTP window lane is not parked")?;
+                let mut lane = MtpCbVerifyLane {
+                    kv_cache: &mut owner.kv,
+                    dn_state: &mut owner.dn,
+                    state,
+                    draft: &draft,
+                    eos_token_id: self.config.eos_token,
+                };
+                mtp_cb::mtp_cb_accept(gpu, &self.weights, &self.config, &self.scratch, &mut lane)
+                    .map_err(|e| format!("qwen35 MTP window accept: {e}"))?
+            }
+        };
+        let accepted = mtp_result_to_greedy(result)?;
+        window.position = window
+            .position
+            .checked_add(accepted.committed.len())
+            .ok_or("qwen35 MTP committed position overflow")?;
+        window.history.extend_from_slice(&accepted.committed);
+        Ok(accepted)
     }
 }
 

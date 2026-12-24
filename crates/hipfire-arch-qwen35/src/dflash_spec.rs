@@ -10,6 +10,7 @@
 //! [`Speculator`] trait, and [`build_dflash_speculator`] (its env-resolving
 //! constructor). All types here are qwen35 + runtime types — no loader types —
 //! so the loader only calls in; it never owns the DFlash mechanics.
+use crate::lane_windows::DflashWindowDrafter;
 use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights, StateQuant};
 use crate::speculative::{
     apply_host_ar_trunc, bytes_fit_admitted_context, sample_categorical,
@@ -2761,12 +2762,17 @@ impl DflashSpeculator {
         self.lookup = state;
     }
 
-    /// Drop an armed lookup once VMM DFlash lanes are staged for this load,
+    pub(crate) fn window_lane_is_greedy(&self) -> bool {
+        self.sample_temp <= 1e-6 && self.sample_cactus == 0.0
+    }
+
+    /// Drop an armed lookup once Qwen3.5 DFlash window lanes are staged,
     /// printing `[dflash] lookup: off (<why>)`. Lanes never run lookup and a
     /// request can move between the singleton and a lane mid-decode, so an
     /// armed singleton would make a request's text depend on server load
     /// (the same reason the lanes refuse the adaptive block). No-op when the
     /// lookup was never armed.
+
     pub fn disarm_lookup(&mut self, why: &str) {
         if self.lookup.take().is_some() {
             eprintln!("{}", lookup::load_line(&Err(why.to_string()), 0));
@@ -3682,6 +3688,24 @@ impl Speculator for DflashSpeculator {
             Some(df) => df.verify_pm4.report_json(),
             None => DflashVerifyPm4::disabled("singleton lane state vacant").report_json(),
         })
+    }
+
+    fn fork_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn hipfire_runtime::lane_store::LaneDrafter>, String>> {
+        let assets = match self.vmm_assets() {
+            Ok(assets) => assets,
+            Err(error) => return Some(Err(error)),
+        };
+        if !(2..=63).contains(&assets.block_size) {
+            return Some(Err(format!(
+                "Qwen3.5 DFlash window block {} outside 2..=63",
+                assets.block_size
+            )));
+        }
+        self.disarm_lookup("Qwen3.5 engine window lanes never run lookup");
+        Some(Ok(Box::new(DflashWindowDrafter::new(assets.block_size))))
     }
 
     fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

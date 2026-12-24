@@ -5,13 +5,15 @@
 //! MTP spec-decode core ([`hipfire_runtime::spec::MtpDrafter`] +
 //! [`MtpSpeculator`]).
 //!
-//! This owns the loaded [`Qwen35MtpHead`] + a lazily-allocated [`MtpSpecState`]
+//! This owns a shared [`Qwen35MtpHead`] + a lazily-allocated [`MtpSpecState`]
 //! and drives the full-vocab compressed-serial spec step
 //! ([`spec_step_mtp_compressed_serial`]) per acceptance window. It downcasts the
 //! generic `&mut dyn SpecTarget` to the concrete [`ModelSlot`] — exactly as
 //! `DflashSpeculator` does — so the daemon never sees a qwen35 type. The
 //! arch-INvariant adaptation (prefill→`PrefillOutcome`, window→`SpecStep`) lives
 //! in `MtpSpeculator<A>`; here we only implement the four fused operations.
+
+use crate::lane_windows::MtpWindowDrafter;
 
 use crate::carrier::Qwen35Bundle;
 use crate::mtp_head::{MtpKvMode, Qwen35MtpHead};
@@ -36,6 +38,7 @@ use hipfire_runtime::spec::{
 };
 use hipfire_runtime::spec_sampling::PenaltyHistory;
 use rdna_compute::Gpu;
+use std::sync::Arc;
 
 /// Borrowed trunk target for `Qwen35MtpDrafter` (legacy `ModelSlot` or
 /// engine-loop `Qwen35Bundle`).
@@ -167,11 +170,12 @@ fn seed_first_token(logits: &[f32], state: &mut MtpSpecState) -> u32 {
 /// construction). Sampling is installed once per request via
 /// [`MtpDrafter::configure_request`] and persisted across warm LCP hits.
 ///
-/// Optional n-gram-mod composition is owned here (no Arc/Mutex): the pool may
-/// survive requests; request context and counters reset per `configure_request`.
+/// Optional n-gram-mod composition is drafter-owned (no Arc/Mutex): the pool
+/// may survive requests; request context and counters reset per `configure_request`.
 pub struct Qwen35MtpDrafter {
-    head: Qwen35MtpHead,
-    state: Option<MtpSpecState>,
+    /// Shared with each own-state engine-window drafter.
+    head: Arc<Qwen35MtpHead>,
+    pub(crate) state: Option<MtpSpecState>,
     /// Rank-0 drafter state + per-rank verify scratch when the target is a
     /// dense-TP mesh; `state` stays unused on that path.
     tp: Option<crate::mtp_dense_tp::MtpTpRuntime>,
@@ -235,7 +239,7 @@ impl Qwen35MtpDrafter {
             }
         );
         Self {
-            head,
+            head: Arc::new(head),
             state: None,
             tp: None,
             tp_reset_pending: false,
@@ -265,6 +269,9 @@ impl Qwen35MtpDrafter {
     /// the drafter without re-implementing the prefill/step/repair paths.
     pub fn mtp_live_state(&self) -> Option<&MtpSpecState> {
         self.state.as_ref()
+    }
+    pub(crate) fn window_lanes_allowed(&self) -> bool {
+        !self.ngram_active
     }
 
     fn tp_target(
@@ -1361,6 +1368,16 @@ impl MtpDrafter for Qwen35MtpDrafter {
         Ok(position)
     }
 
+    fn mtp_fork_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn hipfire_runtime::lane_store::LaneDrafter>, String>> {
+        Some(Ok(Box::new(MtpWindowDrafter::new(
+            Arc::clone(&self.head),
+            self.max_n,
+        ))))
+    }
+
     fn mtp_free(self: Box<Self>, gpu: &mut Gpu) {
         let mut this = *self;
         this.discard_owed_fill(gpu);
@@ -1381,7 +1398,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
         if let Some(state) = this.state {
             state.free_gpu(gpu);
         }
-        this.head.free_gpu(gpu);
+        release_qwen35_mtp_head(gpu, this.head);
     }
 
     fn mtp_free_multi(self: Box<Self>, gpus: &mut hipfire_runtime::multi_gpu::Gpus) {
@@ -1397,7 +1414,7 @@ impl MtpDrafter for Qwen35MtpDrafter {
             if let Some(state) = this.state {
                 state.free_gpu(dev);
             }
-            this.head.free_gpu(dev);
+            release_qwen35_mtp_head(dev, this.head);
         }
     }
 
@@ -1471,6 +1488,12 @@ impl MtpDrafter for Qwen35MtpDrafter {
             0.0
         };
         s
+    }
+}
+
+pub(crate) fn release_qwen35_mtp_head(gpu: &mut Gpu, head: Arc<Qwen35MtpHead>) {
+    if let Ok(head) = Arc::try_unwrap(head) {
+        head.free_gpu(gpu);
     }
 }
 

@@ -1000,6 +1000,10 @@ fn run_mixed_epoch<F: MeshFamily + ?Sized>(
     })
 }
 
+fn park_position_mismatch(position: usize, resident_position: Option<usize>) -> Option<usize> {
+    resident_position.filter(|&at| at != position)
+}
+
 /// Move the resident state after `prompt` and `ran` into a free lane as `tag`,
 /// with `seed` its next row.
 fn park_lane<F: LaneStateFamily + ?Sized>(
@@ -1020,7 +1024,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         Some(_) => family.window_park_position(),
         None => Some(family.resident_position()),
     };
-    if let Some(resident_position) = resident_position.filter(|&at| at != position) {
+    if let Some(resident_position) = park_position_mismatch(position, resident_position) {
         return Err(LaneTransferError::Refused(format!(
             "park: the resident state sits at {resident_position}, not after its {position} tokens"
         )));
@@ -1632,6 +1636,13 @@ mod tests {
             let ack = lane_rows_exact(true, true, true, true, Off, rows);
             assert!(ack.exact && ack.exact_greedy, "{rows} rows");
         }
+    }
+
+    #[test]
+    fn window_park_checks_known_position_and_delegates_unknown_position() {
+        assert_eq!(super::park_position_mismatch(8, Some(7)), Some(7));
+        assert_eq!(super::park_position_mismatch(8, Some(8)), None);
+        assert_eq!(super::park_position_mismatch(8, None), None);
     }
 
     /// A refused park always hands the window state back; only a failed

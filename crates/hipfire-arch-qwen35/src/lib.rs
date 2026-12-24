@@ -81,7 +81,8 @@ pub mod dflash_window_build;
 /// Compressed MTP draft vocabulary sliced from the trunk lm_head (exact gfx1100 default).
 pub mod draft_vocab;
 /// G12 engine loop bindings (`MeshFamily`, `LaneStateFamily`, `DescriptorSwap`
-/// concurrent AR lanes) for [`carrier::Qwen35Bundle`].
+/// AR lanes and own-state DFlash/MTP speculative windows) for
+/// [`carrier::Qwen35Bundle`].
 #[cfg(feature = "deltanet")]
 pub mod engine;
 /// Device footprint of a Qwen3.5 load's weights, DeltaNet state, flash
@@ -106,6 +107,8 @@ pub mod gguf_map;
 /// as `DType::Ggml*` weights with the exporter's data edits undone.
 #[cfg(feature = "deltanet")]
 pub mod gguf_source;
+#[cfg(feature = "deltanet")]
+pub(crate) mod lane_windows;
 #[cfg(feature = "deltanet")]
 pub(crate) mod layer_driver;
 #[cfg(feature = "deltanet")]
