@@ -4,8 +4,9 @@
 
 //! GPU parity oracle for the batched per-row zero-tail partial RoPE
 //! (`rope_zero_tail_batched_f32`, HIPF-1626). Each row `b` must agree with
-//! the singleton `rope_zero_tail_f32` at `positions[b] + pos_offset` bit-equal
-//! or within 1 ULP (hard gate). The zero-tail dims must pass through bit-exact
+//! the singleton `rope_zero_tail_f32` at `positions[b] + pos_offset`
+//! bit-equal (hard gate; measured 0 ULP / 0 bit mismatches on gfx1151,
+//! gfx906, gfx90c, and gfx1036). The zero-tail dims must pass through bit-exact
 //! against the input (the kernel never writes them). Against the CPU
 //! HF-construction reference (`rope_zero_tail_hf_ref` in
 //! crates/hipfire-arch-lfm3/src/forward.rs) the gates are: the batched kernel
@@ -27,6 +28,16 @@
 //!
 //!   cargo test -p rdna-compute --release --features deltanet \
 //!       --test rope_zero_tail_batched_parity -- --ignored --nocapture
+//!
+//! With `HIPFIRE_BLOB_FORCE=1` every launch goes through the kernarg blob
+//! path, which executes the production blob builder
+//! (`Gpu::rope_zero_tail_batched_blob`, crates/rdna-compute/src/norm.rs) on
+//! the GPU. HIP reads the explicit args from the blob at the code-object
+//! offsets; a wrong layout gives wrong output or a fault, which this
+//! oracle catches (HIPF-1629, review HIPF-1628 S1, HIPF-1650 S1):
+//!
+//!   HIPFIRE_BLOB_FORCE=1 cargo test -p rdna-compute --release --features deltanet \
+//!       --test rope_zero_tail_batched_parity -- --ignored --nocapture
 
 #![cfg(feature = "deltanet")]
 
@@ -35,8 +46,9 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 const THETA: f32 = 1e6;
 
 /// Absolute bound for the error against the CPU HF reference, per batch.
-/// Measured: 3.4e-4 on gfx90c/gfx1036 (hip-verify) at positions up to 2336.
-/// Wrong math gives O(1) errors, so this bound keeps a wide margin.
+/// Measured: 3.4e-4 on gfx90c/gfx1036 (hip-verify) and 6.03e-4 on gfx1151
+/// (halo), at positions up to 2336. Wrong math gives O(1) errors, so this
+/// bound keeps a wide margin.
 const MAX_ABS_VS_CPU: f64 = 2e-3;
 
 #[derive(Clone, Copy)]
@@ -313,8 +325,9 @@ fn check_batch(gpu: &mut Gpu, g: Geometry, batch: usize, pos_offset: i32, tag: &
         vs_cpu_singleton.max_abs
     );
     assert!(
-        vs_singleton.max_ulp <= 1,
-        "{tag} batch={batch}: batched kernel differs from the singleton by {} ULP at row {} idx {} (got {:e}, want {:e})",
+        vs_singleton.bit_mismatches == 0,
+        "{tag} batch={batch}: batched kernel is not bit-equal to the singleton ({} bit mismatches, worst {} ULP at row {} idx {}, got {:e}, want {:e})",
+        vs_singleton.bit_mismatches,
         vs_singleton.max_ulp,
         vs_singleton.worst.0,
         vs_singleton.worst.1,

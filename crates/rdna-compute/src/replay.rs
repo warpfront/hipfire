@@ -10552,24 +10552,39 @@ mod tests {
 
     #[test]
     fn lfm3_zero_tail_batched_effect_contracts() {
-        // Mirrors the blob builder of Gpu::rope_zero_tail_f32_batched
-        // (crates/rdna-compute/src/norm.rs): 3 pointers, then 7 scalars
+        // Executes the PRODUCTION kernarg builder of
+        // Gpu::rope_zero_tail_f32_batched (crates/rdna-compute/src/norm.rs,
+        // `rope_zero_tail_batched_blob`): 3 pointers, then 7 scalars
         // (n_heads_q, n_heads_k, head_dim, rope_angles, freq_base,
-        // batch_size, pos_offset), padded to 16 B like every recorded blob.
+        // batch_size, pos_offset) = 52 explicit bytes; the launch funnel
+        // pads the blob to 16 B (64 B recorded) like every recorded blob.
+        // Distinctive values pin every slot, so a reorder, drop, or width
+        // change in the production push sequence fails here (HIPF-1628 S1,
+        // HIPF-1629).
         use std::ffi::c_void;
 
-        let null = std::ptr::null::<c_void>();
-        let mut blob = hip_bridge::KernargBlob::new();
-        blob.push_ptr(null);
-        blob.push_ptr(null);
-        blob.push_ptr(null);
-        blob.push_i32(16);
-        blob.push_i32(4);
-        blob.push_i32(128);
-        blob.push_i32(32);
-        blob.push_f32(1e6);
-        blob.push_i32(64);
-        blob.push_i32(5);
+        let qp = 0x1122_3344_5566_7788usize as *mut c_void;
+        let kp = 0x99aa_bbcc_ddee_ff00usize as *mut c_void;
+        let pp = 0x0123_4567_89ab_cdefusize as *mut c_void;
+        let mut blob = crate::dispatch::Gpu::rope_zero_tail_batched_blob(
+            qp, kp, pp, 16, 4, 128, 32, 1e6, 64, 5,
+        );
+        {
+            let bytes = blob.as_bytes();
+            assert_eq!(bytes.len(), 52);
+            let u64_at = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+            let u32_at = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            assert_eq!(u64_at(0), qp as usize as u64);
+            assert_eq!(u64_at(8), kp as usize as u64);
+            assert_eq!(u64_at(16), pp as usize as u64);
+            assert_eq!(u32_at(24), 16);
+            assert_eq!(u32_at(28), 4);
+            assert_eq!(u32_at(32), 128);
+            assert_eq!(u32_at(36), 32);
+            assert_eq!(u32_at(40), 1e6f32.to_bits());
+            assert_eq!(u32_at(44), 64);
+            assert_eq!(u32_at(48), 5);
+        }
         blob.pad_to(16);
         assert_eq!(blob.len(), 64);
         assert_eq!(
@@ -10606,13 +10621,28 @@ mod tests {
             "rope_zero_tail_batched_f32",
             None
         ));
+        // The exclusion suppresses the acquire only for the excluded side.
+        assert!(!conservative_mid_acquire_except(
+            "rope_zero_tail_batched_f32",
+            "gemv_mq4g256",
+            Some("rope_zero_tail_batched_f32")
+        ));
+        assert!(conservative_mid_acquire_except(
+            "rope_zero_tail_f32",
+            "rope_zero_tail_batched_f32",
+            Some("rope_zero_tail_f32")
+        ));
 
         // The singleton keeps its own contracts.
         assert_eq!(expected_kernarg_bytes("rope_zero_tail_f32"), Some(48));
-        assert_eq!(
-            pointer_effects("rope_zero_tail_f32").map(|e| e.len()),
-            Some(3)
-        );
+        let sfx = pointer_effects("rope_zero_tail_f32").expect("zero-tail singleton contract");
+        assert_eq!(sfx.len(), 3);
+        assert_eq!(sfx[0].offset, 0);
+        assert_eq!(sfx[0].mode, RecordedAccessMode::Write);
+        assert_eq!(sfx[1].offset, 8);
+        assert_eq!(sfx[1].mode, RecordedAccessMode::Write);
+        assert_eq!(sfx[2].offset, 16);
+        assert_eq!(sfx[2].mode, RecordedAccessMode::Read);
     }
 
     #[test]
