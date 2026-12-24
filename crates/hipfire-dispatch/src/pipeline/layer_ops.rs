@@ -7510,7 +7510,8 @@ pub enum ProjectLadder {
     TrunkRowExact,
     /// The dispatcher-entry batched GEMMs, each keeping its own arch routing:
     /// `gemm_q8_0_batched_chunked`, `gemm_hfq4g256` (MQ4G256 after its batched
-    /// FWHT), `gemm_f32_batched`, gfx942 BF16 MFMA. LFM2 decode lanes.
+    /// FWHT), `gemm_mq4g256v2` (after the same FWHT), `gemm_f32_batched`, gfx942
+    /// BF16 MFMA. LFM2 decode lanes.
     Gemm,
     /// [`Self::Gemm`] for an LM head: the `*_batched_lmhead` GEMMs (HFQ4 /
     /// HFQ6 / HFQ3 payloads and their MQ rotations). Q8, F32 and BF16 keep
@@ -7733,7 +7734,9 @@ fn gemm_ladder_rotation(dtype: DType, lm_head: bool) -> Result<bool, DispatchErr
     match (dtype, lm_head) {
         (DType::F32 | DType::BF16 | DType::Q8_0 | DType::HFQ4G256, _) => Ok(false),
         (DType::HFQ6G256, true) => Ok(false),
-        (DType::MQ4G256, _) | (DType::MQ6G256 | DType::MQ3G256, true) => Ok(true),
+        (DType::MQ4G256 | DType::MQ4G256V2, _) | (DType::MQ6G256 | DType::MQ3G256, true) => {
+            Ok(true)
+        }
         _ => Err(DispatchError::UnsupportedVariant {
             family: "layer-operations",
             variant: "gemm-ladder-payload",
@@ -7783,6 +7786,19 @@ fn project_gemm(gpu: &mut Gpu, op: &ProjectOp<'_>) -> Result<(), DispatchError> 
             gpu.gemm_hfq6g256_batched_lmhead(w.buf, x, y, m, k, rows)
         }
         (DType::MQ3G256, true) => gpu.gemm_hfq3g256_batched_lmhead(w.buf, x, y, m, k, rows),
+        // MQ4 v2 bytes need their own decode; the v1 GEMM misreads them. One row
+        // is the AR GEMV; 2..=`WIDE_VERIFY_MAX_ROWS` rows (every LFM2 lane decode
+        // and joint-prefill epoch) take the rows kernel, each row bitwise that GEMV
+        // with the weights read once per eight rows, so lane rows match the
+        // singleton's per-token decode and prefill (the FP16 WMMA GEMM drifts).
+        (DType::MQ4G256V2, _) => match rows {
+            1 => gpu.gemv_mq4g256v2(w.buf, x, y, m, k),
+            2..=rdna_compute::prefill_invariant::WIDE_VERIFY_MAX_ROWS => {
+                let none = (w.buf, y, 0);
+                gpu.gemv_mq4g256v2_rows_x4([(w.buf, y, m), none, none, none], x, k, rows)
+            }
+            _ => gpu.gemm_mq4g256v2(w.buf, x, y, m, k, rows),
+        },
         _ => unreachable!("gemm_ladder_rotation admits only the arms above"),
     })
 }
