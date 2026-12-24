@@ -152,6 +152,15 @@ struct SolveArgs {
     /// 6 = W6 planar symmetric (`s*(q-32)`).
     #[arg(long, default_value_t = 4)]
     bits: u8,
+    /// Optional separate bit-width for `down_proj` (defaults to `--bits`). Enables
+    /// asymmetric expert pairs (such as `MQ4G256V2 + W5G128` or `W5G256 + W6G128`),
+    /// solved jointly under one AWQ fold and encoded in `QXC1` v5.
+    #[arg(long)]
+    down_bits: Option<u8>,
+    /// Reuse already-solved `gate_up` codes and AWQ `alpha` from an existing codes directory
+    /// (`DIR/L{LL}/E{EEE}.qxc`) and solve only `down_proj` under that exact fold.
+    #[arg(long, value_name = "DIR")]
+    reuse_gate_up: Option<PathBuf>,
 }
 
 pub(crate) fn run(argv: Vec<String>) -> i32 {
@@ -892,6 +901,7 @@ pub(crate) struct SolverConfig {
     pub(crate) alphas: Vec<f64>,
     pub(crate) awq_groups: bool,
     pub(crate) bits: u8,
+    pub(crate) down_bits: u8,
 }
 
 /// The weights of one expert (BF16 source widened to f32).
@@ -956,6 +966,16 @@ pub(crate) fn rtn_record_with_bits(
     weights: &ExpertWeights<'_>,
     bits: u8,
 ) -> Result<ExpertRecord, String> {
+    rtn_record_with_codecs(layer, expert, weights, bits, bits)
+}
+
+pub(crate) fn rtn_record_with_codecs(
+    layer: u32,
+    expert: u32,
+    weights: &ExpertWeights<'_>,
+    gu_bits: u8,
+    dn_bits: u8,
+) -> Result<ExpertRecord, String> {
     weights.check()?;
     let gate_rows = weights.gate_up_rows();
     let gate = rotate_rows(
@@ -965,7 +985,7 @@ pub(crate) fn rtn_record_with_bits(
         GATE_UP_ROTATION,
         GATE_UP_SEEDS,
     );
-    let (gate_scales, gate_codes) = sym_grid_for_bits(&gate, gate_rows, weights.hidden, bits);
+    let (gate_scales, gate_codes) = sym_grid_for_bits(&gate, gate_rows, weights.hidden, gu_bits);
     let down = rotate_rows(
         weights.down,
         weights.hidden,
@@ -973,19 +993,20 @@ pub(crate) fn rtn_record_with_bits(
         DOWN_ROTATION,
         DOWN_SEEDS,
     );
-    let (down_scales, down_codes) = sym_grid_for_bits(&down, weights.hidden, weights.inter, bits);
+    let (down_scales, down_codes) =
+        sym_grid_for_bits(&down, weights.hidden, weights.inter, dn_bits);
     Ok(ExpertRecord {
         layer,
         expert,
         status: RecordStatus::RtnFallback,
         alpha: 0.0,
-        gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, bits)?,
+        gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, gu_bits)?,
         down: pack_matrix(
             weights.hidden,
             weights.inter,
             down_scales,
             &down_codes,
-            bits,
+            dn_bits,
         )?,
     })
 }
@@ -1019,6 +1040,32 @@ fn folded_down_objective(
     rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, bits)
 }
 
+/// The `up` projection RTN objective under an AWQ fold `sd`: `up` rows are divided by `sd`,
+/// quantized in the rotated basis, and evaluated back in the unfolded domain (`row_scale = sd`).
+/// Used during asymmetric (`gu_bits != dn_bits`) alpha search so folding balances `up` and `down`.
+fn folded_up_objective(
+    weights: &ExpertWeights<'_>,
+    gate_h_rot: &Dense,
+    sd: &[f32],
+    gu_bits: u8,
+) -> f64 {
+    let (hidden, inter) = (weights.hidden, weights.inter);
+    let mut folded_up = vec![0.0f32; inter * hidden];
+    for row in 0..inter {
+        let src = &weights.gate_up[(inter + row) * hidden..(inter + row + 1) * hidden];
+        let dst = &mut folded_up[row * hidden..(row + 1) * hidden];
+        let inv = 1.0 / sd[row];
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = s * inv;
+        }
+    }
+    let rotated = rotate_rows(&folded_up, inter, hidden, GATE_UP_ROTATION, GATE_UP_SEEDS);
+    let (scales, codes) = sym_grid_for_bits(&rotated, inter, hidden, gu_bits);
+    let q = dequant_for_bits(&scales_f32(&scales), &codes, gu_bits);
+    let err = weighted_error(&rotated, &q, inter, Some(sd));
+    trace_form(&err, inter, gate_h_rot)
+}
+
 /// Calibrated solve of one expert; the full pipeline of the module docs.
 pub(crate) fn solve_expert(
     layer: u32,
@@ -1034,13 +1081,36 @@ pub(crate) fn solve_expert(
     let gate_rotation = Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS);
     let down_rotation = Fwht::new(DOWN_ROTATION, DOWN_SEEDS);
 
-    let bits = config.bits;
-    // ── alpha search on the train down objective ──
+    let gu_bits = config.bits;
+    let dn_bits = config.down_bits;
+    let asymmetric = gu_bits != dn_bits;
+    let mut gate_h = train.gate_up.clone();
+    gate_rotation.rotate_symmetric(&mut gate_h);
+
+    // ── alpha search on the train objective ──
+    let (base_up, base_dn) = if asymmetric {
+        let ones = vec![1.0f32; inter];
+        let u0 = folded_up_objective(weights, &gate_h, &ones, gu_bits).max(1e-30);
+        let d0 =
+            folded_down_objective(weights, &train.down, &ones, &down_rotation, dn_bits).max(1e-30);
+        (u0, d0)
+    } else {
+        (1.0, 1.0)
+    };
+    let score_fold = |sd: &[f32]| -> f64 {
+        let dn_loss = folded_down_objective(weights, &train.down, sd, &down_rotation, dn_bits);
+        if asymmetric {
+            let up_loss = folded_up_objective(weights, &gate_h, sd, gu_bits);
+            (up_loss / base_up) + (dn_loss / base_dn)
+        } else {
+            dn_loss
+        }
+    };
     let mut awq_objective = Vec::with_capacity(config.alphas.len());
     let mut best: Option<(f64, f64, Vec<f32>)> = None;
     for &alpha in &config.alphas {
         let sd = awq_scales(&train.down_diagonal_raw, alpha);
-        let loss = folded_down_objective(weights, &train.down, &sd, &down_rotation, bits);
+        let loss = score_fold(&sd);
         awq_objective.push((alpha, loss));
         if loss.is_finite() && best.as_ref().map_or(true, |(score, _, _)| loss < *score) {
             best = Some((loss, alpha, sd));
@@ -1060,8 +1130,7 @@ pub(crate) fn solve_expert(
                     &train.down_diagonal_raw[slice.clone()],
                     candidate,
                 ));
-                let loss =
-                    folded_down_objective(weights, &train.down, &proposal, &down_rotation, bits);
+                let loss = score_fold(&proposal);
                 if loss < score {
                     score = loss;
                     sd = proposal;
@@ -1088,9 +1157,7 @@ pub(crate) fn solve_expert(
         GATE_UP_SEEDS,
     );
     drop(folded_gate);
-    let mut gate_h = train.gate_up.clone();
-    gate_rotation.rotate_symmetric(&mut gate_h);
-    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, bits)?;
+    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, gu_bits)?;
     drop(gate_h);
 
     let folded_down = fold_down(weights.down, hidden, inter, &sd);
@@ -1098,15 +1165,23 @@ pub(crate) fn solve_expert(
     drop(folded_down);
     let mut down_h = fold_hessian(&train.down, &sd);
     down_rotation.rotate_symmetric(&mut down_h);
-    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, bits)?;
+    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
     drop(down_h);
 
     // ── objectives, unfolded domain ──
     let gate_row_scale: Vec<f32> = (0..gate_rows)
         .map(|row| if row < inter { 1.0 } else { sd[row - inter] })
         .collect();
-    let gate_final = dequant_for_bits(&scales_f32(&gate_solved.scales), &gate_solved.codes, bits);
-    let down_final = dequant_for_bits(&scales_f32(&down_solved.scales), &down_solved.codes, bits);
+    let gate_final = dequant_for_bits(
+        &scales_f32(&gate_solved.scales),
+        &gate_solved.codes,
+        gu_bits,
+    );
+    let down_final = dequant_for_bits(
+        &scales_f32(&down_solved.scales),
+        &down_solved.codes,
+        dn_bits,
+    );
     let unfolded_gate = rotate_rows(
         weights.gate_up,
         gate_rows,
@@ -1127,11 +1202,11 @@ pub(crate) fn solve_expert(
         down_rotation.rotate_symmetric(&mut down_folded);
         SplitObjectives {
             gate_up: Objective {
-                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, bits),
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, gu_bits),
                 final_: trace_form(&gate_error_final, gate_rows, &gate_h),
             },
             down: Objective {
-                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, bits),
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits),
                 final_: trace_form(&down_error_final, hidden, &down_folded),
             },
         }
@@ -1149,9 +1224,15 @@ pub(crate) fn solve_expert(
             hidden,
             gate_solved.scales,
             &gate_solved.codes,
-            bits,
+            gu_bits,
         )?,
-        down: pack_matrix(hidden, inter, down_solved.scales, &down_solved.codes, bits)?,
+        down: pack_matrix(
+            hidden,
+            inter,
+            down_solved.scales,
+            &down_solved.codes,
+            dn_bits,
+        )?,
     };
     let report = ExpertReport {
         status: RecordStatus::Measured,
@@ -1386,6 +1467,75 @@ struct LayerContext<'a> {
     count_odd: Vec<u64>,
     weights: ModelWeights,
     out_dir: &'a Path,
+    reuse_gate_up: Option<&'a Path>,
+}
+
+/// Re-solve only `down_proj` under an existing record's `alpha` and `gate_up` codes.
+fn solve_down_reusing_gate_up(
+    prior: &ExpertRecord,
+    weights: &ExpertWeights<'_>,
+    train: &ExpertHessians,
+    dn_bits: u8,
+) -> Result<(ExpertRecord, ExpertReport), String> {
+    weights.check()?;
+    let (hidden, inter) = (weights.hidden, weights.inter);
+    let alpha = f64::from(prior.alpha);
+    let sd = awq_scales(&train.down_diagonal_raw, alpha);
+    let down_rotation = Fwht::new(DOWN_ROTATION, DOWN_SEEDS);
+    let folded_down = fold_down(weights.down, hidden, inter, &sd);
+    let down_rotated = rotate_rows(&folded_down, hidden, inter, DOWN_ROTATION, DOWN_SEEDS);
+    drop(folded_down);
+    let mut down_h = fold_hessian(&train.down, &sd);
+    down_rotation.rotate_symmetric(&mut down_h);
+
+    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
+    let down_final = dequant_for_bits(
+        &scales_f32(&down_solved.scales),
+        &down_solved.codes,
+        dn_bits,
+    );
+    let down_codes_packed = pack_matrix(
+        hidden,
+        inter,
+        down_solved.scales,
+        &down_solved.codes,
+        dn_bits,
+    )?;
+    let unfolded_down = rotate_rows(weights.down, hidden, inter, DOWN_ROTATION, DOWN_SEEDS);
+    let mut down_plain = train.down.clone();
+    down_rotation.rotate_symmetric(&mut down_plain);
+    let down_error_final = weighted_error(&down_rotated, &down_final, hidden, None);
+    let dn_rtn = rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits);
+    let dn_fin = trace_form(&down_error_final, hidden, &down_h);
+    let record = ExpertRecord {
+        layer: prior.layer,
+        expert: prior.expert,
+        status: prior.status,
+        alpha: prior.alpha,
+        gate_up: prior.gate_up.clone(),
+        down: down_codes_packed,
+    };
+    let report = ExpertReport {
+        status: prior.status,
+        reason: None,
+        alpha,
+        group_alphas: None,
+        awq_objective: Vec::new(),
+        gate_up_refit_rounds: 0,
+        down_refit_rounds: down_solved.refit_rounds,
+        train: Some(SplitObjectives {
+            gate_up: Objective {
+                rtn: 0.0,
+                final_: 0.0,
+            },
+            down: Objective {
+                rtn: dn_rtn,
+                final_: dn_fin,
+            },
+        }),
+        test: None,
+    };
+    Ok((record, report))
 }
 
 /// Solve one expert and write its record and report; returns the report JSON.
@@ -1421,6 +1571,27 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
             ctx.min_tokens, ctx.count_even[expert], ctx.count_odd[expert]
         )
     });
+    let prior_reuse = match ctx.reuse_gate_up {
+        Some(reuse_dir) => {
+            let prior_path = reuse_dir
+                .join(record_dir_name(layer))
+                .join(record_file_name(expert));
+            let prior_bytes = fs::read(&prior_path)
+                .map_err(|e| format!("read reuse record {}: {e}", prior_path.display()))?;
+            let prior = ExpertRecord::decode(&prior_bytes)
+                .map_err(|e| format!("decode reuse record {}: {e}", prior_path.display()))?;
+            let prior_gu_bits = prior.gate_up.bit_width()?;
+            if prior_gu_bits != ctx.config.bits {
+                return Err(format!(
+                    "reuse record {} has {prior_gu_bits}-bit gate_up, expected --bits {}",
+                    prior_path.display(),
+                    ctx.config.bits
+                ));
+            }
+            Some(prior)
+        }
+        None => None,
+    };
     let solved = if admitted {
         let attempt = (|| {
             let train = load_hessians(
@@ -1442,6 +1613,9 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
                 )?),
                 _ => None,
             };
+            if let Some(prior) = prior_reuse.as_ref() {
+                return solve_down_reusing_gate_up(prior, &weights, &train, ctx.config.down_bits);
+            }
             solve_expert(
                 layer as u32,
                 expert as u32,
@@ -1464,8 +1638,13 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
     let (record, report) = match solved {
         Some(done) => done,
         None => {
-            let record =
-                rtn_record_with_bits(layer as u32, expert as u32, &weights, ctx.config.bits)?;
+            let record = rtn_record_with_codecs(
+                layer as u32,
+                expert as u32,
+                &weights,
+                ctx.config.bits,
+                ctx.config.down_bits,
+            )?;
             let report = ExpertReport {
                 status: RecordStatus::RtnFallback,
                 reason: fallback_reason,
@@ -1516,6 +1695,10 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     if !matches!(args.bits, 4 | 5 | 6) {
         return Err(format!("--bits must be 4, 5, or 6, got {}", args.bits));
     }
+    let down_bits = args.down_bits.unwrap_or(args.bits);
+    if !matches!(down_bits, 4 | 5 | 6) {
+        return Err(format!("--down-bits must be 4, 5, or 6, got {down_bits}"));
+    }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
         return Err("--alphas must be non-negative finite numbers".to_string());
     }
@@ -1523,6 +1706,15 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     faer::set_global_parallelism(Par::Seq);
     let layer = args.layer;
     let train = open_capture(&args.capture, layer)?;
+    if let Some(reuse_dir) = args.reuse_gate_up.as_deref() {
+        validate_reuse_layer_receipt(
+            reuse_dir,
+            layer,
+            &train.json_sha256,
+            args.bits,
+            args.awq_groups,
+        )?;
+    }
     let test = args
         .test_capture
         .as_deref()
@@ -1625,6 +1817,7 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             alphas: args.alphas.clone(),
             awq_groups: args.awq_groups,
             bits: args.bits,
+            down_bits,
         },
         train,
         test,
@@ -1634,13 +1827,14 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         count_odd,
         weights,
         out_dir: &args.out,
+        reuse_gate_up: args.reuse_gate_up.as_deref(),
     };
     let mut pending = Vec::new();
     for &e in &selected {
         let rec_path = layer_dir.join(record_file_name(e));
         let json_path = layer_dir.join(format!("E{e:03}.json"));
         if rec_path.is_file() && json_path.is_file() {
-            check_existing_record_bits(&rec_path, args.bits)?;
+            check_existing_record_bits(&rec_path, args.bits, down_bits)?;
         } else {
             pending.push(e);
         }
@@ -1689,7 +1883,11 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         let path = layer_dir.join(format!("E{expert:03}.json"));
         match fs::read(&path) {
             Ok(bytes) => {
-                check_existing_record_bits(&layer_dir.join(record_file_name(expert)), args.bits)?;
+                check_existing_record_bits(
+                    &layer_dir.join(record_file_name(expert)),
+                    args.bits,
+                    down_bits,
+                )?;
                 records.push(
                     serde_json::from_slice::<Value>(&bytes)
                         .map_err(|e| format!("parse {}: {e}", path.display()))?,
@@ -1745,19 +1943,32 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         })
     };
     let train_run = &ctx.train;
-    let (gu_format, down_format, grid_desc) = receipt_format_and_grid(args.bits)?;
+    let (gu_format, down_format, grid_desc, qxc1_version) =
+        receipt_format_and_grid(args.bits, down_bits)?;
+    let awq_score = if args.reuse_gate_up.is_some() {
+        "reused alpha and gate_up from --reuse-gate-up"
+    } else if down_bits != args.bits {
+        "asymmetric combined gate_up + down unfolded objective"
+    } else {
+        "train down quadratic form"
+    };
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
         "calibration": CALIBRATION,
         "layer": layer,
         "experts": experts,
         "bits": args.bits,
+        "down_bits": down_bits,
+        "qxc1_version": qxc1_version,
         "gate_up": {"rows": 2 * inter, "k": hidden, "format": gu_format, "rotation": GATE_UP_ROTATION},
         "down": {"rows": hidden, "k": inter, "format": down_format, "rotation": DOWN_ROTATION},
         "grid": grid_desc,
         "method": {
             "bits": args.bits,
+            "down_bits": down_bits,
+            "reuse_gate_up": args.reuse_gate_up.is_some(),
             "awq": "fold into up rows and down columns, alpha searched on the train down quadratic form",
+            "awq_score": awq_score,
             "gptq": {"damping": DAMP_FRACTION, "order": "descending diagonal", "block": GPTQ_BLOCK},
             "scale_refit_rounds_max": MAX_REFIT_ROUNDS,
             "alphas": args.alphas,
@@ -1792,24 +2003,131 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     ))
 }
 
-fn receipt_format_and_grid(bits: u8) -> Result<(&'static str, &'static str, &'static str), String> {
-    match bits {
-        4 => Ok(("MQ4G256V2", "MQ4G128V2", "symmetric, z = f16(-8 s)")),
-        5 => Ok(("W5G256", "W5G128", "symmetric, z = f16(-16 s)")),
-        6 => Ok(("W6G256", "W6G128", "symmetric, z = f16(-32 s)")),
-        other => Err(format!("unsupported --bits {other}")),
+fn receipt_format_and_grid(
+    gu_bits: u8,
+    down_bits: u8,
+) -> Result<(&'static str, &'static str, String, u32), String> {
+    let (gu_fmt, gu_zp) = match gu_bits {
+        4 => ("MQ4G256V2", "z = f16(-8 s)"),
+        5 => ("W5G256", "z = f16(-16 s)"),
+        6 => ("W6G256", "z = f16(-32 s)"),
+        other => return Err(format!("unsupported --bits {other}")),
+    };
+    let (dn_fmt, dn_zp) = match down_bits {
+        4 => ("MQ4G128V2", "z = f16(-8 s)"),
+        5 => ("W5G128", "z = f16(-16 s)"),
+        6 => ("W6G128", "z = f16(-32 s)"),
+        other => return Err(format!("unsupported --down-bits {other}")),
+    };
+    let (grid, qxc1_version) = if gu_bits == down_bits {
+        let ver = match gu_bits {
+            4 => crate::qwen4_expert_codes::RECORD_VERSION,
+            5 => crate::qwen4_expert_codes::RECORD_VERSION_W5,
+            6 => crate::qwen4_expert_codes::RECORD_VERSION_W6,
+            _ => unreachable!(),
+        };
+        (format!("symmetric, {gu_zp}"), ver)
+    } else {
+        (
+            format!("symmetric, gate_up {gu_zp}, down {dn_zp}"),
+            crate::qwen4_expert_codes::RECORD_VERSION_MIXED,
+        )
+    };
+    Ok((gu_fmt, dn_fmt, grid, qxc1_version))
+}
+
+/// Validate that `--reuse-gate-up` is safe to reuse for `layer`:
+/// - refuses if `--awq-groups` is requested now or was used in the prior receipt (per-group `sd`
+///   is not stored in QXC1 records, so rebuilding global `sd` would corrupt the up/down fold);
+/// - verifies the prior receipt's `capture.train_receipt_sha256` matches the current `--capture`;
+/// - verifies the prior receipt's `gate_up` codec matches `--bits`.
+fn validate_reuse_layer_receipt(
+    reuse_dir: &Path,
+    layer: usize,
+    train_receipt_sha256: &str,
+    expected_gu_bits: u8,
+    current_awq_groups: bool,
+) -> Result<(), String> {
+    if current_awq_groups {
+        return Err(
+            "--reuse-gate-up cannot be combined with --awq-groups because per-group AWQ scales \
+             are not stored in QXC1 records"
+                .to_string(),
+        );
     }
+    let receipt_path = reuse_dir.join(receipt_file_name(layer));
+    let bytes = fs::read(&receipt_path).map_err(|e| {
+        format!(
+            "--reuse-gate-up requires prior layer receipt {}: {e}",
+            receipt_path.display()
+        )
+    })?;
+    let prior: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse {}: {e}", receipt_path.display()))?;
+    if prior["method"]["awq_groups"].as_bool() == Some(true)
+        || prior["records"]
+            .as_array()
+            .is_some_and(|recs| recs.iter().any(|r| !r["group_alphas"].is_null()))
+    {
+        return Err(format!(
+            "--reuse-gate-up refused: {} was solved with --awq-groups, whose refined per-group \
+             AWQ scales cannot be reconstructed from global alpha",
+            receipt_path.display()
+        ));
+    }
+    let prior_sha = prior["capture"]["train_receipt_sha256"]
+        .as_str()
+        .ok_or_else(|| {
+            format!(
+                "--reuse-gate-up refused: {} is missing capture.train_receipt_sha256",
+                receipt_path.display()
+            )
+        })?;
+    if prior_sha != train_receipt_sha256 {
+        return Err(format!(
+            "--reuse-gate-up refused: {} was solved against train capture {prior_sha}, \
+             but current --capture has {train_receipt_sha256}",
+            receipt_path.display()
+        ));
+    }
+    let (expected_gu_fmt, _, _, _) = receipt_format_and_grid(expected_gu_bits, expected_gu_bits)?;
+    if let Some(prior_gu_bits) = prior["bits"]
+        .as_u64()
+        .or_else(|| prior["method"]["bits"].as_u64())
+    {
+        if prior_gu_bits != u64::from(expected_gu_bits) {
+            return Err(format!(
+                "--reuse-gate-up refused: {} has gate_up bits={prior_gu_bits}, expected --bits \
+                 {expected_gu_bits}",
+                receipt_path.display()
+            ));
+        }
+    } else if let Some(prior_gu_fmt) = prior["gate_up"]["format"].as_str() {
+        if prior_gu_fmt != expected_gu_fmt {
+            return Err(format!(
+                "--reuse-gate-up refused: {} has gate_up format `{prior_gu_fmt}`, expected \
+                 `{expected_gu_fmt}` for --bits {expected_gu_bits}",
+                receipt_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse resuming a layer solve when an already-written `.qxc` record in the output directory
-/// was solved at a different bit width (legacy `QXC1` v1 is treated as 4-bit).
-fn check_existing_record_bits(path: &Path, expected_bits: u8) -> Result<(), String> {
+/// was solved at a different `(gate_up, down)` bit width (legacy `QXC1` v1 is `(4, 4)`).
+fn check_existing_record_bits(
+    path: &Path,
+    expected_gu_bits: u8,
+    expected_dn_bits: u8,
+) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let found =
-        ExpertRecord::peek_bits(&bytes).map_err(|e| format!("inspect {}: {e}", path.display()))?;
-    if found != expected_bits {
+    let (found_gu, found_dn) = ExpertRecord::peek_matrix_bits(&bytes)
+        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+    if (found_gu, found_dn) != (expected_gu_bits, expected_dn_bits) {
         return Err(format!(
-            "{} is a {found}-bit QXC1 record, cannot resume with --bits {expected_bits} \
+            "{} is a ({found_gu},{found_dn})-bit QXC1 record, cannot resume with \
+             --bits {expected_gu_bits} --down-bits {expected_dn_bits} \
              (use a fresh --out or pass --force)",
             path.display()
         ));

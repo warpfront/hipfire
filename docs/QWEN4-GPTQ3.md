@@ -131,6 +131,35 @@ with the symmetric RTN encoder and stamps `hipfire_qwen4_expert_calibration` wit
 records route. `asymmetric` (the default) is the unchanged production encoder;
 `--qwen4-expert-codes` implies `symmetric` and refuses `asymmetric`.
 
+## Mixed-width (`QXC1` v5), `--down-bits`, `--reuse-gate-up`, and RCO layer maps
+
+`hipfire-quantize qwen4-gptq3 solve` supports symmetric 4-bit (`MQ4G256V2`/`MQ4G128V2`),
+5-bit (`W5G256`/`W5G128`, `z = f16(-16 s)`), and 6-bit (`W6G256`/`W6G128`, `z = f16(-32 s)`)
+routed experts, as well as asymmetric `gate_up` vs `down` bit widths via `--bits B_GU --down-bits B_DN`:
+
+* **Record format (`QXC1` v5):** when `gate_up` and `down` have the same bit width, records
+  stay `QXC1` v1 (4-bit), v2 (6-bit), or v3 (5-bit). When `down_bits != bits`, records use
+  `QXC1` v5 (`RECORD_VERSION_MIXED = 5`) with a 2-byte `[gu_codec_tag, down_codec_tag]` header
+  extension (`0 = 4-bit`, `1 = W6`, `2 = W5`).
+* **Asymmetric AWQ alpha scoring:** when `down_bits != bits`, alpha selection minimizes the
+  combined gate/up + down unfolded objective weighted by relative bit-width sensitivity rather
+  than down-only, and records `method.down_bits`, `method.awq_score`, and both matrix formats
+  in `L{LL}.receipt.json`.
+* **`--reuse-gate-up DIR`:** reuses `alpha` and solved `gate_up` codes from an existing
+  record directory and re-solves only `down_proj` at `--down-bits`. Refuses if `--awq-groups`
+  was set on the prior run or current run (per-group `sd` is not stored in `QXC1`), if the
+  prior layer receipt's `capture.train_receipt_sha256` disagrees with the current `--capture`,
+  or if the prior `gate_up` bit width disagrees with `--bits`.
+* **RCO layer maps & per-grid code directories:** `hipfire-quantize --qwen4-flash-next`
+  accepts `--qwen4-layer-map FILE` (`<layers>: <gate_up> <down> [codes_dir]`),
+  `--qwen4-grid-codes <grid>[_gu|_down]=<dir>`, and `--qwen4-expert-down-grid symmetric|w5|w6`.
+  Provenance in `hipfire_qwen4_expert_calibration` aggregates all selected record sets.
+* **1-pass MoE activation capture (`--hess-weights acts`):** `qwen4_kld hessian` can capture
+  per-layer F16 routed hidden inputs, top-k IDs, and router weights (`L{LL}.acts`, magic `Q4AC`,
+  plus `L{LL}.json` written last). Capture refuses existing `.acts` or `.json` files, writes
+  atomically via `.partial`, and requires ~1.015 GiB host RAM per layer (~40.6 GiB for all 40
+  layers of 35B-A3B over 131K tokens in one pass).
+
 ## Reproducing the published `qwen4-35b-a3b.mq4-xts`
 
 The published Qwen4-35B-A3B file (`hipfire-models/qwen4-35b-a3b`,

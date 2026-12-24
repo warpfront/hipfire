@@ -81,6 +81,10 @@ pub enum HessianWeights {
     Unit,
     /// Both, as two files per layer (twice the device memory and disk).
     Both,
+    /// Raw MoE input activations (`x` in F16 + `topk_ids` + `topk_weights`, `Q4AC` format)
+    /// for block-wise GSQ refinement; allocates zero GPU accumulator VRAM so all layers
+    /// can be captured in a single pass.
+    Acts,
 }
 
 impl HessianWeights {
@@ -89,8 +93,9 @@ impl HessianWeights {
             "p2" => Ok(Self::P2),
             "unit" => Ok(Self::Unit),
             "both" => Ok(Self::Both),
+            "acts" => Ok(Self::Acts),
             other => Err(format!(
-                "hessian weights `{other}`: expected p2, unit or both"
+                "hessian weights `{other}`: expected p2, unit, both or acts"
             )),
         }
     }
@@ -103,6 +108,10 @@ impl HessianWeights {
         matches!(self, Self::Unit | Self::Both)
     }
 
+    pub fn acts(self) -> bool {
+        matches!(self, Self::Acts)
+    }
+
     pub fn variants(self) -> usize {
         usize::from(self.p2()) + usize::from(self.unit())
     }
@@ -112,6 +121,7 @@ impl HessianWeights {
             Self::P2 => "p2",
             Self::Unit => "unit",
             Self::Both => "both",
+            Self::Acts => "acts",
         }
     }
 }
@@ -238,6 +248,17 @@ impl HessianGeometry {
             bytes += self.experts as u64 * (4 + name.len() as u64 + 12);
         }
         bytes
+    }
+
+    /// Exact bytes of one layer's `L{LL}.acts` (`Q4AC`) file and host-RAM accumulation buffer
+    /// for `tokens` captured tokens: 28-byte header + per-token F16 hidden (`hidden * 2`),
+    /// `top_k` `i32` expert IDs (`top_k * 4`), and `top_k` `f32` router weights (`top_k * 4`).
+    /// For Qwen4-35B-A3B (hidden=2048, top_k=8) over 131,072 tokens, this is ~1.015 GiB/layer
+    /// (~40.6 GiB host RAM for all 40 layers in a single pass).
+    pub fn layer_acts_bytes(&self, tokens: u64) -> u64 {
+        let per_token =
+            (self.hidden as u64) * 2 + (self.top_k as u64) * 4 + (self.top_k as u64) * 4;
+        28u64.saturating_add(tokens.saturating_mul(per_token))
     }
 
     fn k(&self, kind: Kind) -> usize {
@@ -597,6 +618,9 @@ struct LayerAcc {
     gate_p2: Option<GpuTensor>,
     down_unit: Option<GpuTensor>,
     down_p2: Option<GpuTensor>,
+    acts_x_f16: Vec<u16>,
+    acts_ids: Vec<u16>,
+    acts_weights: Vec<f32>,
     stats: RouteStats,
     rows_this_window: usize,
     windows_accumulated: usize,
@@ -662,6 +686,35 @@ fn read_i32(gpu: &Gpu, tensor: &GpuTensor, count: usize) -> Result<Vec<i32>, Str
         .chunks_exact(4)
         .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
         .collect())
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (1 - new_exp + 13);
+        return sign | (mant as u16);
+    }
+    let rounded = frac + 0x0000_1000;
+    if rounded >= 0x0080_0000 {
+        if new_exp + 1 >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | (((new_exp + 1) as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
 }
 
 fn read_f32(gpu: &Gpu, tensor: &GpuTensor, count: usize) -> Result<Vec<f32>, String> {
@@ -762,6 +815,9 @@ impl HessianCapture {
                     gate_p2: alloc(gpu, weights.p2(), geo.hidden)?,
                     down_unit: alloc(gpu, weights.unit(), geo.moe_intermediate)?,
                     down_p2: alloc(gpu, weights.p2(), geo.moe_intermediate)?,
+                    acts_x_f16: Vec::new(),
+                    acts_ids: Vec::new(),
+                    acts_weights: Vec::new(),
                     stats: RouteStats::new(geo.experts),
                     rows_this_window: 0,
                     windows_accumulated: 0,
@@ -769,7 +825,7 @@ impl HessianCapture {
                 },
             );
         }
-        if inner.scratch.is_none() {
+        if !weights.acts() && inner.scratch.is_none() {
             let slots = geo.max_rows.max(1) * geo.top_k;
             let swiglu_elements = slots * geo.moe_intermediate;
             inner.scratch = Some(Scratch {
@@ -894,6 +950,27 @@ impl HessianCapture {
         if !armed {
             return Ok(());
         }
+        if hc_mixed.dtype != DType::F32 {
+            return Err(format!(
+                "layer {layer}: hc_mixed is {:?}, the capture reads F32 rows",
+                hc_mixed.dtype
+            ));
+        }
+        if hc_mixed.buf.size() < rows * hidden * 4 {
+            return Err(format!(
+                "layer {layer}: hc_mixed holds {} bytes, {rows} x {hidden} F32 needed",
+                hc_mixed.buf.size()
+            ));
+        }
+        if weights_cfg.acts() {
+            let x_f32 = read_f32(gpu, hc_mixed, rows * hidden)?;
+            acc.acts_x_f16
+                .extend(x_f32.into_iter().map(f32_to_f16_bits));
+            acc.acts_ids.extend(ids.iter().map(|&id| id as u16));
+            acc.acts_weights.extend_from_slice(&weights);
+            acc.tokens_accumulated += rows as u64;
+            return Ok(());
+        }
         // The down input must have been exposed by this very call.
         match ready {
             Some((exposed_slots, exposed_mi)) if exposed_mi == mi && exposed_slots >= slots => {}
@@ -911,18 +988,6 @@ impl HessianCapture {
                     route.map_or(String::new(), |r| format!(" (route `{r}`)"))
                 ));
             }
-        }
-        if hc_mixed.dtype != DType::F32 {
-            return Err(format!(
-                "layer {layer}: hc_mixed is {:?}, the capture reads F32 rows",
-                hc_mixed.dtype
-            ));
-        }
-        if hc_mixed.buf.size() < rows * hidden * 4 {
-            return Err(format!(
-                "layer {layer}: hc_mixed holds {} bytes, {rows} x {hidden} F32 needed",
-                hc_mixed.buf.size()
-            ));
         }
         let batch = sort_route(&ids, &weights, rows, top_k, experts)?;
         acc.tokens_accumulated += rows as u64;
@@ -994,17 +1059,21 @@ impl HessianCapture {
         let mut failure: Option<String> = None;
         for (layer, acc) in pass {
             let result = if failure.is_none() {
-                write_layer(
-                    gpu,
-                    out_dir,
-                    layer,
-                    &acc,
-                    &geo,
-                    &cfg,
-                    windows_seen,
-                    windows_skipped,
-                    run,
-                )
+                if cfg.weights.acts() {
+                    write_layer_acts(out_dir, layer, &acc, &geo, &cfg, windows_seen, windows_skipped, run)
+                } else {
+                    write_layer(
+                        gpu,
+                        out_dir,
+                        layer,
+                        &acc,
+                        &geo,
+                        &cfg,
+                        windows_seen,
+                        windows_skipped,
+                        run,
+                    )
+                }
             } else {
                 Err("skipped after an earlier layer failed".into())
             };
@@ -1038,6 +1107,91 @@ impl HessianCapture {
             None => Ok(receipts),
         }
     }
+}
+
+/// Filename of the `Q4AC` activation capture for `layer`.
+pub fn layer_acts_name(layer: usize) -> String {
+    format!("L{layer:02}.acts")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_layer_acts(
+    out_dir: &Path,
+    layer: usize,
+    acc: &LayerAcc,
+    geo: &HessianGeometry,
+    cfg: &HessianCaptureConfig,
+    windows_seen: usize,
+    windows_skipped: usize,
+    run: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    let file_name = layer_acts_name(layer);
+    let path = out_dir.join(&file_name);
+    let json_name = layer_json_name(layer);
+    let json_path = out_dir.join(&json_name);
+    if path.exists() || json_path.exists() {
+        return Err(format!(
+            "{} or {} already exists: an acts capture is never overwritten (use a fresh --output)",
+            path.display(),
+            json_path.display()
+        ));
+    }
+    let tmp_path = out_dir.join(format!("{file_name}.partial"));
+    {
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
+        );
+        let n_tokens = acc.tokens_accumulated as u32;
+        f.write_all(b"Q4AC").map_err(|e| e.to_string())?;
+        for v in [
+            1u32,
+            layer as u32,
+            n_tokens,
+            geo.hidden as u32,
+            geo.top_k as u32,
+            geo.experts as u32,
+        ] {
+            f.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for &h in &acc.acts_x_f16 {
+            f.write_all(&h.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for &id in &acc.acts_ids {
+            f.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for &w in &acc.acts_weights {
+            f.write_all(&w.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("rename {} to {}: {e}", tmp_path.display(), path.display()))?;
+    let receipt = serde_json::json!({
+        "layer": layer,
+        "weights": cfg.weights.as_str(),
+        "split": cfg.split.as_str(),
+        "window_tokens": cfg.window_tokens,
+        "windows_seen": windows_seen,
+        "windows_skipped": windows_skipped,
+        "tokens": acc.tokens_accumulated,
+        "geometry": {
+            "hidden": geo.hidden,
+            "moe_intermediate": geo.moe_intermediate,
+            "experts": geo.experts,
+            "top_k": geo.top_k,
+        },
+        "files": { "acts": file_name },
+        "run": run,
+    });
+    let json_tmp = out_dir.join(format!("{json_name}.partial"));
+    let json_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+    std::fs::write(&json_tmp, json_bytes)
+        .map_err(|e| format!("write {}: {e}", json_tmp.display()))?;
+    std::fs::rename(&json_tmp, &json_path)
+        .map_err(|e| format!("rename {} to {}: {e}", json_tmp.display(), json_path.display()))?;
+    Ok(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1182,7 +1336,8 @@ struct CaptureTap {
 
 impl SwigluTap for CaptureTap {
     fn armed(&self) -> bool {
-        lock(&self.inner).armed.is_some()
+        let inner = lock(&self.inner);
+        inner.armed.is_some() && !inner.cfg.weights.acts()
     }
 
     fn destination(&mut self, _gpu: &mut Gpu, elements: usize) -> Result<GpuTensor, DispatchError> {
@@ -1751,6 +1906,9 @@ mod tests {
             gate_p2: None,
             down_unit: None,
             down_p2: None,
+            acts_x_f16: Vec::new(),
+            acts_ids: Vec::new(),
+            acts_weights: Vec::new(),
             stats: RouteStats::new(experts),
             rows_this_window: 0,
             windows_accumulated: 0,
@@ -1856,5 +2014,62 @@ mod tests {
             HessianCapture::new(cfg, geo).unwrap().pass_device_bytes(2),
             2 * 2 * 4 * (256 + 256) * 4
         );
+    }
+
+    #[test]
+    fn write_layer_acts_is_atomic_writes_receipt_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-acts-capture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo = HessianGeometry {
+            hidden: 8,
+            moe_intermediate: 4,
+            experts: 4,
+            top_k: 2,
+            num_layers: 2,
+            max_rows: 4,
+        };
+        let cfg = HessianCaptureConfig {
+            weights: HessianWeights::Acts,
+            split: WindowSplit::All,
+            window_tokens: 2,
+        };
+        let mut acc = LayerAcc {
+            gate_unit: None,
+            gate_p2: None,
+            down_unit: None,
+            down_p2: None,
+            acts_x_f16: vec![0x3c00u16; 2 * 8],
+            acts_ids: vec![0i32, 1, 2, 3],
+            acts_weights: vec![0.5f32; 4],
+            tokens_accumulated: 2,
+            count: vec![0; 4],
+            count_even: vec![0; 4],
+            count_odd: vec![0; 4],
+            windows_accumulated: 1,
+            rows_this_window: 0,
+        };
+        let run = serde_json::json!({"test": true});
+        let receipt = write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).unwrap();
+        assert_eq!(receipt["files"]["acts"], "L00.acts");
+        assert!(dir.join(layer_acts_name(0)).is_file());
+        assert!(dir.join(layer_json_name(0)).is_file());
+        assert!(!dir.join("L00.acts.partial").exists());
+        assert_eq!(
+            std::fs::metadata(dir.join(layer_acts_name(0)))
+                .unwrap()
+                .len(),
+            geo.layer_acts_bytes(2)
+        );
+        // Second write must refuse instead of overwriting existing .acts / .json.
+        assert!(write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).is_err());
+        // Removing only .json still refuses because .acts exists.
+        std::fs::remove_file(dir.join(layer_json_name(0))).unwrap();
+        acc.tokens_accumulated = 1;
+        assert!(write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
