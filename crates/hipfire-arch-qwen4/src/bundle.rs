@@ -6721,6 +6721,39 @@ impl Qwen4Bundle {
         )>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, BundleError> {
+        self.with_lane_scoped(state, head, true, f)
+    }
+
+    /// One AR token of a lone lane on the singleton route (the handback):
+    /// the lane's `state` swapped into the resident slot as [`Self::with_lane`]
+    /// does, but OUT of lane scope, so the forward takes the singleton decode
+    /// exactly as an uninterrupted singleton request would (retained replay
+    /// body included; its tapes are parked per state identity). Writes the
+    /// row's `logits` and `top1` and publishes the state as the singleton does
+    /// (`position += 1`). Host request state never moves: it stays the lane's.
+    pub(crate) fn lane_handback_token(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut Qwen4State,
+        token: u32,
+        logits: &GpuTensor,
+        top1: &GpuTensor,
+    ) -> Result<(), BundleError> {
+        self.with_lane_scoped(state, None, false, |b| {
+            b.forward_token(gpu, token, logits, Some(top1))
+        })?
+    }
+
+    fn with_lane_scoped<R>(
+        &mut self,
+        state: &mut Qwen4State,
+        head: Option<(
+            &mut crate::mtp_gpu::MtpGpuState,
+            &mut hipfire_dispatch::pipeline::DraftHeadRequestState,
+        )>,
+        lane_scope: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, BundleError> {
         if self.execution.is_none() {
             return Err(BundleError::Forward(
                 "Qwen4 forward resources are not attached".to_string(),
@@ -6748,7 +6781,7 @@ impl Qwen4Bundle {
         let prior_scope = match self.execution.as_mut() {
             Some(forward) => {
                 let prior = forward.lane_scope;
-                forward.lane_scope = true;
+                forward.lane_scope = lane_scope;
                 // No lookahead names this lane's next rows: never adopt
                 // another request's PLE ticket by accident (ids would have
                 // to match exactly, which keeps bytes identical anyway, but

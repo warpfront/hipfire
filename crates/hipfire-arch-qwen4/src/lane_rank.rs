@@ -267,6 +267,17 @@ impl LaneProto {
     }
 }
 
+/// Whether a lone lane may run on the singleton decode route: one device
+/// (no EP / PP band) and the arch-model pairs whose handback was measured
+/// exact (gfx1201 Qwen4-35B-A3B).
+fn lane_handback_admitted(bundle: &crate::bundle::Qwen4Bundle, gpu: &Gpu) -> bool {
+    gpu.arch_caps.is_gfx1201()
+        && bundle.config.profile.is_moe_35b()
+        && bundle.ep.is_none()
+        && bundle.pp.is_none()
+        && bundle.pp_band.is_none()
+}
+
 fn rank_error(reason: impl Into<String>) -> RankError {
     RankError {
         rank: 0,
@@ -338,6 +349,19 @@ impl LocalLaneRank<'_> {
         // DFlash2 windows run on an external-verify store only; read it from the
         // store this rank holds (the bundle's slot is empty during the step).
         let dflash_windows = store.external_rows() > 1;
+        // Lone-lane handback: the store's only lane, one AR row, for
+        // `HANDBACK_AFTER_LONE_STEPS` steps running → the singleton route.
+        let lone = plan.lanes.len() == 1 && plan.lanes[0].rows.len() == 1 && store.active() == 1;
+        store.handback_lone_steps = if lone {
+            store.handback_lone_steps + 1
+        } else {
+            0
+        };
+        let handback_due = store.handback_lone_steps > crate::lane::HANDBACK_AFTER_LONE_STEPS
+            && !dflash_windows
+            && lane_handback_admitted(bundle, gpu);
+        let first_handback =
+            store.handback_lone_steps == crate::lane::HANDBACK_AFTER_LONE_STEPS + 1;
         let parts = store.step_parts(&epochs)?;
         let crate::lane::StepParts {
             mut lanes,
@@ -374,8 +398,29 @@ impl LocalLaneRank<'_> {
             arm_lane_verify(bundle, gpu, &mut **lane, vl)?;
         }
 
-        // One exact trunk step over every decode row, in plan order.
-        {
+        let handback =
+            handback_due && hidden.is_none() && layer_capture.is_none() && lanes[0].spec.is_none();
+        if handback {
+            let started = std::time::Instant::now();
+            bundle
+                .lane_handback_token(
+                    gpu,
+                    &mut lanes[0].state,
+                    plan.lanes[0].rows[0],
+                    &logits.sub_offset(0, vocab),
+                    &top1.sub_offset(0, std::mem::size_of::<i32>()),
+                )
+                .map_err(|e| format!("lone-lane handback: {e}"))?;
+            if first_handback {
+                gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+                eprintln!(
+                    "[fn-lanes-handback] lone lane on the singleton route at position {}: first token {:.2} ms",
+                    lanes[0].state.position,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        } else {
+            // One exact trunk step over every decode row, in plan order.
             let mut rows: Vec<LaneRows<'_>> = Vec::with_capacity(plan.lanes.len());
             for (vl, lane) in plan.lanes.iter().zip(lanes.iter_mut()) {
                 rows.push(LaneRows {

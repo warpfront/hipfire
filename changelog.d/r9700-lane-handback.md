@@ -1,0 +1,3 @@
+### Performance
+
+- Qwen4-35B-A3B on gfx1201 (R9700): when the other clients leave, the request still running goes back to single-request decode speed instead of staying on the slower shared step (about 152 instead of 112 tok/s). Output ids are unchanged. A 512-token answer that overlapped with a 64-token one now finishes 16% later than serving one request at a time, down from 43%. With one 1024-token answer and four 64-token ones, the long answer finishes 25% later, down from 47%, and the whole batch finishes sooner than one at a time. A request that arrives later still joins as before. Other GPUs and models are unchanged until they are measured.

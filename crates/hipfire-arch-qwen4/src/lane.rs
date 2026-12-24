@@ -95,6 +95,17 @@ use groups::GroupPlanner;
 /// Most lanes one store holds (gfx942 stock-FP8 serves 64: 259 MiB/lane [MEAS], ~16.6 GB).
 pub const MAX_LANES: usize = 64;
 
+/// Consecutive lone-lane steps (the store's only lane, one AR row) that run on
+/// the lane step before the lone lane is handed back to the singleton route
+/// (`lane_rank::lane_handback_admitted`). Measured on gfx1201 35B: the first
+/// handed-back token costs ~4 ms more than a steady one (its retained tape is
+/// captured once per lane state and parked; a later handback of the same state
+/// replays it), and each handed-back token saves ~2 ms over the one-lane step.
+/// Two lone steps first means a client joining right after a leave never
+/// triggers it, and a handback pays for itself within two tokens; going back
+/// to the lane step when a client joins costs nothing.
+pub(crate) const HANDBACK_AFTER_LONE_STEPS: usize = 2;
+
 /// Topology of THIS rank's bundle. Expert parallelism is read from the
 /// rank's own weights (peers hold no root `bundle.ep`); a band that is not the
 /// whole model, or that carries pipeline metadata, is pipeline parallel.
@@ -2473,6 +2484,9 @@ pub struct Qwen4LaneStore {
     /// Layer-sliced prompt tiles ([`crate::lane_slice`]): the policy the serve loop set, the
     /// tile in flight and its HC streams stash. Off (`policy: None`) by default.
     pub(crate) slicer: crate::lane_slice::PrefillSlicer,
+    /// Consecutive steps whose only decode row was the store's only lane
+    /// (host only; the lone-lane handback's hysteresis).
+    pub(crate) handback_lone_steps: usize,
 }
 
 impl Qwen4LaneStore {
@@ -2795,6 +2809,7 @@ impl Qwen4LaneStore {
             page_reserved: vec![0; max_lanes],
             long_prefill_seen: std::sync::atomic::AtomicBool::new(false),
             slicer: crate::lane_slice::PrefillSlicer::default(),
+            handback_lone_steps: 0,
         };
         // Exact gfx942 single device: every slot's payload exists before the first
         // admission, so the opening burst's TTFT path pays no per-lane allocation
