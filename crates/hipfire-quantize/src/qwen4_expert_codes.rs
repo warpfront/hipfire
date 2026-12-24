@@ -47,6 +47,29 @@ pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 pub(crate) const RECORD_VERSION_W6: u32 = 2;
 pub(crate) const RECORD_VERSION_W5: u32 = 3;
+pub(crate) const RECORD_VERSION_MIXED: u32 = 5;
+
+const CODEC_NIBBLES: u8 = 0;
+const CODEC_W6: u8 = 1;
+const CODEC_W5: u8 = 2;
+
+fn matrix_codec_tag(m: &MatrixCodes) -> u8 {
+    let count = m.rows * m.k;
+    if m.hi2.is_empty() {
+        CODEC_NIBBLES
+    } else if m.hi2.len() == count / 4 {
+        CODEC_W6
+    } else if m.hi2.len() == count / 8 {
+        CODEC_W5
+    } else {
+        panic!(
+            "invalid MatrixCodes hi2 length {} for {}x{} matrix",
+            m.hi2.len(),
+            m.rows,
+            m.k
+        );
+    }
+}
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
 /// Provenance label of `--qwen4-expert-grid symmetric` without records.
@@ -463,15 +486,25 @@ pub(crate) struct ExpertRecord {
 
 impl ExpertRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let version = if self.gate_up.hi2.is_empty() && self.down.hi2.is_empty() {
-            RECORD_VERSION
-        } else if self.gate_up.hi2.len() == (self.gate_up.rows * self.gate_up.k) / 8 {
-            RECORD_VERSION_W5
+        let gu_tag = matrix_codec_tag(&self.gate_up);
+        let dn_tag = matrix_codec_tag(&self.down);
+        let version = if gu_tag == dn_tag {
+            match gu_tag {
+                CODEC_NIBBLES => RECORD_VERSION,
+                CODEC_W6 => RECORD_VERSION_W6,
+                CODEC_W5 => RECORD_VERSION_W5,
+                _ => unreachable!(),
+            }
         } else {
-            RECORD_VERSION_W6
+            RECORD_VERSION_MIXED
+        };
+        let extra = if version == RECORD_VERSION_MIXED {
+            2
+        } else {
+            0
         };
         let mut out = Vec::with_capacity(
-            HEADER_BYTES + self.gate_up.payload_bytes() + self.down.payload_bytes(),
+            HEADER_BYTES + extra + self.gate_up.payload_bytes() + self.down.payload_bytes(),
         );
         out.extend_from_slice(&RECORD_MAGIC);
         for word in [
@@ -487,12 +520,16 @@ impl ExpertRecord {
         ] {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        for matrix in [&self.gate_up, &self.down] {
+        if version == RECORD_VERSION_MIXED {
+            out.push(gu_tag);
+            out.push(dn_tag);
+        }
+        for (matrix, tag) in [(&self.gate_up, gu_tag), (&self.down, dn_tag)] {
             for scale in &matrix.scales {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
-            if version == RECORD_VERSION_W6 || version == RECORD_VERSION_W5 {
+            if tag != CODEC_NIBBLES {
                 out.extend_from_slice(&matrix.hi2);
             }
         }
@@ -507,7 +544,10 @@ impl ExpertRecord {
             u32::from_le_bytes(bytes[4 + index * 4..8 + index * 4].try_into().unwrap())
         };
         let version = word(0);
-        if version != RECORD_VERSION && version != RECORD_VERSION_W6 && version != RECORD_VERSION_W5
+        if version != RECORD_VERSION
+            && version != RECORD_VERSION_W6
+            && version != RECORD_VERSION_W5
+            && version != RECORD_VERSION_MIXED
         {
             return Err(format!("unsupported QXC1 version {version}"));
         }
@@ -516,17 +556,34 @@ impl ExpertRecord {
         let alpha = f32::from_bits(word(4));
         let dims = [word(5), word(6), word(7), word(8)].map(|value| value as usize);
         let mut position = HEADER_BYTES;
+        let tags = if version == RECORD_VERSION_MIXED {
+            if bytes.len() < position + 2 {
+                return Err("QXC1 v5 record truncated before codec tags".to_string());
+            }
+            let t = [bytes[position], bytes[position + 1]];
+            position += 2;
+            t
+        } else {
+            let tag = match version {
+                RECORD_VERSION => CODEC_NIBBLES,
+                RECORD_VERSION_W6 => CODEC_W6,
+                RECORD_VERSION_W5 => CODEC_W5,
+                _ => unreachable!(),
+            };
+            [tag, tag]
+        };
         let mut matrices = Vec::with_capacity(2);
-        for (rows, k) in [(dims[0], dims[1]), (dims[2], dims[3])] {
+        for ((rows, k), tag) in [(dims[0], dims[1]), (dims[2], dims[3])]
+            .into_iter()
+            .zip(tags)
+        {
             let count = MatrixCodes::checked_count(rows, k)?;
             let scale_bytes = count / GROUP * 2;
-            let nibble_bytes = count / 2;
-            let hi2_bytes = if version == RECORD_VERSION_W6 {
-                count / 4
-            } else if version == RECORD_VERSION_W5 {
-                count / 8
-            } else {
-                0
+            let (nibble_bytes, hi2_bytes) = match tag {
+                CODEC_NIBBLES => (count / 2, 0),
+                CODEC_W6 => (count / 2, count / 4),
+                CODEC_W5 => (count / 2, count / 8),
+                other => return Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
             };
             let end = position
                 .checked_add(scale_bytes + nibble_bytes + hi2_bytes)
@@ -570,17 +627,29 @@ impl ExpertRecord {
         })
     }
 
-    /// Decode only the bit width from an existing `.qxc` file header on disk (used when
-    /// resuming a solve to prevent mixing widths). Legacy `QXC1` v1 is 4-bit.
-    pub(crate) fn peek_bits(bytes: &[u8]) -> Result<u8, String> {
+    /// Decode only `(gate_up_bits, down_bits)` from an existing `.qxc` file header on disk
+    /// (used when resuming a solve to prevent mixing widths). Legacy `QXC1` v1 is `(4, 4)`.
+    pub(crate) fn peek_matrix_bits(bytes: &[u8]) -> Result<(u8, u8), String> {
         if bytes.len() < 8 || bytes[..4] != RECORD_MAGIC {
             return Err("not a QXC1 expert record".to_string());
         }
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let tag_bits = |tag: u8| match tag {
+            CODEC_NIBBLES => Ok(4u8),
+            CODEC_W6 => Ok(6u8),
+            CODEC_W5 => Ok(5u8),
+            other => Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
+        };
         match version {
-            RECORD_VERSION => Ok(4),
-            RECORD_VERSION_W5 => Ok(5),
-            RECORD_VERSION_W6 => Ok(6),
+            RECORD_VERSION => Ok((4, 4)),
+            RECORD_VERSION_W5 => Ok((5, 5)),
+            RECORD_VERSION_W6 => Ok((6, 6)),
+            RECORD_VERSION_MIXED => {
+                if bytes.len() < HEADER_BYTES + 2 {
+                    return Err("QXC1 v5 record truncated before codec tags".to_string());
+                }
+                Ok((tag_bits(bytes[HEADER_BYTES])?, tag_bits(bytes[HEADER_BYTES + 1])?))
+            }
             other => Err(format!("unsupported QXC1 version {other}")),
         }
     }
@@ -789,24 +858,26 @@ impl ExpertCodeSet {
         self.rtn_fallback
     }
 
-    /// Bit width of the first listed record in `layer` (checked with full SHA-256 and decode
-    /// verification), or `Ok(None)` if `layer` has no receipt or no listed records. Propagates
-    /// any read, SHA-256 mismatch, or decode error rather than treating a corrupt record as absent.
-    pub(crate) fn layer_bits(&self, layer: usize) -> Result<Option<u8>, String> {
+    /// Bit width of the requested matrix (`gate_up` or `down`) from the first listed record in
+    /// `layer` (checked with full SHA-256 and decode verification), or `Ok(None)` if `layer` has
+    /// no receipt or no listed records. Propagates any read, SHA-256 mismatch, or decode error
+    /// rather than treating a corrupt record as absent.
+    pub(crate) fn layer_matrix_bits(
+        &self,
+        layer: usize,
+        matrix: ExpertMatrix,
+    ) -> Result<Option<u8>, String> {
         let Some(first_expert) = self.layers.get(&layer).and_then(LayerCodes::first_expert) else {
             return Ok(None);
         };
         let Some(record) = self.load(layer, first_expert)? else {
             return Ok(None);
         };
-        let gu_bits = record.gate_up.bit_width()?;
-        let dn_bits = record.down.bit_width()?;
-        if gu_bits != dn_bits {
-            return Err(format!(
-                "layer {layer} expert {first_expert} mixes {gu_bits}-bit gate_up and {dn_bits}-bit down"
-            ));
-        }
-        Ok(Some(gu_bits))
+        let target = match matrix {
+            ExpertMatrix::GateUp => &record.gate_up,
+            ExpertMatrix::Down => &record.down,
+        };
+        Ok(Some(target.bit_width()?))
     }
 
     /// The record of `(layer, expert)`, or `None` when the layer has no
@@ -987,5 +1058,67 @@ mod tests {
         assert!(w6.pack_w5().is_err());
         assert!(w5.pack_w5().is_ok());
         assert!(w6.pack_w6().is_ok());
+    }
+
+    #[test]
+    fn qxc1_v5_mixed_pairs_roundtrip_and_error_paths() {
+        let rows = 2;
+        let k = 256;
+        let count = rows * k;
+        let scales = vec![f32_to_f16(0.05); count / GROUP];
+        let w4 = MatrixCodes::from_codes(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 16) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w5 = MatrixCodes::from_codes_w5(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 32) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w6 = MatrixCodes::from_codes_w6(
+            rows,
+            k,
+            scales,
+            &(0..count).map(|i| (i % 64) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        for (gu, dn, expected_bits) in [
+            (w5.clone(), w6.clone(), (5u8, 6u8)),
+            (w6.clone(), w4.clone(), (6u8, 4u8)),
+            (w4.clone(), w5.clone(), (4u8, 5u8)),
+        ] {
+            let rec = ExpertRecord {
+                layer: 3,
+                expert: 7,
+                status: RecordStatus::Measured,
+                alpha: 0.2,
+                gate_up: gu,
+                down: dn,
+            };
+            let bytes = rec.encode();
+            assert_eq!(ExpertRecord::peek_matrix_bits(&bytes).unwrap(), expected_bits);
+            assert_eq!(ExpertRecord::decode(&bytes).unwrap(), rec);
+
+            // Truncated before codec tags.
+            assert!(ExpertRecord::decode(&bytes[..HEADER_BYTES + 1]).is_err());
+            assert!(ExpertRecord::peek_matrix_bits(&bytes[..HEADER_BYTES + 1]).is_err());
+
+            // Unknown codec tag.
+            let mut bad_tag = bytes.clone();
+            bad_tag[HEADER_BYTES + 1] = 99;
+            assert!(ExpertRecord::decode(&bad_tag).is_err());
+            assert!(ExpertRecord::peek_matrix_bits(&bad_tag).is_err());
+
+            // Trailing byte.
+            let mut trailing = bytes;
+            trailing.push(0);
+            assert!(ExpertRecord::decode(&trailing).is_err());
+        }
     }
 }

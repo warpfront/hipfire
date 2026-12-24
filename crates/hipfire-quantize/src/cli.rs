@@ -126,6 +126,36 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
+    /// With `--qwen4-flash-next`: optional separate grid for `down_proj` (defaults to
+    /// `--qwen4-expert-grid`), enabling asymmetric `(gate_up, down)` expert pairs.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "GRID",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_down_grid: Option<Qwen4ExpertGrid>,
+    /// Per-layer `(gate_up, down)` routed-expert grid map file for RCO-style mixed precision.
+    /// Each non-empty non-`#` line has `<layer_or_range>: <gate_up_grid> <down_grid> [codes_dir]`
+    /// where each grid is one of `mq4`, `w5`, `w6` (e.g. `0-15: mq4 w5`, `38: w5 w6`).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_layer_map: Option<PathBuf>,
+    /// Repeatable `<grid>=<dir>` code-directory bindings for `--qwen4-layer-map`, where `<grid>`
+    /// is one of `mq4`, `w5`, `w6` (optionally suffixed `_gu` or `_down` to bind only
+    /// `gate_up_proj` or `down_proj`).
+    #[arg(
+        long,
+        value_name = "GRID=DIR",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_grid_codes: Vec<String>,
     /// Explicit non-production bounded fixture mode for exercising the full
     /// transactional writer with a compact local component. Production remains
     /// the default and keeps the pinned checkpoint admission counts.
@@ -622,6 +652,9 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("qwen4_expert_codes", &[Qwen4]),
     ("qwen4_w6_layers", &[Qwen4]),
     ("qwen4_expert_grid", &[Qwen4]),
+    ("qwen4_expert_down_grid", &[Qwen4]),
+    ("qwen4_layer_map", &[Qwen4]),
+    ("qwen4_grid_codes", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),
     ("base", &[Qwen4StockMtpSidecar, Inkling2Dspark]),

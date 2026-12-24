@@ -256,6 +256,155 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::W5G128
     )
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LayerGrid {
+    Mq4,
+    W5,
+    W6,
+}
+
+impl LayerGrid {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mq4" | "symmetric" | "w4" => Ok(Self::Mq4),
+            "w5" => Ok(Self::W5),
+            "w6" => Ok(Self::W6),
+            other => Err(format!(
+                "unknown layer grid `{other}` (expected mq4, w5, or w6)"
+            )),
+        }
+    }
+
+    fn dtype(self, kind: ExpertKind) -> DType {
+        match (self, kind) {
+            (Self::Mq4, ExpertKind::GateUp) => DType::MQ4G256V2,
+            (Self::Mq4, ExpertKind::Down) => DType::MQ4G128V2,
+            (Self::W5, ExpertKind::GateUp) => DType::W5G256,
+            (Self::W5, ExpertKind::Down) => DType::W5G128,
+            (Self::W6, ExpertKind::GateUp) => DType::W6G256,
+            (Self::W6, ExpertKind::Down) => DType::W6G128,
+        }
+    }
+
+    fn from_dtype(dtype: DType) -> Option<(bool, Self)> {
+        match dtype {
+            DType::MQ4G256V2 => Some((false, Self::Mq4)),
+            DType::MQ4G128V2 => Some((true, Self::Mq4)),
+            DType::W5G256 => Some((false, Self::W5)),
+            DType::W5G128 => Some((true, Self::W5)),
+            DType::W6G256 => Some((false, Self::W6)),
+            DType::W6G128 => Some((true, Self::W6)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LayerMapEntry {
+    pub(crate) gate_up: LayerGrid,
+    pub(crate) down: LayerGrid,
+    pub(crate) codes_dir: Option<PathBuf>,
+}
+
+pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerMapEntry>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let mut map = BTreeMap::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (lhs, rhs) = line.split_once(':').ok_or_else(|| {
+            format!(
+                "line {}: expected `<layer>: <gate_up> <down> [codes_dir]`",
+                idx + 1
+            )
+        })?;
+        let parts: Vec<&str> = rhs.split_whitespace().collect();
+        let (gu, dn, codes_dir) = match parts.as_slice() {
+            [both] => {
+                let g = LayerGrid::parse(both)?;
+                (g, g, None)
+            }
+            [gu, dn] => (LayerGrid::parse(gu)?, LayerGrid::parse(dn)?, None),
+            [gu, dn, dir] => (
+                LayerGrid::parse(gu)?,
+                LayerGrid::parse(dn)?,
+                Some(PathBuf::from(dir)),
+            ),
+            _ => {
+                return Err(format!(
+                    "line {}: expected 1, 2, or 3 tokens after `:`",
+                    idx + 1
+                ))
+            }
+        };
+        let entry = LayerMapEntry {
+            gate_up: gu,
+            down: dn,
+            codes_dir,
+        };
+        const MAX_LAYER_INDEX: usize = 1024;
+        for tok in lhs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((a, b)) = tok.split_once('-') {
+                let lo: usize = a
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid range `{tok}`", idx + 1))?;
+                let hi: usize = b
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid range `{tok}`", idx + 1))?;
+                if hi < lo || hi > MAX_LAYER_INDEX {
+                    return Err(format!(
+                        "line {}: invalid layer range `{tok}` (need lo <= hi <= {MAX_LAYER_INDEX})",
+                        idx + 1
+                    ));
+                }
+                for l in lo..=hi {
+                    map.insert(l, entry.clone());
+                }
+            } else {
+                let l: usize = tok
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid layer `{tok}`", idx + 1))?;
+                if l > MAX_LAYER_INDEX {
+                    return Err(format!(
+                        "line {}: layer `{tok}` exceeds maximum {MAX_LAYER_INDEX}",
+                        idx + 1
+                    ));
+                }
+                map.insert(l, entry.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
+pub(crate) fn parse_grid_codes_specs(
+    specs: &[String],
+) -> Result<BTreeMap<(bool, LayerGrid), PathBuf>, String> {
+    let mut out = BTreeMap::new();
+    for spec in specs {
+        let (key, dir) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("expected `<grid>=<dir>`, got `{spec}`"))?;
+        let key_lc = key.trim().to_ascii_lowercase();
+        let path = PathBuf::from(dir.trim());
+        if let Some(base) = key_lc
+            .strip_suffix("_gu")
+            .or_else(|| key_lc.strip_suffix("_gate_up"))
+        {
+            out.insert((false, LayerGrid::parse(base)?), path);
+        } else if let Some(base) = key_lc.strip_suffix("_down") {
+            out.insert((true, LayerGrid::parse(base)?), path);
+        } else {
+            let g = LayerGrid::parse(&key_lc)?;
+            out.insert((false, g), path.clone());
+            out.insert((true, g), path);
+        }
+    }
+    Ok(out)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Qwen4Mode {
     Production,
@@ -283,6 +432,12 @@ pub(crate) struct Qwen4Options<'a> {
     /// `--qwen4-expert-grid w5`: encode/pack every routed expert in the 5.125 bpw
     /// symmetric planar W5 format (`W5G256` gate/up, `W5G128` down).
     pub(crate) w5_experts: bool,
+    /// `--qwen4-expert-down-grid`: optional independent grid for `down_proj`.
+    pub(crate) down_grid: Option<crate::cli::Qwen4ExpertGrid>,
+    /// `--qwen4-layer-map`: per-layer `(gate_up, down, optional codes_dir)` overrides for RCO mixed precision.
+    pub(crate) layer_map: Option<BTreeMap<usize, LayerMapEntry>>,
+    /// `--qwen4-grid-codes`: per-`(is_down, LayerGrid)` solved code directories.
+    pub(crate) grid_codes: BTreeMap<(bool, LayerGrid), PathBuf>,
 }
 
 impl<'a> Qwen4Options<'a> {
@@ -297,6 +452,9 @@ impl<'a> Qwen4Options<'a> {
             symmetric_experts: false,
             w6_experts: false,
             w5_experts: false,
+            down_grid: None,
+            layer_map: None,
+            grid_codes: BTreeMap::new(),
         }
     }
 
@@ -312,6 +470,9 @@ impl<'a> Qwen4Options<'a> {
             symmetric_experts: false,
             w6_experts: false,
             w5_experts: false,
+            down_grid: None,
+            layer_map: None,
+            grid_codes: BTreeMap::new(),
         }
     }
 }
@@ -411,6 +572,9 @@ pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4
         false,
         false,
         false,
+        None,
+        None,
+        BTreeMap::new(),
     )
 }
 
@@ -424,6 +588,9 @@ pub(crate) fn run_cli_with_mode(
     symmetric_experts: bool,
     w6_experts: bool,
     w5_experts: bool,
+    down_grid: Option<crate::cli::Qwen4ExpertGrid>,
+    layer_map: Option<BTreeMap<usize, LayerMapEntry>>,
+    grid_codes: BTreeMap<(bool, LayerGrid), PathBuf>,
 ) -> Result<Qwen4Summary, Qwen4Error> {
     let mut options = Qwen4Options::new(input, output);
     options.mode = mode;
@@ -432,6 +599,9 @@ pub(crate) fn run_cli_with_mode(
     options.symmetric_experts = symmetric_experts;
     options.w6_experts = w6_experts;
     options.w5_experts = w5_experts;
+    options.down_grid = down_grid;
+    options.layer_map = layer_map;
+    options.grid_codes = grid_codes;
     write_qwen4_artifact(&options)
 }
 
@@ -450,6 +620,24 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         )));
     }
     let expert_codes = open_expert_codes(options.expert_codes)?;
+    let mut grid_code_sets: BTreeMap<(bool, LayerGrid), ExpertCodeSet> = BTreeMap::new();
+    for (&key, dir) in &options.grid_codes {
+        let opened = ExpertCodeSet::open(dir).map_err(Qwen4Error::Invalid)?;
+        grid_code_sets.insert(key, opened);
+    }
+    let mut layer_code_sets_by_path: BTreeMap<PathBuf, ExpertCodeSet> = BTreeMap::new();
+    let mut layer_code_paths: BTreeMap<usize, PathBuf> = BTreeMap::new();
+    if let Some(lm) = &options.layer_map {
+        for (&layer, entry) in lm {
+            if let Some(dir) = &entry.codes_dir {
+                if !layer_code_sets_by_path.contains_key(dir) {
+                    let opened = ExpertCodeSet::open(dir).map_err(Qwen4Error::Invalid)?;
+                    layer_code_sets_by_path.insert(dir.clone(), opened);
+                }
+                layer_code_paths.insert(layer, dir.clone());
+            }
+        }
+    }
     let source = source_paths(options.input)?;
     let config_value = load_optional_config(&source)?.ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 input is missing required config.json".to_string())
@@ -487,7 +675,9 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         &geometry,
         options.w6_experts,
         options.w5_experts,
+        options.down_grid,
         options.hybrid_w6_layers.as_ref(),
+        options.layer_map.as_ref(),
     )?;
     let ple_metadata = plan.ple_metadata.as_ref().ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 plan did not produce PLE metadata".to_string())
@@ -496,6 +686,9 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     let metadata_json = build_metadata(Some(&config_value), &plan, ple_metadata, Some(&tokenizer))?;
     let (metadata_json, mut calibration) = plan_expert_calibration(
         expert_codes.as_ref(),
+        &grid_code_sets,
+        &layer_code_paths,
+        &layer_code_sets_by_path,
         options.symmetric_experts,
         &plan.entries,
         metadata_json,
@@ -614,8 +807,14 @@ fn write_compact_artifact(
         .ok_or_else(|| Qwen4Error::Invalid("compact Qwen4 plan has no PLE metadata".to_string()))?;
     let metadata_json = build_metadata(Some(config), &plan, ple, None)?;
     let expert_codes = open_expert_codes(options.expert_codes)?;
+    let empty_grid_sets = BTreeMap::new();
+    let empty_layer_paths = BTreeMap::new();
+    let empty_layer_sets = BTreeMap::new();
     let (metadata_json, mut calibration) = plan_expert_calibration(
         expert_codes.as_ref(),
+        &empty_grid_sets,
+        &empty_layer_paths,
+        &empty_layer_sets,
         options.symmetric_experts,
         &plan.entries,
         metadata_json,
@@ -3827,6 +4026,7 @@ fn validate_manifest_source(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_entries(
     tensors: Vec<SourceTensor>,
     row_chunk: usize,
@@ -3834,24 +4034,48 @@ fn plan_entries(
     geometry: &ModelGeometry,
     w6_experts: bool,
     w5_experts: bool,
+    down_grid: Option<crate::cli::Qwen4ExpertGrid>,
     hybrid_w6_layers: Option<&BTreeSet<usize>>,
+    layer_map: Option<&BTreeMap<usize, LayerMapEntry>>,
 ) -> Result<EntryPlan, Qwen4Error> {
     let inventory = ManifestIndex::build(manifest, &geometry.ple)?;
     validate_manifest_inventory_names(&tensors, &inventory)?;
+    if let Some(dg) = down_grid {
+        if !matches!(
+            dg,
+            crate::cli::Qwen4ExpertGrid::Symmetric
+                | crate::cli::Qwen4ExpertGrid::W5
+                | crate::cli::Qwen4ExpertGrid::W6
+        ) {
+            return Err(Qwen4Error::Invalid(format!(
+                "--qwen4-expert-down-grid accepts only symmetric, w5, or w6 (got {dg:?})"
+            )));
+        }
+    }
+    let valid_trunk_layers: BTreeSet<usize> = inventory
+        .required
+        .keys()
+        .filter_map(|name| trunk_expert_layer(name).map(|(layer, _)| layer))
+        .collect();
     if let Some(w6_set) = hybrid_w6_layers {
         if w6_set.is_empty() {
             return Err(Qwen4Error::Invalid(
                 "--qwen4-w6-layers must select at least one trunk MoE layer".to_string(),
             ));
         }
-        let valid_trunk_layers: BTreeSet<usize> = inventory
-            .required
-            .keys()
-            .filter_map(|name| trunk_expert_layer(name).map(|(layer, _)| layer))
-            .collect();
         if let Some(&bad) = w6_set.iter().find(|l| !valid_trunk_layers.contains(l)) {
             return Err(Qwen4Error::Invalid(format!(
                 "--qwen4-w6-layers includes layer {bad}, which is not a trunk MoE layer in this \
+                 checkpoint (valid trunk MoE layers: {}..={})",
+                valid_trunk_layers.first().copied().unwrap_or(0),
+                valid_trunk_layers.last().copied().unwrap_or(0)
+            )));
+        }
+    }
+    if let Some(lm) = layer_map {
+        if let Some(&bad) = lm.keys().find(|l| !valid_trunk_layers.contains(l)) {
+            return Err(Qwen4Error::Invalid(format!(
+                "--qwen4-layer-map includes layer {bad}, which is not a trunk MoE layer in this \
                  checkpoint (valid trunk MoE layers: {}..={})",
                 valid_trunk_layers.first().copied().unwrap_or(0),
                 valid_trunk_layers.last().copied().unwrap_or(0)
@@ -3946,7 +4170,23 @@ fn plan_entries(
                     } else {
                         w6_experts
                     };
-                    let dtype = if layer_is_w6 {
+                    let dtype = if let Some(entry) = layer_map.and_then(|lm| {
+                        trunk_expert_layer(&tensor.name).and_then(|(layer, _)| lm.get(&layer))
+                    }) {
+                        let grid = match kind {
+                            ExpertKind::GateUp => entry.gate_up,
+                            ExpertKind::Down => entry.down,
+                        };
+                        grid.dtype(kind)
+                    } else if kind == ExpertKind::Down && !expected.is_mtp && down_grid.is_some() {
+                        match down_grid.unwrap() {
+                            crate::cli::Qwen4ExpertGrid::W6 => DType::W6G128,
+                            crate::cli::Qwen4ExpertGrid::W5 => DType::W5G128,
+                            crate::cli::Qwen4ExpertGrid::Symmetric
+                            | crate::cli::Qwen4ExpertGrid::Asymmetric
+                            | crate::cli::Qwen4ExpertGrid::HybridW6 => dtype,
+                        }
+                    } else if layer_is_w6 {
                         match kind {
                             ExpertKind::GateUp => DType::W6G256,
                             ExpertKind::Down => DType::W6G128,
@@ -4797,8 +5037,25 @@ fn open_expert_codes(path: Option<&Path>) -> Result<Option<ExpertCodeSet>, Qwen4
 struct ExpertCalibration<'a> {
     /// `None`: `--qwen4-expert-grid symmetric` without records.
     set: Option<&'a ExpertCodeSet>,
+    /// Per-`(is_down, LayerGrid)` solved code sets (`--qwen4-grid-codes`).
+    grid_sets: &'a BTreeMap<(bool, LayerGrid), ExpertCodeSet>,
+    /// Per-layer explicit solved code directory override from `--qwen4-layer-map`.
+    layer_paths: &'a BTreeMap<usize, PathBuf>,
+    /// Opened `ExpertCodeSet`s keyed by canonical directory path from `layer_paths`.
+    layer_sets: &'a BTreeMap<PathBuf, ExpertCodeSet>,
     expected: ExpertCodesSummary,
     counted: ExpertCodesSummary,
+}
+
+fn record_matches_dtype(m: &crate::qwen4_expert_codes::MatrixCodes, dtype: DType) -> bool {
+    match dtype {
+        DType::W6G256 | DType::W6G128 => m.hi2.len() == (m.rows * m.k) / 4,
+        DType::W5G256 | DType::W5G128 => m.hi2.len() == (m.rows * m.k) / 8,
+        DType::MQ4G256V2 | DType::MQ4G128V2 => {
+            m.hi2.is_empty() && m.nibbles.len() == (m.rows * m.k) / 2
+        }
+        _ => false,
+    }
 }
 
 impl ExpertCalibration<'_> {
@@ -4823,11 +5080,14 @@ impl ExpertCalibration<'_> {
 /// qt44 gate/up and qt53 down are all refused rather than skipped.
 fn plan_expert_calibration<'a>(
     set: Option<&'a ExpertCodeSet>,
+    grid_sets: &'a BTreeMap<(bool, LayerGrid), ExpertCodeSet>,
+    layer_paths: &'a BTreeMap<usize, PathBuf>,
+    layer_sets: &'a BTreeMap<PathBuf, ExpertCodeSet>,
     symmetric_rtn: bool,
     entries: &[PlannedEntry],
     metadata_json: String,
 ) -> Result<(String, Option<ExpertCalibration<'a>>), Qwen4Error> {
-    if set.is_none() && !symmetric_rtn {
+    if set.is_none() && grid_sets.is_empty() && layer_paths.is_empty() && !symmetric_rtn {
         return Ok((metadata_json, None));
     }
     let mut expected = ExpertCodesSummary::default();
@@ -4876,30 +5136,45 @@ fn plan_expert_calibration<'a>(
             DType::W6G256 | DType::W6G128 => 6,
             _ => unreachable!("validated above"),
         };
-        let layer = match (trunk_expert_layer(&entry.name), set) {
-            (Some((layer, _)), Some(s)) => {
-                if let Some(codes) = s.layer(layer) {
-                    let rec_bits = s.layer_bits(layer).map_err(Qwen4Error::Invalid)?;
-                    match rec_bits {
-                        Some(b) if b == expected_bits => Some((layer, codes)),
-                        Some(4) if expected_bits > 4 && has_mq4_trunk => {
-                            // Hybrid W6+MQ4 pack with an MQ4 code directory: W6 layers use W6 RTN.
-                            None
+        let layer = match trunk_expert_layer(&entry.name) {
+            Some((layer, _)) => {
+                let from_override = layer_paths
+                    .get(&layer)
+                    .and_then(|p| layer_sets.get(p))
+                    .or_else(|| LayerGrid::from_dtype(dtype).and_then(|k| grid_sets.get(&k)));
+                let active_set = from_override.or(set);
+                if let Some(s) = active_set {
+                    if let Some(codes) = s.layer(layer) {
+                        let rec_bits = s
+                            .layer_matrix_bits(layer, matrix)
+                            .map_err(Qwen4Error::Invalid)?;
+                        match rec_bits {
+                            Some(b) if b == expected_bits => Some((layer, codes)),
+                            Some(4)
+                                if from_override.is_none()
+                                    && expected_bits > 4
+                                    && has_mq4_trunk =>
+                            {
+                                // Hybrid W6+MQ4 pack with a default 4-bit code dir: W6 layers use W6 RTN.
+                                None
+                            }
+                            Some(b) => {
+                                return Err(Qwen4Error::Invalid(format!(
+                                    "{} expects {expected_bits}-bit expert records ({dtype:?}), \
+                                     but layer {layer} records are {b}-bit",
+                                    entry.name
+                                )));
+                            }
+                            None => Some((layer, codes)),
                         }
-                        Some(b) => {
-                            return Err(Qwen4Error::Invalid(format!(
-                                "{} expects {expected_bits}-bit expert records ({dtype:?}), \
-                                 but layer {layer} records in --qwen4-expert-codes are {b}-bit",
-                                entry.name
-                            )));
-                        }
-                        None => Some((layer, codes)),
+                    } else {
+                        None
                     }
                 } else {
                     None
                 }
             }
-            _ => None,
+            None => None,
         };
         match layer {
             Some((layer, codes)) => {
@@ -4929,7 +5204,7 @@ fn plan_expert_calibration<'a>(
             EntryKind::Quant(DType::W6G256 | DType::W6G128 | DType::W5G256 | DType::W5G128)
         )
     });
-    if !has_wide {
+    if grid_sets.is_empty() && layer_paths.is_empty() && !has_wide {
         if let Some((layer, _)) = set
             .into_iter()
             .flat_map(|set| set.layers())
@@ -4943,31 +5218,72 @@ fn plan_expert_calibration<'a>(
     let mut metadata: Value = serde_json::from_str(&metadata_json).map_err(|error| {
         Qwen4Error::json("reparse Qwen4 metadata for the expert calibration", error)
     })?;
+    let provenance = if grid_sets.is_empty() && layer_sets.is_empty() {
+        match set {
+            Some(set) => json!({
+                "calibration": EXPERT_CALIBRATION,
+                "grid": "symmetric",
+                "record_set_sha256": set.record_set_sha256(),
+                "records": set.total_records(),
+                "measured_records": set.measured_records(),
+                "rtn_fallback_records": set.rtn_fallback_records(),
+                "layers": set.layers().map(|(layer, _)| layer).collect::<Vec<_>>(),
+                "expert_matrices_from_records": expected.from_records(),
+                "expert_matrices_without_record": expected.no_record_matrices,
+            }),
+            None => json!({
+                "calibration": EXPERT_RTN_SYM_CALIBRATION,
+                "grid": "symmetric",
+                "records": 0,
+                "expert_matrices_without_record": expected.no_record_matrices,
+            }),
+        }
+    } else {
+        // Aggregate provenance across every selected record source (`set`, `grid_sets`,
+        // `layer_sets`) so layer-map / per-grid packs never claim `rtn-sym` with 0 records.
+        let mut source_hashes: Vec<String> = Vec::new();
+        let mut total_records = 0usize;
+        let mut measured_records = 0usize;
+        let mut rtn_fallback_records = 0usize;
+        let mut all_layers = BTreeSet::new();
+        let mut add_source = |label: String, s: &ExpertCodeSet| {
+            source_hashes.push(format!("{label}\t{}\n", s.record_set_sha256()));
+            total_records += s.total_records();
+            measured_records += s.measured_records();
+            rtn_fallback_records += s.rtn_fallback_records();
+            for (l, _) in s.layers() {
+                all_layers.insert(l);
+            }
+        };
+        if let Some(s) = set {
+            add_source("default".to_string(), s);
+        }
+        for ((is_down, grid), s) in grid_sets {
+            let stage = if *is_down { "down" } else { "gate_up" };
+            add_source(format!("grid:{grid:?}:{stage}"), s);
+        }
+        for (path, s) in layer_sets {
+            add_source(format!("layer_dir:{}", path.display()), s);
+        }
+        source_hashes.sort();
+        let combined_sha = crate::qwen4_expert_codes::sha256_hex(source_hashes.concat().as_bytes());
+        json!({
+            "calibration": if expected.from_records() > 0 { EXPERT_CALIBRATION } else { EXPERT_RTN_SYM_CALIBRATION },
+            "grid": "symmetric",
+            "record_set_sha256": combined_sha,
+            "records": total_records,
+            "measured_records": measured_records,
+            "rtn_fallback_records": rtn_fallback_records,
+            "layers": all_layers.into_iter().collect::<Vec<_>>(),
+            "planned_layers": planned_layers.into_iter().collect::<Vec<_>>(),
+            "expert_matrices_from_records": expected.from_records(),
+            "expert_matrices_without_record": expected.no_record_matrices,
+        })
+    };
     metadata
         .as_object_mut()
         .ok_or_else(|| Qwen4Error::Invalid("Qwen4 metadata is not an object".to_string()))?
-        .insert(
-            EXPERT_CALIBRATION_KEY.to_string(),
-            match set {
-                Some(set) => json!({
-                    "calibration": EXPERT_CALIBRATION,
-                    "grid": "symmetric",
-                    "record_set_sha256": set.record_set_sha256(),
-                    "records": set.total_records(),
-                    "measured_records": set.measured_records(),
-                    "rtn_fallback_records": set.rtn_fallback_records(),
-                    "layers": set.layers().map(|(layer, _)| layer).collect::<Vec<_>>(),
-                    "expert_matrices_from_records": expected.from_records(),
-                    "expert_matrices_without_record": expected.no_record_matrices,
-                }),
-                None => json!({
-                    "calibration": EXPERT_RTN_SYM_CALIBRATION,
-                    "grid": "symmetric",
-                    "records": 0,
-                    "expert_matrices_without_record": expected.no_record_matrices,
-                }),
-            },
-        );
+        .insert(EXPERT_CALIBRATION_KEY.to_string(), provenance);
     let metadata_json = serde_json::to_string(&metadata).map_err(|error| {
         Qwen4Error::json(
             "serialize Qwen4 metadata with the expert calibration",
@@ -4978,6 +5294,9 @@ fn plan_expert_calibration<'a>(
         metadata_json,
         Some(ExpertCalibration {
             set,
+            grid_sets,
+            layer_paths,
+            layer_sets,
             expected,
             counted: ExpertCodesSummary::default(),
         }),
@@ -5027,7 +5346,11 @@ fn stream_calibrated_experts(
     let (rows_usize, k_usize) = (rows as usize, k as usize);
     let mut raw = Vec::new();
     let mut values = Vec::new();
-    let active_set = calibration.set;
+    let active_set = layer
+        .and_then(|l| calibration.layer_paths.get(&l))
+        .and_then(|p| calibration.layer_sets.get(p))
+        .or_else(|| LayerGrid::from_dtype(dtype).and_then(|k| calibration.grid_sets.get(&k)))
+        .or(calibration.set);
     let expected_bits: u8 = if is_w6 {
         6
     } else if is_w5 {
@@ -5036,7 +5359,9 @@ fn stream_calibrated_experts(
         4
     };
     let layer_bits = match (layer, active_set) {
-        (Some(l), Some(s)) => s.layer_bits(l).map_err(Qwen4Error::Invalid)?,
+        (Some(l), Some(s)) => s
+            .layer_matrix_bits(l, matrix)
+            .map_err(Qwen4Error::Invalid)?,
         _ => None,
     };
     let layer_has_matching_records = layer_bits == Some(expected_bits);
@@ -5109,14 +5434,18 @@ fn stream_calibrated_experts(
         return Ok(());
     }
     for expert in 0..experts {
-        let record = match layer {
-            Some(layer) => match active_set {
-                Some(set) => set
-                    .load(layer, expert as usize)
-                    .map_err(Qwen4Error::Invalid)?,
+        let record = if layer_has_records {
+            match layer {
+                Some(layer) => match active_set {
+                    Some(set) => set
+                        .load(layer, expert as usize)
+                        .map_err(Qwen4Error::Invalid)?,
+                    None => None,
+                },
                 None => None,
-            },
-            None => None,
+            }
+        } else {
+            None
         };
         let packed = match record {
             Some(record) => {
@@ -8626,6 +8955,10 @@ mod tests {
             kind: EntryKind::Quant(dtype),
         };
 
+        let empty_grid = BTreeMap::new();
+        let empty_paths = BTreeMap::new();
+        let empty_layer_sets = BTreeMap::new();
+
         // 1. Corrupt E000 SHA must propagate an error (not turn into silent RTN fallback).
         let corrupt = make_set("corrupt_w6", 6, false, true);
         let w6_entries = vec![
@@ -8638,8 +8971,16 @@ mod tests {
                 DType::W6G128,
             ),
         ];
-        let err = plan_expert_calibration(Some(&corrupt), true, &w6_entries, "{}".to_string())
-            .expect_err("corrupt E000 SHA must error");
+        let err = plan_expert_calibration(
+            Some(&corrupt),
+            &empty_grid,
+            &empty_paths,
+            &empty_layer_sets,
+            true,
+            &w6_entries,
+            "{}".to_string(),
+        )
+        .expect_err("corrupt E000 SHA must error");
         assert!(err.to_string().contains("SHA-256"), "unexpected err: {err}");
 
         // 2. W5 and W6 records must be refused when packing MQ4 layers.
@@ -8655,9 +8996,16 @@ mod tests {
         ];
         for (tag, bits) in [("w5_to_mq4", 5u8), ("w6_to_mq4", 6u8)] {
             let wide_set = make_set(tag, bits, false, false);
-            let err =
-                plan_expert_calibration(Some(&wide_set), true, &mq4_entries, "{}".to_string())
-                    .expect_err("wide records against MQ4 must be refused");
+            let err = plan_expert_calibration(
+                Some(&wide_set),
+                &empty_grid,
+                &empty_paths,
+                &empty_layer_sets,
+                true,
+                &mq4_entries,
+                "{}".to_string(),
+            )
+            .expect_err("wide records against MQ4 must be refused");
             assert!(
                 err.to_string().contains("expects 4-bit"),
                 "unexpected err for {tag}: {err}"
@@ -8683,8 +9031,16 @@ mod tests {
                 ),
                 make_entry("model.language_model.layers.0.mlp.experts.down_proj", dn_dt),
             ];
-            let (_, mut cal) =
-                plan_expert_calibration(Some(&sparse), true, &entries, "{}".to_string()).unwrap();
+            let (_, mut cal) = plan_expert_calibration(
+                Some(&sparse),
+                &empty_grid,
+                &empty_paths,
+                &empty_layer_sets,
+                true,
+                &entries,
+                "{}".to_string(),
+            )
+            .unwrap();
             let cal = cal.as_mut().unwrap();
             let mut scratch = ScratchTracker::default();
             for (entry, dt) in entries.iter().zip([gu_dt, dn_dt]) {
@@ -8707,6 +9063,38 @@ mod tests {
             assert_eq!(cal.counted.no_record_matrices, 2);
             assert!(scratch.high_water > 0 && scratch.high_water <= MAX_CHUNK_BYTES);
         }
+
+        // 4. Layer-map / grid-set provenance must report `gptq3-v1` and non-zero records even
+        // when the default `set` is None.
+        let w6_set = make_set("prov_w6", 6, false, false);
+        let mut layer_paths = BTreeMap::new();
+        let mut layer_sets = BTreeMap::new();
+        let ldir_key = dir.join("prov_w6");
+        layer_paths.insert(0usize, ldir_key.clone());
+        layer_sets.insert(ldir_key, w6_set);
+        let (meta_json, _) = plan_expert_calibration(
+            None,
+            &empty_grid,
+            &layer_paths,
+            &layer_sets,
+            true,
+            &w6_entries,
+            "{}".to_string(),
+        )
+        .unwrap();
+        let meta: Value = serde_json::from_str(&meta_json).unwrap();
+        let cal_meta = &meta[EXPERT_CALIBRATION_KEY];
+        assert_eq!(cal_meta["calibration"], EXPERT_CALIBRATION);
+        assert_eq!(cal_meta["records"], 2);
+        assert_eq!(cal_meta["expert_matrices_from_records"], 4);
+
+        // 5. parse_layer_map_file must reject reversed ranges (`15-0`) and oversized bounds.
+        let bad_rev = dir.join("bad_rev.map");
+        std::fs::write(&bad_rev, "15-0: w6 w6\n").unwrap();
+        assert!(parse_layer_map_file(&bad_rev).is_err());
+        let bad_huge = dir.join("bad_huge.map");
+        std::fs::write(&bad_huge, "0-999999999: w6 w6\n").unwrap();
+        assert!(parse_layer_map_file(&bad_huge).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
