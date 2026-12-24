@@ -1,0 +1,3 @@
+### Added: Qwen4 gfx1201 fused A8 MoE opt, W5/W6 planar expert codecs, HC8 35B sidecar, and residency-first placement
+
+- **Added: fused A8 MoE WMMA opt (`qwen4_moe_ep_a8_opt.gfx12.hip`), planar 5-bit and 6-bit expert codecs (`W5G256`/`W5G128` qt=62/63 and `W6G256`/`W6G128` qt=64/65), drop-zero planar single-card K8 GEMV (`gemv_mq4p_moe_k8.gfx12.hip`), HC8 35B sidecar support, and residency-first placement on `gfx1201` (#1449).** Registers `gemv_mq6sym_i8_gfx1201` and `gemm_mq6sym_i8_gfx1201` in the `gfx1201` kernel pack, refuses host-mapped W5/W6 experts at load time instead of trapping on missing host-mapped kernels, and keeps `HIPFIRE_QWEN4_TRUNK_A8_DECODE` opt-in (`default=false`).
