@@ -1547,10 +1547,11 @@ pub(super) fn plan_reuse(
     prompt: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<usize, LaneTransferError> {
-    plan_reuse_media(state, records, gpus, prompt, None, drafter)
+    plan_reuse_media_with_resume(state, records, gpus, prompt, None, drafter)
+        .map(|(reused, _)| reused)
 }
 
-/// Pure read-only preview of [`plan_reuse_media`]: computes the expected reuse
+/// Read-only preview of [`plan_reuse_media_with_resume`]: compute the reuse
 /// length from resident state and parked [`LaneRecord`]s without mutating any
 /// GPU or lane state.
 pub(super) fn peek_reuse_media(
@@ -1568,20 +1569,6 @@ pub(super) fn peek_reuse_media(
         Some((_, rows)) if rows >= resident => rows,
         _ => resident,
     }
-}
-
-/// Media-aware [`plan_reuse`]: validates `media` on both the resident session
-/// cache and parked [`LaneRecord`]s before moving state.
-pub(super) fn plan_reuse_media(
-    state: &mut dyn ArchModel,
-    records: &mut Vec<LaneRecord>,
-    gpus: &mut Gpus,
-    prompt: &[u32],
-    media: Option<&hipfire_runtime::vision::MediaIdentity>,
-    drafter: Option<&mut (dyn Speculator + 'static)>,
-) -> Result<usize, LaneTransferError> {
-    plan_reuse_media_with_resume(state, records, gpus, prompt, media, drafter)
-        .map(|(reused, _)| reused)
 }
 
 /// Media-aware prefix reuse on the resident state, plus any divergent-render

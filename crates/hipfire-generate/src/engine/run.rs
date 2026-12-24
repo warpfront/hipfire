@@ -101,13 +101,13 @@ pub(super) fn apply_media_prep(
 }
 
 #[derive(Default)]
-struct SpecMedia {
+struct ReuseMedia {
     reused_est: usize,
     prefill_media: Option<PrefillMedia>,
     pre_media_err: Option<String>,
 }
 
-impl SpecMedia {
+impl ReuseMedia {
     // Validate before the planner can move a parked lane. Only a device
     // failure needs rollback; validation and cancellation end on the wire.
     fn plan<C, M>(
@@ -130,6 +130,59 @@ impl SpecMedia {
             }
         }
         plan(ctx).map(Some)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_reuse(
+    model: &mut dyn hipfire_runtime::arch_model::ArchModel,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
+    prompt: &[u32],
+    multimodal: Option<MultimodalInput<'_>>,
+    route: GenerationRoute,
+    stdout: &mut Stdout,
+    id: &str,
+) -> Result<(ReuseMedia, usize, Option<usize>), Outcome> {
+    let media_id = multimodal.map(|mm| &mm.expanded.media);
+    let mut media = ReuseMedia::default();
+    let plan = media.plan(
+        (model, &mut runner.records, &mut *gpus, drafter),
+        multimodal,
+        |(model, records, _, drafter)| {
+            super::serve::peek_reuse_media(&**model, records, prompt, media_id, drafter.as_deref())
+        },
+        |(model, _, gpus, _), mm, estimate| {
+            apply_media_prep(
+                prepare_prefill_media(
+                    &**model,
+                    &mut gpus.devices[0],
+                    mm.expanded,
+                    mm.payloads,
+                    estimate,
+                    id,
+                ),
+                route,
+                stdout,
+                id,
+            )
+        },
+        |(model, records, gpus, drafter)| {
+            super::serve::plan_reuse_media_with_resume(
+                model, records, gpus, prompt, media_id, drafter,
+            )
+        },
+    );
+    match plan {
+        Ok(Some((reused, resume_from))) => Ok((media, reused, resume_from)),
+        Ok(None) => Err(Outcome::Served),
+        Err(error) => {
+            if let Some(pm) = media.prefill_media {
+                pm.free_gpu(&mut gpus.devices[0]);
+            }
+            Err(unattested_record(stdout, id, runner, gpus, error))
+        }
     }
 }
 
@@ -376,64 +429,17 @@ impl Job<'_> {
             }
         };
         let media_t0 = multimodal.map(|_| Instant::now());
-        let media_id = multimodal.as_ref().map(|mm| &mm.expanded.media);
-        let mut pre_media_err: Option<String> = None;
-        let mut reused_est = 0;
-        let mut prefill_media = match multimodal {
-            Some(mm) => {
-                // Validate and encode unencoded images BEFORE mutating session or
-                // parked lane state (`plan_reuse_media`), so corrupt images return a
-                // `"validation"` error and preserve the live conversation.
-                reused_est = super::serve::peek_reuse_media(
-                    &*state,
-                    &runner.records,
-                    prompt,
-                    media_id,
-                    None,
-                );
-                match apply_media_prep(
-                    prepare_prefill_media(
-                        &*state,
-                        &mut gpus.devices[0],
-                        mm.expanded,
-                        mm.payloads,
-                        reused_est,
-                        id,
-                    ),
-                    route,
-                    stdout,
-                    id,
-                ) {
-                    MediaPrepStep::Ready(pm) => Some(*pm),
-                    MediaPrepStep::Terminated => return Outcome::Served,
-                    MediaPrepStep::Rollback(err) => {
-                        pre_media_err = Some(err);
-                        None
-                    }
-                }
-            }
-            None => None,
+        let (media, reused, _) = match prepare_reuse(
+            state, runner, gpus, None, prompt, multimodal, route, stdout, id,
+        ) {
+            Ok(start) => start,
+            Err(outcome) => return outcome,
         };
-        let reused = if pre_media_err.is_none() {
-            match super::serve::plan_reuse_media(
-                state,
-                &mut runner.records,
-                gpus,
-                prompt,
-                media_id,
-                None,
-            ) {
-                Ok(reused) => reused,
-                Err(error) => {
-                    if let Some(pm) = prefill_media.take() {
-                        pm.free_gpu(&mut gpus.devices[0]);
-                    }
-                    return unattested_record(stdout, id, runner, gpus, error);
-                }
-            }
-        } else {
-            0
-        };
+        let ReuseMedia {
+            reused_est,
+            mut prefill_media,
+            mut pre_media_err,
+        } = media;
         if let Some(mm) = multimodal {
             if pre_media_err.is_none() && reused != reused_est {
                 if let Some(pm) = prefill_media.take() {
@@ -729,56 +735,21 @@ impl Job<'_> {
         }
         let media_t0 = multimodal.map(|_| Instant::now());
         let temperature = request.sampler.temperature;
-        let media_id = multimodal.map(|mm| &mm.expanded.media);
-        let mut media = SpecMedia::default();
-        let (reused, resume_from) = match media.plan(
-            (&mut *model, &mut runner.records, &mut *gpus, &mut **drafter),
+        let (media, reused, resume_from) = match prepare_reuse(
+            model,
+            runner,
+            gpus,
+            Some(&mut **drafter),
+            prompt,
             multimodal,
-            |(model, records, _, drafter)| {
-                super::serve::peek_reuse_media(
-                    &**model,
-                    records,
-                    prompt,
-                    media_id,
-                    Some(&**drafter),
-                )
-            },
-            |(model, _, gpus, _), mm, estimate| {
-                apply_media_prep(
-                    prepare_prefill_media(
-                        &**model,
-                        &mut gpus.devices[0],
-                        mm.expanded,
-                        mm.payloads,
-                        estimate,
-                        id,
-                    ),
-                    route,
-                    stdout,
-                    id,
-                )
-            },
-            |(model, records, gpus, drafter)| {
-                super::serve::plan_reuse_media_with_resume(
-                    model,
-                    records,
-                    gpus,
-                    prompt,
-                    media_id,
-                    Some(drafter),
-                )
-            },
+            route,
+            stdout,
+            id,
         ) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => return Outcome::Served,
-            Err(error) => {
-                if let Some(pm) = media.prefill_media {
-                    pm.free_gpu(&mut gpus.devices[0]);
-                }
-                return unattested_record(stdout, id, runner, gpus, error);
-            }
+            Ok(start) => start,
+            Err(outcome) => return outcome,
         };
-        let SpecMedia {
+        let ReuseMedia {
             reused_est,
             mut prefill_media,
             mut pre_media_err,
@@ -1106,9 +1077,15 @@ mod tests {
     }
 
     #[test]
-    fn spec_media_plans_text_once_and_stops_before_mutation_on_errors() {
+    fn media_plans_text_and_ready_images_once_and_stops_before_mutation_on_errors() {
         for (input, expected, calls, error) in [
             (None, Some((7, Some(3))), (0, 1), None),
+            (
+                Some(MediaPrepStep::Ready(Box::new(empty_prefill_media()))),
+                Some((7, Some(3))),
+                (1, 1),
+                None,
+            ),
             (
                 Some(MediaPrepStep::Rollback("OOM".into())),
                 Some((0, None)),
@@ -1118,7 +1095,7 @@ mod tests {
             (Some(MediaPrepStep::Terminated), None, (1, 0), None),
         ] {
             let mut counts = (0, 0);
-            let mut media = SpecMedia::default();
+            let mut media = ReuseMedia::default();
             let result = media
                 .plan(
                     &mut counts,
@@ -1140,6 +1117,16 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(counts, calls);
             assert_eq!(media.pre_media_err.as_deref(), error);
+            assert_eq!(media.prefill_media.is_some(), calls == (1, 1));
+            assert_eq!(media.reused_est, if calls.0 == 1 { 5 } else { 0 });
+        }
+    }
+
+    fn empty_prefill_media() -> PrefillMedia {
+        PrefillMedia {
+            plan: EmbedSplicePlan::new(Vec::new(), 0, 4, None).unwrap(),
+            visual_embeds: None,
+            identity: MediaIdentity::empty(),
         }
     }
 
@@ -1210,13 +1197,8 @@ mod tests {
 
         // Ready hands PrefillMedia straight through without emitting wire events.
         let mut ready_sink = Vec::new();
-        let pm = PrefillMedia {
-            plan: EmbedSplicePlan::new(Vec::new(), 0, 4, None).unwrap(),
-            visual_embeds: None,
-            identity: MediaIdentity::empty(),
-        };
         let step = apply_media_prep(
-            MediaPrep::Ready(Box::new(pm)),
+            MediaPrep::Ready(Box::new(empty_prefill_media())),
             GenerationRoute::DotsOcr,
             &mut ready_sink,
             "media-prep-ready",
