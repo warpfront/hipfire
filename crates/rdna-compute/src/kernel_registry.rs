@@ -3289,6 +3289,14 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201",
                 ]
             );
+            add!(
+                "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
+                kernels::GEMV_MQ4G256V2P_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC,
+                [
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
+                    "gemv_mq4g256v2p_moe_gate_up_k2560_rows8_indexed_batched",
+                ]
+            );
             // Symmetric-MQ6 x A8 trunk route (`gemm_mq6sym_i8.rs`, exact gfx1201): register both
             // modules in the pack so sym-MQ6 trunk loads do not pay a ~3 s JIT stall on first request.
             add!(
@@ -14151,13 +14159,14 @@ mod tests {
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
         // Fused A8 MoE opt, W5/W6 planar codecs, drop-zero planar GEMV, and sym-MQ6 A8 trunk.
-        const QWEN4_W5_W6_OPT_ADDED_MODULES: [&str; 8] = [
+        const QWEN4_W5_W6_OPT_ADDED_MODULES: [&str; 9] = [
             "qwen4_moe_ep_a8_opt_gfx12",
             "qwen4_moe_ep_a8_w5_gfx12",
             "gemv_w5_moe_k8_gfx12",
             "qwen4_moe_ep_a8_w6_gfx12",
             "gemv_w6_moe_k8_gfx12",
             "gemv_mq4p_moe_k8_gfx12",
+            "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
             "gemv_mq6sym_i8_gfx1201",
             "gemm_mq6sym_i8_gfx1201",
         ];
