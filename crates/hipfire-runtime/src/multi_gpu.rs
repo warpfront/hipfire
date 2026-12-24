@@ -510,23 +510,28 @@ impl Gpus {
                 std::process::abort();
             }
         }
+        // Locals drop in reverse declaration order: `gpus` is declared before
+        // the guard, so on an unwind the guard drops first and aborts before
+        // the copy's `Gpu::drop` can run. The guard is alive from the read on.
+        let mut gpus;
+        let guard = AbortOnUnwind;
         // SAFETY: the value is written back below before `gpu` is observable
         // again; any unwind in between aborts instead of dropping it twice.
-        let mut gpus = Self::single(unsafe { std::ptr::read(gpu) }, n_layers);
-        // Declared after `gpus` so that it drops first: an unwind aborts
-        // before the copy's `Gpu::drop` can run.
-        let guard = AbortOnUnwind;
+        gpus = Self::single(unsafe { std::ptr::read(gpu) }, n_layers);
         gpus.mesh = mesh.clone();
         // A quarantine leaves the device here, so it always goes back.
         gpus.mesh_execution.lent = true;
         let result = body(&mut gpus);
-        let lent = gpus.devices.pop();
-        assert!(
-            gpus.devices.is_empty(),
+        // Check before the device leaves `gpus`: a local declared after the
+        // guard would drop before it.
+        assert_eq!(
+            gpus.devices.len(),
+            1,
             "lend_single: body changed the device set"
         );
+        let lent = gpus.devices.pop().expect("one device");
         // SAFETY: `gpu` still holds the moved-out bits; overwrite without dropping.
-        unsafe { std::ptr::write(gpu, lent.expect("lend_single: body removed the device")) };
+        unsafe { std::ptr::write(gpu, lent) };
         std::mem::forget(guard);
         result
     }
