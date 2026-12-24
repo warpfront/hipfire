@@ -61,6 +61,10 @@ pub struct ChatMl<'a> {
     pub max_think_tokens: usize,
     /// Ids that end the turn besides the tokenizer's terminators.
     pub eos: &'a [u32],
+    /// When true, a terminal EOS id returns `Verdict::Eos` without committing
+    /// to `conversation`/`streamed` or emitting a `committed` event, matching
+    /// routes whose engine loop leaves EOS uncommitted (`LfmSpec`).
+    pub skip_eos_commit: bool,
 }
 
 impl WireProtocol for ChatMl<'_> {
@@ -142,6 +146,15 @@ impl ChatMlStream {
             ..
         } = host;
         let semantic = self.semantic.as_mut().ok_or("emit after finish")?;
+        if spec.skip_eos_commit
+            && semantic
+                .min_tokens
+                .stops_active(semantic.committed_base + semantic.raw_committed.len())
+            && (spec.eos.contains(&token) || tokenizer.is_terminator(token))
+        {
+            self.stream_bytes.truncate(fed);
+            return Ok((Verdict::Eos, Vec::new()));
+        }
         let filter_stop = semantic
             .commit_and_classify(
                 *out,
@@ -232,9 +245,16 @@ impl ChatMlStream {
         if !action.store {
             return;
         }
-        let im_end = tokenizer.encode("<|im_end|>");
-        let im_end = (im_end.len() == 1).then(|| im_end[0]);
-        let nl: std::collections::HashSet<u32> = tokenizer.encode("\n").into_iter().collect();
+        let im_end = tokenizer.special_token_id("<|im_end|>").or_else(|| {
+            let ids = tokenizer.encode("<|im_end|>");
+            (ids.len() == 1).then(|| ids[0])
+        });
+        let bos_prefix = tokenizer.encode("").len();
+        let nl: std::collections::HashSet<u32> = tokenizer
+            .encode("\n")
+            .into_iter()
+            .skip(bos_prefix)
+            .collect();
         let seq = crate::qwen::qwen_dflash_cache_seq(streamed, im_end, &nl);
         let started_in_think = spec.started_in_think;
         let _ = apply_turn_cache_action(

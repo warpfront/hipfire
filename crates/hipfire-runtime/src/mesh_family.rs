@@ -392,6 +392,12 @@ pub trait MeshLanes {
     fn joint_prompt_rows(&self, _gpus: &Gpus) -> usize {
         0
     }
+    /// Whether a lone cold speculative prompt should prefill straight into a
+    /// free lane when peer lanes are already decoding (families whose lane
+    /// prefill is batched while resident `spec_advance` is token-by-token).
+    fn prefers_lane_prefill(&self) -> bool {
+        false
+    }
     /// Prefill each cold `(tag, prompt, remaining)` into a free lane of its
     /// own as `tag`, the prompts together in joint forwards, each lane's
     /// state and final logits row byte-equal to the singleton's prefill of

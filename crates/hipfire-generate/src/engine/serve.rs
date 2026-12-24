@@ -205,6 +205,7 @@ enum Wire {
         max_think_tokens: usize,
         eos: Vec<u32>,
         relative_pos: bool,
+        skip_eos_commit: bool,
         stream: Box<ChatMlStream>,
     },
     /// Gemma 4 AR.
@@ -241,6 +242,11 @@ enum Wire {
         spec: GlimmerWire,
         stream: GlimmerStream,
     },
+    /// LFM2.5 dense and MoE AR streams.
+    Lfm2 {
+        eos: Vec<u32>,
+        stream: super::lfm2::Lfm2Stream,
+    },
 }
 
 impl Wire {
@@ -261,7 +267,8 @@ impl Wire {
             | Wire::Maple { .. }
             | Wire::Deepseek4 { .. }
             | Wire::MiniMax { .. }
-            | Wire::Glimmer { .. } => false,
+            | Wire::Glimmer { .. }
+            | Wire::Lfm2 { .. } => false,
         }
     }
 
@@ -280,6 +287,7 @@ impl Wire {
                 max_think_tokens,
                 eos,
                 relative_pos,
+                skip_eos_commit,
                 stream,
             } => {
                 let spec = ChatMl {
@@ -289,6 +297,7 @@ impl Wire {
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
                     eos,
+                    skip_eos_commit: *skip_eos_commit,
                 };
                 stream.emit_with_pos(&spec, host, streamed, token, *relative_pos)
             }
@@ -324,6 +333,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Lfm2 { eos, stream } => {
+                let out = stream.emit(eos, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
             Wire::Maple { spec, stream } => {
                 let out = stream.emit(spec, host, token)?;
                 if out.0 != Verdict::Eos {
@@ -343,8 +359,10 @@ impl Wire {
     }
 
     fn prompt_committed(&mut self, host: &mut Host<'_>) {
-        if let Wire::MiniMax { stream, .. } = self {
-            stream.emit_think_opener(host);
+        match self {
+            Wire::MiniMax { stream, .. } => stream.emit_think_opener(host),
+            Wire::Lfm2 { stream, .. } => stream.emit_think_opener(host),
+            _ => {}
         }
     }
     /// [`super::Emit::window_cap`] of the request's stream.
@@ -361,7 +379,8 @@ impl Wire {
             | Wire::Maple { .. }
             | Wire::Deepseek4 { .. }
             | Wire::MiniMax { .. }
-            | Wire::Glimmer { .. } => None,
+            | Wire::Glimmer { .. }
+            | Wire::Lfm2 { .. } => None,
         }
     }
 
@@ -378,6 +397,7 @@ impl Wire {
             Wire::Plain { stream, .. } | Wire::MiniMax { stream, .. } => {
                 stream.finish(out, id, length)
             }
+            Wire::Lfm2 { stream, .. } => stream.finish(out, id, length),
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
             Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
@@ -403,6 +423,7 @@ impl Wire {
                 min_tokens,
                 max_think_tokens,
                 eos,
+                skip_eos_commit,
                 stream,
                 relative_pos: false,
                 ..
@@ -414,11 +435,13 @@ impl Wire {
                     min_tokens: *min_tokens,
                     max_think_tokens: *max_think_tokens,
                     eos,
+                    skip_eos_commit: *skip_eos_commit,
                 };
                 stream.commit_turn(&spec, tokenizer, streamed, cache);
             }
             Wire::Glimmer { spec, stream } => stream.commit_turn(spec, cache),
             Wire::Plain { stream, .. } => stream.commit_turn(streamed, cache),
+            Wire::Lfm2 { stream, .. } => stream.commit_turn(tokenizer, streamed, cache),
             _ => {}
         }
         if let Wire::Deepseek4 { stream } = self {
@@ -454,7 +477,7 @@ impl Wire {
             Wire::Deepseek4 { .. } => {
                 done["drafter"] = "ar".into();
             }
-            Wire::MiniMax { .. } => {
+            Wire::MiniMax { .. } | Wire::Lfm2 { .. } => {
                 done["tok_s"] = done["decode_tok_s"].clone();
                 done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
             }
@@ -519,14 +542,23 @@ impl Driver {
                 return Err(message.to_owned());
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
-            self.arrivals(sched, m, stdout, inbox)?;
-            // A client can refill the freed slot as soon as it reads `done`.
-            // Give it one inbox wait before the next long DFlash2 window.
-            if window_lane_committed
+            let admitted = self.arrivals(sched, m, stdout, inbox)?;
+            // A second prompt can still be in transit when the first drain
+            // ends. Once resident prefill starts, they cannot run together.
+            let wait_for_peer = admitted
+                && sched.active_count() == 1
+                && lanes_of(m).is_some_and(|lanes| {
+                    lanes.prefers_lane_prefill()
+                        && lanes.ar_lanes()
+                        && lanes.joint_prompt_rows(gpus) > 0
+                });
+            // A client can refill a freed slot before the next DFlash2 window.
+            let wait_for_refill = window_lane_committed
+                && self.core.waits_for_refill()
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2");
+            if (wait_for_peer || wait_for_refill)
                 && sched.inbox.is_empty()
                 && sched.active_count() < sched.max_batch
-                && self.core.waits_for_refill()
-                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2")
             {
                 if let Ok(msg) = inbox.recv_timeout(Duration::from_millis(1)) {
                     inbox.push_front(msg);
@@ -718,6 +750,9 @@ impl Driver {
             GenerationRoute::GlimmerAr => {
                 super::glimmer::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::LfmAr | GenerationRoute::LfmSpec => {
+                super::lfm2::render_lfm2_request(m, &req)
+            }
             GenerationRoute::Qwen2Ar => {
                 super::plain::render_qwen2_request(m, &req).map(|ids| (ids, false))
             }
@@ -756,8 +791,10 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
-        let qwen_inputs = (matches!(route, GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr)
-            && drafter.is_some())
+        let qwen_inputs = (matches!(
+            route,
+            GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr | GenerationRoute::LfmAr
+        ) && drafter.is_some())
         .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
@@ -849,6 +886,36 @@ impl Driver {
                 eos: state.eos_ids(),
                 stream: PlainStream::new_minimax(started_in_think),
             }
+        } else if request_route == GenerationRoute::LfmAr {
+            let Some(state) = m.state.as_deref() else {
+                refuse(sched, stdout, "LFM2 bundle missing", "validation");
+                return Ok(());
+            };
+            let stop = match hipfire_runtime::stop_sequence::parse_stop_field(
+                req.original_msg.get("stop"),
+            ) {
+                Ok(stop) => stop,
+                Err(error) => {
+                    refuse(sched, stdout, &error.to_string(), "validation");
+                    return Ok(());
+                }
+            };
+            let (tool_open_tok, tool_close_tok) =
+                m.tokenizer.as_ref().map_or((None, None), |tok| {
+                    (
+                        tok.special_token_id("<|tool_call_start|>"),
+                        tok.special_token_id("<|tool_call_end|>"),
+                    )
+                });
+            Wire::Lfm2 {
+                eos: state.eos_ids(),
+                stream: super::lfm2::Lfm2Stream::new(
+                    started_in_think,
+                    &stop,
+                    tool_open_tok,
+                    tool_close_tok,
+                ),
+            }
         } else if matches!(route, GenerationRoute::Qwen2Ar | GenerationRoute::DotsOcr) {
             let eos = m
                 .state
@@ -882,18 +949,31 @@ impl Driver {
                 .state
                 .as_deref()
                 .map_or_else(Vec::new, |state| state.eos_ids());
-            if eos.is_empty() && request_route != GenerationRoute::MiniMaxSpec {
+            if eos.is_empty()
+                && !matches!(
+                    request_route,
+                    GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+                )
+            {
                 return Err("engine lanes need a model that declares its eos".into());
             }
             let relative_pos = route == GenerationRoute::LlamaAr;
             if relative_pos
                 || route == GenerationRoute::QwenAr
-                || request_route == GenerationRoute::MiniMaxSpec
+                || matches!(
+                    request_route,
+                    GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+                )
             {
                 if let Some(tok) = m.tokenizer.as_ref() {
-                    let im_end = tok.encode("<|im_end|>");
-                    if im_end.len() == 1 && !eos.contains(&im_end[0]) {
-                        eos.push(im_end[0]);
+                    let im_end = tok.special_token_id("<|im_end|>").or_else(|| {
+                        let ids = tok.encode("<|im_end|>");
+                        (ids.len() == 1).then(|| ids[0])
+                    });
+                    if let Some(id) = im_end {
+                        if !eos.contains(&id) {
+                            eos.push(id);
+                        }
                     }
                     if route == GenerationRoute::QwenAr {
                         for id in tok.terminator_ids() {
@@ -906,8 +986,11 @@ impl Driver {
             } else {
                 eos.truncate(1);
             }
-            let tools = request_route == GenerationRoute::MiniMaxSpec
-                && req.original_msg.get("tools").is_some();
+            let tools = matches!(
+                request_route,
+                GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+            ) && req.original_msg.get("tools").is_some();
+            let skip_eos_commit = request_route == GenerationRoute::LfmSpec;
             let stream = ChatMlStream::new(
                 &ChatMl {
                     started_in_think,
@@ -916,6 +999,7 @@ impl Driver {
                     min_tokens,
                     max_think_tokens: req.max_think_tokens,
                     eos: &eos,
+                    skip_eos_commit,
                 },
                 &key.id,
             );
@@ -927,6 +1011,7 @@ impl Driver {
                 max_think_tokens: req.max_think_tokens,
                 eos,
                 relative_pos,
+                skip_eos_commit,
                 stream: Box::new(stream),
             }
         };
@@ -1280,6 +1365,30 @@ fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> boo
         >= max_seq
 }
 
+/// Greedy n-gram-only gate for speculative routes that have no sampled or
+/// learned-draft verify implementation (`MiniMaxSpec`, `LfmSpec`).
+fn ngram_only_spec_gate(
+    route: GenerationRoute,
+    drafter_name: &str,
+    temperature: f32,
+) -> Result<(), String> {
+    if matches!(
+        route,
+        GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+    ) && (drafter_name != "ngram" || temperature > 1e-6)
+    {
+        let label = if route == GenerationRoute::LfmSpec {
+            "LFM2"
+        } else {
+            "MiniMax"
+        };
+        return Err(format!(
+            "{label} engine speculation supports greedy n-gram only"
+        ));
+    }
+    Ok(())
+}
+
 /// The speculative route a batched request takes on this load, as its
 /// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
 /// `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window past the budget
@@ -1320,13 +1429,9 @@ fn speculative(
         });
     }
     match route {
-        GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec => {
-            if route == GenerationRoute::MiniMaxSpec
-                && (drafter.name() != "ngram" || sampler.temperature > 1e-6)
-            {
-                return Err(Some(
-                    "MiniMax engine speculation supports greedy n-gram only".into(),
-                ));
+        GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec => {
+            if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
+                return Err(Some(reason));
             }
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
             let config = crate::qwen::qwen_spec_config(
@@ -2787,6 +2892,19 @@ impl Batch for Ctx<'_> {
         };
         let fits = route && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
         (takes && fits).then_some(rows)
+    }
+
+    fn joins_with_peers(&mut self, idx: usize) -> bool {
+        let Some(live) = self.lives[idx].as_ref() else {
+            return false;
+        };
+        self.state.engine_lanes().is_some_and(|lanes| {
+            let route = match live.spec {
+                None => lanes.ar_lanes(),
+                Some(_) => lanes.windows(),
+            };
+            route && lanes.prefers_lane_prefill()
+        })
     }
 
     /// Records give their lanes up until every prompt has one (none when the
@@ -4371,5 +4489,15 @@ mod tests {
             &mut exact_lanes,
             false
         ));
+    }
+
+    #[test]
+    fn lfm2_and_minimax_spec_gate_allows_greedy_ngram_only() {
+        for route in [GenerationRoute::LfmSpec, GenerationRoute::MiniMaxSpec] {
+            assert!(ngram_only_spec_gate(route, "ngram", 0.0).is_ok());
+            assert!(ngram_only_spec_gate(route, "ngram", 0.7).is_err());
+            assert!(ngram_only_spec_gate(route, "dflash2", 0.0).is_err());
+        }
+        assert!(ngram_only_spec_gate(GenerationRoute::Qwen4Spec, "dflash2", 0.7).is_ok());
     }
 }

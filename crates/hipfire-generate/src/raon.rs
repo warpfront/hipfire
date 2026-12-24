@@ -386,6 +386,7 @@ pub fn generate_raon(
             min_tokens,
             max_think_tokens,
             eos: &eos_tokens,
+            skip_eos_commit: false,
         };
         let request = crate::engine::run::Request {
             sampler: hipfire_runtime::sampler::SamplerConfig {

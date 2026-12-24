@@ -141,7 +141,8 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   the LLaMA, Qwen2 and Qwen3.5 AR routes (HIPF-986, HIPF-1286).
 - `legacy_spec_eos` (default false): the legacy speculative window of the
   route commits and counts the terminal EOS that it ends on (intended diff 8).
-  Set it on the Muse Glimmer DFlash route (HIPF-1363).
+  Applied in both the A/B judge and the `--conc` judge. Set it on the Muse
+  Glimmer DFlash route (HIPF-1363) and the LFM2.5 n-gram routes (HIPF-1281).
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
   (intended diff 2). Set it to the `eos_token_id` list of the model's

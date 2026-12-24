@@ -23,11 +23,10 @@ use hipfire_dispatch::pipeline::{
 use hipfire_dispatch::types::dtype_rotation_plan;
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::hfq_parallel::{read_hfq_jobs_ordered, HfqReadJob};
-use hipfire_runtime::llama::KvCacheExt;
 use hipfire_runtime::llama::{f16_to_f32, KvCache, WeightTensor};
 use hipfire_runtime::model_source::ModelSource;
 use hipfire_runtime::offload::Placement;
-use hipfire_runtime::safetensors_source::{bf16_bytes_to_f16, source_bytes_to_f32_vec};
+use hipfire_runtime::safetensors_source::source_bytes_to_f32_vec;
 use hipfire_runtime::weight_backend::MemoryTarget;
 use hipfire_runtime::{screen_weight_tensor, MmqScreenable};
 use rdna_compute::{DType, Gpu, GpuTensor, HipResult};
@@ -2294,6 +2293,509 @@ pub fn batch_weight_formats_supported(weights: &Lfm2MoeWeights) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Admissibility predicate for G12 engine lanes (both dense and MoE LFM2 text loads).
+pub fn engine_lane_formats_supported(
+    cfg: &Lfm2MoeConfig,
+    weights: &Lfm2MoeWeights,
+) -> Result<(), String> {
+    use hipfire_runtime::llama::EmbeddingFormat;
+    if cfg.hidden_size == 0
+        || cfg.vocab_size == 0
+        || cfg.num_hidden_layers == 0
+        || cfg.head_dim == 0
+        || cfg.num_attention_heads == 0
+        || cfg.num_key_value_heads == 0
+        || !(2..=8).contains(&cfg.conv_kernel_size)
+    {
+        return Err("lfm2 engine lanes: invalid model geometry".to_string());
+    }
+    match weights.embd_format {
+        EmbeddingFormat::Q8_0 | EmbeddingFormat::HFQ4G256 | EmbeddingFormat::F32 => {}
+        _ => return Err("lfm2 engine lanes: unsupported embedding format".to_string()),
+    }
+    match weights.lm_head.gpu_dtype {
+        DType::Q8_0
+        | DType::HFQ4G256
+        | DType::MQ4G256
+        | DType::MQ4G256V2
+        | DType::HFQ6G256
+        | DType::MQ6G256
+        | DType::MQ3G256
+        | DType::F32
+        | DType::BF16 => {}
+        other => {
+            return Err(format!(
+                "lfm2 engine lanes: unsupported lm_head dtype {other:?}"
+            ))
+        }
+    }
+    for layer in &weights.layers {
+        match &layer.mixer {
+            crate::lfm2moe::Mixer::Conv(c) => {
+                for w in [&c.in_proj, &c.out_proj] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported conv projection dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+            }
+            crate::lfm2moe::Mixer::Attention(a) => {
+                for w in [&a.wq, &a.wk, &a.wv, &a.wo] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                            "lfm2 engine lanes: unsupported attention projection dtype {other:?}"
+                        ))
+                        }
+                    }
+                }
+            }
+        }
+        match &layer.ffn {
+            crate::lfm2moe::Ffn::Dense(d) => {
+                for w in [&d.w1, &d.w3, &d.w2] {
+                    match w.gpu_dtype {
+                        DType::Q8_0
+                        | DType::HFQ4G256
+                        | DType::MQ4G256
+                        | DType::MQ4G256V2
+                        | DType::F32
+                        | DType::BF16 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported dense FFN dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+            }
+            crate::lfm2moe::Ffn::Moe(m) => {
+                if !cfg.norm_topk_prob {
+                    return Err("lfm2 engine lanes: MoE requires norm_topk_prob=true".to_string());
+                }
+                if cfg.num_experts == 0 || cfg.num_experts > 256 {
+                    return Err(format!(
+                        "lfm2 engine lanes: MoE n_exp={} outside 1..=256",
+                        cfg.num_experts
+                    ));
+                }
+                let max_k = hipfire_dispatch::families::moe::MOE_BIASED_SIGMOID_MAX_K;
+                if !(1..=max_k).contains(&cfg.num_experts_per_tok)
+                    || cfg.num_experts_per_tok > cfg.num_experts
+                {
+                    return Err(format!(
+                        "lfm2 engine lanes: MoE k_top={} outside 1..={} (n_exp={})",
+                        cfg.num_experts_per_tok,
+                        max_k.min(cfg.num_experts),
+                        cfg.num_experts
+                    ));
+                }
+                match m.router.gpu_dtype {
+                    DType::Q8_0 | DType::MQ4G256 | DType::MQ4G256V2 | DType::F32 | DType::BF16 => {}
+                    other => {
+                        return Err(format!(
+                            "lfm2 engine lanes: unsupported MoE router dtype {other:?}"
+                        ))
+                    }
+                }
+                let Some(first) = m.experts.first() else {
+                    return Err("lfm2 engine lanes: MoE layer has no experts".to_string());
+                };
+                let gu_dt = first.gate_up.gpu_dtype;
+                let dn_dt = first.down.gpu_dtype;
+                for dt in [gu_dt, dn_dt] {
+                    match dt {
+                        DType::MQ4G256 | DType::MQ4G256V2 | DType::MQ6G256 | DType::MQ6G256V2 => {}
+                        other => {
+                            return Err(format!(
+                                "lfm2 engine lanes: unsupported MoE expert dtype {other:?}"
+                            ))
+                        }
+                    }
+                }
+                if m.experts
+                    .iter()
+                    .any(|e| e.gate_up.gpu_dtype != gu_dt || e.down.gpu_dtype != dn_dt)
+                {
+                    return Err(
+                        "lfm2 engine lanes: mixed expert dtypes in one layer unsupported"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Receipt-backed format gate for `generation.engine_loop = "auto"` on LFM2.5
+/// text loads (HIPF-1281): admits only the weight formats covered by passing
+/// `gfx1151` `--conc` receipts (`Q8_0` embed/lm_head/router, `MQ4G256` or `Q8_0`
+/// dense/mixer projections, and uniform `MQ4G256` MoE experts). Explicit
+/// `generation.engine_loop = "engine"` keeps the wider
+/// [`engine_lane_formats_supported`] predicate.
+pub fn engine_auto_formats_supported(
+    cfg: &Lfm2MoeConfig,
+    weights: &Lfm2MoeWeights,
+) -> Result<(), String> {
+    use hipfire_runtime::llama::EmbeddingFormat;
+    engine_lane_formats_supported(cfg, weights)?;
+    if !matches!(weights.embd_format, EmbeddingFormat::Q8_0) {
+        return Err("lfm2 auto engine loop: requires Q8_0 embeddings".to_string());
+    }
+    if weights.lm_head.gpu_dtype != DType::Q8_0 {
+        return Err(format!(
+            "lfm2 auto engine loop: unsupported lm_head dtype {:?}",
+            weights.lm_head.gpu_dtype
+        ));
+    }
+    for layer in &weights.layers {
+        match &layer.mixer {
+            crate::lfm2moe::Mixer::Conv(c) => {
+                for w in [&c.in_proj, &c.out_proj] {
+                    if !matches!(w.gpu_dtype, DType::Q8_0 | DType::MQ4G256) {
+                        return Err(format!(
+                            "lfm2 auto engine loop: unsupported conv projection dtype {:?}",
+                            w.gpu_dtype
+                        ));
+                    }
+                }
+            }
+            crate::lfm2moe::Mixer::Attention(a) => {
+                for w in [&a.wq, &a.wk, &a.wv, &a.wo] {
+                    if !matches!(w.gpu_dtype, DType::Q8_0 | DType::MQ4G256) {
+                        return Err(format!(
+                            "lfm2 auto engine loop: unsupported attention projection dtype {:?}",
+                            w.gpu_dtype
+                        ));
+                    }
+                }
+            }
+        }
+        match &layer.ffn {
+            crate::lfm2moe::Ffn::Dense(d) => {
+                for w in [&d.w1, &d.w3, &d.w2] {
+                    if !matches!(w.gpu_dtype, DType::Q8_0 | DType::MQ4G256) {
+                        return Err(format!(
+                            "lfm2 auto engine loop: unsupported dense FFN dtype {:?}",
+                            w.gpu_dtype
+                        ));
+                    }
+                }
+            }
+            crate::lfm2moe::Ffn::Moe(m) => {
+                if m.router.gpu_dtype != DType::Q8_0 {
+                    return Err(format!(
+                        "lfm2 auto engine loop: unsupported MoE router dtype {:?}",
+                        m.router.gpu_dtype
+                    ));
+                }
+                for e in &m.experts {
+                    if e.gate_up.gpu_dtype != DType::MQ4G256 || e.down.gpu_dtype != DType::MQ4G256 {
+                        return Err(format!(
+                            "lfm2 auto engine loop: unsupported MoE expert dtype ({:?}, {:?})",
+                            e.gate_up.gpu_dtype, e.down.gpu_dtype
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod engine_format_tests {
+    use super::*;
+    use crate::config::MixerKind;
+    use hipfire_runtime::llama::EmbeddingFormat;
+
+    fn dummy_tensor(dtype: DType, elems: usize) -> GpuTensor {
+        GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(0x1000 as *mut std::ffi::c_void, elems * 4)
+            },
+            shape: vec![elems],
+            dtype,
+        }
+    }
+
+    fn dummy_wt(dtype: DType, m: usize, k: usize) -> WeightTensor {
+        WeightTensor {
+            buf: dummy_tensor(dtype, m * k),
+            gpu_dtype: dtype,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        }
+    }
+
+    fn dummy_cfg(moe: bool) -> Lfm2MoeConfig {
+        Lfm2MoeConfig {
+            hidden_size: 256,
+            vocab_size: 1024,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            intermediate_size: 512,
+            moe_intermediate_size: if moe { 256 } else { 0 },
+            num_experts: if moe { 8 } else { 0 },
+            num_experts_per_tok: if moe { 4 } else { 0 },
+            num_dense_layers: 1,
+            conv_kernel_size: 3,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 4096,
+            routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
+            use_expert_bias: true,
+            tie_word_embeddings: true,
+            layer_types: vec![MixerKind::Conv, MixerKind::Attention],
+            reap_keep: None,
+        }
+    }
+
+    fn dummy_weights(
+        embd_format: EmbeddingFormat,
+        lm_head_dt: DType,
+        dense_dt: DType,
+        moe: Option<(DType, DType, DType, usize)>,
+    ) -> Lfm2MoeWeights {
+        let conv_layer = Lfm2MoeLayerWeights {
+            operator_norm: dummy_tensor(DType::F32, 256),
+            mixer: Mixer::Conv(ConvWeights {
+                in_proj: dummy_wt(dense_dt, 768, 256),
+                conv_weight: dummy_tensor(DType::F32, 256 * 3),
+                out_proj: dummy_wt(dense_dt, 256, 256),
+                conv_state_idx: 0,
+            }),
+            ffn_norm: dummy_tensor(DType::F32, 256),
+            ffn: Ffn::Dense(DenseFfn {
+                w1: dummy_wt(dense_dt, 512, 256),
+                w3: dummy_wt(dense_dt, 512, 256),
+                w2: dummy_wt(dense_dt, 256, 512),
+            }),
+        };
+        let ffn1 = match moe {
+            None => Ffn::Dense(DenseFfn {
+                w1: dummy_wt(dense_dt, 512, 256),
+                w3: dummy_wt(dense_dt, 512, 256),
+                w2: dummy_wt(dense_dt, 256, 512),
+            }),
+            Some((router_dt, gu_dt, dn_dt, n_exp)) => {
+                let experts: Vec<ExpertWeights> = (0..n_exp)
+                    .map(|_| ExpertWeights {
+                        gate_up: dummy_wt(gu_dt, 512, 256),
+                        down: dummy_wt(dn_dt, 256, 256),
+                    })
+                    .collect();
+                let mut metadata = Vec::with_capacity(n_exp);
+                for (e, ex) in experts.iter().enumerate() {
+                    let gu_row = ex.gate_up.gpu_dtype.row_bytes(256).unwrap_or(256);
+                    let dn_row = ex.down.gpu_dtype.row_bytes(256).unwrap_or(256);
+                    let gu_res = ExpertResource::new(
+                        format!("e{e}.gu"),
+                        "test",
+                        vec![512, 256],
+                        ex.gate_up.gpu_dtype,
+                        512 * gu_row,
+                        gu_row,
+                        16,
+                        dtype_rotation_plan(ex.gate_up.gpu_dtype),
+                    )
+                    .unwrap();
+                    let dn_res = ExpertResource::new(
+                        format!("e{e}.dn"),
+                        "test",
+                        vec![256, 256],
+                        ex.down.gpu_dtype,
+                        256 * dn_row,
+                        dn_row,
+                        16,
+                        dtype_rotation_plan(ex.down.gpu_dtype),
+                    )
+                    .unwrap();
+                    metadata.push(
+                        ExpertMetadata::new(
+                            e,
+                            0,
+                            e,
+                            ExpertResources::fused(gu_res, dn_res).unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                let table = ExpertTable::new(metadata).unwrap();
+                let cache = table.prepare_binding(0, 1, 0).unwrap();
+                Ffn::Moe(MoeFfn {
+                    router: dummy_wt(router_dt, n_exp, 256),
+                    expert_bias: dummy_tensor(DType::F32, n_exp),
+                    experts,
+                    expert_gate_up_ptrs: dummy_tensor(DType::F32, n_exp * 2),
+                    expert_down_ptrs: dummy_tensor(DType::F32, n_exp * 2),
+                    table,
+                    cache,
+                    expert_blob_owners: Vec::new(),
+                })
+            }
+        };
+        let attn_layer = Lfm2MoeLayerWeights {
+            operator_norm: dummy_tensor(DType::F32, 256),
+            mixer: Mixer::Attention(AttnWeights {
+                wq: dummy_wt(dense_dt, 256, 256),
+                wk: dummy_wt(dense_dt, 128, 256),
+                wv: dummy_wt(dense_dt, 128, 256),
+                wo: dummy_wt(dense_dt, 256, 256),
+                q_norm: dummy_tensor(DType::F32, 64),
+                k_norm: dummy_tensor(DType::F32, 64),
+                kv_idx: 0,
+            }),
+            ffn_norm: dummy_tensor(DType::F32, 256),
+            ffn: ffn1,
+        };
+        Lfm2MoeWeights {
+            embed: dummy_tensor(DType::Q8_0, 1024 * 256),
+            embd_format,
+            embedding_norm: dummy_tensor(DType::F32, 256),
+            lm_head: dummy_wt(lm_head_dt, 1024, 256),
+            layers: vec![conv_layer, attn_layer],
+        }
+    }
+
+    #[test]
+    fn engine_lane_and_auto_formats_reject_unsupported_shapes_and_dtypes() {
+        // Gated dense MQ4 and Q8 pass both lane and auto gates.
+        let dense_cfg = dummy_cfg(false);
+        let dense_mq4 = dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::MQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &dense_mq4).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &dense_mq4).is_ok());
+        let dense_q8 = dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::Q8_0, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &dense_q8).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &dense_q8).is_ok());
+
+        // Gated MoE (Q8_0 router + uniform MQ4G256 experts, k_top=4 <= 8) passes both.
+        let moe_cfg = dummy_cfg(true);
+        let moe_mq4 = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::Q8_0, DType::MQ4G256, DType::MQ4G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &moe_mq4).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &moe_mq4).is_ok());
+
+        // Geometry and k_top bounds rejected by engine_lane_formats_supported (kills M10 / S1).
+        let mut bad_conv = dense_cfg.clone();
+        bad_conv.conv_kernel_size = 1;
+        assert!(engine_lane_formats_supported(&bad_conv, &dense_mq4).is_err());
+
+        let mut k_too_wide = moe_cfg.clone();
+        k_too_wide.num_experts = 16;
+        k_too_wide.num_experts_per_tok = 9;
+        assert!(engine_lane_formats_supported(&k_too_wide, &moe_mq4).is_err());
+
+        let mut k_gt_n = moe_cfg.clone();
+        k_gt_n.num_experts = 4;
+        k_gt_n.num_experts_per_tok = 5;
+        assert!(engine_lane_formats_supported(&k_gt_n, &moe_mq4).is_err());
+
+        let mut no_norm = moe_cfg.clone();
+        no_norm.norm_topk_prob = false;
+        assert!(engine_lane_formats_supported(&no_norm, &moe_mq4).is_err());
+
+        // Unsupported lane dtypes rejected by engine_lane_formats_supported.
+        let bad_emb = dummy_weights(EmbeddingFormat::Q4K, DType::Q8_0, DType::MQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &bad_emb).is_err());
+        let bad_head = dummy_weights(EmbeddingFormat::Q8_0, DType::F16, DType::MQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &bad_head).is_err());
+        let bad_exp = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::Q8_0, DType::Q8_0, DType::Q8_0, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &bad_exp).is_err());
+
+        // Ungated formats pass explicit engine_lane_formats_supported but fail auto.
+        let hfq4_dense = dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::HFQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &hfq4_dense).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &hfq4_dense).is_err());
+        let mq6_moe = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::Q8_0, DType::MQ6G256, DType::MQ6G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &mq6_moe).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &mq6_moe).is_err());
+
+        // One-field negative cases for engine_auto_formats_supported (kills M4):
+        // each case passes explicit engine_lane_formats_supported and fails auto.
+        let mut f32_emb = dummy_weights(EmbeddingFormat::F32, DType::Q8_0, DType::MQ4G256, None);
+        f32_emb.embed = dummy_tensor(DType::F32, 1024 * 256);
+        assert!(engine_lane_formats_supported(&dense_cfg, &f32_emb).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &f32_emb).is_err());
+
+        let bf16_head = dummy_weights(EmbeddingFormat::Q8_0, DType::BF16, DType::MQ4G256, None);
+        assert!(engine_lane_formats_supported(&dense_cfg, &bf16_head).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &bf16_head).is_err());
+
+        let f32_router = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::F32, DType::MQ4G256, DType::MQ4G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &f32_router).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &f32_router).is_err());
+
+        let mut attn_only_hfq4 =
+            dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::MQ4G256, None);
+        if let Mixer::Attention(a) = &mut attn_only_hfq4.layers[1].mixer {
+            a.wq = dummy_wt(DType::HFQ4G256, 256, 256);
+        }
+        assert!(engine_lane_formats_supported(&dense_cfg, &attn_only_hfq4).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &attn_only_hfq4).is_err());
+
+        let mut dense_only_hfq4 =
+            dummy_weights(EmbeddingFormat::Q8_0, DType::Q8_0, DType::MQ4G256, None);
+        if let Ffn::Dense(d) = &mut dense_only_hfq4.layers[0].ffn {
+            d.w2 = dummy_wt(DType::HFQ4G256, 256, 512);
+        }
+        assert!(engine_lane_formats_supported(&dense_cfg, &dense_only_hfq4).is_ok());
+        assert!(engine_auto_formats_supported(&dense_cfg, &dense_only_hfq4).is_err());
+
+        let down_only_mq6 = dummy_weights(
+            EmbeddingFormat::Q8_0,
+            DType::Q8_0,
+            DType::MQ4G256,
+            Some((DType::Q8_0, DType::MQ4G256, DType::MQ6G256, 8)),
+        );
+        assert!(engine_lane_formats_supported(&moe_cfg, &down_only_mq6).is_ok());
+        assert!(engine_auto_formats_supported(&moe_cfg, &down_only_mq6).is_err());
+    }
 }
 
 #[cfg(test)]

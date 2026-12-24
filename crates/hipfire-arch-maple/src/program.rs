@@ -447,6 +447,7 @@ impl<'a> LayerRefs<'a> {
                         router_logits: moe.router_logits,
                         router_scores: moe.router_scores,
                         norm_topk_prob: cfg.norm_topk_prob,
+                        selection_bias: None,
                         route: PrefillRouteMode::Replicated,
                         shared: None,
                         q8_router_policy: MoeQ8RouterPolicy::DispatcherEntry,

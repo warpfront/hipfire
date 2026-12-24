@@ -107,6 +107,10 @@ pub use layer_ops::{
     LaneAttentionOp, MixerPhase, ProjectLadder, ProjectOp, QsaProjectionHook, QsaSelectGather,
     QsaSpSelect, QsaTrunkArenas, RowGather, RowGatherOp,
 };
+#[cfg(feature = "deltanet")]
+pub use layer_ops::{
+    execute_causal_conv_rollback_lanes, execute_gated_short_conv_lanes, GatedShortConvLanesOp,
+};
 pub use step_graph::{
     op_kind_of, Alias, OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, ResourceId, SplitRule,
     StateClass, StepGraph, StepGraphError,

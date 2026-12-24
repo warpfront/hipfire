@@ -37,6 +37,9 @@ pub enum LaneBackingPolicy {
     /// A shared epoch is a tile of `max_lane + 1` rows in which row `r` is
     /// lane `r` ([`LaneRows::row_slot`] `None`).
     ArenaCopy,
+    /// Same storage and park as `ArenaCopy`, but `row_slot` maps compact
+    /// rows to physical lanes. A sparse pair needs no padding.
+    CompactArenaCopy,
     /// Independent per-lane owners of the request state: a park swaps them
     /// with the resident owners, and slot-owned state stays. A shared epoch
     /// holds only the live rows, each addressed by its lane.
@@ -144,6 +147,10 @@ pub trait LaneStateFamily: LaneEpoch {
     fn runs_windows(&self) -> bool {
         true
     }
+    /// [`MeshLanes::prefers_lane_prefill`].
+    fn prefers_lane_prefill(&self) -> bool {
+        false
+    }
     /// The resident target, for one draft round over the caches of every
     /// window lane ([`crate::spec_eagle::draft_lanes`]). `None` drafts each
     /// lane in turn on its swapped-in caches.
@@ -155,6 +162,16 @@ pub trait LaneStateFamily: LaneEpoch {
     /// cancelled turn keeps its conversation's committed prefix. 0: no mark.
     fn turn_start(&self) -> usize {
         0
+    }
+    /// Prepare lane `lane` before [`Self::swap_window_lane`] on a singleton
+    /// window step (e.g. transpose conv state from lane slab into swap layout).
+    fn prepare_window_lane(&mut self, _gpu: &mut Gpu, _lane: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Finish lane `lane` after the restoring [`Self::swap_window_lane`] on a
+    /// singleton window step (e.g. transpose updated conv state back into lane slab).
+    fn finish_window_lane(&mut self, _gpu: &mut Gpu, _lane: usize) -> Result<()> {
+        Ok(())
     }
     /// Exchange the resident and lane caches. A second swap restores the resident.
     fn swap_window_lane(
@@ -170,6 +187,48 @@ pub trait LaneStateFamily: LaneEpoch {
         rows: &LaneRows<'_>,
         picks: &mut Vec<u32>,
     ) -> Result<()>;
+    /// Finalize recurrent or convolution lane state after a shared verify
+    /// epoch. Each entry is `(lane, row0, block_len, keep)` where `keep` is the
+    /// number of committed rows (`<= block_len`). Pure-KV families ignore this.
+    fn commit_verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _kept: &[(usize, usize, usize, usize)],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Rewind a lane whose singleton window stopped mid-window after `kept_block`
+    /// tokens starting at `start_pos`. KV-only families keep the default no-op
+    /// because [`LaneStore`] already rewinds `lane.position`; recurrent/conv
+    /// families restore their pre-window snapshot and replay `kept_block`.
+    fn trim_singleton_window_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+        _lane: usize,
+        _start_pos: usize,
+        _kept_block: &[u32],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Maximum cold prompt rows accepted by [`Self::prefill_joint_lanes`]
+    /// (`0`: family does not support joint multi-lane prefill).
+    fn joint_prompt_rows(&self) -> usize {
+        0
+    }
+    /// Prefill cold prompts directly into the named physical `lanes`
+    /// (`(slot, prompt)`), returning one [`DecodeOut::Logits`] (when `!top1`)
+    /// or [`DecodeOut::Top1`] (when `top1`) per lane in order.
+    fn prefill_joint_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _slots: &LaneSlots,
+        _lanes: &[(usize, &[u32])],
+        _top1: bool,
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        Err(LaneTransferError::Refused(
+            "family does not support joint prefill".into(),
+        ))
+    }
 }
 
 /// Stage `n` lanes of `family`: its lane state and the runtime's store.
@@ -465,8 +524,16 @@ impl LaneStore {
     }
 
     fn release(&mut self, tag: u64) {
-        if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.tag == Some(tag)) {
+        if let Some((slot, lane)) = self
+            .lanes
+            .iter_mut()
+            .enumerate()
+            .find(|(_, lane)| lane.tag == Some(tag))
+        {
             *lane = Lane::default();
+            if let Some(windows) = self.windows.as_mut() {
+                windows.clear_last(slot);
+            }
         }
     }
 
@@ -796,7 +863,7 @@ fn plan_step(
         (0..lanes.len()).partition(|&i| !class_row_exact(exact, picks[i].class()));
     let tile_ok = match policy {
         LaneBackingPolicy::ArenaCopy => shared.len() > 2 || shared.iter().all(|&i| lanes[i] < 2),
-        LaneBackingPolicy::DescriptorSwap => true,
+        LaneBackingPolicy::CompactArenaCopy | LaneBackingPolicy::DescriptorSwap => true,
     };
     if shared_ok && shared.len() >= 2 && tile_ok {
         (shared, rest)
@@ -947,6 +1014,9 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
         seed,
         mark,
     };
+    if let Some(windows) = store.windows.as_mut() {
+        windows.clear_last(lane);
+    }
     Ok(())
 }
 
@@ -984,6 +1054,135 @@ impl<F: LaneStateFamily> MeshLanes for F {
         _remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
         park_lane(self, gpus, tag, prompt, ran, seed, None)
+    }
+
+    fn joint_prompt_rows(&self, _gpus: &Gpus) -> usize {
+        let Some(store) = self.lane_store() else {
+            return 0;
+        };
+        if !store.alloc.shared || store.exact != LaneRowExact::Off {
+            return 0;
+        }
+        if let Some(windows) = store.windows.as_ref() {
+            if !windows.supports_joint_prefill() {
+                return 0;
+            }
+        }
+        LaneStateFamily::joint_prompt_rows(self)
+    }
+
+    fn prefers_lane_prefill(&self) -> bool {
+        LaneStateFamily::prefers_lane_prefill(self)
+    }
+
+    fn prefill_joint(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        if prompts.is_empty() {
+            return Err(LaneTransferError::Refused("no prompts to prefill".into()));
+        }
+        let max_rows = MeshLanes::joint_prompt_rows(self, gpus);
+        if max_rows == 0 {
+            return Err(LaneTransferError::Refused(
+                "these lanes take no joint prompt".into(),
+            ));
+        }
+        let mut store = self
+            .lane_store_mut()
+            .take()
+            .ok_or_else(|| LaneTransferError::Refused("no engine lanes staged".into()))?;
+        let cap = store.slots.lane_capacity;
+        let mut chosen: Vec<usize> = Vec::with_capacity(prompts.len());
+        let mut refusal: Option<String> = None;
+        let mut seen_tags: Vec<u64> = Vec::with_capacity(prompts.len());
+        for &(tag, prompt, remaining) in prompts {
+            if prompt.is_empty() || prompt.len() > max_rows {
+                refusal = Some(format!(
+                    "joint prompt length {} outside 1..={max_rows}",
+                    prompt.len()
+                ));
+                break;
+            }
+            if prompt.len().saturating_add(remaining) > cap {
+                refusal = Some(format!(
+                    "joint prompt {} + remaining {remaining} exceeds lane capacity {cap}",
+                    prompt.len()
+                ));
+                break;
+            }
+            if seen_tags.contains(&tag) || store.lanes.iter().any(|l| l.tag == Some(tag)) {
+                refusal = Some(format!("lane tag {tag} is already live"));
+                break;
+            }
+            seen_tags.push(tag);
+        }
+        if refusal.is_none() {
+            for (slot, lane) in store.lanes.iter().enumerate() {
+                if lane.tag.is_none() {
+                    chosen.push(slot);
+                    if chosen.len() == prompts.len() {
+                        break;
+                    }
+                }
+            }
+            if chosen.len() < prompts.len() {
+                refusal = Some(format!(
+                    "need {} free lanes, have {}",
+                    prompts.len(),
+                    chosen.len()
+                ));
+            }
+        }
+        if let Some(reason) = refusal {
+            *self.lane_store_mut() = Some(store);
+            return Err(LaneTransferError::Refused(reason));
+        }
+        let top1 = store.windows.is_some();
+        let slot_prompts: Vec<(usize, &[u32])> = chosen
+            .iter()
+            .zip(prompts.iter())
+            .map(|(&slot, &(_, prompt, _))| (slot, prompt))
+            .collect();
+        let result = (|| -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+            let gpu = one_owner(gpus).map_err(LaneTransferError::Refused)?;
+            let outs = self.prefill_joint_lanes(gpu, &store.slots, &slot_prompts, top1)?;
+            if outs.len() != prompts.len() {
+                return Err(LaneTransferError::Transferred(format!(
+                    "joint prefill returned {} outputs for {} prompts",
+                    outs.len(),
+                    prompts.len()
+                )));
+            }
+            for ((&slot, &(tag, prompt, _)), out) in
+                chosen.iter().zip(prompts.iter()).zip(outs.iter())
+            {
+                let seed = if let Some(windows) = store.windows.as_mut() {
+                    let DecodeOut::Top1(tok) = *out else {
+                        return Err(LaneTransferError::Transferred(
+                            "window joint prefill must return DecodeOut::Top1".into(),
+                        ));
+                    };
+                    windows.drafters[slot]
+                        .seed_prompt(prompt, tok)
+                        .map_err(LaneTransferError::Transferred)?;
+                    windows.clear_last(slot);
+                    tok
+                } else {
+                    0
+                };
+                store.lanes[slot] = Lane {
+                    tag: Some(tag),
+                    position: prompt.len(),
+                    seed,
+                    mark: 0,
+                };
+            }
+            Ok(outs)
+        })();
+        *self.lane_store_mut() = Some(store);
+        result
     }
 
     fn unpark(
@@ -1093,6 +1292,16 @@ impl<F: LaneStateFamily> MeshLanes for F {
             .take()
             .ok_or("no engine lanes staged")?;
         let result = store.step_windows(self, gpus, rows);
+        *self.lane_store_mut() = Some(store);
+        result
+    }
+
+    fn trim_window(&mut self, gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
+        let mut store = self
+            .lane_store_mut()
+            .take()
+            .ok_or("no engine lanes staged")?;
+        let result = store.trim_window(self, gpus, tag, kept);
         *self.lane_store_mut() = Some(store);
         result
     }
@@ -1266,6 +1475,12 @@ mod tests {
         );
         assert_eq!(plan(ArenaCopy, &[2]), (vec![], vec![0]), "lone row");
         assert_eq!(plan(DescriptorSwap, &[0, 2]), (vec![0, 1], vec![]));
+        let compact = LaneBackingPolicy::CompactArenaCopy;
+        assert_eq!(plan(compact, &[3, 0]), (vec![0, 1], vec![]));
+        assert_eq!(
+            plan_step(compact, true, Greedy, &[3, 0], &picks[..2]),
+            (vec![], vec![0, 1])
+        );
         assert_eq!(
             plan_step(ArenaCopy, false, Off, &[0, 1, 2], &picks[..3]),
             (vec![], vec![0, 1, 2]),

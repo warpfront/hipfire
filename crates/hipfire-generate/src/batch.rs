@@ -3056,7 +3056,7 @@ fn engine_lane_request_eligible(
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
 /// non-Qwen4 engine-lane families (`Deepseek4Ar`, `LlamaAr`, `Qwen2Ar`,
-/// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`).
+/// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`, `LfmAr`).
 fn engine_lane_policy_admits(
     route: GenerationRoute,
     msg: &serde_json::Value,
@@ -3065,6 +3065,9 @@ fn engine_lane_policy_admits(
 ) -> bool {
     if matches!(route, GenerationRoute::LlamaAr | GenerationRoute::QwenAr) {
         return temp <= 0.0 || sampled;
+    }
+    if route == GenerationRoute::LfmAr {
+        return !request_sets_min_tokens(msg) && (temp <= 0.0 || sampled);
     }
     // Maple decodes greedy on both loops, so a sampled request takes a lane too.
     !request_sets_min_tokens(msg)
@@ -9226,6 +9229,38 @@ mod tests {
             assert!(!engine_lane_policy_admits(route, &with_stop, 0.0, true));
             assert!(!engine_lane_policy_admits(route, &with_min, 0.0, true));
         }
+
+        // LfmAr supports stop sequences and staged sampling, but not min_tokens.
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.0,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &with_stop,
+            0.0,
+            false
+        ));
+        assert!(!engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &with_min,
+            0.0,
+            true
+        ));
+        assert!(!engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.7,
+            false
+        ));
+        assert!(engine_lane_policy_admits(
+            GenerationRoute::LfmAr,
+            &plain,
+            0.7,
+            true
+        ));
     }
 
     #[test]

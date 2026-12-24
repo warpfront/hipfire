@@ -164,6 +164,8 @@ pub enum OpKind {
     BoundaryProject = 62,
     /// [`Step::Encoder`] (#666 G19/G20, Qwen3.5 / EmbeddingGemma 2 embedding encoder stages).
     Encoder = 63,
+    /// [`Step::GatedShortConvLanes`] (HIPF-1281, multi-row lane-addressed gated short conv).
+    GatedShortConvLanes = 64,
     /// Hand-route ops with no `Step` variant yet (dense TP decode): residual add.
     ResidualAdd = 1000,
     /// [`Step::SiluMul`]; also the hand-route SiLU-mul.
@@ -202,6 +204,8 @@ pub fn op_kind_of(step: &Step<'_>) -> OpKind {
         Step::Moe(..) => OpKind::Moe,
         Step::MoeStage(..) => OpKind::MoeStage,
         Step::GatedShortConv(..) => OpKind::GatedShortConv,
+        #[cfg(feature = "deltanet")]
+        Step::GatedShortConvLanes(..) => OpKind::GatedShortConvLanes,
         #[cfg(feature = "deltanet")]
         Step::DeltaNetMixer(..) => OpKind::DeltaNetMixer,
         #[cfg(feature = "deltanet")]
@@ -720,6 +724,7 @@ mod tests {
             (OpKind::GatedFfn, 61),
             (OpKind::BoundaryProject, 62),
             (OpKind::Encoder, 63),
+            (OpKind::GatedShortConvLanes, 64),
             (OpKind::ResidualAdd, 1000),
             (OpKind::SiluMul, 1001),
             (OpKind::Argmax, 1002),

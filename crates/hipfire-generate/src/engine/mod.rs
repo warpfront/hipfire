@@ -28,6 +28,7 @@ pub mod gemma;
 pub mod glimmer;
 pub mod glimmer_spec;
 pub mod inkling;
+pub mod lfm2;
 pub mod maple;
 pub mod mesh;
 pub mod plain;
@@ -80,6 +81,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::MiniMaxAr,
     crate::ar::GenerationRoute::MiniMaxSpec,
+    crate::ar::GenerationRoute::LfmAr,
+    crate::ar::GenerationRoute::LfmSpec,
     crate::ar::GenerationRoute::DotsOcr,
     crate::ar::GenerationRoute::MapleAr,
     crate::ar::GenerationRoute::Deepseek4Ar,
@@ -221,6 +224,7 @@ struct AutoLoopLoad<'a> {
     is_gemma4: bool,
     is_maple: bool,
     is_dots_ocr: bool,
+    lfm2_text: bool,
     qwen4_profile: Option<&'a hipfire_arch_qwen4::config::Qwen4Profile>,
     /// `Some((engine_auto_supported, deepseek4_admits_ok))` when a
     /// single-device DeepSeek4 bundle is loaded.
@@ -251,6 +255,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             deepseek4_ar,
             qwen2_ar,
             dots_ocr_text_ar,
+            load.lfm2_text,
         )
     })
 }
@@ -263,6 +268,15 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
             is_gemma4: m.gemma4().is_some(),
             is_maple: m.maple().is_some(),
             is_dots_ocr: m.dots_ocr().is_some(),
+            lfm2_text: m.lfm2moe().is_some_and(|b| {
+                lfm2_auto_text(
+                    &b.config,
+                    &b.weights,
+                    b.vision_weights.is_some(),
+                    m.pp,
+                    m.ep.is_some(),
+                )
+            }),
             qwen4_profile: m.qwen4().map(|b| &b.config.profile),
             deepseek4: m
                 .deepseek4()
@@ -300,18 +314,34 @@ fn dots_ocr_auto_ar(is_dots_ocr: bool, has_speculator: bool) -> bool {
     is_dots_ocr && !has_speculator
 }
 
+/// Whether `auto` admits an LFM2.5 (arch 11) load to the engine loop: single-GPU
+/// text loads without a vision tower (`LFM2-VL` stays on its vision route) whose
+/// weights match the receipt-backed formats (`engine_auto_formats_supported`).
+fn lfm2_auto_text(
+    cfg: &hipfire_arch_lfm2moe::Lfm2MoeConfig,
+    weights: &hipfire_arch_lfm2moe::Lfm2MoeWeights,
+    has_vision: bool,
+    pp: usize,
+    has_ep: bool,
+) -> bool {
+    !has_vision
+        && pp == 1
+        && !has_ep
+        && hipfire_arch_lfm2moe::engine_auto_formats_supported(cfg, weights).is_ok()
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
-/// HIPF-522/HIPF-865) and Maple-Preview on gfx1151 (AR; HIPF-1284). The lane
-/// gates ran on gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts` and
-/// Maple-Preview `mq2lloydu`; Björn approved the Gemma 4 and Flash-Next flip
-/// by family (HIPF-1016 D1). Maple-Preview has no receipt on another arch, so
-/// it keeps its own loop there. DeepSeek V4 admits only the gated single-device
-/// Flash MQ2R AR route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other
-/// family (Qwen4-35B-A3B and LLaMA included) keeps its own loop until its lane
-/// gate passes. Qwen2 AR (carrier opt-in, no speculator) and dots-ocr text AR
-/// (no speculator; image requests require explicit `engine`) join in HIPF-1047;
-/// LLaMA stays out until its multi-turn overlap gate passes.
+/// HIPF-522/HIPF-865), Maple-Preview on gfx1151 (AR; HIPF-1284), and LFM2.5 text
+/// on gfx1151 (dense and MoE AR and n-gram; HIPF-1281). The lane gates ran on
+/// gfx1151 with Gemma 4 26B-A4B, packed Flash-Next `mq4-xts`, Maple-Preview
+/// `mq2lloydu`, and LFM2.5 `1.2b.mq4`, `8b-a1b.mq4`, and `350m.q8`; Björn
+/// approved the Gemma 4 and Flash-Next flip by family (HIPF-1016 D1).
+/// Maple-Preview and LFM2.5 have no receipt on another arch, so they keep their
+/// own loop there. DeepSeek V4 admits only the gated single-device Flash MQ2R AR
+/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
+/// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
+/// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
@@ -320,12 +350,13 @@ fn auto_runs_engine(
     deepseek4_ar: bool,
     qwen2_ar: bool,
     dots_ocr_text_ar: bool,
+    lfm2_text: bool,
 ) -> bool {
     gemma4
         || deepseek4_ar
         || qwen2_ar
         || dots_ocr_text_ar
-        || (maple && gpu_arch == "gfx1151")
+        || ((maple || lfm2_text) && gpu_arch == "gfx1151")
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
@@ -356,7 +387,7 @@ pub fn configure_load_replay_and_lanes(
     if hipfire_runtime::config::engine_loop() {
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
-            if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35") {
+            if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35" | "lfm2moe") {
                 eprintln!("[engine] engine lanes declined: {reason}; keeping legacy batch driver");
             }
         }
@@ -418,6 +449,7 @@ fn capabilities(
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
                 | GenerationRoute::MiniMaxSpec
+                | GenerationRoute::LfmSpec
                 | GenerationRoute::DotsOcr
                 | GenerationRoute::GlimmerSpec
         ) {
@@ -631,9 +663,12 @@ impl RequestRun {
         self
     }
 
-    /// MiniMax AR samples as its singleton route: xorshift64* and nucleus.
+    /// MiniMax AR and LFM2 AR sample as their singleton routes: xorshift64* and nucleus.
     fn with_route(mut self, route: crate::ar::GenerationRoute, seed: u32) -> Self {
-        if route == crate::ar::GenerationRoute::MiniMaxAr {
+        if matches!(
+            route,
+            crate::ar::GenerationRoute::MiniMaxAr | crate::ar::GenerationRoute::LfmAr
+        ) {
             self.deepseek4_rng = Some((
                 hipfire_arch_deepseek4::sampling::Xorshift::new(seed.into()),
                 0,
@@ -798,12 +833,21 @@ impl RequestRun {
 
     /// A speculative request committed and emitted `token` as `verdict`;
     /// `close` are template tokens forced next. It is owed to the target
-    /// until a forward runs it. Whether the request continues without a
-    /// forced token.
-    fn spec_commit(&mut self, token: u32, verdict: Verdict, close: &[u32]) -> bool {
+    /// until a forward runs it, except an uncommitted terminal EOS
+    /// (`!committed`) which leaves target state aligned with `history`.
+    /// Whether the request continues without a forced token.
+    fn spec_commit(
+        &mut self,
+        token: u32,
+        verdict: Verdict,
+        close: &[u32],
+        committed: bool,
+    ) -> bool {
         let d = self.draft.as_mut().expect("a speculative request");
-        d.owed.push(token);
-        d.emitted.push(token);
+        if verdict != Verdict::Eos || committed {
+            d.owed.push(token);
+            d.emitted.push(token);
+        }
         if verdict != Verdict::Eos {
             self.generated += 1;
         }
@@ -1254,8 +1298,10 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                 d.emitted.push(first);
                 return io.finish_prefill(&mut *d.drafter);
             }
+            let before = io.history().len();
             let (verdict, close) = io.emit(first)?;
-            run.spec_commit(first, verdict, &close);
+            let committed = io.history().len() > before;
+            run.spec_commit(first, verdict, &close, committed);
             let d = run.draft.as_mut().expect("a speculative request");
             io.finish_prefill(&mut *d.drafter)?;
             spec_emit_forced(run, io)
@@ -1309,9 +1355,11 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
             }
             let mut kept = 0;
             for &token in &window.emit {
+                let before = io.history().len();
                 let (verdict, close) = io.emit(token)?;
+                let committed = io.history().len() > before;
                 kept += 1;
-                if !run.spec_commit(token, verdict, &close) {
+                if !run.spec_commit(token, verdict, &close, committed) {
                     break;
                 }
             }
@@ -1378,8 +1426,10 @@ fn spec_emit_forced(run: &mut RequestRun, io: &mut (impl Emit + ?Sized)) -> Resu
         let Some(token) = run.forced.pop_front() else {
             break;
         };
+        let before = io.history().len();
         let (verdict, close) = io.emit(token)?;
-        run.spec_commit(token, verdict, &close);
+        let committed = io.history().len() > before;
+        run.spec_commit(token, verdict, &close, committed);
     }
     Ok(())
 }
@@ -1488,7 +1538,7 @@ mod tests {
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch, false, false, false),
+                    auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
@@ -1498,33 +1548,38 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false),
+                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
                     "{p:?} {arch}"
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false),
+                auto_runs_engine(true, false, None, arch, false, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false),
+                auto_runs_engine(false, true, None, arch, false, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
+            assert_eq!(
+                auto_runs_engine(false, false, None, arch, false, false, false, true),
+                arch == "gfx1151",
+                "LFM2 text {arch}"
+            );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false),
+                auto_runs_engine(false, false, None, arch, true, false, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false),
+                auto_runs_engine(false, false, None, arch, false, true, false, false),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true),
+                auto_runs_engine(false, false, None, arch, false, false, true, false),
                 "dots-ocr {arch}"
             );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false, false, false),
+                !auto_runs_engine(false, false, None, arch, false, false, false, false),
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
@@ -1571,6 +1626,7 @@ mod tests {
             is_gemma4: false,
             is_maple: false,
             is_dots_ocr: false,
+            lfm2_text: false,
             qwen4_profile: None,
             deepseek4: None,
         };
@@ -1799,6 +1855,168 @@ mod tests {
             Some(true),
             GenerationRoute::CohereAr
         ));
+    }
+
+    #[test]
+    fn lfm2_auto_text_refuses_vision_pp_ep_and_unsupported_formats() {
+        use hipfire_arch_lfm2moe::lfm2moe::{
+            AttnWeights, ConvWeights, DenseFfn, Ffn, Lfm2MoeLayerWeights, Lfm2MoeWeights, Mixer,
+        };
+        use hipfire_arch_lfm2moe::{Lfm2MoeConfig, MixerKind};
+        use hipfire_runtime::llama::{EmbeddingFormat, WeightTensor};
+        use rdna_compute::{DType, GpuTensor};
+
+        let dummy_tensor = |dtype: DType, elems: usize| GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(0x1000 as *mut std::ffi::c_void, elems * 4)
+            },
+            shape: vec![elems],
+            dtype,
+        };
+        let dummy_wt = |dtype: DType, m: usize, k: usize| WeightTensor {
+            buf: dummy_tensor(dtype, m * k),
+            gpu_dtype: dtype,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        let dummy_weights = |dense_dt: DType| Lfm2MoeWeights {
+            embed: dummy_tensor(DType::Q8_0, 1024 * 256),
+            embd_format: EmbeddingFormat::Q8_0,
+            embedding_norm: dummy_tensor(DType::F32, 256),
+            lm_head: dummy_wt(DType::Q8_0, 1024, 256),
+            layers: vec![
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 256),
+                    mixer: Mixer::Conv(ConvWeights {
+                        in_proj: dummy_wt(dense_dt, 768, 256),
+                        conv_weight: dummy_tensor(DType::F32, 256 * 3),
+                        out_proj: dummy_wt(dense_dt, 256, 256),
+                        conv_state_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 256),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(dense_dt, 512, 256),
+                        w3: dummy_wt(dense_dt, 512, 256),
+                        w2: dummy_wt(dense_dt, 256, 512),
+                    }),
+                },
+                Lfm2MoeLayerWeights {
+                    operator_norm: dummy_tensor(DType::F32, 256),
+                    mixer: Mixer::Attention(AttnWeights {
+                        wq: dummy_wt(dense_dt, 256, 256),
+                        wk: dummy_wt(dense_dt, 128, 256),
+                        wv: dummy_wt(dense_dt, 128, 256),
+                        wo: dummy_wt(dense_dt, 256, 256),
+                        q_norm: dummy_tensor(DType::F32, 64),
+                        k_norm: dummy_tensor(DType::F32, 64),
+                        kv_idx: 0,
+                    }),
+                    ffn_norm: dummy_tensor(DType::F32, 256),
+                    ffn: Ffn::Dense(DenseFfn {
+                        w1: dummy_wt(dense_dt, 512, 256),
+                        w3: dummy_wt(dense_dt, 512, 256),
+                        w2: dummy_wt(dense_dt, 256, 512),
+                    }),
+                },
+            ],
+        };
+        let cfg = Lfm2MoeConfig {
+            hidden_size: 256,
+            vocab_size: 1024,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            intermediate_size: 512,
+            moe_intermediate_size: 0,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            num_dense_layers: 2,
+            conv_kernel_size: 3,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            max_position_embeddings: 4096,
+            routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
+            use_expert_bias: true,
+            tie_word_embeddings: true,
+            layer_types: vec![MixerKind::Conv, MixerKind::Attention],
+            reap_keep: None,
+        };
+        let gated_mq4 = dummy_weights(DType::MQ4G256);
+        let ungated_hfq4 = dummy_weights(DType::HFQ4G256);
+        assert!(
+            hipfire_arch_lfm2moe::engine_lane_formats_supported(&cfg, &ungated_hfq4).is_ok(),
+            "fixture must pass explicit engine_lane_formats_supported so swapping the auto predicate fails"
+        );
+        assert!(
+            lfm2_auto_text(&cfg, &gated_mq4, false, 1, false),
+            "single-device text load with gated formats passes"
+        );
+        assert!(
+            !lfm2_auto_text(&cfg, &gated_mq4, true, 1, false),
+            "LFM2-VL with vision_weights must be refused (kills M2)"
+        );
+        assert!(
+            !lfm2_auto_text(&cfg, &gated_mq4, false, 2, false),
+            "pp>1 must be refused (kills M3)"
+        );
+        assert!(
+            !lfm2_auto_text(&cfg, &gated_mq4, false, 1, true),
+            "EP must be refused (kills M3)"
+        );
+        assert!(
+            !lfm2_auto_text(&cfg, &ungated_hfq4, false, 1, false),
+            "ungated HFQ4G256 must be refused by auto even though explicit engine lanes admit it"
+        );
+    }
+
+    #[test]
+    fn spec_commit_uncommitted_eos_leaves_owed_and_emitted_unchanged() {
+        let mut run = RequestRun::new(4, 0, 8, greedy(), 0);
+        let mut drafting = spec::Drafting::new(
+            Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
+                hipfire_runtime::spec_ngram::NgramDrafter::new(2, 4),
+                4,
+                64,
+                false,
+            )),
+            None,
+        );
+        drafting.owed.push(10);
+        drafting.emitted.push(10);
+        run.draft = Some(drafting);
+        assert!(!run.spec_commit(99, Verdict::Eos, &[], false));
+        let d = run.draft.as_ref().expect("drafting kept");
+        assert_eq!(d.owed, [10], "uncommitted EOS stays out of owed");
+        assert_eq!(d.emitted, [10], "uncommitted EOS stays out of emitted");
+        assert_eq!(run.generated, 0);
+        assert_eq!(run.finish, Some(Finish::Stop));
+
+        let mut committed_run = RequestRun::new(4, 0, 8, greedy(), 0);
+        let mut drafting2 = spec::Drafting::new(
+            Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
+                hipfire_runtime::spec_ngram::NgramDrafter::new(2, 4),
+                4,
+                64,
+                false,
+            )),
+            None,
+        );
+        drafting2.owed.push(10);
+        drafting2.emitted.push(10);
+        committed_run.draft = Some(drafting2);
+        assert!(!committed_run.spec_commit(99, Verdict::Eos, &[], true));
+        let d = committed_run.draft.as_ref().expect("drafting kept");
+        assert_eq!(d.owed, [10, 99], "committed EOS is recorded in owed");
+        assert_eq!(d.emitted, [10, 99], "committed EOS is recorded in emitted");
+        assert_eq!(committed_run.generated, 0);
+        assert_eq!(committed_run.finish, Some(Finish::Stop));
     }
 
     #[test]
@@ -2292,7 +2510,7 @@ mod tests {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
         // Slice 1 keeps `auto` on legacy for Qwen3.5: no family condition holds for it.
         assert!(!auto_runs_engine(
-            false, false, None, "gfx1151", false, false, false
+            false, false, None, "gfx1151", false, false, false, false
         ));
     }
 }

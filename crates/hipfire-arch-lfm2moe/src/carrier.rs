@@ -84,13 +84,17 @@ pub fn load_lfm2moe_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Lfm2Mo
                 hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
                     .map_err(|e| format!("tokenizer not found: {e}"))?;
             let eos_tok = resolve_eos_tok(&tokenizer);
+            let stop_tokens = stop_tokens(&tokenizer, eos_tok);
+            let engine = crate::engine::Lfm2EngineState::new(&config);
             Ok(Lfm2MoeBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                stop_tokens,
                 vision_config: None,
                 vision_weights: None,
+                engine,
             })
         }
         ModelSource::Dir(source) => {
@@ -108,15 +112,19 @@ pub fn load_lfm2moe_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Lfm2Mo
                 .map_err(|e| format!("lfm2moe: Lfm2MoeState::new_with_max_seq failed: {e}"))?;
             let tokenizer = tokenizer_from_dir(&source)?;
             let eos_tok = resolve_eos_tok(&tokenizer);
+            let stop_tokens = stop_tokens(&tokenizer, eos_tok);
+            let engine = crate::engine::Lfm2EngineState::new(&config);
             Ok(Lfm2MoeBundle {
                 config,
                 weights,
                 state,
                 eos_tok,
+                stop_tokens,
                 // Safetensors Dir loads stay text-only — the qwen35 carrier
                 // makes the same choice; VL artifacts are HFQ-only here.
                 vision_config: None,
                 vision_weights: None,
+                engine,
             })
         }
     }

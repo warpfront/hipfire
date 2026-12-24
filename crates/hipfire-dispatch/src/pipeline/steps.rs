@@ -114,6 +114,9 @@ pub enum Step<'a> {
     GroupedDepthwise(crate::pipeline::layer_ops::GroupedDepthwiseOp<'a>),
     /// Double-gated causal short convolution with its rolling state.
     GatedShortConv(crate::pipeline::layer_ops::GatedShortConvOp<'a>),
+    /// Multi-row, lane-addressed double-gated causal short convolution over slab histories.
+    #[cfg(feature = "deltanet")]
+    GatedShortConvLanes(crate::pipeline::layer_ops::GatedShortConvLanesOp<'a>),
     /// Lane-isolated Q8 KV write and attention of independent decode lanes.
     LaneAttention(crate::pipeline::layer_ops::LaneAttentionOp<'a>),
     /// Launch-free clear of a preallocated scratch prefix.
@@ -295,7 +298,7 @@ fn op_kind(step: &Step) -> Option<PipelineOp> {
         #[cfg(feature = "deltanet")]
         Step::DeltaNetMixer(_) | Step::GatedAttention(_) => None,
         #[cfg(feature = "deltanet")]
-        Step::Rda(_) | Step::Encoder(_) => None,
+        Step::Rda(_) | Step::Encoder(_) | Step::GatedShortConvLanes(_) => None,
     }
 }
 
@@ -847,6 +850,8 @@ pub fn validate_steps<'a>(gpu: &Gpu, steps: &[Step<'a>]) -> Result<(), DispatchE
             Step::HyperWrite(op) => op.validate_for_gpu(gpu)?,
             Step::GroupedDepthwise(op) => op.validate_for_gpu(gpu)?,
             Step::GatedShortConv(op) => op.validate_for_gpu(gpu)?,
+            #[cfg(feature = "deltanet")]
+            Step::GatedShortConvLanes(op) => op.validate_for_gpu(gpu)?,
             Step::LaneAttention(op) => op.validate_for_gpu(gpu)?,
             Step::Clear(op) => op.validate_for_gpu(gpu)?,
             Step::RowGather(op) => op.validate_for_gpu(gpu)?,
@@ -2048,6 +2053,10 @@ pub(crate) fn launch_op_rows(
             crate::pipeline::layer_ops::execute_grouped_depthwise(gpu, op)
         }
         Step::GatedShortConv(op) => crate::pipeline::layer_ops::execute_gated_short_conv(gpu, op),
+        #[cfg(feature = "deltanet")]
+        Step::GatedShortConvLanes(op) => {
+            crate::pipeline::layer_ops::execute_gated_short_conv_lanes(gpu, op)
+        }
         Step::LaneAttention(op) => crate::pipeline::layer_ops::execute_lane_attention(gpu, op),
         Step::Clear(op) => crate::pipeline::layer_ops::execute_clear(gpu, op),
         Step::RowGather(op) => crate::pipeline::layer_ops::execute_row_gather(gpu, op),

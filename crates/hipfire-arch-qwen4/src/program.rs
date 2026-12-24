@@ -1333,6 +1333,7 @@ fn build_moe_prefill<'a>(
         router_logits: router_matrix,
         router_scores: router_matrix,
         norm_topk_prob: moe.norm_topk_prob,
+        selection_bias: None,
         route: PrefillRouteMode::Replicated,
         shared: Some(shared),
         q8_router_policy: MoeQ8RouterPolicy::DispatcherEntry,

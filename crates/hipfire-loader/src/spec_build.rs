@@ -321,9 +321,9 @@ pub fn build_speculator(
         // can actually sample; elsewhere it routes to AR.
         let samples = matches!(arch_id, 5 | 6);
         let mut drafter = NgramDrafter::new(min_count, block_size);
-        // Gemma 4 and MiniMax n-gram run on engine lanes: no bigrams from
-        // other requests (Björn, HIPF-1465 D9; MiniMax HIPF-1282).
-        if matches!(arch_id, 10 | 13) {
+        // Gemma 4, MiniMax and LFM2 n-gram run on engine lanes: no bigrams from
+        // other requests (Björn, HIPF-1465 D9; MiniMax HIPF-1282; LFM2 HIPF-1281).
+        if matches!(arch_id, 10 | 11 | 13) {
             drafter = drafter.request_local();
         }
         return Some(Box::new(ChainSpeculator::new(
@@ -342,6 +342,45 @@ pub fn build_speculator(
         );
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hipfire_runtime::loader_api::SpecLoadCfg;
+    use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+
+    #[test]
+    fn build_speculator_lfm2_minimax_gemma4_are_request_local() {
+        let cfg = SpecLoadCfg {
+            ngram_draft: Some(true),
+            ngram_k: Some(12),
+            ngram_min_count: Some(2),
+            ..SpecLoadCfg::default()
+        };
+        for arch_id in [10u32, 11, 13] {
+            let mut spec = build_speculator(arch_id, None, None, 4096, cfg.clone())
+                .expect("ngram speculator built");
+            let chain = spec
+                .drafter_any_mut()
+                .and_then(|any| any.downcast_mut::<ChainSpeculator<NgramDrafter>>())
+                .expect("ChainSpeculator<NgramDrafter>");
+            assert!(
+                chain.drafter().is_request_local(),
+                "arch {arch_id} must isolate n-gram state per request"
+            );
+        }
+        // Plain LLaMA (arch 0) keeps cross-request n-gram tables.
+        let mut llama = build_speculator(0, None, None, 4096, cfg).expect("llama ngram built");
+        let chain = llama
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<ChainSpeculator<NgramDrafter>>())
+            .expect("ChainSpeculator<NgramDrafter>");
+        assert!(
+            !chain.drafter().is_request_local(),
+            "arch 0 must not force request_local"
+        );
+    }
 }
 
 /// What drafts the learned windows of the Inkling explicit route

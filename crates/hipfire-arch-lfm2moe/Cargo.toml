@@ -27,7 +27,7 @@ lab = []
 # live behind `deltanet`. The conv/attention/MoE kernels the forward uses are
 # ungated; the new LFM2 short-conv kernel is ungated too.
 default = ["deltanet"]
-deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet"]
+deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet", "hipfire-dispatch/deltanet"]
 
 # ---------------------------------------------------------------------------
 # Archived research probes.

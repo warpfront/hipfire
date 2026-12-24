@@ -2266,6 +2266,20 @@ def conc_self_test():
     k1 = arms(1)
     k1["engine-noslots"]["reqs"]["stateless/1/1/0/0"] = counted(2)
     assert "engine-noslots: done.tokens 1" in judge_conc(k1, grid, True, [98])["fails"]
+    # Intended diff 8 (legacy_spec_eos): legacy ref commits terminal EOS and counts it,
+    # while engine omits it from ids and done.tokens with equal events.
+    leg_eos = req("ab", loop="legacy")
+    leg_eos["done"].update(tokens=2, finish_reason="stop")
+    eng_no_eos = req("ab", loop="engine")
+    eng_no_eos["ids"] = leg_eos["ids"][:-1]
+    eng_no_eos["done"].update(tokens=1, finish_reason="stop")
+    eos_arms = {"legacy-noslots": conc_arm("legacy", "noslots", k4=leg_eos),
+                "engine-noslots": conc_arm("engine", "noslots", k4=eng_no_eos)}
+    eos_arms["legacy-noslots"]["reqs"]["stateless/1/1/0/0"] = leg_eos
+    eos_arms["engine-noslots"]["reqs"]["stateless/1/1/0/0"] = eng_no_eos
+    assert judge_conc(eos_arms, grid, True, [98], legacy_spec_eos=True)["ok"]
+    assert "engine-noslots: tokens != ref 2" in judge_conc(eos_arms, grid, True, [98], legacy_spec_eos=False)["fails"]
+    assert "engine-noslots: tokens != ref 2" in judge_conc(eos_arms, grid, True, [99], legacy_spec_eos=True)["fails"]
     # k=1 bound is 2 % (HIPF-619 S1)
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.93), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.95), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
@@ -3858,7 +3872,7 @@ def measurement_cells(arm, c, count, expect_engine):
     return admitted
 
 
-def judge_conc(arms, c, expect_engine, eos_ids=()):
+def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
     """Every measured request needs one `done` with a normal finish. Require an engine
     arm when the route expects one. Legacy arms must stamp `legacy` on each `done`.
     Legacy fn-lanes are not row-exact by default (HIPF-469). Pure: --self-test drives it with fakes.
@@ -4081,7 +4095,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                    == cached(y) + (y["done"].get("prefill_tokens") or 0)
                    and x["ids"] == [[t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)]
                                     for t, p in y["ids"]])
-        tok_eq = lambda x, y: (shifted if gemma4_legacy_ref and y["done"].get("spec") else same)(x, y)
+        # Intended diff 8: a legacy spec window commits its terminal EOS (and
+        # counts it in `done.tokens`), while the engine omits it from ids and
+        # count. Allow `legacy_spec_eos` only against a legacy ref arm.
+        spec_eos_drop = (lambda x, y: legacy_spec_eos and (ref or {}).get("loop") == "legacy"
+                         and x is not None and y is not None
+                         and x["events"] == y["events"]
+                         and terminal_eos(y, eos_ids) and y["ids"][:-1] == x["ids"]
+                         and (y["done"].get("tokens"), x["done"].get("tokens")) == (len(y["ids"]), len(y["ids"]) - 1))
+        tok_eq = lambda x, y: (
+            (shifted if gemma4_legacy_ref and y["done"].get("spec") else same)(x, y)
+            or spec_eos_drop(x, y)
+        )
         # A k=1 engine-noslots reference is exact; a changed prefix cannot make it partial.
         unmatched_c1 = ({k for k in reqs if k in rr and k.split("/")[1] == "1" and refs[k] is None}
                         if ref_tag == "engine-noslots" else set())
@@ -4323,7 +4348,8 @@ def lane_tau_baseline(out, source, receipts):
         if x["verdict"] not in ("pass", "pass-partial"):
             raise SystemExit(f"{p}: lane tau baseline needs a passing receipt")
         route = x["route"]
-        current = judge_conc(arms, c, route.get("expect_engine", False), route.get("eos_ids", ()))
+        current = judge_conc(arms, c, route.get("expect_engine", False), route.get("eos_ids", ()),
+                             route.get("legacy_spec_eos", False))
         if not current["ok"]:
             raise SystemExit(f"{p}: lane tau baseline rejects current verdict: {'; '.join(current['fails'])}")
         try:
@@ -4574,7 +4600,8 @@ def main():
                            f"decode {m['decode_tok_s_delta_pct']}%")
     if conc_on:
         arms = run_conc(args, route, out)
-        conc = judge_conc(arms, route["conc"], route.get("expect_engine", False), route.get("eos_ids", ()))
+        conc = judge_conc(arms, route["conc"], route.get("expect_engine", False), route.get("eos_ids", ()),
+                          route.get("legacy_spec_eos", False))
         unex += conc["unexercised"]
         summary.append("conc=" + ("pass" if conc["ok"] else "FAIL: " + "; ".join(conc["fails"])))
     if ab_on:

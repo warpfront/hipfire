@@ -1556,39 +1556,59 @@ impl<'a> SealedMoeOp<'a> {
                         .map_err(|e| DispatchError::Hip(e.to_string()))
                     }
                     _ => {
-                        static GEMM_ROUTER: OnceLock<crate::families::gemm::GemmFamily> =
-                            OnceLock::new();
-                        let key = match prelude.router.dtype {
-                            rdna_compute::DType::Q8_0 => {
-                                crate::types::KernelKey::GemmQ8_0BatchedChunked
-                            }
-                            rdna_compute::DType::MQ4G256 => crate::types::KernelKey::GemmHfq4G256,
-                            rdna_compute::DType::MQ4G256V2 => {
-                                crate::types::KernelKey::GemmMq4G256V2
-                            }
-                            rdna_compute::DType::F32 => crate::types::KernelKey::GemmF32Batched,
-                            _ => {
-                                return Err(DispatchError::UnsupportedVariant {
-                                    family: "moe",
-                                    variant: "prefill-router-dtype",
-                                    arch: "",
-                                    quant: "",
-                                });
-                            }
-                        };
-                        GEMM_ROUTER
-                            .get_or_init(crate::families::gemm::GemmFamily::new)
-                            .run_key(
-                                key,
-                                self.state.dispatch_ctx(),
-                                gpu,
-                                &crate::families::gemm::GemmParams {
-                                    w: &prelude.router,
+                        if params.recipe == MoeRecipe::SigmoidRoutedNoShared
+                            && prelude.selection_bias.is_some()
+                            && prelude.router.dtype == rdna_compute::DType::Q8_0
+                        {
+                            static GEMV_ROUTER: OnceLock<crate::families::gemv::GemvFamily> =
+                                OnceLock::new();
+                            GEMV_ROUTER
+                                .get_or_init(crate::families::gemv::GemvFamily::new)
+                                .run_rows_exact(
+                                    self.state.dispatch_ctx(),
+                                    gpu,
+                                    &prelude.router,
                                     x,
-                                    y: prelude.router_logits,
-                                    batch_size: params.batch_size,
-                                },
-                            )
+                                    prelude.router_logits,
+                                    params.batch_size,
+                                )
+                        } else {
+                            static GEMM_ROUTER: OnceLock<crate::families::gemm::GemmFamily> =
+                                OnceLock::new();
+                            let key = match prelude.router.dtype {
+                                rdna_compute::DType::Q8_0 => {
+                                    crate::types::KernelKey::GemmQ8_0BatchedChunked
+                                }
+                                rdna_compute::DType::MQ4G256 => {
+                                    crate::types::KernelKey::GemmHfq4G256
+                                }
+                                rdna_compute::DType::MQ4G256V2 => {
+                                    crate::types::KernelKey::GemmMq4G256V2
+                                }
+                                rdna_compute::DType::F32 => crate::types::KernelKey::GemmF32Batched,
+                                _ => {
+                                    return Err(DispatchError::UnsupportedVariant {
+                                        family: "moe",
+                                        variant: "prefill-router-dtype",
+                                        arch: "",
+                                        quant: "",
+                                    });
+                                }
+                            };
+                            GEMM_ROUTER
+                                .get_or_init(crate::families::gemm::GemmFamily::new)
+                                .run_key(
+                                    key,
+                                    self.state.dispatch_ctx(),
+                                    gpu,
+                                    &crate::families::gemm::GemmParams {
+                                        w: &prelude.router,
+                                        x,
+                                        y: prelude.router_logits,
+                                        batch_size: params.batch_size,
+                                    },
+                                )
+                        }
                     }
                 };
                 result?;
@@ -5048,7 +5068,7 @@ pub(super) fn select_prefill(
     }
     let (host_gate_up, host_down) =
         crate::families::moe::routed_host_mapped_projections(params.routed_experts);
-    let resolution = MoePrefillResolution::resolve_with_batch_ctx(
+    let mut resolution = MoePrefillResolution::resolve_with_batch_ctx(
         &params.dtypes,
         &ctx.arch,
         &ctx.flags,
@@ -5056,6 +5076,30 @@ pub(super) fn select_prefill(
         ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify,
         host_gate_up || host_down,
     );
+    // Few-row biased sigmoid MoE epochs (<= 16 AR decode rows, or <= 64
+    // speculative verify rows on uniform MQ4 experts): keep Path 1 indexed
+    // batched GEMV instead of Path 2 16-row grouped WMMA/MMQ. Larger standard
+    // prefill chunks (> 16 rows) keep fast Path 2 grouped WMMA while the Q8_0
+    // router above stays on FP32 `run_rows_exact`.
+    let keep_path1 = params.batch_size <= 16
+        || (ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify
+            && params.batch_size <= 64);
+    if params.recipe == MoeRecipe::SigmoidRoutedNoShared
+        && params.prelude.selection_bias.is_some()
+        && keep_path1
+        && route.is_none()
+        && !params.dtypes.routed_has_mixed_experts
+        && matches!(
+            params.dtypes.routed_gate_up,
+            rdna_compute::DType::MQ4G256 | rdna_compute::DType::MQ4G256V2
+        )
+        && matches!(
+            params.dtypes.routed_down,
+            rdna_compute::DType::MQ4G256 | rdna_compute::DType::MQ4G256V2
+        )
+    {
+        resolution.use_path2 = false;
+    }
     resolution.check_generic_route(route)?;
     if route.is_some_and(MoeRouteCapability::is_slab) {
         // The slab route is a replicated, single-device lowering (resident or staged experts)

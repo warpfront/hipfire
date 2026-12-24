@@ -3523,6 +3523,27 @@ pub fn generate_dflash(
                 return true;
             }
         }
+    } else if crate::ar::active_generation_route() == Some(crate::ar::GenerationRoute::LfmSpec) {
+        // LFM2.5 spec shares the canonical LFM2 render so echoed assistant
+        // turns splice cached verbatim token ids even with session_reuse on.
+        match crate::engine::lfm2::render_lfm2_prompt(
+            m,
+            prompt,
+            system_prompt,
+            tools,
+            messages_history,
+            max_think_tokens,
+        ) {
+            Ok((tokens, opens_think)) => {
+                started_in_think = opens_think;
+                tokens
+            }
+            Err(message) => {
+                emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+                let _ = stdout.flush();
+                return true;
+            }
+        }
     } else if try_jinja {
         let tokenizer = m.tokenizer.as_ref().unwrap();
         let template = m.chat_template.as_ref().unwrap();
@@ -3614,13 +3635,13 @@ pub fn generate_dflash(
     };
     let tokenizer = m.tokenizer.as_ref().unwrap();
 
-    // `im_end_token` is still needed downstream for the EOS check.
-    let im_end = tokenizer.encode("<|im_end|>");
-    let im_end_token = if im_end.len() == 1 {
-        Some(im_end[0])
-    } else {
-        None
-    };
+    // `im_end_token` is still needed downstream for the EOS check and turn-cache
+    // trailer trim; `special_token_id` handles tokenizers with `add_bos_token`
+    // where `encode("<|im_end|>")` returns `[bos, im_end]`.
+    let im_end_token = tokenizer.special_token_id("<|im_end|>").or_else(|| {
+        let im_end = tokenizer.encode("<|im_end|>");
+        (im_end.len() == 1).then(|| im_end[0])
+    });
 
     // DFlash ctx-capacity downgrade. The draft's context-indexed structures
     // (target_hidden, per-layer K/V caches, hidden ring) are sized at load to
@@ -3864,7 +3885,9 @@ pub fn generate_dflash(
     } else if m.llama().is_some() {
         Some(crate::ar::GenerationRoute::LlamaSpec)
     } else if let Some(
-        route @ (crate::ar::GenerationRoute::Qwen2Spec | crate::ar::GenerationRoute::MiniMaxSpec),
+        route @ (crate::ar::GenerationRoute::Qwen2Spec
+        | crate::ar::GenerationRoute::MiniMaxSpec
+        | crate::ar::GenerationRoute::LfmSpec),
     ) = crate::ar::active_generation_route()
     {
         Some(route)
@@ -3895,6 +3918,7 @@ pub fn generate_dflash(
                 | crate::ar::GenerationRoute::Qwen2Spec
                 | crate::ar::GenerationRoute::MiniMaxSpec
                 | crate::ar::GenerationRoute::QwenDflash
+                | crate::ar::GenerationRoute::LfmSpec
         );
         let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
         if !keep_all_eos {
@@ -3922,6 +3946,7 @@ pub fn generate_dflash(
             min_tokens,
             max_think_tokens,
             eos: &eos,
+            skip_eos_commit: route == crate::ar::GenerationRoute::LfmSpec,
         };
         let request = crate::engine::run::Request {
             sampler,
@@ -12067,6 +12092,7 @@ pub fn generate_qwen4_ar(
             min_tokens,
             max_think_tokens,
             eos: &[eos_token],
+            skip_eos_commit: false,
         };
         let request = crate::engine::run::Request {
             sampler: hipfire_runtime::sampler::SamplerConfig {

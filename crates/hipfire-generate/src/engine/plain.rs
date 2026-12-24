@@ -1059,6 +1059,7 @@ pub fn try_run_llama_engine(
             min_tokens,
             max_think_tokens,
             eos: &eos,
+            skip_eos_commit: false,
         },
     };
     let request = super::run::Request {

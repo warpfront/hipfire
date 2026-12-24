@@ -25,12 +25,99 @@ impl ArchModel for Lfm2MoeBundle {
         "lfm2moe"
     }
 
+    fn eos_ids(&self) -> Vec<u32> {
+        self.stop_tokens.clone()
+    }
+
     fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
         Some(&mut self.state.kv)
     }
 
     fn reset_session_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
-        self.state.reset(gpu)
+        self.state.reset(gpu)?;
+        self.state.kv.compact_offset = 0;
+        if let Some(session) = self.engine.session.as_mut() {
+            session.forget_live();
+        }
+        self.engine.spec_prompt.clear();
+        self.engine.resident_turn_start = 0;
+        Ok(())
+    }
+
+    fn session_cache_attached(&self) -> bool {
+        self.session().is_some()
+    }
+
+    fn session_plan_capped(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        cap: usize,
+    ) -> usize {
+        self.session()
+            .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+    }
+
+    fn session_plan_is_live(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        reused: usize,
+    ) -> bool {
+        self.session()
+            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+    }
+
+    fn spec_session_reuse(&self) -> bool {
+        self.session().is_some()
+    }
+
+    fn session_commit(&mut self) {
+        if let Some(session) = self.engine.session.as_mut() {
+            session.commit();
+        }
+    }
+
+    fn session_commit_live(&mut self, consumed: &[u32]) {
+        if let Some(mut session) = self.engine.session.take() {
+            session.commit_live(self, consumed);
+            self.engine.session = Some(session);
+        }
+        self.engine.spec_prompt.clear();
+        if consumed.is_empty() {
+            self.engine.resident_turn_start = 0;
+        }
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Lfm2MoeBundle::engine_lanes_sampled(self)
+    }
+
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        Lfm2MoeBundle::engine_lanes_exact(self, row_budget)
+    }
+
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(Lfm2MoeBundle::stage_engine_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
+
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        Some(self)
+    }
+
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        Some(self)
     }
 
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
@@ -39,9 +126,13 @@ impl ArchModel for Lfm2MoeBundle {
             weights,
             state,
             eos_tok: _,
+            stop_tokens: _,
             vision_config: _,
             vision_weights,
+            engine,
         } = *self;
+        // Free engine lanes and session cache before resident state/weights.
+        engine.free_gpu(gpu);
         // Vision FIRST so its buffers are returned before the big text-tower
         // pool drain reuses VRAM (pointer-keyed leak class; see docs/testing.md §2B).
         if let Some(vw) = vision_weights {

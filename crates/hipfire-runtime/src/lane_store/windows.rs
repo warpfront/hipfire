@@ -57,6 +57,16 @@ pub trait LaneDrafter: Send {
     fn eagle(&self) -> Option<&EagleDrafter> {
         None
     }
+    /// Whether this lane drafter can seed directly from a cold prompt in joint
+    /// lane prefill without touching the resident drafter.
+    fn supports_joint_prefill(&self) -> bool {
+        false
+    }
+    /// Seed this lane drafter directly from `prompt` and its initial `seed`
+    /// token after a joint cold prefill.
+    fn seed_prompt(&mut self, _prompt: &[u32], _seed: u32) -> Result<()> {
+        Err("drafter does not support joint prefill".into())
+    }
 }
 
 /// HIPF-700: two four-row windows cost 71.7 ms together vs 92.5 ms apart.
@@ -70,14 +80,49 @@ enum Output {
     Picks(ArHead),
 }
 
+#[derive(Clone)]
+pub(super) struct LastWindow {
+    start_pos: usize,
+    block: Vec<u32>,
+    committed: Vec<u32>,
+    row0: usize,
+    shared: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrimAction {
+    Shared {
+        lane: usize,
+        row0: usize,
+        block_len: usize,
+        kept: usize,
+    },
+    Singleton {
+        lane: usize,
+        start_pos: usize,
+        kept_block: Vec<u32>,
+    },
+}
+
 pub(super) struct WindowPool {
     pub(super) drafters: Vec<Box<dyn LaneDrafter>>,
+    last_windows: Vec<Option<LastWindow>>,
     output: Option<Output>,
 }
 
 impl WindowPool {
+    pub(super) fn clear_last(&mut self, slot: usize) {
+        if let Some(entry) = self.last_windows.get_mut(slot) {
+            *entry = None;
+        }
+    }
+
+    pub(super) fn supports_joint_prefill(&self) -> bool {
+        !self.drafters.is_empty() && self.drafters.iter().all(|d| d.supports_joint_prefill())
+    }
+
     pub(super) fn new(
-        family: &impl LaneStateFamily,
+        _family: &impl LaneStateFamily,
         gpu: &mut Gpu,
         spec: &mut dyn Speculator,
         n: usize,
@@ -86,6 +131,7 @@ impl WindowPool {
     ) -> Result<Self> {
         let mut pool = Self {
             drafters: Vec::with_capacity(n),
+            last_windows: vec![None; n],
             output: None,
         };
         for _ in 0..n {
@@ -205,20 +251,22 @@ impl LaneStore {
                 drafted.next().ok_or("missing lane draft")?
             } else {
                 let drafter = &mut pool.drafters[index];
-                let target = family.swap_window_lane(index, state.position);
-                if shared
-                    && target_eos.is_none()
-                    && matches!(drafter.capture(), WindowCapture::Hidden { .. })
-                {
-                    target_eos = Some(target.eos_token());
-                }
                 if !shared {
+                    family.prepare_window_lane(gpu, index)?;
+                    let target = family.swap_window_lane(index, state.position);
                     let result = drafter.singleton(gpu, target, state.position, state.seed, *size);
                     family.swap_window_lane(index, resident);
+                    let finish = family.finish_window_lane(gpu, index);
                     let window = result?;
-                    self.commit(index, &window.committed)?;
+                    finish?;
+                    self.commit_singleton_window(pool, index, &window)?;
                     windows.push(window);
                     continue;
+                }
+                let target = family.swap_window_lane(index, state.position);
+                if target_eos.is_none() && matches!(drafter.capture(), WindowCapture::Hidden { .. })
+                {
+                    target_eos = Some(target.eos_token());
                 }
                 let result = drafter.draft(gpu, target, state.position, state.seed, *size);
                 family.swap_window_lane(index, resident);
@@ -281,16 +329,79 @@ impl LaneStore {
         if picks.len() != n {
             return Err("lane verify needs one pick per row".into());
         }
+        let (kept, shared_windows) = self.commit_shared_windows(
+            &mut pool.drafters,
+            &mut pool.last_windows,
+            &blocks,
+            &tokens,
+            &picks,
+            target_eos,
+            |drafter, committed, start, len| {
+                let hidden = match output {
+                    Output::Hidden { rows, dim } => {
+                        Some(rows.try_sub_offset(start * dim, len * dim)?)
+                    }
+                    Output::Picks(_) => None,
+                };
+                drafter.commit(gpu, committed, len, hidden.as_ref())
+            },
+        )?;
+        windows.extend(shared_windows);
+        family.commit_verify_lanes(gpu, &kept)?;
+        Ok(windows)
+    }
+
+    fn commit_singleton_window(
+        &mut self,
+        pool: &mut WindowPool,
+        index: usize,
+        window: &LaneWindow,
+    ) -> Result<()> {
+        let state = self.lanes[index];
+        let mut ran_block = Vec::with_capacity(window.committed.len());
+        ran_block.push(state.seed);
+        if window.committed.len() > 1 {
+            ran_block.extend_from_slice(&window.committed[..window.committed.len() - 1]);
+        }
+        pool.last_windows[index] = Some(LastWindow {
+            start_pos: state.position,
+            block: ran_block,
+            committed: window.committed.clone(),
+            row0: 0,
+            shared: false,
+        });
+        self.commit(index, &window.committed)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn commit_shared_windows(
+        &mut self,
+        drafters: &mut [Box<dyn LaneDrafter>],
+        last_windows: &mut [Option<LastWindow>],
+        blocks: &[(usize, usize)],
+        tokens: &[u32],
+        picks: &[u32],
+        target_eos: Option<u32>,
+        mut on_commit: impl FnMut(&mut dyn LaneDrafter, &[u32], usize, usize) -> Result<()>,
+    ) -> Result<(Vec<(usize, usize, usize, usize)>, Vec<LaneWindow>)> {
         let mut start = 0;
-        for (lane, len) in blocks {
+        let mut kept = Vec::with_capacity(blocks.len());
+        let mut windows = Vec::with_capacity(blocks.len());
+        for &(lane, len) in blocks {
             let end = start + len;
-            let hidden = match output {
-                Output::Hidden { rows, dim } => Some(rows.try_sub_offset(start * dim, len * dim)?),
-                Output::Picks(_) => None,
-            };
+            let start_pos = self.lanes[lane].position;
             let accept =
                 self.accept_block(lane, &tokens[start..end], &picks[start..end], target_eos)?;
-            pool.drafters[lane].commit(gpu, &accept.committed, len, hidden.as_ref())?;
+            let keep = accept.committed.len();
+            last_windows[lane] = Some(LastWindow {
+                start_pos,
+                block: tokens[start..end].to_vec(),
+                committed: accept.committed.clone(),
+                row0: start,
+                shared: true,
+            });
+            on_commit(&mut *drafters[lane], &accept.committed, start, len)?;
+            kept.push((lane, start, len, keep));
             windows.push(LaneWindow {
                 committed: accept.committed,
                 accepted: accept.accepted,
@@ -298,7 +409,65 @@ impl LaneStore {
             });
             start = end;
         }
-        Ok(windows)
+        Ok((kept, windows))
+    }
+
+    pub(super) fn trim_window(
+        &mut self,
+        family: &mut impl LaneStateFamily,
+        gpus: &mut Gpus,
+        tag: u64,
+        kept: usize,
+    ) -> Result<()> {
+        let Some(action) = self.plan_trim_window(tag, kept)? else {
+            return Ok(());
+        };
+        let gpu = one_owner(gpus)?;
+        match action {
+            TrimAction::Shared {
+                lane,
+                row0,
+                block_len,
+                kept,
+            } => family.commit_verify_lanes(gpu, &[(lane, row0, block_len, kept)]),
+            TrimAction::Singleton {
+                lane,
+                start_pos,
+                kept_block,
+            } => family.trim_singleton_window_lane(gpu, lane, start_pos, &kept_block),
+        }
+    }
+
+    fn plan_trim_window(&mut self, tag: u64, kept: usize) -> Result<Option<TrimAction>> {
+        let lane = self.lane_of(tag)?;
+        let Some(pool) = self.windows.as_mut() else {
+            return Ok(None);
+        };
+        let Some(last) = pool.last_windows[lane].take() else {
+            return Ok(None);
+        };
+        if kept == 0 || kept >= last.committed.len() {
+            return Err(format!(
+                "lane {tag} trim_window kept={kept} outside 1..{}",
+                last.committed.len()
+            ));
+        }
+        self.lanes[lane].position = last.start_pos + kept;
+        self.lanes[lane].seed = last.committed[kept - 1];
+        if last.shared {
+            Ok(Some(TrimAction::Shared {
+                lane,
+                row0: last.row0,
+                block_len: last.block.len(),
+                kept,
+            }))
+        } else {
+            Ok(Some(TrimAction::Singleton {
+                lane,
+                start_pos: last.start_pos,
+                kept_block: last.block[..kept].to_vec(),
+            }))
+        }
     }
 
     /// One draft round of every lane's block, when all lanes run EAGLE forks
@@ -390,5 +559,288 @@ mod tests {
         assert_eq!((stopped.committed, stopped.accepted), (vec![9], 1));
         assert_eq!((store.position(1), store.lanes[1].seed), (33, 7));
         assert_eq!((store.position(0), store.lanes[0].seed), (16, 9));
+    }
+
+    #[test]
+    fn trim_window_rewinds_position_seed_and_returns_exact_rollback_action() {
+        let mut store = LaneStore {
+            lanes: vec![
+                Lane {
+                    tag: Some(11),
+                    position: 14,
+                    seed: 103,
+                    mark: 0,
+                },
+                Lane {
+                    tag: Some(22),
+                    position: 23,
+                    seed: 202,
+                    mark: 0,
+                },
+            ],
+            alloc: LaneAlloc {
+                policy: LaneBackingPolicy::ArenaCopy,
+                shared: true,
+            },
+            slots: LaneSlots {
+                arenas: Vec::new(),
+                lane_capacity: 64,
+            },
+            sampled: false,
+            exact: LaneRowExact::Off,
+            vocab: Some(16),
+            head: None,
+            windows: Some(WindowPool {
+                drafters: Vec::new(),
+                last_windows: vec![
+                    Some(LastWindow {
+                        start_pos: 10,
+                        block: vec![99, 100, 101, 102],
+                        committed: vec![100, 101, 102, 103],
+                        row0: 4,
+                        shared: true,
+                    }),
+                    Some(LastWindow {
+                        start_pos: 20,
+                        block: vec![199, 200, 201],
+                        committed: vec![200, 201, 202],
+                        row0: 0,
+                        shared: false,
+                    }),
+                ],
+                output: None,
+            }),
+        };
+
+        // Out-of-range kept=0 or kept>=committed.len() must fail closed.
+        let mut bad = store.lanes.clone();
+        assert!(store.plan_trim_window(11, 0).is_err());
+        assert_eq!(store.lanes[0].position, bad[0].position);
+        // Re-seed last_windows[0] because take() consumed it on the error check.
+        store.windows.as_mut().unwrap().last_windows[0] = Some(LastWindow {
+            start_pos: 10,
+            block: vec![99, 100, 101, 102],
+            committed: vec![100, 101, 102, 103],
+            row0: 4,
+            shared: true,
+        });
+        assert!(store.plan_trim_window(11, 4).is_err());
+        store.windows.as_mut().unwrap().last_windows[0] = Some(LastWindow {
+            start_pos: 10,
+            block: vec![99, 100, 101, 102],
+            committed: vec![100, 101, 102, 103],
+            row0: 4,
+            shared: true,
+        });
+        bad[0].position = 12;
+
+        // Shared lane stopped on token 2 of 4: keep 2 rows from row0=4.
+        let action = store
+            .plan_trim_window(11, 2)
+            .expect("shared trim succeeds")
+            .expect("shared trim produces rollback action");
+        assert_eq!(
+            action,
+            TrimAction::Shared {
+                lane: 0,
+                row0: 4,
+                block_len: 4,
+                kept: 2,
+            }
+        );
+        assert_eq!(store.lanes[0].position, bad[0].position);
+        assert_eq!(store.lanes[0].seed, 101);
+        assert_eq!(store.plan_trim_window(11, 1).unwrap(), None);
+
+        // Singleton lane stopped on token 1 of 3: keep block[..1] from start_pos=20.
+        let single = store
+            .plan_trim_window(22, 1)
+            .expect("singleton trim succeeds")
+            .expect("singleton trim produces replay action");
+        assert_eq!(
+            single,
+            TrimAction::Singleton {
+                lane: 1,
+                start_pos: 20,
+                kept_block: vec![199],
+            }
+        );
+        assert_eq!(store.lanes[1].position, 21);
+        assert_eq!(store.lanes[1].seed, 200);
+    }
+
+    #[test]
+    fn window_epoch_recording_feeds_exact_singleton_and_shared_trims() {
+        struct StubDrafter;
+        impl LaneDrafter for StubDrafter {
+            fn park(&mut self, _: &mut Gpu, _: &mut dyn Speculator, _: &[u32]) -> Result<()> {
+                unreachable!()
+            }
+            fn unpark(&mut self, _: &mut Gpu, _: &mut dyn Speculator) -> Result<()> {
+                unreachable!()
+            }
+            fn capture(&self) -> WindowCapture {
+                WindowCapture::Picks
+            }
+            fn max_drafts(&self) -> usize {
+                4
+            }
+            fn draft(
+                &mut self,
+                _: &mut Gpu,
+                _: &mut dyn SpecTarget,
+                _: usize,
+                _: u32,
+                _: usize,
+            ) -> Result<Vec<u32>> {
+                unreachable!()
+            }
+            fn singleton(
+                &mut self,
+                _: &mut Gpu,
+                _: &mut dyn SpecTarget,
+                _: usize,
+                _: u32,
+                _: usize,
+            ) -> Result<LaneWindow> {
+                unreachable!()
+            }
+            fn commit(
+                &mut self,
+                _: &mut Gpu,
+                _: &[u32],
+                _: usize,
+                _: Option<&GpuTensor>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Singleton recording: ran_block must start with pre-window seed and pre-window start_pos.
+        let mut store = LaneStore {
+            lanes: vec![
+                Lane {
+                    tag: Some(101),
+                    position: 10,
+                    seed: 50,
+                    mark: 0,
+                },
+                Lane {
+                    tag: Some(202),
+                    position: 25,
+                    seed: 80,
+                    mark: 0,
+                },
+            ],
+            alloc: LaneAlloc {
+                policy: LaneBackingPolicy::ArenaCopy,
+                shared: true,
+            },
+            slots: LaneSlots {
+                arenas: Vec::new(),
+                lane_capacity: 64,
+            },
+            sampled: false,
+            exact: LaneRowExact::Off,
+            vocab: Some(16),
+            head: None,
+            windows: None,
+        };
+        let mut pool = WindowPool {
+            drafters: vec![Box::new(StubDrafter), Box::new(StubDrafter)],
+            last_windows: vec![None, None],
+            output: None,
+        };
+        let single_win = LaneWindow {
+            committed: vec![51, 52, 53],
+            accepted: 2,
+            ar: false,
+        };
+        store
+            .commit_singleton_window(&mut pool, 0, &single_win)
+            .expect("singleton window commit succeeds");
+        assert_eq!(store.lanes[0].position, 13);
+        assert_eq!(store.lanes[0].seed, 53);
+        store.windows = Some(pool);
+        let single_trim = store
+            .plan_trim_window(101, 2)
+            .expect("singleton trim succeeds")
+            .expect("singleton trim returns replay action");
+        assert_eq!(
+            single_trim,
+            TrimAction::Singleton {
+                lane: 0,
+                start_pos: 10,
+                kept_block: vec![50, 51],
+            }
+        );
+        assert_eq!(store.lanes[0].position, 12);
+        assert_eq!(store.lanes[0].seed, 52);
+
+        // 2. Shared recording across two lanes: lane 0 at row0=0 (len=3), lane 1 at row0=3 (len=4).
+        let mut pool = store.windows.take().unwrap();
+        let blocks = [(0usize, 3usize), (1usize, 4usize)];
+        // Lane 0 block [52, 60, 61], picks [60, 61, 62] -> commits [60, 61, 62] (all 3).
+        // Lane 1 block [80, 81, 82, 83], picks [81, 82, 83, 84] -> commits [81, 82, 83, 84] (all 4).
+        let tokens = [52, 60, 61, 80, 81, 82, 83];
+        let picks = [60, 61, 62, 81, 82, 83, 84];
+        let mut callbacks = Vec::new();
+        let (kept, wins) = store
+            .commit_shared_windows(
+                &mut pool.drafters,
+                &mut pool.last_windows,
+                &blocks,
+                &tokens,
+                &picks,
+                None,
+                |_, c, s, l| {
+                    callbacks.push((s, l, c.to_vec()));
+                    Ok(())
+                },
+            )
+            .expect("shared window commit succeeds");
+        assert_eq!(kept, vec![(0, 0, 3, 3), (1, 3, 4, 4)]);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(
+            callbacks,
+            vec![(0, 3, vec![60, 61, 62]), (3, 4, vec![81, 82, 83, 84]),]
+        );
+        assert_eq!(store.lanes[0].position, 15);
+        assert_eq!(store.lanes[1].position, 29);
+
+        store.windows = Some(pool);
+        // Trim lane 1 (row0=3, pre-window start_pos=25) to kept=2 -> position=27, seed=82.
+        let trim1 = store
+            .plan_trim_window(202, 2)
+            .expect("shared lane 1 trim succeeds")
+            .expect("shared lane 1 trim returns commit action");
+        assert_eq!(
+            trim1,
+            TrimAction::Shared {
+                lane: 1,
+                row0: 3,
+                block_len: 4,
+                kept: 2,
+            }
+        );
+        assert_eq!(store.lanes[1].position, 27);
+        assert_eq!(store.lanes[1].seed, 82);
+
+        // Trim lane 0 (row0=0, pre-window start_pos=12) to kept=1 -> position=13, seed=60.
+        let trim0 = store
+            .plan_trim_window(101, 1)
+            .expect("shared lane 0 trim succeeds")
+            .expect("shared lane 0 trim returns commit action");
+        assert_eq!(
+            trim0,
+            TrimAction::Shared {
+                lane: 0,
+                row0: 0,
+                block_len: 3,
+                kept: 1,
+            }
+        );
+        assert_eq!(store.lanes[0].position, 13);
+        assert_eq!(store.lanes[0].seed, 60);
     }
 }

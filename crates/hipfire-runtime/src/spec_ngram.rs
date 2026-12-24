@@ -91,6 +91,10 @@ impl NgramDrafter {
         self.request_local = true;
         self
     }
+
+    pub fn is_request_local(&self) -> bool {
+        self.request_local
+    }
 }
 
 impl BlockDrafter for NgramDrafter {
@@ -230,6 +234,17 @@ impl LaneDrafter for NgramLane {
         self.max_drafts
     }
 
+    fn supports_joint_prefill(&self) -> bool {
+        true
+    }
+
+    fn seed_prompt(&mut self, prompt: &[u32], seed: u32) -> Result<(), String> {
+        self.drafter.prefill_seed(prompt);
+        self.history.clear();
+        self.history.push(seed);
+        Ok(())
+    }
+
     fn draft(
         &mut self,
         _gpu: &mut Gpu,
@@ -352,11 +367,19 @@ impl<D: BlockDrafter> ChainSpeculator<D> {
     pub(crate) fn drafter_mut(&mut self) -> &mut D {
         &mut self.drafter
     }
+
+    pub fn drafter(&self) -> &D {
+        &self.drafter
+    }
 }
 
 impl<D: BlockDrafter + 'static> Speculator for ChainSpeculator<D> {
     fn name(&self) -> &'static str {
         "ngram"
+    }
+
+    fn session_route(&self) -> Option<crate::session_cache::SessionRoute> {
+        Some(crate::session_cache::SessionRoute::Ar)
     }
 
     fn prefill(
@@ -719,5 +742,17 @@ mod tests {
         let mut lane = fork_lane(&mut singleton).expect("n-gram chain forks to a lane");
         lane.park_state(&mut singleton.drafter, &[21]);
         assert!(teach(&mut singleton.drafter).is_empty());
+    }
+
+    #[test]
+    fn ngram_lane_seed_prompt_matches_prompt_ngrams() {
+        let mut singleton = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 64, false);
+        let mut lane = fork_lane(&mut singleton).expect("n-gram chain forks to a lane");
+        assert!(lane.supports_joint_prefill());
+        let prompt = [10, 11, 12, 13, 14, 15, 10, 11];
+        lane.seed_prompt(&prompt, 12)
+            .expect("seed_prompt succeeds on NgramLane");
+        assert_eq!(lane.history, [12]);
+        assert_eq!(lane.drafter.propose(&lane.history, 12, 3), [13, 14, 15]);
     }
 }

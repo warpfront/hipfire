@@ -6165,94 +6165,20 @@ pub fn generate_lfm2moe(
         return;
     }
 
-    // ── Prompt build (same two-path branch as the minimax AR path) ──
-    // `primed_think` records whether the rendered prompt ended with the
-    // template's `<think>` generation-primer, so we only re-emit the opener
-    // (below) when the model truly begins inside the reasoning block. A jinja
-    // render failure that falls back to the Plain frame leaves it false.
-    let mut primed_think = false;
-    let prompt_ids: Vec<u32> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        // LFM2.5 (arch_id 11) REQUIRES its embedded Jinja chat_template — the
-        // hand-rolled Plain ChatML path omits LFM2's `<|startoftext|>` BOS and
-        // produces garbage. Force jinja on for arch 11 (falls back to Plain only if
-        // the .hfq carries no template, e.g. an older A1B convert).
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking: max_think_tokens != 1,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                frame.render_messages(messages_slice, tools, None)
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => {
-                    primed_think = hipfire_engine::emit::render_tail_opens_think(&rendered);
-                    tokenizer.encode(&rendered)
-                }
-                Err(e) => {
-                    eprintln!("[daemon] jinja render failed in lfm2moe path ({e}) — falling back to Plain");
-                    hipfire_runtime::prompt_frame::ChatFrame {
-                        tokenizer,
-                        system: system_prompt,
-                        user: prompt,
-                        assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                        raw: false,
-                    }
-                    .build()
-                }
-            }
-        } else {
-            hipfire_runtime::prompt_frame::ChatFrame {
-                tokenizer,
-                system: system_prompt,
-                user: prompt,
-                assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                raw: false,
-            }
-            .build()
+    // ── Prompt build (shared with engine route, including `asst_turn_cache` splice) ──
+    let (prompt_ids, primed_think) = match crate::engine::lfm2::render_lfm2_prompt(
+        m,
+        prompt,
+        system_prompt,
+        tools,
+        messages_history,
+        max_think_tokens,
+    ) {
+        Ok(rendered) => rendered,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            let _ = stdout.flush();
+            return;
         }
     };
 
@@ -6436,9 +6362,12 @@ pub fn generate_lfm2moe(
     // since the opener (for the unclosed fallback); `tool_body_tokens`: only
     // the inner tokens (what gets parsed); `tool_calls`: extracted so far.
     let mut in_tool_span = false;
+    let mut saw_tool_span = false;
     let mut tool_span_tokens: Vec<u32> = Vec::new();
     let mut tool_body_tokens: Vec<u32> = Vec::new();
     let mut tool_calls: Vec<hipfire_runtime::prompt_frame::ToolCall> = Vec::new();
+    let mut visible_acc = String::new();
+    let mut streamed_tokens: Vec<u32> = Vec::new();
     let mut stop_matcher = hipfire_runtime::stop_sequence::StopMatcher::new(stop);
     let mut hit_eos = false;
     let mut generated_count: usize = 0;
@@ -6481,10 +6410,18 @@ pub fn generate_lfm2moe(
         // step, so KV and history see the real stream.
         if tool_open_tok.is_some_and(|t| next_tok == t) && !in_tool_span {
             in_tool_span = true;
+            saw_tool_span = true;
             tool_span_tokens.clear();
             tool_span_tokens.push(next_tok);
             tool_body_tokens.clear();
             m.conversation_tokens.push(next_tok);
+            crate::common::emit_committed_event(
+                stdout,
+                id,
+                next_tok,
+                generated_count,
+                t0.elapsed().as_millis() as u64,
+            );
             generated_count += 1;
             if check_abort(id) {
                 let ep = production_fail_closed_rollback(m, gpu, None, None);
@@ -6526,6 +6463,13 @@ pub fn generate_lfm2moe(
                 tool_body_tokens.push(next_tok);
             }
             m.conversation_tokens.push(next_tok);
+            crate::common::emit_committed_event(
+                stdout,
+                id,
+                next_tok,
+                generated_count,
+                t0.elapsed().as_millis() as u64,
+            );
             generated_count += 1;
             if check_abort(id) {
                 let ep = production_fail_closed_rollback(m, gpu, None, None);
@@ -6563,6 +6507,7 @@ pub fn generate_lfm2moe(
             let piece = text_stream.push(tokenizer, next_tok);
             let visible = stop_matcher.push(&piece);
             if !visible.is_empty() {
+                visible_acc.push_str(visible.as_ref());
                 emit_dense_token_text(stdout, id, visible.as_ref());
             }
         }
@@ -6571,6 +6516,14 @@ pub fn generate_lfm2moe(
             break;
         }
         m.conversation_tokens.push(next_tok);
+        streamed_tokens.push(next_tok);
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         generated_count += 1;
 
         // Check abort before the next GPU decode_step to avoid launching
@@ -6615,11 +6568,13 @@ pub fn generate_lfm2moe(
         let tail = text_stream.flush();
         let visible = stop_matcher.push(&tail);
         if !visible.is_empty() {
+            visible_acc.push_str(visible.as_ref());
             emit_dense_token_text(stdout, id, visible.as_ref());
         }
         if !stop_matcher.matched() {
             let held = stop_matcher.finish();
             if !held.is_empty() {
+                visible_acc.push_str(&held);
                 emit_dense_token_text(stdout, id, &held);
             }
         }
@@ -6650,6 +6605,12 @@ pub fn generate_lfm2moe(
 
     let decode_ms = decode_t0.elapsed().as_millis().max(1);
     let total_ms = t0.elapsed().as_millis().max(1);
+    let prefill_tokens = prompt_ids.len();
+    let prefill_tok_s = if prefill_ms > 0 {
+        (prefill_tokens as f64 * 1000.0) / prefill_ms as f64
+    } else {
+        0.0
+    };
     let tok_s = if generated_count > 0 {
         (generated_count as f64 * 1000.0) / decode_ms as f64
     } else {
@@ -6671,9 +6632,14 @@ pub fn generate_lfm2moe(
         "id": id,
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
+        "prefill_tokens": prefill_tokens,
         "prefill_ms": prefill_ms,
+        "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
+        "decode_tok_s": (tok_s * 10.0).round() / 10.0,
         "decode_ms": decode_ms as f64,
+        "ttft_ms": prefill_ms as f64,
         "total_ms": total_ms,
+        "cached_tokens": 0,
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
@@ -6684,6 +6650,22 @@ pub fn generate_lfm2moe(
     let _ = stdout.flush();
     match await_client_terminal_commit(stdout, id, &pending_done) {
         ClientTerminalDecision::Commit => {
+            if !saw_tool_span
+                && !in_tool_span
+                && tool_calls.is_empty()
+                && !stop_matcher.matched()
+                && !streamed_tokens.is_empty()
+            {
+                if let Some(tok) = m.tokenizer.as_ref() {
+                    crate::engine::lfm2::commit_lfm2_turn(
+                        tok,
+                        &visible_acc,
+                        &streamed_tokens,
+                        primed_think,
+                        &mut m.asst_turn_cache,
+                    );
+                }
+            }
             crate::ar::emit_active_route_done_value(stdout, &pending_done)
         }
         ClientTerminalDecision::Abort => {
