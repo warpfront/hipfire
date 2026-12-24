@@ -6900,6 +6900,18 @@ fn fa_pair_half(pbs: &PrefillBatchScratch) -> FaPairHalf<'_> {
     }
 }
 
+/// Each half appends at its own absolute start, sharing the forward's
+/// candidate cursors and failure tracking with the preceding half.
+fn gdn_route_at(route: GdnPrefillRoute<'_>, start: usize) -> GdnPrefillRoute<'_> {
+    match route {
+        GdnPrefillRoute::Stream(call) => GdnPrefillRoute::Stream(GdnStreamCall {
+            start_pos: start as u64,
+            ..call
+        }),
+        GdnPrefillRoute::Legacy => GdnPrefillRoute::Legacy,
+    }
+}
+
 /// Pure F2 pairing decision: which consecutive chunk lengths merge, on which
 /// arch, under which capture/replay state. CPU-only, unit-tested.
 fn fa_pair_merge_admitted(
@@ -7298,7 +7310,7 @@ fn forward_prefill_chunk_pair_body(
                         arch_has_wmma,
                         BatchEpilogue::Residual,
                         fusion,
-                        route,
+                        gdn_route_at(route, half_start),
                     )?;
                     layer.ffn_rows(
                         gpu,
@@ -7578,7 +7590,7 @@ fn forward_prefill_chunk_pair_body(
                         delta_layer_idx,
                         half_start,
                         layer_idx,
-                        route,
+                        gdn_route_at(route, half_start),
                         |gpu: &mut Gpu| {
                             prefill_moe_ffn_body_batched_with_route_layered(
                                 gpu,
@@ -7923,15 +7935,7 @@ fn forward_prefill_npu_pair(
                         in_projected: true,
                         ..view
                     };
-                    // Each bank appends at its own absolute start; both share the forward's
-                    // candidate cursors, so bank B continues from bank A's.
-                    let bank_route = match route {
-                        GdnPrefillRoute::Stream(call) => GdnPrefillRoute::Stream(GdnStreamCall {
-                            start_pos: starts[bank] as u64,
-                            ..call
-                        }),
-                        legacy => legacy,
-                    };
+                    let bank_route = gdn_route_at(route, starts[bank]);
                     match &weights.layers[layer] {
                         LayerWeights::DeltaNet(l) => {
                             batch_chunk_delta_net_attn(
@@ -13477,6 +13481,39 @@ mod tests {
         for arch in ["gfx1201", "gfx1100"] {
             check_wrapper_actual_n(&moe, arch);
         }
+    }
+
+    #[test]
+    fn fa_pair_gdn_continues_the_same_layer_at_each_absolute_start() {
+        use rdna_compute::gdn_stream::GdnAppendSchedule;
+
+        for start in [0, 1024, 1037] {
+            let candidates = RefCell::new(vec![None]);
+            let attempted = Cell::new(false);
+            let route = GdnPrefillRoute::Stream(GdnStreamCall {
+                start_pos: start as u64,
+                candidates: &candidates,
+                attempted: &attempted,
+            });
+            let committed = GdnStreamMeta::sealed_at(start as u64, 0);
+            for half_start in [start, start + FA_PAIR_ROWS] {
+                let GdnPrefillRoute::Stream(call) = gdn_route_at(route, half_start) else {
+                    panic!("lost the stream on a paired forward");
+                };
+                let cursor = call.candidates.borrow()[0].unwrap_or(committed);
+                let next =
+                    GdnAppendSchedule::new(&cursor, call.start_pos, FA_PAIR_ROWS, 64, 512).unwrap();
+                call.attempted.set(true);
+                call.candidates.borrow_mut()[0] = Some(next.meta);
+            }
+            assert!(attempted.get());
+            let end = candidates.into_inner()[0].unwrap().position;
+            assert_eq!(end, (start + 2 * FA_PAIR_ROWS) as u64);
+        }
+        assert!(matches!(
+            gdn_route_at(GdnPrefillRoute::Legacy, FA_PAIR_ROWS),
+            GdnPrefillRoute::Legacy
+        ));
     }
 
     #[test]
