@@ -92,6 +92,7 @@ impl SpecTarget for Cohere2MoeBundle {
                 .map_err(|e| format!("cohere2moe spec_advance reset: {e}"))?;
             self.engine.reset_live();
         }
+        self.engine.mark_reused(start_pos);
         self.state.n_tokens = start_pos;
 
         if tokens.len() > 1 && forward::forward_batch_supported(&self.weights) {
