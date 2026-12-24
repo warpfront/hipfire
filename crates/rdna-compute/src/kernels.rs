@@ -6237,6 +6237,29 @@ pub const GEMM_HFQ4G256_RESIDUAL_MMQ_GFX906_X56_SRC: &str =
     include_str!("../../../kernels/src/gemm_hfq4g256_residual_mmq_gfx906_x56.hip");
 pub const GEMM_HFQ4G256_RESIDUAL_MMQ_GFX906_X64_SRC: &str =
     include_str!("../../../kernels/src/gemm_hfq4g256_residual_mmq_gfx906_x64.hip");
+// gfx906 Q8_0 MMQ kernel (HIPF-1727): wave64 dp4a port of the Q8_0 MMQ
+// design onto the HFQ4 gfx906 MMQ topology above. Same window streaming,
+// same per-mmq_x X_STRIDE rule; the Q8_0 block layout (34 B per 32 K,
+// one f16 scale per block) replaces the HFQ4 group header. Shared body +
+// per-mmq_x wrapper files, registered after the gfx906 MMQ entries.
+pub const GEMM_Q8_0_MMQ_GFX906_BODY_CUH: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_body.cuh");
+pub const GEMM_Q8_0_MMQ_GFX906_X8_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x8.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X16_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x16.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X24_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x24.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X32_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x32.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X40_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x40.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X48_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x48.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X56_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x56.hip");
+pub const GEMM_Q8_0_MMQ_GFX906_X64_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_mmq_gfx906_x64.hip");
 pub const GEMM_QKV_HFQ4G256_MMQ_GFX906_BODY_CUH: &str =
     include_str!("../../../kernels/src/gemm_qkv_hfq4g256_mmq_gfx906_body.cuh");
 pub const GEMM_QKV_HFQ4G256_MMQ_GFX906_X8_SRC: &str =
