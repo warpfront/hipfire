@@ -2136,6 +2136,24 @@ fn takeover_probe(gpu: &Gpu, start: Instant) -> TakeoverProbe {
 /// 8 ~98) plus ~2.7 ms per draft step.
 pub(crate) const MTP_WINDOW_COST: [f32; 8] = [1.0, 1.7, 1.87, 2.25, 2.55, 2.75, 3.0, 3.6];
 
+/// Window cost of the Qwen4-35B-A3B grouped verify on the retained verify tapes, exact
+/// gfx1201 (R9700), in AR tokens (index K: K draft steps and a (K+1)-row replayed verify,
+/// accept and rollback included; the AR token is the spec-off retained decode token,
+/// 6.33 ms). Measured as the median gap between consecutive committed windows of greedy
+/// requests: 2 rows 9.1 ms, 3 rows 9.9, 4 rows 12.0, 5 rows 13.1, 6 rows 14.9, 7 rows
+/// ~16.4; 8 rows extends the last marginal row. The interleaved route costs ~1.10 AR
+/// tokens per emitted token here, so a window no depth pays for runs AR, not interleaved
+/// ([`Qwen4MtpDrafter::bind_tape_floor`]).
+pub(crate) const MTP_TAPE_WINDOW_COST_GFX1201: [f32; 8] =
+    [1.0, 1.43, 1.56, 1.90, 2.07, 2.36, 2.6, 2.85];
+
+/// [`MTP_TAPE_WINDOW_COST_GFX1201`] on exact gfx1151 (Strix Halo): the same median
+/// committed-window gaps against the spec-off token (~15.4 ms): 2 rows 20.3 ms, 3 rows
+/// 23.1, 4 rows 28.6, 5 rows 31.4, 6 rows 36.2; 7 and 8 rows extend the last marginal
+/// row. The interleaved route costs ~1.12 AR tokens per emitted token here.
+pub(crate) const MTP_TAPE_WINDOW_COST_GFX1151: [f32; 8] =
+    [1.0, 1.32, 1.50, 1.86, 2.04, 2.35, 2.66, 2.97];
+
 /// `HIPFIRE_QWEN4_MTP_G942_DEPTH=<k>` (gfx942 only, developer knob): every
 /// native window drafts exactly `min(k, budget)` tokens on the batched route
 /// (`0` = the interleaved route), with no AR floor, no calibration and no
@@ -3996,6 +4014,11 @@ pub struct Qwen4MtpDrafter {
     /// arch without a prior. Read only while a sampled request runs the exact
     /// plan ([`Self::exact_cost`]).
     exact_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
+    /// The measured tape window-cost table of a greedy request that runs with the wall
+    /// floor off on the retained verify tapes ([`Self::bind_tape_floor`]); it prices that
+    /// request's chooser and its count-priced retire floor ([`Self::exact_cost`]). `None`
+    /// otherwise; cleared by `configure_request`.
+    tape_window_cost: Option<[f32; MTP_WINDOW_COST.len()]>,
     /// The current request's count-priced retire floor is pinned from
     /// [`Self::exact_window_cost`] ([`Self::exact_retire_bind`]). The floor is
     /// `self.floor` driven through its fixed-window entry points, which read
@@ -5747,6 +5770,7 @@ impl Qwen4MtpDrafter {
             agreement_decay: DEFAULT_DECAY,
             g942: false,
             exact_window_cost: None,
+            tape_window_cost: None,
             exact_retire_pinned: false,
             g942_cost_ms: MTP_WINDOW_COST_MS_GFX942,
             g942_depth: Ok(None),
@@ -6424,9 +6448,11 @@ impl Qwen4MtpDrafter {
         self.exact_window_cost
             .as_ref()
             .filter(|_| self.exact_rows_cap().is_some())
+            .or(self.tape_window_cost.as_ref())
     }
 
-    /// Deterministic retire-to-AR of a sampled request on a row-exact cell.
+    /// Deterministic retire-to-AR of a sampled request on a row-exact cell, and of a
+    /// greedy request priced by the measured tape costs ([`Self::bind_tape_floor`]).
     ///
     /// The decision is made from token counts and the arch's fixed
     /// `DecodeRows` window-cost prior alone (never a clock), through the
@@ -9234,19 +9260,56 @@ impl Qwen4MtpDrafter {
     /// (Qwen4-35B-A3B, tapes 2-8): the wall-clock floor prices the keys'
     /// record windows (R9700 13-28 ms, Halo 29-47 ms, against ~10.5 / ~26 ms
     /// replayed), so near-tied depths flip and it explores deeper row counts
-    /// on them (on the R9700 it also retires prose); with the floor off the
-    /// retained windows beat AR on every measured domain, prose included.
+    /// on them (on the R9700 it also retires prose). With the floor off the
+    /// chooser alone has no AR option: a window no depth pays for runs the
+    /// interleaved route, which costs more per token than AR. Where the tape
+    /// window costs are measured ([`Self::tape_window_cost_for`]) the request is
+    /// priced by them instead and takes the count-priced retire floor
+    /// ([`Self::exact_retire_active`]): such a window retires to head-free AR for
+    /// a counted re-entry gap, from token counts only, so the same request
+    /// commits the same tokens on every run.
     /// Latched before the request's first plan; `configure_request` re-arms
     /// the flag for the next request.
     fn bind_tape_floor(&mut self, gpu: &Gpu, target: &mut dyn SpecTarget) -> Result<(), String> {
         let caps = &gpu.arch_caps;
         if self.floor_enabled && Self::tape_floor_off_arch(caps.is_gfx1151(), caps.is_gfx1201()) {
             let rows = 2..=self.proposal_capacity().min(self.draft_rows_cap()) + 1;
-            if Self::bundle(target)?.verify_tapes_cover_rows(gpu, rows) {
+            let bundle = Self::bundle(target)?;
+            if bundle.verify_tapes_cover_rows(gpu, rows) {
                 self.floor_enabled = false;
+                let resident = bundle.ep_mesh().is_none()
+                    && !bundle.has_cpu_deferred_experts()
+                    && bundle.cpu_storage_capacity_rows() == 0;
+                // Greedy windows verify grouped rows unless a lanes load asks for exact
+                // greedy on a per-row plan (other costs: left on the plain chooser).
+                let grouped =
+                    !self.greedy_exact() || self.exact_recipe == Some(VerifyRecipe::Grouped);
+                self.tape_window_cost = Self::tape_window_cost_for(
+                    caps.is_gfx1201(),
+                    caps.is_gfx1151(),
+                    bundle.config.profile.is_moe_35b() && resident && grouped,
+                );
+                self.exact_retire_bind();
             }
         }
         Ok(())
+    }
+
+    /// The measured tape window-cost table of a greedy grouped-verify request of a
+    /// fully resident single-card Qwen4-35B-A3B load: exact gfx1201
+    /// ([`MTP_TAPE_WINDOW_COST_GFX1201`]) or exact gfx1151
+    /// ([`MTP_TAPE_WINDOW_COST_GFX1151`]). Every other tape load keeps the plain
+    /// floor-off chooser.
+    fn tape_window_cost_for(
+        is_gfx1201: bool,
+        is_gfx1151: bool,
+        moe_35b_grouped: bool,
+    ) -> Option<[f32; MTP_WINDOW_COST.len()]> {
+        match (moe_35b_grouped, is_gfx1201, is_gfx1151) {
+            (true, true, _) => Some(MTP_TAPE_WINDOW_COST_GFX1201),
+            (true, false, true) => Some(MTP_TAPE_WINDOW_COST_GFX1151),
+            _ => None,
+        }
     }
 
     /// The arches [`Self::bind_tape_floor`] turns the floor off on, each
@@ -9354,10 +9417,14 @@ impl Qwen4MtpDrafter {
             ngram_confirm: true,
             ngram_candidates: Vec::new(),
         };
-        if !forced && self.exact_retire_active() && self.floor.retired() {
+        let count_retired = !forced && self.exact_retire_active() && self.floor.retired();
+        // A greedy tape request retired by its count floor keeps the copy source, as the
+        // wall floor's retirement does; a sampled exact request stays plain AR.
+        let tape_retired = count_retired && self.tape_window_cost.is_some();
+        if count_retired && !(tape_retired && self.copy_lane) {
             return Ok(ar(WindowRoute::ArRetired));
         }
-        if floor_active && self.floor.retired() {
+        if (floor_active || tape_retired) && self.floor.retired() {
             if !self.copy_lane {
                 return Ok(ar(WindowRoute::ArRetired));
             }
@@ -9425,15 +9492,23 @@ impl Qwen4MtpDrafter {
                 Action::Native(depth) => depth,
             },
         };
-        // A sampled request on a row-exact cell whose chooser finds no depth
-        // worth more than one AR token retires to the sampled AR step, priced
-        // by the same count-only floor ([`Self::exact_retire_active`]).
+        // A sampled request on a row-exact cell, or a greedy request priced by the
+        // measured tape costs, whose chooser finds no depth worth more than one AR
+        // token retires to the AR step, priced by the same count-only floor
+        // ([`Self::exact_retire_active`]). A tape request takes the rule's shortest
+        // re-entry gap (no probe deficit, 50 AR tokens): its probe windows cost
+        // ~1.6 AR tokens and its prose alternates between paying and losing
+        // stretches (R9700, tuned on half of the prompts: 50 beat 25, 35, 70, 95,
+        // 150 and 300 AR tokens).
         if !forced && depth == 0 && k > 0 && !ngram_hit && self.exact_retire_active() {
             let probe = k.min(3);
-            let deficit = self
-                .exact_cost()
-                .and_then(|cost| cost.get(probe))
-                .map_or(0.0, |&cost| f64::from(cost) - 1.0);
+            let deficit = if self.tape_window_cost.is_some() {
+                0.0
+            } else {
+                self.exact_cost()
+                    .and_then(|cost| cost.get(probe))
+                    .map_or(0.0, |&cost| f64::from(cost) - 1.0)
+            };
             self.floor.retire_fixed(deficit);
             self.stats.mtp_retired = true;
             return Ok(ar(WindowRoute::ArRetired));
@@ -11602,6 +11677,7 @@ impl MtpDrafter for Qwen4MtpDrafter {
         self.floor_enabled = rdna_compute::FeatureFlags::process().mtp_ar_floor && !sampled;
         self.floor.clear_call_log();
         self.exact_retire_pinned = false;
+        self.tape_window_cost = None;
         self.floor.reset_request(
             singleton_floor_min_windows(),
             self.agreement_decay,
@@ -14449,6 +14525,78 @@ mod tests {
         MtpDrafter::configure_request(&mut plain, sampled_cfg(0.7));
         plain.exact_retire_bind();
         assert!(!plain.exact_retire_active());
+    }
+
+    /// Routes of `windows` planned windows of one greedy request bound as
+    /// `bind_tape_floor` binds a covered R9700 35B load (wall floor off, the
+    /// measured tape table), each batched window accepting up to `accepted`.
+    fn tape_route_script(accepted: usize, windows: usize) -> Vec<WindowRoute> {
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        drafter.floor_enabled = false;
+        drafter.tape_window_cost = Qwen4MtpDrafter::tape_window_cost_for(true, false, true);
+        drafter.exact_retire_bind();
+        assert!(drafter.exact_retire_active());
+        (0..windows)
+            .map(|i| {
+                let plan = drafter
+                    .plan_window_with(&[0, 1], 7, None, false)
+                    .expect("plan");
+                match plan.route {
+                    WindowRoute::Native { depth } if depth > 0 => {
+                        let w = window(accepted.min(depth), depth);
+                        drafter.observe_agreement(&w);
+                        drafter.finish_floor_window(
+                            true,
+                            NativeWindow::Batched,
+                            WindowStats::of(&w, depth),
+                            depth,
+                            Instant::now(),
+                            false,
+                        );
+                    }
+                    WindowRoute::ArRetired => drafter.exact_observe_ar(),
+                    other => panic!("window {i}: unexpected route {other:?}"),
+                }
+                plan.route
+            })
+            .collect()
+    }
+
+    #[test]
+    fn greedy_tape_request_retires_to_ar_instead_of_interleaving() {
+        // Nothing accepted: the measured tape prices find no depth above an AR
+        // token, so the request runs head-free AR for the re-entry gap (never the
+        // interleaved route, which costs more per token than AR), then probes again.
+        let lost = tape_route_script(0, 300);
+        assert_eq!(lost[0], WindowRoute::Native { depth: 3 });
+        let first = lost
+            .iter()
+            .position(|r| *r == WindowRoute::ArRetired)
+            .expect("a losing request retires");
+        assert!(first < 16, "retired at window {first}");
+        assert!(lost[..first]
+            .iter()
+            .all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
+        let gap = lost[first..]
+            .iter()
+            .take_while(|r| **r == WindowRoute::ArRetired)
+            .count();
+        assert_eq!(gap, hipfire_runtime::spec_economics::fixed_reentry_gap(0.0));
+        assert_eq!(lost[first + gap], WindowRoute::Native { depth: 3 });
+        // A request whose drafts are accepted keeps drafting.
+        assert!(tape_route_script(7, 120)
+            .iter()
+            .all(|r| matches!(r, WindowRoute::Native { depth } if *depth > 0)));
+        // Only covered gfx1201 / gfx1151 35B grouped loads are priced; the next request
+        // starts unbound.
+        assert!(Qwen4MtpDrafter::tape_window_cost_for(false, false, true).is_none());
+        assert!(Qwen4MtpDrafter::tape_window_cost_for(true, false, false).is_none());
+        assert!(Qwen4MtpDrafter::tape_window_cost_for(false, true, false).is_none());
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+        drafter.tape_window_cost = Qwen4MtpDrafter::tape_window_cost_for(true, false, true);
+        MtpDrafter::configure_request(&mut drafter, sampled_cfg(0.0));
+        assert!(drafter.exact_cost().is_none());
     }
 
     #[test]
