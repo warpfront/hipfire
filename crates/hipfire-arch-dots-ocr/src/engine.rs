@@ -56,6 +56,17 @@ impl DotsOcrBundle {
     }
 }
 
+/// Preprocess raw image bytes for dots.ocr on CPU, classifying decode and
+/// resize failures as [`VisionEncodeError::Validation`] so the engine preserves
+/// live GPU/KV state instead of triggering a fail-closed rollback.
+pub(crate) fn preprocess_dots_ocr_payload(
+    payload: &ImagePayload,
+) -> std::result::Result<dots_image::PreprocessedImage, VisionEncodeError> {
+    dots_image::preprocess_image_bytes(&payload.bytes).map_err(|e| {
+        VisionEncodeError::Validation(format!("dots.ocr image preprocess failed: {e}"))
+    })
+}
+
 impl VisionEncoder for DotsOcrBundle {
     fn spec(&self) -> VisionPlaceholderSpec {
         VisionPlaceholderSpec::Framed {
@@ -86,9 +97,7 @@ impl VisionEncoder for DotsOcrBundle {
         payload: &ImagePayload,
         abort: &dyn Fn() -> bool,
     ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
-        let img = dots_image::preprocess_image_bytes(&payload.bytes).map_err(|e| {
-            VisionEncodeError::Validation(format!("dots.ocr image preprocess failed: {e}"))
-        })?;
+        let img = preprocess_dots_ocr_payload(payload)?;
         let n_patches = img.n_patches();
         let n_visual = img.n_visual_tokens();
         eprintln!(
@@ -415,5 +424,48 @@ mod tests {
             eng.live_prefix_len(&prompt, Some(&media_a), prompt.len(), 100),
             0
         );
+    }
+
+    #[test]
+    fn preprocess_dots_ocr_payload_classifies_corrupt_bytes_as_validation_and_decodes_valid_png() {
+        use super::preprocess_dots_ocr_payload;
+        use hipfire_runtime::vision::{ImagePayload, VisionEncodeError};
+        use std::io::Cursor;
+
+        // Corrupt bytes must classify as Validation, never Device.
+        let bad = ImagePayload {
+            bytes: b"not-a-valid-image".to_vec(),
+            width: 28,
+            height: 28,
+            fingerprint: ImageFingerprint::from_bytes(b"not-a-valid-image"),
+        };
+        match preprocess_dots_ocr_payload(&bad) {
+            Err(VisionEncodeError::Validation(msg)) => {
+                assert!(
+                    msg.contains("dots.ocr image preprocess failed"),
+                    "unexpected message: {msg}"
+                );
+            }
+            Err(VisionEncodeError::Device(msg)) => {
+                panic!("corrupt image bytes misclassified as Device error: {msg}");
+            }
+            Ok(_) => panic!("corrupt image bytes must fail preprocess"),
+        }
+
+        // Valid 56x56 PNG (MIN_PIXELS = 56*56) decodes cleanly to a 4x4 patch grid (4 visual tokens).
+        let rgb = image::RgbImage::new(56, 56);
+        let mut png_bytes = Vec::new();
+        rgb.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode 56x56 png");
+        let good = ImagePayload {
+            fingerprint: ImageFingerprint::from_bytes(&png_bytes),
+            bytes: png_bytes,
+            width: 56,
+            height: 56,
+        };
+        let pre = preprocess_dots_ocr_payload(&good).expect("valid 56x56 png must preprocess");
+        assert_eq!(pre.grid_h, 4);
+        assert_eq!(pre.grid_w, 4);
+        assert_eq!(pre.n_visual_tokens(), 4);
     }
 }

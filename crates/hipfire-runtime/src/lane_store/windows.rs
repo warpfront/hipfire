@@ -260,7 +260,6 @@ impl LaneStore {
                 slots: self.slots(),
                 capture,
                 positions: &positions,
-                rope_positions: None,
                 row_slot: Some(&slots),
                 active_mask: u64::MAX >> (64 - n),
             },

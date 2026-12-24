@@ -714,7 +714,6 @@ impl LaneStore {
                         picks: &picks,
                     },
                     positions: &positions,
-                    rope_positions: None,
                     row_slot: (!padded).then_some(slots.as_slice()),
                     active_mask: mask,
                 },

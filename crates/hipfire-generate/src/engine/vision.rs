@@ -19,9 +19,10 @@
 //!    with RAII GPU buffer cleanup on every exit path.
 //!
 //! Multimodal requests currently run on the singleton engine path
-//! (`engine::run::run_multimodal`); `LaneRecord::media` and
-//! `serve::plan_reuse_media` keep parked lane records isolated from multimodal
-//! turns.
+//! (`engine::run::run_multimodal`). A multimodal prompt never continues a
+//! parked lane record because production `LaneRecord::media` is always empty
+//! and `serve::continued_record_media` requires
+//! `r.media.is_empty() == prompt_media.is_empty()`.
 
 use super::chatml::WireProtocol;
 use super::run::{MultimodalInput, Outcome, Request};
@@ -45,12 +46,58 @@ const IMAGE_SLOT_SENTINEL: u32 = u32::MAX;
 
 /// Outcome of encoding unencoded images into a [`PrefillMedia`] payload.
 pub(super) enum MediaPrep {
-    Ready(PrefillMedia),
+    Ready(Box<PrefillMedia>),
     Aborted,
     /// CPU image decode or validation error; does not touch or reset GPU state.
     Validation(String),
     /// Device allocation, upload, or vision-forward failure.
     DeviceError(String),
+}
+
+/// Classify a [`VisionEncodeError`] into the matching [`MediaPrep`] outcome.
+///
+/// `Validation` preserves live GPU/KV state; `Device` triggers fail-closed
+/// rollback.
+pub(super) fn classify_encode_error(err: VisionEncodeError) -> MediaPrep {
+    match err {
+        VisionEncodeError::Validation(e) => MediaPrep::Validation(e),
+        VisionEncodeError::Device(e) => MediaPrep::DeviceError(e),
+    }
+}
+
+/// Validate that an encoded visual tensor has the exact expected element count
+/// and at least the required backing byte size (pooled GPU buffers may exceed
+/// `expected_elems * 4`, never be smaller).
+pub(super) fn check_encoded_visual_shape(
+    got_elems: usize,
+    got_bytes: usize,
+    img_rows: usize,
+    dim: usize,
+) -> Result<(), String> {
+    let expected_elems = img_rows.checked_mul(dim).ok_or_else(|| {
+        format!("vision encoder expected element count overflow ({img_rows} rows x {dim} dim)")
+    })?;
+    let expected_bytes = expected_elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| {
+            format!("vision encoder expected byte size overflow ({expected_elems} values)")
+        })?;
+    if got_elems != expected_elems || got_bytes < expected_bytes {
+        return Err(format!(
+            "vision encoder produced {got_elems} values ({got_bytes} bytes), expected {expected_elems} values ({img_rows} rows x {dim} dim)"
+        ));
+    }
+    Ok(())
+}
+
+/// Human-readable route label for vision KV-budget diagnostics.
+///
+/// Keeps `"dots.ocr"` consistent with the legacy dots-ocr error prefix.
+pub(super) fn vision_route_label(route: GenerationRoute) -> &'static str {
+    match route {
+        GenerationRoute::DotsOcr => "dots.ocr",
+        other => other.name(),
+    }
 }
 
 /// Decode wire [`WireImageSource`] items into [`ImagePayload`]s on CPU (size
@@ -235,11 +282,11 @@ pub(super) fn prepare_prefill_media(
             Ok(p) => p,
             Err(e) => return MediaPrep::DeviceError(e),
         };
-        return MediaPrep::Ready(PrefillMedia {
+        return MediaPrep::Ready(Box::new(PrefillMedia {
             plan,
             visual_embeds: None,
             identity: expanded.media.clone(),
-        });
+        }));
     }
 
     if let Err(e) = gpu.resume_eager() {
@@ -266,16 +313,12 @@ pub(super) fn prepare_prefill_media(
             .unwrap_or(0);
         match encoder.encode(gpu, &payloads[img_idx], &|| check_abort(id)) {
             Ok(Some(tensor)) => {
-                let expected_elems = img_rows * dim;
-                let expected_bytes = expected_elems * std::mem::size_of::<f32>();
-                let got_elems = tensor.numel();
-                let got_bytes = tensor.buf.size();
-                if got_elems != expected_elems || got_bytes < expected_bytes {
+                if let Err(err) =
+                    check_encoded_visual_shape(tensor.numel(), tensor.buf.size(), img_rows, dim)
+                {
                     let _ = gpu.free_tensor(tensor);
                     free_encoded(gpu, encoded);
-                    return MediaPrep::DeviceError(format!(
-                        "vision encoder produced {got_elems} values ({got_bytes} bytes), expected {expected_elems} values ({img_rows} rows x {dim} dim)"
-                    ));
+                    return MediaPrep::DeviceError(err);
                 }
                 encoded.push((tensor, img_rows));
             }
@@ -283,13 +326,9 @@ pub(super) fn prepare_prefill_media(
                 free_encoded(gpu, encoded);
                 return MediaPrep::Aborted;
             }
-            Err(VisionEncodeError::Validation(e)) => {
+            Err(err) => {
                 free_encoded(gpu, encoded);
-                return MediaPrep::Validation(e);
-            }
-            Err(VisionEncodeError::Device(e)) => {
-                free_encoded(gpu, encoded);
-                return MediaPrep::DeviceError(e);
+                return classify_encode_error(err);
             }
         }
     }
@@ -335,11 +374,11 @@ pub(super) fn prepare_prefill_media(
             return MediaPrep::DeviceError(e);
         }
     };
-    MediaPrep::Ready(PrefillMedia {
+    MediaPrep::Ready(Box::new(PrefillMedia {
         plan,
         visual_embeds: Some(visual_embeds),
         identity: expanded.media.clone(),
-    })
+    }))
 }
 
 /// Serve a multimodal request through the G12 engine loop (`engine::run`).
@@ -393,7 +432,7 @@ pub fn run_vision(
             Some(params.id),
             &format!(
                 "{} request ({} prompt + {} gen) exceeds KV budget ({}); reload with a larger --max-seq",
-                route.name(),
+                vision_route_label(route),
                 expanded.tokens.len(),
                 request.max_tokens,
                 m.max_seq
@@ -552,5 +591,52 @@ mod tests {
         assert_eq!(b_rows, 5);
         let b_starts: Vec<usize> = b_spans.iter().map(|s| s.emb_row_start).collect();
         assert_eq!(b_starts, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn classify_encode_error_preserves_validation_vs_device_boundary() {
+        match classify_encode_error(VisionEncodeError::Validation("corrupt png".into())) {
+            MediaPrep::Validation(msg) => assert_eq!(msg, "corrupt png"),
+            _ => panic!("Validation encode error must map to MediaPrep::Validation"),
+        }
+        match classify_encode_error(VisionEncodeError::Device("hip launch failed".into())) {
+            MediaPrep::DeviceError(msg) => assert_eq!(msg, "hip launch failed"),
+            _ => panic!("Device encode error must map to MediaPrep::DeviceError"),
+        }
+    }
+
+    #[test]
+    fn check_encoded_visual_shape_allows_pool_slack_and_rejects_elem_or_byte_mismatch() {
+        let rows = 4usize;
+        let dim = 16usize;
+        let expected_elems = rows * dim;
+        let expected_bytes = expected_elems * std::mem::size_of::<f32>();
+
+        // Exact fit passes.
+        assert!(check_encoded_visual_shape(expected_elems, expected_bytes, rows, dim).is_ok());
+        // Larger GpuPool bucket passes when element count matches.
+        assert!(
+            check_encoded_visual_shape(expected_elems, expected_bytes + 4096, rows, dim).is_ok()
+        );
+        // Undersized backing buffer rejected even when numel matches.
+        assert!(check_encoded_visual_shape(expected_elems, expected_bytes - 4, rows, dim).is_err());
+        // Wrong element count rejected even when pooled backing buffer is large enough (kills L12).
+        assert!(
+            check_encoded_visual_shape(expected_elems - dim, expected_bytes + 4096, rows, dim)
+                .is_err()
+        );
+        assert!(
+            check_encoded_visual_shape(expected_elems + dim, expected_bytes + 4096, rows, dim)
+                .is_err()
+        );
+        // Arithmetic overflows rejected cleanly.
+        assert!(check_encoded_visual_shape(0, usize::MAX, usize::MAX, 2).is_err());
+        assert!(check_encoded_visual_shape(0, usize::MAX, usize::MAX / 2, 1).is_err());
+    }
+
+    #[test]
+    fn vision_route_label_matches_legacy_dots_ocr_prefix() {
+        assert_eq!(vision_route_label(GenerationRoute::DotsOcr), "dots.ocr");
+        assert_eq!(vision_route_label(GenerationRoute::QwenAr), "qwen_ar");
     }
 }
