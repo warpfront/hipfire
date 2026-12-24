@@ -1051,6 +1051,25 @@ pub enum DType {
     /// W5-G128 (qt=65): FWHT-128 rotated 5.125 bpw symmetric planar W5 routed down
     /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
     W5G128,
+    /// TQ3-G256 (qt=58): FWHT-256 rotated 3-bit Viterbi trellis quantization for routed
+    /// gate/up experts, 52 B per 128 weights (`[f16 sc][u16 init_state][48 B 3-bit codes]`,
+    /// 3.25 bpw, register-only 1-mul Irwin-Hall i8 decode + DPP16 cross-half carry).
+    TQ3G256,
+    /// TQ3-G128 (qt=59): FWHT-128 rotated 3-bit Viterbi trellis quantization for routed
+    /// down experts, same 52 B per 128 weights (3.25 bpw) layout as `TQ3G256`.
+    TQ3G128,
+    /// W3-G256 (qt=60): FWHT-256 rotated 3.125 bpw symmetric planar W3 routed gate/up
+    /// (`[codes: M*K*3/8][scales: M*(K/128)*2]`, `w = d * (2*c - 7)`, 50 B/128 weights effective).
+    W3G256,
+    /// W3-G128 (qt=61): FWHT-128 rotated 3.125 bpw symmetric planar W3 routed down
+    /// (`[codes: M*K*3/8][scales: M*(K/128)*2]`, `w = d * (2*c - 7)`, 50 B/128 weights effective).
+    W3G128,
+    /// W2-G256 (qt=66): FWHT-256 rotated 2.125 bpw symmetric planar W2 routed gate/up
+    /// (`[codes: M*K/4][scales: M*(K/128)*2]`, `w = sc * (2*q - 3)`, 34 B/128 weights).
+    W2G256,
+    /// W2-G128 (qt=67): FWHT-128 rotated 2.125 bpw symmetric planar W2 routed down
+    /// (`[codes: M*K/4][scales: M*(K/128)*2]`, `w = sc * (2*q - 3)`, 34 B/128 weights).
+    W2G128,
 }
 
 impl DType {
@@ -1124,7 +1143,13 @@ impl DType {
             | DType::W6G256
             | DType::W6G128
             | DType::W5G256
-            | DType::W5G128 => 1, // byte-level
+            | DType::W5G128
+            | DType::TQ3G256
+            | DType::TQ3G128
+            | DType::W3G256
+            | DType::W3G128
+            | DType::W2G256
+            | DType::W2G128 => 1, // byte-level
         }
     }
 
@@ -1148,6 +1173,9 @@ impl DType {
             DType::MQ4G128V2 => grouped(128, 68),
             DType::W6G256 | DType::W6G128 => grouped(128, 98),
             DType::W5G256 | DType::W5G128 => grouped(128, 82),
+            DType::TQ3G256 | DType::TQ3G128 => grouped(128, 52),
+            DType::W3G256 | DType::W3G128 => grouped(128, 50),
+            DType::W2G256 | DType::W2G128 => grouped(128, 34),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1230,14 +1258,42 @@ impl DType {
         matches!(self, DType::W5G256 | DType::W5G128)
     }
 
+    /// Whether this is one of the 3-bit Viterbi trellis routed-expert formats
+    /// (`TQ3G256` qt=58 gate/up, `TQ3G128` qt=59 down; 52 B per 128 weights).
+    pub fn is_tq3(self) -> bool {
+        matches!(self, DType::TQ3G256 | DType::TQ3G128)
+    }
+
+    /// Whether this is one of the 3.125 bpw symmetric planar W3 routed-expert formats
+    /// (`W3G256` qt=60 gate/up, `W3G128` qt=61 down; 50 B per 128 weights effective).
+    pub fn is_w3(self) -> bool {
+        matches!(self, DType::W3G256 | DType::W3G128)
+    }
+
+    /// Whether this is one of the 2.125 bpw symmetric planar W2 routed-expert formats
+    /// (`W2G256` qt=66 gate/up, `W2G128` qt=67 down; 34 B per 128 weights effective).
+    pub fn is_w2(self) -> bool {
+        matches!(self, DType::W2G256 | DType::W2G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P | DType::W6G256 | DType::W5G256 => DType::MQ4G256V2,
-            DType::MQ4G128V2P | DType::W6G128 | DType::W5G128 => DType::MQ4G128V2,
+            DType::MQ4G256V2P
+            | DType::W6G256
+            | DType::W5G256
+            | DType::TQ3G256
+            | DType::W3G256
+            | DType::W2G256 => DType::MQ4G256V2,
+            DType::MQ4G128V2P
+            | DType::W6G128
+            | DType::W5G128
+            | DType::TQ3G128
+            | DType::W3G128
+            | DType::W2G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1772,10 +1828,16 @@ pub enum Qwen4ExpertLayout {
     Mq4,
     /// DESIGN F1 drop-zero planar `MQ4G256V2P` / `MQ4G128V2P` (qt137/qt138).
     Mq4Planar,
+    /// 3.25 bpw Viterbi trellis `TQ3G256` / `TQ3G128` (qt58/qt59).
+    Tq3,
+    /// 3.125 bpw symmetric planar `W3G256` / `W3G128` (qt60/qt61).
+    W3,
     /// Symmetric planar 6-bit `W6G256` / `W6G128` (qt62/qt63).
     W6,
     /// Symmetric planar 5-bit `W5G256` / `W5G128` (qt64/qt65).
     W5,
+    /// 2.125 bpw symmetric planar `W2G256` / `W2G128` (qt66/qt67).
+    W2,
 }
 
 impl Qwen4ExpertLayout {
@@ -1783,15 +1845,18 @@ impl Qwen4ExpertLayout {
     pub const fn from_dtype(dtype: DType) -> Self {
         match dtype {
             DType::MQ4G256V2P | DType::MQ4G128V2P => Self::Mq4Planar,
+            DType::TQ3G256 | DType::TQ3G128 => Self::Tq3,
+            DType::W3G256 | DType::W3G128 => Self::W3,
             DType::W6G256 | DType::W6G128 => Self::W6,
             DType::W5G256 | DType::W5G128 => Self::W5,
+            DType::W2G256 | DType::W2G128 => Self::W2,
             _ => Self::Mq4,
         }
     }
 
-    /// Whether this layout uses a non-MQ4 wide codec (`W5` or `W6`).
-    pub const fn is_wide(self) -> bool {
-        matches!(self, Self::W5 | Self::W6)
+    /// Whether this layout uses a non-MQ4 codec (`TQ3`, `W2`, `W3`, `W5`, or `W6`).
+    pub const fn is_non_mq4(self) -> bool {
+        matches!(self, Self::Tq3 | Self::W3 | Self::W6 | Self::W5 | Self::W2)
     }
 }
 
@@ -1829,9 +1894,13 @@ pub struct Gpu {
     /// allocated and zeroed on first use; the launch's last workgroup resets it, so it stays zero
     /// between launches. Eager launches only.
     pub(crate) moe_route_sync: Option<GpuTensor>,
-    /// Routed-expert quantization layout bound on this device for Qwen4 MoE launchers
-    /// (`Mq4`, drop-zero planar `Mq4Planar`, or symmetric planar `W5`/`W6`).
+    /// Routed-expert `gate_up` quantization layout bound on this device for Qwen4 MoE launchers.
     pub(crate) expert_layout: Qwen4ExpertLayout,
+    /// Independent routed-expert `down` quantization layout (mirrors `expert_layout` when set via
+    /// [`Gpu::set_expert_layout`], and overridden via [`Gpu::set_down_expert_layout`] when
+    /// `gate_up` and `down` use asymmetric bit-widths such as `W2G256 + MQ4G128V2` or
+    /// `W3G256 + W5G128`).
+    pub(crate) down_expert_layout: Qwen4ExpertLayout,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3537,6 +3606,7 @@ impl Gpu {
             hc_pair_sync: None,
             moe_route_sync: None,
             expert_layout: Qwen4ExpertLayout::Mq4,
+            down_expert_layout: Qwen4ExpertLayout::Mq4,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

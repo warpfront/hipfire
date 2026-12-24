@@ -2804,8 +2804,11 @@ fn qwen4_mtp_host_mapped_non_mq4(
             continue;
         }
         match quant_type_of(&entry.name) {
+            Some(58 | 59) => return Some("TQ3"),
+            Some(60 | 61) => return Some("W3"),
             Some(62 | 63) => return Some("W6"),
             Some(64 | 65) => return Some("W5"),
+            Some(66 | 67) => return Some("W2"),
             _ => {}
         }
     }

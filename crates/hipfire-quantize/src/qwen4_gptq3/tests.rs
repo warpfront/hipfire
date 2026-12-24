@@ -205,7 +205,9 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
         bits: 4,
+        trellis: false,
         down_bits: 4,
+        down_trellis: false,
     };
     let (record, report) = solve_expert(
         4,
@@ -291,7 +293,7 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
     let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 4).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4);
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4, false);
     let q = dequant(&scales_f32(&solved.scales), &solved.codes);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
@@ -427,7 +429,9 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         experts: None,
         force: false,
         bits: 4,
+        trellis: false,
         down_bits: None,
+        down_trellis: false,
         reuse_gate_up: None,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
@@ -553,7 +557,9 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         experts: args.experts.clone(),
         force: args.force,
         bits: args.bits,
+        trellis: args.trellis,
         down_bits: args.down_bits,
+        down_trellis: args.down_trellis,
         reuse_gate_up: args.reuse_gate_up.clone(),
     }
 }
@@ -569,7 +575,9 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
             alphas: DEFAULT_ALPHAS.to_vec(),
             awq_groups: false,
             bits,
+            trellis: false,
             down_bits: bits,
+            down_trellis: false,
         };
         let (record, report) = solve_expert(
             0,
@@ -608,8 +616,9 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
 
 #[test]
 fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
+    use crate::qwen4_expert_codes::MatrixCodec;
     assert_eq!(
-        receipt_format_and_grid(4, 4).unwrap(),
+        receipt_format_and_grid(4, false, 4, false).unwrap(),
         (
             "MQ4G256V2",
             "MQ4G128V2",
@@ -618,7 +627,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(5, 5).unwrap(),
+        receipt_format_and_grid(5, false, 5, false).unwrap(),
         (
             "W5G256",
             "W5G128",
@@ -627,7 +636,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(6, 6).unwrap(),
+        receipt_format_and_grid(6, false, 6, false).unwrap(),
         (
             "W6G256",
             "W6G128",
@@ -636,15 +645,23 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(5, 6).unwrap(),
+        receipt_format_and_grid(3, true, 4, false).unwrap(),
         (
-            "W5G256",
-            "W6G128",
-            "symmetric, gate_up z = f16(-16 s), down z = f16(-32 s)".to_string(),
+            "TQ3G256",
+            "MQ4G128V2",
+            "symmetric, gate_up 3-bit TQ3 trellis, down z = f16(-8 s)".to_string(),
             5
         )
     );
-    assert!(receipt_format_and_grid(3, 4).is_err());
+    assert_eq!(
+        receipt_format_and_grid(2, false, 4, false).unwrap(),
+        (
+            "W2G256",
+            "MQ4G128V2",
+            "symmetric, gate_up 2-bit symmetric planar, down z = f16(-8 s)".to_string(),
+            5
+        )
+    );
 
     let mut rng = Rng(77);
     let (gate, down) = weights(&mut rng);
@@ -658,18 +675,33 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         std::env::temp_dir().join(format!("hipfire-gptq3-resume-bits-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    for (gu_b, dn_b) in [(4u8, 4u8), (5, 5), (6, 6), (5, 6), (6, 4)] {
-        let rec = rtn_record_with_codecs(0, 0, &w, gu_b, dn_b).unwrap();
-        let path = dir.join(format!("E000_b{gu_b}_{dn_b}.qxc"));
+    for (gu_b, gu_t, dn_b, dn_t) in [
+        (4u8, false, 4u8, false),
+        (5, false, 5, false),
+        (6, false, 6, false),
+        (3, false, 3, false),
+        (3, true, 4, false),
+        (2, false, 4, false),
+    ] {
+        let rec = rtn_record_with_codecs(0, 0, &w, gu_b, gu_t, dn_b, dn_t).unwrap();
+        let path = dir.join(format!("E000_b{gu_b}_{gu_t}_{dn_b}_{dn_t}.qxc"));
         fs::write(&path, rec.encode()).unwrap();
-        assert!(check_existing_record_bits(&path, gu_b, dn_b).is_ok());
-        assert!(check_existing_record_bits(&path, gu_b, if dn_b == 4 { 5 } else { 4 }).is_err());
+        let gu_c = MatrixCodec::from_bits_trellis(gu_b, gu_t).unwrap();
+        let dn_c = MatrixCodec::from_bits_trellis(dn_b, dn_t).unwrap();
+        assert!(check_existing_record_codecs(&path, gu_c, dn_c).is_ok());
+        let other = if dn_c == MatrixCodec::Mq4 {
+            MatrixCodec::W5
+        } else {
+            MatrixCodec::Mq4
+        };
+        assert!(check_existing_record_codecs(&path, gu_c, other).is_err());
     }
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
+    use crate::qwen4_expert_codes::MatrixCodec;
     let mut rng = Rng(53);
     let distribution = Distribution::new(&mut rng);
     let (gate, down) = weights(&mut rng);
@@ -685,7 +717,9 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
             alphas: DEFAULT_ALPHAS.to_vec(),
             awq_groups: false,
             bits: gu_bits,
+            trellis: false,
             down_bits,
+            down_trellis: false,
         };
         let (record, report) = solve_expert(0, 2, &w, &train, None, &config).unwrap();
         let obj = report.train.expect("train objective present");
@@ -705,24 +739,32 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: false,
         bits: 5,
+        trellis: false,
         down_bits: 5,
+        down_trellis: false,
     };
     let (prior, _) = solve_expert(0, 0, &w, &train, None, &prior_cfg).unwrap();
-    let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6).unwrap();
+    let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6, false).unwrap();
     assert_eq!(reused.gate_up, prior.gate_up);
-    assert_eq!(reused.down.bit_width().unwrap(), 6);
+    assert_eq!(reused.down.codec(), MatrixCodec::W6);
     assert!(reuse_report.train.unwrap().down.final_ < reuse_report.train.unwrap().down.rtn);
 
-    // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up bits mismatch.
+    // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up codec mismatch.
     let dir =
         std::env::temp_dir().join(format!("hipfire-gptq3-reuse-guard-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let write_receipt = |awq_groups: bool, sha: &str, bits: u8| {
+    let write_receipt = |awq_groups: bool, sha: &str, bits: u8, trellis: bool| {
+        let fmt = match (bits, trellis) {
+            (5, false) => "W5G256",
+            (3, true) => "TQ3G256",
+            _ => "MQ4G256V2",
+        };
         let receipt = json!({
             "bits": bits,
-            "gate_up": {"format": if bits == 5 { "W5G256" } else { "MQ4G256V2" }},
-            "method": {"awq_groups": awq_groups, "bits": bits},
+            "trellis": trellis,
+            "gate_up": {"format": fmt},
+            "method": {"awq_groups": awq_groups, "bits": bits, "trellis": trellis},
             "capture": {"train_receipt_sha256": sha},
             "records": [{"expert": 0, "group_alphas": if awq_groups { json!([0.2]) } else { Value::Null }}],
         });
@@ -732,16 +774,267 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         )
         .unwrap();
     };
-    write_receipt(false, "sha-aaa", 5);
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_ok());
-    // Refuses current --awq-groups.
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, true).is_err());
-    // Refuses capture SHA mismatch.
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false).is_err());
-    // Refuses gate_up bits mismatch.
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false).is_err());
-    // Refuses prior --awq-groups receipt.
-    write_receipt(true, "sha-aaa", 5);
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_err());
+    write_receipt(false, "sha-aaa", 5, false);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, false).is_ok());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, true).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false, false).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false, false).is_err());
+    write_receipt(false, "sha-aaa", 3, true);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 3, true, false).is_ok());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 3, false, false).is_err());
+    write_receipt(true, "sha-aaa", 5, false);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, false).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let config = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: false,
+        down_bits: 3,
+        down_trellis: false,
+    };
+    let (record, report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &config,
+    )
+    .unwrap();
+    let obj = report.train.expect("train objective present");
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+    let packed_gu = record.gate_up.pack_w3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 50);
+    let packed_dn = record.down.pack_w3().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 50);
+    // Verify packed bytes decode identically through hipfire_runtime::mq_i4 (W3).
+    let decoded = hipfire_runtime::mq_i4::decode_tensor(
+        hipfire_runtime::mq_i4::MqI4Profile::MQ3_R128,
+        HIDDEN,
+        INTER,
+        &packed_dn,
+    )
+    .unwrap();
+    assert_eq!(decoded.scale_bits, record.down.scales);
+    for idx in 0..HIDDEN * INTER {
+        let want = if record.down.scales[idx / GROUP] == 0 {
+            4
+        } else {
+            record.down.code(idx)
+        };
+        assert_eq!(decoded.codes[idx], want, "mismatch at index {idx}");
+    }
+}
+
+#[test]
+fn tq3_qtip_solve_beats_rtn_and_w3_and_roundtrips_qxc1_v4() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let w3_cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: false,
+        down_bits: 3,
+        down_trellis: false,
+    };
+    let (_, w3_report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &w3_cfg,
+    )
+    .unwrap();
+    let tq3_cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: true,
+        down_bits: 3,
+        down_trellis: true,
+    };
+    let (record, tq3_report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &tq3_cfg,
+    )
+    .unwrap();
+    let w3_obj = w3_report.train.expect("w3 train objective");
+    let tq3_obj = tq3_report.train.expect("tq3 train objective");
+    eprintln!(
+        "gate_up: TQ3-RTN={:.4} -> TQ3-QTIP={:.4} (W3-GPTQ3={:.4}); down: TQ3-RTN={:.4} -> TQ3-QTIP={:.4} (W3-GPTQ3={:.4})",
+        tq3_obj.gate_up.rtn,
+        tq3_obj.gate_up.final_,
+        w3_obj.gate_up.final_,
+        tq3_obj.down.rtn,
+        tq3_obj.down.final_,
+        w3_obj.down.final_,
+    );
+    assert!(
+        tq3_obj.gate_up.final_ < tq3_obj.gate_up.rtn,
+        "TQ3-QTIP gate_up must beat TQ3-RTN"
+    );
+    assert!(
+        tq3_obj.down.final_ < tq3_obj.down.rtn,
+        "TQ3-QTIP down must beat TQ3-RTN"
+    );
+    assert!(
+        tq3_obj.gate_up.final_ < w3_obj.gate_up.final_,
+        "TQ3-QTIP gate_up must beat W3-GPTQ3"
+    );
+    assert!(
+        tq3_obj.down.final_ < w3_obj.down.final_,
+        "TQ3-QTIP down must beat W3-GPTQ3"
+    );
+
+    // Roundtrip through QXC1 v4 wire bytes and pack_tq3().
+    let encoded = record.encode();
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_tq3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 52);
+    let packed_dn = decoded.down.pack_tq3().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 52);
+}
+
+#[test]
+fn asymmetric_tq3_gate_up_mq4_down_roundtrips_qxc1_v5() {
+    let mut rng = Rng(43);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        trellis: true,
+        down_bits: 4,
+        down_trellis: false,
+    };
+    let (record, report) = solve_expert(
+        0,
+        2,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let obj = report.train.expect("asymmetric train objective");
+    eprintln!(
+        "asym TQ3+MQ4 (alpha={:.2}): gate_up {:.4} -> {:.4}; down {:.4} -> {:.4}",
+        report.alpha, obj.gate_up.rtn, obj.gate_up.final_, obj.down.rtn, obj.down.final_
+    );
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+
+    let encoded = record.encode();
+    let version = u32::from_le_bytes(encoded[4..8].try_into().unwrap());
+    assert_eq!(version, crate::qwen4_expert_codes::RECORD_VERSION_MIXED);
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_tq3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 52);
+    let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
+}
+
+#[test]
+fn asymmetric_w2_gate_up_mq4_down_solve_and_pack_roundtrip() {
+    let mut rng = Rng(47);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 2,
+        trellis: false,
+        down_bits: 4,
+        down_trellis: false,
+    };
+    let (record, report) = solve_expert(
+        0,
+        3,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let obj = report.train.expect("w2+mq4 train objective");
+    eprintln!(
+        "asym W2+MQ4 (alpha={:.2}): gate_up {:.4} -> {:.4}; down {:.4} -> {:.4}",
+        report.alpha, obj.gate_up.rtn, obj.gate_up.final_, obj.down.rtn, obj.down.final_
+    );
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+
+    let encoded = record.encode();
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_w2().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 34);
+    let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
+
+    // Verify packed W2 wire bytes decode to the exact same 2-bit codes and f16 scales.
+    let codes_bytes = (2 * INTER) * (HIDDEN / 4);
+    for g in 0..((2 * INTER) * (HIDDEN / 128)) {
+        let sc = u16::from_le_bytes([
+            packed_gu[codes_bytes + g * 2],
+            packed_gu[codes_bytes + g * 2 + 1],
+        ]);
+        assert_eq!(sc, decoded.gate_up.scales[g]);
+        for j in 0..128 {
+            let c_packed = (packed_gu[g * 32 + (j / 4)] >> ((j % 4) * 2)) & 0x3;
+            let nib = decoded.gate_up.nibbles[g * 64 + (j / 2)];
+            let c_rec = if j % 2 == 0 { nib & 0x0f } else { nib >> 4 };
+            if sc != 0 {
+                assert_eq!(c_packed, c_rec, "group {g} weight {j}");
+            }
+        }
+    }
 }

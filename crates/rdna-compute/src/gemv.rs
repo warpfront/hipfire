@@ -16939,6 +16939,24 @@ impl Gpu {
             && k == 2048;
         let use_nolds = layout != crate::Qwen4ExpertLayout::Mq4 || nolds_gfx1100 || nolds_gfx1201;
         let (module, src, func_name) = match layout {
+            crate::Qwen4ExpertLayout::Tq3 => (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_tq3g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::W3 => (
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_w3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_w3g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
             crate::Qwen4ExpertLayout::W6 => (
                 "gemv_w6_moe_k8_gfx12",
                 kernels::GEMV_W6_MOE_K8_GFX12_SRC,
@@ -16955,6 +16973,15 @@ impl Gpu {
                     "gemv_w5g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
                 } else {
                     "gemv_w5g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::W2 => (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
                 },
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
@@ -17285,6 +17312,16 @@ impl Gpu {
         }
         self.bind_thread()?;
         let (module, src, func_name) = match self.expert_layout {
+            crate::Qwen4ExpertLayout::Tq3 => (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                "gemv_tq3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::W3 => (
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                "gemv_w3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
             crate::Qwen4ExpertLayout::W6 => (
                 "gemv_w6_moe_k8_gfx12",
                 kernels::GEMV_W6_MOE_K8_GFX12_SRC,
@@ -17294,6 +17331,11 @@ impl Gpu {
                 "gemv_w5_moe_k8_gfx12",
                 kernels::GEMV_W5_MOE_K8_GFX12_SRC,
                 "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::W2 => (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201",
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
                 "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
@@ -18579,7 +18621,25 @@ impl Gpu {
                 "gemv_mq4g128v2_moe_ninepath_d4: operand spans too small",
             ));
         }
-        let (module, src, func) = match self.expert_layout {
+        let (module, src, func) = match self.down_expert_layout {
+            crate::Qwen4ExpertLayout::Tq3 => (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_tq3g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_tq3g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::W3 => (
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_w3g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_w3g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
             crate::Qwen4ExpertLayout::W6 => (
                 "gemv_w6_moe_k8_gfx12",
                 kernels::GEMV_W6_MOE_K8_GFX12_SRC,
@@ -18596,6 +18656,15 @@ impl Gpu {
                     "gemv_w5g128_moe_ninepath_d4_bf16rt_gfx1201"
                 } else {
                     "gemv_w5g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::W2 => (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_w2g128_moe_ninepath_d4_gfx1201"
                 },
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (

@@ -148,10 +148,16 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::MQ6G256V2
             | DType::MFP4G32E8SOA
             | DType::Q8_0
+            | DType::TQ3G256
+            | DType::TQ3G128
+            | DType::W3G256
+            | DType::W3G128
             | DType::W6G256
             | DType::W6G128
             | DType::W5G256
             | DType::W5G128
+            | DType::W2G256
+            | DType::W2G128
     )
 }
 
@@ -336,10 +342,16 @@ fn qwen4_quant_source() -> DTypeConstraint {
         DType::BF16,
         ROUTED_GATE_UP_DTYPE,
         ROUTED_DOWN_DTYPE,
+        DType::TQ3G256,
+        DType::TQ3G128,
+        DType::W3G256,
+        DType::W3G128,
         DType::W6G256,
         DType::W6G128,
         DType::W5G256,
         DType::W5G128,
+        DType::W2G256,
+        DType::W2G128,
     ])
 }
 
@@ -3226,7 +3238,12 @@ impl Qwen4Weights {
             .filter(|taken| is_routed_expert_tensor(&taken.key.name))
         {
             if let WeightHandle::Resident(tensor) = &taken.handle {
-                if tensor.dtype.is_w5() || tensor.dtype.is_w6() {
+                if tensor.dtype.is_w2()
+                    || tensor.dtype.is_w3()
+                    || tensor.dtype.is_w5()
+                    || tensor.dtype.is_w6()
+                    || tensor.dtype.is_tq3()
+                {
                     continue;
                 }
                 if tensor.dtype.is_mq4_planar() {
@@ -5991,10 +6008,16 @@ mod tests {
             DType::BF16,
             DType::MQ4G256V2,
             DType::MQ4G128V2,
+            DType::TQ3G256,
+            DType::TQ3G128,
+            DType::W3G256,
+            DType::W3G128,
             DType::W6G256,
             DType::W6G128,
             DType::W5G256,
             DType::W5G128,
+            DType::W2G256,
+            DType::W2G128,
         ]);
         let col = ShardPolicy::ColumnShard { axis: 0 };
         let rep = ShardPolicy::Replicate;
