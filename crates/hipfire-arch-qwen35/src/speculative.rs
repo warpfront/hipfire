@@ -880,11 +880,10 @@ impl ModelSlot {
         // strand those requests' state. A request leaving the batch for the
         // singleton spec route first swaps its owners into the bundle
         // (`Qwen35RequestState::swap_with_bundle`) and the driver parks the
-        // store before entering this seam.
-        if bundle.qwen35_decode_batch.is_some()
-            || bundle.vmm_store.is_some()
-            || bundle.engine.has_lanes()
-        {
+        // store before entering this seam. Engine lanes ride along in
+        // `engine`, so a load with staged engine lanes still calibrates its
+        // speculative floor on the resident state (HIPF-1597).
+        if bundle.qwen35_decode_batch.is_some() || bundle.vmm_store.is_some() {
             return Err((
                 bundle,
                 "ModelSlot::from_bundle: batch state is staged on the bundle; park it before speculative takeover"
