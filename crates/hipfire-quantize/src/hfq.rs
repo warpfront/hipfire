@@ -73,6 +73,10 @@ impl QuantType {
             55 => Some(Self::FP8E4M3B128),
             56 => Some(Self::FP8E4M3PT),
             57 => Some(Self::HC8E4M3Row),
+            62 => Some(Self::W6G256),
+            63 => Some(Self::W6G128),
+            64 => Some(Self::W5G256),
+            65 => Some(Self::W5G128),
             131 => Some(Self::MQ3I4G128R256),
             132 => Some(Self::MQ3I4G128R128),
             133 => Some(Self::MQ2I4G128R256),
@@ -257,6 +261,14 @@ pub(crate) enum QuantType {
     /// (`4*m`); decode `q * s`. Layout in `docs/quant-formats/hc8-e4m3-row.md`;
     /// built by `hipfire-quantize hc8 build`.
     HC8E4M3Row = 57,
+    /// W6-G256 (qt=62): FWHT-256 6.125 bpw symmetric planar W6 (`sc*(q-32)`, 98 B/128 weights effective).
+    W6G256 = 62,
+    /// W6-G128 (qt=63): FWHT-128 6.125 bpw symmetric planar W6 (`sc*(q-32)`, 98 B/128 weights effective).
+    W6G128 = 63,
+    /// W5-G256 (qt=64): FWHT-256 5.125 bpw symmetric planar W5 (`sc*(q-16)`, 82 B/128 weights effective).
+    W5G256 = 64,
+    /// W5-G128 (qt=65): FWHT-128 5.125 bpw symmetric planar W5 (`sc*(q-16)`, 82 B/128 weights effective).
+    W5G128 = 65,
     /// MQ3-I4 gate/up (qt=131, DESIGN F1/F2): W3 grid ±{1,3,5,7} (3-bit planar
     /// codes) + per-128 f16 scales, R256 FWHT (seeds 42/1042). Tensor bytes are
     /// `[codes plane M*K*3/8][scales plane M*K/128 f16]`. Typed-qwen4 expert

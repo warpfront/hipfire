@@ -1145,6 +1145,10 @@ pub(crate) fn source_dtype(dtype: &str) -> Result<DType, String> {
         "MQ4G128V2" => DType::MQ4G128V2,
         "MQ4G256V2P" => DType::MQ4G256V2P,
         "MQ4G128V2P" => DType::MQ4G128V2P,
+        "W6G256" => DType::W6G256,
+        "W6G128" => DType::W6G128,
+        "W5G256" => DType::W5G256,
+        "W5G128" => DType::W5G128,
         "MQ4CG256" => DType::MQ4CG256,
         "MQ6G256V2" => DType::MQ6G256V2,
         "MQ5G256V2" => DType::MQ5G256V2,
@@ -1216,6 +1220,10 @@ fn quant_block_bytes(dtype: DType) -> usize {
         DType::Q4K => 144,
         DType::HFQ4G256 | DType::MQ4G256 | DType::MQ4G256V2 => 136,
         DType::MQ4G128V2 => 68,
+        DType::W6G256 => 196,
+        DType::W6G128 => 98,
+        DType::W5G256 => 164,
+        DType::W5G128 => 82,
         DType::MQ4CG256 => 136,
         DType::HFQ6G256 | DType::MQ6G256 | DType::MQ6G256V2 => 200,
         DType::Q8_0 => 34,
@@ -1280,6 +1288,10 @@ pub(crate) fn expected_payload_bytes(
     let k_alignment = match dtype {
         DType::MQ4G256V2 => 256usize,
         DType::MQ4G128V2 => 1,
+        DType::W6G256 => 256usize,
+        DType::W6G128 => 128usize,
+        DType::W5G256 => 256usize,
+        DType::W5G128 => 128usize,
         // `[rows, K]` matrices only: the MQ4 FWHT rotation spans whole
         // 256-element groups of a row. Higher ranks are packed flat, e.g. the
         // GDN conv1d `[C, 1, 4]` (K = 4) in A3B mq4r files.
@@ -2583,6 +2595,9 @@ fn arena_entry_refusal(entry: &WeightEntry) -> Option<&'static str> {
     ) {
         return Some("is an expert-sharded tensor");
     }
+    if entry.dtype.is_mq4_planar() {
+        return Some("is a drop-zero planar repack tensor");
+    }
     if range_tail_pad(entry) != 0 {
         return Some("carries a zeroed tail pad past its payload");
     }
@@ -3120,6 +3135,61 @@ where
                 };
             store.note_logical_bytes(&key, logical);
             let projection = projection_for(entry, ep.rank, ep.ranks, dtype);
+            if let Err(reason) = store.insert(key, WeightHandle::Resident(tensor), projection) {
+                return Err(rollback_fulfill_error(
+                    store,
+                    gpu,
+                    fulfill_entry_error(entry, reason.to_string()),
+                ));
+            }
+            if test_support::record_resident_upload() {
+                return Err(rollback_fulfill_error(
+                    store,
+                    gpu,
+                    fulfill_entry_error(entry, "test fault injected after resident upload"),
+                ));
+            }
+            continue;
+        }
+        // Single-card DESIGN F1 drop-zero planar repack (`MQ4G256V2P` / `MQ4G128V2P`): reuse the
+        // checked host-side planar repacker with `rank=0, ranks=1` so every expert in the stack
+        // is verified symmetric and uploaded compactly without zero-points.
+        if ep.is_none()
+            && entry.dtype.is_mq4_planar()
+            && matches!(entry.policy, ShardPolicy::Replicate)
+            && entry.logical_shape.len() == 3
+        {
+            let n_experts = entry.logical_shape[0];
+            let payload = match source(entry) {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    return Err(rollback_fulfill_error(
+                        store,
+                        gpu,
+                        fulfill_entry_error(entry, format!("source read failed: {reason}")),
+                    ));
+                }
+            };
+            let single = EpFulfill { rank: 0, ranks: 1 };
+            let (tensor, dtype, logical) = match upload_expert_compact(
+                gpu,
+                entry,
+                single,
+                n_experts,
+                ExpertAssign::Stride,
+                payload,
+            ) {
+                Ok(uploaded) => uploaded,
+                Err(reason) => {
+                    return Err(rollback_fulfill_error(
+                        store,
+                        gpu,
+                        fulfill_entry_error(entry, reason),
+                    ));
+                }
+            };
+            store.note_logical_bytes(&key, logical);
+            let projection = projection_for(entry, 0, 1, dtype);
             if let Err(reason) = store.insert(key, WeightHandle::Resident(tensor), projection) {
                 return Err(rollback_fulfill_error(
                     store,
