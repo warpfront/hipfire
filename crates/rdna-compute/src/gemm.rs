@@ -86,6 +86,44 @@ fn q8_0_gfx906_few_row_selected(
     is_gfx906 && (2..=few_row_limit).contains(&route_rows) && n <= few_row_limit
 }
 
+/// gfx906 HIPF-1678 head arm: wide-weight small-batch Q8_0 calls route to
+/// [`Gpu::gemm_q8_0_batched_wide_exact`] (weight load shared across up to 8
+/// rows) instead of the scalar [`Gpu::gemm_q8_0_batched`] fallthrough, which
+/// issues all 64 predicated batch slots per weight load at any `n`. Pure; the
+/// single place the gate is decided. Takes the capability bool, not the arch
+/// string (the direction ratchet rejects new `arch == "gfx906"` literals in
+/// src). Must sit before the HIPF-1663 few-row per-row arm when both are
+/// present: both gates accept m >= 32768, k > 1536, n = 2..8, and wide_exact
+/// wins that class at every batch.
+fn q8_0_gfx906_wide_head_selected(is_gfx906: bool, n: usize, m: usize, k: usize) -> bool {
+    is_gfx906 && n <= 16 && m >= 32768 && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K && k % 32 == 0
+}
+
+/// gfx906 HIPF-1678 MQ4 arm: wide-projection batched calls route to zero-init
+/// Y plus [`Gpu::gemm_hfq4g256_residual_mmq_gfx906`] instead of the scalar
+/// [`Gpu::gemm_hfq4g256`] fallthrough. Pure; the single place the gate is
+/// decided (the `mmq_screen` consult stays at the call site, mirroring the
+/// residual dispatcher). The `capture` parameter follows the
+/// [`q8_0_exact_verify_scope`] convention: the call site passes
+/// `self.graphs.capture_mode`, which the railgun-cert recording inventory
+/// counts at the call site.
+fn hfq4g256_gfx906_mmq_selected(
+    is_gfx906: bool,
+    batch_size: usize,
+    m: usize,
+    k: usize,
+    fp16_disabled: bool,
+    capture: bool,
+) -> bool {
+    is_gfx906
+        && (4..=16).contains(&batch_size)
+        && m >= 6_656
+        && k >= 6_656
+        && k % 256 == 0
+        && !fp16_disabled
+        && !capture
+}
+
 fn q8_0_verify_extents(m: usize, k: usize, rows: usize) -> Option<[usize; 3]> {
     if m == 0
         || m > i32::MAX as usize
@@ -24485,14 +24523,14 @@ impl Gpu {
         // different summation order, ~1e-6 relative drift); greedy ids
         // stayed equal to the pre-change route on the tested prompts
         // (HIPF-1678 evidence), which is not a byte-equality guarantee.
-        if (4..=16).contains(&batch_size)
-            && m >= 6_656
-            && k >= 6_656
-            && k % 256 == 0
-            && self.arch_caps.is_gfx906()
-            && !self.flags.fp16_disabled
-            && !self.graphs.capture_mode
-        {
+        if hfq4g256_gfx906_mmq_selected(
+            self.arch_caps.is_gfx906(),
+            batch_size,
+            m,
+            k,
+            self.flags.fp16_disabled,
+            self.graphs.capture_mode,
+        ) {
             let use_mmq = if self.mmq_screen.enabled {
                 self.mmq_screen_weight(a_raw, m, k)
             } else {
@@ -27191,12 +27229,7 @@ impl Gpu {
         // names the lm_head shape class (wide M, K above the wide-GEMV domain)
         // so the HIPF-1663 few-row per-row arm keeps every other shape
         // untouched; this arm must sit before that arm when both are present.
-        if self.arch_caps.is_gfx906()
-            && n <= 16
-            && m >= 32768
-            && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
-            && k % 32 == 0
-        {
+        if q8_0_gfx906_wide_head_selected(self.arch_caps.is_gfx906(), n, m, k) {
             return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);
         }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all
@@ -55412,6 +55445,117 @@ mod tests {
             .unwrap();
         assert!(method.contains("q8_0_gfx906_few_row_selected("));
         assert!(method.contains("self.arch_caps.is_gfx906()"));
+    }
+
+    #[test]
+    fn q8_0_gfx906_wide_head_gate_boundaries_and_call_site() {
+        // Exhaustive over the boundary space against an independently
+        // written expression: every single-condition mutant (arch, n bound,
+        // m bound, k bound, alignment) flips at least one cell (HIPF-1726
+        // reviewer mutant kill: 5/5 head mutants over 5,712 cases).
+        for is_gfx906 in [false, true] {
+            for n in [0, 1, 2, 8, 16, 17, 64, usize::MAX] {
+                for m in [0, 32767, 32768, 32769, 202048, usize::MAX] {
+                    for k in [0, 32, 1536, 1537, 1568, 2592, 6656, usize::MAX] {
+                        let want = is_gfx906
+                            && n <= 16
+                            && m >= 32768
+                            && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
+                            && k % 32 == 0;
+                        assert_eq!(
+                            q8_0_gfx906_wide_head_selected(is_gfx906, n, m, k),
+                            want,
+                            "is_gfx906={is_gfx906} n={n} m={m} k={k}",
+                        );
+                    }
+                }
+            }
+        }
+        // Call-site pin: the arm fires inside `gemm_q8_0_batched_f32_chunked`
+        // BEFORE the scalar fallthrough, so a future few-row per-row arm
+        // merged at the same fallthrough (HIPF-1663) cannot silently take
+        // the lm_head class first; the GPU contract test pins the byte-level
+        // order against that arm.
+        let source = include_str!("gemm.rs");
+        let method = source
+            .split("pub fn gemm_q8_0_batched_f32_chunked(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        let arm = method.find("q8_0_gfx906_wide_head_selected(").unwrap();
+        let fallthrough = method
+            .find("self.gemm_q8_0_batched(a_raw, x, y, m, k, n)")
+            .unwrap();
+        assert!(
+            arm < fallthrough,
+            "head arm must sit before the scalar fallthrough"
+        );
+        assert!(method.contains("return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);"));
+    }
+
+    #[test]
+    fn hfq4g256_gfx906_mmq_gate_boundaries_and_call_site() {
+        // Exhaustive over the boundary space against an independently
+        // written expression (HIPF-1726 reviewer mutant kill: 7/7 MQ4
+        // mutants — arch, both batch limits, m, k, alignment, capture).
+        for is_gfx906 in [false, true] {
+            for b in [0, 1, 3, 4, 5, 16, 17, 192, usize::MAX] {
+                for m in [0, 6655, 6656, 6657, 19968, usize::MAX] {
+                    for k in [0, 256, 6655, 6656, 6657, 19968, usize::MAX] {
+                        for fp16_disabled in [false, true] {
+                            for capture in [false, true] {
+                                let want = is_gfx906
+                                    && (4..=16).contains(&b)
+                                    && m >= 6_656
+                                    && k >= 6_656
+                                    && k % 256 == 0
+                                    && !fp16_disabled
+                                    && !capture;
+                                assert_eq!(
+                                    hfq4g256_gfx906_mmq_selected(
+                                        is_gfx906,
+                                        b,
+                                        m,
+                                        k,
+                                        fp16_disabled,
+                                        capture
+                                    ),
+                                    want,
+                                    "is_gfx906={is_gfx906} b={b} m={m} k={k} \
+                                     fp16_disabled={fp16_disabled} capture={capture}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Call-site pin: the arm fires inside `gemm_hfq4g256_batched_lmhead`
+        // before the scalar fallthrough, and the `capture_mode` consult stays
+        // at the call site (the railgun-cert recording inventory counts the
+        // token there, SITES row `gemm_hfq4g256_batched_lmhead`).
+        let source = include_str!("gemm.rs");
+        let method = source
+            .split("pub fn gemm_hfq4g256_batched_lmhead(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        let arm = method.find("hfq4g256_gfx906_mmq_selected(").unwrap();
+        let fallthrough = method
+            .find("self.gemm_hfq4g256(a_raw, x, y, m, k, batch_size)")
+            .unwrap();
+        assert!(
+            arm < fallthrough,
+            "MQ4 arm must sit before the scalar fallthrough"
+        );
+        assert!(method.contains("self.graphs.capture_mode"));
+        assert!(method.contains(
+            "return self.gemm_hfq4g256_residual_mmq_gfx906(a_raw, x, y, m, k, batch_size);"
+        ));
     }
 
     #[test]
