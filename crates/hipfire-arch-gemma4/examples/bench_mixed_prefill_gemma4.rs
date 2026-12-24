@@ -13,12 +13,16 @@
 //!        [--lanes 4] [--pos 800] [--iters 10] [--max-seq 4608] [--profile]
 //! Lane `r` decodes at `pos + 37 * r` in lanes of `max_seq` rows; the KV rows
 //! are whatever the arena holds (zeros), which does not change the work.
+//! The proxies match the production heads (HIPF-1690): the per-row and
+//! batched head micro-benches end in one batched argmax over the whole block
+//! like forward_rows_impl, the batched head chunks at the few-row route like
+//! q8_head_rows, and the pure prefill runs forward_rows_device with the head
+//! on device so no arm pays a host logits download the others do not.
 
 use hipfire_arch_gemma4::config::Gemma4Config;
 use hipfire_arch_gemma4::forward::{
-    forward_lane_rows, forward_mixed_prefill_lanes_device, LaneRows,
+    forward_lane_rows, forward_mixed_prefill_lanes_device, forward_rows_device, LaneRows,
 };
-use hipfire_arch_gemma4::forward_batch;
 use hipfire_arch_gemma4::gemma4::{Gemma4State, Gemma4Weights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::KvCache;
@@ -40,6 +44,10 @@ fn main() {
         .map(|s| s.parse().unwrap())
         .collect();
     let k: usize = arg("--lanes").map_or(4, |s| s.parse().unwrap());
+    assert!((1..=64).contains(&k), "--lanes must be in 1..=64");
+    // Active-lane mask for k lanes; u64::MAX >> (64 - k) stays correct at
+    // k = 64, where (1u64 << k) - 1 overflows to 0 (HIPF-1690).
+    let active_mask: u64 = u64::MAX >> (64 - k);
     let pos: usize = arg("--pos").map_or(800, |s| s.parse().unwrap());
     let iters: usize = arg("--iters").map_or(10, |s| s.parse().unwrap());
     let max_seq: usize = arg("--max-seq").map_or(4608, |s| s.parse().unwrap());
@@ -81,36 +89,45 @@ fn main() {
 
     // The per-row lane LM head loop of forward_rows_impl, timed alone on
     // zero rows (the cost is shape-bound, not data-bound): k single-row
-    // rmsnorm + gemv + softcap steps, then one batched argmax.
+    // rmsnorm + gemv + softcap steps into a [k * vocab] block, then ONE
+    // batched argmax over the block, exactly like the production per-row arm
+    // (which also runs a single argmax_f32_batched over all lane rows).
     let dim = cfg.dim;
     let vocab = cfg.vocab_size;
     let x_rows = gpu.zeros(&[k * dim], DType::F32).unwrap();
     let normed = gpu.zeros(&[dim], DType::F32).unwrap();
-    let row_logits = gpu.zeros(&[vocab], DType::F32).unwrap();
+    let row_logits = gpu.zeros(&[k * vocab], DType::F32).unwrap();
     let per_row_head = time(&mut gpu, &mut |gpu| {
         for i in 0..k {
             let x_row = x_rows.sub_offset(i * dim, dim);
+            let logits_row = row_logits.sub_offset(i * vocab, vocab);
             gpu.rmsnorm_f32(&x_row, &weights.final_norm, &normed, cfg.norm_eps)
                 .unwrap();
-            hipfire_runtime::llama::weight_gemv(gpu, &weights.lm_head, &normed, &row_logits)
+            hipfire_runtime::llama::weight_gemv(gpu, &weights.lm_head, &normed, &logits_row)
                 .unwrap();
             if cfg.final_logit_softcapping > 0.0 {
-                gpu.logit_softcap_f32(&row_logits, vocab, cfg.final_logit_softcapping)
+                gpu.logit_softcap_f32(&logits_row, vocab, cfg.final_logit_softcapping)
                     .unwrap();
             }
-            gpu.argmax_f32_batched(&row_logits, &top1.sub_offset(i, 1), vocab, 1)
-                .unwrap();
         }
+        gpu.argmax_f32_batched(&row_logits, &top1, vocab, k)
+            .unwrap();
     });
     println!("per-row lane head loop {k} rows: {per_row_head:.2} ms");
 
     // The batched alternative: one rmsnorm over the k rows, one batched Q8
-    // head read (chunked at the few-row route like q8_head_rows), one
-    // softcap over the whole block, one batched argmax.
+    // head read chunked at the few-row route exactly like q8_head_rows (one
+    // chunk of all rows off gfx1151), one softcap over the whole block, one
+    // batched argmax.
     if weights.lm_head.gpu_dtype == DType::Q8_0 {
         let normed_k = gpu.zeros(&[k * dim], DType::F32).unwrap();
         let logits_k = gpu.zeros(&[k * vocab], DType::F32).unwrap();
         let (m, kk) = (weights.lm_head.m, weights.lm_head.k);
+        let chunk = if gpu.arch_caps.is_gfx1151() {
+            rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS
+        } else {
+            k
+        };
         let batched_head = time(&mut gpu, &mut |gpu| {
             gpu.rmsnorm_batched(
                 &x_rows,
@@ -121,8 +138,18 @@ fn main() {
                 cfg.norm_eps,
             )
             .unwrap();
-            gpu.gemm_q8_0_batched_f32_chunked(&weights.lm_head.buf, &normed_k, &logits_k, m, kk, k)
+            for start in (0..k).step_by(chunk) {
+                let n = chunk.min(k - start);
+                gpu.gemm_q8_0_batched_f32_chunked(
+                    &weights.lm_head.buf,
+                    &normed_k.sub_offset(start * kk, n * kk),
+                    &logits_k.sub_offset(start * m, n * m),
+                    m,
+                    kk,
+                    n,
+                )
                 .unwrap();
+            }
             if cfg.final_logit_softcapping > 0.0 {
                 gpu.logit_softcap_f32(&logits_k, k * vocab, cfg.final_logit_softcapping)
                     .unwrap();
@@ -188,7 +215,8 @@ fn main() {
         all_tokens.extend_from_slice(&lane_tokens);
 
         let t_prefill = time(&mut gpu, &mut |gpu| {
-            forward_batch(&cfg, &weights, &mut state, gpu, &prompt_tokens, pos).unwrap();
+            forward_rows_device(&cfg, &weights, &mut state, gpu, &prompt_tokens, pos, true)
+                .unwrap();
         });
         let t_mixed = time(&mut gpu, &mut |gpu| {
             forward_mixed_prefill_lanes_device(
@@ -204,7 +232,7 @@ fn main() {
                     kv_sliding: &sliding,
                     kv_full: &full,
                     positions: &lane_positions,
-                    active_mask: (1u64 << k) - 1,
+                    active_mask,
                     row_lanes: None,
                     head: Some(EpochHead {
                         logits: &logits,
@@ -228,7 +256,7 @@ fn main() {
                     kv_sliding: &sliding,
                     kv_full: &full,
                     positions: &lane_positions,
-                    active_mask: (1u64 << k) - 1,
+                    active_mask,
                     row_lanes: None,
                     head: Some(EpochHead {
                         logits: &logits,
@@ -249,7 +277,7 @@ fn main() {
                     kv_sliding: &sliding,
                     kv_full: &full,
                     positions: &lane_positions,
-                    active_mask: (1u64 << k) - 1,
+                    active_mask,
                     row_lanes: None,
                     head: Some(EpochHead {
                         logits: &logits,
@@ -286,7 +314,7 @@ fn main() {
                             kv_sliding: &sliding,
                             kv_full: &full,
                             positions: &lane_positions,
-                            active_mask: (1u64 << k) - 1,
+                            active_mask,
                             row_lanes: None,
                             head: Some(EpochHead {
                                 logits: &logits,
@@ -296,7 +324,8 @@ fn main() {
                     )
                     .unwrap();
                 } else {
-                    forward_batch(&cfg, &weights, &mut state, gpu, &prompt_tokens, pos).unwrap();
+                    forward_rows_device(&cfg, &weights, &mut state, gpu, &prompt_tokens, pos, true)
+                        .unwrap();
                 }
                 let mut agg =
                     std::collections::BTreeMap::<(String, String), (f64, usize, usize)>::new();

@@ -1316,14 +1316,25 @@ fn forward_rows_impl(
                 .head
                 .ok_or("gemma4 lane rows without hidden rows take a head")?;
             let vocab = cfg.vocab_size;
-            if is_mixed && weights.lm_head.gpu_dtype == DType::Q8_0 {
-                // Mixed tick (HIPF-1611): one norm over the lane rows, one
-                // batched Q8 head read for all of them (chunked at the few-row
-                // route on gfx1151), one softcap, one device argmax. The
+            if is_mixed && weights.lm_head.gpu_dtype == DType::Q8_0 && gpu.arch_caps.is_gfx1151() {
+                // Mixed tick on gfx1151 (HIPF-1611): one norm over the lane
+                // rows, one batched Q8 head read for all of them (chunked at
+                // the few-row route), one softcap, one device argmax. The
                 // vocabulary weights are read once per chunk instead of once
-                // per row. The prompt's last row keeps the single-row head
-                // below (Gate E1 compares its logits bit-for-bit). The pure
-                // lane forward keeps the per-row head (HIPF-545).
+                // per row. The arch gate matters: on gfx1151 the chunked
+                // dispatch is bitwise-equal to the per-row gemv (tests/
+                // lane_head_hw.rs), while other archs can fall back to the
+                // scalar batched GEMM, whose reduction order differs at
+                // K <= 1536 (HIPF-1690). The prompt's last row keeps the
+                // single-row head below (Gate E1 compares its logits
+                // bit-for-bit). The pure lane forward keeps the per-row head
+                // (HIPF-545). The full output span is checked once up front
+                // so the chunk sub_offsets below cannot panic on a short
+                // buffer (HIPF-1690 N1; the per-row arm returns Err via
+                // try_sub_offset).
+                out.logits
+                    .try_sub_offset(0, lane_rows * vocab)
+                    .map_err(|e| format!("gemma4 lane head logits span: {e}"))?;
                 let normed = bufs.alloc(lane_rows * dim, "lane_head_normed")?;
                 let x_lanes = x.sub_offset(prefill_rows * dim, lane_rows * dim);
                 gpu.rmsnorm_batched(&x_lanes, &weights.final_norm, &normed, lane_rows, dim, eps)
