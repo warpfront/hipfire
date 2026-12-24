@@ -607,7 +607,6 @@ impl LaneStore {
                     picks: &picks,
                 },
                 positions: &positions,
-                rope_positions: None,
                 row_slot: None,
                 active_mask: mask,
             },
