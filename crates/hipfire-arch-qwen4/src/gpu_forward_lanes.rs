@@ -115,7 +115,7 @@ use crate::gpu_forward::ep_wave::{
 use crate::gpu_forward::g942_lanes;
 use crate::gpu_forward::{
     bind_ep_lane_gather, ep_lane, ep_lane_buffer, ep_lane_check_invocations, ep_lane_moe_rows,
-    lane_layer_moe,
+    lane_layer_moe, Moe35bVerifyPlan,
 };
 use crate::gpu_forward::{
     decode_copy, dense_ref, hyper_read_desc, invalid, layer_desc, matrix_view, ple_desc,
@@ -126,9 +126,9 @@ use crate::gpu_forward::{
 use crate::mesh_lane_protocol::pack_classed_row_groups;
 use crate::ple_stage::ple_async_upload;
 use crate::program::{
-    execute_final_hyper, execute_lm_head, seal_moe_for_layer, validate_final_hyper,
-    validate_lm_head, Qwen4AttentionWeights, Qwen4FfnBinding, Qwen4LayerDescription,
-    Qwen4LayerScratch, Qwen4ProgramDims,
+    execute_final_hyper, execute_lm_head, seal_moe_batched_rows_for_layer, seal_moe_for_layer,
+    validate_final_hyper, validate_lm_head, Qwen4AttentionWeights, Qwen4FfnBinding,
+    Qwen4LayerDescription, Qwen4LayerScratch, Qwen4ProgramDims,
 };
 use crate::state::Qwen4State;
 use hipfire_dispatch::context::DispatchCtx;
@@ -448,16 +448,19 @@ pub const GFX1151_MOE35B_HIP717_LANE_RECEIPT: &str =
 /// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B single-device rows:
 /// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
 /// fixture, contexts 64/512/2048, on the F32 and the Q8 GDN state. Every lane at 1..8 lanes
-/// matched the singleton's logits, ids and state bytes with every stage per lane; each row-local
-/// stage shared alone was identical except the MoE (the few-row grouped gate/up is not the
-/// single-row decode twin the singleton runs, so the 35B's MoE stays per lane here); the
-/// combined policy of the identical stages passed at 1..8 lanes; the controls were detected.
+/// matched the singleton's logits, ids and state bytes with every stage per lane, and each
+/// row-local stage shared alone was identical. The MoE shared over all rows is identical only
+/// on the load's `BatchedRows` verify route (one single-row decode call per row, row-independent
+/// stages batched); the few-row grouped gate/up is not the singleton's, so a load without that
+/// route keeps the MoE per lane. With it, `--policy bound` (MoE once) passed at 1..8 lanes, and
+/// the MTP lanes (k=3, routes floor / cycle / batched, 1..8 lanes) matched a singleton that
+/// verifies greedy windows on the same exact rows; the controls were detected.
 /// Its own rows are the stages the Flash-Next single-card rows do not cover on the 35B's
-/// bound routes (HC read with the Q8G256 decode copies, the BF16 PLE key / value projection);
-/// the other shared stages bind the [`GFX1201_SINGLE_MQ4XTS_RECEIPT`] routes, which this
-/// receipt evidences on the 35B too.
+/// bound routes (HC read with the Q8G256 decode copies, the BF16 PLE key / value projection,
+/// the packed MoE); the other shared stages bind the [`GFX1201_SINGLE_MQ4XTS_RECEIPT`] routes,
+/// which this receipt evidences on the 35B too.
 pub const GFX1201_MOE35B_LANE_RECEIPT: &str =
-    "R9700Lanes fn_lane_oracle g0 2026-12-23 gfx1201 qwen4-35b-a3b mq4-xts moe=lane q8+f32 gdn lanes1-8";
+    "R9700Lanes fn_lane_oracle a+c 2026-12-24 gfx1201 qwen4-35b-a3b mq4-xts moe=once(batched-rows) q8+f32 gdn lanes1-8";
 
 /// One gfx1151 35B single-device row of the HIP 7.17 receipt.
 const fn moe35b_hip717(stage: StageName, route: StageRoute) -> RowTwinProof {
@@ -4332,6 +4335,82 @@ fn forward_lanes_scoped(
         } else {
             DispatchCtx::new(gpu)
         };
+        // Row-exact lane MoE (`Moe35bVerifyPlan::BatchedRows`: the qualified gfx1201 35B verify
+        // cell): a non-prefill MoE call of 2..=max_rows rows runs one single-row decode call per
+        // row with the row-independent stages batched (the verify cell's proven route), not the
+        // few-row grouped call, whose gate/up is not the singleton's. One-row calls and every
+        // other load keep `seal_moe_for_layer`.
+        let batched_rows_max = match fwd.moe35b_verify_plan() {
+            Moe35bVerifyPlan::BatchedRows { max_rows } if !prefill && ep_lane.is_none() => {
+                usize::from(max_rows)
+            }
+            _ => 0,
+        };
+        let ctx_row = (batched_rows_max > 0).then(|| DispatchCtx::new(gpu).with_batch_size(1));
+        // Per segment: each row's views of the MoE input / output and of the batched stages'
+        // scratch (row 0 binds the whole tensors, as the verify forward does).
+        let batched_row_views: Vec<Vec<[GpuTensor; 7]>> = all_segs
+            .iter()
+            .zip(&seg_scratch)
+            .map(|(seg, s)| {
+                let crate::program::Qwen4FfnDims::Moe {
+                    num_experts,
+                    shared_intermediate,
+                    ..
+                } = dims.ffn
+                else {
+                    return Vec::new();
+                };
+                if !(2..=batched_rows_max).contains(&seg.rows) {
+                    return Vec::new();
+                }
+                let h = dims.hidden;
+                (0..seg.rows)
+                    .map(|row| {
+                        [
+                            s.hc_mixed.sub_offset(row * h, h),
+                            s.ffn_output.sub_offset(row * h, h),
+                            s.moe_x_rot.sub_offset(row * h, h),
+                            s.moe_router_logits
+                                .sub_offset(row * num_experts, num_experts),
+                            s.moe_scalar.sub_offset(row, 1),
+                            s.moe_gate
+                                .sub_offset(row * shared_intermediate, shared_intermediate),
+                            s.moe_up
+                                .sub_offset(row * shared_intermediate, shared_intermediate),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+        let batched_row_scratch: Vec<Vec<Qwen4LayerScratch<'_>>> = batched_row_views
+            .iter()
+            .zip(&seg_scratch)
+            .map(|(rows, s)| {
+                rows.iter()
+                    .enumerate()
+                    .map(|(row, v)| {
+                        let base = Qwen4LayerScratch {
+                            hc_mixed: &v[0],
+                            ffn_output: &v[1],
+                            ..*s
+                        };
+                        if row == 0 {
+                            base
+                        } else {
+                            Qwen4LayerScratch {
+                                moe_x_rot: &v[2],
+                                moe_router_logits: &v[3],
+                                moe_scalar: &v[4],
+                                moe_gate: &v[5],
+                                moe_up: &v[6],
+                                ..base
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
         let band_first = band_scope.band.start;
         let mut program = layer_program(bundle, policy, band_scope.input.then_some(ple_layer))?;
         // Gated to exact gfx1201 by `FeatureFlags::qwen4_lane_ple_batch_enabled`: AR lane
@@ -5034,8 +5113,21 @@ fn forward_lanes_scoped(
                                 }
                                 _ => &seg_scratch[i],
                             };
-                            let sealed = seal_moe_for_layer(&ctx, dims, moe, seal_scratch, r, rr)
-                                .map_err(|error| {
+                            let row_scratch = &batched_row_scratch[i];
+                            let sealed = match ctx_row.as_ref() {
+                                Some(ctx_row) if !row_scratch.is_empty() => {
+                                    seal_moe_batched_rows_for_layer(
+                                        ctx_row,
+                                        dims,
+                                        moe,
+                                        row_scratch,
+                                        seal_scratch.hc_mixed,
+                                        seal_scratch.ffn_output,
+                                    )
+                                }
+                                _ => seal_moe_for_layer(&ctx, dims, moe, seal_scratch, r, rr),
+                            }
+                            .map_err(|error| {
                                 Qwen4GpuForwardError::Dispatch(format!("seal lane MoE: {error:?}"))
                             })?;
                             match hc_seg {
@@ -9764,7 +9856,10 @@ mod tests {
             assert!(why.contains("AR lanes only"), "{why}");
         }
         let why = moe35b_multi_row_lane_refusal(&moe, "gfx1100", true).expect("refused");
-        assert!(why.contains("gfx1100") && why.contains("AR lanes only"), "{why}");
+        assert!(
+            why.contains("gfx1100") && why.contains("AR lanes only"),
+            "{why}"
+        );
         for arch in ["gfx1151", "gfx1201"] {
             for exact in [false, true] {
                 assert_eq!(

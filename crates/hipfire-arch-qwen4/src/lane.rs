@@ -63,7 +63,7 @@ use crate::expert_slabs::ExpertFormat;
 use crate::gpu_forward::{EpLaneExpertKind, Qwen4GpuForward, DECODE_Q8_PER_LAYER};
 use crate::gpu_forward_lanes::{
     LaneExpertRoute, LaneStagePolicy, LaneStageRoutes, LaneTopology, StageName, StageRoute,
-    LANE_MAX_ROWS,
+    StageShare, LANE_MAX_ROWS,
 };
 use crate::kv_backend::{Qwen4ContextCommit, Qwen4KvBackend};
 use crate::lane_exec::LanePhase;
@@ -2563,13 +2563,28 @@ impl Qwen4LaneStore {
                     proof_profile,
                 );
                 let toolchain = gpu.exactness_toolchain_with_objects(&object_modules);
-                let resolution = LaneStagePolicy::for_bound_routes_under(
+                let mut resolution = LaneStagePolicy::for_bound_routes_under(
                     &gpu.arch,
                     facts.topology,
                     proof_profile,
                     &routes,
                     &toolchain,
                 );
+                // A shared 35B MoE call of several rows equals the AR decode only through the
+                // load's row-exact few-row route (`GroupedExact` / `BatchedRows`); a load
+                // without one (taps, mapped or CPU experts, other tables) keeps it per lane.
+                if bundle.config.profile.is_moe_35b()
+                    && !bundle.moe35b_rows_exact()
+                    && resolution.policy.share(StageName::Moe) == StageShare::OnceAllRows
+                {
+                    resolution.policy = resolution
+                        .policy
+                        .with(StageName::Moe, StageShare::PerLane)?;
+                    resolution.per_lane.push((
+                        StageName::Moe,
+                        "the 35B verify plan has no row-exact few-row MoE route".to_string(),
+                    ));
+                }
                 let evidence = resolution.receipts.join(",");
                 eprintln!(
                     "{}",
