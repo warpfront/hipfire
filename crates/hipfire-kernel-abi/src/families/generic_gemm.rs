@@ -324,10 +324,10 @@ pub static WORK_GEMM_Q8_0_WMMA: WorkSpecV1 = WorkSpecV1 {
         },
         bind: BIND_Q8_WMMA,
         note: "MACs = M*N*K (tile padding excluded). X is the F16 conversion of the activation (the separate \
-               convert kernel is its own node). Bytes = weights + X + Y extents. gfx1151 routes m%64==0 \
-               with m>=4096 n>48, m>=32768 n>16 or m>=1024 n>=256 to gemm_q8_0_wmma_4w \
-               (Gpu::q8_0_wmma_4w_ok) and 1..=16 rows to the xlds twin: not this contract. \
-               `HIPFIRE_Q8_BATCHED_LEGACY=1` routes the scalar batched kernel instead.",
+               convert kernel is its own node). Bytes = weights + X + Y extents. gfx1151 routes the shapes \
+               q8_0_wmma_4w_ok_for admits (crates/rdna-compute/src/gemm.rs; the thresholds live in that \
+               predicate, not here) to gemm_q8_0_wmma_4w (Gpu::q8_0_wmma_4w_ok) and 1..=16 rows to the xlds \
+               twin: not this contract. `HIPFIRE_Q8_BATCHED_LEGACY=1` routes the scalar batched kernel instead.",
     },
 };
 
