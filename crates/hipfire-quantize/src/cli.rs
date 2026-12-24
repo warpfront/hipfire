@@ -22,10 +22,17 @@ pub(crate) enum Qwen4ExpertGrid {
     Asymmetric,
     /// Symmetric RTN, `z = f16(-8 s)`.
     Symmetric,
+    /// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 gate/up + `W3G128` qt=61 down, `d*(2*c-7)`).
+    W3,
+    /// Per-layer hybrid: layers in `--qwen4-mq4-layers` pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`),
+    /// remaining trunk layers pack symmetric planar W3 (`W3G256`/`W3G128`).
+    Hybrid,
     /// 6.125 bpw symmetric planar W6 (`W6G256` qt=62 gate/up + `W6G128` qt=63 down, `sc*(q-32)`).
     W6,
     /// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 gate/up + `W5G128` qt=65 down, `sc*(q-16)`).
     W5,
+    /// 2.125 bpw symmetric planar W2 (`W2G256` qt=66 gate/up + `W2G128` qt=67 down, `d*(2*q-3)`).
+    W2,
     /// Per-layer hybrid: layers in `--qwen4-w6-layers` pack symmetric planar W6 (`W6G256`/`W6G128`),
     /// remaining trunk layers pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`, calibrated via `--qwen4-expert-codes`).
     HybridW6,
@@ -103,6 +110,24 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid`: solved W3 routed-expert records
+    /// directory for the W3 layers (MQ4 layers read `--qwen4-expert-codes`).
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_w3_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid`: comma-separated layer indices or
+    /// inclusive ranges kept in MQ4 (e.g. `22,23,26,31-39`); all other trunk layers use W3.
+    #[arg(
+        long,
+        value_name = "LIST",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_mq4_layers: Option<String>,
     /// With `--qwen4-flash-next --qwen4-expert-grid hybrid-w6`: comma-separated layer indices or
     /// inclusive ranges packed in 6.125 bpw W6 (e.g. `14,17,20-39`); all other trunk layers use MQ4.
     #[arg(
@@ -126,11 +151,9 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
-    /// With `--qwen4-flash-next`: optional separate grid for `down_proj` (defaults to
-    /// `--qwen4-expert-grid`), enabling asymmetric `(gate_up, down)` expert pairs.
-    /// Note: loading layers where `down` differs in width from `gate_up` requires the
-    /// asymmetric expert runtime dispatch in PR #1456 (earlier runtimes refuse mixed-width
-    /// layers at load time).
+    /// Optional separate routed-expert grid for `down_proj` (defaults to `--qwen4-expert-grid`),
+    /// enabling asymmetric pairs such as `W2G256 + MQ4G128V2` (`--qwen4-expert-grid w2
+    /// --qwen4-expert-down-grid symmetric`) or `W3G256 + W5G128`.
     #[arg(
         long,
         value_enum,
@@ -141,9 +164,8 @@ pub(crate) struct QuantizeArgs {
     pub qwen4_expert_down_grid: Option<Qwen4ExpertGrid>,
     /// Per-layer `(gate_up, down)` routed-expert grid map file for RCO-style mixed precision.
     /// Each non-empty non-`#` line has `<layer_or_range>: <gate_up_grid> <down_grid> [codes_dir]`
-    /// where each grid is one of `mq4`, `w5`, `w6` (e.g. `0-15: mq4 w5`, `38: w5 w6`).
-    /// Note: layers where `gate_up_grid != down_grid` require the asymmetric runtime dispatch
-    /// in PR #1456 (earlier runtimes refuse mixed-width layers at load time).
+    /// where each grid is one of `w2`, `w3`, `mq4`, `w5`, `w6` (e.g. `0-14: w3 mq4`,
+    /// `38: mq4 w5`).
     #[arg(
         long,
         value_name = "FILE",
@@ -152,8 +174,8 @@ pub(crate) struct QuantizeArgs {
     )]
     pub qwen4_layer_map: Option<PathBuf>,
     /// Repeatable `<grid>=<dir>` code-directory bindings for `--qwen4-layer-map`, where `<grid>`
-    /// is one of `mq4`, `w5`, `w6` (optionally suffixed `_gu` or `_down` to bind only
-    /// `gate_up_proj` or `down_proj`).
+    /// is one of `w2`, `w3`, `mq4`, `w5`, `w6` (optionally suffixed `_gu` or `_down` to bind
+    /// only `gate_up_proj` or `down_proj`).
     #[arg(
         long,
         value_name = "GRID=DIR",
@@ -655,6 +677,8 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
     ("qwen4_expert_codes", &[Qwen4]),
+    ("qwen4_w3_expert_codes", &[Qwen4]),
+    ("qwen4_mq4_layers", &[Qwen4]),
     ("qwen4_w6_layers", &[Qwen4]),
     ("qwen4_expert_grid", &[Qwen4]),
     ("qwen4_expert_down_grid", &[Qwen4]),

@@ -47,30 +47,73 @@ pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 pub(crate) const RECORD_VERSION_W6: u32 = 2;
 pub(crate) const RECORD_VERSION_W5: u32 = 3;
-/// Mixed `(gate_up, down)` codec-tag record format. Version 4 is intentionally skipped
-/// (reserved for the sub-4-bit TQ3 trellis record format in downstream PR #1456).
+/// Mixed `(gate_up, down)` codec-tag record format (version 4 is unused).
 pub(crate) const RECORD_VERSION_MIXED: u32 = 5;
 
-const CODEC_NIBBLES: u8 = 0;
+const CODEC_MQ4: u8 = 0;
 const CODEC_W6: u8 = 1;
 const CODEC_W5: u8 = 2;
+const CODEC_W3: u8 = 4;
+const CODEC_W2: u8 = 5;
+
+/// Explicit per-matrix codec tag stored in `QXC1` v5 (and inferred for v1-v3).
+/// Keeps 2-bit W2, 3-bit W3, and 4-bit MQ4 distinct so a W2/W3 solve can never silently
+/// pack into MQ4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatrixCodec {
+    Mq4,
+    W6,
+    W5,
+    W3,
+    W2,
+}
+
+impl MatrixCodec {
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Mq4 => CODEC_MQ4,
+            Self::W6 => CODEC_W6,
+            Self::W5 => CODEC_W5,
+            Self::W3 => CODEC_W3,
+            Self::W2 => CODEC_W2,
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8) -> Result<Self, String> {
+        match tag {
+            CODEC_MQ4 => Ok(Self::Mq4),
+            CODEC_W6 => Ok(Self::W6),
+            CODEC_W5 => Ok(Self::W5),
+            CODEC_W3 => Ok(Self::W3),
+            CODEC_W2 => Ok(Self::W2),
+            other => Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
+        }
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Result<Self, String> {
+        match bits {
+            2 => Ok(Self::W2),
+            3 => Ok(Self::W3),
+            4 => Ok(Self::Mq4),
+            5 => Ok(Self::W5),
+            6 => Ok(Self::W6),
+            _ => Err(format!("unsupported codec bit width {bits}")),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Mq4 => "MQ4",
+            Self::W6 => "W6",
+            Self::W5 => "W5",
+            Self::W3 => "W3",
+            Self::W2 => "W2",
+        }
+    }
+}
 
 fn matrix_codec_tag(m: &MatrixCodes) -> u8 {
-    let count = m.rows * m.k;
-    if m.hi2.is_empty() {
-        CODEC_NIBBLES
-    } else if m.hi2.len() == count / 4 {
-        CODEC_W6
-    } else if m.hi2.len() == count / 8 {
-        CODEC_W5
-    } else {
-        panic!(
-            "invalid MatrixCodes hi2 length {} for {}x{} matrix",
-            m.hi2.len(),
-            m.rows,
-            m.k
-        );
-    }
+    m.codec.tag()
 }
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
@@ -131,22 +174,53 @@ impl RecordStatus {
 pub(crate) struct MatrixCodes {
     pub(crate) rows: usize,
     pub(crate) k: usize,
+    pub(crate) codec: MatrixCodec,
     /// `rows * k / 128` f16 bit patterns.
     pub(crate) scales: Vec<u16>,
     /// `rows * k / 2` bytes, even weight index in the low nibble (`lo4`).
     pub(crate) nibbles: Vec<u8>,
-    /// Empty for 3/4-bit (`QXC1` v1); `rows * k / 4` bytes of 2-bit upper crumbs
-    /// (`hi2`, 4 weights/byte) for 6-bit W6 (`QXC1` v2).
+    /// Empty for MQ4/W3/W2; `rows * k / 8` for W5; `rows * k / 4` for W6.
     pub(crate) hi2: Vec<u8>,
 }
 
 impl MatrixCodes {
-    /// Build from unpacked 3/4-bit codes (one `0..=15` value per weight).
+    /// Build from unpacked 4-bit MQ4 codes (one `0..=15` value per weight).
     pub(crate) fn from_codes(
         rows: usize,
         k: usize,
         scales: Vec<u16>,
         codes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_nibble_codes(rows, k, scales, codes, 15, MatrixCodec::Mq4)
+    }
+
+    /// Build from unpacked 3-bit planar W3 codes (one `0..=7` value per weight).
+    pub(crate) fn from_codes_w3(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_nibble_codes(rows, k, scales, codes, 7, MatrixCodec::W3)
+    }
+
+    /// Build from unpacked 2-bit planar W2 codes (one `0..=3` value per weight).
+    pub(crate) fn from_codes_w2(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_nibble_codes(rows, k, scales, codes, 3, MatrixCodec::W2)
+    }
+
+    fn from_nibble_codes(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        codes: &[u8],
+        max_code: u8,
+        codec: MatrixCodec,
     ) -> Result<Self, String> {
         let count = Self::checked_count(rows, k)?;
         if scales.len() != count / GROUP {
@@ -162,8 +236,12 @@ impl MatrixCodes {
                 codes.len()
             ));
         }
-        if let Some(bad) = codes.iter().position(|&code| code > 15) {
-            return Err(format!("code {} at index {bad} exceeds uint4", codes[bad]));
+        if let Some(bad) = codes.iter().position(|&code| code > max_code) {
+            return Err(format!(
+                "code {} at index {bad} exceeds max {max_code} for {}",
+                codes[bad],
+                codec.name()
+            ));
         }
         let nibbles = codes
             .chunks_exact(2)
@@ -172,6 +250,7 @@ impl MatrixCodes {
         Ok(Self {
             rows,
             k,
+            codec,
             scales,
             nibbles,
             hi2: Vec::new(),
@@ -218,6 +297,7 @@ impl MatrixCodes {
         Ok(Self {
             rows,
             k,
+            codec: MatrixCodec::W6,
             scales,
             nibbles,
             hi2,
@@ -265,6 +345,7 @@ impl MatrixCodes {
         Ok(Self {
             rows,
             k,
+            codec: MatrixCodec::W5,
             scales,
             nibbles,
             hi2: hi1,
@@ -306,34 +387,18 @@ impl MatrixCodes {
         self.scales.len() * 2 + self.nibbles.len() + self.hi2.len()
     }
 
-    /// Bit width encoded in this matrix record (`4`, `5`, or `6`), or an error if `hi2` length
-    /// does not match any supported width.
-    pub(crate) fn bit_width(&self) -> Result<u8, String> {
-        let count = Self::checked_count(self.rows, self.k)?;
-        if self.hi2.is_empty() {
-            Ok(4)
-        } else if self.hi2.len() == count / 8 {
-            Ok(5)
-        } else if self.hi2.len() == count / 4 {
-            Ok(6)
-        } else {
-            Err(format!(
-                "unexpected high-bit plane length {} for {}x{} matrix",
-                self.hi2.len(),
-                self.rows,
-                self.k
-            ))
-        }
+    /// Explicit codec tag of this matrix record.
+    pub(crate) fn codec(&self) -> MatrixCodec {
+        self.codec
     }
 
     /// Production `MQ4G256V2` (qt44) bytes: per 256 weights
     /// `[s0 z0 s1 z1][128 B nibbles]`, 136 B.
     pub(crate) fn pack_mq4g256v2(&self) -> Result<Vec<u8>, String> {
-        if !self.hi2.is_empty() {
+        if self.codec != MatrixCodec::Mq4 || !self.hi2.is_empty() {
             return Err(format!(
-                "cannot pack wide ({}-bit, {} high-bit bytes) expert record into 4-bit MQ4G256V2",
-                self.bit_width().unwrap_or(0),
-                self.hi2.len()
+                "cannot pack {} expert record into 4-bit MQ4G256V2",
+                self.codec.name()
             ));
         }
         if self.k % 256 != 0 {
@@ -360,11 +425,10 @@ impl MatrixCodes {
     /// Production `MQ4G128V2` (qt53) bytes: row-local groups of 128,
     /// `[s z][64 B nibbles]`, 68 B.
     pub(crate) fn pack_mq4g128v2(&self) -> Result<Vec<u8>, String> {
-        if !self.hi2.is_empty() {
+        if self.codec != MatrixCodec::Mq4 || !self.hi2.is_empty() {
             return Err(format!(
-                "cannot pack wide ({}-bit, {} high-bit bytes) expert record into 4-bit MQ4G128V2",
-                self.bit_width().unwrap_or(0),
-                self.hi2.len()
+                "cannot pack {} expert record into 4-bit MQ4G128V2",
+                self.codec.name()
             ));
         }
         let groups = self.rows * self.k / GROUP;
@@ -383,9 +447,119 @@ impl MatrixCodes {
         Ok(out)
     }
 
+    /// 2.125 bpw symmetric planar W2 (`W2G256` qt=66 / `W2G128` qt=67):
+    /// `[codes plane: M * K / 4 bytes][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w2(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::W2 {
+            return Err(format!(
+                "cannot pack {} expert record into 2-bit W2",
+                self.codec.name()
+            ));
+        }
+        let groups = self.rows * self.k / GROUP;
+        let codes_bytes = self.rows * self.k / 4;
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; codes_bytes + scales_bytes];
+        let (codes_plane, scales_plane) = out.split_at_mut(codes_bytes);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W2 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            let nib = &self.nibbles[group * 64..(group + 1) * 64];
+            let dst = &mut codes_plane[group * 32..(group + 1) * 32];
+            for q in 0..32 {
+                if scale_bits == 0 {
+                    dst[q] = 0xAA;
+                } else {
+                    let b0 = nib[q * 2];
+                    let b1 = nib[q * 2 + 1];
+                    let c0 = b0 & 0x0f;
+                    let c1 = b0 >> 4;
+                    let c2 = b1 & 0x0f;
+                    let c3 = b1 >> 4;
+                    if c0 > 3 || c1 > 3 || c2 > 3 || c3 > 3 {
+                        return Err(format!(
+                            "W2 group {group} code exceeds 3 ({c0},{c1},{c2},{c3}); record is not 2-bit W2"
+                        ));
+                    }
+                    dst[q] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 / `W3G128` qt=61; exact `MQ3I4` layout):
+    /// `[codes plane: M * K * 3 / 8 bytes][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w3(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::W3 {
+            return Err(format!(
+                "cannot pack {} expert record into 3-bit W3",
+                self.codec.name()
+            ));
+        }
+        let groups = self.rows * self.k / GROUP;
+        let codes_bytes = self.rows * self.k * 3 / 8;
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; codes_bytes + scales_bytes];
+        let (codes_plane, scales_plane) = out.split_at_mut(codes_bytes);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W3 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            let nib = &self.nibbles[group * 64..(group + 1) * 64];
+            let dst = &mut codes_plane[group * 48..(group + 1) * 48];
+            for oct in 0..16 {
+                let mut c = [0u32; 8];
+                if scale_bits == 0 {
+                    c = [4u32; 8];
+                } else {
+                    for p in 0..4 {
+                        let byte = nib[oct * 4 + p];
+                        let lo = u32::from(byte & 0x0f);
+                        let hi = u32::from(byte >> 4);
+                        if lo > 7 || hi > 7 {
+                            return Err(format!(
+                                "W3 group {group} code exceeds 7 (lo={lo}, hi={hi}); record is not 3-bit W3"
+                            ));
+                        }
+                        c[p * 2] = lo;
+                        c[p * 2 + 1] = hi;
+                    }
+                }
+                let v = c[0]
+                    | (c[1] << 3)
+                    | (c[2] << 6)
+                    | (c[3] << 9)
+                    | (c[4] << 12)
+                    | (c[5] << 15)
+                    | (c[6] << 18)
+                    | (c[7] << 21);
+                dst[oct * 3] = (v & 0xFF) as u8;
+                dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+            }
+        }
+        Ok(out)
+    }
+
     /// 6.125 bpw symmetric planar W6 (`W6G256` qt=62 / `W6G128` qt=63):
     /// `[lo4 plane: M * K / 2][hi2 plane: M * K / 4][scales plane: M * (K / 128) LE f16]`.
     pub(crate) fn pack_w6(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::W6 {
+            return Err(format!(
+                "cannot pack {} expert record into 6-bit W6",
+                self.codec.name()
+            ));
+        }
         let count = self.rows * self.k;
         let groups = count / GROUP;
         let lo_bytes = count / 2;
@@ -422,6 +596,12 @@ impl MatrixCodes {
     /// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 / `W5G128` qt=65):
     /// `[lo4 plane: M * K / 2][hi1 plane: M * K / 8][scales plane: M * (K / 128) LE f16]`.
     pub(crate) fn pack_w5(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::W5 {
+            return Err(format!(
+                "cannot pack {} expert record into 5-bit W5",
+                self.codec.name()
+            ));
+        }
         let count = self.rows * self.k;
         let groups = count / GROUP;
         let lo_bytes = count / 2;
@@ -492,9 +672,12 @@ impl ExpertRecord {
         let dn_tag = matrix_codec_tag(&self.down);
         let version = if gu_tag == dn_tag {
             match gu_tag {
-                CODEC_NIBBLES => RECORD_VERSION,
+                CODEC_MQ4 => RECORD_VERSION,
                 CODEC_W6 => RECORD_VERSION_W6,
                 CODEC_W5 => RECORD_VERSION_W5,
+                // W3 and W2 always use QXC1 v5 so their explicit codec tags stay distinct from
+                // 4-bit MQ4 (`RECORD_VERSION = 1`).
+                CODEC_W3 | CODEC_W2 => RECORD_VERSION_MIXED,
                 _ => unreachable!(),
             }
         } else {
@@ -531,7 +714,7 @@ impl ExpertRecord {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
-            if tag != CODEC_NIBBLES {
+            if matches!(tag, CODEC_W6 | CODEC_W5) {
                 out.extend_from_slice(&matrix.hi2);
             }
         }
@@ -567,7 +750,7 @@ impl ExpertRecord {
             t
         } else {
             let tag = match version {
-                RECORD_VERSION => CODEC_NIBBLES,
+                RECORD_VERSION => CODEC_MQ4,
                 RECORD_VERSION_W6 => CODEC_W6,
                 RECORD_VERSION_W5 => CODEC_W5,
                 _ => unreachable!(),
@@ -579,13 +762,13 @@ impl ExpertRecord {
             .into_iter()
             .zip(tags)
         {
+            let codec = MatrixCodec::from_tag(tag)?;
             let count = MatrixCodes::checked_count(rows, k)?;
             let scale_bytes = count / GROUP * 2;
-            let (nibble_bytes, hi2_bytes) = match tag {
-                CODEC_NIBBLES => (count / 2, 0),
-                CODEC_W6 => (count / 2, count / 4),
-                CODEC_W5 => (count / 2, count / 8),
-                other => return Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
+            let (nibble_bytes, hi2_bytes) = match codec {
+                MatrixCodec::Mq4 | MatrixCodec::W3 | MatrixCodec::W2 => (count / 2, 0),
+                MatrixCodec::W6 => (count / 2, count / 4),
+                MatrixCodec::W5 => (count / 2, count / 8),
             };
             let end = position
                 .checked_add(scale_bytes + nibble_bytes + hi2_bytes)
@@ -605,6 +788,7 @@ impl ExpertRecord {
             matrices.push(MatrixCodes {
                 rows,
                 k,
+                codec,
                 scales,
                 nibbles,
                 hi2,
@@ -629,30 +813,24 @@ impl ExpertRecord {
         })
     }
 
-    /// Decode only `(gate_up_bits, down_bits)` from an existing `.qxc` file header on disk
-    /// (used when resuming a solve to prevent mixing widths). Legacy `QXC1` v1 is `(4, 4)`.
-    pub(crate) fn peek_matrix_bits(bytes: &[u8]) -> Result<(u8, u8), String> {
+    /// Decode only `(gate_up_codec, down_codec)` from an existing `.qxc` file header on disk
+    /// (used when resuming a solve to prevent mixing codecs). Legacy `QXC1` v1 is `(Mq4, Mq4)`.
+    pub(crate) fn peek_matrix_codecs(bytes: &[u8]) -> Result<(MatrixCodec, MatrixCodec), String> {
         if bytes.len() < 8 || bytes[..4] != RECORD_MAGIC {
             return Err("not a QXC1 expert record".to_string());
         }
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let tag_bits = |tag: u8| match tag {
-            CODEC_NIBBLES => Ok(4u8),
-            CODEC_W6 => Ok(6u8),
-            CODEC_W5 => Ok(5u8),
-            other => Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
-        };
         match version {
-            RECORD_VERSION => Ok((4, 4)),
-            RECORD_VERSION_W5 => Ok((5, 5)),
-            RECORD_VERSION_W6 => Ok((6, 6)),
+            RECORD_VERSION => Ok((MatrixCodec::Mq4, MatrixCodec::Mq4)),
+            RECORD_VERSION_W5 => Ok((MatrixCodec::W5, MatrixCodec::W5)),
+            RECORD_VERSION_W6 => Ok((MatrixCodec::W6, MatrixCodec::W6)),
             RECORD_VERSION_MIXED => {
                 if bytes.len() < HEADER_BYTES + 2 {
                     return Err("QXC1 v5 record truncated before codec tags".to_string());
                 }
                 Ok((
-                    tag_bits(bytes[HEADER_BYTES])?,
-                    tag_bits(bytes[HEADER_BYTES + 1])?,
+                    MatrixCodec::from_tag(bytes[HEADER_BYTES])?,
+                    MatrixCodec::from_tag(bytes[HEADER_BYTES + 1])?,
                 ))
             }
             other => Err(format!("unsupported QXC1 version {other}")),
@@ -869,15 +1047,15 @@ impl ExpertCodeSet {
         self.rtn_fallback
     }
 
-    /// Bit width of the requested matrix (`gate_up` or `down`) from the first listed record in
-    /// `layer` (checked with full SHA-256 and decode verification), or `Ok(None)` if `layer` has
-    /// no receipt or no listed records. Propagates any read, SHA-256 mismatch, or decode error
+    /// Explicit codec of the requested matrix (`gate_up` or `down`) from the first listed record
+    /// in `layer` (checked with full SHA-256 and decode verification), or `Ok(None)` if `layer`
+    /// has no receipt or no listed records. Propagates any read, SHA-256 mismatch, or decode error
     /// rather than treating a corrupt record as absent.
-    pub(crate) fn layer_matrix_bits(
+    pub(crate) fn layer_matrix_codec(
         &self,
         layer: usize,
         matrix: ExpertMatrix,
-    ) -> Result<Option<u8>, String> {
+    ) -> Result<Option<MatrixCodec>, String> {
         let Some(first_expert) = self.layers.get(&layer).and_then(LayerCodes::first_expert) else {
             return Ok(None);
         };
@@ -888,7 +1066,7 @@ impl ExpertCodeSet {
             ExpertMatrix::GateUp => &record.gate_up,
             ExpertMatrix::Down => &record.down,
         };
-        Ok(Some(target.bit_width()?))
+        Ok(Some(target.codec()))
     }
 
     /// The record of `(layer, expert)`, or `None` when the layer has no
@@ -1050,23 +1228,53 @@ mod tests {
     }
 
     #[test]
-    fn mq4_packers_reject_w5_and_w6_records() {
+    fn mq4_packers_reject_w2_w3_w5_w6_records() {
         let rows = 2;
         let k = 256;
         let count = rows * k;
         let scales = vec![f32_to_f16(0.05); count / GROUP];
-        let w5_codes: Vec<u8> = (0..count).map(|i| (i % 32) as u8).collect();
-        let w6_codes: Vec<u8> = (0..count).map(|i| (i % 64) as u8).collect();
-        let w5 = MatrixCodes::from_codes_w5(rows, k, scales.clone(), &w5_codes).unwrap();
-        let w6 = MatrixCodes::from_codes_w6(rows, k, scales, &w6_codes).unwrap();
-        assert_eq!(w5.bit_width().unwrap(), 5);
-        assert_eq!(w6.bit_width().unwrap(), 6);
-        assert!(w5.pack_mq4g256v2().is_err());
-        assert!(w5.pack_mq4g128v2().is_err());
-        assert!(w6.pack_mq4g256v2().is_err());
-        assert!(w6.pack_mq4g128v2().is_err());
+        let w2 = MatrixCodes::from_codes_w2(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 4) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w3 = MatrixCodes::from_codes_w3(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 8) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w5 = MatrixCodes::from_codes_w5(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 32) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w6 = MatrixCodes::from_codes_w6(
+            rows,
+            k,
+            scales,
+            &(0..count).map(|i| (i % 64) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(w2.codec(), MatrixCodec::W2);
+        assert_eq!(w3.codec(), MatrixCodec::W3);
+        assert_eq!(w5.codec(), MatrixCodec::W5);
+        assert_eq!(w6.codec(), MatrixCodec::W6);
+        for non_mq4 in [&w2, &w3, &w5, &w6] {
+            assert!(non_mq4.pack_mq4g256v2().is_err());
+            assert!(non_mq4.pack_mq4g128v2().is_err());
+        }
+        assert!(w2.pack_w3().is_err());
+        assert!(w3.pack_w2().is_err());
         assert!(w5.pack_w6().is_err());
         assert!(w6.pack_w5().is_err());
+        assert!(w2.pack_w2().is_ok());
+        assert!(w3.pack_w3().is_ok());
         assert!(w5.pack_w5().is_ok());
         assert!(w6.pack_w6().is_ok());
     }
@@ -1077,6 +1285,20 @@ mod tests {
         let k = 256;
         let count = rows * k;
         let scales = vec![f32_to_f16(0.05); count / GROUP];
+        let w2 = MatrixCodes::from_codes_w2(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 4) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w3 = MatrixCodes::from_codes_w3(
+            rows,
+            k,
+            scales.clone(),
+            &(0..count).map(|i| (i % 8) as u8).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let w4 = MatrixCodes::from_codes(
             rows,
             k,
@@ -1099,10 +1321,14 @@ mod tests {
         )
         .unwrap();
 
-        for (gu, dn, expected_bits) in [
-            (w5.clone(), w6.clone(), (5u8, 6u8)),
-            (w6.clone(), w4.clone(), (6u8, 4u8)),
-            (w4.clone(), w5.clone(), (4u8, 5u8)),
+        for (gu, dn, expected) in [
+            (w2.clone(), w2.clone(), (MatrixCodec::W2, MatrixCodec::W2)),
+            (w3.clone(), w3.clone(), (MatrixCodec::W3, MatrixCodec::W3)),
+            (w2.clone(), w4.clone(), (MatrixCodec::W2, MatrixCodec::Mq4)),
+            (w3.clone(), w5.clone(), (MatrixCodec::W3, MatrixCodec::W5)),
+            (w5.clone(), w6.clone(), (MatrixCodec::W5, MatrixCodec::W6)),
+            (w6.clone(), w4.clone(), (MatrixCodec::W6, MatrixCodec::Mq4)),
+            (w4.clone(), w5.clone(), (MatrixCodec::Mq4, MatrixCodec::W5)),
         ] {
             let rec = ExpertRecord {
                 layer: 3,
@@ -1113,21 +1339,18 @@ mod tests {
                 down: dn,
             };
             let bytes = rec.encode();
-            assert_eq!(
-                ExpertRecord::peek_matrix_bits(&bytes).unwrap(),
-                expected_bits
-            );
+            assert_eq!(ExpertRecord::peek_matrix_codecs(&bytes).unwrap(), expected);
             assert_eq!(ExpertRecord::decode(&bytes).unwrap(), rec);
 
             // Truncated before codec tags.
             assert!(ExpertRecord::decode(&bytes[..HEADER_BYTES + 1]).is_err());
-            assert!(ExpertRecord::peek_matrix_bits(&bytes[..HEADER_BYTES + 1]).is_err());
+            assert!(ExpertRecord::peek_matrix_codecs(&bytes[..HEADER_BYTES + 1]).is_err());
 
             // Unknown codec tag.
             let mut bad_tag = bytes.clone();
             bad_tag[HEADER_BYTES + 1] = 99;
             assert!(ExpertRecord::decode(&bad_tag).is_err());
-            assert!(ExpertRecord::peek_matrix_bits(&bad_tag).is_err());
+            assert!(ExpertRecord::peek_matrix_codecs(&bad_tag).is_err());
 
             // Trailing byte.
             let mut trailing = bytes;
