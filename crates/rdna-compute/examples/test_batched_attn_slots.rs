@@ -626,6 +626,7 @@ fn run_general_candidate(
                 None,
                 0,
                 0,
+                0,
                 Some(&batch.descs_dev),
                 Some(&batch.row_slot),
             )

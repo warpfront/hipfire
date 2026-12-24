@@ -28,11 +28,17 @@
 //      (`kv_cache_write_fp8_e4m3_batched_slots`,
 //      `attention_flash_fp8_e4m3_batched_masked_slots`) must return an Err:
 //      the kernel TU carries a `#error requires --offload-arch=gfx1201`
-//      guard, so the JIT compile refuses before any launch.
+//      guard, so the JIT compile refuses before any launch. On gfx1201 the
+//      same entry points must refuse any head_dim but 256 (the kernels pin
+//      a fixed 32 lanes x 8 dims per head), proven there before the launch.
 //   4. fp8 slots parity (exact gfx1201 only, replaces check 3 there) — the
 //      same descriptor contract as 1a-1c and 2 for the fp8 tier: zero-base,
 //      non-zero-base over a NaN-poisoned slot 0, two-slot mix, and write
 //      parity, all BIT-EXACT against the descriptor-less launches.
+//   5. flat F16 slot parity (kernel-only; there is no F16 dispatch tier) —
+//      compare descriptor-aware batched attention with the one-sequence
+//      kernel at HD256/512 for full/windowed context and AR/mixed/multi-row
+//      blocks of 1..=64 rows.
 //
 // Run (GPU required):
 //   cargo run --release -p rdna-compute --example test_bf16_slots_parity
@@ -123,6 +129,21 @@ mod tests {
         assert!(!same_f32_bits(&[f32::NAN], &[f32::NAN]));
         assert!(!same_f32_bits(&[f32::INFINITY], &[f32::INFINITY]));
     }
+
+    #[test]
+    fn f16_layouts_cover_ar_mixed_and_multirow_rows() {
+        let (ar_pos, ar_slots) = super::f16_row_plan(super::F16Layout::Ar, 256);
+        assert_eq!(&ar_pos[..2], &[255, 255]);
+        assert_eq!(&ar_slots[..2], &[0, 1]);
+
+        let (mixed_pos, mixed_slots) = super::f16_row_plan(super::F16Layout::Mixed, 256);
+        assert_eq!(&mixed_pos[..4], &[255, 224, 255, 225]);
+        assert_eq!(&mixed_slots[..4], &[0, 32, 1, 32]);
+
+        let (block_pos, block_slots) = super::f16_row_plan(super::F16Layout::MultiRow, 256);
+        assert_eq!(&block_pos[..2], &[192, 193]);
+        assert_eq!(&block_slots[..2], &[0, 0]);
+    }
 }
 
 fn upload_raw(gpu: &Gpu, bytes: &[u8]) -> GpuTensor {
@@ -134,19 +155,17 @@ fn upload_f32(gpu: &mut Gpu, vals: &[f32]) -> GpuTensor {
 }
 
 /// Legacy-mode (page_tokens = 0) descriptors; K and V share the base because
-/// the bf16 (and fp8) strides are equal.
-fn slab_descs(gpu: &Gpu, bases: [u64; SLOTS]) -> GpuTensor {
-    let descs: Vec<KvSlotDesc> = (0..SLOTS)
-        .map(|s| KvSlotDesc {
-            block_table: 0,
-            legacy_k_base: bases[s],
-            legacy_v_base: bases[s],
-            seq_len: SLAB_TOKENS as i32,
-            page_tokens: 0,
-        })
-        .collect();
-    let mut bytes = Vec::with_capacity(SLOTS * 32);
-    for d in &descs {
+/// bf16, fp8 and f16 strides are equal for K and V within each tier.
+fn slab_descs<const N: usize>(gpu: &Gpu, bases: [u64; N]) -> GpuTensor {
+    let descs = (0..N).map(|s| KvSlotDesc {
+        block_table: 0,
+        legacy_k_base: bases[s],
+        legacy_v_base: bases[s],
+        seq_len: SLAB_TOKENS as i32,
+        page_tokens: 0,
+    });
+    let mut bytes = Vec::with_capacity(N * 32);
+    for d in descs {
         bytes.extend_from_slice(&d.block_table.to_ne_bytes());
         bytes.extend_from_slice(&d.legacy_k_base.to_ne_bytes());
         bytes.extend_from_slice(&d.legacy_v_base.to_ne_bytes());
@@ -261,6 +280,7 @@ fn fp8_attn_slots(
         BATCH,
         &partials,
         None,
+        0,
         0,
         0,
         descs,
@@ -405,6 +425,197 @@ fn fp8_slots_parity(gpu: &mut Gpu, q: &GpuTensor, pos: &GpuTensor, rng: &mut Rng
         "check 4d: fp8 slot-0 poison slab was written through"
     );
     eprintln!("check 4d fp8 slots write parity: BIT-EXACT, slot 0 untouched");
+}
+
+const F16_SLOT_MAX_ROWS: usize = 64;
+const F16_SLOT_MAX_CTX: usize = SLAB_TOKENS;
+const F16_SLOT_WINDOW: i32 = 64;
+const F16_SLOT_HEADS: usize = 16;
+const F16_SLOT_TOL: f32 = 1.0e-4;
+const F16_VALUES: [u16; 9] = [
+    0xB800, 0xB400, 0xB000, 0xAC00, 0x0000, 0x2C00, 0x3000, 0x3400, 0x3800,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum F16Layout {
+    Ar,
+    Mixed,
+    MultiRow,
+}
+
+fn f16_row_plan(layout: F16Layout, ctx: usize) -> (Vec<i32>, Vec<i32>) {
+    let rows = F16_SLOT_MAX_ROWS;
+    let positions = (0..rows)
+        .map(|row| match layout {
+            F16Layout::Ar => ctx - 1,
+            F16Layout::Mixed if row % 2 == 0 => ctx - 1,
+            F16Layout::Mixed => ctx - rows / 2 + row / 2,
+            F16Layout::MultiRow => ctx - rows + row,
+        } as i32)
+        .collect();
+    let row_slots = (0..rows)
+        .map(|row| match layout {
+            F16Layout::Ar => row,
+            F16Layout::Mixed if row % 2 == 0 => row / 2,
+            F16Layout::Mixed => rows / 2,
+            F16Layout::MultiRow => 0,
+        } as i32)
+        .collect();
+    (positions, row_slots)
+}
+
+fn f16_kv_arena(gpu: &Gpu, slot_bytes: usize, rng: &mut Rng) -> GpuTensor {
+    let mut bytes = Vec::with_capacity(F16_SLOT_MAX_ROWS * slot_bytes);
+    for _ in 0..F16_SLOT_MAX_ROWS * slot_bytes / 2 {
+        let value = F16_VALUES[rng.next_u32() as usize % F16_VALUES.len()];
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    upload_raw(gpu, &bytes)
+}
+
+/// Compare the F16 slot tile with one-sequence decode kernels.
+///
+/// This is kernel-only coverage. No F16 dispatch tier is claimed.
+fn f16_slots_vs_single(gpu: &mut Gpu) {
+    for (head_dim, n_kv_heads) in [(256usize, 8usize), (512, 2)] {
+        let q_dim = F16_SLOT_HEADS * head_dim;
+        let bytes_per_pos = n_kv_heads * head_dim * 2;
+        let slot_bytes = F16_SLOT_MAX_CTX * bytes_per_pos;
+        let tile_batched = gpu.attn_tile_size();
+        let tile_single = rdna_compute::attention::q8_flash_tile_size(
+            &gpu.arch,
+            F16_SLOT_HEADS,
+            n_kv_heads,
+            head_dim,
+            F16_SLOT_MAX_CTX,
+        );
+        let max_tiles_batched = F16_SLOT_MAX_CTX.div_ceil(tile_batched);
+        let max_tiles_single = F16_SLOT_MAX_CTX.div_ceil(tile_single);
+
+        let mut rng = Rng(941);
+        let q = upload_f32(gpu, &rand_f32_vec(F16_SLOT_MAX_ROWS * q_dim, &mut rng));
+        let k = f16_kv_arena(gpu, slot_bytes, &mut rng);
+        let v = f16_kv_arena(gpu, slot_bytes, &mut rng);
+        let descs =
+            slab_descs::<F16_SLOT_MAX_ROWS>(gpu, std::array::from_fn(|s| (s * slot_bytes) as u64));
+        let out_slots = gpu
+            .zeros(&[F16_SLOT_MAX_ROWS * q_dim], rdna_compute::DType::F32)
+            .expect("F16 slots output");
+        let out_single = gpu
+            .zeros(&[F16_SLOT_MAX_ROWS * q_dim], rdna_compute::DType::F32)
+            .expect("F16 single output");
+        let partials_slots = gpu
+            .zeros(
+                &[F16_SLOT_MAX_ROWS * F16_SLOT_HEADS * max_tiles_batched * (2 + head_dim)],
+                rdna_compute::DType::F32,
+            )
+            .expect("F16 slots partials");
+        let partials_single = gpu
+            .zeros(
+                &[F16_SLOT_HEADS * max_tiles_single * (2 + head_dim)],
+                rdna_compute::DType::F32,
+            )
+            .expect("F16 single partials");
+
+        for layout in [F16Layout::Ar, F16Layout::Mixed, F16Layout::MultiRow] {
+            let (positions_host, row_slots_host) = f16_row_plan(layout, F16_SLOT_MAX_CTX);
+            let positions = upload_raw(gpu, &i32_bytes(&positions_host));
+            let row_slots = upload_raw(gpu, &i32_bytes(&row_slots_host));
+
+            for window in [F16_SLOT_WINDOW, 0] {
+                let mode = if window == 0 { "full" } else { "window" };
+                // Each single-sequence reference is independent of batch size.
+                for row in 0..F16_SLOT_MAX_ROWS {
+                    let slot = row_slots_host[row] as usize;
+                    let position = positions_host[row];
+                    let q_row = q.sub_offset(row * q_dim, q_dim);
+                    let k_row = k.sub_offset(slot * slot_bytes, slot_bytes);
+                    let v_row = v.sub_offset(slot * slot_bytes, slot_bytes);
+                    let out_row = out_single.sub_offset(row * q_dim, q_dim);
+                    let pos_row = positions.sub_offset(row * 4, 4);
+                    gpu.attention_flash_f16_windowed(
+                        &q_row,
+                        &k_row,
+                        &v_row,
+                        &out_row,
+                        &pos_row.buf,
+                        position as usize + 1,
+                        F16_SLOT_HEADS,
+                        n_kv_heads,
+                        head_dim,
+                        F16_SLOT_MAX_CTX,
+                        &partials_single,
+                        window,
+                    )
+                    .expect("F16 one-sequence attention");
+                }
+                let want = download_f32(gpu, &out_single);
+
+                for rows in 1..=F16_SLOT_MAX_ROWS {
+                    let used = rows * q_dim;
+                    // A skipped row must not inherit the previous prefix's output.
+                    gpu.hip
+                        .memset(&out_slots.buf, 0xff, used * 4)
+                        .expect("poison F16 output");
+                    gpu.attention_flash_f16_batched_masked_windowed_slots(
+                        &q,
+                        &k,
+                        &v,
+                        &out_slots,
+                        &positions,
+                        F16_SLOT_HEADS,
+                        n_kv_heads,
+                        head_dim,
+                        F16_SLOT_MAX_CTX,
+                        F16_SLOT_MAX_CTX,
+                        rows,
+                        &partials_slots,
+                        None,
+                        0,
+                        0,
+                        window,
+                        Some(&descs),
+                        Some(&row_slots),
+                    )
+                    .expect("F16 slots attention");
+
+                    let got = download_f32(gpu, &out_slots.sub_offset(0, used));
+                    let mut max_abs = 0.0f32;
+                    for (i, (&a, &b)) in got.iter().zip(&want[..used]).enumerate() {
+                        assert!(
+                            a.is_finite() && b.is_finite(),
+                            "F16 {mode} {layout:?} hd={head_dim} rows={rows} output {i} is not finite"
+                        );
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                    println!(
+                        "F16 slots vs single hd={head_dim} mode={mode} layout={layout:?} rows={rows} max_abs={max_abs:.6e}"
+                    );
+                    assert!(
+                        max_abs <= F16_SLOT_TOL,
+                        "F16 {mode} {layout:?} hd={head_dim} rows={rows} max abs {max_abs:.6e} exceeds {F16_SLOT_TOL:.1e}"
+                    );
+                }
+            }
+            for tensor in [positions, row_slots] {
+                gpu.free_tensor(tensor).expect("free F16 row metadata");
+            }
+        }
+
+        for tensor in [
+            q,
+            k,
+            v,
+            descs,
+            out_slots,
+            out_single,
+            partials_slots,
+            partials_single,
+        ] {
+            gpu.free_tensor(tensor)
+                .expect("free F16 slot comparison buffer");
+        }
+    }
 }
 
 fn main() {
@@ -565,11 +776,53 @@ fn main() {
     // ── Check 3: fp8 fail-closed off gfx1201 ─────────────────────────────
     // The fp8 kernel TU carries `#error "… requires --offload-arch=gfx1201"`,
     // so off gfx1201 the JIT compile must refuse before any launch. On a
-    // gfx1201 host the refusal cannot be proven; check 4 runs the fp8 slots
-    // write/attend parity there instead.
+    // gfx1201 host the arch refusal cannot be proven; check 4 runs the fp8
+    // slots write/attend parity there instead, and the head_dim gate is
+    // proven there: the kernels pin a fixed 32 lanes x 8 dims per head, so
+    // any head_dim but 256 must be refused before the launch.
     if gpu.arch == "gfx1201" {
         eprintln!("check 3 fp8 fail-closed: skipped on gfx1201 (admission host)");
         fp8_slots_parity(&mut gpu, &q, &pos, &mut rng);
+        // head_dim gate on the admission host. The buffers are the hd256
+        // ones; the refusal fires before any buffer is read, so the
+        // mismatched head_dim argument is what proves the gate.
+        for hd in [128usize, 512] {
+            let err = gpu
+                .kv_cache_write_fp8_e4m3_batched_slots(
+                    &q, &q, &pos, N_KV_HEADS, hd, BATCH, None, None,
+                )
+                .err()
+                .expect("check 3: fp8 slots write must refuse head_dim != 256 on gfx1201");
+            eprintln!("check 3 fp8 slots write refused hd={hd}: {err}");
+            let fp8_out = out_dev(&mut gpu);
+            let fp8_partials = out_dev(&mut gpu);
+            let err = gpu
+                .attention_flash_fp8_e4m3_batched_masked_slots(
+                    &q,
+                    &q,
+                    &q,
+                    &fp8_out,
+                    &pos,
+                    N_HEADS,
+                    N_KV_HEADS,
+                    hd,
+                    SLAB_TOKENS,
+                    MAX_CTX,
+                    BATCH,
+                    &fp8_partials,
+                    None,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                )
+                .err()
+                .expect("check 3: fp8 slots attend must refuse head_dim != 256 on gfx1201");
+            eprintln!("check 3 fp8 slots attend refused hd={hd}: {err}");
+            gpu.free_tensor(fp8_out).expect("free fp8 out");
+            gpu.free_tensor(fp8_partials).expect("free fp8 partials");
+        }
     } else {
         let fp8_cache = upload_raw(&gpu, &vec![0u8; SLAB_TOKENS * row_bytes()]);
         let err = gpu
@@ -605,6 +858,7 @@ fn main() {
                 None,
                 0,
                 0,
+                0,
                 Some(&descs_off),
                 Some(&rows1),
             )
@@ -612,6 +866,8 @@ fn main() {
             .expect("check 3: fp8 slots attend must fail closed off gfx1201");
         eprintln!("check 3 fp8 slots attend refused: {err}");
     }
+
+    f16_slots_vs_single(&mut gpu);
 
     eprintln!("ALL CHECKS PASSED on {}", gpu.arch);
 }

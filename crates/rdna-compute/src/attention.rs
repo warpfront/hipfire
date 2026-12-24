@@ -2706,11 +2706,16 @@ impl Gpu {
     /// several independent sequences into disjoint KV slabs. Both `None` =
     /// byte-identical to the plain variant.
     ///
-    /// untested-hw: gfx1201-only path, implemented from the q8 slots template;
-    /// no gfx1201 host was available.
-    /// Descriptor write evidence: `test_bf16_slots_parity` check 4d on
-    /// gfx1201 compares slot-base bytes and preserves slot-0 poison.
-    /// This is a kernel-level check, not full-serve parity.
+    /// gfx1201-only path. Descriptor write evidence: `test_bf16_slots_parity`
+    /// checks 4a-4d on gfx1201 (R9700, PR #1334) compare slot-base bytes
+    /// bit-exactly and preserve slot-0 poison. This is a kernel-level check,
+    /// not full-serve parity.
+    ///
+    /// head_dim 256 only: the kernel reads and writes a fixed 32 lanes x 8
+    /// dims per head whatever `head_dim` says, so any other head_dim overruns
+    /// the head (hd128) or silently writes half the codes (hd512). Refused
+    /// below before any launch; the KV pool already refuses this geometry at
+    /// allocation.
     #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_fp8_e4m3_batched_slots(
         &mut self,
@@ -2723,6 +2728,15 @@ impl Gpu {
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "kv_cache_write_fp8_e4m3_batched_slots: the fp8 KV kernels pin \
+                     32 lanes x 8 dims per head, so head_dim must be 256 (got {head_dim})"
+                ),
+            ));
+        }
         assert_eq!(
             slot_descs.is_some(),
             row_slot.is_some(),
@@ -11783,8 +11797,13 @@ impl Gpu {
     /// those twins have no descriptor parameters, so a descriptor launch must
     /// always run the scalar tile.
     ///
-    /// untested-hw: gfx1201-only path, implemented from the q8 slots template;
-    /// no gfx1201 host was available.
+    /// gfx1201-only path; validated on gfx1201 (R9700, PR #1334) by
+    /// `test_bf16_slots_parity` checks 4a-4d and `attend_slots_oracle` at
+    /// head_dim 256.
+    ///
+    /// head_dim 256 only: the reader decodes the fixed 32 lanes x 8 dims per
+    /// head the writer pins, so any other head_dim reads codes no kernel
+    /// wrote. Refused below before any launch.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_flash_fp8_e4m3_batched_masked_slots(
         &mut self,
@@ -11803,9 +11822,20 @@ impl Gpu {
         tree_bias: Option<&GpuTensor>,
         block_start: usize,
         block_cols: usize,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_flash_fp8_e4m3_batched_masked_slots: the fp8 KV \
+                     kernels pin 32 lanes x 8 dims per head, so head_dim must be 256 \
+                     (got {head_dim})"
+                ),
+            ));
+        }
         self.bind_thread()?;
         self.launch_asym_flash_batched(
             "attention_flash_fp8_e4m3_tile_batched",
@@ -11829,7 +11859,7 @@ impl Gpu {
             block_start,
             block_cols,
             V_MODE_Q8,
-            /*window=*/ 0,
+            window,
             slot_descs,
             row_slot,
         )
@@ -12097,7 +12127,9 @@ impl Gpu {
     /// Multi-slot Q8_0 tiled flash attention. `slot_descs` is `[n_slots]`
     /// `KvSlotDesc`; `row_slot` is `[batch_size]` slot indices per query row.
     /// Passing `None` for both is exactly the legacy single-sequence path
-    /// (identical to [`attention_flash_q8_0_batched_masked`]). This is the
+    /// (identical to [`attention_flash_q8_0_batched_masked`]). `window` is the
+    /// sliding-window span (`<= 0` = full causal), as in
+    /// [`Self::attention_flash_q8_0_batched_masked_windowed`]. This is the
     /// long-context entry point: `attention_flash_q8_0_tile_batched` has no
     /// LDS context cap, unlike the LDS kernel that degenerates above
     /// `LDS_CTX_LIMIT`.
@@ -12119,6 +12151,7 @@ impl Gpu {
         tree_bias: Option<&GpuTensor>,
         block_start: usize,
         block_cols: usize,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
         vmm_paged: bool,
@@ -12146,7 +12179,7 @@ impl Gpu {
             block_start,
             block_cols,
             V_MODE_Q8,
-            /*window=*/ 0,
+            window,
             slot_descs,
             row_slot,
             vmm_paged,
@@ -12172,6 +12205,7 @@ impl Gpu {
         tree_bias: Option<&GpuTensor>,
         block_start: usize,
         block_cols: usize,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
@@ -12191,6 +12225,7 @@ impl Gpu {
             tree_bias,
             block_start,
             block_cols,
+            window,
             slot_descs,
             row_slot,
             false,
@@ -12235,6 +12270,7 @@ impl Gpu {
             tree_bias,
             block_start,
             block_cols,
+            /*window=*/ 0,
             slot_descs,
             row_slot,
             true,
@@ -14540,10 +14576,11 @@ impl Gpu {
         v_mode_bits: i32,
         // Sliding-window span for the tile kernel: a query at position p attends
         // only to keys in [p-window+1, p]. <= 0 = full causal (legacy behavior).
-        // Pushed as a trailing scalar kernarg. NOTE: only the q8 and bf16 tile
-        // kernels READ it — the asym/fwht tile kernels declare the arg but
-        // ignore it, so a caller with a real window must route only to
-        // window-aware kernels (the slots ladder passes 0 for every tier).
+        // Pushed as a trailing scalar kernarg. The q8, fp8, bf16 and f16 tile
+        // kernels READ it in both modules. The fwht{2,3,4} tiles read it only
+        // in their descriptor (paged) module (HIPF-941); their legacy module
+        // has no window argument, so a window without descriptors is refused
+        // below.
         window: i32,
         // `slot_descs`/`row_slot`: MUST be both `Some` or both `None` — see
         // the assertion at the top of this function. When both `Some`,
@@ -14581,6 +14618,13 @@ impl Gpu {
              slot 0 (the kernel keys `slot` off row_slot, defaulting to 0, \
              but keys `desc` off slot_descs, so the half-configured \
              combination runs the descriptor addressing path anyway)"
+        );
+        assert!(
+            window <= 0
+                || slot_descs.is_some()
+                || !tile_func_name.starts_with("attention_flash_fwht"),
+            "{tile_func_name}: the fwht tiles read the window only in the descriptor \
+             module; a windowed launch without slot descriptors would run full causal"
         );
         assert!(
             !(slot_descs.is_some() && tree_bias.is_some()),
@@ -15071,6 +15115,7 @@ impl Gpu {
         tree_bias: Option<&GpuTensor>,
         block_start: usize,
         block_cols: usize,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
@@ -15097,7 +15142,7 @@ impl Gpu {
             block_start,
             block_cols,
             V_MODE_Q8,
-            /*window=*/ 0,
+            window,
             slot_descs,
             row_slot,
         )
@@ -15120,6 +15165,7 @@ impl Gpu {
         max_ctx_len: usize,
         batch_size: usize,
         partials: &GpuTensor,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
@@ -15146,7 +15192,7 @@ impl Gpu {
             0,
             0,
             V_MODE_Q8,
-            /*window=*/ 0,
+            window,
             slot_descs,
             row_slot,
         )
@@ -15173,6 +15219,7 @@ impl Gpu {
         block_start: usize,
         block_cols: usize,
         v_mode_bits: i32,
+        window: i32,
         slot_descs: Option<&GpuTensor>,
         row_slot: Option<&GpuTensor>,
     ) -> HipResult<()> {
@@ -15199,7 +15246,7 @@ impl Gpu {
             block_start,
             block_cols,
             v_mode_bits,
-            /*window=*/ 0,
+            window,
             slot_descs,
             row_slot,
         )

@@ -1482,3 +1482,8 @@ required-features = ["lab"]
 [[example]]
 name = "ninepath_down_screen"
 required-features = ["lab"]
+
+# Slot vs arena lane attention timing (HIPF-941); run with --features lab.
+[[example]]
+name = "bench_lane_slots_vs_arena"
+required-features = ["lab"]
