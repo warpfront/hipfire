@@ -2273,20 +2273,43 @@ pub fn take_promoted_qwen4() -> Option<Qwen4PromotedRequest> {
     QWEN4_PROMOTED.with(|slot| slot.borrow_mut().take())
 }
 
-/// Rebuild the AR semantic producer a spec-decoded request would have had:
-/// replay its committed tokens through a fresh producer with no client
-/// output (`io::sink`). Same filter/think/tool routers over the same bytes,
-/// so its held-back text and channel state match the spec emitter's.
+/// The AR semantic producer a lane runs for `msg`: its `stop` sequences and
+/// tool protocol, as the singleton route sets them. Lane admission and
+/// promotion replay both build it here, so a request keeps the same stop
+/// and tool handling whichever way it enters a lane. `min_tokens` is the
+/// caller's (promotion never carries it: such requests do not promote).
+pub(crate) fn lane_ar_producer(
+    id: &str,
+    started_in_think: bool,
+    msg: &serde_json::Value,
+) -> Result<QwenArSemanticProducer, String> {
+    let stop = hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))?;
+    // The singleton tools parser maps an empty array to None.
+    let tools = msg
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    Ok(
+        QwenArSemanticProducer::new_with_tool_protocol(id.to_string(), started_in_think, tools)
+            .with_stop(&stop),
+    )
+}
+
+/// Rebuild the AR semantic producer a spec-decoded or singleton request
+/// would have had: replay its committed tokens through a fresh
+/// [`lane_ar_producer`] for `msg` with no client output (`io::sink`). Same
+/// filter/think/tool routers and stop matcher over the same bytes, so its
+/// held-back text and channel state match the singleton emitter's.
 /// Returns the producer and the stream byte length; `Err` when replay hits
 /// a stop (the request is finishing — keep it on its own route).
 pub(crate) fn replay_ar_producer(
     id: &str,
     started_in_think: bool,
+    msg: &serde_json::Value,
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
     committed: &[u32],
 ) -> Result<(QwenArSemanticProducer, usize), String> {
-    let mut producer =
-        QwenArSemanticProducer::new_with_tool_protocol(id.to_string(), started_in_think, false);
+    let mut producer = lane_ar_producer(id, started_in_think, msg)?;
     let mut bytes = Vec::new();
     let mut sink = std::io::sink();
     for (i, &t) in committed.iter().enumerate() {
@@ -2473,8 +2496,13 @@ pub(crate) fn promote_qwen4_singleton(
         .ok_or("qwen4 lanes not staged")?
         .spec()
         .is_some();
-    let (producer, bytes_fed) =
-        replay_ar_producer(b.id, b.started_in_think, b.tokenizer, b.emitted)?;
+    let (producer, bytes_fed) = replay_ar_producer(
+        b.id,
+        b.started_in_think,
+        &b.permit.original_msg,
+        b.tokenizer,
+        b.emitted,
+    )?;
     let epoch = crate::fn_batch::next_lane_epoch()?;
     let parts = if spec_store {
         let drafter =
@@ -6846,6 +6874,98 @@ mod tests {
     use super::*;
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         crate::ar::generation_test_lock()
+    }
+
+    /// GPT-2 byte-level vocab: `foo`, `")`, `\n`, three spaces, `bar`
+    /// (`Ġthe` marks it byte-level).
+    fn promotion_stop_tokenizer() -> hipfire_runtime::tokenizer::Tokenizer {
+        hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"foo":0,"\")":1,"Ċ":2,"ĠĠĠ":3,"bar":4,"Ġthe":5},"merges":[]}}"#,
+        )
+        .expect("test tokenizer")
+    }
+
+    /// Feed `tokens` (after `prior`, already in `bytes`) through `producer`
+    /// into `out`; `Some(i)` at the first token that ends the turn.
+    fn drive_producer(
+        producer: &mut QwenArSemanticProducer,
+        tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+        bytes: &mut Vec<u8>,
+        prior: usize,
+        tokens: &[u32],
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        for (i, &t) in tokens.iter().enumerate() {
+            let fed = bytes.len();
+            tokenizer.decode_token_bytes_into(t, bytes);
+            let stopped = producer
+                .commit_and_classify(out, t, || (prior + i, bytes[fed..].to_vec()), |_, _| {})
+                .expect("classify");
+            if stopped {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// A singleton promoted into a lane mid-generation keeps its `stop`
+    /// sequences: the lane stops at the same token as the singleton, and the
+    /// singleton's pre-promotion stream plus the lane's stream is byte-equal
+    /// to the singleton run alone (no stop text leaked, no tail lost), for a
+    /// multi-token stop with leading/trailing whitespace split across the
+    /// promotion boundary, one stop of several, and a stop on the first
+    /// post-promotion token.
+    #[test]
+    fn promotion_replay_keeps_stop_sequences() {
+        let tok = promotion_stop_tokenizer();
+        let run: [u32; 6] = [0, 4, 1, 2, 3, 4];
+        for (stops, split) in [
+            (serde_json::json!("\")\n   "), 3),
+            (serde_json::json!("\")\n   "), 2),
+            (serde_json::json!(["zzz", "\")\n   ", "qq"]), 4),
+            (serde_json::json!(["\")\n"]), 2),
+        ] {
+            let msg = serde_json::json!({"stop": stops});
+            let mut alone = lane_ar_producer("s", false, &msg).unwrap();
+            let (mut bytes, mut solo) = (Vec::new(), Vec::new());
+            let solo_stop = drive_producer(&mut alone, &tok, &mut bytes, 0, &run, &mut solo);
+            assert!(solo_stop.is_some(), "singleton must stop for {msg}");
+
+            // The singleton streams the prefix, then promotes.
+            let mut pre = lane_ar_producer("s", false, &msg).unwrap();
+            let (mut pbytes, mut streamed) = (Vec::new(), Vec::new());
+            assert!(
+                drive_producer(&mut pre, &tok, &mut pbytes, 0, &run[..split], &mut streamed)
+                    .is_none()
+            );
+            let (mut lane, fed) = replay_ar_producer("s", false, &msg, &tok, &run[..split])
+                .expect("replay of a non-stopping prefix");
+            assert_eq!(fed, pbytes.len());
+            let lane_stop = drive_producer(
+                &mut lane,
+                &tok,
+                &mut pbytes,
+                split,
+                &run[split..],
+                &mut streamed,
+            );
+            assert_eq!(
+                lane_stop.map(|i| i + split),
+                solo_stop,
+                "stop token for {msg}"
+            );
+            assert_eq!(
+                String::from_utf8(streamed).unwrap(),
+                String::from_utf8(solo).unwrap(),
+                "client stream for {msg}"
+            );
+        }
+        // A prefix that already holds the stop is finishing: it stays put.
+        let msg = serde_json::json!({"stop": "\")"});
+        assert!(replay_ar_producer("s", false, &msg, &tok, &run[..4]).is_err());
+        // An invalid stop refuses the promotion rather than dropping it.
+        let bad = serde_json::json!({"stop": 7});
+        assert!(replay_ar_producer("s", false, &bad, &tok, &run[..1]).is_err());
     }
 
     fn qwen4_neutral_sampling() -> hipfire_engine::scheduler::BatchSampling {

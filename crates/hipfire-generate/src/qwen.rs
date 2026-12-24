@@ -6404,7 +6404,7 @@ pub fn generate_spec(
             {
                 let attempt = hipfire_engine::terminal::active_attempt_id();
                 let rng_state = request_seed_for(&AttemptKey::new(id, attempt), permit.client_seed);
-                let promoted = crate::batch::replay_ar_producer(id, promo_started_in_think, tokenizer, &emitted)
+                let promoted = crate::batch::replay_ar_producer(id, promo_started_in_think, &permit.original_msg, tokenizer, &emitted)
                     .and_then(|(producer, bytes_fed)| {
                         let s = &permit.sampling;
                         let sampler = SamplerConfig {

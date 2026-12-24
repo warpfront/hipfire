@@ -2108,9 +2108,22 @@ pub fn drive_qwen4_lane_batch(
                         continue;
                     }
                 };
-                let stop =
-                    hipfire_runtime::stop_sequence::parse_stop_field(req.original_msg.get("stop"))
-                        .map_err(|e| e.to_string())?;
+                let semantic =
+                    match crate::batch::lane_ar_producer(&key.id, started, &req.original_msg) {
+                        Ok(producer) => producer.with_min_tokens(min_tokens, 0),
+                        Err(message) => {
+                            lane_error(
+                                sched,
+                                m,
+                                &mut controls,
+                                ticket.lane,
+                                stdout,
+                                &message,
+                                "validation",
+                            )?;
+                            continue;
+                        }
+                    };
                 let epoch = next_lane_epoch()?;
                 let admitted = Owner::of(m, gpu)?.admit(epoch, prompt.clone(), budget_slot);
                 let slot = match admitted {
@@ -2188,20 +2201,10 @@ pub fn drive_qwen4_lane_batch(
                 if !requeue.take_started(&key) {
                     emit_generation_start(ROUTE, stdout, &key.id, started);
                 }
-                // The singleton tools parser maps an empty array to None.
-                let tools = req
-                    .original_msg
-                    .get("tools")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| !a.is_empty());
                 controls[ticket.lane] = Some(LaneCtl {
                     epoch,
                     slot,
-                    semantic: Some(
-                        QwenArSemanticProducer::new_with_tool_protocol(&key.id, started, tools)
-                            .with_stop(&stop)
-                            .with_min_tokens(min_tokens, 0),
-                    ),
+                    semantic: Some(semantic),
                     bytes: Vec::new(),
                     budget: ThinkBudget::new(req.max_think_tokens),
                     forced: VecDeque::new(),
