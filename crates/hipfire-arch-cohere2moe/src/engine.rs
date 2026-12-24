@@ -125,7 +125,7 @@ impl Cohere2MoeEngineState {
         self.resident_turn_start = 0;
     }
 
-    fn mark_reused(&mut self, start: usize) {
+    pub(crate) fn mark_reused(&mut self, start: usize) {
         self.live_tokens.truncate(start);
         self.resident_turn_start = self.live_tokens.len();
     }

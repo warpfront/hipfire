@@ -29,10 +29,6 @@ impl ArchModel for Cohere2MoeBundle {
         vec![self.eos_tok]
     }
 
-    fn spec_session_reuse(&self) -> bool {
-        true
-    }
-
     fn session_cache_attached(&self) -> bool {
         true
     }

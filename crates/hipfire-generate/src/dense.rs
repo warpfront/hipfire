@@ -9546,6 +9546,9 @@ pub fn generate_cohere2moe(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
+    if prefill_tokens < prompt_ids.len() {
+        pending_done["cached_tokens"] = (prompt_ids.len() - prefill_tokens).into();
+    }
     stage_terminal_tool_calls(&mut pending_done, finish_reason, &held_tool_calls);
     match await_client_terminal_commit(stdout, id, &pending_done) {
         ClientTerminalDecision::Commit => {

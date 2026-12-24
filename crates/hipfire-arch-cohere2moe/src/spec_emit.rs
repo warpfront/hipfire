@@ -473,7 +473,7 @@ mod tests {
         Cohere2MoeStream,
     };
     use hipfire_runtime::prompt_frame::{AssistantPrefix, ThinkMode};
-    use hipfire_runtime::spec::{ClientEvent, SpecEmit, SpecEmitCtx, StopReason};
+    use hipfire_runtime::spec::{ClientEvent, SpecEmitCtx, StopReason};
     use hipfire_runtime::tokenizer::Tokenizer;
 
     fn marker_tokenizer() -> Tokenizer {
@@ -594,6 +594,25 @@ mod tests {
             [ClientEvent::Committed { id: 11, .. }]
         ));
         assert_eq!(stream.take_forced(), vec![12]);
+    }
+
+    #[test]
+    fn think_budget_closes_reasoning_before_visible_text() {
+        let tokenizer = marker_tokenizer();
+        let mut stream = Cohere2MoeStream::new_engine(&tokenizer, 99, 32, 2, None);
+        stream.begin(&tokenizer, 10);
+        stream.observe(&tokenizer, 1);
+        assert!(stream.take_forced().is_empty());
+        let last = stream.observe(&tokenizer, 1);
+        assert!(matches!(last.events.first(), Some(ClientEvent::Reasoning(s)) if s == "x"));
+        let markers = stream.take_forced();
+        assert_eq!(markers, [11, 12]);
+        for marker in markers {
+            stream.observe(&tokenizer, marker);
+        }
+        let visible = stream.observe(&tokenizer, 1);
+        assert!(matches!(visible.events.first(), Some(ClientEvent::Token(s)) if s == "x"));
+        assert!(stream.take_forced().is_empty());
     }
 
     #[test]
