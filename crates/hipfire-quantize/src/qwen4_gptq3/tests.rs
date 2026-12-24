@@ -608,6 +608,7 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
 
 #[test]
 fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
+    use crate::qwen4_expert_codes::MatrixCodec;
     assert_eq!(
         receipt_format_and_grid(4, 4).unwrap(),
         (
@@ -636,15 +637,23 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(5, 6).unwrap(),
+        receipt_format_and_grid(3, 4).unwrap(),
         (
-            "W5G256",
-            "W6G128",
-            "symmetric, gate_up z = f16(-16 s), down z = f16(-32 s)".to_string(),
+            "W3G256",
+            "MQ4G128V2",
+            "symmetric, gate_up 3-bit symmetric planar, down z = f16(-8 s)".to_string(),
             5
         )
     );
-    assert!(receipt_format_and_grid(3, 4).is_err());
+    assert_eq!(
+        receipt_format_and_grid(2, 4).unwrap(),
+        (
+            "W2G256",
+            "MQ4G128V2",
+            "symmetric, gate_up 2-bit symmetric planar, down z = f16(-8 s)".to_string(),
+            5
+        )
+    );
 
     let mut rng = Rng(77);
     let (gate, down) = weights(&mut rng);
@@ -658,18 +667,26 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         std::env::temp_dir().join(format!("hipfire-gptq3-resume-bits-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    for (gu_b, dn_b) in [(4u8, 4u8), (5, 5), (6, 6), (5, 6), (6, 4)] {
+    for (gu_b, dn_b) in [(4u8, 4u8), (5, 5), (6, 6), (3, 3), (3, 4), (2, 4)] {
         let rec = rtn_record_with_codecs(0, 0, &w, gu_b, dn_b).unwrap();
         let path = dir.join(format!("E000_b{gu_b}_{dn_b}.qxc"));
         fs::write(&path, rec.encode()).unwrap();
-        assert!(check_existing_record_bits(&path, gu_b, dn_b).is_ok());
-        assert!(check_existing_record_bits(&path, gu_b, if dn_b == 4 { 5 } else { 4 }).is_err());
+        let gu_c = MatrixCodec::from_bits(gu_b).unwrap();
+        let dn_c = MatrixCodec::from_bits(dn_b).unwrap();
+        assert!(check_existing_record_codecs(&path, gu_c, dn_c).is_ok());
+        let other = if dn_c == MatrixCodec::Mq4 {
+            MatrixCodec::W5
+        } else {
+            MatrixCodec::Mq4
+        };
+        assert!(check_existing_record_codecs(&path, gu_c, other).is_err());
     }
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
+    use crate::qwen4_expert_codes::MatrixCodec;
     let mut rng = Rng(53);
     let distribution = Distribution::new(&mut rng);
     let (gate, down) = weights(&mut rng);
@@ -713,7 +730,7 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
     let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6).unwrap();
     assert_eq!(reused.gate_up, prior.gate_up);
     assert_eq!(reused.alpha, 0.5);
-    assert_eq!(reused.down.bit_width().unwrap(), 6);
+    assert_eq!(reused.down.codec(), MatrixCodec::W6);
     assert!(reuse_report.train.unwrap().down.final_ < reuse_report.train.unwrap().down.rtn);
     // Mutant guard: solving down with alpha=0 (sd=1) must produce different down codes.
     let mut prior_unfolded = prior.clone();
@@ -724,15 +741,22 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         "reuse_gate_up must apply prior.alpha fold to down_proj (not sd = 1)"
     );
 
-    // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up bits mismatch.
+    // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up codec mismatch.
     let dir =
         std::env::temp_dir().join(format!("hipfire-gptq3-reuse-guard-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let write_receipt = |awq_groups: bool, sha: &str, bits: u8| {
+        let fmt = match bits {
+            2 => "W2G256",
+            3 => "W3G256",
+            5 => "W5G256",
+            6 => "W6G256",
+            _ => "MQ4G256V2",
+        };
         let receipt = json!({
             "bits": bits,
-            "gate_up": {"format": if bits == 5 { "W5G256" } else { "MQ4G256V2" }},
+            "gate_up": {"format": fmt},
             "method": {"awq_groups": awq_groups, "bits": bits},
             "capture": {"train_receipt_sha256": sha},
             "records": [{"expert": 0, "group_alphas": if awq_groups { json!([0.2]) } else { Value::Null }}],
@@ -745,14 +769,126 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
     };
     write_receipt(false, "sha-aaa", 5);
     assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_ok());
-    // Refuses current --awq-groups.
     assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, true).is_err());
-    // Refuses capture SHA mismatch.
     assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false).is_err());
-    // Refuses gate_up bits mismatch.
     assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false).is_err());
-    // Refuses prior --awq-groups receipt.
+    write_receipt(false, "sha-aaa", 3);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 3, false).is_ok());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 2, false).is_err());
     write_receipt(true, "sha-aaa", 5);
     assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
+    let mut rng = Rng(41);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let config = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 3,
+        down_bits: 3,
+    };
+    let (record, report) = solve_expert(
+        0,
+        1,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &config,
+    )
+    .unwrap();
+    let obj = report.train.expect("train objective present");
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+    let packed_gu = record.gate_up.pack_w3().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 50);
+    let packed_dn = record.down.pack_w3().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 50);
+    // Verify packed bytes decode identically through hipfire_runtime::mq_i4 (W3).
+    let decoded = hipfire_runtime::mq_i4::decode_tensor(
+        hipfire_runtime::mq_i4::MqI4Profile::MQ3_R128,
+        HIDDEN,
+        INTER,
+        &packed_dn,
+    )
+    .unwrap();
+    assert_eq!(decoded.scale_bits, record.down.scales);
+    for idx in 0..HIDDEN * INTER {
+        let want = if record.down.scales[idx / GROUP] == 0 {
+            4
+        } else {
+            record.down.code(idx)
+        };
+        assert_eq!(decoded.codes[idx], want, "mismatch at index {idx}");
+    }
+}
+
+#[test]
+fn asymmetric_w2_gate_up_mq4_down_solve_and_pack_roundtrip() {
+    let mut rng = Rng(47);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 2,
+        down_bits: 4,
+    };
+    let (record, report) = solve_expert(
+        0,
+        3,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let obj = report.train.expect("w2+mq4 train objective");
+    eprintln!(
+        "asym W2+MQ4 (alpha={:.2}): gate_up {:.4} -> {:.4}; down {:.4} -> {:.4}",
+        report.alpha, obj.gate_up.rtn, obj.gate_up.final_, obj.down.rtn, obj.down.final_
+    );
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+
+    let encoded = record.encode();
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_w2().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 34);
+    let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
+
+    // Verify packed W2 wire bytes decode to the exact same 2-bit codes and f16 scales.
+    let codes_bytes = (2 * INTER) * (HIDDEN / 4);
+    for g in 0..((2 * INTER) * (HIDDEN / 128)) {
+        let sc = u16::from_le_bytes([
+            packed_gu[codes_bytes + g * 2],
+            packed_gu[codes_bytes + g * 2 + 1],
+        ]);
+        assert_eq!(sc, decoded.gate_up.scales[g]);
+        for j in 0..128 {
+            let c_packed = (packed_gu[g * 32 + (j / 4)] >> ((j % 4) * 2)) & 0x3;
+            let nib = decoded.gate_up.nibbles[g * 64 + (j / 2)];
+            let c_rec = if j % 2 == 0 { nib & 0x0f } else { nib >> 4 };
+            if sc != 0 {
+                assert_eq!(c_packed, c_rec, "group {g} weight {j}");
+            }
+        }
+    }
 }
