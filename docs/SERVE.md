@@ -1284,6 +1284,13 @@ default) it keeps the faster grouped check, so its text alone can differ from
 the AR text the same request gets in shared lanes. Without lanes nothing
 changes. The load log says which applies (`qwen4 greedy MTP: ...`).
 
+**Qwen4-35B-A3B on Strix Halo (gfx1151).** The same rule holds: every greedy
+client in shared lanes gets the plain AR decode's tokens whatever
+`serve.batch_exact` says, and the ack reports
+`continuous_batch_exact_greedy: true` at `off` too. Here a lone greedy MTP
+request already gives the AR text, so `serve.batch_exact` changes neither its
+text nor its speed, and the load log prints no `qwen4 greedy MTP` line.
+
 The ack also reports the speculation state
 (`continuous_batch_spec`, `continuous_batch_spec_mode` = `"mtp"` or `"off"`,
 `continuous_batch_spec_k` with MTP lanes, `continuous_batch_spec_requested`)

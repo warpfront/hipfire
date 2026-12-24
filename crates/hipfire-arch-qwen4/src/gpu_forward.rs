@@ -12568,7 +12568,7 @@ pub struct Qwen4GpuForward {
     pub(crate) lane_exact: bool,
     /// Whether this load's lanes always take the ordinary-prefill intent, whatever
     /// `serve.batch_exact` says ([`crate::state::lanes_prompt_exact`], the format's
-    /// `lane_stream`): the 35B on gfx1201.
+    /// `lane_stream`): the 35B on gfx1201 and gfx1151.
     pub(crate) lane_prompt_exact: bool,
     /// The route the most recent EP lane prefill tile took (`lane_scope` forwards under EP
     /// only): diagnostic for the `HIPFIRE_CB_PHASES` per-tile line, never read by a decision.
