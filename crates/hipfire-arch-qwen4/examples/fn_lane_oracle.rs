@@ -215,6 +215,12 @@ struct Args {
     /// EVERY unfinished lane (a burst), so the executor takes its joint prefill wave; the
     /// run must have run at least one wave (`g942_wave::wave_counters`), else it fails.
     wave_prefill: bool,
+    /// `--reverse-admit` (AR lanes): admit the requests in reverse order, so every request takes
+    /// another slot and other neighbours than in the default order.
+    reverse_admit: bool,
+    /// `--keep-going` (AR lanes): keep stepping after a difference, so every lane's prefill and
+    /// steps are compared (diagnosis; the verdict is unchanged).
+    keep_going: bool,
     /// `--joint` (with `--spec mtp`): the lanes' prompts run as the engine's joint lane prompt
     /// (`Qwen4Bundle::lab_prefill_joint`, one exact wave with the wide-hidden capture and each
     /// lane's head fill), then the windows as usual; the run must have run the joint, else it
@@ -287,6 +293,8 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
         promote: None,
         lane_capacity: None,
         wave_prefill: false,
+        reverse_admit: false,
+        keep_going: false,
         joint: false,
         decode_rows: 0,
         copy: false,
@@ -336,6 +344,8 @@ fn parse_args_from(raw: &[String]) -> R<Args> {
                 a.probe_ks = parse_list(&value(&mut i, "--g0-probe-ks")?, "--g0-probe-ks")?
             }
             "--wave-prefill" => a.wave_prefill = true,
+            "--reverse-admit" => a.reverse_admit = true,
+            "--keep-going" => a.keep_going = true,
             "--joint" => a.joint = true,
             "--decode-rows" => {
                 a.decode_rows = value(&mut i, "--decode-rows")?.parse().map_err(e)?
@@ -1063,6 +1073,7 @@ struct Run {
 
 struct RunOpts {
     prefill_ckpt: bool,
+    keep_going: bool,
 }
 
 fn ar_spec(w: &World, l: &Lane) -> R<RowSpec> {
@@ -1082,6 +1093,62 @@ fn ar_spec(w: &World, l: &Lane) -> R<RowSpec> {
         start: lane.state.position,
         kind: RequestStepKind::Ar,
     })
+}
+
+/// One `logitstat` line: a lane's f32 logits row against the singleton's (max and mean absolute
+/// delta, KL(ref || lane) of the softmaxes, both top-1 ids, the reference's top-1 minus top-2
+/// margin) and a hash of the lane row, so one request's rows can be compared across runs.
+fn logit_stats(label: &str, reference: &[u8], got: &[u8]) -> String {
+    let f = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let (r, g) = (f(reference), f(got));
+    let n = r.len().min(g.len()).max(1);
+    let (mut max_abs, mut sum_abs) = (0f64, 0f64);
+    for (a, b) in r.iter().zip(&g) {
+        let d = (*a as f64 - *b as f64).abs();
+        max_abs = max_abs.max(d);
+        sum_abs += d;
+    }
+    let lse = |x: &[f32]| {
+        let m = x.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v)) as f64;
+        m + x.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (lr, lg) = (lse(&r), lse(&g));
+    let kl: f64 = r
+        .iter()
+        .zip(&g)
+        .map(|(a, b)| {
+            let (la, lb) = (*a as f64 - lr, *b as f64 - lg);
+            la.exp() * (la - lb)
+        })
+        .sum();
+    let top2 = |x: &[f32]| {
+        let (mut i1, mut i2) = (0usize, 1usize);
+        if x[i2] > x[i1] {
+            std::mem::swap(&mut i1, &mut i2);
+        }
+        for (i, v) in x.iter().enumerate().skip(2) {
+            if *v > x[i1] {
+                i2 = i1;
+                i1 = i;
+            } else if *v > x[i2] {
+                i2 = i;
+            }
+        }
+        (i1, i2)
+    };
+    let ((r1, r2), (g1, _)) = (top2(&r), top2(&g));
+    let hash = got.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
+    });
+    format!(
+        "logitstat {label}: max_abs {max_abs:.4e} mean_abs {:.4e} kl {kl:.4e} top1 ref {r1} lane {g1} ref_margin {:.4} lane_hash {hash:016x}",
+        sum_abs / n as f64,
+        r[r1] - r[r2]
+    )
 }
 
 fn ref_logits(rq: &RefReq, s: usize) -> R<Vec<u8>> {
@@ -1166,12 +1233,17 @@ fn absorb(
                 }
                 let before = run.diff.bad;
                 let got = logits_of(rr.epoch).ok_or("prompt-completing tile has no logits row")?;
-                run.diff.check(
-                    &format!("req {req} prefill logits"),
-                    &ref_logits(rq, 0)?,
-                    got,
-                    true,
+                let reference = ref_logits(rq, 0)?;
+                eprintln!(
+                    "{}",
+                    logit_stats(
+                        &format!("req {req} slot {:?} prefill", run.lanes[idx].slot),
+                        &reference,
+                        got
+                    )
                 );
+                run.diff
+                    .check(&format!("req {req} prefill logits"), &reference, got, true);
                 match adv.committed_ids.as_slice() {
                     [id] => {
                         run.diff
@@ -1201,12 +1273,15 @@ fn absorb(
                 let got = logits_of(rr.epoch).ok_or("AR row has no logits row")?;
                 let ids_only = run.lanes[idx].ids_only;
                 if !ids_only {
-                    run.diff.check(
-                        &format!("req {req} step {s} logits"),
-                        &ref_logits(rq, s)?,
-                        got,
-                        true,
-                    );
+                    let reference = ref_logits(rq, s)?;
+                    if opts.keep_going {
+                        eprintln!(
+                            "{}",
+                            logit_stats(&format!("req {req} step {s}"), &reference, got)
+                        );
+                    }
+                    run.diff
+                        .check(&format!("req {req} step {s} logits"), &reference, got, true);
                 }
                 run.lane_steps += 1;
                 match adv.committed_ids.as_slice() {
@@ -1258,7 +1333,7 @@ fn drive(
 ) -> R<()> {
     let early_cap = EARLY_AR_STEPS.min(steps);
     loop {
-        if run.diff.bad > 0 || run.error.is_some() {
+        if (run.diff.bad > 0 && !opts.keep_going) || run.error.is_some() {
             break;
         }
         let all_prefilled = run.lanes.iter().all(|l| l.prefilled == l.prompt_len);
@@ -1553,6 +1628,8 @@ struct App {
     copy: bool,
     /// `--wave-prefill`: every step plans the prefill tile of every unfinished lane.
     wave_prefill: bool,
+    /// `--reverse-admit`: AR lanes are admitted in reverse request order.
+    reverse_admit: bool,
     /// `--joint`: the MTP lanes' prompts run as the engine's joint lane prompt.
     joint: bool,
     decode_rows: usize,
@@ -1627,7 +1704,12 @@ impl App {
                 run.lanes.push(lane);
                 first = 1;
             }
-            for req in first..k {
+            let order: Vec<usize> = if self.reverse_admit {
+                (first..k).rev().collect()
+            } else {
+                (first..k).collect()
+            };
+            for req in order {
                 self.tag += 1;
                 let epoch = RequestEpoch {
                     request_tag: self.tag,
@@ -3400,6 +3482,7 @@ fn spec_main(
         ar_ids: Vec::new(),
         copy: args.copy,
         wave_prefill: args.wave_prefill,
+        reverse_admit: args.reverse_admit,
         joint: args.joint,
         decode_rows: 0,
     };
@@ -4156,10 +4239,14 @@ fn real_main() -> R<bool> {
         ar_ids: Vec::new(),
         copy: false,
         wave_prefill: args.wave_prefill,
+        reverse_admit: args.reverse_admit,
         joint: false,
         decode_rows: args.decode_rows,
     };
-    let full = RunOpts { prefill_ckpt: true };
+    let full = RunOpts {
+        prefill_ckpt: true,
+        keep_going: args.keep_going,
+    };
     let mut all_pass = true;
     let mut runs: Vec<Value> = Vec::new();
     let mut s1: Option<bool> = None;
@@ -4193,6 +4280,7 @@ fn real_main() -> R<bool> {
     if args.g0 {
         let probe = RunOpts {
             prefill_ckpt: false,
+            keep_going: false,
         };
         let mut verdicts = Vec::new();
         let mut combined = LaneStagePolicy::all_per_lane();
@@ -4281,7 +4369,10 @@ fn real_main() -> R<bool> {
         if short_steps < 4 {
             return Err("--controls needs --steps >= 4".into());
         }
-        let probe = RunOpts { prefill_ckpt: true };
+        let probe = RunOpts {
+            prefill_ckpt: true,
+            keep_going: false,
+        };
         for &control_k in &args.control_ks {
             let mut controls = vec![
                 Control::SwapTokens,
