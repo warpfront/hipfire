@@ -556,7 +556,7 @@ pub fn moe35b_multi_row_lane_refusal(
 ///   only where a row covers it ([`LaneProofProfile`]); other archs and PP / EP
 ///   topologies are refused with a stated reason until evidenced.
 /// - Synthetic profiles never run lanes.
-pub(crate) fn admit_lane_profile(
+pub fn admit_lane_profile(
     profile: &Qwen4Profile,
     arch: &str,
     topology: LaneTopology,

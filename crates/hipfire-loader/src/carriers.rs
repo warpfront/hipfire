@@ -5115,6 +5115,18 @@ fn qwen4_single_lane_store_bytes(
     let Some(lanes) = shared.batch.lanes() else {
         return Ok(0);
     };
+    // A store the profile admission refuses is never built (the daemon falls back to
+    // sequential), so it holds no VRAM: charging it would only evict resident experts
+    // (Qwen4-35B-A3B on gfx1100 with the MTP head attached lost a trunk expert layer).
+    if hipfire_arch_qwen4::gpu_forward_lanes::admit_lane_profile(
+        &config.profile,
+        arch_caps.arch(),
+        hipfire_arch_qwen4::gpu_forward_lanes::LaneTopology::Single,
+    )
+    .is_err()
+    {
+        return Ok(0);
+    }
     if shared.backend != hipfire_arch_qwen4::Qwen4KvBackend::Vmm {
         return Ok(0);
     }

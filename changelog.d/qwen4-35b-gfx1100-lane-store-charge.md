@@ -1,0 +1,3 @@
+### Fixes
+
+- **Fixed: Qwen4-35B-A3B on the RX 7900 XTX (gfx1100) with `serve.continuous_batch_size` above 1 no longer leaves a trunk expert layer and the MTP head's experts in host RAM.** Placement charged a lane store (about 1.9 GB with the MTP head attached) that this card never builds, because 35B lanes run only on gfx1151 and gfx1201. The load now charges nothing when the lane store would be refused. It keeps every expert layer resident at a 2,048-row prefill chunk, as a `continuous_batch_size = 1` load does. On the XTX this removes about 2 ms per AR token, and more from MTP windows: hard prompts that retire to AR had decoded at 0.79-0.82x of speculation off. Greedy text is unchanged for each route.
