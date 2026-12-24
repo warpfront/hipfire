@@ -245,8 +245,8 @@ impl Plan {
     /// inside its own step.
     pub fn new(
         drafter: &mut dyn Speculator,
-        reused: usize,
-        resume_from: Option<usize>,
+        spec_session_reuse: bool,
+        (reused, resume_from): (usize, Option<usize>),
         config: &SpecRequestConfig,
         temperature: f32,
         gpu: Option<&rdna_compute::Gpu>,
@@ -283,7 +283,8 @@ impl Plan {
             retire_line,
             floor_snapshot,
         );
-        let route = drafter.session_route();
+        // A live media prefix (dots-ocr) does not imply a target session_begin.
+        let route = drafter.session_route().filter(|_| spec_session_reuse);
         drafter.configure_request(*config);
         let retire = match floor_policy {
             crate::qwen::SpecFloorPolicy::CountsLine(line) => Some(line),
@@ -1134,7 +1135,7 @@ mod tests {
             FloorSnapshotSource::LoadCalibrated,
         );
         let cfg = SpecRequestConfig::default();
-        let plan = Plan::new(&mut drafter, 0, None, &cfg, 0.0, None, None)
+        let plan = Plan::new(&mut drafter, false, (0, None), &cfg, 0.0, None, None)
             .expect("driver-owned floor must be admitted on the engine loop");
         assert!(plan.floor_policy.driver());
         let mut m = model(4, true);
@@ -1151,5 +1152,20 @@ mod tests {
         crate::qwen::qwen_spec_engine_done(&mut wire_done, &done);
         assert_eq!(wire_done["floor"]["policy"], "counts-pinned");
         assert_eq!(wire_done["floor"]["source"], "load-calibrated");
+    }
+
+    #[test]
+    fn dots_ocr_ngram_keeps_live_prefix_without_target_session() {
+        use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+
+        let mut drafter = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 64, false);
+        let cfg = SpecRequestConfig::default();
+        for reused in [0, 6] {
+            let plan =
+                Plan::new(&mut drafter, false, (reused, None), &cfg, 0.0, None, None).unwrap();
+            assert_eq!((plan.route, plan.reused), (None, reused));
+        }
+        let plan = Plan::new(&mut drafter, true, (0, None), &cfg, 0.0, None, None).unwrap();
+        assert_eq!(plan.route, Some(SessionRoute::Ar));
     }
 }
