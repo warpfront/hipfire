@@ -244,11 +244,14 @@ impl LaneStore {
     ) -> Result<Vec<LaneWindow>> {
         let mut count = 0;
         let mut blocks = Vec::with_capacity(requests.len());
+        // Each lane's draft budget: a window commits at most `k + 1` tokens.
+        let mut budgets = Vec::with_capacity(requests.len());
         for &(tag, drafts) in requests {
             let lane = self.lane_of(tag)?;
             let k = drafts.min(pool.drafters[lane].max_drafts());
             count += k + 1;
             blocks.push((lane, k));
+            budgets.push(k);
         }
         let shared = pool.exact || shares_verify(self.shared(), self.exact(), blocks.len(), count);
         let resident = family.resident_position();
@@ -293,7 +296,10 @@ impl LaneStore {
                 family.swap_window_lane(index, resident);
                 result?
             };
-            if block.first() != Some(&state.seed) || block.len() > *size + 1 {
+            // An own-capture drafter may verify more rows than it may accept
+            // (a DFlash window verifies two rows at least).
+            let own_block = matches!(pool.drafters[index].capture(), WindowCapture::Own);
+            if block.first() != Some(&state.seed) || (!own_block && block.len() > *size + 1) {
                 return Err("invalid lane verify block".into());
             }
             *size = block.len();
@@ -373,7 +379,7 @@ impl LaneStore {
         }
         if own {
             let mut start = 0;
-            for &(lane, len) in &blocks {
+            for (&(lane, len), &k) in blocks.iter().zip(&budgets) {
                 let end = start + len;
                 let accept = family.accept_window(
                     gpu,
@@ -381,6 +387,12 @@ impl LaneStore {
                     &mut *pool.drafters[lane],
                     &tokens[start..end],
                 )?;
+                if accept.committed.is_empty() || accept.committed.len() > k + 1 {
+                    return Err(format!(
+                        "lane {lane} committed {} tokens on a {k}-draft window",
+                        accept.committed.len()
+                    ));
+                }
                 self.commit(lane, &accept.committed)?;
                 windows.push(LaneWindow {
                     committed: accept.committed,

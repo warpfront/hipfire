@@ -127,10 +127,8 @@ impl LaneDrafter for DflashWindowDrafter {
         k: usize,
     ) -> Result<Vec<u32>, String> {
         let max_drafts = self.max_drafts();
-        if k == 0 || k > max_drafts {
-            return Err(format!(
-                "DFlash window draft count {k} outside 1..={max_drafts}"
-            ));
+        if k > max_drafts {
+            return Err(format!("DFlash window draft count {k} above {max_drafts}"));
         }
         let bundle = target
             .as_any_mut()
@@ -146,7 +144,9 @@ impl LaneDrafter for DflashWindowDrafter {
                 state.position
             ));
         }
-        let b = k + 1;
+        // As the singleton (`dflash_block_for_emit`): even a last window that
+        // may accept no draft verifies two rows.
+        let b = (k + 1).max(2);
         let thlog_mark = state.df.draft_scratch.thlog.mark();
         bundle.engine.ensure_dflash_window_scratch(
             gpu,
@@ -183,7 +183,7 @@ impl LaneDrafter for DflashWindowDrafter {
             position,
             seed,
             verify_tokens: verify_tokens.clone(),
-            max_accept: b - 1,
+            max_accept: k,
             thlog_mark,
         });
         Ok(verify_tokens)
