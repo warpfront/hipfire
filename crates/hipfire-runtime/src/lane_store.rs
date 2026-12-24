@@ -372,6 +372,15 @@ pub struct LaneStore {
     windows: Option<WindowPool>,
 }
 
+struct LaneTile {
+    padded: bool,
+    tile_rows: Vec<usize>,
+    tokens: Vec<u32>,
+    positions: Vec<usize>,
+    slots: Vec<usize>,
+    mask: u64,
+}
+
 struct ArHead<T = GpuTensor> {
     /// `[lanes, vocab]` logits rows of an epoch.
     logits: T,
@@ -546,14 +555,13 @@ impl LaneStore {
 
     /// Step `rows` once per lane. Resolve tags before dispatch and commit
     /// positions only after a complete result in input order.
-    fn step<F: LaneEpoch + ?Sized>(
+    fn step(
         &mut self,
-        family: &mut F,
-        gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
+        run: impl FnOnce(&Self, &[usize]) -> Result<Vec<DecodeOut>>,
     ) -> Result<Vec<DecodeOut>> {
         let lanes = self.resolve_lanes(rows)?;
-        let result = family.run_lane_step(self, gpus, &lanes, rows);
+        let result = run(self, &lanes);
         let outs = match result {
             Ok(outs) if outs.len() == rows.len() => outs,
             failed => {
@@ -712,6 +720,45 @@ impl LaneStore {
         Ok(Some(((end, prompt_logits), outs)))
     }
 
+    fn lane_tile(
+        &self,
+        recipe: EpochRecipe,
+        members: &[usize],
+        lanes: &[usize],
+        rows: &[(u64, u32, LanePick)],
+        picks: &mut Vec<LanePick>,
+    ) -> LaneTile {
+        let padded =
+            recipe == EpochRecipe::LaneRows && self.alloc.policy == LaneBackingPolicy::ArenaCopy;
+        let (n, tile_rows): (usize, Vec<usize>) = if padded {
+            let n = members.iter().map(|&i| lanes[i]).max().map_or(0, |l| l + 1);
+            (n, members.iter().map(|&i| lanes[i]).collect())
+        } else {
+            (members.len(), (0..members.len()).collect())
+        };
+        let (mut tokens, mut positions, mut slots) = (vec![0u32; n], vec![0usize; n], vec![0; n]);
+        let mut mask = 0u64;
+        // Reuse the planner's buffer in tile order. Ignore masked rows.
+        picks.resize(n, LanePick::Top1);
+        for (&i, &row) in members.iter().zip(&tile_rows) {
+            tokens[row] = rows[i].1;
+            picks[row] = rows[i].2;
+            positions[row] = self.lanes[lanes[i]].position;
+            slots[row] = lanes[i];
+            if row < 64 {
+                mask |= 1 << row;
+            }
+        }
+        LaneTile {
+            padded,
+            tile_rows,
+            tokens,
+            positions,
+            slots,
+            mask,
+        }
+    }
+
     fn mesh_step<F: MeshFamily + ?Sized>(
         &self,
         family: &mut F,
@@ -739,30 +786,15 @@ impl LaneStore {
             if members.is_empty() {
                 continue;
             }
-            // The epoch's row of each member.
-            let (n, tile_rows): (usize, Vec<usize>) = match (recipe, self.alloc.policy) {
-                (EpochRecipe::LaneRows, LaneBackingPolicy::ArenaCopy) => {
-                    let n = members.iter().map(|&i| lanes[i]).max().map_or(0, |l| l + 1);
-                    (n, members.iter().map(|&i| lanes[i]).collect())
-                }
-                _ => (members.len(), (0..members.len()).collect()),
-            };
-            let (mut tokens, mut positions, mut slots) =
-                (vec![0u32; n], vec![0usize; n], vec![0; n]);
-            let mut mask = 0u64;
-            // Reuse the planner's buffer in tile order. Ignore masked rows.
-            picks.resize(n, LanePick::Top1);
-            for (&i, &row) in members.iter().zip(&tile_rows) {
-                tokens[row] = rows[i].1;
-                picks[row] = rows[i].2;
-                positions[row] = self.lanes[lanes[i]].position;
-                slots[row] = lanes[i];
-                if row < 64 {
-                    mask |= 1 << row;
-                }
-            }
-            let padded = recipe == EpochRecipe::LaneRows
-                && self.alloc.policy == LaneBackingPolicy::ArenaCopy;
+            let LaneTile {
+                padded,
+                tile_rows,
+                tokens,
+                positions,
+                slots,
+                mask,
+            } = self.lane_tile(recipe, &members, lanes, rows, &mut picks);
+            let n = tokens.len();
             let want_top1 = members.iter().any(|&i| rows[i].2 == LanePick::Top1);
             let want_logits = members.iter().any(|&i| rows[i].2 != LanePick::Top1);
             run_lane_epoch(
@@ -1219,7 +1251,9 @@ impl<F: LaneStateFamily> MeshLanes for F {
             .lane_store_mut()
             .take()
             .ok_or("no engine lanes staged")?;
-        let outs = store.step(self, gpus, rows);
+        let outs = store.step(rows, |store, lanes| {
+            self.run_lane_step(store, gpus, lanes, rows)
+        });
         *self.lane_store_mut() = Some(store);
         outs
     }
@@ -1486,6 +1520,67 @@ mod tests {
             (vec![], vec![0, 1, 2]),
             "no shared epochs on this load"
         );
+    }
+
+    #[test]
+    fn compact_plans_preserve_sparse_lane_order_positions_and_exact_picks() {
+        for (first, second) in [(1, 3), (3, 1)] {
+            let mut store = store_with_tags(&[Some(90), Some(10), Some(80), Some(30)]);
+            store.alloc.policy = LaneBackingPolicy::CompactArenaCopy;
+            let positions = [44, 7, 31, 19];
+            for (lane, position) in store.lanes.iter_mut().zip(positions) {
+                lane.position = position;
+            }
+            let rows = [
+                (first as u64 * 10, 11, SeededLogits),
+                (second as u64 * 10, 12, SampledLogits),
+            ];
+            store
+                .step(&rows, |store, lanes| {
+                    assert_eq!(lanes, [first, second]);
+                    let mut picks = vec![SeededLogits, SampledLogits];
+                    let plan = |mode| {
+                        plan_step(store.alloc.policy, store.alloc.shared, mode, lanes, &picks)
+                    };
+                    let (shared, exact) = plan(Off);
+                    assert_eq!(shared, [0, 1]);
+                    assert!(exact.is_empty());
+                    assert_eq!(plan(Greedy), (vec![0, 1], vec![]));
+                    assert_eq!(plan(GreedySeeded), (vec![], vec![0, 1]));
+                    let tile = store.lane_tile(
+                        super::EpochRecipe::LaneRows,
+                        &shared,
+                        lanes,
+                        &rows,
+                        &mut picks,
+                    );
+                    assert!(!tile.padded);
+                    assert_eq!(tile.slots, [first, second]);
+                    assert_eq!(tile.positions, [positions[first], positions[second]]);
+                    assert_eq!(tile.tokens, [11, 12]);
+                    assert_eq!(tile.mask, 0b11);
+                    assert!(picks == [SeededLogits, SampledLogits]);
+                    Ok(tile
+                        .tokens
+                        .into_iter()
+                        .map(super::DecodeOut::Top1)
+                        .collect())
+                })
+                .unwrap();
+            assert_eq!(
+                store
+                    .lanes
+                    .iter()
+                    .map(|l| (l.tag, l.position))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some(90), 44),
+                    (Some(10), 8),
+                    (Some(80), 31),
+                    (Some(30), 20)
+                ]
+            );
+        }
     }
 
     /// `serve.batch_exact` keeps its class on the one-row program; the rest

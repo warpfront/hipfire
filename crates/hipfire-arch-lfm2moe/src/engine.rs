@@ -2290,6 +2290,13 @@ mod tests {
         let verify = build_conv_lane_spans(5, 0b11111, Some(&[3, 3, 3, 1, 1])).unwrap();
         assert_eq!(verify, vec![(3, 0, 3), (1, 3, 2)]);
 
+        // Compact plans mask row indices, then map active rows to physical
+        // lanes. Slot zero is inactive in both sparse orders.
+        let compact_forward = build_conv_lane_spans(3, 0b101, Some(&[3, 0, 2])).unwrap();
+        assert_eq!(compact_forward, vec![(3, 0, 1), (2, 2, 1)]);
+        let compact_reverse = build_conv_lane_spans(3, 0b101, Some(&[2, 0, 3])).unwrap();
+        assert_eq!(compact_reverse, vec![(2, 0, 1), (3, 2, 1)]);
+
         // Non-contiguous lane must be rejected.
         assert!(build_conv_lane_spans(3, 0b111, Some(&[0, 1, 0])).is_err());
         // Empty mask rejected.

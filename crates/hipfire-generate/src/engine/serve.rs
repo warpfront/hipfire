@@ -527,6 +527,32 @@ struct Ctx<'a> {
 
 static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct PeerWait<'a> {
+    records: &'a [LaneRecord],
+    gpus: &'a Gpus,
+    received: Option<DaemonMsg>,
+}
+
+fn cold_ar(state: &dyn ArchModel, records: &[LaneRecord], prompt: &[u32]) -> bool {
+    continued_record(records, prompt).is_none() && state.session_plan(prompt, SessionRoute::Ar) == 0
+}
+
+fn wait_for_peer(
+    inbox: &mut DaemonInbox,
+    active: usize,
+    prefers_lane_prefill: bool,
+    ar_lanes: bool,
+    joint_rows: usize,
+    rows: usize,
+    cold: impl FnOnce() -> bool,
+) -> Option<DaemonMsg> {
+    if active == 1 && prefers_lane_prefill && ar_lanes && rows <= joint_rows && cold() {
+        inbox.recv_timeout(Duration::from_millis(1)).ok()
+    } else {
+        None
+    }
+}
+
 impl Driver {
     fn serve(
         &mut self,
@@ -542,28 +568,24 @@ impl Driver {
                 return Err(message.to_owned());
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
-            let admitted = self.arrivals(sched, m, stdout, inbox)?;
-            // A second prompt can still be in transit when the first drain
-            // ends. Once resident prefill starts, they cannot run together.
-            let wait_for_peer = admitted
-                && sched.active_count() == 1
-                && lanes_of(m).is_some_and(|lanes| {
-                    lanes.prefers_lane_prefill()
-                        && lanes.ar_lanes()
-                        && lanes.joint_prompt_rows(gpus) > 0
-                });
+            let mut peer = PeerWait {
+                records: &runner.records,
+                gpus,
+                received: None,
+            };
+            self.arrivals(sched, m, stdout, inbox, Some(&mut peer))?;
             // A client can refill a freed slot before the next DFlash2 window.
             let wait_for_refill = window_lane_committed
                 && self.core.waits_for_refill()
                 && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2");
-            if (wait_for_peer || wait_for_refill)
-                && sched.inbox.is_empty()
-                && sched.active_count() < sched.max_batch
-            {
-                if let Ok(msg) = inbox.recv_timeout(Duration::from_millis(1)) {
-                    inbox.push_front(msg);
-                    self.arrivals(sched, m, stdout, inbox)?;
-                }
+            if wait_for_refill && sched.inbox.is_empty() && sched.active_count() < sched.max_batch {
+                peer.received = peer
+                    .received
+                    .or_else(|| inbox.recv_timeout(Duration::from_millis(1)).ok());
+            }
+            if let Some(msg) = peer.received {
+                inbox.push_front(msg);
+                self.arrivals(sched, m, stdout, inbox, None)?;
             }
             if sched.active_count() == 0 && sched.inbox.is_empty() {
                 return Ok(());
@@ -618,7 +640,7 @@ impl Driver {
                 self.poisoned = true;
                 return Err(error);
             }
-            if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox)? {
+            if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
                 break;
             }
         }
@@ -649,6 +671,7 @@ impl Driver {
         m: &mut LoadedModel,
         stdout: &mut Stdout,
         inbox: &mut DaemonInbox,
+        mut peer: Option<&mut PeerWait<'_>>,
     ) -> Result<bool, String> {
         self.cancel_queued(sched, stdout);
         let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer missing")?;
@@ -676,7 +699,17 @@ impl Driver {
         }
         let mut admitted = false;
         while let Some((key, ticket)) = sched.try_assign_one() {
-            self.admit(sched, m, stdout, key, ticket)?;
+            let wait = peer.take().filter(|_| {
+                sched.inbox.is_empty() && sched.max_batch > 1 && inbox.backlog.is_empty()
+            });
+            self.admit(
+                sched,
+                m,
+                stdout,
+                key,
+                ticket,
+                wait.map(|p| (p, &mut *inbox)),
+            )?;
             admitted = true;
         }
         // The handoffs wait in `self.handoffs` until the batch drains.
@@ -715,6 +748,7 @@ impl Driver {
         stdout: &mut dyn Write,
         key: AttemptKey,
         ticket: LaneTicket,
+        wait: Option<(&mut PeerWait<'_>, &mut DaemonInbox)>,
     ) -> Result<(), String> {
         let idx = ticket.lane;
         let req = sched
@@ -1044,6 +1078,32 @@ impl Driver {
                 |n| n.checked_add(1),
             )
             .map_err(|_| "engine lane tags are exhausted")?;
+        let t0 = Instant::now();
+        // A client can abort on gen_start. Do not leave the request queued
+        // for the peer timeout after that signal.
+        if let Some((peer, inbox)) =
+            wait.filter(|_| spec.is_none() && prompt.len() < self.max_batch_tokens)
+        {
+            if let Some(state) = m.state.as_deref_mut() {
+                if let Some(lanes) = state.engine_lanes() {
+                    let prefers = lanes.prefers_lane_prefill() && lanes.lane_capacity() >= 2;
+                    let ar = lanes.ar_lanes();
+                    let limit = lanes.joint_prompt_rows(peer.gpus);
+                    peer.received = wait_for_peer(
+                        inbox,
+                        sched.active_count(),
+                        prefers,
+                        ar,
+                        limit,
+                        prompt.len(),
+                        || {
+                            cold_ar(state, peer.records, &prompt)
+                                && !batch_check_abort_key(&key, ticket.admission)
+                        },
+                    );
+                }
+            }
+        }
         emit_generation_start(route, stdout, &key.id, started_in_think);
         if let BatchLane::Running(lane) = &mut sched.lanes[idx] {
             lane.prompt_len = prompt.len();
@@ -1058,7 +1118,7 @@ impl Driver {
             sampler,
             wire,
             tag,
-            t0: Instant::now(),
+            t0,
             reused: 0,
             prompt_done: None,
             request: None,
@@ -2867,10 +2927,7 @@ impl Batch for Ctx<'_> {
         let live = self.lives[idx].as_ref()?;
         let rows = live.prompt.len();
         let takes = match &live.spec {
-            None => {
-                continued_record(&self.runner.records, &live.prompt).is_none()
-                    && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0
-            }
+            None => cold_ar(self.state, &self.runner.records, &live.prompt),
             Some(_) => {
                 let home = self.speculator.as_deref();
                 spec_joins(
@@ -3356,6 +3413,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_lone_joinable_ar_prompt_takes_the_peer() {
+        for (active, prefers, ar, limit, cold, expected) in [
+            (1, true, true, 8, true, true),
+            (2, true, true, 8, true, false),
+            (1, false, true, 8, true, false),
+            (1, true, false, 8, true, false),
+            (1, true, true, 0, true, false),
+            (1, true, true, 7, true, false),
+            (1, true, true, 8, false, false),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(DaemonMsg::Regular(
+                serde_json::json!({"type":"generate","id":"peer"}),
+            ))
+            .unwrap();
+            let mut inbox = DaemonInbox::new(rx);
+            let received = wait_for_peer(&mut inbox, active, prefers, ar, limit, 8, || cold);
+            assert_eq!(received.is_some(), expected);
+            assert_eq!(inbox.try_recv().is_ok(), !expected);
+        }
+    }
+
+    #[test]
     fn llama_followup_reuses_only_the_matching_part_of_the_answer() {
         let record = |route, repeated| {
             committed_record(
@@ -3572,7 +3652,7 @@ mod tests {
         driver.handoffs.push(DaemonMsg::ParseError("A".into()));
         driver.handoffs.push(DaemonMsg::ParseError("B".into()));
         assert!(!driver
-            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
             .unwrap());
         assert!(
             sched.inbox.is_empty(),
@@ -3662,14 +3742,14 @@ mod tests {
         };
         driver.handoffs.push(DaemonMsg::ParseError("A".into()));
         driver
-            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
             .unwrap();
         publish_handoffs(&mut inbox, &mut driver.handoffs);
         assert_eq!(tags(&mut inbox), ["A", "later"]);
         // Without a pending handoff the drain consumes it (the gate is not inverted).
         tx.send(DaemonMsg::ParseError("later".into())).unwrap();
         driver
-            .arrivals(&mut sched, &mut model, &mut out, &mut inbox)
+            .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
             .unwrap();
         assert!(tags(&mut inbox).is_empty());
     }
@@ -4063,7 +4143,7 @@ mod tests {
             LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
         let mut out = RetryAtTerminal::new(&key);
         qwen_driver()
-            .admit(&mut sched, &mut model, &mut out, key.clone(), ticket)
+            .admit(&mut sched, &mut model, &mut out, key.clone(), ticket, None)
             .unwrap();
 
         assert_error(&out, "context_length", true);
