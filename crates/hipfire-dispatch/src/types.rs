@@ -135,6 +135,9 @@ pub fn dtype_rotation_plan(dtype: DType) -> RotationPlan {
         // Symmetric planar W5 routed experts (qt=64/65): same FWHT activation bases as qt=44/53.
         W5G256 => RotationPlan::FwhtG256,
         W5G128 => RotationPlan::FwhtG128,
+        // Symmetric planar W2 routed experts (qt=66/67): same FWHT activation bases as qt=44/53.
+        W2G256 => RotationPlan::FwhtG256,
+        W2G128 => RotationPlan::FwhtG128,
         // MQ4G128 and MQ4G128V2 carry their own G128 activation basis.  V2
         // uses the qt53 68-byte row format; it must not fall through to the
         // natural-basis default.
@@ -1057,7 +1060,7 @@ impl KernelKey {
             // explicit stance as qt=53.
             MQ3I4G128R256 | MQ3I4G128R128 | MQ2I4G128R256 | MQ2I4G128R128 | E8PI4G128R256
             | E8PI4G128R128 | MQ4G256V2P | MQ4G128V2P | TQ3G256 | TQ3G128 | W3G256 | W3G128
-            | W6G256 | W6G128 | W5G256 | W5G128 => ArchPredicate::Always,
+            | W6G256 | W6G128 | W5G256 | W5G128 | W2G256 | W2G128 => ArchPredicate::Always,
             // ggml block formats (GGUF-native, no kernel yet): no key resolves
             // them, so resolution fails with MissingImpl; explicit so a future
             // ggml route has to decide its arch gate.

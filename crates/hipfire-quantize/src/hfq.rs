@@ -81,6 +81,8 @@ impl QuantType {
             63 => Some(Self::W6G128),
             64 => Some(Self::W5G256),
             65 => Some(Self::W5G128),
+            66 => Some(Self::W2G256),
+            67 => Some(Self::W2G128),
             131 => Some(Self::MQ3I4G128R256),
             132 => Some(Self::MQ3I4G128R128),
             133 => Some(Self::MQ2I4G128R256),
@@ -281,6 +283,10 @@ pub(crate) enum QuantType {
     W5G256 = 64,
     /// W5-G128 (qt=65): FWHT-128 5.125 bpw symmetric planar W5 (`sc*(q-16)`, 82 B/128 weights effective).
     W5G128 = 65,
+    /// W2-G256 (qt=66): FWHT-256 2.125 bpw symmetric planar W2 (`d*(2*q-3)`, 34 B/128 weights effective).
+    W2G256 = 66,
+    /// W2-G128 (qt=67): FWHT-128 2.125 bpw symmetric planar W2 (`d*(2*q-3)`, 34 B/128 weights effective).
+    W2G128 = 67,
     /// MQ3-I4 gate/up (qt=131, DESIGN F1/F2): W3 grid ±{1,3,5,7} (3-bit planar
     /// codes) + per-128 f16 scales, R256 FWHT (seeds 42/1042). Tensor bytes are
     /// `[codes plane M*K*3/8][scales plane M*K/128 f16]`. Typed-qwen4 expert

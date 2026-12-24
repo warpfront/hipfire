@@ -3274,6 +3274,30 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 ]
             );
             add!(
+                "qwen4_moe_ep_a8_w2_gfx12",
+                kernels::QWEN4_MOE_EP_A8_W2_SRC,
+                [
+                    "qwen4_moe_ep_a8_w2_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_w2_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_w2_gate_up_nt1",
+                    "qwen4_moe_ep_a8_w2_gate_up_nt2",
+                    "qwen4_moe_ep_a8_w2_down_nt1",
+                    "qwen4_moe_ep_a8_w2_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_w2g128_moe_ninepath_d4_gfx1201",
+                    "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
                 "qwen4_moe_ep_a8_w6_gfx12",
                 kernels::QWEN4_MOE_EP_A8_W6_SRC,
                 [

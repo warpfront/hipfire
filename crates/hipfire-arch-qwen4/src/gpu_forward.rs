@@ -6220,6 +6220,8 @@ impl Qwen4MoeLayerRuntime {
             || down_dtype.is_w6()
             || gate_up_dtype.is_w5()
             || down_dtype.is_w5()
+            || gate_up_dtype.is_w2()
+            || down_dtype.is_w2()
             || gate_up_dtype.is_tq3()
             || down_dtype.is_tq3();
         if planar {
@@ -7625,12 +7627,14 @@ impl Qwen4MoeLayerRuntime {
             || self.resource_gate_up_dtype.is_tq3()
             || self.resource_gate_up_dtype.is_w3()
             || self.resource_gate_up_dtype.is_w6()
-            || self.resource_gate_up_dtype.is_w5();
+            || self.resource_gate_up_dtype.is_w5()
+            || self.resource_gate_up_dtype.is_w2();
         let dn_auto_sym = self.resource_down_dtype.is_mq4_planar()
             || self.resource_down_dtype.is_tq3()
             || self.resource_down_dtype.is_w3()
             || self.resource_down_dtype.is_w6()
-            || self.resource_down_dtype.is_w5();
+            || self.resource_down_dtype.is_w5()
+            || self.resource_down_dtype.is_w2();
         if gu_auto_sym && dn_auto_sym {
             // DESIGN F1 (planar), TQ3, W3, W5, and W6 are symmetric by construction
             // and do not carry QT44/QT53 zero-point headers.
@@ -14310,11 +14314,13 @@ impl Qwen4GpuForward {
                 let mut gu_w3 = 0usize;
                 let mut gu_w5 = 0usize;
                 let mut gu_w6 = 0usize;
+                let mut gu_w2 = 0usize;
                 let mut gu_mq4 = 0usize;
                 let mut dn_tq3 = 0usize;
                 let mut dn_w3 = 0usize;
                 let mut dn_w5 = 0usize;
                 let mut dn_w6 = 0usize;
+                let mut dn_w2 = 0usize;
                 let mut dn_mq4 = 0usize;
                 for layer_ref in &bundle.weights.layer_refs {
                     if let Some(moe_w) = layer_ref.ffn.moe() {
@@ -14327,7 +14333,13 @@ impl Qwen4GpuForward {
                                 DType::W3G256 => gu_w3 += 1,
                                 DType::W5G256 => gu_w5 += 1,
                                 DType::W6G256 => gu_w6 += 1,
-                                d if d.is_tq3() || d.is_w3() || d.is_w5() || d.is_w6() => {
+                                DType::W2G256 => gu_w2 += 1,
+                                d if d.is_tq3()
+                                    || d.is_w3()
+                                    || d.is_w5()
+                                    || d.is_w6()
+                                    || d.is_w2() =>
+                                {
                                     return Err(invalid(format!(
                                         "layer has invalid gate_up expert dtype {:?}",
                                         gu.dtype
@@ -14340,7 +14352,13 @@ impl Qwen4GpuForward {
                                 DType::W3G128 => dn_w3 += 1,
                                 DType::W5G128 => dn_w5 += 1,
                                 DType::W6G128 => dn_w6 += 1,
-                                d if d.is_tq3() || d.is_w3() || d.is_w5() || d.is_w6() => {
+                                DType::W2G128 => dn_w2 += 1,
+                                d if d.is_tq3()
+                                    || d.is_w3()
+                                    || d.is_w5()
+                                    || d.is_w6()
+                                    || d.is_w2() =>
+                                {
                                     return Err(invalid(format!(
                                         "layer has invalid down expert dtype {:?}",
                                         dn.dtype
@@ -14351,22 +14369,66 @@ impl Qwen4GpuForward {
                         }
                     }
                 }
-                let uniform_gu_tq3 =
-                    gu_tq3 > 0 && gu_w3 == 0 && gu_w5 == 0 && gu_w6 == 0 && gu_mq4 == 0;
-                let uniform_gu_w3 =
-                    gu_w3 > 0 && gu_tq3 == 0 && gu_w5 == 0 && gu_w6 == 0 && gu_mq4 == 0;
-                let uniform_gu_w5 =
-                    gu_w5 > 0 && gu_tq3 == 0 && gu_w3 == 0 && gu_w6 == 0 && gu_mq4 == 0;
-                let uniform_gu_w6 =
-                    gu_w6 > 0 && gu_tq3 == 0 && gu_w3 == 0 && gu_w5 == 0 && gu_mq4 == 0;
-                let uniform_dn_tq3 =
-                    dn_tq3 > 0 && dn_w3 == 0 && dn_w5 == 0 && dn_w6 == 0 && dn_mq4 == 0;
-                let uniform_dn_w3 =
-                    dn_w3 > 0 && dn_tq3 == 0 && dn_w5 == 0 && dn_w6 == 0 && dn_mq4 == 0;
-                let uniform_dn_w5 =
-                    dn_w5 > 0 && dn_tq3 == 0 && dn_w3 == 0 && dn_w6 == 0 && dn_mq4 == 0;
-                let uniform_dn_w6 =
-                    dn_w6 > 0 && dn_tq3 == 0 && dn_w3 == 0 && dn_w5 == 0 && dn_mq4 == 0;
+                let uniform_gu_tq3 = gu_tq3 > 0
+                    && gu_w3 == 0
+                    && gu_w5 == 0
+                    && gu_w6 == 0
+                    && gu_w2 == 0
+                    && gu_mq4 == 0;
+                let uniform_gu_w3 = gu_w3 > 0
+                    && gu_tq3 == 0
+                    && gu_w5 == 0
+                    && gu_w6 == 0
+                    && gu_w2 == 0
+                    && gu_mq4 == 0;
+                let uniform_gu_w5 = gu_w5 > 0
+                    && gu_tq3 == 0
+                    && gu_w3 == 0
+                    && gu_w6 == 0
+                    && gu_w2 == 0
+                    && gu_mq4 == 0;
+                let uniform_gu_w6 = gu_w6 > 0
+                    && gu_tq3 == 0
+                    && gu_w3 == 0
+                    && gu_w5 == 0
+                    && gu_w2 == 0
+                    && gu_mq4 == 0;
+                let uniform_gu_w2 = gu_w2 > 0
+                    && gu_tq3 == 0
+                    && gu_w3 == 0
+                    && gu_w5 == 0
+                    && gu_w6 == 0
+                    && gu_mq4 == 0;
+                let uniform_dn_tq3 = dn_tq3 > 0
+                    && dn_w3 == 0
+                    && dn_w5 == 0
+                    && dn_w6 == 0
+                    && dn_w2 == 0
+                    && dn_mq4 == 0;
+                let uniform_dn_w3 = dn_w3 > 0
+                    && dn_tq3 == 0
+                    && dn_w5 == 0
+                    && dn_w6 == 0
+                    && dn_w2 == 0
+                    && dn_mq4 == 0;
+                let uniform_dn_w5 = dn_w5 > 0
+                    && dn_tq3 == 0
+                    && dn_w3 == 0
+                    && dn_w6 == 0
+                    && dn_w2 == 0
+                    && dn_mq4 == 0;
+                let uniform_dn_w6 = dn_w6 > 0
+                    && dn_tq3 == 0
+                    && dn_w3 == 0
+                    && dn_w5 == 0
+                    && dn_w2 == 0
+                    && dn_mq4 == 0;
+                let uniform_dn_w2 = dn_w2 > 0
+                    && dn_tq3 == 0
+                    && dn_w3 == 0
+                    && dn_w5 == 0
+                    && dn_w6 == 0
+                    && dn_mq4 == 0;
                 let any_mq4 = gu_mq4 > 0 || dn_mq4 > 0;
                 let planar = if !any_mq4 {
                     false
@@ -14380,27 +14442,37 @@ impl Qwen4GpuForward {
                 gpu.set_w3_experts(uniform_gu_w3);
                 gpu.set_w6_experts(uniform_gu_w6);
                 gpu.set_w5_experts(uniform_gu_w5);
+                gpu.set_w2_experts(uniform_gu_w2);
                 gpu.set_mq4_experts_planar(planar && gu_mq4 > 0);
                 gpu.set_down_expert_layout(
                     uniform_dn_tq3,
                     uniform_dn_w3,
                     uniform_dn_w6,
                     uniform_dn_w5,
+                    uniform_dn_w2,
                     planar && dn_mq4 > 0,
                 );
                 let mixed_or_asym = gu_tq3 != dn_tq3
                     || gu_w3 != dn_w3
                     || gu_w5 != dn_w5
                     || gu_w6 != dn_w6
+                    || gu_w2 != dn_w2
                     || gu_mq4 != dn_mq4
-                    || [gu_tq3 > 0, gu_w3 > 0, gu_w5 > 0, gu_w6 > 0, gu_mq4 > 0]
-                        .into_iter()
-                        .filter(|&x| x)
-                        .count()
+                    || [
+                        gu_tq3 > 0,
+                        gu_w3 > 0,
+                        gu_w5 > 0,
+                        gu_w6 > 0,
+                        gu_w2 > 0,
+                        gu_mq4 > 0,
+                    ]
+                    .into_iter()
+                    .filter(|&x| x)
+                    .count()
                         > 1;
                 if mixed_or_asym {
                     eprintln!(
-                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, TQ3={gu_tq3}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}) down(MQ4={dn_mq4}, TQ3={dn_tq3}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}) planar={planar}"
+                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, TQ3={gu_tq3}, W2={gu_w2}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}) down(MQ4={dn_mq4}, TQ3={dn_tq3}, W2={dn_w2}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}) planar={planar}"
                     );
                 }
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
@@ -14798,10 +14870,12 @@ impl Qwen4GpuForward {
                         || layer.resource_gate_up_dtype.is_w3()
                         || layer.resource_gate_up_dtype.is_w5()
                         || layer.resource_gate_up_dtype.is_w6()
+                        || layer.resource_gate_up_dtype.is_w2()
                         || layer.resource_down_dtype.is_tq3()
                         || layer.resource_down_dtype.is_w3()
                         || layer.resource_down_dtype.is_w5()
-                        || layer.resource_down_dtype.is_w6();
+                        || layer.resource_down_dtype.is_w6()
+                        || layer.resource_down_dtype.is_w2();
                     layer.generic_a8 = a8_wanted && layer.symmetric;
                     layer.generic_a4 = !layer_is_a8_only
                         && layer.symmetric

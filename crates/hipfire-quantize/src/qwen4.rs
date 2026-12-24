@@ -125,6 +125,13 @@ const W5G128_GROUP_SIZE: u64 = 128;
 const W5G128_GROUP_BYTES: u64 = 82;
 const W5G256_QUANT_TYPE: u8 = 64;
 const W5G128_QUANT_TYPE: u8 = 65;
+/// W2G256 (qt=66) / W2G128 (qt=67): 2.125 bpw symmetric planar W2 (34 B/128 weights effective).
+const W2G256_GROUP_SIZE: u64 = 256;
+const W2G256_GROUP_BYTES: u64 = 68;
+const W2G128_GROUP_SIZE: u64 = 128;
+const W2G128_GROUP_BYTES: u64 = 34;
+const W2G256_QUANT_TYPE: u8 = 66;
+const W2G128_QUANT_TYPE: u8 = 67;
 /// MQ6G256V2 (qt=47) shares the aligned-K 256 group with MQ4G256V2 but carries
 /// four more bits per weight (200 B/group instead of 136 B/group).
 const MQ6G256V2_GROUP_SIZE: u64 = 256;
@@ -274,10 +281,13 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::W6G128
             | DType::W5G256
             | DType::W5G128
+            | DType::W2G256
+            | DType::W2G128
     )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LayerGrid {
+    W2,
     W3,
     Tq3,
     Mq4,
@@ -288,19 +298,22 @@ pub(crate) enum LayerGrid {
 impl LayerGrid {
     fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "w2" => Ok(Self::W2),
             "w3" => Ok(Self::W3),
             "tq3" | "trellis3" => Ok(Self::Tq3),
             "mq4" | "symmetric" | "w4" => Ok(Self::Mq4),
             "w5" => Ok(Self::W5),
             "w6" => Ok(Self::W6),
             other => Err(format!(
-                "unknown layer grid `{other}` (expected w3, tq3, mq4, w5, or w6)"
+                "unknown layer grid `{other}` (expected w2, w3, tq3, mq4, w5, or w6)"
             )),
         }
     }
 
     fn dtype(self, kind: ExpertKind) -> DType {
         match (self, kind) {
+            (Self::W2, ExpertKind::GateUp) => DType::W2G256,
+            (Self::W2, ExpertKind::Down) => DType::W2G128,
             (Self::W3, ExpertKind::GateUp) => DType::W3G256,
             (Self::W3, ExpertKind::Down) => DType::W3G128,
             (Self::Tq3, ExpertKind::GateUp) => DType::TQ3G256,
@@ -316,6 +329,8 @@ impl LayerGrid {
 
     fn from_dtype(dtype: DType) -> Option<(bool, Self)> {
         match dtype {
+            DType::W2G256 => Some((false, Self::W2)),
+            DType::W2G128 => Some((true, Self::W2)),
             DType::W3G256 => Some((false, Self::W3)),
             DType::W3G128 => Some((true, Self::W3)),
             DType::TQ3G256 => Some((false, Self::Tq3)),
@@ -462,6 +477,9 @@ pub(crate) struct Qwen4Options<'a> {
     /// `--qwen4-expert-grid w5`: encode/pack every routed expert in the 5.125 bpw
     /// symmetric planar W5 format (`W5G256` gate/up, `W5G128` down).
     pub(crate) w5_experts: bool,
+    /// `--qwen4-expert-grid w2`: encode/pack every routed expert in the 2.125 bpw
+    /// symmetric planar W2 format (`W2G256` gate/up, `W2G128` down).
+    pub(crate) w2_experts: bool,
     /// `--qwen4-expert-down-grid`: optional independent grid for `down_proj`
     /// (enabling asymmetric expert pairs such as `TQ3G256 + MQ4G128V2` or `W3G256 + W5G128`).
     pub(crate) down_grid: Option<crate::cli::Qwen4ExpertGrid>,
@@ -487,6 +505,7 @@ impl<'a> Qwen4Options<'a> {
             w3_experts: false,
             w6_experts: false,
             w5_experts: false,
+            w2_experts: false,
             down_grid: None,
             layer_map: None,
             grid_codes: BTreeMap::new(),
@@ -509,6 +528,7 @@ impl<'a> Qwen4Options<'a> {
             w3_experts: false,
             w6_experts: false,
             w5_experts: false,
+            w2_experts: false,
             down_grid: None,
             layer_map: None,
             grid_codes: BTreeMap::new(),
@@ -615,6 +635,7 @@ pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4
         false,
         false,
         false,
+        false,
         None,
         None,
         BTreeMap::new(),
@@ -635,6 +656,7 @@ pub(crate) fn run_cli_with_mode(
     w3_experts: bool,
     w6_experts: bool,
     w5_experts: bool,
+    w2_experts: bool,
     down_grid: Option<crate::cli::Qwen4ExpertGrid>,
     layer_map: Option<BTreeMap<usize, LayerMapEntry>>,
     grid_codes: BTreeMap<(bool, LayerGrid), PathBuf>,
@@ -650,6 +672,7 @@ pub(crate) fn run_cli_with_mode(
     options.w3_experts = w3_experts;
     options.w6_experts = w6_experts;
     options.w5_experts = w5_experts;
+    options.w2_experts = w2_experts;
     options.down_grid = down_grid;
     options.layer_map = layer_map;
     options.grid_codes = grid_codes;
@@ -729,6 +752,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         options.w3_experts,
         options.w6_experts,
         options.w5_experts,
+        options.w2_experts,
         options.down_grid,
         options.hybrid_mq4_layers.as_ref(),
         options.hybrid_w6_layers.as_ref(),
@@ -3766,6 +3790,8 @@ fn matrix_quant_type(dtype: DType) -> Result<(u8, u32), Qwen4Error> {
         DType::W6G128 => Ok((W6G128_QUANT_TYPE, W6G128_GROUP_SIZE as u32)),
         DType::W5G256 => Ok((W5G256_QUANT_TYPE, W5G256_GROUP_SIZE as u32)),
         DType::W5G128 => Ok((W5G128_QUANT_TYPE, W5G128_GROUP_SIZE as u32)),
+        DType::W2G256 => Ok((W2G256_QUANT_TYPE, W2G256_GROUP_SIZE as u32)),
+        DType::W2G128 => Ok((W2G128_QUANT_TYPE, W2G128_GROUP_SIZE as u32)),
         other => Err(Qwen4Error::Invalid(format!(
             "Qwen4 matrix quant dtype {other:?} has no wire tag; add it to matrix_quant_type"
         ))),
@@ -3789,6 +3815,8 @@ fn quantized_data_len_for_dtype(dtype: DType, rows: u64, k: u64) -> Result<u64, 
         DType::W6G128 => (W6G128_GROUP_SIZE, W6G128_GROUP_BYTES, true),
         DType::W5G256 => (W5G256_GROUP_SIZE, W5G256_GROUP_BYTES, true),
         DType::W5G128 => (W5G128_GROUP_SIZE, W5G128_GROUP_BYTES, true),
+        DType::W2G256 => (W2G256_GROUP_SIZE, W2G256_GROUP_BYTES, true),
+        DType::W2G128 => (W2G128_GROUP_SIZE, W2G128_GROUP_BYTES, true),
         _ => {
             return Err(Qwen4Error::Invalid(format!(
                 "unsupported Qwen4 matrix quant dtype {dtype:?}"
@@ -4100,6 +4128,7 @@ fn plan_entries(
     w3_experts: bool,
     w6_experts: bool,
     w5_experts: bool,
+    w2_experts: bool,
     down_grid: Option<crate::cli::Qwen4ExpertGrid>,
     hybrid_mq4_layers: Option<&BTreeSet<usize>>,
     hybrid_w6_layers: Option<&BTreeSet<usize>>,
@@ -4223,6 +4252,7 @@ fn plan_entries(
                             crate::cli::Qwen4ExpertGrid::W6 => DType::W6G128,
                             crate::cli::Qwen4ExpertGrid::W5 => DType::W5G128,
                             crate::cli::Qwen4ExpertGrid::W3 => DType::W3G128,
+                            crate::cli::Qwen4ExpertGrid::W2 => DType::W2G128,
                             crate::cli::Qwen4ExpertGrid::Symmetric
                             | crate::cli::Qwen4ExpertGrid::Asymmetric
                             | crate::cli::Qwen4ExpertGrid::Hybrid
@@ -4242,6 +4272,11 @@ fn plan_entries(
                         match kind {
                             ExpertKind::GateUp => DType::W5G256,
                             ExpertKind::Down => DType::W5G128,
+                        }
+                    } else if w2_experts {
+                        match kind {
+                            ExpertKind::GateUp => DType::W2G256,
+                            ExpertKind::Down => DType::W2G128,
                         }
                     } else if layer_is_w3 {
                         match kind {
@@ -4540,6 +4575,8 @@ fn plan_matrix_recipe(plan: &EntryPlan) -> Value {
             W6G128_QUANT_TYPE => "W6G128",
             W5G256_QUANT_TYPE => "W5G256",
             W5G128_QUANT_TYPE => "W5G128",
+            W2G256_QUANT_TYPE => "W2G256",
+            W2G128_QUANT_TYPE => "W2G128",
             Q8F16_QUANT_TYPE => "Q8F16",
             _ => "unknown",
         };
@@ -4580,6 +4617,10 @@ fn build_metadata(
         .entries
         .iter()
         .any(|e| matches!(e.kind, EntryKind::Quant(DType::W5G256 | DType::W5G128)));
+    let is_w2 = plan
+        .entries
+        .iter()
+        .any(|e| matches!(e.kind, EntryKind::Quant(DType::W2G256 | DType::W2G128)));
     let (gu_qt, gu_fmt, gu_gs, dn_qt, dn_fmt, dn_gs) = if is_tq3 {
         (
             TQ3G256_QUANT_TYPE,
@@ -4615,6 +4656,15 @@ fn build_metadata(
             W3G128_QUANT_TYPE,
             "W3G128",
             W3G128_GROUP_SIZE,
+        )
+    } else if is_w2 {
+        (
+            W2G256_QUANT_TYPE,
+            "W2G256",
+            W2G256_GROUP_SIZE,
+            W2G128_QUANT_TYPE,
+            "W2G128",
+            W2G128_GROUP_SIZE,
         )
     } else {
         (
@@ -5109,9 +5159,12 @@ fn record_matches_dtype(m: &crate::qwen4_expert_codes::MatrixCodes, dtype: DType
             let g = (m.rows * m.k) / 128;
             m.nibbles.len() == g * 48 && m.hi2.len() == g * 2
         }
-        DType::W3G256 | DType::W3G128 | DType::MQ4G256V2 | DType::MQ4G128V2 => {
-            m.hi2.is_empty() && m.nibbles.len() == (m.rows * m.k) / 2
-        }
+        DType::W2G256
+        | DType::W2G128
+        | DType::W3G256
+        | DType::W3G128
+        | DType::MQ4G256V2
+        | DType::MQ4G128V2 => m.hi2.is_empty() && m.nibbles.len() == (m.rows * m.k) / 2,
         _ => false,
     }
 }
@@ -5179,6 +5232,7 @@ fn plan_expert_calibration<'a>(
                     dtype,
                     DType::MQ4G256V2
                         | DType::TQ3G256
+                        | DType::W2G256
                         | DType::W3G256
                         | DType::W5G256
                         | DType::W6G256
@@ -5189,6 +5243,7 @@ fn plan_expert_calibration<'a>(
                     dtype,
                     DType::MQ4G128V2
                         | DType::TQ3G128
+                        | DType::W2G128
                         | DType::W3G128
                         | DType::W5G128
                         | DType::W6G128
@@ -5349,17 +5404,19 @@ fn stream_calibrated_experts(
         )));
     };
     let invalid = |message: String| Qwen4Error::Invalid(format!("{}: {message}", entry.name));
-    let (matrix, is_w3, is_w6, is_w5, is_tq3) = match dtype {
-        DType::MQ4G256V2 => (ExpertMatrix::GateUp, false, false, false, false),
-        DType::MQ4G128V2 => (ExpertMatrix::Down, false, false, false, false),
-        DType::W3G256 => (ExpertMatrix::GateUp, true, false, false, false),
-        DType::W3G128 => (ExpertMatrix::Down, true, false, false, false),
-        DType::W6G256 => (ExpertMatrix::GateUp, false, true, false, false),
-        DType::W6G128 => (ExpertMatrix::Down, false, true, false, false),
-        DType::W5G256 => (ExpertMatrix::GateUp, false, false, true, false),
-        DType::W5G128 => (ExpertMatrix::Down, false, false, true, false),
-        DType::TQ3G256 => (ExpertMatrix::GateUp, false, false, false, true),
-        DType::TQ3G128 => (ExpertMatrix::Down, false, false, false, true),
+    let (matrix, is_w2, is_w3, is_w6, is_w5, is_tq3) = match dtype {
+        DType::MQ4G256V2 => (ExpertMatrix::GateUp, false, false, false, false, false),
+        DType::MQ4G128V2 => (ExpertMatrix::Down, false, false, false, false, false),
+        DType::W2G256 => (ExpertMatrix::GateUp, true, false, false, false, false),
+        DType::W2G128 => (ExpertMatrix::Down, true, false, false, false, false),
+        DType::W3G256 => (ExpertMatrix::GateUp, false, true, false, false, false),
+        DType::W3G128 => (ExpertMatrix::Down, false, true, false, false, false),
+        DType::W6G256 => (ExpertMatrix::GateUp, false, false, true, false, false),
+        DType::W6G128 => (ExpertMatrix::Down, false, false, true, false, false),
+        DType::W5G256 => (ExpertMatrix::GateUp, false, false, false, true, false),
+        DType::W5G128 => (ExpertMatrix::Down, false, false, false, true, false),
+        DType::TQ3G256 => (ExpertMatrix::GateUp, false, false, false, false, true),
+        DType::TQ3G128 => (ExpertMatrix::Down, false, false, false, false, true),
         other => {
             return Err(invalid(format!(
                 "{other:?} routed experts cannot be written from expert records"
@@ -5491,7 +5548,9 @@ fn stream_calibrated_experts(
                     RecordStatus::Measured => calibration.counted.measured_matrices += 1,
                     RecordStatus::RtnFallback => calibration.counted.rtn_fallback_matrices += 1,
                 }
-                if is_w3 {
+                if is_w2 {
+                    solved.pack_w2()
+                } else if is_w3 {
                     solved.pack_w3()
                 } else if is_w6 {
                     solved.pack_w6()
@@ -5512,7 +5571,28 @@ fn stream_calibrated_experts(
                 entry.source.read_range(expert * expert_bytes, &mut raw)?;
                 decode_bf16(&raw, &mut values)?;
                 calibration.counted.no_record_matrices += 1;
-                if is_w3 {
+                if is_w2 {
+                    let mut rot = values.clone();
+                    match matrix {
+                        ExpertMatrix::GateUp => {
+                            for block in rot.chunks_exact_mut(256) {
+                                crate::quant_fwht::cpu_fwht_256(block, signs1_256, signs2_256);
+                            }
+                        }
+                        ExpertMatrix::Down => {
+                            for block in rot.chunks_exact_mut(128) {
+                                crate::quant_fwht::cpu_fwht_128(block, signs1_128, signs2_128);
+                            }
+                        }
+                    }
+                    let (scales, codes) =
+                        crate::qwen4_gptq3::sym_grid_w2_pub(&rot, rows_usize, k_usize);
+                    crate::qwen4_expert_codes::MatrixCodes::from_codes(
+                        rows_usize, k_usize, scales, &codes,
+                    )
+                    .and_then(|m| m.pack_w2())
+                    .map_err(|error| invalid(format!("expert {expert} W2 RTN: {error}")))?
+                } else if is_w3 {
                     let mut rot = values.clone();
                     match matrix {
                         ExpertMatrix::GateUp => {
@@ -6015,6 +6095,8 @@ impl Qwen4ReopenPlan {
                     | W6G128_QUANT_TYPE
                     | W5G256_QUANT_TYPE
                     | W5G128_QUANT_TYPE
+                    | W2G256_QUANT_TYPE
+                    | W2G128_QUANT_TYPE
                     | QWEN4_I64_QUANT_TYPE
             ) {
                 return Err(Qwen4Error::Invalid(format!(
@@ -6258,6 +6340,12 @@ fn validate_non_i64_output_entry_len(
         }
         W5G128_QUANT_TYPE => {
             validate_quantized_output_len(name, shape, data_len, DType::W5G128)?;
+        }
+        W2G256_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::W2G256)?;
+        }
+        W2G128_QUANT_TYPE => {
+            validate_quantized_output_len(name, shape, data_len, DType::W2G128)?;
         }
         other => {
             return Err(Qwen4Error::Invalid(format!(

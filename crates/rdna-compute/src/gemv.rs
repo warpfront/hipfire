@@ -16916,11 +16916,13 @@ impl Gpu {
         let w3 = !tq3 && self.w3_experts;
         let w6 = !tq3 && !w3 && self.w6_experts;
         let w5 = !tq3 && !w3 && !w6 && self.w5_experts;
-        let planar = !tq3 && !w3 && !w6 && !w5 && self.mq4_experts_planar;
+        let w2 = !tq3 && !w3 && !w6 && !w5 && self.w2_experts;
+        let planar = !tq3 && !w3 && !w6 && !w5 && !w2 && self.mq4_experts_planar;
         let nolds_gfx1100 = !tq3
             && !w3
             && !w6
             && !w5
+            && !w2
             && !planar
             && self.arch_caps.is_gfx1100()
             && m == 1024
@@ -16929,11 +16931,12 @@ impl Gpu {
             && !w3
             && !w6
             && !w5
+            && !w2
             && !planar
             && self.arch_caps.is_gfx1201()
             && m == 1024
             && k == 2048;
-        let use_nolds = tq3 || w3 || w6 || w5 || planar || nolds_gfx1100 || nolds_gfx1201;
+        let use_nolds = tq3 || w3 || w6 || w5 || w2 || planar || nolds_gfx1100 || nolds_gfx1201;
         if tq3 {
             let sym = if bf16rt {
                 "gemv_tq3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
@@ -16976,6 +16979,17 @@ impl Gpu {
             self.ensure_kernel(
                 "gemv_w5_moe_k8_gfx12",
                 kernels::GEMV_W5_MOE_K8_GFX12_SRC,
+                sym,
+            )?;
+        } else if w2 {
+            let sym = if bf16rt {
+                "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            } else {
+                "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
+            };
+            self.ensure_kernel(
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
                 sym,
             )?;
         } else if planar {
@@ -17058,6 +17072,10 @@ impl Gpu {
             "gemv_w5g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
         } else if w5 {
             "gemv_w5g256_moe_gate_up_k8_indexed_gfx1201"
+        } else if w2 && bf16rt {
+            "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+        } else if w2 {
+            "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
         } else if planar && bf16rt {
             "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
         } else if planar {
@@ -17357,6 +17375,12 @@ impl Gpu {
                 "gemv_w5_moe_k8_gfx12",
                 kernels::GEMV_W5_MOE_K8_GFX12_SRC,
                 "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            )
+        } else if self.w2_experts {
+            (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201",
             )
         } else if self.mq4_experts_planar {
             (
@@ -18676,6 +18700,13 @@ impl Gpu {
                 "gemv_w5g128_moe_ninepath_d4_gfx1201"
             };
             ("gemv_w5_moe_k8_gfx12", kernels::GEMV_W5_MOE_K8_GFX12_SRC, f)
+        } else if self.down_w2_experts {
+            let f = if func.contains("bf16rt") {
+                "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
+            } else {
+                "gemv_w2g128_moe_ninepath_d4_gfx1201"
+            };
+            ("gemv_w2_moe_k8_gfx12", kernels::GEMV_W2_MOE_K8_GFX12_SRC, f)
         } else if self.down_mq4_experts_planar {
             let f = if func.contains("bf16rt") {
                 "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"

@@ -367,6 +367,68 @@ fn sym_grid(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
     (scales, codes)
 }
 
+/// Symmetric mid-riser 2-bit (`W2`: `d * (2*c - 3)`, `c in 0..=3`) per-128 RTN
+/// with clipped scale search to minimize unweighted group MSE before GPTQ.
+pub(crate) fn sym_grid_w2_pub(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    sym_grid_w2(w, rows, k)
+}
+
+fn sym_grid_w2(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    const CLIPS: [f32; 11] = [
+        0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.76, 0.82, 0.88, 0.94, 1.00,
+    ];
+    let groups = rows * k / GROUP;
+    let mut scales = Vec::with_capacity(groups);
+    let mut codes = vec![0u8; rows * k];
+    for (values, out_codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
+        let mut amax = 0.0f32;
+        for &v in values {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            scales.push(0u16);
+            out_codes.fill(2u8);
+            continue;
+        }
+        let mut best_bits = 0u16;
+        let mut best_err = f64::INFINITY;
+        for &clip in &CLIPS {
+            let bits = f32_to_f16((amax * clip) / 3.0);
+            let d = f16_to_f32(bits);
+            if !(d.is_finite() && d > 0.0) {
+                continue;
+            }
+            let inv_2d = 0.5 / d;
+            let mut err = 0.0f64;
+            for &v in values {
+                let c = (v * inv_2d + 1.5).round().clamp(0.0, 3.0);
+                let q = (2.0 * c - 3.0) * d;
+                let diff = f64::from(v - q);
+                err += diff * diff;
+            }
+            if err < best_err {
+                best_err = err;
+                best_bits = bits;
+            }
+        }
+        let d = f16_to_f32(best_bits);
+        if !(d.is_finite() && d > 0.0) {
+            scales.push(0u16);
+            out_codes.fill(2u8);
+            continue;
+        }
+        scales.push(best_bits);
+        let inv_2d = 0.5 / d;
+        for (dst, &v) in out_codes.iter_mut().zip(values) {
+            *dst = (v * inv_2d + 1.5).round().clamp(0.0, 3.0) as u8;
+        }
+    }
+    (scales, codes)
+}
+
 /// Symmetric mid-riser 3-bit (`W3` / `MQ3I4`: `d * (2*c - 7)`, `c in 0..=7`) per-128 RTN
 /// with clipped scale search to minimize unweighted group MSE before GPTQ.
 pub(crate) fn sym_grid_w3_pub(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
@@ -539,6 +601,7 @@ fn sym_grid_w5(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
 
 fn sym_grid_for_bits(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u8>) {
     match bits {
+        2 => sym_grid_w2(w, rows, k),
         3 => sym_grid_w3(w, rows, k),
         5 => sym_grid_w5(w, rows, k),
         6 => sym_grid_w6(w, rows, k),
@@ -558,7 +621,11 @@ fn dequant_for_bits(scales: &[f32], codes: &[u8], bits: u8) -> Vec<f32> {
         if scale == 0.0 {
             continue;
         }
-        if bits == 3 {
+        if bits == 2 {
+            for (value, &code) in out.iter_mut().zip(codes) {
+                *value = (2.0 * f32::from(code) - 3.0) * scale;
+            }
+        } else if bits == 3 {
             for (value, &code) in out.iter_mut().zip(codes) {
                 *value = (2.0 * f32::from(code) - 7.0) * scale;
             }
@@ -718,6 +785,7 @@ fn gptq_solve(
                 let (code, quantized) = if scale == 0.0 {
                     (
                         match bits {
+                            2 => 2u8,
                             3 => 4u8,
                             5 => 16u8,
                             6 => 32u8,
@@ -725,6 +793,9 @@ fn gptq_solve(
                         },
                         0.0f64,
                     )
+                } else if bits == 2 {
+                    let code = ((value as f32 / scale + 3.0) * 0.5).round().clamp(0.0, 3.0);
+                    (code as u8, f64::from((2.0 * code - 3.0) * scale))
                 } else if bits == 3 {
                     let code = ((value as f32 / scale + 7.0) * 0.5).round().clamp(0.0, 7.0);
                     (code as u8, f64::from((2.0 * code - 7.0) * scale))
@@ -797,6 +868,7 @@ fn refit_scales(
             for c in 0..GROUP {
                 let code = f64::from(codes[r * k + b * GROUP + c]);
                 centered[r * GROUP + c] = match bits {
+                    2 => 2.0 * code - 3.0,
                     3 => 2.0 * code - 7.0,
                     5 => code - 16.0,
                     6 => code - 32.0,
@@ -2313,8 +2385,11 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     if args.workers == 0 {
         return Err("--workers must be at least 1".to_string());
     }
-    if !matches!(args.bits, 3 | 4 | 5 | 6) {
-        return Err(format!("--bits must be 3, 4, 5, or 6, got {}", args.bits));
+    if !matches!(args.bits, 2 | 3 | 4 | 5 | 6) {
+        return Err(format!(
+            "--bits must be 2, 3, 4, 5, or 6, got {}",
+            args.bits
+        ));
     }
     if args.trellis && args.bits != 3 {
         return Err(format!(
@@ -2323,9 +2398,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         ));
     }
     let down_bits = args.down_bits.unwrap_or(args.bits);
-    if !matches!(down_bits, 3 | 4 | 5 | 6) {
+    if !matches!(down_bits, 2 | 3 | 4 | 5 | 6) {
         return Err(format!(
-            "--down-bits must be 3, 4, 5, or 6, got {down_bits}"
+            "--down-bits must be 2, 3, 4, 5, or 6, got {down_bits}"
         ));
     }
     let down_trellis = if args.down_bits.is_some() {

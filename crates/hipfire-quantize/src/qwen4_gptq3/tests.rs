@@ -752,3 +752,66 @@ fn asymmetric_tq3_gate_up_mq4_down_roundtrips_qxc1_v5() {
     let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
     assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
 }
+
+#[test]
+fn asymmetric_w2_gate_up_mq4_down_solve_and_pack_roundtrip() {
+    let mut rng = Rng(47);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 2,
+        trellis: false,
+        down_bits: 4,
+        down_trellis: false,
+    };
+    let (record, report) = solve_expert(
+        0,
+        3,
+        &ExpertWeights {
+            gate_up: &gate,
+            down: &down,
+            hidden: HIDDEN,
+            inter: INTER,
+        },
+        &train,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let obj = report.train.expect("w2+mq4 train objective");
+    eprintln!(
+        "asym W2+MQ4 (alpha={:.2}): gate_up {:.4} -> {:.4}; down {:.4} -> {:.4}",
+        report.alpha, obj.gate_up.rtn, obj.gate_up.final_, obj.down.rtn, obj.down.final_
+    );
+    assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+    assert!(obj.down.final_ < obj.down.rtn);
+
+    let encoded = record.encode();
+    let decoded = ExpertRecord::decode(&encoded).unwrap();
+    assert_eq!(decoded, record);
+    let packed_gu = decoded.gate_up.pack_w2().unwrap();
+    assert_eq!(packed_gu.len(), (2 * INTER) * (HIDDEN / 128) * 34);
+    let packed_dn = decoded.down.pack_mq4g128v2().unwrap();
+    assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * 68);
+
+    // Verify packed W2 wire bytes decode to the exact same 2-bit codes and f16 scales.
+    let codes_bytes = (2 * INTER) * (HIDDEN / 4);
+    for g in 0..((2 * INTER) * (HIDDEN / 128)) {
+        let sc = u16::from_le_bytes([
+            packed_gu[codes_bytes + g * 2],
+            packed_gu[codes_bytes + g * 2 + 1],
+        ]);
+        assert_eq!(sc, decoded.gate_up.scales[g]);
+        for j in 0..128 {
+            let c_packed = (packed_gu[g * 32 + (j / 4)] >> ((j % 4) * 2)) & 0x3;
+            let nib = decoded.gate_up.nibbles[g * 64 + (j / 2)];
+            let c_rec = if j % 2 == 0 { nib & 0x0f } else { nib >> 4 };
+            if sc != 0 {
+                assert_eq!(c_packed, c_rec, "group {g} weight {j}");
+            }
+        }
+    }
+}

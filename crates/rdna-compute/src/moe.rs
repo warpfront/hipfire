@@ -4200,6 +4200,7 @@ impl Gpu {
             && !self.down_w3_experts
             && !self.down_w6_experts
             && !self.down_w5_experts
+            && !self.down_w2_experts
             && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top)
         {
             require_span(
@@ -4307,6 +4308,14 @@ impl Gpu {
                 1usize,
                 32u32,
             )
+        } else if self.down_w2_experts {
+            (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            )
         } else {
             (module, src, func, rows_per_block, block_threads)
         };
@@ -4314,6 +4323,7 @@ impl Gpu {
             && !self.down_w3_experts
             && !self.down_w6_experts
             && !self.down_w5_experts
+            && !self.down_w2_experts
             && batch_size > 8
             && !planar
             && self.row_tile_twin_enabled(crate::gemv::WideTwinFamily::Mq4, batch_size)

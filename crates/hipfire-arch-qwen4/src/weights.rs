@@ -156,6 +156,8 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::W6G128
             | DType::W5G256
             | DType::W5G128
+            | DType::W2G256
+            | DType::W2G128
     )
 }
 
@@ -348,6 +350,8 @@ fn qwen4_quant_source() -> DTypeConstraint {
         DType::W6G128,
         DType::W5G256,
         DType::W5G128,
+        DType::W2G256,
+        DType::W2G128,
     ])
 }
 

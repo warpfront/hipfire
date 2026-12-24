@@ -98,6 +98,8 @@
 63  W6G128       arch-loaded  Qwen4 routed-expert down 6.125 bpw symmetric planar W6 codec (R128 FWHT); owned by qwen4 expert load path
 64  W5G256       arch-loaded  Qwen4 routed-expert gate/up 5.125 bpw symmetric planar W5 codec (R256 FWHT); owned by qwen4 expert load path
 65  W5G128       arch-loaded  Qwen4 routed-expert down 5.125 bpw symmetric planar W5 codec (R128 FWHT); owned by qwen4 expert load path
+66  W2G256       arch-loaded  Qwen4 routed-expert gate/up 2.125 bpw symmetric planar W2 codec (R256 FWHT); owned by qwen4 expert load path
+67  W2G128       arch-loaded  Qwen4 routed-expert down 2.125 bpw symmetric planar W2 codec (R128 FWHT); owned by qwen4 expert load path
 131 MQ3I4G128R256  arch-loaded  MQ3-I4 gate/up: planar 3-bit codes + per-128 f16 scales (R256 FWHT); typed-qwen4 expert-slab only (shipped in qwen3.8-flash-next-base.mq3-xts); the qwen4 expert arena admits it (gfx1100 decode-only, gfx1151, gfx1201); codec in hipfire-runtime/src/mq_i4.rs; qt=130 is the compact-Hessian record id
 132 MQ3I4G128R128  arch-loaded  MQ3-I4 down: planar 3-bit codes + per-128 f16 scales (R128 FWHT); typed-qwen4 expert-slab only; admitted with qt=131 as the (131,132) expert pair
 133 MQ2I4G128R256  arch-loaded  MQ2-I4 gate/up: planar 2-bit codes + per-128 f16 scales (R256 FWHT); typed-qwen4 expert-slab only; no GPU kernels yet and the loader refuses it

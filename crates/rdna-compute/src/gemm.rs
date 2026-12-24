@@ -53064,30 +53064,45 @@ impl Gpu {
         self.w5_experts
     }
 
+    /// Declare that the routed-expert tensors this device's Qwen4 MoE launchers read
+    /// are in the 2.125 bpw symmetric planar W2 layout (`W2G256` qt=66 gate/up + `W2G128` qt=67 down).
+    pub fn set_w2_experts(&mut self, w2: bool) {
+        self.w2_experts = w2;
+        self.down_w2_experts = w2;
+    }
+
+    /// Whether [`Gpu::set_w2_experts`] is in force.
+    pub fn w2_experts(&self) -> bool {
+        self.w2_experts
+    }
+
     /// Override the routed-expert `down` projection layout flags independently of `gate_up`
-    /// (for asymmetric expert codecs such as `TQ3G256 + MQ4G128V2` or `W3G256 + W5G128`).
+    /// (for asymmetric expert codecs such as `W2G256 + MQ4G128V2` or `W3G256 + W5G128`).
     pub fn set_down_expert_layout(
         &mut self,
         tq3: bool,
         w3: bool,
         w6: bool,
         w5: bool,
+        w2: bool,
         mq4_planar: bool,
     ) {
         self.down_tq3_experts = tq3;
         self.down_w3_experts = w3;
         self.down_w6_experts = w6;
         self.down_w5_experts = w5;
+        self.down_w2_experts = w2;
         self.down_mq4_experts_planar = mq4_planar;
     }
 
-    /// Current routed-expert `down` projection layout flags `(tq3, w3, w6, w5, mq4_planar)`.
-    pub fn down_expert_layout(&self) -> (bool, bool, bool, bool, bool) {
+    /// Current routed-expert `down` projection layout flags `(tq3, w3, w6, w5, w2, mq4_planar)`.
+    pub fn down_expert_layout(&self) -> (bool, bool, bool, bool, bool, bool) {
         (
             self.down_tq3_experts,
             self.down_w3_experts,
             self.down_w6_experts,
             self.down_w5_experts,
+            self.down_w2_experts,
             self.down_mq4_experts_planar,
         )
     }

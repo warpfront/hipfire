@@ -815,6 +815,8 @@ const ALL_DTYPES: &[DType] = &[
     DType::W6G128,
     DType::W5G256,
     DType::W5G128,
+    DType::W2G256,
+    DType::W2G128,
     DType::GgmlQ4K,
     DType::GgmlQ5K,
     DType::GgmlQ6K,

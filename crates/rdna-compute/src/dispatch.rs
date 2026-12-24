@@ -1065,6 +1065,12 @@ pub enum DType {
     /// W5-G128 (qt=65): FWHT-128 rotated 5.125 bpw symmetric planar W5 routed down
     /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
     W5G128,
+    /// W2-G256 (qt=66): FWHT-256 rotated 2.125 bpw symmetric planar W2 routed gate/up
+    /// (`[codes: M*K/4][scales: M*(K/128)*2]`, `w = sc * (2*q - 3)`, 34 B/128 weights).
+    W2G256,
+    /// W2-G128 (qt=67): FWHT-128 rotated 2.125 bpw symmetric planar W2 routed down
+    /// (`[codes: M*K/4][scales: M*(K/128)*2]`, `w = sc * (2*q - 3)`, 34 B/128 weights).
+    W2G128,
 }
 
 impl DType {
@@ -1142,7 +1148,9 @@ impl DType {
             | DType::W6G256
             | DType::W6G128
             | DType::W5G256
-            | DType::W5G128 => 1, // byte-level
+            | DType::W5G128
+            | DType::W2G256
+            | DType::W2G128 => 1, // byte-level
         }
     }
 
@@ -1168,6 +1176,7 @@ impl DType {
             DType::W3G256 | DType::W3G128 => grouped(128, 50),
             DType::W6G256 | DType::W6G128 => grouped(128, 98),
             DType::W5G256 | DType::W5G128 => grouped(128, 82),
+            DType::W2G256 | DType::W2G128 => grouped(128, 34),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1262,18 +1271,30 @@ impl DType {
         matches!(self, DType::W5G256 | DType::W5G128)
     }
 
+    /// Whether this is one of the 2.125 bpw symmetric planar W2 routed-expert formats
+    /// (`W2G256` qt=66 gate/up, `W2G128` qt=67 down; 34 B per 128 weights effective).
+    pub fn is_w2(self) -> bool {
+        matches!(self, DType::W2G256 | DType::W2G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P | DType::TQ3G256 | DType::W3G256 | DType::W6G256 | DType::W5G256 => {
-                DType::MQ4G256V2
-            }
-            DType::MQ4G128V2P | DType::TQ3G128 | DType::W3G128 | DType::W6G128 | DType::W5G128 => {
-                DType::MQ4G128V2
-            }
+            DType::MQ4G256V2P
+            | DType::TQ3G256
+            | DType::W3G256
+            | DType::W6G256
+            | DType::W5G256
+            | DType::W2G256 => DType::MQ4G256V2,
+            DType::MQ4G128V2P
+            | DType::TQ3G128
+            | DType::W3G128
+            | DType::W6G128
+            | DType::W5G128
+            | DType::W2G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1842,6 +1863,7 @@ pub struct Gpu {
     pub(crate) w3_experts: bool,
     pub(crate) w6_experts: bool,
     pub(crate) w5_experts: bool,
+    pub(crate) w2_experts: bool,
     /// Independent routed-expert `down` projection layout flags (default to matching the
     /// `gate_up` flags when set via `set_*_experts`, and overridden per-layer when `gate_up`
     /// and `down` use asymmetric bit-widths such as `TQ3G256 + MQ4G128V2` or `W3G256 + W5G128`).
@@ -1850,6 +1872,7 @@ pub struct Gpu {
     pub(crate) down_w3_experts: bool,
     pub(crate) down_w6_experts: bool,
     pub(crate) down_w5_experts: bool,
+    pub(crate) down_w2_experts: bool,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3556,11 +3579,13 @@ impl Gpu {
             w3_experts: false,
             w6_experts: false,
             w5_experts: false,
+            w2_experts: false,
             down_mq4_experts_planar: false,
             down_tq3_experts: false,
             down_w3_experts: false,
             down_w6_experts: false,
             down_w5_experts: false,
+            down_w2_experts: false,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

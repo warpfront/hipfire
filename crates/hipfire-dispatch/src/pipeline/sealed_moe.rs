@@ -3289,6 +3289,7 @@ fn with_layer_expert_layout<T>(
         gpu.w3_experts(),
         gpu.w6_experts(),
         gpu.w5_experts(),
+        gpu.w2_experts(),
         gpu.mq4_experts_planar(),
     );
     let prev_down = gpu.down_expert_layout();
@@ -3298,6 +3299,7 @@ fn with_layer_expert_layout<T>(
             gpu.set_w3_experts(dtype.is_w3());
             gpu.set_w6_experts(dtype.is_w6());
             gpu.set_w5_experts(dtype.is_w5());
+            gpu.set_w2_experts(dtype.is_w2());
             gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
         }
         let down_dtype = expert.resources().down().dtype();
@@ -3306,6 +3308,7 @@ fn with_layer_expert_layout<T>(
             down_dtype.is_w3(),
             down_dtype.is_w6(),
             down_dtype.is_w5(),
+            down_dtype.is_w2(),
             down_dtype.is_mq4_planar(),
         );
     }
@@ -3314,13 +3317,15 @@ fn with_layer_expert_layout<T>(
     gpu.set_w3_experts(prev.1);
     gpu.set_w6_experts(prev.2);
     gpu.set_w5_experts(prev.3);
-    gpu.set_mq4_experts_planar(prev.4);
+    gpu.set_w2_experts(prev.4);
+    gpu.set_mq4_experts_planar(prev.5);
     gpu.set_down_expert_layout(
         prev_down.0,
         prev_down.1,
         prev_down.2,
         prev_down.3,
         prev_down.4,
+        prev_down.5,
     );
     out
 }

@@ -395,6 +395,46 @@ impl MatrixCodes {
         Ok(out)
     }
 
+    /// 2.125 bpw symmetric planar W2 (`W2G256` qt=66 / `W2G128` qt=67):
+    /// `[codes plane: M * K / 4 bytes][scales plane: M * (K / 128) LE f16]`.
+    pub(crate) fn pack_w2(&self) -> Result<Vec<u8>, String> {
+        let groups = self.rows * self.k / GROUP;
+        let codes_bytes = self.rows * self.k / 4;
+        let scales_bytes = groups * 2;
+        let mut out = vec![0u8; codes_bytes + scales_bytes];
+        let (codes_plane, scales_plane) = out.split_at_mut(codes_bytes);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "W2 group {group} scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            let nib = &self.nibbles[group * 64..(group + 1) * 64];
+            let dst = &mut codes_plane[group * 32..(group + 1) * 32];
+            for q in 0..32 {
+                if scale_bits == 0 {
+                    dst[q] = 0xAA;
+                } else {
+                    let b0 = nib[q * 2];
+                    let b1 = nib[q * 2 + 1];
+                    let c0 = b0 & 0x0f;
+                    let c1 = b0 >> 4;
+                    let c2 = b1 & 0x0f;
+                    let c3 = b1 >> 4;
+                    if c0 > 3 || c1 > 3 || c2 > 3 || c3 > 3 {
+                        return Err(format!(
+                            "W2 group {group} code exceeds 3 ({c0},{c1},{c2},{c3}); record is not 2-bit W2"
+                        ));
+                    }
+                    dst[q] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 / `W3G128` qt=61; exact `MQ3I4` layout):
     /// `[codes plane: M * K * 3 / 8 bytes][scales plane: M * (K / 128) LE f16]`.
     pub(crate) fn pack_w3(&self) -> Result<Vec<u8>, String> {

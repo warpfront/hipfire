@@ -33,6 +33,8 @@ pub(crate) enum Qwen4ExpertGrid {
     W6,
     /// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 gate/up + `W5G128` qt=65 down, `sc*(q-16)`).
     W5,
+    /// 2.125 bpw symmetric planar W2 (`W2G256` qt=66 gate/up + `W2G128` qt=67 down, `d*(2*q-3)`).
+    W2,
     /// Per-layer hybrid: layers in `--qwen4-w6-layers` pack symmetric planar W6 (`W6G256`/`W6G128`),
     /// remaining trunk layers pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`, calibrated via `--qwen4-expert-codes`).
     HybridW6,

@@ -387,10 +387,20 @@ fn classify_owned_layer(
             let host_mapped = gate_up.buf.is_host_mapped() || down.buf.is_host_mapped();
             let packed_ok = matches!(
                 gate_up.dtype,
-                DType::MQ4G256V2 | DType::TQ3G256 | DType::W3G256 | DType::W5G256 | DType::W6G256
+                DType::MQ4G256V2
+                    | DType::TQ3G256
+                    | DType::W3G256
+                    | DType::W5G256
+                    | DType::W6G256
+                    | DType::W2G256
             ) && matches!(
                 down.dtype,
-                DType::MQ4G128V2 | DType::TQ3G128 | DType::W3G128 | DType::W5G128 | DType::W6G128
+                DType::MQ4G128V2
+                    | DType::TQ3G128
+                    | DType::W3G128
+                    | DType::W5G128
+                    | DType::W6G128
+                    | DType::W2G128
             );
             if !host_mapped && !packed_ok {
                 return Err(format!(

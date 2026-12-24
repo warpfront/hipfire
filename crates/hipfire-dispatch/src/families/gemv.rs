@@ -806,6 +806,8 @@ mod residual_coverage_tests {
             W6G128,
             W5G256,
             W5G128,
+            W2G256,
+            W2G128,
             GgmlQ4K,
             GgmlQ5K,
             GgmlQ6K,
