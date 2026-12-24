@@ -801,6 +801,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         }
     }
 

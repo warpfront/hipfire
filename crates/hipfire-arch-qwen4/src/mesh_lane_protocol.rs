@@ -1971,6 +1971,9 @@ pub struct MeshRoot {
     /// Draft rows per round the EP draft-shard partial scratch holds
     /// ([`Self::with_draft_vocab_shard_rows`]); `0`: never shard.
     draft_vocab_shard_rows: usize,
+    /// Greedy lanes are row-exact whatever `serve.batch_exact` says
+    /// ([`Self::pin_greedy_exact`]).
+    greedy_exact_pinned: bool,
 }
 
 impl MeshRoot {
@@ -2012,7 +2015,15 @@ impl MeshRoot {
             draft_split: false,
             vocab_shard_rows: 0,
             draft_vocab_shard_rows: 0,
+            greedy_exact_pinned: false,
         })
+    }
+
+    /// Seal every greedy lane in the row-exact class whatever `serve.batch_exact` says: the
+    /// store of a load whose lanes always take the exact prompt recipe
+    /// ([`crate::state::lanes_prompt_exact`]).
+    pub(crate) fn pin_greedy_exact(&mut self) {
+        self.greedy_exact_pinned = true;
     }
 
     /// The name of the lane cost profile lanes are admitted under.
@@ -3433,7 +3444,11 @@ impl MeshRoot {
         &mut self,
         rule: &mut dyn AcceptRule,
     ) -> Result<VerifyPlan, ProtocolError> {
-        self.seal_verify_with_mode(rule, hipfire_config::qwen4_lane_row_exact())
+        let mode = crate::state::lane_row_exact_for(
+            self.greedy_exact_pinned,
+            hipfire_config::qwen4_lane_row_exact(),
+        );
+        self.seal_verify_with_mode(rule, mode)
     }
 
     fn seal_verify_with_mode(

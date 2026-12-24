@@ -985,12 +985,7 @@ fn stage_qwen4_lanes(
             if let Some(store) = m.qwen4_mut().and_then(|bundle| bundle.lanes_mut()) {
                 store.set_promote_sampled(false);
             }
-        } else if let Some(drafter) = m
-            .speculator
-            .as_mut()
-            .and_then(|s| s.drafter_any_mut())
-            .and_then(|any| any.downcast_mut::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>())
-        {
+        } else if let Some(drafter) = qwen4_mtp_drafter(m) {
             eprintln!(
                 "[daemon] qwen4 engine lanes: sampled MTP verify = naive (HIPFIRE_MTP_SAMPLED_MODE ignored)"
             );
@@ -1021,14 +1016,47 @@ fn stage_qwen4_lanes(
         store.sampled(),
         store.stage_policy().describe()
     );
+    let row_budget = store.row_budget();
+    // The greedy text contract (`Qwen4Bundle::greedy_verify_exact`): applied to the singleton
+    // drafter and stated once where a lone greedy MTP request could otherwise verify on rows
+    // other than the lanes'.
+    let contract = m
+        .qwen4()
+        .filter(|bundle| {
+            bundle.sampled_mtp_decision().exact_recipe()
+                == Some(rdna_compute::retained_keys::VerifyRecipe::BatchedRows)
+        })
+        .map(|bundle| bundle.greedy_verify_exact());
+    if let (Some(exact), Some(drafter)) = (contract, qwen4_mtp_drafter(m)) {
+        drafter.set_greedy_exact_lanes(exact);
+        if exact {
+            eprintln!(
+                "[daemon] qwen4 greedy MTP: lone requests verify on the exact rows while lanes are staged (serve.batch_exact): one text alone, in lanes, AR and MTP"
+            );
+        } else {
+            eprintln!(
+                "[daemon] qwen4 greedy MTP: lone requests keep the faster grouped verify (serve.batch_exact=off); their text can differ from the same request in lanes"
+            );
+        }
+    }
     BatchStaging {
         capable: true,
         slots: requested,
         vmm: true,
-        row_budget: store.row_budget(),
+        row_budget,
         lane_capacity: max_seq,
         ..Default::default()
     }
+}
+
+/// The load's native Qwen4 MTP drafter, when its speculator is one.
+fn qwen4_mtp_drafter(
+    m: &mut LoadedModel,
+) -> Option<&mut hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter> {
+    m.speculator
+        .as_mut()
+        .and_then(|s| s.drafter_any_mut())
+        .and_then(|any| any.downcast_mut::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>())
 }
 
 /// Stage the VMM continuous-batching store beside the resident Qwen35

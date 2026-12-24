@@ -5960,6 +5960,14 @@ impl Qwen4Bundle {
         self.state_format
     }
 
+    /// The lanes' row-exact class of this load ([`crate::state::lane_row_exact_for`]).
+    pub fn lane_row_exact(&self) -> hipfire_config::LaneRowExact {
+        crate::state::lane_row_exact_for(
+            self.state_format.lane_stream,
+            hipfire_config::qwen4_lane_row_exact(),
+        )
+    }
+
     /// The exact singleton AR launch reference (`Eager` = ordinary HIP launches,
     /// `Recorded` = retained-body route), from the attached forward's production
     /// predicate; `None` while the forward is not attached. For the exact-load

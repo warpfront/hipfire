@@ -1023,6 +1023,35 @@ pub struct Qwen4StateFormat {
     /// [`resolve_state_format`]); `None` when the persistent/sequential recurrence serves
     /// ordinary prefill. Part of the format so byte accounting needs no device handle.
     pub gdn_stream: GdnStreamKind,
+    /// Whether serve lanes keep the canonical prompt recipe and its GDN stream carry whatever
+    /// `serve.batch_exact` says ([`lanes_prompt_exact`], resolved once by
+    /// [`resolve_state_format`]).
+    pub lane_stream: bool,
+}
+
+/// Whether this load's serve lanes always take the exact (singleton) prompt recipe and keep the
+/// canonical GDN stream carry, whatever `serve.batch_exact` says: Qwen4-35B-A3B on gfx1201,
+/// where the canonical recipe costs nothing measurable against the distribution-equivalent one,
+/// so shared greedy output always equals plain AR decoding. Every other profile and arch (Halo,
+/// Flash-Next) follows `serve.batch_exact`.
+pub fn lanes_prompt_exact(
+    profile: &crate::config::Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+) -> bool {
+    profile.is_moe_35b() && caps.is_gfx1201()
+}
+
+/// The lanes' row-exact class: `mode` (`serve.batch_exact`), raised to `greedy` where the load's
+/// lanes always take the exact prompt recipe (`pinned`: [`Qwen4StateFormat::lane_stream`]), so
+/// greedy lanes there seal row-exact and the load ack reports them exact whatever the setting.
+pub fn lane_row_exact_for(
+    pinned: bool,
+    mode: hipfire_config::LaneRowExact,
+) -> hipfire_config::LaneRowExact {
+    match mode {
+        hipfire_config::LaneRowExact::Off if pinned => hipfire_config::LaneRowExact::Greedy,
+        mode => mode,
+    }
 }
 
 impl Qwen4StateFormat {
@@ -1033,6 +1062,7 @@ impl Qwen4StateFormat {
         qsa_f16_arena: false,
         qsa_pooled_bf16: false,
         gdn_stream: GdnStreamKind::None,
+        lane_stream: false,
     };
 
     /// The QSA layers' context storage: what admission accounts and the state
@@ -1052,14 +1082,15 @@ impl Qwen4StateFormat {
     }
 
     /// The format of a serve lane's trunk state: this (resident) format without the canonical
-    /// GDN stream carry, unless `batch_exact` (`serve.batch_exact`) keeps the lanes canonical.
+    /// GDN stream carry, unless `batch_exact` (`serve.batch_exact`) or the load's own rule
+    /// ([`Self::lane_stream`]) keeps the lanes canonical.
     /// Lane prefill is distribution-equivalent by design (the A8 lane chain, the product-route
     /// wave), so a lane never needs the chunk-invariant stream; a carry per lane (tile entry,
     /// pending rows, their snapshot mirror and the Scan64 workspace: 419.7 MiB per Flash-Next
     /// lane on gfx1201, 3.28 GiB per EP2 rank at 8 lanes) would only take expert VRAM. The
     /// resident state keeps the carry: ordinary prefill stays chunk-invariant.
     pub fn lane_with(self, batch_exact: bool) -> Self {
-        if batch_exact {
+        if batch_exact || self.lane_stream {
             self
         } else {
             Self {
@@ -1099,6 +1130,7 @@ pub fn resolve_state_format(
         qsa,
         gdn,
         gdn_stream: gdn_carry::resolve_gdn_stream_kind(gpu, config, gdn),
+        lane_stream: lanes_prompt_exact(&config.profile, &gpu.arch_caps),
         qsa_f16_arena: rdna_compute::tensor_ops::qsa_f16_arena_enabled(gpu, qsa, config.head_dim),
         qsa_pooled_bf16: qsa_pooled_bf16_mirror_enabled(
             gpu,
@@ -7122,6 +7154,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         };
         let bytes = |gdn, scope: &Qwen4BandScope, mirror| {
             Qwen4State::device_bytes_with_mirror(&config, format(gdn), &context, scope, mirror)
@@ -7347,10 +7380,11 @@ mod tests {
     }
 
     /// A lane's trunk state drops the canonical GDN stream carry (lane prefill is
-    /// distribution-equivalent); `serve.batch_exact` lanes stay canonical and keep it. Nothing
-    /// else of the format changes, and the resident format is never touched.
+    /// distribution-equivalent); `serve.batch_exact` lanes, and the lanes of a load whose rule
+    /// keeps them canonical (`lane_stream`, the 35B on gfx1201), keep it. Nothing else of the
+    /// format changes, and the resident format is never touched.
     #[test]
-    fn a_lane_carries_the_stream_only_under_batch_exact() {
+    fn a_lane_carries_the_stream_only_under_batch_exact_or_its_load_rule() {
         for kind in [
             GdnStreamKind::None,
             GdnStreamKind::Wy16,
@@ -7362,6 +7396,7 @@ mod tests {
                 qsa_f16_arena: true,
                 qsa_pooled_bf16: true,
                 gdn_stream: kind,
+                lane_stream: false,
             };
             assert_eq!(
                 resident.lane_with(false),
@@ -7371,7 +7406,39 @@ mod tests {
                 }
             );
             assert_eq!(resident.lane_with(true), resident);
+            let canonical = Qwen4StateFormat {
+                lane_stream: true,
+                ..resident
+            };
+            assert_eq!(canonical.lane_with(false), canonical);
+            assert_eq!(canonical.lane_with(true), canonical);
         }
+    }
+
+    /// Rule (1): only Qwen4-35B-A3B on gfx1201 pins the exact lane prompt recipe; the same
+    /// profile on gfx1151 (Halo) and Flash-Next anywhere follow `serve.batch_exact`.
+    #[test]
+    fn only_the_35b_on_gfx1201_pins_the_exact_lane_prompt() {
+        use crate::config::Qwen4Profile;
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        let (r9700, halo) = (caps("gfx1201"), caps("gfx1151"));
+        assert!(lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &r9700));
+        assert!(!lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &halo));
+        assert!(!lanes_prompt_exact(&Qwen4Profile::FlashNext, &r9700));
+        assert!(!lanes_prompt_exact(&Qwen4Profile::FlashNext, &halo));
+    }
+
+    /// The ack's class: `off` reads as `greedy` only on a load whose lanes pin the exact prompt.
+    #[test]
+    fn a_pinned_load_reports_greedy_lanes_exact_under_off() {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        assert_eq!(lane_row_exact_for(true, Off), Greedy);
+        assert_eq!(lane_row_exact_for(true, GreedySeeded), GreedySeeded);
+        assert_eq!(lane_row_exact_for(false, Off), Off);
+        assert_eq!(lane_row_exact_for(false, Greedy), Greedy);
     }
 
     /// A canonical AR lane (no snapshot mirror) prefills its prompt, so it allocates the live

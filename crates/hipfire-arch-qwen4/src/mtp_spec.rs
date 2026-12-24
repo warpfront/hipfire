@@ -3898,6 +3898,10 @@ pub struct Qwen4MtpDrafter {
     /// The MoE recipe of the exact cell's plan ([`Qwen4SampledMtp::AllowedExact`]): prices
     /// the exact windows ([`Self::exact_window_cost`]). `None` with `exact_sampled_rows`.
     exact_recipe: Option<VerifyRecipe>,
+    /// Whether greedy windows on a `BatchedRows` exact plan verify on that plan too
+    /// ([`greedy_verify_exact_on`]); set by the loader once lanes are staged
+    /// ([`Self::set_greedy_exact_lanes`]).
+    greedy_exact_lanes: bool,
     /// `HIPFIRE_MTP_SAMPLED_MODE`, resolved at construction; an invalid
     /// value fails sampled requests with its message.
     sampled_mode: Result<SampledMode, String>,
@@ -5716,6 +5720,7 @@ impl Qwen4MtpDrafter {
             sampled_enabled: true,
             exact_sampled_rows: None,
             exact_recipe: None,
+            greedy_exact_lanes: false,
             sampled_mode: SampledMode::from_env(),
             sampled: None,
             append_scratch: None,
@@ -5916,6 +5921,12 @@ impl Qwen4MtpDrafter {
         Ok(())
     }
 
+    /// Apply the load's greedy text contract ([`Qwen4Bundle::greedy_verify_exact`]) before the
+    /// next request is configured: `true` verifies greedy windows on a `BatchedRows` exact plan.
+    pub fn set_greedy_exact_lanes(&mut self, on: bool) {
+        self.greedy_exact_lanes = on;
+    }
+
     /// Whether the configured request is sampled (temperature > 0) and this
     /// load verifies sampled requests natively.
     fn sampled_request(&self) -> bool {
@@ -5933,9 +5944,14 @@ impl Qwen4MtpDrafter {
     /// Whether greedy requests verify exact too: the cell's exact plan is the grouped program
     /// itself ([`VerifyRecipe::Grouped`], gfx1151), so exactness costs only the row cap and
     /// the window checks. On a per-row plan (gfx1201) greedy keeps the grouped rows, which are
-    /// cheaper than the plan's and not AR's.
+    /// cheaper than the plan's and not AR's, except on a load whose lanes need one text
+    /// ([`greedy_verify_exact_on`]).
     fn greedy_exact(&self) -> bool {
-        self.exact_recipe == Some(VerifyRecipe::Grouped)
+        match self.exact_recipe {
+            Some(VerifyRecipe::Grouped) => true,
+            Some(_) => self.greedy_exact_lanes,
+            None => false,
+        }
     }
 
     /// The window row cap of the configured request's native windows: the cell's `max_rows` for a
@@ -11838,7 +11854,33 @@ pub fn qwen4_mtp_sampled_decision_for_toolchain(
     }
 }
 
+/// The greedy text contract of a load with lanes: where lanes are staged and
+/// `serve.batch_exact` puts greedy requests in the row-exact class (`greedy` or `seeded`), a lone
+/// greedy native-MTP request on a `BatchedRows` exact plan verifies on that plan, so its text
+/// equals the AR text and the same request's text in shared lanes. Otherwise (`off`, no lanes,
+/// or any other plan) greedy keeps the grouped verify; with `off` its text can differ from the
+/// lanes' text.
+pub fn greedy_verify_exact_on(
+    lanes_staged: bool,
+    mode: hipfire_config::LaneRowExact,
+    recipe: Option<VerifyRecipe>,
+) -> bool {
+    lanes_staged
+        && hipfire_runtime::batch_exact::class_row_exact(mode, RequestClass::Greedy)
+        && recipe == Some(VerifyRecipe::BatchedRows)
+}
+
 impl Qwen4Bundle {
+    /// [`greedy_verify_exact_on`] for this load: its staged lanes, `serve.batch_exact` and the
+    /// exact recipe of its sampled decision.
+    pub fn greedy_verify_exact(&self) -> bool {
+        greedy_verify_exact_on(
+            self.lanes.is_some(),
+            hipfire_config::qwen4_lane_row_exact(),
+            self.sampled_mtp_decision().exact_recipe(),
+        )
+    }
+
     /// The sampled-verification decision of this load ([`qwen4_mtp_sampled_decision`]).
     pub fn sampled_mtp_decision(&self) -> Qwen4SampledMtp {
         qwen4_mtp_sampled_decision_for_toolchain(
@@ -14125,6 +14167,23 @@ mod tests {
         assert_eq!(drafter.rows_cap(), usize::MAX);
     }
 
+    #[test]
+    fn greedy_verify_is_exact_only_with_lanes_under_batch_exact_on_batched_rows() {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        let rows = Some(VerifyRecipe::BatchedRows);
+        assert!(greedy_verify_exact_on(true, Greedy, rows));
+        assert!(greedy_verify_exact_on(true, GreedySeeded, rows));
+        // `off`, no lanes, a grouped plan (already exact) or no exact plan: unchanged.
+        assert!(!greedy_verify_exact_on(true, Off, rows));
+        assert!(!greedy_verify_exact_on(false, Greedy, rows));
+        assert!(!greedy_verify_exact_on(
+            true,
+            Greedy,
+            Some(VerifyRecipe::Grouped)
+        ));
+        assert!(!greedy_verify_exact_on(true, Greedy, None));
+    }
+
     fn sampled_cfg(temp: f32) -> SpecRequestConfig {
         SpecRequestConfig {
             temp,
@@ -14161,6 +14220,15 @@ mod tests {
         assert_eq!(drafter.native_intent(), Qwen4TargetIntent::Ordinary);
         assert_eq!(drafter.rows_cap(), usize::MAX);
         assert!(drafter.proposal_capacity() > 3);
+
+        // With lanes staged under `serve.batch_exact` greedy or seeded, the same greedy request
+        // verifies on the exact rows and takes the exact cap: one text alone and in lanes.
+        drafter.greedy_exact_lanes = true;
+        assert_eq!(drafter.request_proposal_capacity(&greedy), 3);
+        MtpDrafter::configure_request(&mut drafter, greedy);
+        assert_eq!(drafter.native_intent(), Qwen4TargetIntent::NativeExact);
+        assert_eq!(drafter.rows_cap(), 4);
+        drafter.greedy_exact_lanes = false;
 
         // A sampled request of a load without an exact cell (every non-35B
         // profile) takes the ordinary target and no row cap.

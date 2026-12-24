@@ -2315,6 +2315,20 @@ fn absorb_spec(
     Ok(())
 }
 
+/// The singleton greedy drafter a served lanes load runs: the load's sampled decision and the
+/// greedy text contract of a load with lanes staged under this process's `serve.batch_exact`
+/// (`greedy_verify_exact_on`), so the reference verifies on the rows production verifies on.
+fn singleton_drafter(bundle: &Qwen4Bundle, k: usize, max_seq: usize) -> Qwen4MtpDrafter {
+    let decision = bundle.sampled_mtp_decision();
+    let mut drafter = Qwen4MtpDrafter::new(k, max_seq, None).with_sampled_decision(decision);
+    drafter.set_greedy_exact_lanes(hipfire_arch_qwen4::mtp_spec::greedy_verify_exact_on(
+        true,
+        hipfire_config::qwen4_lane_row_exact(),
+        decision.exact_recipe(),
+    ));
+    drafter
+}
+
 /// Request 0 on the resident singleton: fresh greedy `Qwen4MtpDrafter`,
 /// `mtp_prefill`, then `windows` windows of `mtp_step` at depth `k`, recorded as
 /// `Batched { k_max: k }`. Returns the live drafter, the prompt pick and the windows.
@@ -2327,7 +2341,7 @@ fn singleton_phase(
 ) -> R<(Qwen4MtpDrafter, u32, Vec<SpecWin>)> {
     let World { gpu, bundle, .. } = w;
     bundle.reset(gpu).map_err(e)?;
-    let mut drafter = Qwen4MtpDrafter::new(k, max_seq, None);
+    let mut drafter = singleton_drafter(bundle, k, max_seq);
     drafter.configure_request(SpecRequestConfig::default());
     let result = (|| -> R<(u32, Vec<SpecWin>)> {
         let seed = drafter
@@ -2686,7 +2700,7 @@ impl App {
         let max_seq = self.max_seq;
         let World { gpu, bundle, .. } = &mut self.w;
         bundle.reset(gpu).map_err(e)?;
-        let mut drafter = Qwen4MtpDrafter::new(k, max_seq, None);
+        let mut drafter = singleton_drafter(bundle, k, max_seq);
         drafter.configure_request(SpecRequestConfig::default());
         let mut compared = 0usize;
         let before = diff.bad;

@@ -12566,6 +12566,10 @@ pub struct Qwen4GpuForward {
     /// prefill takes the ordinary-prefill intent whatever `serve.batch_exact` says, so every
     /// lane's rows are the singleton chunk program's.
     pub(crate) lane_exact: bool,
+    /// Whether this load's lanes always take the ordinary-prefill intent, whatever
+    /// `serve.batch_exact` says ([`crate::state::lanes_prompt_exact`], the format's
+    /// `lane_stream`): the 35B on gfx1201.
+    pub(crate) lane_prompt_exact: bool,
     /// The route the most recent EP lane prefill tile took (`lane_scope` forwards under EP
     /// only): diagnostic for the `HIPFIRE_CB_PHASES` per-tile line, never read by a decision.
     pub(crate) lane_tile_note: Option<ep_reserve_forward::LaneTileNote>,
@@ -15193,6 +15197,7 @@ impl Qwen4GpuForward {
             hessian: None,
             lane_scope: false,
             lane_exact: false,
+            lane_prompt_exact: bundle.state_format().lane_stream,
             lane_tile_note: None,
             wave_route: None,
             prefill_scope: false,
@@ -18669,9 +18674,11 @@ impl Qwen4GpuForward {
         // append scopes: the canonical recipe for every row, never the append route's
         // symmetric-MoE suppression or the invariant profile's trunk IU4 exclusion. A lane
         // prefill wave (`wave_route` set) keeps the product routes under its routing-row cap, and
-        // a distribution-equivalent lane tile (`serve.batch_exact` off) the product routes.
+        // a distribution-equivalent lane tile (`serve.batch_exact` off, on a load whose lanes do
+        // not always take the exact recipe) the product routes.
         let lane_distribution = self.lane_scope
             && !self.lane_exact
+            && !self.lane_prompt_exact
             && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off;
         let ordinary_scope = ordinary_prefill_applies(
             self.prefill_scope,

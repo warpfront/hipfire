@@ -4463,6 +4463,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         };
         let bytes = |rows: usize| {
             ep_lane_store_device_bytes(
@@ -4568,6 +4569,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         };
         // The production census inputs (`device_bytes`): the prompt-fill append
         // scratch is charged when the store allocates it.
@@ -4664,6 +4666,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         };
         let copy = |wide_lanes: usize| crate::lane::LaneCopyConfig {
             ngram: hipfire_runtime::ngram_mod::NgramModConfig {
@@ -4807,6 +4810,7 @@ mod tests {
                 qsa_f16_arena: false,
                 qsa_pooled_bf16: false,
                 gdn_stream: crate::GdnStreamKind::None,
+                lane_stream: false,
             };
             let with = Qwen4State::device_bytes_with_mirror(
                 &config,

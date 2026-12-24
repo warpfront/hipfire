@@ -3910,6 +3910,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         }
     }
 
@@ -4982,6 +4983,7 @@ mod tests {
             qsa_f16_arena: false,
             qsa_pooled_bf16: false,
             gdn_stream: crate::GdnStreamKind::None,
+            lane_stream: false,
         };
         let (max_seq, tile) = (16_640usize, purpose_tile_rows(AdmissionPurpose::Product));
 

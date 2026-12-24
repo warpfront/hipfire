@@ -2614,7 +2614,10 @@ impl Qwen4LaneStore {
             crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile),
             one_pass,
         );
-        let proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch, spill_cap)?;
+        let mut proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch, spill_cap)?;
+        if bundle.state_format().lane_stream {
+            proto.root.pin_greedy_exact();
+        }
         if let (Some(_), Some((rows, fewest, most))) = (&spec, proto.root.row_cap()) {
             let steps = if most >= MAX_LANES {
                 "every MTP step".to_string()

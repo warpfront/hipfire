@@ -3479,7 +3479,9 @@ pub fn vmm_loaded_ack(
         qwen4_lane_ack_fields(
             &mut v, receipt, topology, &receipts, slots, row_budget, p, sampled,
         );
-        let mode = hipfire_config::qwen4_lane_row_exact();
+        let mode = m
+            .qwen4()
+            .map_or_else(hipfire_config::qwen4_lane_row_exact, |b| b.lane_row_exact());
         put_exact_ack(&mut v, qwen4_exact_ack(mode, sampled, row_budget));
         return v.to_string();
     }

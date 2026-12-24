@@ -1263,6 +1263,27 @@ with sampled lanes enabled, and `true` / `true` at `greedy` with sampled lanes
 disabled or at `seeded`. In `seeded` mode, sampled requests with a client seed
 run on the singleton route. Unseeded samples have no deterministic reference.
 `continuous_batch_nonexact` is the inverse of `continuous_batch_exact`.
+
+**Qwen4-35B-A3B on one R9700 (gfx1201).** Lanes are on with `serve.vmm_batch =
+true` and `serve.continuous_batch_size >= 2` (both off by default); one request
+alone keeps the single-request route. On this GPU every greedy client in shared
+lanes gets the plain AR decode's tokens whatever `serve.batch_exact` says: the
+lanes always take the exact prompt recipe, which costs nothing measurable here,
+so the load ack reports `continuous_batch_exact_greedy: true` at `off` too.
+With MTP on, the lanes draft MTP windows only while at most 2 requests decode
+together; from 3 they decode plain AR rows (MTP lanes lose to AR lanes there),
+and they switch back each step as requests join and leave, with the same
+tokens either way.
+
+`serve.batch_exact` then decides only how a lone greedy MTP request checks its
+drafts while lanes are staged. With `greedy` (or `seeded`) it checks them on the
+lanes' exact rows, so a greedy request gives one text alone, in shared lanes,
+with AR and with MTP; that costs lone MTP speed on some prompts (measured, 512
+tokens: math -14.6%, code -11.2%, prose -2.8%, json +8.0%). With `off` (the
+default) it keeps the faster grouped check, so its text alone can differ from
+the AR text the same request gets in shared lanes. Without lanes nothing
+changes. The load log says which applies (`qwen4 greedy MTP: ...`).
+
 The ack also reports the speculation state
 (`continuous_batch_spec`, `continuous_batch_spec_mode` = `"mtp"` or `"off"`,
 `continuous_batch_spec_k` with MTP lanes, `continuous_batch_spec_requested`)
