@@ -24462,6 +24462,48 @@ impl Gpu {
                 self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size)
             };
         }
+        // gfx906 (wave64, no WMMA): the scalar `gemm_hfq4g256` fallthrough
+        // re-reads the full weight per call at any batch. The MMQ gfx906
+        // kernel wins from batch 4 up on the wide projection shapes
+        // (HIPF-1678 microbench on the MI50 with real Muse Glimmer .mq4r
+        // weight bytes: gate M=19968 K=6656 at B=4: 386 us vs 1310 us
+        // current; down M=6656 K=19968 at B=8: 801 us vs 1695 us), while
+        // the current dp4a kernel keeps winning on the narrower q/o/
+        // attn_gate/k/v shapes and at B=2..3 — the m/k gate names exactly
+        // the gate/up/down class (both dims >= 6656) so those keep the
+        // current route. `k % 256 == 0` below is the MMQ body's
+        // group-stride invariant (the caller's job, not asserted at
+        // runtime). The batch upper bound keeps prefill chunks (batch
+        // above 16) on the current route: the microbench measured only
+        // B = 1..16, and the win is the verify window (trace B = 2..9).
+        // Zero-init Y and run the residual MMQ kernel
+        // (Y += collapses to =); the mmq_screen consult mirrors the
+        // residual dispatcher so rejected weights keep the current path.
+        // Greedy ids stay byte-equal to the pre-change route (hardware
+        // check, HIPF-1678 evidence).
+        if (4..=16).contains(&batch_size)
+            && m >= 6_656
+            && k >= 6_656
+            && k % 256 == 0
+            && self.arch_caps.is_gfx906()
+            && !self.flags.fp16_disabled
+            && !self.graphs.capture_mode
+        {
+            let use_mmq = if self.mmq_screen.enabled {
+                self.mmq_screen_weight(a_raw, m, k)
+            } else {
+                true
+            };
+            if use_mmq {
+                match self.active_stream.as_ref() {
+                    Some(stream) => self
+                        .hip
+                        .memset_async(&y.buf, 0, batch_size * m * 4, stream)?,
+                    None => self.hip.memset(&y.buf, 0, batch_size * m * 4)?,
+                }
+                return self.gemm_hfq4g256_residual_mmq_gfx906(a_raw, x, y, m, k, batch_size);
+            }
+        }
         self.gemm_hfq4g256(a_raw, x, y, m, k, batch_size)
     }
 
@@ -27133,6 +27175,25 @@ impl Gpu {
                 self.gemv_q8_0(a_raw, &x_row, &y_row, m, k)?;
             }
             return Ok(());
+        }
+        // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all 64
+        // predicated batch slots per weight load at any `n`, so a small-batch
+        // call on a wide weight costs up to ~7x the bandwidth-bound time
+        // (HIPF-1678 microbench on the MI50 at the Muse Glimmer lm_head shape
+        // M=202048 K=6656: scalar 89-388 ms against wide_exact 10-116 ms at
+        // n=1..16). Route the wide-weight small-batch calls to
+        // `gemm_q8_0_batched_wide_exact`, which shares each weight load across
+        // up to 8 rows and keeps the four-accumulator FP32 contract. The gate
+        // names the lm_head shape class (wide M, K above the wide-GEMV domain)
+        // so the HIPF-1663 few-row per-row arm keeps every other shape
+        // untouched; this arm must sit before that arm when both are present.
+        if self.arch_caps.is_gfx906()
+            && n <= 16
+            && m >= 32768
+            && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
+            && k % 32 == 0
+        {
+            return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);
         }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all
         // 64 predicated batch slots per weight load at any `batch_size`, so a
