@@ -112,6 +112,99 @@ pub fn render_minimax_prompt(
     }
 }
 
+/// Render Cohere2-MoE's exact trained Jinja prompt for legacy and engine AR.
+/// A missing or broken template is a refusal; ChatML is off-distribution.
+pub fn render_cohere_prompt(
+    tokenizer: &Tokenizer,
+    chat_template: Option<&str>,
+    prompt: &str,
+    system: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+    history: Option<&[Message]>,
+    max_think_tokens: usize,
+) -> Result<(Vec<u32>, bool), String> {
+    let Some(template) = chat_template else {
+        let why = "model .hfq carries no chat_template";
+        eprintln!(
+            "[daemon] cohere2moe cannot build a valid prompt frame ({why}) — refusing ChatML fallback"
+        );
+        return Err(format!(
+            "cohere2moe requires its jinja chat template ({why})"
+        ));
+    };
+    let frame = JinjaChatFrame {
+        tokenizer,
+        template,
+        system,
+        user: prompt,
+        enable_thinking: max_think_tokens != 1,
+        bos_token: None,
+        reasoning_strength: None,
+        reasoning_effort: None,
+    };
+    let rendered = if tools.is_some() || history.is_some() {
+        let synthesized: Vec<Message>;
+        let messages = match history {
+            Some(history) => history,
+            None => {
+                let mut messages = Vec::new();
+                if let Some(system) = system {
+                    messages.push(Message {
+                        role: Role::System,
+                        content: system.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: prompt.to_string(),
+                    reasoning_content: None,
+                    name: None,
+                    rendered_name: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_plan: String::new(),
+                });
+                synthesized = messages;
+                &synthesized
+            }
+        };
+        frame.render_messages(messages, tools, None)
+    } else {
+        frame.render()
+    };
+    match rendered {
+        Ok(rendered) => {
+            let primed_think = rendered.trim_end().ends_with("<think>");
+            if hipfire_config::developer_var("HIPFIRE_C2M_DUMP_PROMPT")
+                .ok()
+                .as_deref()
+                == Some("1")
+            {
+                let ids = tokenizer.encode(&rendered);
+                eprintln!(
+                    "[c2m prompt dump] rendered chars={} tokens={}\n>>> HEAD(400):\n{}\n>>> TAIL(800):\n{}\n<<< end",
+                    rendered.len(), ids.len(),
+                    &rendered[..rendered.len().min(400)],
+                    &rendered[rendered.len().saturating_sub(800)..],
+                );
+            }
+            Ok((tokenizer.encode(&rendered), primed_think))
+        }
+        Err(error) => {
+            eprintln!(
+                "[daemon] cohere2moe jinja render failed ({error}) — refusing ChatML fallback"
+            );
+            Err(format!("cohere2moe jinja render failed: {error}"))
+        }
+    }
+}
+
 /// Render a batched MiniMax request as the singleton route does.
 pub fn render_minimax_request(
     m: &LoadedModel,
@@ -1136,6 +1229,28 @@ mod tests {
             render_dots_messages(&tok, &msgs),
             tok.encode("Hello\nworld\nsecond")
         );
+    }
+
+    #[test]
+    fn cohere_prompt_requires_jinja_and_renders_the_authoritative_history() {
+        let tokenizer = test_tokenizer();
+        let error =
+            render_cohere_prompt(&tokenizer, None, "Hello", None, None, None, 0).unwrap_err();
+        assert!(error.contains("requires its jinja chat template"));
+
+        let history = vec![msg("user", "Hello"), msg("assistant", "world")];
+        let (tokens, primed_think) = render_cohere_prompt(
+            &tokenizer,
+            Some("{% for m in messages %}{{ m.content }}{% endfor %}"),
+            "ignored",
+            Some("ignored"),
+            None,
+            Some(&history),
+            0,
+        )
+        .unwrap();
+        assert_eq!(tokens, tokenizer.encode("Helloworld"));
+        assert!(!primed_think);
     }
 
     #[test]

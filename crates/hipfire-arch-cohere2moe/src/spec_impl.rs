@@ -2,70 +2,50 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Cohere2-MoE implementation of the arch-generic speculative-decode seam
-//! (`hipfire_runtime::spec`).
+//! Cohere2-MoE implementation of `SpecTarget` plus the bundle the engine loop
+//! borrows. The runtime owns n-gram drafting and window scheduling; Cohere owns
+//! the forward, KV state and accepted-prefix cursor.
 //!
-//! `impl SpecTarget for Cohere2MoeBundle` lets the model-free `NgramSpeculator`
-//! drive a Cohere2-MoE target (North-Mini-Code, arch_id=12) with no arch
-//! knowledge. Pure GQA attention (no recurrent state), so `commit_prefix` is a
-//! no-op: the accepted-prefix KV the verify wrote is already correct, and the
-//! rejected tail is overwritten by the next verify. `kv_cache_mut` stays at its
-//! `None` default — Cohere2MoeState holds its own KV, not the shared
-//! `llama::KvCache`.
-//!
-//! VERIFY IS SEQUENTIAL: `verify_block` runs one `decode_step` per candidate
-//! block token. This is the correct byte-identical baseline AND it sidesteps
-//! the sliding-window batched-mask problem entirely — each sequential
-//! `decode_step` naturally applies the right windowed or full-causal attention
-//! mask for the current token's position. The "parallel block" structure of
-//! Cohere2-MoE (single RMSNorm feeding BOTH attention AND FFN branches) does
-//! not help here because `forward_batch` uses a different scratch layout, and
-//! building a windowed-mask batched verify for the verification use-case (B
-//! tokens from position P, each attending `[0..P+i]`) would require a new
-//! attention kernel that replicates the sliding-window mask across the batch
-//! axis. That batched verify path is an explicit FOLLOW-UP; the sequential
-//! path is the correct, zero-risk baseline and is deployed here.
-//!
-//! NOTE (follow-up): a block-parallel `forward_batch`-based verify could
-//! reuse the existing `attention_flash_q8_0_windowed` path with a
-//! `positions`-array carrying `[P, P+1, ..., P+B-1]` and `q8_windowed=true`.
-//! The blocker is that `AttnQ8_0KvBatchedMaskedWindowed` (the
-//! `q8_windowed` + batch path) writes KV at all B positions but attends
-//! each query only to the PRIOR history and NOT the causal-within-block
-//! positions — the same gap that blocked qwen2's first batched-verify
-//! attempt. The fix for qwen2 was `attention_decode_batched_history`; the
-//! equivalent for cohere2moe requires a windowed variant. Implement as a
-//! separate PR with a byte-parity test against this sequential baseline.
+//! Shared n-gram windows use `LaneStateFamily::verify_lanes` in `engine.rs`,
+//! which binds one batched typed forward for all window rows. Standalone
+//! verification remains the legacy sequential decode, preserving its exact
+//! sliding-window mask and serving as the parity reference.
 
 use crate::cohere2moe::{Cohere2MoeState, Cohere2MoeWeights};
 use crate::config::Cohere2MoeConfig;
 use crate::forward;
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{dense_terminal_repair, SpecAdvance, SpecScratch, SpecTarget};
 use rdna_compute::Gpu;
 
-/// Arch-crate bundle for Cohere2-MoE spec-decode. Mirrors `Qwen2Bundle` in
-/// `hipfire-arch-qwen2`: the arch crate owns both the constituent types
-/// (`Cohere2MoeConfig`, `Cohere2MoeWeights`, `Cohere2MoeState`) and the
-/// `SpecTarget` impl, keeping the impl in the defining crate.
-///
-/// The loader's `hipfire-loader::Cohere2MoeBundle` (which stores `eos_tok`
-/// alongside these fields and lives in the loader crate) cannot be the
-/// `SpecTarget` impl host because the loader crate depends on this arch
-/// crate — the orphan rule requires the impl to be in the crate that owns
-/// either the trait or the type. Integration hook: the
-/// `Cohere2MoeCarrier::spec_target_guard` in `carriers.rs` must downcast
-/// the loader bundle into (or build) a `Cohere2MoeBundle` (arch-crate) and
-/// wrap it in `InPlaceGuard { bundle }`.
+/// Arch-crate bundle for Cohere2-MoE. The arch crate owns both the model types
+/// and `SpecTarget` implementation, keeping the implementation beside its
+/// forward pass.
 pub struct Cohere2MoeBundle {
     pub config: Cohere2MoeConfig,
     pub weights: Cohere2MoeWeights,
     pub state: Cohere2MoeState,
+    pub(crate) engine: crate::engine::Cohere2MoeEngineState,
     pub eos_tok: u32,
 }
+impl Cohere2MoeBundle {
+    pub fn new(
+        config: Cohere2MoeConfig,
+        weights: Cohere2MoeWeights,
+        state: Cohere2MoeState,
+        eos_tok: u32,
+    ) -> Self {
+        let engine = crate::engine::Cohere2MoeEngineState::new(&config, &weights);
+        Self {
+            config,
+            weights,
+            state,
+            engine,
+            eos_tok,
+        }
+    }
+}
 
-/// Cohere2-MoE verify scratch: nothing persistent. Pure attention — no
-/// recurrent state to snapshot between windows. The verify reuses the
-/// bundle's own `Cohere2MoeState` scratch (dense GQA + MoE, no DeltaNet).
+/// Verify scratch: pure attention has no recurrent state to snapshot.
 pub struct Cohere2MoeSpecScratch;
 
 impl SpecScratch for Cohere2MoeSpecScratch {
@@ -82,12 +62,11 @@ impl SpecTarget for Cohere2MoeBundle {
     }
 
     fn reset_recurrent(&mut self, gpu: &mut Gpu) -> Result<(), String> {
-        // Pure attention: no recurrent state to zero. Clear the KV cache and
-        // rewind the position cursor so the next prefill writes from slot 0.
-        // Mirrors the daemon's arch_id=12 reset handler.
         self.state
             .reset(gpu)
-            .map_err(|e| format!("cohere2moe reset_recurrent: {e}"))
+            .map_err(|e| format!("cohere2moe reset_recurrent: {e}"))?;
+        self.engine.reset_live();
+        Ok(())
     }
 
     fn new_spec_scratch(
@@ -107,45 +86,39 @@ impl SpecTarget for Cohere2MoeBundle {
         abort: &dyn Fn() -> bool,
         _hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<SpecAdvance, String> {
-        // Pure attention: "reset" clears KV and rewinds the position cursor;
-        // the per-token decode_step then overwrites KV at the absolute positions.
         if reset {
             self.state
                 .reset(gpu)
                 .map_err(|e| format!("cohere2moe spec_advance reset: {e}"))?;
+            self.engine.reset_live();
         }
         self.state.n_tokens = start_pos;
-        // Bulk prefill (reset path): mirror the AR `generate_cohere2moe` BATCHED
-        // `forward_batch` chunked prefill so the spec path's KV is numerically
-        // identical to AR's. Per-token `decode_step` prefill is *correct* but not
-        // bit-identical to batched (different GEMM accumulation) — enough to drift
-        // greedy decode a few tokens in. `forward_batch` advances `state.n_tokens`
-        // internally (= start+b) and returns the last position's host logits.
-        if reset && tokens.len() > 1 && forward::forward_batch_supported(&self.weights) {
-            let mut last_logits: Vec<f32> = Vec::new();
-            let mut i = 0;
-            while i < tokens.len() {
+
+        if tokens.len() > 1 && forward::forward_batch_supported(&self.weights) {
+            let mut last_logits = Vec::new();
+            for chunk in tokens.chunks(crate::engine::COHERE_BATCH_PREFILL_CHUNK) {
                 if abort() {
-                    self.state
-                        .reset(gpu)
-                        .map_err(|e| format!("cohere2moe spec_advance abort reset: {e}"))?;
+                    if reset {
+                        self.state
+                            .reset(gpu)
+                            .map_err(|e| format!("cohere2moe spec_advance abort reset: {e}"))?;
+                        self.engine.reset_live();
+                    } else {
+                        self.state.n_tokens = start_pos;
+                    }
                     return Ok(SpecAdvance::Aborted);
                 }
-                let end = (i + 256).min(tokens.len());
-                let start = self.state.n_tokens;
+                let position = self.state.n_tokens;
                 last_logits = forward::forward_batch(
                     &self.config,
                     &self.weights,
                     &mut self.state,
                     gpu,
-                    &tokens[i..end],
-                    start,
+                    chunk,
+                    position,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-                i = end;
             }
-            // Host argmax over the final position's logits (greedy first seed) —
-            // matches AR's `sample_token(temp=0)` on the same `forward_batch` output.
             let last_argmax = last_logits
                 .iter()
                 .enumerate()
@@ -157,22 +130,30 @@ impl SpecTarget for Cohere2MoeBundle {
                 last_logits: Some(last_logits),
             });
         }
-        for &tok in tokens {
+
+        for &token in tokens {
             if abort() {
-                self.state
-                    .reset(gpu)
-                    .map_err(|e| format!("cohere2moe spec_advance abort reset: {e}"))?;
+                if reset {
+                    self.state
+                        .reset(gpu)
+                        .map_err(|e| format!("cohere2moe spec_advance abort reset: {e}"))?;
+                    self.engine.reset_live();
+                } else {
+                    self.state.n_tokens = start_pos;
+                }
                 return Ok(SpecAdvance::Aborted);
             }
-            let pos = self.state.n_tokens as u32;
-            forward::decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)
-                .map_err(|e| format!("{e:?}"))?;
-            // `decode_step` (via `decode_step_body`) already sets
-            // `state.n_tokens = position + 1`; do NOT advance again or the cursor
-            // double-steps (KV scattered across 0,2,4,… → corrupt context).
+            let position = self.state.n_tokens as u32;
+            forward::decode_step(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                token,
+                position,
+            )
+            .map_err(|e| format!("{e:?}"))?;
         }
-        // decode_step leaves the logits in state.logits. Take the argmax.
-        // GPU-only argmax — no host row materialised here.
         let last_argmax = gpu
             .argmax_f32(&self.state.logits, self.config.vocab_size)
             .map_err(|e| format!("{e:?}"))?;
@@ -190,45 +171,55 @@ impl SpecTarget for Cohere2MoeBundle {
         _scratch: &mut dyn SpecScratch,
         _hidden_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<u32>, String> {
-        // Sequential verify: `decode_step(block[i])` at absolute position
-        // `position + i` predicts the token AFTER block[i] — exactly
-        // `argmax[i]`. The sliding-window flash path
-        // (`attention_flash_q8_0_windowed`) is called naturally per-step with
-        // the correct absolute position, so each token attends only the last
-        // `sliding_window` keys (for Sliding layers) or the full causal context
-        // (for Full/NoPE layers) — no batched-mask bookkeeping required.
-        //
-        // Position the cursor at `position` so writes land at the right
-        // absolute KV slots (overwriting any rejected-tail KV from a prior
-        // window).
         self.state.n_tokens = position;
-        let mut out = Vec::with_capacity(block.len());
-        for &tok in block {
+        let mut picks = Vec::with_capacity(block.len());
+        for &token in block {
             let pos = self.state.n_tokens as u32;
-            forward::decode_step(&self.config, &self.weights, &mut self.state, gpu, tok, pos)
-                .map_err(|e| format!("{e:?}"))?;
-            // `decode_step` already advances `state.n_tokens` to `position + 1`
-            // — no manual step (see spec_advance).
-            out.push(
+            forward::decode_step(
+                &self.config,
+                &self.weights,
+                &mut self.state,
+                gpu,
+                token,
+                pos,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            picks.push(
                 gpu.argmax_f32(&self.state.logits, self.config.vocab_size)
                     .map_err(|e| format!("{e:?}"))?,
             );
         }
-        Ok(out)
+        Ok(picks)
     }
 
     fn commit_prefix(
         &mut self,
         _gpu: &mut Gpu,
-        _block: &[u32],
-        _accept_len: usize,
-        _position: usize,
+        block: &[u32],
+        accept_len: usize,
+        position: usize,
         _scratch: &mut dyn SpecScratch,
     ) -> Result<(), String> {
-        // Pure attention: verify's accepted-prefix KV is already correct, and
-        // the rejected tail is overwritten by the next verify. Nothing to
-        // rewind (no recurrent / compressed state). Mirrors qwen2.
+        self.state.n_tokens = committed_prefix_position(block.len(), accept_len, position)?;
         Ok(())
+    }
+
+    fn repair_committed_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _scratch: &mut dyn SpecScratch,
+        position: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let end = dense_terminal_repair(
+            position,
+            replay.len(),
+            self.state.n_tokens.saturating_sub(1),
+        );
+        if let Some(end) = end {
+            self.state.n_tokens = end;
+        }
+        Ok(end.is_some())
     }
 
     fn eos_token(&self) -> u32 {
@@ -238,6 +229,32 @@ impl SpecTarget for Cohere2MoeBundle {
     fn ctx_capacity(&self) -> usize {
         self.state.max_seq
     }
+}
 
-    // kv_cache_mut: default None — Cohere2MoeState is not a `llama::KvCache`.
+fn committed_prefix_position(
+    block_len: usize,
+    accept_len: usize,
+    position: usize,
+) -> Result<usize, String> {
+    if accept_len >= block_len {
+        return Err(format!(
+            "cohere2moe commit_prefix: accepted {accept_len} draft rows from block of {block_len}"
+        ));
+    }
+    position
+        .checked_add(accept_len)
+        .and_then(|end| end.checked_add(1))
+        .ok_or_else(|| "cohere2moe commit_prefix position overflow".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::committed_prefix_position;
+
+    #[test]
+    fn partial_verify_rewinds_to_accepted_prefix() {
+        assert_eq!(committed_prefix_position(8, 2, 20).unwrap(), 23);
+        assert_eq!(committed_prefix_position(8, 7, 20).unwrap(), 28);
+        assert!(committed_prefix_position(8, 8, 20).is_err());
+    }
 }

@@ -540,11 +540,15 @@ pub trait MeshLanes {
     /// token. Keep only the rows before the stop token, which becomes the
     /// lane's unrun last pick: the singleton's
     /// `Speculator::repair_terminal_prefix`. Call it right after the window's
-    /// step. After a trim, only [`Self::unpark`] or [`Self::free_lane`] may
-    /// follow: the lane is no longer at its window's end. By default the lane
-    /// keeps the whole window. On `Err` free the lane.
+    /// step. A trimmed lane must replace its seed before another window.
+    /// Otherwise only unpark or free may follow. On `Err` free the lane.
     fn trim_window(&mut self, _gpus: &mut Gpus, _tag: u64, _kept: usize) -> Result<()> {
         Ok(())
+    }
+
+    /// Resume after a template intervention. The last pick has not run yet.
+    fn replace_window_seed(&mut self, _tag: u64, _token: u32) -> Result<()> {
+        Err("these lanes cannot replace a window seed".into())
     }
 }
 

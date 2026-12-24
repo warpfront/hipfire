@@ -3887,6 +3887,7 @@ pub fn generate_dflash(
     } else if let Some(
         route @ (crate::ar::GenerationRoute::Qwen2Spec
         | crate::ar::GenerationRoute::MiniMaxSpec
+        | crate::ar::GenerationRoute::CohereSpec
         | crate::ar::GenerationRoute::LfmSpec),
     ) = crate::ar::active_generation_route()
     {
@@ -3917,6 +3918,7 @@ pub fn generate_dflash(
                 | crate::ar::GenerationRoute::LlamaSpec
                 | crate::ar::GenerationRoute::Qwen2Spec
                 | crate::ar::GenerationRoute::MiniMaxSpec
+                | crate::ar::GenerationRoute::CohereSpec
                 | crate::ar::GenerationRoute::QwenDflash
                 | crate::ar::GenerationRoute::LfmSpec
         );
@@ -3939,15 +3941,30 @@ pub fn generate_dflash(
                 }
             }
         }
-        let protocol = crate::engine::chatml::ChatMl {
-            started_in_think,
-            tools: tools.is_some(),
-            stop,
-            min_tokens,
-            max_think_tokens,
-            eos: &eos,
-            skip_eos_commit: route == crate::ar::GenerationRoute::LfmSpec,
-        };
+        let cohere;
+        let chatml;
+        let protocol: &dyn crate::engine::chatml::WireProtocol =
+            if route == crate::ar::GenerationRoute::CohereSpec {
+                cohere = crate::engine::cohere::CohereWire {
+                    eos: m.cohere2moe().expect("Cohere spec target").eos_tok,
+                    started_in_think,
+                    max_tokens,
+                    max_think_tokens,
+                    tools,
+                };
+                &cohere
+            } else {
+                chatml = crate::engine::chatml::ChatMl {
+                    started_in_think,
+                    tools: tools.is_some(),
+                    stop,
+                    min_tokens,
+                    max_think_tokens,
+                    eos: &eos,
+                    skip_eos_commit: route == crate::ar::GenerationRoute::LfmSpec,
+                };
+                &chatml
+            };
         let request = crate::engine::run::Request {
             sampler,
             max_tokens,
@@ -3962,16 +3979,8 @@ pub fn generate_dflash(
             // `SpecRequestConfig::penalty_generated_only` itself.
             generated_only_penalties: false,
         };
-        match crate::engine::run::run(
-            m,
-            gpu,
-            stdout,
-            id,
-            route,
-            &prompt_tokens,
-            &protocol,
-            request,
-        ) {
+        match crate::engine::run::run(m, gpu, stdout, id, route, &prompt_tokens, protocol, request)
+        {
             crate::engine::run::Outcome::Served => return true,
             crate::engine::run::Outcome::Declined(reason) => {
                 crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);

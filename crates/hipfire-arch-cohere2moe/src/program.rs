@@ -21,7 +21,7 @@
 use crate::cohere2moe::{Cohere2MoeLayerWeights, Cohere2MoeWeights, Ffn, MoeFfn};
 use crate::config::{AttnKind, Cohere2MoeConfig};
 use hipfire_dispatch::context::DispatchCtx;
-use hipfire_dispatch::families::attention::AttnParams;
+use hipfire_dispatch::families::attention::{AttnParams, AttnSlots};
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::kv_tier::{KvTierInputs, KvTierPlan};
 use hipfire_dispatch::families::moe::{
@@ -76,15 +76,16 @@ pub(crate) struct MoeRow<'a> {
 pub(crate) enum Route<'a> {
     /// One row at `position` (the device scalar in `Bufs::pos_buf`).
     Decode { position: usize, moe: MoeRow<'a> },
-    /// `rows` consecutive positions `positions` (I32) ending at `max_ctx`.
+    /// `rows` positions from `positions` (I32) ending at `max_ctx`.
     Prefill {
         rows: usize,
         positions: &'a GpuTensor,
         max_ctx: usize,
         ladder: ProjectLadder,
-        /// The projections' ladder scratch, `[rows, max K]` (F16 for
-        /// `GemmQ8Fp16`); also the Q8 router's FP16 WMMA scratch.
+        /// Projection ladder scratch, also used by the Q8 router.
         scratch: &'a GpuTensor,
+        /// Independent lane KV slots; ordinary prefill uses one sequence.
+        slots: Option<AttnSlots<'a>>,
         moe: MoeRows<'a>,
     },
 }
@@ -237,14 +238,15 @@ impl<'a> LayerRefs<'a> {
         } else {
             0
         };
-        let (pos, positions, batch_size, max_ctx_len) = match b.route {
-            Route::Decode { position, .. } => (position, None, 1, 0),
+        let (pos, positions, batch_size, max_ctx_len, slots) = match b.route {
+            Route::Decode { position, .. } => (position, None, 1, 0, None),
             Route::Prefill {
                 rows,
                 positions,
                 max_ctx,
+                slots,
                 ..
-            } => (0, Some(positions), rows, max_ctx),
+            } => (0, Some(positions), rows, max_ctx, slots),
         };
         let plan = KvTierPlan::derive(KvTierInputs {
             pos,
@@ -307,7 +309,7 @@ impl<'a> LayerRefs<'a> {
                     output_gate: None,
                     output_awq_scale: None,
                     output: b.attn_out,
-                    slots: None,
+                    slots,
                 },
             },
             b.project_residual(wo, b.attn_out),
@@ -395,11 +397,7 @@ impl<'a> LayerRefs<'a> {
             )
             .map_err(|e| format!("seal decode: {e:?}"))?,
             Route::Prefill {
-                rows,
-                ladder,
-                scratch,
-                moe,
-                ..
+                rows, scratch, moe, ..
             } => seal_prefill(
                 bound,
                 ctx,
@@ -518,6 +516,56 @@ pub(crate) fn head_steps<'a>(
             out: logits,
         },
     ]
+}
+
+/// Final norm and LM head for every lane row.
+pub(crate) fn head_rows_steps<'a>(
+    cfg: &Cohere2MoeConfig,
+    weights: &'a Cohere2MoeWeights,
+    x: &'a GpuTensor,
+    normed: &'a GpuTensor,
+    logits: &'a GpuTensor,
+    scratch: &'a GpuTensor,
+    rows: usize,
+) -> [Step<'a>; 2] {
+    let ladder = if weights.lm_head.gpu_dtype == DType::Q8_0 {
+        ProjectLadder::GemmQ8Fp16
+    } else {
+        ProjectLadder::Gemm
+    };
+    [
+        final_norm_rows_step(cfg, weights, x, normed, rows),
+        Step::Project(ProjectOp {
+            weight: lm_head_ref(weights),
+            input: normed,
+            output: logits,
+            rows,
+            rotation: Some(scratch),
+            ladder,
+            residual: None,
+            grouped: None,
+        }),
+    ]
+}
+
+pub(crate) fn final_norm_rows_step<'a>(
+    cfg: &Cohere2MoeConfig,
+    weights: &'a Cohere2MoeWeights,
+    x: &'a GpuTensor,
+    normed: &'a GpuTensor,
+    rows: usize,
+) -> Step<'a> {
+    Step::RmsnormAutomatic {
+        x,
+        norm_weight: &weights.final_norm,
+        x_plain: normed,
+        out: normed,
+        awq_scale: None,
+        k: cfg.hidden_size,
+        eps: cfg.rms_norm_eps,
+        rotation: RotationPlan::None,
+        rows,
+    }
 }
 
 /// The LM head's GEMV form.

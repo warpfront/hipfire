@@ -34,8 +34,48 @@ use hipfire_runtime::weight_manifest::{
     ExpertGroupSpec, ExpertParallelism, ExpertProjectionResources, ExpertResourceRequirements,
     ExpertSourceLayout, ShardPolicy, WeightEntry,
 };
+use rdna_compute::kv_slots::KvSlotDesc;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+/// Build legacy Q8 descriptors for a lane-major KV arena. Slot `l` starts at
+/// `l * lane_capacity` positions in each layer's K and V arena.
+pub fn q8_lane_slot_descs(
+    lanes: usize,
+    lane_capacity: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> Result<Vec<KvSlotDesc>, String> {
+    if lanes == 0 || lane_capacity == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim % 32 != 0 {
+        return Err("cohere2moe lane KV: invalid Q8 geometry".into());
+    }
+    if lane_capacity > i32::MAX as usize {
+        return Err("cohere2moe lane KV: capacity exceeds Q8 descriptor range".into());
+    }
+    let per_pos_bytes = n_kv_heads
+        .checked_mul(head_dim / 32)
+        .and_then(|blocks| blocks.checked_mul(34))
+        .ok_or("cohere2moe lane KV: Q8 stride overflows")?;
+    let lane_bytes = lane_capacity
+        .checked_mul(per_pos_bytes)
+        .ok_or("cohere2moe lane KV: lane byte size overflows")?;
+    lanes
+        .checked_mul(lane_bytes)
+        .ok_or("cohere2moe lane KV: arena byte size overflows")?;
+
+    (0..lanes)
+        .map(|lane| {
+            let base = lane
+                .checked_mul(lane_bytes)
+                .ok_or("cohere2moe lane KV: slot base overflows")?;
+            let base = u64::try_from(base)
+                .map_err(|_| "cohere2moe lane KV: slot base exceeds descriptor range")?;
+            Ok(rdna_compute::page_pool::PagePool::make_legacy_desc(
+                base,
+                lane_capacity,
+            ))
+        })
+        .collect()
+}
 // ───────────────────────── HFQ load helpers ─────────────────────────
 
 fn read_tensor(hfq: &HfqFile, name: &str) -> Result<(u8, Vec<u8>), String> {
@@ -249,6 +289,26 @@ fn wt_from_raw(
 mod tests {
     use super::*;
 
+    #[test]
+    fn q8_lane_descriptors_use_lane_major_byte_offsets() {
+        let descs = q8_lane_slot_descs(3, 256, 4, 128).unwrap();
+        let lane_bytes = 256 * 4 * (128 / 32) * 34;
+        assert_eq!(descs.len(), 3);
+        for (lane, desc) in descs.iter().enumerate() {
+            assert_eq!(desc.block_table, 0);
+            assert_eq!(desc.legacy_k_base, (lane * lane_bytes) as u64);
+            assert_eq!(desc.legacy_v_base, (lane * lane_bytes) as u64);
+            assert_eq!(desc.seq_len, 256);
+            assert_eq!(desc.page_tokens, 0);
+        }
+    }
+
+    #[test]
+    fn q8_lane_descriptors_reject_invalid_geometry_and_overflow() {
+        assert!(q8_lane_slot_descs(0, 256, 4, 128).is_err());
+        assert!(q8_lane_slot_descs(2, 256, 4, 127).is_err());
+        assert!(q8_lane_slot_descs(usize::MAX, 256, 4, 128).is_err());
+    }
     #[test]
     fn quantized_rows_use_encoded_stride_not_logical_columns() {
         for &(qt, dtype, row_stride) in

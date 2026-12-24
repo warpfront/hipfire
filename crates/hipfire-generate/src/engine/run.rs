@@ -224,9 +224,9 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
     } else if m
         .speculator
         .as_deref()
-        .is_some_and(|d| !matches!(m.arch_id, 10 | 11) || d.name() != "ngram")
+        .is_some_and(|d| !matches!(m.arch_id, 10..=12) || d.name() != "ngram")
     {
-        // AR rollback only resets the target. MiniMax and LFM2's CPU n-gram
+        // AR rollback only resets the target. These CPU n-gram
         // drafters have no target state and take no part in a sampled AR request.
         return Err("a speculator is attached".into());
     }
@@ -660,6 +660,7 @@ impl Job<'_> {
                         | GenerationRoute::LlamaSpec
                         | GenerationRoute::Qwen2Spec
                         | GenerationRoute::MiniMaxSpec
+                        | GenerationRoute::CohereSpec
                         | GenerationRoute::LfmSpec
                 ) {
                     // The DFlash handler already fitted the final prompt.
