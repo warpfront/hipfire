@@ -37,6 +37,9 @@ pub enum LaneBackingPolicy {
     /// A shared epoch is a tile of `max_lane + 1` rows in which row `r` is
     /// lane `r` ([`LaneRows::row_slot`] `None`).
     ArenaCopy,
+    /// Same storage and park as `ArenaCopy`, but `row_slot` maps compact
+    /// rows to physical lanes. A sparse pair needs no padding.
+    CompactArenaCopy,
     /// Independent per-lane owners of the request state: a park swaps them
     /// with the resident owners, and slot-owned state stays. A shared epoch
     /// holds only the live rows, each addressed by its lane.
@@ -860,7 +863,7 @@ fn plan_step(
         (0..lanes.len()).partition(|&i| !class_row_exact(exact, picks[i].class()));
     let tile_ok = match policy {
         LaneBackingPolicy::ArenaCopy => shared.len() > 2 || shared.iter().all(|&i| lanes[i] < 2),
-        LaneBackingPolicy::DescriptorSwap => true,
+        LaneBackingPolicy::CompactArenaCopy | LaneBackingPolicy::DescriptorSwap => true,
     };
     if shared_ok && shared.len() >= 2 && tile_ok {
         (shared, rest)
@@ -1472,6 +1475,12 @@ mod tests {
         );
         assert_eq!(plan(ArenaCopy, &[2]), (vec![], vec![0]), "lone row");
         assert_eq!(plan(DescriptorSwap, &[0, 2]), (vec![0, 1], vec![]));
+        let compact = LaneBackingPolicy::CompactArenaCopy;
+        assert_eq!(plan(compact, &[3, 0]), (vec![0, 1], vec![]));
+        assert_eq!(
+            plan_step(compact, true, Greedy, &[3, 0], &picks[..2]),
+            (vec![], vec![0, 1])
+        );
         assert_eq!(
             plan_step(ArenaCopy, false, Off, &[0, 1, 2], &picks[..3]),
             (vec![], vec![0, 1, 2]),

@@ -542,14 +542,23 @@ impl Driver {
                 return Err(message.to_owned());
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
-            self.arrivals(sched, m, stdout, inbox)?;
-            // A client can refill the freed slot as soon as it reads `done`.
-            // Give it one inbox wait before the next long DFlash2 window.
-            if window_lane_committed
+            let admitted = self.arrivals(sched, m, stdout, inbox)?;
+            // A second prompt can still be in transit when the first drain
+            // ends. Once resident prefill starts, they cannot run together.
+            let wait_for_peer = admitted
+                && sched.active_count() == 1
+                && lanes_of(m).is_some_and(|lanes| {
+                    lanes.prefers_lane_prefill()
+                        && lanes.ar_lanes()
+                        && lanes.joint_prompt_rows(gpus) > 0
+                });
+            // A client can refill a freed slot before the next DFlash2 window.
+            let wait_for_refill = window_lane_committed
+                && self.core.waits_for_refill()
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2");
+            if (wait_for_peer || wait_for_refill)
                 && sched.inbox.is_empty()
                 && sched.active_count() < sched.max_batch
-                && self.core.waits_for_refill()
-                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2")
             {
                 if let Ok(msg) = inbox.recv_timeout(Duration::from_millis(1)) {
                     inbox.push_front(msg);

@@ -1320,7 +1320,7 @@ impl LaneStateFamily for Lfm2MoeBundle {
             scratch,
         });
         Ok(LaneAlloc {
-            policy: LaneBackingPolicy::ArenaCopy,
+            policy: LaneBackingPolicy::CompactArenaCopy,
             shared: true,
         })
     }
