@@ -7,6 +7,6 @@
   `unsupported rda.lanes_wave32_only for non-wave32/fp32` on gfx906, gfx908,
   gfx90c, gfx900, gfx90a, gfx950, CDNA and unknown archs. The one-lane RDA
   route is unchanged on every arch. Raon DFlash2 partial-accept rollback
-  reaches the same refusal on those archs until it selects the one-lane
-  replay route (follow-up). `rda_lanes_oracle` prints `REFUSED` and exits 0
+  selects the one-lane replay route on those archs (HIPF-1643).
+  `rda_lanes_oracle` prints `REFUSED` and exits 0
   on a refused arch instead of panicking.

@@ -643,7 +643,7 @@ impl SpecTarget for RaonBundle {
         }
         self.ensure_head_buffers(gpu, block_size)?;
         self.ensure_capture(gpu, block_size)?;
-        self.dflash_rollback_mode()?;
+        self.dflash_rollback_mode(gpu)?;
         self.ensure_rda_ring(gpu, block_size)?;
         let snapshot = self.state.snapshot_alloc(gpu)?;
         Ok(Box::new(RaonSpecScratch {
@@ -882,7 +882,7 @@ impl SpecTarget for RaonBundle {
             // Partial accept: the verify over-advanced the recurrent state.
             // No capture or logits are needed, the drafter already read this
             // window's features.
-            match self.dflash_rollback_mode() {
+            match self.dflash_rollback_mode(gpu) {
                 Ok(RollbackMode::Recurrence) => {
                     self.rollback_rows(gpu, &ss.snapshot, position, block.len(), committed)
                 }

@@ -377,7 +377,7 @@ impl RaonBundle {
             gpu,
             position + rows,
         )?;
-        let arm = self.dflash_rollback_mode()? == RollbackMode::Recurrence;
+        let arm = self.dflash_rollback_mode(gpu)? == RollbackMode::Recurrence;
         if arm && self.spec.ring().is_none() {
             return Err("raon1_mini verify: the RDA rollback ring is not allocated \
                         (new_spec_scratch not called)"
