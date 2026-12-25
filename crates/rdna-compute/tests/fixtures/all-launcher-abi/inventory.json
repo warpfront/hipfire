@@ -166,7 +166,10 @@
     "kernels/src/rope.hip",
     "kernels/src/rope_batched.hip",
     "kernels/src/nemochonk_moe_down.hip",
+    "kernels/src/nemochonk_moe_down_grouped.hip",
     "kernels/src/nemochonk_moe_up.hip",
+    "kernels/src/nemochonk_moe_up_grouped.hip",
+    "kernels/src/nemochonk_moe_zero_unrouted.hip",
     "kernels/src/nemochonk_router_top10.hip"
   ],
   "pm_emitters": [
@@ -511,6 +514,9 @@
   "non_launching": {
     "crates/rdna-compute/src/gemv.rs::nemochonk_moe_up_check": "pure host validator of Gpu::nemochonk_moe_up: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_up is checked",
     "crates/rdna-compute/src/gemv.rs::nemochonk_moe_down_check": "pure host validator of Gpu::nemochonk_moe_down: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_down is checked",
+    "crates/rdna-compute/src/gemv.rs::nemochonk_moe_up_grouped_check": "pure host validator of Gpu::nemochonk_moe_up_grouped: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_up_grouped is checked",
+    "crates/rdna-compute/src/gemv.rs::nemochonk_moe_down_grouped_check": "pure host validator of Gpu::nemochonk_moe_down_grouped: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_down_grouped is checked",
+    "crates/rdna-compute/src/gemv.rs::nemochonk_moe_zero_unrouted_check": "pure host validator of Gpu::nemochonk_moe_zero_unrouted: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_zero_unrouted is checked",
     "crates/rdna-compute/src/moe.rs::nemochonk_router_top10_check": "pure host validator of Gpu::nemochonk_router_top10: names the kernel in its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_router_top10 is checked",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_ensure": "GDN lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_f32 method contains the required independently checked live blob site.",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_capture_ensure": "GDN capture lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_capture_f32 method retains its independently checked live blob site; no symbol is exempted from live launch coverage.",

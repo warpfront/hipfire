@@ -382,9 +382,9 @@ mod tests {
         assert_eq!(at.index_key_bytes, 0);
         assert_eq!(at.gdp_state_bytes, 25_165_824);
         assert_eq!(at.ring_bytes, 6_488_064);
-        assert_eq!(at.scratch_bytes, 31_487_488);
+        assert_eq!(at.scratch_bytes, 31_529_508);
         assert_eq!(at.index_scratch_bytes, 0);
-        assert_eq!(at.total_bytes, 96_695_808);
+        assert_eq!(at.total_bytes, 96_737_828);
 
         let small = plan_state_bytes(&cfg, 512, false).expect("small state plan");
         assert_eq!(small.max_ctx, 512);
@@ -428,7 +428,7 @@ mod tests {
             assert_eq!(at.index_key_bytes, index_keys);
             assert_eq!(at.gdp_state_bytes, 25_165_824);
             assert_eq!(at.ring_bytes, 6_488_064);
-            assert_eq!(at.scratch_bytes, 31_487_488);
+            assert_eq!(at.scratch_bytes, 31_529_508);
             assert_eq!(at.index_scratch_bytes, index_scratch);
             assert_eq!(
                 at.total_bytes,
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(capped.max_ctx, 2048);
         assert_eq!(capped.index_key_bytes, 0);
         assert_eq!(capped.index_scratch_bytes, 0);
-        assert_eq!(capped.total_bytes, 96_695_808);
+        assert_eq!(capped.total_bytes, 96_737_828);
 
         let indexed = plan_state_bytes(&cfg, 131_072, true).expect("indexed public sizing");
         assert_eq!(indexed.max_ctx, 131_072);

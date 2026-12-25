@@ -6,7 +6,7 @@
 //! block scratch, and the sparse-attention index. State capacity follows the
 //! model's context limit, including the index when its weights are loaded.
 
-use crate::config::{MixerKind, NemochonkConfig};
+use crate::config::{FfnKind, MixerKind, NemochonkConfig};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Rows the scratch buffers are sized for (the 64-token chunk budget).
@@ -52,6 +52,11 @@ pub(crate) struct Scratch {
     pub(crate) normed: GpuTensor,
     pub(crate) moe_logits: GpuTensor,
     pub(crate) ids: GpuTensor,
+    pub(crate) moe_counts: GpuTensor,
+    pub(crate) moe_offsets: GpuTensor,
+    pub(crate) moe_sorted: GpuTensor,
+    pub(crate) moe_tiles: GpuTensor,
+    pub(crate) moe_inverse: GpuTensor,
     pub(crate) wts: GpuTensor,
     pub(crate) lat: GpuTensor,
     pub(crate) act: GpuTensor,
@@ -204,6 +209,20 @@ pub(crate) fn scratch_plan(cfg: &NemochonkConfig) -> Result<Vec<(&'static str, u
     } else {
         0
     };
+    let (moe_counts, moe_offsets, moe_sorted, moe_tiles, moe_inverse) = if moe {
+        let routes = scratch_mul(rows, 10, "MoE routes")?;
+        let grouped_rows = rdna_compute::scratch::qwen4_grouped_rows_bound(routes, ne)
+            .ok_or_else(|| "nemochonk: MoE grouped row bound overflows".to_string())?;
+        (
+            ne,
+            scratch_add(ne, 1, "MoE offsets")?,
+            grouped_rows,
+            grouped_rows / 16,
+            routes,
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
     let rows_of = |per_row: usize, what: &str| -> Result<usize, String> {
         scratch_mul(rows, per_row.max(1), what)
     };
@@ -228,6 +247,11 @@ pub(crate) fn scratch_plan(cfg: &NemochonkConfig) -> Result<Vec<(&'static str, u
         ("normed", rows_of(gdp_gate, "GDP normed output")?),
         ("moe_logits", rows_of(ne, "router logits")?),
         ("ids", rows_of(10, "router ids")?),
+        ("moe_counts", moe_counts),
+        ("moe_offsets", moe_offsets),
+        ("moe_sorted", moe_sorted),
+        ("moe_tiles", moe_tiles),
+        ("moe_inverse", moe_inverse),
         ("wts", rows_of(10, "router weights")?),
         ("lat", rows_of(ed, "MoE latent")?),
         (
@@ -479,6 +503,11 @@ impl Scratch {
         let normed = take();
         let moe_logits = take();
         let ids = take();
+        let moe_counts = take();
+        let moe_offsets = take();
+        let moe_sorted = take();
+        let moe_tiles = take();
+        let moe_inverse = take();
         let wts = take();
         let lat = take();
         let act = take();
@@ -510,6 +539,11 @@ impl Scratch {
             normed,
             moe_logits,
             ids,
+            moe_counts,
+            moe_offsets,
+            moe_sorted,
+            moe_tiles,
+            moe_inverse,
             wts,
             lat,
             act,
@@ -633,6 +667,10 @@ impl NemochonkState {
 
         let result: Result<(), String> = (|| {
             scratch = Some(Scratch::alloc(gpu, cfg)?);
+            if cfg.blocks.iter().any(|b| b.ffn == Some(FfnKind::Moe)) {
+                gpu.reserve_qwen4_moe_group_scratch(SCRATCH_ROWS, 10, cfg.moe.num_experts)
+                    .map_err(|e| format!("nemochonk: reserve MoE grouping scratch: {e:?}"))?;
+            }
             if indexed {
                 index_scratch = Some(IndexScratch::alloc(gpu, cfg, max_ctx)?);
             }
@@ -825,6 +863,6 @@ mod tests {
         assert_eq!(bytes.max_ctx, 2048);
         assert_eq!(bytes.index_key_bytes, 0);
         assert_eq!(bytes.index_scratch_bytes, 0);
-        assert_eq!(bytes.total_bytes, 96_695_808);
+        assert_eq!(bytes.total_bytes, 96_737_828);
     }
 }

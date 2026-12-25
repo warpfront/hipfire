@@ -124,6 +124,243 @@ mod tests {
         (storage, table)
     }
 
+    #[derive(Clone, Copy)]
+    enum GroupPattern {
+        Spread,
+        SameTen,
+        Seventeen,
+        Outside,
+    }
+
+    struct GroupedRoutes {
+        sorted: Vec<i32>,
+        tiles: Vec<i32>,
+        inverse: Vec<i32>,
+        grouped_rows: usize,
+    }
+
+    fn make_group_ids(tokens: usize, experts: usize, pattern: GroupPattern) -> Vec<u32> {
+        let routes = tokens * 10;
+        let mut ids = vec![0u32; routes];
+        for (route, id) in ids.iter_mut().enumerate() {
+            let token = route / 10;
+            let rank = route % 10;
+            *id = match pattern {
+                GroupPattern::SameTen => (rank % experts) as u32,
+                GroupPattern::Seventeen => {
+                    if route < 17 {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                GroupPattern::Spread | GroupPattern::Outside => {
+                    ((route * 37 + token * 11 + rank * 7) % experts) as u32
+                }
+            };
+        }
+        if matches!(pattern, GroupPattern::Outside) {
+            ids[5] = experts as u32;
+        }
+        ids
+    }
+
+    fn grouped_routes(ids: &[u32], experts: usize) -> GroupedRoutes {
+        let routes = ids.len();
+        let grouped_rows = (routes + routes.min(experts) * 15).div_ceil(16) * 16;
+        let mut counts = vec![0usize; experts];
+        for &id in ids {
+            let expert = id as usize;
+            if expert < experts {
+                counts[expert] += 1;
+            }
+        }
+        let mut offsets = vec![0usize; experts + 1];
+        for (expert, &count) in counts.iter().enumerate() {
+            offsets[expert + 1] = offsets[expert] + count.div_ceil(16) * 16;
+        }
+        let mut sorted = vec![-1i32; grouped_rows];
+        let mut tiles = vec![-1i32; grouped_rows / 16];
+        let mut inverse = vec![-1i32; routes];
+        let mut next = offsets.clone();
+        for (route, &id) in ids.iter().enumerate() {
+            let expert = id as usize;
+            if expert >= experts {
+                continue;
+            }
+            let position = next[expert];
+            next[expert] += 1;
+            sorted[position] = route as i32;
+            inverse[route] = position as i32;
+        }
+        let used = offsets[experts];
+        for (tile, tile_id) in tiles.iter_mut().enumerate() {
+            let start = tile * 16;
+            if start >= used {
+                continue;
+            }
+            if let Some(expert) =
+                (0..experts).find(|&expert| offsets[expert] <= start && start < offsets[expert + 1])
+            {
+                *tile_id = expert as i32;
+            }
+        }
+        GroupedRoutes {
+            sorted,
+            tiles,
+            inverse,
+            grouped_rows,
+        }
+    }
+
+    fn upload_i32(gpu: &mut Gpu, values: &[i32]) -> GpuTensor {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        gpu.upload_raw(&bytes, &[bytes.len()])
+            .expect("upload grouped route array")
+    }
+
+    fn upload_u32(gpu: &mut Gpu, values: &[u32]) -> GpuTensor {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        gpu.upload_raw(&bytes, &[bytes.len()])
+            .expect("upload route id array")
+    }
+
+    fn assert_bit_equal(actual: &[f32], expected: &[f32], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: output length");
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                actual.is_finite() && expected.is_finite(),
+                "{what}: non-finite output at {index}"
+            );
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{what}: bit mismatch at {index}"
+            );
+        }
+    }
+
+    fn check_grouped_up_gpu(
+        gpu: &mut Gpu,
+        tokens: usize,
+        latent: usize,
+        rows: usize,
+        experts: usize,
+        pattern: GroupPattern,
+    ) {
+        let routes = tokens * 10;
+        let mut seed = 0x4755504e4f4d45u64
+            ^ (tokens as u64) << 32
+            ^ (latent as u64) << 16
+            ^ rows as u64
+            ^ experts as u64;
+        let packed: Vec<Vec<u8>> = (0..experts)
+            .map(|_| packed_matrix(rows, latent, &mut seed))
+            .collect();
+        let (_storage, ptrs) = upload_experts(gpu, &packed);
+        let lat = fill(tokens * latent, &mut seed);
+        let ids = make_group_ids(tokens, experts, pattern);
+        let group = grouped_routes(&ids, experts);
+        let lat_gpu = gpu
+            .upload_f32(&lat, &[tokens, latent])
+            .expect("upload grouped up input");
+        let ids_gpu = upload_u32(gpu, &ids);
+        let sorted_gpu = upload_i32(gpu, &group.sorted);
+        let tiles_gpu = upload_i32(gpu, &group.tiles);
+        let inverse_gpu = upload_i32(gpu, &group.inverse);
+        let old_gpu = gpu
+            .upload_f32(&vec![f32::NAN; routes * rows], &[tokens, 10, rows])
+            .expect("allocate single up output");
+        let grouped_gpu = gpu
+            .upload_f32(&vec![f32::NAN; routes * rows], &[tokens, 10, rows])
+            .expect("allocate grouped up output");
+        gpu.nemochonk_moe_up(&lat_gpu, &ptrs, &ids_gpu, &old_gpu, 16.0, tokens)
+            .expect("single up launch");
+        gpu.nemochonk_moe_up_grouped(
+            &lat_gpu,
+            &ptrs,
+            &sorted_gpu,
+            &tiles_gpu,
+            &grouped_gpu,
+            16.0,
+            tokens,
+            group.grouped_rows,
+        )
+        .expect("grouped up launch");
+        gpu.nemochonk_moe_zero_unrouted(&inverse_gpu, &grouped_gpu, routes, rows)
+            .expect("grouped up zero launch");
+        let old = gpu
+            .download_f32(&old_gpu)
+            .expect("download single up output");
+        let grouped = gpu
+            .download_f32(&grouped_gpu)
+            .expect("download grouped up output");
+        assert_bit_equal(&grouped, &old, "grouped up");
+    }
+
+    fn check_grouped_down_gpu(
+        gpu: &mut Gpu,
+        tokens: usize,
+        hidden: usize,
+        rows: usize,
+        experts: usize,
+        pattern: GroupPattern,
+    ) {
+        let routes = tokens * 10;
+        let mut seed = 0x4755504e444f574eu64
+            ^ (tokens as u64) << 32
+            ^ (hidden as u64) << 16
+            ^ rows as u64
+            ^ experts as u64;
+        let packed: Vec<Vec<u8>> = (0..experts)
+            .map(|_| packed_matrix(rows, hidden, &mut seed))
+            .collect();
+        let (_storage, ptrs) = upload_experts(gpu, &packed);
+        let act = fill(routes * hidden, &mut seed);
+        let ids = make_group_ids(tokens, experts, pattern);
+        let group = grouped_routes(&ids, experts);
+        let act_gpu = gpu
+            .upload_f32(&act, &[tokens, 10, hidden])
+            .expect("upload grouped down input");
+        let ids_gpu = upload_u32(gpu, &ids);
+        let sorted_gpu = upload_i32(gpu, &group.sorted);
+        let tiles_gpu = upload_i32(gpu, &group.tiles);
+        let inverse_gpu = upload_i32(gpu, &group.inverse);
+        let old_gpu = gpu
+            .upload_f32(&vec![f32::NAN; routes * rows], &[tokens, 10, rows])
+            .expect("allocate single down output");
+        let grouped_gpu = gpu
+            .upload_f32(&vec![f32::NAN; routes * rows], &[tokens, 10, rows])
+            .expect("allocate grouped down output");
+        gpu.nemochonk_moe_down(&act_gpu, &ptrs, &ids_gpu, &old_gpu, tokens)
+            .expect("single down launch");
+        gpu.nemochonk_moe_down_grouped(
+            &act_gpu,
+            &ptrs,
+            &sorted_gpu,
+            &tiles_gpu,
+            &grouped_gpu,
+            tokens,
+            group.grouped_rows,
+        )
+        .expect("grouped down launch");
+        gpu.nemochonk_moe_zero_unrouted(&inverse_gpu, &grouped_gpu, routes, rows)
+            .expect("grouped down zero launch");
+        let old = gpu
+            .download_f32(&old_gpu)
+            .expect("download single down output");
+        let grouped = gpu
+            .download_f32(&grouped_gpu)
+            .expect("download grouped down output");
+        assert_bit_equal(&grouped, &old, "grouped down");
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn moe_reference(
         w1: &[Vec<Vec<f32>>],
@@ -533,6 +770,28 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn grouped_moe_matches_single_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open GPU 0");
+        for experts in [8usize, 512] {
+            for tokens in [2usize, 16, 64] {
+                for pattern in [GroupPattern::Spread, GroupPattern::Outside] {
+                    check_grouped_up_gpu(&mut gpu, tokens, 96, 32, experts, pattern);
+                    check_grouped_down_gpu(&mut gpu, tokens, 32, 96, experts, pattern);
+                }
+            }
+        }
+        for tokens in [2usize, 16, 64] {
+            check_grouped_up_gpu(&mut gpu, tokens, 768, 33, 8, GroupPattern::Spread);
+            check_grouped_down_gpu(&mut gpu, tokens, 4096, 96, 8, GroupPattern::Spread);
+            check_grouped_up_gpu(&mut gpu, tokens, 96, 32, 512, GroupPattern::SameTen);
+            check_grouped_down_gpu(&mut gpu, tokens, 32, 96, 512, GroupPattern::SameTen);
+            check_grouped_up_gpu(&mut gpu, tokens, 96, 32, 512, GroupPattern::Seventeen);
+            check_grouped_down_gpu(&mut gpu, tokens, 32, 96, 512, GroupPattern::Seventeen);
         }
     }
 }

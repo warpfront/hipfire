@@ -349,6 +349,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         kernels::NEMOCHONK_MOE_DOWN_SRC,
         ["nemochonk_moe_down"]
     );
+    add!(
+        "nemochonk_moe_up_grouped",
+        kernels::NEMOCHONK_MOE_UP_GROUPED_SRC,
+        ["nemochonk_moe_up_grouped"]
+    );
+    add!(
+        "nemochonk_moe_down_grouped",
+        kernels::NEMOCHONK_MOE_DOWN_GROUPED_SRC,
+        ["nemochonk_moe_down_grouped"]
+    );
+    add!(
+        "nemochonk_moe_zero_unrouted",
+        kernels::NEMOCHONK_MOE_ZERO_UNROUTED_SRC,
+        ["nemochonk_moe_zero_unrouted"]
+    );
     add!("add_inplace", kernels::ADD_INPLACE_SRC, ["add_inplace_f32"]);
     add!("mul", kernels::MUL_SRC, ["mul_f32"]);
     add!("silu_mul", kernels::SILU_MUL_SRC, ["silu_mul_f32"]);
@@ -14107,7 +14122,10 @@ mod tests {
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
         // NemoChonk Nano (arch 27): residual streams, GDP, router/combine,
         // the indexed expert projections and the sparse attention index.
-        const NEMOCHONK_ADDED_MODULES: [&str; 15] = [
+        const NEMOCHONK_ADDED_MODULES: [&str; 18] = [
+            "nemochonk_moe_up_grouped",
+            "nemochonk_moe_down_grouped",
+            "nemochonk_moe_zero_unrouted",
             "nemochonk_layer_norm",
             "nemochonk_index_score",
             "nemochonk_index_select",

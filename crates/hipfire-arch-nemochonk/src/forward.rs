@@ -639,6 +639,12 @@ fn dense_ffn(
     Ok(())
 }
 
+/// The expert grouping kernel is built for some targets only; elsewhere every
+/// route runs through the one-route kernels.
+fn moe_grouping_available(gpu: &Gpu) -> bool {
+    rdna_compute::moe::ep_tile_pm_arch(&gpu.arch) || gpu.qwen4_moe_sym_kernel().is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn moe_ffn(
     cfg: &NemochonkConfig,
@@ -673,10 +679,60 @@ fn moe_ffn(
         .map_err(|e| format!("moe router: {e:?}"))?;
     q8_projection(gpu, &m.routed_down, z, &lat_tensor, rows)
         .map_err(|e| format!("moe routed down: {e}"))?;
-    gpu.nemochonk_moe_up(&lat_tensor, &m.experts.w1_ptrs, &ids, &act, clamp, rows)
-        .map_err(|e| format!("moe up: {e:?}"))?;
-    gpu.nemochonk_moe_down(&act, &m.experts.w2_ptrs, &ids, &dn, rows)
-        .map_err(|e| format!("moe down: {e:?}"))?;
+    if rows == 1 || !moe_grouping_available(gpu) {
+        gpu.nemochonk_moe_up(&lat_tensor, &m.experts.w1_ptrs, &ids, &act, clamp, rows)
+            .map_err(|e| format!("moe up: {e:?}"))?;
+        gpu.nemochonk_moe_down(&act, &m.experts.w2_ptrs, &ids, &dn, rows)
+            .map_err(|e| format!("moe down: {e:?}"))?;
+    } else {
+        let routes = rows
+            .checked_mul(10)
+            .ok_or_else(|| "nemochonk: MoE route count overflows".to_string())?;
+        let grouped_rows = rdna_compute::scratch::qwen4_grouped_rows_bound(routes, ne)
+            .ok_or_else(|| "nemochonk: MoE grouped row bound overflows".to_string())?;
+        let counts = state.scratch.moe_counts.sub_offset(0, ne);
+        let offsets = state.scratch.moe_offsets.sub_offset(0, ne + 1);
+        let sorted = state.scratch.moe_sorted.sub_offset(0, grouped_rows);
+        let tiles = state.scratch.moe_tiles.sub_offset(0, grouped_rows / 16);
+        let inverse = state.scratch.moe_inverse.sub_offset(0, routes);
+        gpu.moe_scatter_stable_top10(
+            &ids,
+            &counts,
+            &offsets,
+            &sorted,
+            &tiles,
+            &inverse,
+            routes,
+            ne,
+            grouped_rows,
+        )
+        .map_err(|e| format!("moe grouping: {e:?}"))?;
+        gpu.nemochonk_moe_up_grouped(
+            &lat_tensor,
+            &m.experts.w1_ptrs,
+            &sorted,
+            &tiles,
+            &act,
+            clamp,
+            rows,
+            grouped_rows,
+        )
+        .map_err(|e| format!("moe grouped up: {e:?}"))?;
+        gpu.nemochonk_moe_zero_unrouted(&inverse, &act, routes, eh)
+            .map_err(|e| format!("moe zero unrouted act: {e:?}"))?;
+        gpu.nemochonk_moe_down_grouped(
+            &act,
+            &m.experts.w2_ptrs,
+            &sorted,
+            &tiles,
+            &dn,
+            rows,
+            grouped_rows,
+        )
+        .map_err(|e| format!("moe grouped down: {e:?}"))?;
+        gpu.nemochonk_moe_zero_unrouted(&inverse, &dn, routes, lat)
+            .map_err(|e| format!("moe zero unrouted dn: {e:?}"))?;
+    }
     gpu.nemochonk_comb_norm(
         &dn,
         &wts,

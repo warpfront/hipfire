@@ -8427,6 +8427,18 @@ pub const NEMOCHONK_MOE_UP_SRC: &str = include_str!("../../../kernels/src/nemoch
 pub const NEMOCHONK_MOE_DOWN_SRC: &str =
     include_str!("../../../kernels/src/nemochonk_moe_down.hip");
 
+/// NemoChonk grouped-expert HFP4G32 up projection and squared activation.
+pub const NEMOCHONK_MOE_UP_GROUPED_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_moe_up_grouped.hip");
+
+/// NemoChonk grouped-expert HFP4G32 down projection.
+pub const NEMOCHONK_MOE_DOWN_GROUPED_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_moe_down_grouped.hip");
+
+/// Clear output rows for routes which have no grouped expert.
+pub const NEMOCHONK_MOE_ZERO_UNROUTED_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_moe_zero_unrouted.hip");
+
 /// Decode twin of `rmsnorm_f32` (exact gfx1201 and gfx1151): grid n/256
 /// per row, every workgroup recomputes the row's rms bit-identically and
 /// writes its own 256 outputs. Not in-place.

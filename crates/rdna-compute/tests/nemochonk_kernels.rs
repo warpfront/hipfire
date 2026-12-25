@@ -5,7 +5,10 @@
 use std::ffi::c_void;
 
 use hip_bridge::DeviceBuffer;
-use rdna_compute::gemv::{nemochonk_moe_down_check, nemochonk_moe_up_check};
+use rdna_compute::gemv::{
+    nemochonk_moe_down_check, nemochonk_moe_down_grouped_check, nemochonk_moe_up_check,
+    nemochonk_moe_up_grouped_check, nemochonk_moe_zero_unrouted_check,
+};
 use rdna_compute::index::{
     nemochonk_gather_rows_check, nemochonk_index_score_check, nemochonk_index_select_check,
     nemochonk_layer_norm_check,
@@ -934,6 +937,262 @@ fn nemo_moe_grid_limits_rejected() {
     refused(
         nemochonk_moe_down_check(&down_act, &ptrs, &ids, &dn, many_tokens),
         "route grid extent",
+    );
+
+    let grouped_sorted = base.alias(144, DType::F32);
+    let grouped_tiles = base.alias(9, DType::Raw);
+    let grouped_lat = base.alias(k, DType::F32);
+    let grouped_act = base.alias(10 * huge_rows, DType::F32);
+    refused(
+        nemochonk_moe_up_grouped_check(
+            &grouped_lat,
+            &ptrs,
+            &grouped_sorted,
+            &grouped_tiles,
+            &grouped_act,
+            16.0,
+            1,
+            144,
+        ),
+        "row-group grid extent",
+    );
+    let grouped_down_act = base.alias(10 * k, DType::F32);
+    refused(
+        nemochonk_moe_down_grouped_check(
+            &grouped_down_act,
+            &ptrs,
+            &grouped_sorted,
+            &grouped_tiles,
+            &grouped_act,
+            1,
+            144,
+        ),
+        "row-group grid extent",
+    );
+}
+
+#[test]
+fn grouped_moe_shape_checks() {
+    let tokens = 2;
+    let routes = tokens * 10;
+    let experts = 8;
+    let grouped_rows = 144;
+    let tile_count = grouped_rows / 16;
+    let k = 96;
+    let rows = 3;
+    let lat = MetadataTensor::new(tokens * k, DType::F32);
+    let up_ptrs = MetadataTensor::new(2 * experts, DType::F32);
+    let sorted = MetadataTensor::new(grouped_rows, DType::F32);
+    let tiles = MetadataTensor::new(tile_count, DType::Raw);
+    let act = MetadataTensor::new(routes * rows, DType::F32);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_ok());
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        0.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        0,
+        grouped_rows,
+    )
+    .is_err());
+    let short_sorted = MetadataTensor::new(grouped_rows - 1, DType::F32);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &short_sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let short_tiles = MetadataTensor::new(tile_count - 1, DType::Raw);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &short_tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        0,
+    )
+    .is_err());
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        128,
+    )
+    .is_err());
+    let bad_lat = MetadataTensor::new(tokens * 31, DType::F32);
+    assert!(nemochonk_moe_up_grouped_check(
+        &bad_lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let short_act = MetadataTensor::new(routes * rows - 1, DType::F32);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &short_act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let bf16_act = MetadataTensor::new(routes * rows, DType::BF16);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &bf16_act.tensor,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let act_on_lat = lat.alias(act.tensor.shape[0], DType::F32);
+    assert!(nemochonk_moe_up_grouped_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &act_on_lat,
+        16.0,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+
+    let down_act = MetadataTensor::new(routes * k, DType::F32);
+    let down_ptrs = MetadataTensor::new(2 * experts, DType::F32);
+    let dn = MetadataTensor::new(routes * rows, DType::F32);
+    assert!(nemochonk_moe_down_grouped_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &dn.tensor,
+        tokens,
+        grouped_rows,
+    )
+    .is_ok());
+    assert!(nemochonk_moe_down_grouped_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &dn.tensor,
+        0,
+        grouped_rows,
+    )
+    .is_err());
+    let short_dn = MetadataTensor::new(routes * rows - 1, DType::F32);
+    assert!(nemochonk_moe_down_grouped_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &short_dn.tensor,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let bf16_down_act = MetadataTensor::new(routes * k, DType::BF16);
+    assert!(nemochonk_moe_down_grouped_check(
+        &bf16_down_act.tensor,
+        &down_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &dn.tensor,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+    let dn_on_act = down_act.alias(dn.tensor.shape[0], DType::F32);
+    assert!(nemochonk_moe_down_grouped_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &sorted.tensor,
+        &tiles.tensor,
+        &dn_on_act,
+        tokens,
+        grouped_rows,
+    )
+    .is_err());
+
+    let inverse = MetadataTensor::new(routes, DType::F32);
+    let out = MetadataTensor::new(routes * rows, DType::F32);
+    assert!(nemochonk_moe_zero_unrouted_check(&inverse.tensor, &out.tensor, routes, rows,).is_ok());
+    assert!(nemochonk_moe_zero_unrouted_check(&inverse.tensor, &out.tensor, 0, rows).is_err());
+    assert!(nemochonk_moe_zero_unrouted_check(&inverse.tensor, &out.tensor, routes, 0).is_err());
+    let short_inverse = MetadataTensor::new(routes - 1, DType::F32);
+    assert!(
+        nemochonk_moe_zero_unrouted_check(&short_inverse.tensor, &out.tensor, routes, rows,)
+            .is_err()
+    );
+    let short_out = MetadataTensor::new(routes * rows - 1, DType::F32);
+    assert!(
+        nemochonk_moe_zero_unrouted_check(&inverse.tensor, &short_out.tensor, routes, rows,)
+            .is_err()
+    );
+    let bf16_inverse = MetadataTensor::new(routes, DType::BF16);
+    assert!(
+        nemochonk_moe_zero_unrouted_check(&bf16_inverse.tensor, &out.tensor, routes, rows,)
+            .is_err()
+    );
+    let out_on_inverse = inverse.alias(routes * rows, DType::F32);
+    assert!(
+        nemochonk_moe_zero_unrouted_check(&inverse.tensor, &out_on_inverse, routes, rows,).is_err()
     );
 }
 
