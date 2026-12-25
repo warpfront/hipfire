@@ -6842,6 +6842,17 @@ impl ReplayController {
         self.replay_observation.failed = true;
     }
 
+    /// Move the open observation window from `outgoing` to this controller.
+    ///
+    /// A `select_retained_tape` swap replaces the whole controller. The window
+    /// belongs to the request, not to the tape, so it follows the active
+    /// controller: the replays of the current request stay counted across the
+    /// swap, and the stale window the incoming tape kept from its last active
+    /// time is discarded (HIPF-1572). The `failed` flag moves with the window.
+    pub fn move_replay_observation_from(&mut self, outgoing: &mut ReplayController) {
+        self.replay_observation = std::mem::take(&mut outgoing.replay_observation);
+    }
+
     /// Build one request-scoped retained-replay proof marker.
     ///
     /// The daemon owns request boundaries and stderr emission. Invalid request
@@ -13340,6 +13351,71 @@ mod tests {
                 failed: false,
             }
         );
+    }
+
+    /// HIPF-1572: a `select_retained_tape` swap moves the open window to the
+    /// incoming controller and drops the stale window of the incoming tape.
+    #[test]
+    fn tape_swap_moves_the_open_observation_window() {
+        let mut outgoing = ReplayController::new(ReplayBackendRequest::Auto);
+        let mut incoming = ReplayController::new(ReplayBackendRequest::Auto);
+        // The incoming tape keeps the window of its last active time: a replay
+        // at 39 from a forward outside the current one, then one at 38.
+        incoming.observe_replay_result(39, Ok(())).unwrap();
+        incoming.observe_replay_result(38, Ok(())).unwrap();
+        // The outgoing controller holds the open window of the current forward.
+        outgoing.begin_replay_observation_window();
+        outgoing.observe_replay_result(38, Ok(())).unwrap();
+
+        incoming.move_replay_observation_from(&mut outgoing);
+
+        assert_eq!(
+            incoming.replay_observation(),
+            ReplayObservation {
+                count: 1,
+                first_position: Some(38),
+                last_position: Some(38),
+                failed: false,
+            }
+        );
+        assert_eq!(outgoing.replay_observation(), ReplayObservation::default());
+
+        // A second replay of the same forward now counts 2, which the harness
+        // fails; before the move it hid behind the stale window ([39, 38, 38]).
+        incoming.observe_replay_result(38, Ok(())).unwrap();
+        assert_eq!(incoming.replay_observation().count, 2);
+    }
+
+    /// HIPF-1572: the `failed` flag moves with the window on a swap.
+    #[test]
+    fn tape_swap_moves_the_failed_flag() {
+        let mut outgoing = ReplayController::new(ReplayBackendRequest::Auto);
+        let mut incoming = ReplayController::new(ReplayBackendRequest::Auto);
+        let failed: Result<(), String> = Err("dispatch failed".to_owned());
+        assert!(outgoing.observe_replay_result(38, failed).is_err());
+        assert!(outgoing.replay_observation().failed);
+
+        incoming.move_replay_observation_from(&mut outgoing);
+
+        assert!(incoming.replay_observation().failed);
+        assert!(!outgoing.replay_observation().failed);
+
+        // A stale failed window on the incoming tape is overwritten, not
+        // merged: the move replaces the whole observation (HIPF-1640 N4).
+        let mut outgoing = ReplayController::new(ReplayBackendRequest::Auto);
+        let mut incoming = ReplayController::new(ReplayBackendRequest::Auto);
+        let stale: Result<(), String> = Err("stale dispatch failed".to_owned());
+        assert!(incoming.observe_replay_result(39, stale).is_err());
+        assert!(incoming.replay_observation().failed);
+        outgoing.begin_replay_observation_window();
+        outgoing.observe_replay_result(38, Ok(())).unwrap();
+
+        incoming.move_replay_observation_from(&mut outgoing);
+
+        assert!(!incoming.replay_observation().failed);
+        assert_eq!(incoming.replay_observation().count, 1);
+        assert_eq!(incoming.replay_observation().first_position, Some(38));
+        assert_eq!(outgoing.replay_observation(), ReplayObservation::default());
     }
 
     #[test]

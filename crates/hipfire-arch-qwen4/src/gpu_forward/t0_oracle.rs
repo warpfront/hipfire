@@ -33,6 +33,14 @@
 //! baseline's HIP launches of the same forward, and each ring half's tape must
 //! have replayed.
 //!
+//! The candidate arm opens one replay observation window for the whole arm
+//! (HIPF-1572). The window belongs to the arm, not to a tape: a ring-half swap
+//! moves it to the incoming controller. The replays of each step are the delta
+//! of the window count across the step, attributed to the tape active after
+//! the step, and the census reads these per-tape totals. A swap that dropped
+//! the carry, or a re-arm, resets the count mid-arm, breaks a delta and fails
+//! the arm (HIPF-1640 SF1 and SF2).
+//!
 //! Planted fault: the same candidate run with the ring-half tape selection and
 //! its identity gate disabled replays the first half's tape against the other
 //! half's state. The oracle must report a mismatch (or a refusal).
@@ -45,6 +53,7 @@ use hipfire_runtime::ple_sidecar::attach_validation_ple_rows;
 use hipfire_runtime::weight_store::{fulfill_manifest_from_payloads, WeightOrigin};
 use rdna_compute::replay::{ReplayController, ShadowBodyRoute};
 use rdna_compute::{DType, Gpu, GpuTensor};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const RING_ROWS: usize = 4;
@@ -394,7 +403,7 @@ fn verify_block(i: usize) -> Vec<u32> {
         .collect()
 }
 
-fn tape_census(identity: String, controller: &ReplayController) -> TapeCensus {
+fn tape_census(identity: String, controller: &ReplayController, replays: u64) -> TapeCensus {
     let (typed, untyped) = controller.binding_layout_summary();
     TapeCensus {
         identity,
@@ -408,13 +417,43 @@ fn tape_census(identity: String, controller: &ReplayController) -> TapeCensus {
             .filter(|launch| launch.binding_layout.is_none())
             .map(|launch| launch.kernel.clone())
             .collect(),
-        replays: controller.replay_observation().count,
+        replays,
         plan_ready: controller.prepared_pm4_plan_ready() || controller.prepared_aql_plan_ready(),
         kernels: controller
             .recorded_launches()
             .iter()
             .map(|l| l.kernel.clone())
             .collect(),
+    }
+}
+
+/// Attribute the replays observed on the active controller since `before` to
+/// the tape that is active now, and check the window stayed continuous.
+///
+/// The arm opens one observation window (HIPF-1572). The window belongs to
+/// the arm, not to a tape: a `select_retained_tape` swap moves it to the
+/// incoming controller, so the delta across a ring-half swap is the replays
+/// of the step that spans the swap. A swap that dropped the carry, or a
+/// re-arm, resets the count mid-arm; the count then goes down and the arm
+/// fails (HIPF-1640 SF2).
+fn window_delta(
+    gpu: &Gpu,
+    before: u64,
+    what: &str,
+    totals: &mut BTreeMap<String, u64>,
+    breaks: &mut Vec<String>,
+) {
+    let after = gpu.replay.replay_observation().count;
+    match after.checked_sub(before) {
+        Some(delta) => {
+            let key = gpu
+                .replay
+                .route_identity(super::QWEN4_GDN_SLOT_IDENTITY_KEY)
+                .unwrap_or("<unlatched>")
+                .to_owned();
+            *totals.entry(key).or_insert(0) += delta;
+        }
+        None => breaks.push(format!("{what}: window count {before} -> {after}")),
     }
 }
 
@@ -464,10 +503,21 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
             DType::F32,
         )
         .map_err(|e| e.to_string())?;
+    // One observation window for the whole candidate arm (HIPF-1572). It spans
+    // the ring-half swaps, so the per-step deltas below prove the carry: a
+    // swap that dropped the open window breaks a delta and fails the arm
+    // (HIPF-1640 SF2). The baseline arm runs the body on HIP and observes no
+    // replay, so it opens no window.
+    let mut replay_totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut window_breaks: Vec<String> = Vec::new();
+    if arm == Arm::Candidate {
+        gpu.replay.begin_replay_observation_window();
+    }
     for visit in 0..VISITS {
         if visit > 0 {
             // An armed verify window moves the live recurrent state into the
             // other ring half (`commit_row_capture`), exactly as the drafter does.
+            let window_before = gpu.replay.replay_observation().count;
             bundle.state.row_capture_armed = true;
             let ticket = bundle
                 .state
@@ -483,9 +533,19 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
                 .map_err(|e| format!("verify commit: {e}"))?;
             bundle.state.commit_validated(ticket);
             bundle.state.row_capture_armed = false;
+            if arm == Arm::Candidate {
+                window_delta(
+                    gpu,
+                    window_before,
+                    &format!("verify {visit}"),
+                    &mut replay_totals,
+                    &mut window_breaks,
+                );
+            }
         }
         for _ in 0..AR_PER_VISIT {
             let before = hip_bridge::launch_counters::launch_kernel::count();
+            let window_before = gpu.replay.replay_observation().count;
             let mut ar_hidden = Vec::new();
             let mut draft = None;
             if ar % 2 == 0 {
@@ -527,6 +587,15 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
             ar_launches
                 .push(hip_bridge::launch_counters::launch_kernel::count().saturating_sub(before));
             gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+            if arm == Arm::Candidate {
+                window_delta(
+                    gpu,
+                    window_before,
+                    &format!("AR {ar}"),
+                    &mut replay_totals,
+                    &mut window_breaks,
+                );
+            }
             let mut observation = observe(gpu, bundle)?;
             observation.ar_hidden = ar_hidden;
             observation.draft = draft;
@@ -537,15 +606,39 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
     let _ = gpu.free_tensor(hidden_dst);
     let mut censuses = Vec::new();
     if arm == Arm::Candidate {
+        if !window_breaks.is_empty() {
+            return Err(format!(
+                "the replay observation window reset mid-arm (a swap dropped the carry, or a \
+                 re-arm reset it): {}",
+                window_breaks.join("; ")
+            ));
+        }
+        // Every replay of the arm landed inside a measured step, and the window
+        // stayed continuous across the ring-half swaps: the step deltas sum to
+        // the count the active controller holds (HIPF-1640 SF2).
+        let final_count = gpu.replay.replay_observation().count;
+        let measured: u64 = replay_totals.values().sum();
+        eprintln!(
+            "t0_oracle: arm window replays={final_count} attributed={measured} per tape {:?}",
+            replay_totals
+        );
+        if measured != final_count {
+            return Err(format!(
+                "replay attribution mismatch: step deltas sum to {measured}, the arm window \
+                 holds {final_count}"
+            ));
+        }
         let active = gpu
             .replay
             .route_identity(super::QWEN4_GDN_SLOT_IDENTITY_KEY)
             .unwrap_or("<unlatched>")
             .to_owned();
-        censuses.push(tape_census(active, &gpu.replay));
+        let active_replays = replay_totals.get(&active).copied().unwrap_or(0);
+        censuses.push(tape_census(active, &gpu.replay, active_replays));
         if let Some(forward) = bundle.execution.as_ref() {
             for (identity, tape) in forward.parked_retained_tapes() {
-                censuses.push(tape_census(identity.to_owned(), tape));
+                let replays = replay_totals.get(&identity).copied().unwrap_or(0);
+                censuses.push(tape_census(identity.to_owned(), tape, replays));
             }
         }
     }
