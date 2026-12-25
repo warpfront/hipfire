@@ -4070,6 +4070,14 @@ mod tests {
         }
     });
 
+    /// Its lanes take AR requests too.
+    struct ArLanes;
+    window_lanes!(ArLanes {
+        fn ar_lanes(&self) -> bool {
+            true
+        }
+    });
+
     #[test]
     fn lane_fit_asks_the_staged_lanes_for_the_request() {
         let greedy = SamplerConfig {
@@ -4092,6 +4100,36 @@ mod tests {
             .is_some());
         let ar = LaneFit::of(Some(&TakingLanes), None, &greedy, false);
         assert!(!ar.spec && !ar.drafter_takes);
+        assert_eq!(ar.declined(), Some("the lanes take no AR requests"));
+        let ar = LaneFit::of(Some(&ArLanes), None, &greedy, false);
+        assert!(ar.ar_lanes);
+        assert_eq!(ar.declined(), None);
+        // The request's own facts: sampled, penalized or forced requests stay resident.
+        let sampled = SamplerConfig {
+            temperature: 0.7,
+            ..greedy.clone()
+        };
+        let penalized = SamplerConfig {
+            repeat_penalty: 1.05,
+            repeat_window: 128,
+            ..greedy.clone()
+        };
+        for (case, fit) in [
+            (
+                "sampled",
+                LaneFit::of(Some(&TakingLanes), Some(&config), &sampled, false),
+            ),
+            (
+                "penalties",
+                LaneFit::of(Some(&TakingLanes), Some(&config), &penalized, false),
+            ),
+            (
+                "forced tokens",
+                LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, true),
+            ),
+        ] {
+            assert!(fit.declined().is_some(), "{case}");
+        }
     }
 
     /// Legacy `generate_spec` passes the request's CACTUS delta to Qwen3.5

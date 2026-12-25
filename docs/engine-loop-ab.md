@@ -515,8 +515,8 @@ still hold it after its bench returned.
   no throughput gain passes it, so read out tok/s against the target. A
   `noslots` arm runs one request at a time by design and is not gated.
   The bench still exits 1 on that rule; with `require_overlap`, an engine
-  `batch` arm whose bench failed only that way (its last error is `overlap
-  check failed`, every cell present) does not fail as `bench rc`, and the
+  `batch` arm whose bench failed only that way (its only error is the whole
+  `overlap check failed` diagnostic, every cell present) does not fail as `bench rc`, and the
   receipt lists the error under the arm's `bench_overlap_fail` (Loki HIPF-672
   B1). Every other arm keeps the bench rc as its overlap gate (HIPF-688 S1).
   Without the key the cell is listed as `serialized` only. The receipt also
@@ -524,10 +524,11 @@ still hold it after its bench returned.
   same time as any request of the cell); it is a measurement only from daemons
   at or after `f2dd6695c` (HIPF-642), earlier daemons report a constant 1.
 - `expect_serialized` (lanes that must decline every request of the route):
-  a k>1 cell of an engine `batch` arm fails when a sample overlapped (its
-  `serialized_samples` is below its `samples`). The cell needs overlap data,
-  and the bench's overlap-only exit 1 does not fail the arm, as with
-  `require_overlap`. The route
+  a k>1 cell of an engine `batch` arm fails when a sample overlapped
+  (`overlapped_samples` > 0). The count covers every sample of every round,
+  also a sample with no token and a sample that the bench rejected by its
+  TTFT rule. A cell without the count fails. The bench's overlap-only exit 1
+  does not fail the arm, as with `require_overlap`. The route
   `benchmarks/engine-loop-ab/qwen38-27b-mtp-smoke.json` uses it: with
   `HIPFIRE_MTP_NGRAM=on` (route `env`), each Qwen3.5 MTP request may arm the
   n-gram modifier, so the MTP window lanes decline it

@@ -1778,6 +1778,11 @@ def conc_self_test():
         assert bench_rc(*args) == (args[0], None), args
     assert bench_rc(1, olog, [{}], {"expect_serialized": True}, "engine", "batch") == (0, olog.splitlines()[1][9:])
     assert bench_rc(1, olog, [{}], {"expect_serialized": True}, "engine", "noslots") == (1, None)
+    full = "overlap check failed (streams did not decode simultaneously, FAIL (serialized)): batch/stateless k=2"
+    assert bench_rc(1, f"hipfire: {full}\n", [{}], ro, "engine", "batch") == (0, full)
+    for bad in (f"hipfire: other\nhipfire: {full}\n", f"hipfire: {full} and more\n",
+                "hipfire: overlap check failed\n"):  # one whole diagnostic, no other error (Loki HIPF-1817 N1)
+        assert bench_rc(1, bad, [{}], ro, "engine", "batch") == (1, None), bad
     def warm(loop):
         a = conc_arm(loop, "noslots", mt4=req("xx", cached=5, loop=loop))
         a["reqs"]["multiturn/4/1/0/0"] = req(cached=5, loop=loop)
@@ -1796,7 +1801,8 @@ def conc_self_test():
                 offset = x["done"]["cached_tokens"] + x["done"]["prefill_tokens"]
                 x["ids"] = [[t, p + offset] for t, p in x["ids"]]
         for m in a["cells"].values():
-            m.update(samples=1, overlap_rejected=rejected, serialized_samples=rejected)
+            m.update(samples=1, overlap_rejected=rejected, serialized_samples=rejected,
+                     overlapped_samples=1 - rejected)
         return a
     ngram = cj(eng=spec_arm("engine", spec="ngram", arch="gemma4", prefill=4),
                leg=spec_arm("legacy", spec="ngram", arch="gemma4", prefill=4), c={"spec": "ngram"})
@@ -1847,12 +1853,12 @@ def conc_self_test():
     parked["backend"], parked["load_ack"] = "batch", batch["load_ack"]
     over = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": parked}, declines, True)
     assert over["fails"] == ["engine-batch: overlapped ['multiturn/4', 'stateless/4']"], over["fails"]
-    half = spec_arm("engine", rejected=1)
-    half["backend"], half["load_ack"] = "batch", batch["load_ack"]
-    for m in half["cells"].values():
-        m["samples"] = 2  # the other sample overlapped
-    over = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": half}, declines, True)
-    assert over["fails"] == ["engine-batch: overlapped ['multiturn/4', 'stateless/4']"], over["fails"]
+    uncounted = spec_arm("engine", rejected=1)  # a receipt from before `overlapped_samples`
+    uncounted["backend"], uncounted["load_ack"] = "batch", batch["load_ack"]
+    for m in uncounted["cells"].values():
+        del m["overlapped_samples"]
+    over = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": uncounted}, declines, True)
+    assert over["fails"] == ["engine-batch: overlap count missing in multiturn/4, stateless/4"], over["fails"]
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": parked}, batch_grid, True)["ok"]
     assert "require_overlap: no engine batch arm" in sj(spec_arm("engine"))["unexercised"]
     # exact_rounds: a k>1 request that equals C1 ran as many windows (Loki HIPF-660 S2)
@@ -2248,6 +2254,18 @@ def conc_self_test():
     assert [cm(f, s, r)["serialized_samples"] for f, s, r in (
         (0.8, together, True), (0.45, together, False), (0.0, together, False), (0.71, waits, False),
         (0.71, eos, False), (0.97, early, False), (0.45, early, False), (0.95, wait0, False))] == [0, 1, 1, 1, 0, 0, 1, 1]
+    # expect_serialized counts overlapped samples over every round (Loki HIPF-1817 B1/S1): a TTFT-only
+    # rejection that overlapped counts, and a round that stopped with no token does not hide another
+    assert cm(0.8, together, True)["overlapped_samples"] == 1
+    silent = [st_(0, None, 0.2, n=0), st_(1, None, 0.3, n=0)]
+    two = cell_metrics({"status": "ok", "k": 2, "samples": [smp(0.9, together), smp(None, silent)],
+                        "rejected_samples": []})
+    assert (two["samples"], two["serialized_samples"], two["overlapped_samples"]) == (1, 1, 1), two
+    rounds = spec_arm("engine", rejected=1)
+    rounds["backend"], rounds["load_ack"] = "batch", batch["load_ack"]
+    rounds["cells"]["stateless/4"].update({k: two[k] for k in ("samples", "serialized_samples", "overlapped_samples")})
+    over = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": rounds}, declines, True)
+    assert over["fails"] == ["engine-batch: overlapped ['stateless/4']"], over["fails"]
     # judge wiring: the batch arm gates on serialized_samples, not on the bench's rejection
     wired = spec_arm("engine", rejected=1)
     wired["backend"] = "batch"
@@ -3409,8 +3427,10 @@ def cell_metrics(cell):
                 v = pctl(xs, p / 100)
                 row[f"{name}_p{p}_ms"] = None if v is None else 1000 * v
         rows.append(row)
+    every = cell["samples"] + cell["rejected_samples"]
+    serialized_n = sum(serialized(s, cell["k"]) for s in every)
     m = {"status": cell["status"], "samples": len(rows), "overlap_rejected": len(cell["rejected_samples"]),
-         "serialized_samples": sum(serialized(s, cell["k"]) for s in cell["samples"] + cell["rejected_samples"])}
+         "serialized_samples": serialized_n, "overlapped_samples": len(every) - serialized_n}
     for key in ("out_tok_s", "ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms", "decode_concurrency"):
         xs = [r[key] for r in rows if r[key] is not None]
         m[key] = round(statistics.median(xs), 2) if xs else None
@@ -3424,17 +3444,23 @@ def conc_groups(route, points):
     return [[k] for k in points] if route.get("chat_system") or route["conc"].get("require_reuse") else [points]
 
 
+# The bench's last error when every sample of a k>1 cell was rejected (`failed_overlap_cells`).
+OVERLAP_DIAGNOSTIC = re.compile(r"overlap check failed \(streams did not decode simultaneously"
+                                r"(?:, FAIL \(serialized\))?\): \w+/\w+ k=\d+(?:, \w+/\w+ k=\d+)*")
+
+
 def bench_rc(rc, log, cells, c, loop, backend):
     """(rc, tolerated error) of one bench process. The bench exits 1 last on `overlap check
     failed` when every sample of a k>1 cell was rejected, by frac_all_decoding < 0.5 or by its
     TTFT-linearity rule; the latter also rejects a correct engine whose first-wave prefills
     are long (Loki HIPF-646 S1, HIPF-672 B1). Tolerated only where `serialized` judges overlap
-    instead: `require_overlap` or `expect_serialized` on an engine batch arm (Loki HIPF-688 S1)."""
+    instead: `require_overlap` or `expect_serialized` on an engine batch arm (Loki HIPF-688 S1).
+    The log must hold that one diagnostic, whole (`hipfire-cli` main.rs), and no other error."""
     errs = re.findall(r"^hipfire: (.*)$", log, re.M)
-    if (rc == 1 and cells and errs and errs[-1].startswith("overlap check failed")
+    if (rc == 1 and cells and len(errs) == 1 and OVERLAP_DIAGNOSTIC.fullmatch(errs[0])
             and (c.get("require_overlap") or c.get("expect_serialized"))
             and loop == "engine" and backend == "batch"):
-        return 0, errs[-1]
+        return 0, errs[0]
     return rc, None
 
 
@@ -4199,11 +4225,17 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
         if c.get("require_overlap") and a["backend"] == "batch" and r["serialized"]:
             fails.append(f"{tag}: serialized {r['serialized']}")
         # `expect_serialized`: the lanes decline every request, so a k>1 batch cell with an
-        # overlapped sample parked one (HIPF-1801: Qwen3.5 MTP lanes and n-gram modifier requests)
-        overlapped = sorted(cell for cell, m in cells.items() if int(cell.split("/")[1]) > 1
-                            and overlap_evidence(m) and m["serialized_samples"] < m.get("samples", 1))
-        if c.get("expect_serialized") and a["backend"] == "batch" and overlapped:
-            fails.append(f"{tag}: overlapped {overlapped}")
+        # overlapped sample (`overlapped_samples`, every sample of every round, with or without
+        # tokens) parked one (HIPF-1801: Qwen3.5 MTP lanes and n-gram modifier requests)
+        if c.get("expect_serialized") and a["backend"] == "batch":
+            multi = {cell: m for cell, m in a["cells"].items() if int(cell.split("/")[1]) > 1}
+            uncounted = sorted(cell for cell, m in multi.items()
+                               if type(m.get("overlapped_samples")) is not int or m["overlapped_samples"] < 0)
+            if uncounted:
+                fails.append(f"{tag}: overlap count missing in {', '.join(uncounted)}")
+            overlapped = sorted(cell for cell, m in multi.items() if cell not in uncounted and m["overlapped_samples"])
+            if overlapped:
+                fails.append(f"{tag}: overlapped {overlapped}")
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
                                  for cell in cells}
