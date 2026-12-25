@@ -29,6 +29,12 @@ impl ArchModel for Cohere2MoeBundle {
         vec![self.eos_tok]
     }
 
+    fn record_required(&self, prompt: &[u32]) -> Option<usize> {
+        // North renders the last START_THINKING primer as START_TEXT in history.
+        // The store checks the actual LCP before copying any KV.
+        prompt.len().checked_sub(1)
+    }
+
     fn session_cache_attached(&self) -> bool {
         true
     }
