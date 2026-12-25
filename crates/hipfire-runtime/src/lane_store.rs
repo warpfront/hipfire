@@ -1296,6 +1296,18 @@ impl<F: LaneStateFamily> MeshLanes for F {
         result
     }
 
+    fn replace_window_seed(&mut self, tag: u64, token: u32) -> Result<()> {
+        let store = self
+            .lane_store_mut()
+            .as_mut()
+            .ok_or("no engine lanes staged")?;
+        let lane = store.lane_of(tag)?;
+        let pool = store.windows.as_mut().ok_or("these lanes run no windows")?;
+        pool.drafters[lane].replace_seed(store.lanes[lane].position, token)?;
+        store.lanes[lane].seed = token;
+        Ok(())
+    }
+
     fn trim_window(&mut self, gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
         let mut store = self
             .lane_store_mut()

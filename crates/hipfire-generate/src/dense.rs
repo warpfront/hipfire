@@ -107,7 +107,12 @@ pub fn emit_dense_token_text(stdout: &mut impl std::io::Write, id: &str, text: &
 }
 
 /// Cohere AR token event; `reasoning` tags the thinking channel.
-fn emit_cohere_token(stdout: &mut impl std::io::Write, id: &str, text: &str, reasoning: bool) {
+pub(crate) fn emit_cohere_token(
+    stdout: &mut impl std::io::Write,
+    id: &str,
+    text: &str,
+    reasoning: bool,
+) {
     if text.is_empty() {
         return;
     }
@@ -8908,115 +8913,18 @@ pub fn generate_cohere2moe(
         return;
     }
 
-    // ── Prompt build (same two-path branch as the minimax / lfm2moe AR path) ──
-    // `primed_think` records whether the rendered prompt actually ended with a
-    // `<think>` generation-primer, so we only re-emit the opener (below) when
-    // the model truly begins inside the reasoning block. (A jinja render failure
-    // now returns an error rather than falling back, so we never reach decode
-    // with an off-distribution Plain frame.)
-    // Set on the sole surviving (successful-render) path; the failure paths in
-    // the block below return, so this needs no dead initializer.
-    let primed_think: bool;
-    let prompt_ids: Vec<u32> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        // Cohere2-MoE / North-Mini-Code REQUIRES its embedded Jinja chat_template
-        // — its structural tokens are NOT ChatML (turns end with
-        // `<|END_OF_TURN_TOKEN|>`). The hand-rolled Plain ChatML frame emits
-        // `<|im_start|>`/`<|im_end|>` which this model never trained on,
-        // producing an off-distribution prompt that (a) decodes incoherently and
-        // (b) never matches across turns so the LCP prompt-cache is dead. Force
-        // jinja on (falls back to Plain only when the .hfq carries no template).
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking: max_think_tokens != 1,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                frame.render_messages(messages_slice, tools, None)
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => {
-                    primed_think = rendered.trim_end().ends_with("<think>");
-                    if hipfire_config::developer_var("HIPFIRE_C2M_DUMP_PROMPT")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                    {
-                        let ids = tokenizer.encode(&rendered);
-                        eprintln!(
-                            "[c2m prompt dump] rendered chars={} tokens={}\n>>> HEAD(400):\n{}\n>>> TAIL(800):\n{}\n<<< end",
-                            rendered.len(), ids.len(),
-                            &rendered[..rendered.len().min(400)],
-                            &rendered[rendered.len().saturating_sub(800)..],
-                        );
-                    }
-                    tokenizer.encode(&rendered)
-                }
-                Err(e) => {
-                    // North-Mini-Code's turns are NOT ChatML; a Plain frame emits
-                    // <|im_start|>/<|im_end|> the model never trained on → off-
-                    // distribution garbage that reads as a model-quality bug. Refuse
-                    // rather than silently serve it.
-                    eprintln!(
-                        "[daemon] cohere2moe jinja render failed ({e}) — refusing ChatML fallback"
-                    );
-                    emit_error_with_id(stdout, id, format!("cohere2moe jinja render failed: {e}"));
-                    return;
-                }
-            }
-        } else {
-            // cohere2moe REQUIRES its embedded jinja template (see above). When it
-            // is unavailable (the .hfq carries no template) — the only frame we could build is Plain ChatML, off-distribution for
-            // North. Refuse loudly instead of serving garbage.
-            let why = "model .hfq carries no chat_template";
-            eprintln!("[daemon] cohere2moe cannot build a valid prompt frame ({why}) — refusing ChatML fallback");
-            emit_error_with_id(
-                stdout,
-                id,
-                format!("cohere2moe requires its jinja chat template ({why})"),
-            );
+    let (prompt_ids, primed_think) = match crate::engine::plain::render_cohere_prompt(
+        m.tokenizer.as_ref().unwrap(),
+        m.chat_template.as_deref(),
+        prompt,
+        system_prompt,
+        tools,
+        messages_history,
+        max_think_tokens,
+    ) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            emit_error_with_id(stdout, id, error);
             return;
         }
     };
@@ -9629,6 +9537,7 @@ pub fn generate_cohere2moe(
         "tokens": generated_count,
         "tok_s": (tok_s * 100.0).round() / 100.0,
         "prefill_tokens": prefill_tokens,
+        "cached_tokens": prompt_ids.len() - prefill_tokens,
         "prefill_ms": prefill_ms,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (tok_s * 100.0).round() / 100.0,

@@ -28,6 +28,7 @@ pub mod arch_model;
 pub mod carrier;
 pub mod cohere2moe;
 pub mod config;
+mod engine;
 pub mod forward;
 mod program;
 pub mod spec_emit;

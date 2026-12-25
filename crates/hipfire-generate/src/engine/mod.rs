@@ -23,6 +23,7 @@
 //! `tokens`, and a stop on the last budget token finishes `stop`.
 
 pub mod chatml;
+pub mod cohere;
 mod deepseek4;
 pub mod gemma;
 pub mod glimmer;
@@ -81,6 +82,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen2Spec,
     crate::ar::GenerationRoute::MiniMaxAr,
     crate::ar::GenerationRoute::MiniMaxSpec,
+    crate::ar::GenerationRoute::CohereAr,
+    crate::ar::GenerationRoute::CohereSpec,
     crate::ar::GenerationRoute::LfmAr,
     crate::ar::GenerationRoute::LfmSpec,
     crate::ar::GenerationRoute::DotsOcr,
@@ -449,6 +452,7 @@ fn capabilities(
                 | GenerationRoute::LlamaSpec
                 | GenerationRoute::Qwen2Spec
                 | GenerationRoute::MiniMaxSpec
+                | GenerationRoute::CohereSpec
                 | GenerationRoute::LfmSpec
                 | GenerationRoute::DotsOcr
                 | GenerationRoute::GlimmerSpec
@@ -610,7 +614,7 @@ pub struct RequestRun {
     finish: Option<Finish>,
     interrupted: bool,
     sampler: SamplerConfig,
-    /// G9 and MiniMax draw with xorshift64* and their own nucleus filter, as
+    /// Some routes draw with xorshift64* and their own nucleus filter, as
     /// in singleton AR; `usize` is the top-k (0: none).
     deepseek4_rng: Option<(hipfire_arch_deepseek4::sampling::Xorshift, usize)>,
     /// Penalties see the generated tokens only, not the prompt (Raon).
@@ -663,11 +667,14 @@ impl RequestRun {
         self
     }
 
-    /// MiniMax AR and LFM2 AR sample as their singleton routes: xorshift64* and nucleus.
+    /// Preserve the singleton's xorshift64* stream and nucleus filter.
     fn with_route(mut self, route: crate::ar::GenerationRoute, seed: u32) -> Self {
         if matches!(
             route,
-            crate::ar::GenerationRoute::MiniMaxAr | crate::ar::GenerationRoute::LfmAr
+            crate::ar::GenerationRoute::MiniMaxAr
+                | crate::ar::GenerationRoute::LfmAr
+                | crate::ar::GenerationRoute::CohereAr
+                | crate::ar::GenerationRoute::CohereSpec
         ) {
             self.deepseek4_rng = Some((
                 hipfire_arch_deepseek4::sampling::Xorshift::new(seed.into()),
@@ -1245,6 +1252,8 @@ pub fn step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> R
         Work::Decode { token: Some(token) } => {
             let before = io.history().len();
             let (verdict, close) = io.emit(token)?;
+            // A protocol can replace a suppressed EOS with a template marker.
+            let token = io.history().get(before).copied().unwrap_or(token);
             if verdict == Verdict::Eos && io.history().len() == before {
                 run.pending = None;
                 run.finish = Some(Finish::Stop);
@@ -1300,6 +1309,7 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
             }
             let before = io.history().len();
             let (verdict, close) = io.emit(first)?;
+            let first = io.history().get(before).copied().unwrap_or(first);
             let committed = io.history().len() > before;
             run.spec_commit(first, verdict, &close, committed);
             let d = run.draft.as_mut().expect("a speculative request");
@@ -1359,7 +1369,8 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                 let (verdict, close) = io.emit(token)?;
                 let committed = io.history().len() > before;
                 kept += 1;
-                if !run.spec_commit(token, verdict, &close, committed) {
+                let emitted = io.history().get(before).copied().unwrap_or(token);
+                if !run.spec_commit(emitted, verdict, &close, committed) || emitted != token {
                     break;
                 }
             }
@@ -1851,10 +1862,10 @@ mod tests {
             Some(false),
             GenerationRoute::DotsOcr
         ));
-        assert!(!runs_on_engine_explicit_for(
-            Some(true),
-            GenerationRoute::CohereAr
-        ));
+        for route in [GenerationRoute::CohereAr, GenerationRoute::CohereSpec] {
+            assert!(runs_on_engine_explicit_for(Some(true), route));
+            assert!(!runs_on_engine_explicit_for(None, route));
+        }
     }
 
     #[test]

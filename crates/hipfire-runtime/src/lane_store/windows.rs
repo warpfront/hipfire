@@ -26,6 +26,10 @@ pub trait LaneDrafter: Send {
     }
     fn capture(&self) -> WindowCapture;
     fn max_drafts(&self) -> usize;
+    /// Discard predictions beyond the cursor and install the unrun template token.
+    fn replace_seed(&mut self, _position: usize, _token: u32) -> Result<()> {
+        Err("this drafter cannot resume a corrected window".into())
+    }
     /// Return `[seed, drafts..]` without a target forward.
     fn draft(
         &mut self,

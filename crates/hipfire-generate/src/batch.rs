@@ -414,6 +414,8 @@ fn renders_at_assignment(route: GenerationRoute) -> bool {
         route,
         GenerationRoute::Qwen4Ar
             | GenerationRoute::Gemma4Ar
+            | GenerationRoute::CohereAr
+            | GenerationRoute::CohereSpec
             | GenerationRoute::InklingAr
             | GenerationRoute::MapleAr
             | GenerationRoute::GlimmerAr
@@ -9222,6 +9224,8 @@ mod tests {
             GenerationRoute::Qwen2Ar,
             GenerationRoute::DotsOcr,
             GenerationRoute::MiniMaxAr,
+            GenerationRoute::CohereAr,
+            GenerationRoute::CohereSpec,
         ] {
             assert!(engine_lane_policy_admits(route, &plain, 0.0, false));
             assert!(engine_lane_policy_admits(route, &plain, 0.7, true));

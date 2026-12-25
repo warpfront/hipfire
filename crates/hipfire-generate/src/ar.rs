@@ -3708,62 +3708,70 @@ pub fn generate(
             );
             return;
         }
-        GenerationRoute::CohereSpec => {
-            if crate::qwen::generate_dflash(
+        GenerationRoute::CohereAr | GenerationRoute::CohereSpec => {
+            if selected_route == GenerationRoute::CohereSpec {
+                if crate::qwen::generate_dflash(
+                    m,
+                    gpu,
+                    stdout,
+                    id,
+                    prompt,
+                    system_prompt,
+                    max_tokens,
+                    max_think_tokens,
+                    assistant_prefix,
+                    tools,
+                    messages_history,
+                    stop,
+                    min_tokens,
+                    temp,
+                    top_p,
+                    top_k,
+                    min_p.unwrap_or(0.0),
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    cactus_delta,
+                    request_seed as u64,
+                    reasoning_effort,
+                    enable_thinking,
+                    false,
+                ) {
+                    return;
+                }
+            } else if logprobs_top_k.is_some() {
+                if crate::engine::runs_on_engine(selected_route) {
+                    crate::engine::fell_back(
+                        id,
+                        crate::engine::Fallback::NoAdmission,
+                        "logprobs requested",
+                    );
+                }
+            } else if crate::engine::cohere::try_run_cohere_engine(
                 m,
                 gpu,
                 stdout,
                 id,
                 prompt,
                 system_prompt,
-                max_tokens,
-                max_think_tokens,
-                assistant_prefix,
                 tools,
                 messages_history,
-                stop,
-                min_tokens,
-                temp,
-                top_p,
-                top_k,
-                min_p.unwrap_or(0.0),
-                repeat_penalty,
-                repeat_window,
-                presence_penalty,
-                frequency_penalty,
-                cactus_delta,
-                request_seed as u64,
-                reasoning_effort,
-                enable_thinking,
-                false,
+                max_think_tokens,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    ..hipfire_runtime::sampler::SamplerConfig::greedy()
+                },
+                max_tokens,
+                request_seed,
             ) {
                 return;
             }
-            let _ = (
-                budget_alert_at_tok,
-                budget_alert_text,
-                assistant_prefix,
-                think_mode,
-            );
-            let _ = (repeat_penalty, repeat_window);
-            crate::dense::generate_cohere2moe(
-                m,
-                gpu,
-                stdout,
-                id,
-                prompt,
-                system_prompt,
-                temp,
-                top_p,
-                max_tokens,
-                max_think_tokens,
-                tools,
-                messages_history,
-                request_seed,
-            );
-            return;
-        }
-        GenerationRoute::CohereAr => {
+            // A legacy fallback overwrites KV outside the engine's live record.
+            if let Some(state) = m.state.as_deref_mut() {
+                state.session_commit_live(&[]);
+            }
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,

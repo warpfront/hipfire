@@ -230,6 +230,20 @@ impl LaneDrafter for NgramLane {
         WindowCapture::Picks
     }
 
+    fn replace_seed(&mut self, position: usize, token: u32) -> Result<(), String> {
+        let index = position
+            .checked_sub(self.drafter.prompt.len())
+            .filter(|&i| i < self.history.len())
+            .ok_or("n-gram intervention outside the verified prefix")?;
+        self.history.truncate(index);
+        self.history.push(token);
+        // A rejected suffix may have taught the cache a false continuation.
+        self.drafter.ngram = NgramCache::new(self.drafter.ngram.min_count);
+        self.drafter.ngram.observe_many(&self.drafter.prompt);
+        self.drafter.observe(&self.history[..1], &self.history[1..]);
+        Ok(())
+    }
+
     fn max_drafts(&self) -> usize {
         self.max_drafts
     }
@@ -691,6 +705,19 @@ mod tests {
             "unexpected err: {err}"
         );
         assert!(err.contains("ChainSpeculator"), "{err}");
+    }
+
+    #[test]
+    fn forced_seed_discards_the_rejected_tail_and_its_predictions() {
+        let mut chain = ChainSpeculator::new(NgramDrafter::new(1, 4).request_local(), 4, 64, false);
+        let mut lane = fork_lane(&mut chain).unwrap();
+        lane.seed_prompt(&[90, 91], 3).unwrap();
+        lane.commit_state(&[4, 5, 6, 7]);
+        assert_eq!(lane.drafter.ngram.predict(4, 5).unwrap().0, 6);
+        lane.replace_seed(5, 42).unwrap();
+        assert_eq!(lane.history, [3, 4, 5, 42]);
+        assert_eq!(lane.drafter.ngram.predict(4, 5).unwrap().0, 42);
+        assert!(lane.drafter.ngram.predict(5, 6).is_none());
     }
 
     #[test]

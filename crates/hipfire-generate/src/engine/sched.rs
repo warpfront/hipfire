@@ -168,6 +168,8 @@ pub trait Batch {
     ///
     /// [`MeshLanes::trim_window`]: hipfire_runtime::mesh_family::MeshLanes::trim_window
     fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String>;
+    /// The emitter corrected the unrun pick or cut a window short for a template.
+    fn replace_window_seed(&mut self, idx: usize, token: u32) -> Result<(), String>;
     /// Record how many requests hold state when `idx` also holds state.
     fn note_active_lanes(&mut self, idx: usize, active: usize);
     /// [`Emit::commit_prompt`] of `idx`.
@@ -216,6 +218,7 @@ struct Req {
 }
 
 struct ArEmit {
+    token: u32,
     verdict: Verdict,
     close: Vec<u32>,
     forward: bool,
@@ -626,7 +629,7 @@ impl Scheduler {
                     let run = self.run_mut(lidx);
                     if let Work::Decode { token: Some(token) } = run.next_work() {
                         let logits = !run.greedy();
-                        if self.stream_ar(b, lidx, token, ended) {
+                        if let Some(token) = self.stream_ar(b, lidx, token, ended) {
                             lane_rows.push((lidx, token, logits));
                         }
                     }
@@ -822,6 +825,7 @@ impl Scheduler {
         let before = b.history(idx).len();
         let (verdict, close) = b.emit(idx, token)?;
         Ok(ArEmit {
+            token: b.history(idx).get(before).copied().unwrap_or(token),
             verdict,
             close,
             forward: verdict == Verdict::Continue || b.history(idx).len() != before,
@@ -835,7 +839,7 @@ impl Scheduler {
         idx: usize,
         token: u32,
         ended: &mut Vec<Ended>,
-    ) -> bool {
+    ) -> Option<u32> {
         let req = self.reqs[idx].as_mut().expect("a lane request is live");
         match req
             .ahead
@@ -854,15 +858,16 @@ impl Scheduler {
                     unreachable!("a terminal verdict finishes the request");
                 };
                 ended.push(self.end(idx, Exit::Finished(finish)));
-                false
+                None
             }
             Ok(emitted) => {
+                let token = emitted.token;
                 req.ahead = Some(Ok(emitted));
-                true
+                Some(token)
             }
             Err(error) => {
                 ended.push(self.end(idx, Exit::Failed(error)));
-                false
+                None
             }
         }
     }
@@ -889,11 +894,17 @@ impl Scheduler {
             match run.next_work() {
                 // A window commits at most its drafts plus one.
                 Work::Decode { token: Some(_) } if window => {
-                    windows.push((idx, run.remaining() - 1));
+                    // A forced marker still needs the seed row, but no proposals.
+                    let drafts = if run.forced.is_empty() {
+                        run.remaining() - 1
+                    } else {
+                        0
+                    };
+                    windows.push((idx, drafts));
                 }
                 Work::Decode { token: Some(token) } => {
                     let logits = !run.greedy();
-                    if self.stream_ar(b, idx, token, ended) {
+                    if let Some(token) = self.stream_ar(b, idx, token, ended) {
                         rows.push((idx, token, logits));
                     }
                 }
@@ -981,15 +992,25 @@ impl Scheduler {
         trim: Option<usize>,
         ended: &mut Vec<Ended>,
     ) -> bool {
-        let continues = match b.emit(idx, token) {
-            // Template tokens are never forced on a window lane
-            // ([`Batch::lane_takes`]).
-            Ok((_, close)) if !close.is_empty() => {
-                Err("a window lane was forced template tokens".to_string())
+        let next = self.run_mut(idx).forced.pop_front().unwrap_or(token);
+        let before = b.history(idx).len();
+        let continues = b.emit(idx, next).and_then(|(verdict, close)| {
+            let emitted = b.history(idx).get(before).copied().unwrap_or(next);
+            let run = self.run_mut(idx);
+            if !run.apply_window_token(emitted, verdict) {
+                return Ok(false);
             }
-            Ok((verdict, _)) => Ok(self.run_mut(idx).apply_window_token(token, verdict)),
-            Err(error) => Err(error),
-        };
+            if emitted == token && close.is_empty() {
+                return Ok(true);
+            }
+            // Only the seed and earlier accepted tokens belong in KV.
+            if let Some(kept) = trim {
+                b.trim_window(idx, kept)?;
+            }
+            b.replace_window_seed(idx, emitted)?;
+            run.forced.extend(close);
+            Ok(false)
+        });
         match continues {
             Ok(true) => true,
             Ok(false) => {
@@ -1217,6 +1238,7 @@ mod tests {
         abort_at_emit: Option<u32>,
         decode_fails: Option<u32>,
         uncommitted_eos: Option<u32>,
+        replace_second: bool,
         counted_stop: Option<u32>,
     }
 
@@ -1634,6 +1656,11 @@ mod tests {
             Ok(())
         }
 
+        fn replace_window_seed(&mut self, idx: usize, token: u32) -> Result<(), String> {
+            self.seeds.insert(idx, token);
+            Ok(())
+        }
+
         fn commit_prompt(&mut self, idx: usize) {
             self.history.insert(idx, self.prompts[&idx].clone());
         }
@@ -1646,6 +1673,9 @@ mod tests {
             if self.abort_at_emit == Some(token) {
                 self.aborted.insert(idx, true);
             }
+            let replace =
+                self.replace_second && self.emitted.get(&idx).is_some_and(|e| e.len() == 1);
+            let token = if replace { 41 } else { token };
             self.emitted.entry(idx).or_default().push(token);
             let uncommitted = self.uncommitted_eos == Some(token);
             if !uncommitted {
@@ -1658,7 +1688,7 @@ mod tests {
             } else {
                 Verdict::Continue
             };
-            Ok((verdict, Vec::new()))
+            Ok((verdict, if replace { vec![42] } else { Vec::new() }))
         }
 
         fn history(&self, idx: usize) -> &[u32] {
@@ -2147,6 +2177,40 @@ mod tests {
                     e.drafting.is_some(),
                     e.place == Place::Resident && e.idx != 1
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_markers_replace_a_pick_before_the_next_lane_forward() {
+        for windows in [false, true] {
+            let mut b = fake(&prompts(), 4, 4);
+            b.replace_second = true;
+            b.eos = u32::MAX;
+            b.windows = windows;
+            b.sampled.clear();
+            if windows {
+                b.spec = vec![0, 2];
+            }
+            let mut s = Scheduler::default();
+            s.admit(0);
+            s.admit(2);
+            let ended = run_all(&mut s, &mut b);
+            assert!(b.calls.contains(&if windows {
+                Call::Windows(vec![0, 2])
+            } else {
+                Call::Lanes(vec![0, 2])
+            }));
+            for e in ended {
+                assert!(matches!(
+                    e.exit,
+                    Exit::Finished(super::super::Finish::Length)
+                ));
+                let emitted = &b.emitted[&e.idx];
+                assert_eq!(&emitted[1..3], &[41, 42]);
+                let state = &b.state[&e.idx];
+                assert_eq!(state, &b.history[&e.idx][..state.len()]);
+                assert_eq!(emitted[3], pick(&state[..b.prompts[&e.idx].len() + 3]));
             }
         }
     }

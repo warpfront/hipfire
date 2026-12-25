@@ -4527,12 +4527,9 @@ fn load_cohere2moe(
     };
     let (chat_template, chat_template_source) = resolve_chat_template(&hfq, path);
     Ok(LoadedModel {
-        state: Some(Box::new(Cohere2MoeBundle {
-            config,
-            weights,
-            state,
-            eos_tok,
-        })),
+        state: Some(Box::new(Cohere2MoeBundle::new(
+            config, weights, state, eos_tok,
+        ))),
         ..LoadedModel::skeleton(
             hfq.arch_id,
             tokenizer,

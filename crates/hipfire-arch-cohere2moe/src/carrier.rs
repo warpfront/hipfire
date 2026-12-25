@@ -49,12 +49,7 @@ pub fn load_cohere2moe_bundle(
                     .or_else(|| try_one("<|endoftext|>"))
                     .unwrap_or(255001)
             };
-            Ok(Cohere2MoeBundle {
-                config,
-                weights,
-                state,
-                eos_tok,
-            })
+            Ok(Cohere2MoeBundle::new(config, weights, state, eos_tok))
         }
         ModelSource::Dir(_) => Err(
             "cohere2moe: safetensors-directory loading is unsupported — convert first with \
