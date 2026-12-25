@@ -519,7 +519,12 @@ fn emit(file: &mut std::fs::File, record: &Value) -> R<()> {
 
 /// S5's whole-model canonical schema, without allocating a reference model.
 /// Capture families are optional, but when live must cover every GDN layer.
-fn canonical_rows(bundle: &Qwen4Bundle, digests: Vec<Vec<(String, String)>>) -> R<Vec<Value>> {
+fn canonical_rows(
+    layers: &[LayerType],
+    ple: bool,
+    carry: bool,
+    digests: Vec<Vec<(String, String)>>,
+) -> R<Vec<Value>> {
     let mut union = BTreeMap::new();
     for (rank, digest) in digests.into_iter().enumerate() {
         for (key, value) in digest {
@@ -536,12 +541,15 @@ fn canonical_rows(bundle: &Qwen4Bundle, digests: Vec<Vec<(String, String)>>) -> 
             .into_iter()
             .map(str::to_owned)
             .collect();
-    if bundle.config.ple.is_some() {
+    if ple {
         expected.insert("ple_conv".into());
     }
-    for (layer, kind) in bundle.config.layer_types.iter().enumerate() {
+    for (layer, kind) in layers.iter().enumerate() {
         expected.insert(format!("layer[L{layer}].position"));
         let (prefix, fields): (&str, &[&str]) = match kind {
+            LayerType::LinearAttention if carry => {
+                ("gdn", &["live", "recurrent", "conv", "stream", "carry"])
+            }
             LayerType::LinearAttention => ("gdn", &["live", "recurrent", "conv"]),
             LayerType::FullAttention => (
                 "qsa",
@@ -580,6 +588,40 @@ fn canonical_rows(bundle: &Qwen4Bundle, digests: Vec<Vec<(String, String)>>) -> 
         .collect())
 }
 
+#[test]
+fn canonical_carry_requires_both_keys_on_every_linear_layer() {
+    let layers = [LayerType::LinearAttention, LayerType::LinearAttention];
+    let mut rows = vec![];
+    for key in ["ple_history.previous", "ple_history.eos", "hyper_feedback"] {
+        rows.push((key.to_owned(), String::new()));
+    }
+    for layer in 0..2 {
+        rows.push((format!("layer[L{layer}].position"), String::new()));
+        for field in ["live", "recurrent", "conv"] {
+            rows.push((format!("gdn[L{layer}].{field}"), String::new()));
+        }
+    }
+    assert!(canonical_rows(&layers, false, false, vec![rows.clone()]).is_ok());
+    let extra: Vec<_> = [
+        "gdn[L0].stream",
+        "gdn[L0].carry",
+        "gdn[L1].stream",
+        "gdn[L1].carry",
+    ]
+    .map(|key| (key.to_owned(), String::new()))
+    .into();
+    assert!(canonical_rows(&layers, false, true, vec![rows.clone(), extra.clone()]).is_ok());
+    assert!(canonical_rows(&layers, false, false, vec![rows.clone(), extra.clone()]).is_err());
+    for i in 0..extra.len() {
+        let mut partial = extra.clone();
+        partial.remove(i);
+        assert!(canonical_rows(&layers, false, true, vec![rows.clone(), partial]).is_err());
+    }
+    assert!(canonical_rows(&layers, false, true, vec![rows.clone()]).is_err());
+    rows.push(extra[0].clone());
+    assert!(canonical_rows(&layers, false, true, vec![rows, extra]).is_err());
+}
+
 fn pp_state_rows(bundle: &Qwen4Bundle, gpus: &mut Gpus, canonical: bool) -> R<Vec<Vec<Value>>> {
     let states: Vec<_> = bundle
         .pp_band_states()
@@ -588,6 +630,7 @@ fn pp_state_rows(bundle: &Qwen4Bundle, gpus: &mut Gpus, canonical: bool) -> R<Ve
     if states.len() != gpus.devices.len() {
         return Err("PP state/device band counts disagree".into());
     }
+    let carry = states.iter().any(|state| state.gdn_stream_plan().is_some());
     let digests = states
         .into_iter()
         .zip(&mut gpus.devices)
@@ -601,7 +644,12 @@ fn pp_state_rows(bundle: &Qwen4Bundle, gpus: &mut Gpus, canonical: bool) -> R<Ve
         })
         .collect::<R<Vec<_>>>()?;
     if canonical {
-        Ok(vec![canonical_rows(bundle, digests)?])
+        Ok(vec![canonical_rows(
+            &bundle.config.layer_types,
+            bundle.config.ple.is_some(),
+            carry,
+            digests,
+        )?])
     } else {
         Ok(digests
             .into_iter()
@@ -636,7 +684,9 @@ fn mtp_state_rows(
     let rows = |bundle: &mut Qwen4Bundle, gpu: &mut Gpu| -> R<Vec<Value>> {
         let mut rows: Vec<Value> = if canonical {
             canonical_rows(
-                bundle,
+                &bundle.config.layer_types,
+                bundle.config.ple.is_some(),
+                bundle.state.gdn_stream_plan().is_some(),
                 vec![bundle.state.canonical_digest_rows(gpu).map_err(e)?],
             )?
         } else {
@@ -1349,7 +1399,9 @@ fn run() -> R<()> {
                         let rows = |bundle: &mut Qwen4Bundle, gpu: &mut Gpu| -> R<Vec<Value>> {
                             if args.canonical_state {
                                 canonical_rows(
-                                    bundle,
+                                    &bundle.config.layer_types,
+                                    bundle.config.ple.is_some(),
+                                    bundle.state.gdn_stream_plan().is_some(),
                                     vec![bundle.state.canonical_digest_rows(gpu).map_err(e)?],
                                 )
                             } else {
