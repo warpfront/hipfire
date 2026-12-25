@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 tibcsi0407
+// hipfire — see LICENSE and NOTICE in the project root.
+
+use std::ffi::c_void;
+
+use hip_bridge::DeviceBuffer;
+use rdna_compute::gemv::{nemochonk_moe_down_check, nemochonk_moe_up_check};
+use rdna_compute::kernels;
+use rdna_compute::moe::{nemochonk_comb_norm_check, nemochonk_router_top10_check};
+use rdna_compute::norm::{
+    nemochonk_conv_seq_check, nemochonk_gdp_decay_beta_check, nemochonk_gdp_norm_check,
+    nemochonk_gdp_scan_check, nemochonk_wide_read_check, nemochonk_wide_write_check,
+    relu_clamp_sq_check,
+};
+use rdna_compute::{DType, GpuTensor};
+
+struct MetadataTensor {
+    _storage: Box<[u8]>,
+    tensor: GpuTensor,
+}
+
+impl MetadataTensor {
+    fn new(len: usize, dtype: DType) -> Self {
+        let mut storage = vec![0u8; len * 4].into_boxed_slice();
+        let ptr = storage.as_mut_ptr() as *mut c_void;
+        let tensor = GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(ptr, storage.len()) },
+            shape: vec![len],
+            dtype,
+        };
+        Self {
+            _storage: storage,
+            tensor,
+        }
+    }
+
+    fn alias(&self, len: usize, dtype: DType) -> GpuTensor {
+        GpuTensor {
+            buf: unsafe { DeviceBuffer::from_raw(self.tensor.buf.as_ptr(), len * 4) },
+            shape: vec![len],
+            dtype,
+        }
+    }
+}
+
+#[test]
+fn wide_shape_checks() {
+    let streams = MetadataTensor::new(192, DType::F32);
+    let read_logit = MetadataTensor::new(3, DType::F32);
+    let norm = MetadataTensor::new(32, DType::F32);
+    let out = MetadataTensor::new(64, DType::F32);
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &read_logit.tensor,
+        &norm.tensor,
+        &out.tensor,
+        2,
+        1.0e-5,
+    )
+    .is_ok());
+
+    let update = MetadataTensor::new(64, DType::F32);
+    let write_logit = MetadataTensor::new(3, DType::F32);
+    let retention_logit = MetadataTensor::new(3, DType::F32);
+    assert!(nemochonk_wide_write_check(
+        &streams.tensor,
+        &update.tensor,
+        &write_logit.tensor,
+        &retention_logit.tensor,
+        0.1,
+        2,
+    )
+    .is_ok());
+
+    let zero = MetadataTensor::new(0, DType::F32);
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &read_logit.tensor,
+        &zero.tensor,
+        &out.tensor,
+        2,
+        1.0e-5,
+    )
+    .is_err());
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &read_logit.tensor,
+        &norm.tensor,
+        &out.tensor,
+        0,
+        1.0e-5,
+    )
+    .is_err());
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &read_logit.tensor,
+        &norm.tensor,
+        &out.tensor,
+        2,
+        0.0,
+    )
+    .is_err());
+
+    let short_logits = MetadataTensor::new(2, DType::F32);
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &short_logits.tensor,
+        &norm.tensor,
+        &out.tensor,
+        2,
+        1.0e-5,
+    )
+    .is_err());
+    let short_streams = MetadataTensor::new(191, DType::F32);
+    assert!(nemochonk_wide_read_check(
+        &short_streams.tensor,
+        &read_logit.tensor,
+        &norm.tensor,
+        &out.tensor,
+        2,
+        1.0e-5,
+    )
+    .is_err());
+    let bf16_logits = MetadataTensor::new(3, DType::BF16);
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &bf16_logits.tensor,
+        &norm.tensor,
+        &out.tensor,
+        2,
+        1.0e-5,
+    )
+    .is_err());
+    let out_alias = streams.alias(64, DType::F32);
+    assert!(nemochonk_wide_read_check(
+        &streams.tensor,
+        &read_logit.tensor,
+        &norm.tensor,
+        &out_alias,
+        2,
+        1.0e-5,
+    )
+    .is_err());
+
+    assert!(nemochonk_wide_write_check(
+        &streams.tensor,
+        &update.tensor,
+        &write_logit.tensor,
+        &retention_logit.tensor,
+        0.1,
+        0,
+    )
+    .is_err());
+    let update_alias = streams.alias(64, DType::F32);
+    assert!(nemochonk_wide_write_check(
+        &streams.tensor,
+        &update_alias,
+        &write_logit.tensor,
+        &retention_logit.tensor,
+        0.1,
+        2,
+    )
+    .is_err());
+    assert!(nemochonk_wide_write_check(
+        &short_streams.tensor,
+        &update.tensor,
+        &write_logit.tensor,
+        &retention_logit.tensor,
+        0.1,
+        2,
+    )
+    .is_err());
+}
+
+#[test]
+fn wide_source_entries() {
+    let read = kernels::NEMOCHONK_WIDE_READ_SRC;
+    assert_eq!(read.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(read.contains("void nemochonk_wide_read("));
+    assert!(read.contains("sigmoid"));
+    assert!(read.contains("rsqrtf"));
+    assert!(read.contains("(w0 * s0 + w1 * s1) + w2 * s2"));
+    assert!(read.contains("sdata[0] / (float)dim + eps"));
+
+    let write = kernels::NEMOCHONK_WIDE_WRITE_SRC;
+    assert_eq!(write.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(write.contains("void nemochonk_wide_write("));
+    assert!(write.contains("sigmoid"));
+    assert!(write.contains("keep"));
+    assert!(write.contains("gain"));
+    assert!(write.contains("max_forget"));
+    assert!(write.contains("-retention_logit"));
+}
+
+#[test]
+fn gdp_shape_checks() {
+    let channels = 4;
+    let tokens = 5;
+    let raw = MetadataTensor::new(tokens * channels, DType::F32);
+    let weight = MetadataTensor::new(4 * channels, DType::F32);
+    let ring = MetadataTensor::new(3 * channels, DType::F32);
+    let post = MetadataTensor::new(tokens * channels, DType::F32);
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &weight.tensor,
+        &ring.tensor,
+        &post.tensor,
+        channels,
+        tokens,
+    )
+    .is_ok());
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &weight.tensor,
+        &ring.tensor,
+        &post.tensor,
+        0,
+        tokens,
+    )
+    .is_err());
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &weight.tensor,
+        &ring.tensor,
+        &post.tensor,
+        channels,
+        0,
+    )
+    .is_err());
+    let short_ring = MetadataTensor::new(3 * channels - 1, DType::F32);
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &weight.tensor,
+        &short_ring.tensor,
+        &post.tensor,
+        channels,
+        tokens,
+    )
+    .is_err());
+    let short_raw = MetadataTensor::new(tokens * channels - 1, DType::F32);
+    assert!(nemochonk_conv_seq_check(
+        &short_raw.tensor,
+        &weight.tensor,
+        &ring.tensor,
+        &post.tensor,
+        channels,
+        tokens,
+    )
+    .is_err());
+    let bf16_weight = MetadataTensor::new(4 * channels, DType::BF16);
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &bf16_weight.tensor,
+        &ring.tensor,
+        &post.tensor,
+        channels,
+        tokens,
+    )
+    .is_err());
+    let raw_alias = raw.alias(tokens * channels, DType::F32);
+    assert!(nemochonk_conv_seq_check(
+        &raw.tensor,
+        &weight.tensor,
+        &ring.tensor,
+        &raw_alias,
+        channels,
+        tokens,
+    )
+    .is_ok());
+
+    let norm_len = tokens * 24 * 64;
+    let x = MetadataTensor::new(norm_len, DType::F32);
+    let o_norm = MetadataTensor::new(24 * 64, DType::F32);
+    let out = MetadataTensor::new(norm_len, DType::F32);
+    let eps = 1.0e-5;
+    assert!(nemochonk_gdp_norm_check(&x.tensor, &o_norm.tensor, &out.tensor, tokens, eps,).is_ok());
+    assert!(nemochonk_gdp_norm_check(&x.tensor, &o_norm.tensor, &out.tensor, 0, eps,).is_err());
+    assert!(
+        nemochonk_gdp_norm_check(&x.tensor, &o_norm.tensor, &out.tensor, tokens, 0.0,).is_err()
+    );
+    let short_x = MetadataTensor::new(norm_len - 1, DType::F32);
+    assert!(
+        nemochonk_gdp_norm_check(&short_x.tensor, &o_norm.tensor, &out.tensor, tokens, eps,)
+            .is_err()
+    );
+    let short_o_norm = MetadataTensor::new(24 * 64 - 1, DType::F32);
+    assert!(
+        nemochonk_gdp_norm_check(&x.tensor, &short_o_norm.tensor, &out.tensor, tokens, eps,)
+            .is_err()
+    );
+    let out_alias = o_norm.alias(24 * 64, DType::F32);
+    assert!(nemochonk_gdp_norm_check(&x.tensor, &o_norm.tensor, &out_alias, tokens, eps,).is_err());
+    let x_alias = x.alias(norm_len, DType::F32);
+    assert!(nemochonk_gdp_norm_check(&x.tensor, &o_norm.tensor, &x_alias, tokens, eps,).is_ok());
+
+    let state_len = 24 * 64 * 128;
+    let q_len = tokens * 24 * 128;
+    let k_len = tokens * 72 * 128;
+    let v_len = tokens * 72 * 64;
+    let decay_len = tokens * 24;
+    let beta_len = tokens * 72;
+    let ov_len = tokens * 24 * 64;
+    let state = MetadataTensor::new(state_len, DType::F32);
+    let q_norm = MetadataTensor::new(q_len, DType::F32);
+    let k_norm = MetadataTensor::new(k_len, DType::F32);
+    let v_post = MetadataTensor::new(v_len, DType::F32);
+    let decay = MetadataTensor::new(decay_len, DType::F32);
+    let beta = MetadataTensor::new(beta_len, DType::F32);
+    let ov = MetadataTensor::new(ov_len, DType::F32);
+    assert!(nemochonk_gdp_scan_check(
+        &state.tensor,
+        &q_norm.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &beta.tensor,
+        &ov.tensor,
+        tokens,
+    )
+    .is_ok());
+    assert!(nemochonk_gdp_scan_check(
+        &state.tensor,
+        &q_norm.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &beta.tensor,
+        &ov.tensor,
+        0,
+    )
+    .is_err());
+    let short_state = MetadataTensor::new(state_len - 1, DType::F32);
+    assert!(nemochonk_gdp_scan_check(
+        &short_state.tensor,
+        &q_norm.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &beta.tensor,
+        &ov.tensor,
+        tokens,
+    )
+    .is_err());
+    let short_q = MetadataTensor::new(q_len - 1, DType::F32);
+    assert!(nemochonk_gdp_scan_check(
+        &state.tensor,
+        &short_q.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &beta.tensor,
+        &ov.tensor,
+        tokens,
+    )
+    .is_err());
+    let bf16_beta = MetadataTensor::new(beta_len, DType::BF16);
+    assert!(nemochonk_gdp_scan_check(
+        &state.tensor,
+        &q_norm.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &bf16_beta.tensor,
+        &ov.tensor,
+        tokens,
+    )
+    .is_err());
+    let ov_alias = state.alias(ov_len, DType::F32);
+    assert!(nemochonk_gdp_scan_check(
+        &state.tensor,
+        &q_norm.tensor,
+        &k_norm.tensor,
+        &v_post.tensor,
+        &decay.tensor,
+        &beta.tensor,
+        &ov_alias,
+        tokens,
+    )
+    .is_err());
+
+    let decay_raw = MetadataTensor::new(decay_len, DType::F32);
+    let dt_bias = MetadataTensor::new(24, DType::F32);
+    let a_log = MetadataTensor::new(24, DType::F32);
+    let beta_raw = MetadataTensor::new(beta_len, DType::F32);
+    let decay_out = MetadataTensor::new(decay_len, DType::F32);
+    let beta_out = MetadataTensor::new(beta_len, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_out.tensor,
+        tokens,
+    )
+    .is_ok());
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_out.tensor,
+        0,
+    )
+    .is_err());
+    let short_decay_raw = MetadataTensor::new(decay_len - 1, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &short_decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_out.tensor,
+        tokens,
+    )
+    .is_err());
+    let short_dt_bias = MetadataTensor::new(23, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &short_dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_out.tensor,
+        tokens,
+    )
+    .is_err());
+    let short_beta_raw = MetadataTensor::new(beta_len - 1, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &short_beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_out.tensor,
+        tokens,
+    )
+    .is_err());
+    let decay_alias = decay_raw.alias(decay_len, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_alias,
+        &beta_out.tensor,
+        tokens,
+    )
+    .is_ok());
+    let beta_alias = beta_raw.alias(beta_len, DType::F32);
+    assert!(nemochonk_gdp_decay_beta_check(
+        &decay_raw.tensor,
+        &dt_bias.tensor,
+        &a_log.tensor,
+        &beta_raw.tensor,
+        &decay_out.tensor,
+        &beta_alias,
+        tokens,
+    )
+    .is_ok());
+}
+
+#[test]
+fn gdp_source_entries() {
+    let conv = kernels::NEMOCHONK_CONV_SEQ_SRC;
+    assert_eq!(conv.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(conv.contains("void nemochonk_conv_seq("));
+    assert!(conv.contains("w[c*4+3]"));
+    assert!(conv.contains("ring[c*3"));
+    assert!(conv.contains("expf(-y)"));
+    assert!(conv.contains("y * sigmoid"));
+
+    let norm = kernels::NEMOCHONK_GDP_NORM_SRC;
+    assert_eq!(norm.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(norm.contains("void nemochonk_gdp_norm("));
+    assert!(norm.contains("sdata[0] / 64.0f + eps"));
+    assert!(norm.contains("(value * inv) * o_norm"));
+
+    let scan = kernels::NEMOCHONK_GDP_SCAN_SRC;
+    assert_eq!(scan.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(scan.contains("void nemochonk_gdp_scan("));
+    assert!(scan.contains("for (int j = 0; j < 3; ++j)"));
+    assert!(scan.contains("expf(decay"));
+
+    let decay_beta = kernels::NEMOCHONK_GDP_DECAY_BETA_SRC;
+    assert_eq!(
+        decay_beta.matches("extern \"C\" __global__ void").count(),
+        1
+    );
+    assert!(decay_beta.contains("void nemochonk_gdp_decay_beta("));
+    assert!(decay_beta.contains("nemo_decay_softplus"));
+    assert!(decay_beta.contains("x > 20.0f"));
+    assert!(decay_beta.contains("x < -20.0f"));
+    assert!(decay_beta.contains("expf(-beta_raw[i])"));
+}
+
+#[test]
+fn card3_shape_checks() {
+    let activation = MetadataTensor::new(257, DType::F32);
+    assert!(relu_clamp_sq_check(&activation.tensor, 16.0).is_ok());
+    assert!(relu_clamp_sq_check(&activation.tensor, 0.0).is_err());
+    assert!(relu_clamp_sq_check(&activation.tensor, f32::NAN).is_err());
+    let empty = MetadataTensor::new(0, DType::F32);
+    assert!(relu_clamp_sq_check(&empty.tensor, 16.0).is_err());
+    let bf16_activation = MetadataTensor::new(257, DType::BF16);
+    assert!(relu_clamp_sq_check(&bf16_activation.tensor, 16.0).is_err());
+    let activation_storage = MetadataTensor::new(256, DType::F32);
+    let short_activation = GpuTensor {
+        buf: unsafe { DeviceBuffer::from_raw(activation_storage.tensor.buf.as_ptr(), 256 * 4) },
+        shape: vec![257],
+        dtype: DType::F32,
+    };
+    assert!(relu_clamp_sq_check(&short_activation, 16.0).is_err());
+
+    let tokens = 2;
+    let experts = 64;
+    let logits = MetadataTensor::new(tokens * experts, DType::F32);
+    let bias = MetadataTensor::new(experts, DType::F32);
+    let ids = MetadataTensor::new(tokens * 10, DType::Raw);
+    let wts = MetadataTensor::new(tokens * 10, DType::F32);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &bias.tensor,
+        &ids.tensor,
+        &wts.tensor,
+        tokens,
+    )
+    .is_ok());
+    let zero_logits = MetadataTensor::new(0, DType::F32);
+    let zero_ids = MetadataTensor::new(0, DType::Raw);
+    let zero_wts = MetadataTensor::new(0, DType::F32);
+    assert!(nemochonk_router_top10_check(
+        &zero_logits.tensor,
+        &bias.tensor,
+        &zero_ids.tensor,
+        &zero_wts.tensor,
+        0,
+    )
+    .is_ok());
+    let too_few_experts = MetadataTensor::new(9, DType::F32);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &too_few_experts.tensor,
+        &ids.tensor,
+        &wts.tensor,
+        tokens,
+    )
+    .is_err());
+    let short_ids = MetadataTensor::new(tokens * 10 - 1, DType::Raw);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &bias.tensor,
+        &short_ids.tensor,
+        &wts.tensor,
+        tokens,
+    )
+    .is_err());
+    let bf16_ids = MetadataTensor::new(tokens * 10, DType::BF16);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &bias.tensor,
+        &bf16_ids.tensor,
+        &wts.tensor,
+        tokens,
+    )
+    .is_err());
+    let ids_on_logits = logits.alias(tokens * 10, DType::Raw);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &bias.tensor,
+        &ids_on_logits,
+        &wts.tensor,
+        tokens,
+    )
+    .is_err());
+    let wts_on_ids = ids.alias(tokens * 10, DType::F32);
+    assert!(nemochonk_router_top10_check(
+        &logits.tensor,
+        &bias.tensor,
+        &ids.tensor,
+        &wts_on_ids,
+        tokens,
+    )
+    .is_err());
+
+    let width = 32;
+    let dn = MetadataTensor::new(tokens * 10 * width, DType::F32);
+    let combine_wts = MetadataTensor::new(tokens * 10, DType::F32);
+    let norm = MetadataTensor::new(width, DType::F32);
+    let out = MetadataTensor::new(tokens * width, DType::F32);
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out.tensor,
+        3.16,
+        1.0e-5,
+        tokens,
+    )
+    .is_ok());
+    let wide_dn = MetadataTensor::new(10 * 768, DType::F32);
+    let wide_wts = MetadataTensor::new(10, DType::F32);
+    let wide_norm = MetadataTensor::new(768, DType::F32);
+    let wide_out = MetadataTensor::new(768, DType::F32);
+    assert!(nemochonk_comb_norm_check(
+        &wide_dn.tensor,
+        &wide_wts.tensor,
+        &wide_norm.tensor,
+        &wide_out.tensor,
+        3.16,
+        1.0e-5,
+        1,
+    )
+    .is_ok());
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out.tensor,
+        3.16,
+        1.0e-5,
+        0,
+    )
+    .is_err());
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out.tensor,
+        3.16,
+        0.0,
+        tokens,
+    )
+    .is_err());
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out.tensor,
+        f32::NAN,
+        1.0e-5,
+        tokens,
+    )
+    .is_err());
+    let short_dn = MetadataTensor::new(tokens * 10 * width - 1, DType::F32);
+    assert!(nemochonk_comb_norm_check(
+        &short_dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out.tensor,
+        3.16,
+        1.0e-5,
+        tokens,
+    )
+    .is_err());
+    let bf16_norm = MetadataTensor::new(width, DType::BF16);
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &bf16_norm.tensor,
+        &out.tensor,
+        3.16,
+        1.0e-5,
+        tokens,
+    )
+    .is_err());
+    let out_on_dn = dn.alias(tokens * width, DType::F32);
+    assert!(nemochonk_comb_norm_check(
+        &dn.tensor,
+        &combine_wts.tensor,
+        &norm.tensor,
+        &out_on_dn,
+        3.16,
+        1.0e-5,
+        tokens,
+    )
+    .is_err());
+
+    let moe_tokens = 2;
+    let moe_k = 96;
+    let moe_rows = 3;
+    let moe_experts = 8;
+    let lat = MetadataTensor::new(moe_tokens * moe_k, DType::F32);
+    let up_ptrs = MetadataTensor::new(2 * moe_experts, DType::F32);
+    let moe_ids = MetadataTensor::new(moe_tokens * 10, DType::Raw);
+    let act = MetadataTensor::new(moe_tokens * 10 * moe_rows, DType::F32);
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_ok());
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        0.0,
+        moe_tokens,
+    )
+    .is_err());
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        0,
+    )
+    .is_err());
+    let short_act = MetadataTensor::new(moe_tokens * 10 * moe_rows - 1, DType::F32);
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &short_act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+    let bf16_lat = MetadataTensor::new(moe_tokens * moe_k, DType::BF16);
+    assert!(nemochonk_moe_up_check(
+        &bf16_lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+    let bf16_ptrs = MetadataTensor::new(2 * moe_experts, DType::BF16);
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &bf16_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+    let odd_ptrs = MetadataTensor::new(2 * moe_experts - 1, DType::F32);
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &odd_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+    let bad_k_lat = MetadataTensor::new(moe_tokens * 31, DType::F32);
+    assert!(nemochonk_moe_up_check(
+        &bad_k_lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act.tensor,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+    let act_on_lat = lat.alias(act.tensor.shape[0], DType::F32);
+    assert!(nemochonk_moe_up_check(
+        &lat.tensor,
+        &up_ptrs.tensor,
+        &moe_ids.tensor,
+        &act_on_lat,
+        16.0,
+        moe_tokens,
+    )
+    .is_err());
+
+    let down_act = MetadataTensor::new(moe_tokens * 10 * moe_k, DType::F32);
+    let down_ptrs = MetadataTensor::new(2 * moe_experts, DType::F32);
+    let dn = MetadataTensor::new(moe_tokens * 10 * moe_rows, DType::F32);
+    assert!(nemochonk_moe_down_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &moe_ids.tensor,
+        &dn.tensor,
+        moe_tokens,
+    )
+    .is_ok());
+    assert!(nemochonk_moe_down_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &moe_ids.tensor,
+        &dn.tensor,
+        0,
+    )
+    .is_err());
+    let short_dn = MetadataTensor::new(moe_tokens * 10 * moe_rows - 1, DType::F32);
+    assert!(nemochonk_moe_down_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &moe_ids.tensor,
+        &short_dn.tensor,
+        moe_tokens,
+    )
+    .is_err());
+    let bf16_down_act = MetadataTensor::new(moe_tokens * 10 * moe_k, DType::BF16);
+    assert!(nemochonk_moe_down_check(
+        &bf16_down_act.tensor,
+        &down_ptrs.tensor,
+        &moe_ids.tensor,
+        &dn.tensor,
+        moe_tokens,
+    )
+    .is_err());
+    let dn_on_act = down_act.alias(dn.tensor.shape[0], DType::F32);
+    assert!(nemochonk_moe_down_check(
+        &down_act.tensor,
+        &down_ptrs.tensor,
+        &moe_ids.tensor,
+        &dn_on_act,
+        moe_tokens,
+    )
+    .is_err());
+}
+
+#[test]
+fn card3_source_entries() {
+    let activation = kernels::RELU_CLAMP_SQ_SRC;
+    assert_eq!(
+        activation.matches("extern \"C\" __global__ void").count(),
+        1
+    );
+    assert!(activation.contains("void relu_clamp_sq("));
+    assert!(activation.contains("clamp * tanhf(t / clamp)"));
+    assert!(activation.contains("x[i] = y * y"));
+
+    let router = kernels::NEMOCHONK_ROUTER_TOP10_SRC;
+    assert_eq!(router.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(router.contains("void nemochonk_router_top10("));
+    assert!(router.contains("value + bias[i]"));
+    assert!(router.contains("bits >> 31"));
+    assert!(router.contains("a < b"));
+    assert!(router.contains("const float weight = sig[id]"));
+    assert!(router.contains("wsum += weight"));
+
+    let combine = kernels::NEMOCHONK_COMB_NORM_SRC;
+    assert_eq!(combine.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(combine.contains("void nemochonk_comb_norm("));
+    assert!(combine.contains("comb += wts"));
+    assert!(combine.contains("comb * routed_scale"));
+    assert!(combine.contains("ss / (float)dim + eps"));
+    assert!(combine.contains("(scomb[k] * scomb[dim]) * latent_norm[k]"));
+
+    let up = kernels::NEMOCHONK_MOE_UP_SRC;
+    assert_eq!(up.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(up.contains("void nemochonk_moe_up("));
+    assert!(up.contains("#define NEMO_MOE_UP_ROWS 8"));
+    assert!(up.contains("__launch_bounds__(32, 16)"));
+    assert!(up.contains("__shfl_down"));
+    assert!(up.contains("fmaf(s * 16384.0f, block_scale"));
+    assert!(up.contains("__builtin_memcpy"));
+    assert!(up.contains("float4"));
+    assert!(up.contains("0x000F000F"));
+    assert!(up.contains("__builtin_bit_cast"));
+    assert!(up.contains("0x00400000u"));
+    assert!(up.contains("expert >= (unsigned int)n_experts"));
+    assert!(up.contains("clamp * tanhf(s / clamp)"));
+    assert!(up.contains("y * y"));
+
+    let down = kernels::NEMOCHONK_MOE_DOWN_SRC;
+    assert_eq!(down.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(down.contains("void nemochonk_moe_down("));
+    assert!(down.contains("#define NEMO_MOE_DOWN_ROWS 8"));
+    assert!(down.contains("__launch_bounds__(32, 16)"));
+    assert!(down.contains("__shfl_down"));
+    assert!(down.contains("fmaf(s * 16384.0f, block_scale"));
+    assert!(down.contains("__builtin_memcpy"));
+    assert!(down.contains("float4"));
+    assert!(down.contains("0x000F000F"));
+    assert!(down.contains("__builtin_bit_cast"));
+    assert!(down.contains("0x00400000u"));
+    assert!(down.contains("expert >= (unsigned int)n_experts"));
+    assert!(!down.contains("tanhf"));
+}
+
+#[test]
+fn nemo_moe_grid_limits_rejected() {
+    // Fabricate huge extents with alias() over a one-word backing tensor:
+    // the shape checks and the grid check run before any buffer-size
+    // validation, so no allocation for the huge extents is needed.
+    let base = MetadataTensor::new(1, DType::F32);
+    let ptrs = base.alias(16, DType::F32);
+    let k = 32usize;
+
+    // rows.div_ceil(ROWS) * 32 exceeds u32 at one route.
+    let huge_rows = i32::MAX as usize;
+    let lat = base.alias(k, DType::F32);
+    let ids = base.alias(10, DType::Raw);
+    let act = base.alias(10 * huge_rows, DType::F32);
+    // Later checks would also refuse these fabricated tensors, so the message
+    // is what shows that the grid check is the one that did.
+    let refused = |result: Result<(), String>, what: &str| {
+        let error = result.expect_err("oversized grid accepted");
+        assert!(error.contains(what), "{error}");
+    };
+    refused(
+        nemochonk_moe_up_check(&lat, &ptrs, &ids, &act, 16.0, 1),
+        "row-group grid extent",
+    );
+
+    let down_act = base.alias(10 * k, DType::F32);
+    let dn = base.alias(10 * huge_rows, DType::F32);
+    refused(
+        nemochonk_moe_down_check(&down_act, &ptrs, &ids, &dn, 1),
+        "row-group grid extent",
+    );
+
+    // n_tokens * 10 exceeds u32 when n_tokens is i32::MAX.
+    let many_tokens = i32::MAX as usize;
+    let routes = many_tokens * 10;
+    let lat = base.alias(many_tokens * k, DType::F32);
+    let ids = base.alias(routes, DType::Raw);
+    let act = base.alias(routes, DType::F32);
+    refused(
+        nemochonk_moe_up_check(&lat, &ptrs, &ids, &act, 16.0, many_tokens),
+        "route grid extent",
+    );
+
+    let down_act = base.alias(routes * k, DType::F32);
+    let dn = base.alias(routes, DType::F32);
+    refused(
+        nemochonk_moe_down_check(&down_act, &ptrs, &ids, &dn, many_tokens),
+        "route grid extent",
+    );
+}

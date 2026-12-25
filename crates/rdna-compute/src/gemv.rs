@@ -3,6 +3,7 @@
 use crate::dispatch::{DType, Gpu, GpuTensor, FP8_GEMV_MIN_M};
 use crate::kernels;
 use crate::lane_wmma::{LaneWmmaMultiPart, LaneWmmaWeight};
+use crate::norm::{nemo_expect_f32, nemo_f32_bytes, nemo_overlaps, nemo_tensor_len};
 use crate::prefill_invariant::{
     few_row_groups, PrefillRouteIntent, FEW_ROW_ROUTE_ROWS, WIDE_VERIFY_MAX_ROWS,
 };
@@ -1399,6 +1400,389 @@ mod mq6_rows_split_tests {
         for rows in [0, 1, 2, 9] {
             assert_eq!(mq6_head_pk_config(true, rows, 248320, 2048), None);
         }
+    }
+}
+
+const NEMO_MOE_BLOCK_THREADS: usize = 32;
+const NEMO_MOE_UP_ROWS_PER_WAVE: usize = 8;
+const NEMO_MOE_DOWN_ROWS_PER_WAVE: usize = 8;
+const NEMO_MOE_MAX_EXPERTS: usize = 512;
+
+fn nemo_moe_expect_u32(t: &GpuTensor, expected: usize, what: &str) -> Result<(), String> {
+    let actual = nemo_tensor_len(t).map_err(|error| format!("{what}: {error}"))?;
+    if t.dtype != DType::Raw && t.dtype != DType::F32 {
+        return Err(format!("{what} must be a 32-bit raw or F32 storage tensor"));
+    }
+    let bytes = expected
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what}: byte extent overflows"))?;
+    let raw_byte_shape = t.dtype == DType::Raw && actual == bytes;
+    if actual != expected && !raw_byte_shape {
+        return Err(format!(
+            "{what} holds {actual} elements, expected {expected} 32-bit words"
+        ));
+    }
+    if t.buf.size() < bytes {
+        return Err(format!(
+            "{what} buffer holds {} bytes, needs {bytes}",
+            t.buf.size()
+        ));
+    }
+    Ok(())
+}
+
+// The existing expert ptr_table upload reserves two F32 words per u64 address.
+fn nemo_moe_ptr_table(t: &GpuTensor, what: &str) -> Result<usize, String> {
+    let words = nemo_tensor_len(t).map_err(|error| format!("{what}: {error}"))?;
+    if t.dtype != DType::F32 {
+        return Err(format!(
+            "{what} must use F32 storage for u64 pointers, got {:?}",
+            t.dtype
+        ));
+    }
+    if words == 0 || !words.is_multiple_of(2) {
+        return Err(format!("{what} must hold an even, nonzero u64 table"));
+    }
+    let experts = words / 2;
+    if experts > NEMO_MOE_MAX_EXPERTS {
+        return Err(format!("{what} exceeds {NEMO_MOE_MAX_EXPERTS} experts"));
+    }
+    let bytes = words
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what}: byte extent overflows"))?;
+    if t.buf.size() < bytes {
+        return Err(format!(
+            "{what} buffer holds {} bytes, needs {bytes}",
+            t.buf.size()
+        ));
+    }
+    Ok(experts)
+}
+
+// Grid is [rows.div_ceil(rows_per_wave), n_tokens * 10, 1] with a 32-lane
+// block, so both dimensions must fit u32.
+fn nemo_moe_check_grid(
+    rows: usize,
+    rows_per_wave: usize,
+    n_tokens: usize,
+    op: &str,
+) -> Result<(), String> {
+    let row_groups = rows.div_ceil(rows_per_wave);
+    row_groups
+        .checked_mul(NEMO_MOE_BLOCK_THREADS)
+        .filter(|&extent| extent <= u32::MAX as usize)
+        .ok_or_else(|| format!("{op}: row-group grid extent exceeds u32"))?;
+    n_tokens
+        .checked_mul(10)
+        .filter(|&routes| routes <= u32::MAX as usize)
+        .ok_or_else(|| format!("{op}: route grid extent exceeds u32"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod nemo_moe_rows_tests {
+    use super::{NEMO_MOE_DOWN_ROWS_PER_WAVE, NEMO_MOE_UP_ROWS_PER_WAVE};
+    use crate::kernels;
+
+    fn rows_define(source: &str, macro_name: &str) -> usize {
+        for line in source.lines() {
+            let Some(rest) = line.strip_prefix("#define ") else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            if parts.next() == Some(macro_name) {
+                return parts
+                    .next()
+                    .unwrap_or_else(|| panic!("{macro_name} has no value"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{macro_name} value is not a number"));
+            }
+        }
+        panic!("{macro_name} is not defined");
+    }
+
+    #[test]
+    fn nemo_moe_rows_match_kernel_defines() {
+        assert_eq!(
+            rows_define(kernels::NEMOCHONK_MOE_UP_SRC, "NEMO_MOE_UP_ROWS"),
+            NEMO_MOE_UP_ROWS_PER_WAVE
+        );
+        assert_eq!(
+            rows_define(kernels::NEMOCHONK_MOE_DOWN_SRC, "NEMO_MOE_DOWN_ROWS"),
+            NEMO_MOE_DOWN_ROWS_PER_WAVE
+        );
+    }
+}
+
+/// Pure host validation for [`Gpu::nemochonk_moe_up`].
+pub fn nemochonk_moe_up_check(
+    lat: &GpuTensor,
+    expert_ptrs_w1: &GpuTensor,
+    ids: &GpuTensor,
+    act: &GpuTensor,
+    clamp: f32,
+    n_tokens: usize,
+) -> Result<(), String> {
+    let op = "nemochonk_moe_up";
+    if n_tokens == 0 {
+        return Err(format!("{op}: T=0"));
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err(format!("{op}: T exceeds i32"));
+    }
+    if !clamp.is_finite() || clamp <= 0.0 {
+        return Err(format!("{op}: clamp must be finite and > 0"));
+    }
+    let routes = n_tokens
+        .checked_mul(10)
+        .ok_or_else(|| format!("{op}: T*10 overflows"))?;
+    let lat_len = nemo_tensor_len(lat).map_err(|error| format!("lat: {error}"))?;
+    if lat_len == 0 || lat_len % n_tokens != 0 {
+        return Err(format!("{op}: lat extent is not T*K"));
+    }
+    let latent = lat_len / n_tokens;
+    if latent == 0 || !latent.is_multiple_of(32) {
+        return Err(format!("{op}: expert K must be a nonzero multiple of 32"));
+    }
+    if latent > i32::MAX as usize {
+        return Err(format!("{op}: expert K exceeds i32"));
+    }
+    let act_len = nemo_tensor_len(act).map_err(|error| format!("act: {error}"))?;
+    if act_len == 0 || act_len % routes != 0 {
+        return Err(format!("{op}: act extent is not T*10*rows"));
+    }
+    let rows = act_len / routes;
+    if rows == 0 || rows > i32::MAX as usize {
+        return Err(format!("{op}: rows must be nonzero and fit i32"));
+    }
+    let output_len = routes
+        .checked_mul(rows)
+        .ok_or_else(|| format!("{op}: output extent overflows"))?;
+    if output_len != act_len {
+        return Err(format!("{op}: act extent mismatch"));
+    }
+    nemo_moe_check_grid(rows, NEMO_MOE_UP_ROWS_PER_WAVE, n_tokens, op)?;
+    let experts = nemo_moe_ptr_table(expert_ptrs_w1, "expert_ptrs_w1")?;
+    if experts > i32::MAX as usize {
+        return Err(format!("{op}: expert count exceeds i32"));
+    }
+    nemo_expect_f32(lat, lat_len, "lat")?;
+    nemo_moe_expect_u32(ids, routes, "ids")?;
+    nemo_expect_f32(act, output_len, "act")?;
+
+    let act_bytes = nemo_f32_bytes(output_len).map_err(|error| format!("{op}: {error}"))?;
+    let lat_bytes = nemo_f32_bytes(lat_len).map_err(|error| format!("{op}: {error}"))?;
+    let ids_bytes = nemo_f32_bytes(routes).map_err(|error| format!("{op}: {error}"))?;
+    let ptr_bytes = experts
+        .checked_mul(8)
+        .ok_or_else(|| format!("{op}: pointer table extent overflows"))?;
+    for (input, input_bytes, what) in [
+        (lat, lat_bytes, "lat"),
+        (expert_ptrs_w1, ptr_bytes, "expert_ptrs_w1"),
+        (ids, ids_bytes, "ids"),
+    ] {
+        if nemo_overlaps(act.buf.as_ptr(), act_bytes, input.buf.as_ptr(), input_bytes) {
+            return Err(format!("{op}: act overlaps {what}"));
+        }
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_moe_down`].
+pub fn nemochonk_moe_down_check(
+    act: &GpuTensor,
+    expert_ptrs_w2: &GpuTensor,
+    ids: &GpuTensor,
+    dn: &GpuTensor,
+    n_tokens: usize,
+) -> Result<(), String> {
+    let op = "nemochonk_moe_down";
+    if n_tokens == 0 {
+        return Err(format!("{op}: T=0"));
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err(format!("{op}: T exceeds i32"));
+    }
+    let routes = n_tokens
+        .checked_mul(10)
+        .ok_or_else(|| format!("{op}: T*10 overflows"))?;
+    let act_len = nemo_tensor_len(act).map_err(|error| format!("act: {error}"))?;
+    if act_len == 0 || act_len % routes != 0 {
+        return Err(format!("{op}: act extent is not T*10*K"));
+    }
+    let hidden = act_len / routes;
+    if hidden == 0 || !hidden.is_multiple_of(32) {
+        return Err(format!("{op}: expert K must be a nonzero multiple of 32"));
+    }
+    if hidden > i32::MAX as usize {
+        return Err(format!("{op}: expert K exceeds i32"));
+    }
+    let dn_len = nemo_tensor_len(dn).map_err(|error| format!("dn: {error}"))?;
+    if dn_len == 0 || dn_len % routes != 0 {
+        return Err(format!("{op}: dn extent is not T*10*rows"));
+    }
+    let rows = dn_len / routes;
+    if rows == 0 || rows > i32::MAX as usize {
+        return Err(format!("{op}: rows must be nonzero and fit i32"));
+    }
+    let output_len = routes
+        .checked_mul(rows)
+        .ok_or_else(|| format!("{op}: output extent overflows"))?;
+    if output_len != dn_len {
+        return Err(format!("{op}: dn extent mismatch"));
+    }
+    nemo_moe_check_grid(rows, NEMO_MOE_DOWN_ROWS_PER_WAVE, n_tokens, op)?;
+    let experts = nemo_moe_ptr_table(expert_ptrs_w2, "expert_ptrs_w2")?;
+    if experts > i32::MAX as usize {
+        return Err(format!("{op}: expert count exceeds i32"));
+    }
+    nemo_expect_f32(act, act_len, "act")?;
+    nemo_moe_expect_u32(ids, routes, "ids")?;
+    nemo_expect_f32(dn, output_len, "dn")?;
+
+    let dn_bytes = nemo_f32_bytes(output_len).map_err(|error| format!("{op}: {error}"))?;
+    let act_bytes = nemo_f32_bytes(act_len).map_err(|error| format!("{op}: {error}"))?;
+    let ids_bytes = nemo_f32_bytes(routes).map_err(|error| format!("{op}: {error}"))?;
+    let ptr_bytes = experts
+        .checked_mul(8)
+        .ok_or_else(|| format!("{op}: pointer table extent overflows"))?;
+    for (input, input_bytes, what) in [
+        (act, act_bytes, "act"),
+        (expert_ptrs_w2, ptr_bytes, "expert_ptrs_w2"),
+        (ids, ids_bytes, "ids"),
+    ] {
+        if nemo_overlaps(dn.buf.as_ptr(), dn_bytes, input.buf.as_ptr(), input_bytes) {
+            return Err(format!("{op}: dn overlaps {what}"));
+        }
+    }
+    Ok(())
+}
+
+impl Gpu {
+    /// Indexed HFP4G32 up projection with the clamped squared activation.
+    pub fn nemochonk_moe_up(
+        &mut self,
+        lat: &GpuTensor,
+        expert_ptrs_w1: &GpuTensor,
+        ids: &GpuTensor,
+        act: &GpuTensor,
+        clamp: f32,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_moe_up_check(lat, expert_ptrs_w1, ids, act, clamp, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_moe_up",
+            kernels::NEMOCHONK_MOE_UP_SRC,
+            "nemochonk_moe_up",
+        )?;
+
+        let latent = lat.numel() / n_tokens;
+        let rows = act.numel() / (n_tokens * 10);
+        let experts = expert_ptrs_w1.numel() / 2;
+        let mut lat_ptr = lat.buf.as_ptr();
+        let mut expert_ptrs_ptr = expert_ptrs_w1.buf.as_ptr();
+        let mut ids_ptr = ids.buf.as_ptr();
+        let mut act_ptr = act.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut latent_val = latent as i32;
+        let mut rows_val = rows as i32;
+        let mut experts_val = experts as i32;
+        let mut clamp_val = clamp;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut lat_ptr as *mut _ as *mut c_void,
+            &mut expert_ptrs_ptr as *mut _ as *mut c_void,
+            &mut ids_ptr as *mut _ as *mut c_void,
+            &mut act_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut latent_val as *mut _ as *mut c_void,
+            &mut rows_val as *mut _ as *mut c_void,
+            &mut experts_val as *mut _ as *mut c_void,
+            &mut clamp_val as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(NEMO_MOE_UP_ROWS_PER_WAVE);
+        self.launch_maybe_blob(
+            "nemochonk_moe_up",
+            [blocks as u32, (n_tokens * 10) as u32, 1],
+            [NEMO_MOE_BLOCK_THREADS as u32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(lat_ptr);
+                blob.push_ptr(expert_ptrs_ptr);
+                blob.push_ptr(ids_ptr);
+                blob.push_ptr(act_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(latent_val);
+                blob.push_i32(rows_val);
+                blob.push_i32(experts_val);
+                blob.push_f32(clamp_val);
+                blob
+            },
+        )
+    }
+
+    /// Indexed HFP4G32 down projection in route-rank order.
+    pub fn nemochonk_moe_down(
+        &mut self,
+        act: &GpuTensor,
+        expert_ptrs_w2: &GpuTensor,
+        ids: &GpuTensor,
+        dn: &GpuTensor,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_moe_down_check(act, expert_ptrs_w2, ids, dn, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_moe_down",
+            kernels::NEMOCHONK_MOE_DOWN_SRC,
+            "nemochonk_moe_down",
+        )?;
+
+        let hidden = act.numel() / (n_tokens * 10);
+        let rows = dn.numel() / (n_tokens * 10);
+        let experts = expert_ptrs_w2.numel() / 2;
+        let mut act_ptr = act.buf.as_ptr();
+        let mut expert_ptrs_ptr = expert_ptrs_w2.buf.as_ptr();
+        let mut ids_ptr = ids.buf.as_ptr();
+        let mut dn_ptr = dn.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut hidden_val = hidden as i32;
+        let mut rows_val = rows as i32;
+        let mut experts_val = experts as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut act_ptr as *mut _ as *mut c_void,
+            &mut expert_ptrs_ptr as *mut _ as *mut c_void,
+            &mut ids_ptr as *mut _ as *mut c_void,
+            &mut dn_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut hidden_val as *mut _ as *mut c_void,
+            &mut rows_val as *mut _ as *mut c_void,
+            &mut experts_val as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(NEMO_MOE_DOWN_ROWS_PER_WAVE);
+        self.launch_maybe_blob(
+            "nemochonk_moe_down",
+            [blocks as u32, (n_tokens * 10) as u32, 1],
+            [NEMO_MOE_BLOCK_THREADS as u32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(act_ptr);
+                blob.push_ptr(expert_ptrs_ptr);
+                blob.push_ptr(ids_ptr);
+                blob.push_ptr(dn_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(hidden_val);
+                blob.push_i32(rows_val);
+                blob.push_i32(experts_val);
+                blob
+            },
+        )
     }
 }
 

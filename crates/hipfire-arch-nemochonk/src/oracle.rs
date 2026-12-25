@@ -407,7 +407,7 @@ fn matvec(w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> {
     y
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = 0.0f64;
     for i in 0..a.len() {
         sum += a[i] as f64 * b[i] as f64;
@@ -415,7 +415,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum as f32
 }
 
-fn wide_read(
+pub(crate) fn wide_read(
     streams: &[Vec<f32>; 3],
     read_logit: &[f32; 3],
     norm: &[f32],
@@ -441,7 +441,7 @@ fn wide_read(
     out
 }
 
-fn wide_write(
+pub(crate) fn wide_write(
     streams: &mut [Vec<f32>; 3],
     update: &[f32],
     write_logit: &[f32; 3],
@@ -458,13 +458,19 @@ fn wide_write(
     }
 }
 
-struct GdpRings {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
+pub(crate) struct GdpRings {
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
 }
 
-fn conv_silu(raw: &[f32], w: &[f32], ring: &mut [f32], channels: usize, kernel: usize) -> Vec<f32> {
+pub(crate) fn conv_silu(
+    raw: &[f32],
+    w: &[f32],
+    ring: &mut [f32],
+    channels: usize,
+    kernel: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; channels];
     let hist = kernel.saturating_sub(1);
     for c in 0..channels {
@@ -485,7 +491,7 @@ fn conv_silu(raw: &[f32], w: &[f32], ring: &mut [f32], channels: usize, kernel: 
     out
 }
 
-fn gdp_step(
+pub(crate) fn gdp_step(
     g: &GdpWeights,
     x: &[f32],
     state: &mut [f32],

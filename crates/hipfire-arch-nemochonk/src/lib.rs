@@ -11,3 +11,10 @@
 
 pub mod config;
 pub mod oracle;
+
+#[cfg(test)]
+mod parity_gdp;
+#[cfg(test)]
+mod parity_moe;
+#[cfg(test)]
+mod parity_wide;

@@ -274,6 +274,61 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
 
     // Common Qwen3.5 kernels (historical whole-model precompile set).
     add!("rmsnorm", kernels::RMSNORM_SRC, ["rmsnorm_f32"]);
+    add!(
+        "nemochonk_wide_read",
+        kernels::NEMOCHONK_WIDE_READ_SRC,
+        ["nemochonk_wide_read"]
+    );
+    add!(
+        "nemochonk_wide_write",
+        kernels::NEMOCHONK_WIDE_WRITE_SRC,
+        ["nemochonk_wide_write"]
+    );
+    add!(
+        "nemochonk_conv_seq",
+        kernels::NEMOCHONK_CONV_SEQ_SRC,
+        ["nemochonk_conv_seq"]
+    );
+    add!(
+        "nemochonk_gdp_norm",
+        kernels::NEMOCHONK_GDP_NORM_SRC,
+        ["nemochonk_gdp_norm"]
+    );
+    add!(
+        "nemochonk_gdp_scan",
+        kernels::NEMOCHONK_GDP_SCAN_SRC,
+        ["nemochonk_gdp_scan"]
+    );
+    add!(
+        "nemochonk_gdp_decay_beta",
+        kernels::NEMOCHONK_GDP_DECAY_BETA_SRC,
+        ["nemochonk_gdp_decay_beta"]
+    );
+    add!(
+        "relu_clamp_sq",
+        kernels::RELU_CLAMP_SQ_SRC,
+        ["relu_clamp_sq"]
+    );
+    add!(
+        "nemochonk_router_top10",
+        kernels::NEMOCHONK_ROUTER_TOP10_SRC,
+        ["nemochonk_router_top10"]
+    );
+    add!(
+        "nemochonk_comb_norm",
+        kernels::NEMOCHONK_COMB_NORM_SRC,
+        ["nemochonk_comb_norm"]
+    );
+    add!(
+        "nemochonk_moe_up",
+        kernels::NEMOCHONK_MOE_UP_SRC,
+        ["nemochonk_moe_up"]
+    );
+    add!(
+        "nemochonk_moe_down",
+        kernels::NEMOCHONK_MOE_DOWN_SRC,
+        ["nemochonk_moe_down"]
+    );
     add!("add_inplace", kernels::ADD_INPLACE_SRC, ["add_inplace_f32"]);
     add!("mul", kernels::MUL_SRC, ["mul_f32"]);
     add!("silu_mul", kernels::SILU_MUL_SRC, ["silu_mul_f32"]);
@@ -14030,12 +14085,28 @@ mod tests {
         // before ready like the split-K attention.
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
+        // NemoChonk Nano (arch 27): residual streams, GDP, router/combine and
+        // the indexed expert projections.
+        const NEMOCHONK_ADDED_MODULES: [&str; 11] = [
+            "nemochonk_wide_read",
+            "nemochonk_wide_write",
+            "nemochonk_conv_seq",
+            "nemochonk_gdp_norm",
+            "nemochonk_gdp_scan",
+            "nemochonk_gdp_decay_beta",
+            "relu_clamp_sq",
+            "nemochonk_router_top10",
+            "nemochonk_comb_norm",
+            "nemochonk_moe_up",
+            "nemochonk_moe_down",
+        ];
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
             .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
+            .chain(&NEMOCHONK_ADDED_MODULES)
         {
             assert!(
                 by_name.contains_key(module),
@@ -14117,7 +14188,8 @@ mod tests {
                 + TOPK8_K2048_ADDED_MODULES.len()
                 + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
-                + EP_A8_CHAIN_ADDED_MODULES.len(),
+                + EP_A8_CHAIN_ADDED_MODULES.len()
+                + NEMOCHONK_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name

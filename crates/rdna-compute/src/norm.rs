@@ -330,7 +330,830 @@ fn check_gdn_qk_head_ratio(op: &str, n_heads: usize, qk_head_ratio: usize) -> Hi
     Ok(())
 }
 
+pub(crate) fn nemo_tensor_len(t: &GpuTensor) -> Result<usize, String> {
+    t.shape
+        .iter()
+        .try_fold(1usize, |len, &dimension| len.checked_mul(dimension))
+        .ok_or_else(|| "tensor extent overflows".to_string())
+}
+
+pub(crate) fn nemo_f32_bytes(len: usize) -> Result<usize, String> {
+    len.checked_mul(4)
+        .ok_or_else(|| "F32 byte extent overflows".to_string())
+}
+
+pub(crate) fn nemo_expect_f32(t: &GpuTensor, expected: usize, what: &str) -> Result<(), String> {
+    let actual = nemo_tensor_len(t).map_err(|error| format!("{what}: {error}"))?;
+    if actual != expected {
+        return Err(format!(
+            "{what} holds {actual} elements, expected {expected}"
+        ));
+    }
+    if t.dtype != DType::F32 {
+        return Err(format!("{what} must be F32, got {:?}", t.dtype));
+    }
+    let bytes = nemo_f32_bytes(expected).map_err(|error| format!("{what}: {error}"))?;
+    if t.buf.size() < bytes {
+        return Err(format!(
+            "{what} buffer holds {} bytes, needs {bytes}",
+            t.buf.size()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn nemo_overlaps(
+    a: *mut c_void,
+    a_bytes: usize,
+    b: *mut c_void,
+    b_bytes: usize,
+) -> bool {
+    let (a, b) = (a as usize, b as usize);
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
+
+fn nemo_check_disjoint(
+    op: &str,
+    a: &GpuTensor,
+    a_len: usize,
+    b: &GpuTensor,
+    b_len: usize,
+    allow_same: bool,
+    what: &str,
+) -> Result<(), String> {
+    let a_bytes = nemo_f32_bytes(a_len)?;
+    let b_bytes = nemo_f32_bytes(b_len)?;
+    if !nemo_overlaps(a.buf.as_ptr(), a_bytes, b.buf.as_ptr(), b_bytes) {
+        return Ok(());
+    }
+    if allow_same && a_len == b_len && a.buf.as_ptr() == b.buf.as_ptr() {
+        return Ok(());
+    }
+    Err(format!("{op}: {what} overlaps"))
+}
+
+/// Pure host validation for [`Gpu::relu_clamp_sq`].
+pub fn relu_clamp_sq_check(x: &GpuTensor, clamp: f32) -> Result<(), String> {
+    if !clamp.is_finite() || clamp <= 0.0 {
+        return Err("relu_clamp_sq: clamp must be finite and > 0".to_string());
+    }
+    let n = nemo_tensor_len(x).map_err(|error| format!("x: {error}"))?;
+    if n == 0 {
+        return Err("relu_clamp_sq: n=0".to_string());
+    }
+    if n > i32::MAX as usize {
+        return Err("relu_clamp_sq: n exceeds i32".to_string());
+    }
+    if n.div_ceil(256) > u32::MAX as usize {
+        return Err("relu_clamp_sq: launch grid exceeds u32".to_string());
+    }
+    nemo_expect_f32(x, n, "x")?;
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_wide_read`].
+pub fn nemochonk_wide_read_check(
+    streams: &GpuTensor,
+    read_logit: &GpuTensor,
+    norm: &GpuTensor,
+    out: &GpuTensor,
+    n_tokens: usize,
+    eps: f32,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_wide_read: T=0".to_string());
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err("nemochonk_wide_read: eps must be finite and > 0".to_string());
+    }
+    let dim = nemo_tensor_len(norm).map_err(|error| format!("norm: {error}"))?;
+    if dim == 0 {
+        return Err("nemochonk_wide_read: dim=0".to_string());
+    }
+    if n_tokens > i32::MAX as usize || dim > i32::MAX as usize {
+        return Err("nemochonk_wide_read: T or dim exceeds i32".to_string());
+    }
+    let token_dim = n_tokens
+        .checked_mul(dim)
+        .ok_or_else(|| "nemochonk_wide_read: T*dim overflows".to_string())?;
+    let streams_len = token_dim
+        .checked_mul(3)
+        .ok_or_else(|| "nemochonk_wide_read: 3*T*dim overflows".to_string())?;
+    nemo_expect_f32(streams, streams_len, "streams")?;
+    nemo_expect_f32(read_logit, 3, "read_logit")?;
+    nemo_expect_f32(norm, dim, "norm")?;
+    nemo_expect_f32(out, token_dim, "out")?;
+
+    let streams_bytes = nemo_f32_bytes(streams_len)?;
+    let out_bytes = nemo_f32_bytes(token_dim)?;
+    let norm_bytes = nemo_f32_bytes(dim)?;
+    let logit_bytes = nemo_f32_bytes(3)?;
+    if nemo_overlaps(
+        out.buf.as_ptr(),
+        out_bytes,
+        streams.buf.as_ptr(),
+        streams_bytes,
+    ) {
+        return Err("nemochonk_wide_read: out overlaps streams".to_string());
+    }
+    if nemo_overlaps(out.buf.as_ptr(), out_bytes, norm.buf.as_ptr(), norm_bytes)
+        || nemo_overlaps(
+            out.buf.as_ptr(),
+            out_bytes,
+            read_logit.buf.as_ptr(),
+            logit_bytes,
+        )
+    {
+        return Err("nemochonk_wide_read: out overlaps a read-only input".to_string());
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_wide_write`].
+pub fn nemochonk_wide_write_check(
+    streams: &GpuTensor,
+    update: &GpuTensor,
+    write_logit: &GpuTensor,
+    retention_logit: &GpuTensor,
+    max_forget: f32,
+    n_tokens: usize,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_wide_write: T=0".to_string());
+    }
+    if !max_forget.is_finite() || !(0.0..=1.0).contains(&max_forget) {
+        return Err("nemochonk_wide_write: max_forget must be in [0, 1]".to_string());
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err("nemochonk_wide_write: T exceeds i32".to_string());
+    }
+    let update_len = nemo_tensor_len(update).map_err(|error| format!("update: {error}"))?;
+    if update_len == 0 || update_len % n_tokens != 0 {
+        return Err(
+            "nemochonk_wide_write: update extent must be a nonzero multiple of T".to_string(),
+        );
+    }
+    let dim = update_len / n_tokens;
+    if dim == 0 || dim > i32::MAX as usize {
+        return Err("nemochonk_wide_write: dim=0 or dim exceeds i32".to_string());
+    }
+    let token_dim = n_tokens
+        .checked_mul(dim)
+        .ok_or_else(|| "nemochonk_wide_write: T*dim overflows".to_string())?;
+    let streams_len = token_dim
+        .checked_mul(3)
+        .ok_or_else(|| "nemochonk_wide_write: 3*T*dim overflows".to_string())?;
+    nemo_expect_f32(streams, streams_len, "streams")?;
+    nemo_expect_f32(update, update_len, "update")?;
+    nemo_expect_f32(write_logit, 3, "write_logit")?;
+    nemo_expect_f32(retention_logit, 3, "retention_logit")?;
+    let grid = streams_len.div_ceil(256);
+    if grid > u32::MAX as usize {
+        return Err("nemochonk_wide_write: launch grid exceeds u32".to_string());
+    }
+
+    let streams_bytes = nemo_f32_bytes(streams_len)?;
+    let update_bytes = nemo_f32_bytes(update_len)?;
+    let logit_bytes = nemo_f32_bytes(3)?;
+    if nemo_overlaps(
+        update.buf.as_ptr(),
+        update_bytes,
+        streams.buf.as_ptr(),
+        streams_bytes,
+    ) {
+        return Err("nemochonk_wide_write: update overlaps streams".to_string());
+    }
+    if nemo_overlaps(
+        write_logit.buf.as_ptr(),
+        logit_bytes,
+        streams.buf.as_ptr(),
+        streams_bytes,
+    ) || nemo_overlaps(
+        retention_logit.buf.as_ptr(),
+        logit_bytes,
+        streams.buf.as_ptr(),
+        streams_bytes,
+    ) {
+        return Err("nemochonk_wide_write: a logit overlaps streams".to_string());
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_conv_seq`].
+pub fn nemochonk_conv_seq_check(
+    raw: &GpuTensor,
+    weight: &GpuTensor,
+    ring: &GpuTensor,
+    post: &GpuTensor,
+    channels: usize,
+    n_tokens: usize,
+) -> Result<(), String> {
+    if channels == 0 {
+        return Err("nemochonk_conv_seq: C=0".to_string());
+    }
+    if n_tokens == 0 {
+        return Err("nemochonk_conv_seq: T=0".to_string());
+    }
+    if channels > i32::MAX as usize || n_tokens > i32::MAX as usize {
+        return Err("nemochonk_conv_seq: C or T exceeds i32".to_string());
+    }
+    let token_len = n_tokens
+        .checked_mul(channels)
+        .ok_or_else(|| "nemochonk_conv_seq: T*C overflows".to_string())?;
+    let weight_len = channels
+        .checked_mul(4)
+        .ok_or_else(|| "nemochonk_conv_seq: 4*C overflows".to_string())?;
+    let ring_len = channels
+        .checked_mul(3)
+        .ok_or_else(|| "nemochonk_conv_seq: 3*C overflows".to_string())?;
+    let grid = channels.div_ceil(256);
+    if grid > u32::MAX as usize {
+        return Err("nemochonk_conv_seq: launch grid exceeds u32".to_string());
+    }
+    nemo_expect_f32(raw, token_len, "raw")?;
+    nemo_expect_f32(weight, weight_len, "weight")?;
+    nemo_expect_f32(ring, ring_len, "ring")?;
+    nemo_expect_f32(post, token_len, "post")?;
+
+    nemo_check_disjoint(
+        "nemochonk_conv_seq",
+        raw,
+        token_len,
+        post,
+        token_len,
+        true,
+        "raw and post",
+    )?;
+    for (a, a_len, b, b_len, what) in [
+        (raw, token_len, weight, weight_len, "raw and weight"),
+        (raw, token_len, ring, ring_len, "raw and ring"),
+        (post, token_len, weight, weight_len, "post and weight"),
+        (post, token_len, ring, ring_len, "post and ring"),
+        (weight, weight_len, ring, ring_len, "weight and ring"),
+    ] {
+        nemo_check_disjoint("nemochonk_conv_seq", a, a_len, b, b_len, false, what)?;
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_gdp_norm`].
+pub fn nemochonk_gdp_norm_check(
+    x: &GpuTensor,
+    o_norm: &GpuTensor,
+    out: &GpuTensor,
+    n_tokens: usize,
+    eps: f32,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_gdp_norm: T=0".to_string());
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err("nemochonk_gdp_norm: eps must be finite and > 0".to_string());
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err("nemochonk_gdp_norm: T exceeds i32".to_string());
+    }
+    let rows = n_tokens
+        .checked_mul(24)
+        .ok_or_else(|| "nemochonk_gdp_norm: T*24 overflows".to_string())?;
+    let len = rows
+        .checked_mul(64)
+        .ok_or_else(|| "nemochonk_gdp_norm: T*24*64 overflows".to_string())?;
+    if rows > u32::MAX as usize || len > i32::MAX as usize {
+        return Err("nemochonk_gdp_norm: launch extent exceeds kernel limits".to_string());
+    }
+    nemo_expect_f32(x, len, "x")?;
+    nemo_expect_f32(o_norm, 24 * 64, "o_norm")?;
+    nemo_expect_f32(out, len, "out")?;
+    nemo_check_disjoint("nemochonk_gdp_norm", x, len, out, len, true, "x and out")?;
+    nemo_check_disjoint(
+        "nemochonk_gdp_norm",
+        out,
+        len,
+        o_norm,
+        24 * 64,
+        false,
+        "out and o_norm",
+    )?;
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_gdp_scan`].
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_gdp_scan_check(
+    state: &GpuTensor,
+    q_norm: &GpuTensor,
+    k_norm: &GpuTensor,
+    v_post: &GpuTensor,
+    decay: &GpuTensor,
+    beta: &GpuTensor,
+    ov: &GpuTensor,
+    n_tokens: usize,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_gdp_scan: T=0".to_string());
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err("nemochonk_gdp_scan: T exceeds i32".to_string());
+    }
+    let state_len = 24 * 64 * 128;
+    let q_len = n_tokens
+        .checked_mul(24 * 128)
+        .ok_or_else(|| "nemochonk_gdp_scan: q extent overflows".to_string())?;
+    let k_len = n_tokens
+        .checked_mul(72 * 128)
+        .ok_or_else(|| "nemochonk_gdp_scan: k extent overflows".to_string())?;
+    let v_len = n_tokens
+        .checked_mul(72 * 64)
+        .ok_or_else(|| "nemochonk_gdp_scan: v extent overflows".to_string())?;
+    let decay_len = n_tokens
+        .checked_mul(24)
+        .ok_or_else(|| "nemochonk_gdp_scan: decay extent overflows".to_string())?;
+    let beta_len = n_tokens
+        .checked_mul(72)
+        .ok_or_else(|| "nemochonk_gdp_scan: beta extent overflows".to_string())?;
+    let ov_len = n_tokens
+        .checked_mul(24 * 64)
+        .ok_or_else(|| "nemochonk_gdp_scan: ov extent overflows".to_string())?;
+    nemo_expect_f32(state, state_len, "state")?;
+    nemo_expect_f32(q_norm, q_len, "q_norm")?;
+    nemo_expect_f32(k_norm, k_len, "k_norm")?;
+    nemo_expect_f32(v_post, v_len, "v_post")?;
+    nemo_expect_f32(decay, decay_len, "decay")?;
+    nemo_expect_f32(beta, beta_len, "beta")?;
+    nemo_expect_f32(ov, ov_len, "ov")?;
+
+    nemo_check_disjoint(
+        "nemochonk_gdp_scan",
+        state,
+        state_len,
+        ov,
+        ov_len,
+        false,
+        "state and ov",
+    )?;
+    for (a, a_len, b, b_len, what) in [
+        (state, state_len, q_norm, q_len, "state and q_norm"),
+        (state, state_len, k_norm, k_len, "state and k_norm"),
+        (state, state_len, v_post, v_len, "state and v_post"),
+        (state, state_len, decay, decay_len, "state and decay"),
+        (state, state_len, beta, beta_len, "state and beta"),
+        (ov, ov_len, q_norm, q_len, "ov and q_norm"),
+        (ov, ov_len, k_norm, k_len, "ov and k_norm"),
+        (ov, ov_len, v_post, v_len, "ov and v_post"),
+        (ov, ov_len, decay, decay_len, "ov and decay"),
+        (ov, ov_len, beta, beta_len, "ov and beta"),
+    ] {
+        nemo_check_disjoint("nemochonk_gdp_scan", a, a_len, b, b_len, false, what)?;
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_gdp_decay_beta`].
+pub fn nemochonk_gdp_decay_beta_check(
+    decay_raw: &GpuTensor,
+    dt_bias: &GpuTensor,
+    a_log: &GpuTensor,
+    beta_raw: &GpuTensor,
+    decay: &GpuTensor,
+    beta: &GpuTensor,
+    n_tokens: usize,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_gdp_decay_beta: T=0".to_string());
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err("nemochonk_gdp_decay_beta: T exceeds i32".to_string());
+    }
+    let decay_len = n_tokens
+        .checked_mul(24)
+        .ok_or_else(|| "nemochonk_gdp_decay_beta: decay extent overflows".to_string())?;
+    let beta_len = n_tokens
+        .checked_mul(72)
+        .ok_or_else(|| "nemochonk_gdp_decay_beta: beta extent overflows".to_string())?;
+    let grid = beta_len.div_ceil(256);
+    if grid > u32::MAX as usize {
+        return Err("nemochonk_gdp_decay_beta: launch grid exceeds u32".to_string());
+    }
+    nemo_expect_f32(decay_raw, decay_len, "decay_raw")?;
+    nemo_expect_f32(dt_bias, 24, "dt_bias")?;
+    nemo_expect_f32(a_log, 24, "a_log")?;
+    nemo_expect_f32(beta_raw, beta_len, "beta_raw")?;
+    nemo_expect_f32(decay, decay_len, "decay")?;
+    nemo_expect_f32(beta, beta_len, "beta")?;
+
+    nemo_check_disjoint(
+        "nemochonk_gdp_decay_beta",
+        decay,
+        decay_len,
+        decay_raw,
+        decay_len,
+        true,
+        "decay and decay_raw",
+    )?;
+    nemo_check_disjoint(
+        "nemochonk_gdp_decay_beta",
+        beta,
+        beta_len,
+        beta_raw,
+        beta_len,
+        true,
+        "beta and beta_raw",
+    )?;
+    for (a, a_len, b, b_len, what) in [
+        (decay, decay_len, beta, beta_len, "decay and beta"),
+        (decay, decay_len, dt_bias, 24, "decay and dt_bias"),
+        (decay, decay_len, a_log, 24, "decay and a_log"),
+        (decay, decay_len, beta_raw, beta_len, "decay and beta_raw"),
+        (beta, beta_len, dt_bias, 24, "beta and dt_bias"),
+        (beta, beta_len, a_log, 24, "beta and a_log"),
+        (beta, beta_len, decay_raw, decay_len, "beta and decay_raw"),
+    ] {
+        nemo_check_disjoint("nemochonk_gdp_decay_beta", a, a_len, b, b_len, false, what)?;
+    }
+    Ok(())
+}
+
 impl Gpu {
+    /// In-place squared ReLU-tanh activation.
+    pub fn relu_clamp_sq(&mut self, x: &GpuTensor, clamp: f32) -> HipResult<()> {
+        self.bind_thread()?;
+        relu_clamp_sq_check(x, clamp).map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel("relu_clamp_sq", kernels::RELU_CLAMP_SQ_SRC, "relu_clamp_sq")?;
+
+        let n = x.numel();
+        let mut x_ptr = x.buf.as_ptr();
+        let mut n_val = n as i32;
+        let mut clamp_val = clamp;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+            &mut clamp_val as *mut _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "relu_clamp_sq",
+            [n.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(x_ptr);
+                blob.push_i32(n_val);
+                blob.push_f32(clamp_val);
+                blob
+            },
+        )
+    }
+
+    /// Wide three-stream residual read followed by shared RMSNorm.
+    pub fn nemochonk_wide_read(
+        &mut self,
+        streams: &GpuTensor,
+        read_logit: &GpuTensor,
+        norm: &GpuTensor,
+        out: &GpuTensor,
+        n_tokens: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_wide_read_check(streams, read_logit, norm, out, n_tokens, eps)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_wide_read",
+            kernels::NEMOCHONK_WIDE_READ_SRC,
+            "nemochonk_wide_read",
+        )?;
+
+        let dim = norm.numel();
+        let mut streams_ptr = streams.buf.as_ptr();
+        let mut read_logit_ptr = read_logit.buf.as_ptr();
+        let mut norm_ptr = norm.buf.as_ptr();
+        let mut out_ptr = out.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut dim_val = dim as i32;
+        let mut eps_val = eps;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut streams_ptr as *mut _ as *mut c_void,
+            &mut read_logit_ptr as *mut _ as *mut c_void,
+            &mut norm_ptr as *mut _ as *mut c_void,
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut dim_val as *mut _ as *mut c_void,
+            &mut eps_val as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        self.launch_maybe_blob(
+            "nemochonk_wide_read",
+            [n_tokens as u32, 1, 1],
+            [block, 1, 1],
+            block * 4,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(streams_ptr);
+                blob.push_ptr(read_logit_ptr);
+                blob.push_ptr(norm_ptr);
+                blob.push_ptr(out_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(dim_val);
+                blob.push_f32(eps_val);
+                blob
+            },
+        )
+    }
+
+    /// In-place wide three-stream residual write with retention and gain.
+    pub fn nemochonk_wide_write(
+        &mut self,
+        streams: &GpuTensor,
+        update: &GpuTensor,
+        write_logit: &GpuTensor,
+        retention_logit: &GpuTensor,
+        max_forget: f32,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_wide_write_check(
+            streams,
+            update,
+            write_logit,
+            retention_logit,
+            max_forget,
+            n_tokens,
+        )
+        .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_wide_write",
+            kernels::NEMOCHONK_WIDE_WRITE_SRC,
+            "nemochonk_wide_write",
+        )?;
+
+        let dim = update.numel() / n_tokens;
+        let mut streams_ptr = streams.buf.as_ptr();
+        let mut update_ptr = update.buf.as_ptr();
+        let mut write_logit_ptr = write_logit.buf.as_ptr();
+        let mut retention_logit_ptr = retention_logit.buf.as_ptr();
+        let mut max_forget_val = max_forget;
+        let mut n_tokens_val = n_tokens as i32;
+        let mut dim_val = dim as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut streams_ptr as *mut _ as *mut c_void,
+            &mut update_ptr as *mut _ as *mut c_void,
+            &mut write_logit_ptr as *mut _ as *mut c_void,
+            &mut retention_logit_ptr as *mut _ as *mut c_void,
+            &mut max_forget_val as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut dim_val as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let grid = streams.numel().div_ceil(block as usize) as u32;
+        self.launch_maybe_blob(
+            "nemochonk_wide_write",
+            [grid, 1, 1],
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(streams_ptr);
+                blob.push_ptr(update_ptr);
+                blob.push_ptr(write_logit_ptr);
+                blob.push_ptr(retention_logit_ptr);
+                blob.push_f32(max_forget_val);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(dim_val);
+                blob
+            },
+        )
+    }
+
+    /// Sequence convolution with SiLU and a persistent newest-at-0 ring.
+    pub fn nemochonk_conv_seq(
+        &mut self,
+        raw: &GpuTensor,
+        weight: &GpuTensor,
+        ring: &GpuTensor,
+        post: &GpuTensor,
+        channels: usize,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_conv_seq_check(raw, weight, ring, post, channels, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_conv_seq",
+            kernels::NEMOCHONK_CONV_SEQ_SRC,
+            "nemochonk_conv_seq",
+        )?;
+
+        let mut raw_ptr = raw.buf.as_ptr();
+        let mut weight_ptr = weight.buf.as_ptr();
+        let mut ring_ptr = ring.buf.as_ptr();
+        let mut post_ptr = post.buf.as_ptr();
+        let mut channels_val = channels as i32;
+        let mut n_tokens_val = n_tokens as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut raw_ptr as *mut _ as *mut c_void,
+            &mut weight_ptr as *mut _ as *mut c_void,
+            &mut ring_ptr as *mut _ as *mut c_void,
+            &mut post_ptr as *mut _ as *mut c_void,
+            &mut channels_val as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let grid = channels.div_ceil(block as usize) as u32;
+        self.launch_maybe_blob(
+            "nemochonk_conv_seq",
+            [grid, 1, 1],
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(raw_ptr);
+                blob.push_ptr(weight_ptr);
+                blob.push_ptr(ring_ptr);
+                blob.push_ptr(post_ptr);
+                blob.push_i32(channels_val);
+                blob.push_i32(n_tokens_val);
+                blob
+            },
+        )
+    }
+
+    /// Per-token, per-head 64-wide GDP output norm.
+    pub fn nemochonk_gdp_norm(
+        &mut self,
+        x: &GpuTensor,
+        o_norm: &GpuTensor,
+        out: &GpuTensor,
+        n_tokens: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_gdp_norm_check(x, o_norm, out, n_tokens, eps)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_gdp_norm",
+            kernels::NEMOCHONK_GDP_NORM_SRC,
+            "nemochonk_gdp_norm",
+        )?;
+
+        let mut x_ptr = x.buf.as_ptr();
+        let mut o_norm_ptr = o_norm.buf.as_ptr();
+        let mut out_ptr = out.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut eps_val = eps;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut o_norm_ptr as *mut _ as *mut c_void,
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut eps_val as *mut _ as *mut c_void,
+        ];
+        let block = 64u32;
+        let grid = (n_tokens * 24) as u32;
+        self.launch_maybe_blob(
+            "nemochonk_gdp_norm",
+            [grid, 1, 1],
+            [block, 1, 1],
+            block * 4,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(x_ptr);
+                blob.push_ptr(o_norm_ptr);
+                blob.push_ptr(out_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_f32(eps_val);
+                blob
+            },
+        )
+    }
+
+    /// Rank-3 GDP scan with persistent head-major state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemochonk_gdp_scan(
+        &mut self,
+        state: &GpuTensor,
+        q_norm: &GpuTensor,
+        k_norm: &GpuTensor,
+        v_post: &GpuTensor,
+        decay: &GpuTensor,
+        beta: &GpuTensor,
+        ov: &GpuTensor,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_gdp_scan_check(state, q_norm, k_norm, v_post, decay, beta, ov, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_gdp_scan",
+            kernels::NEMOCHONK_GDP_SCAN_SRC,
+            "nemochonk_gdp_scan",
+        )?;
+
+        let mut state_ptr = state.buf.as_ptr();
+        let mut q_norm_ptr = q_norm.buf.as_ptr();
+        let mut k_norm_ptr = k_norm.buf.as_ptr();
+        let mut v_post_ptr = v_post.buf.as_ptr();
+        let mut decay_ptr = decay.buf.as_ptr();
+        let mut beta_ptr = beta.buf.as_ptr();
+        let mut ov_ptr = ov.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut state_ptr as *mut _ as *mut c_void,
+            &mut q_norm_ptr as *mut _ as *mut c_void,
+            &mut k_norm_ptr as *mut _ as *mut c_void,
+            &mut v_post_ptr as *mut _ as *mut c_void,
+            &mut decay_ptr as *mut _ as *mut c_void,
+            &mut beta_ptr as *mut _ as *mut c_void,
+            &mut ov_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let grid = (24usize * 64).div_ceil(block as usize) as u32;
+        self.launch_maybe_blob(
+            "nemochonk_gdp_scan",
+            [grid, 1, 1],
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(state_ptr);
+                blob.push_ptr(q_norm_ptr);
+                blob.push_ptr(k_norm_ptr);
+                blob.push_ptr(v_post_ptr);
+                blob.push_ptr(decay_ptr);
+                blob.push_ptr(beta_ptr);
+                blob.push_ptr(ov_ptr);
+                blob.push_i32(n_tokens_val);
+                blob
+            },
+        )
+    }
+
+    /// Batched GDP decay and beta preparation in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemochonk_gdp_decay_beta(
+        &mut self,
+        decay_raw: &GpuTensor,
+        dt_bias: &GpuTensor,
+        a_log: &GpuTensor,
+        beta_raw: &GpuTensor,
+        decay: &GpuTensor,
+        beta: &GpuTensor,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_gdp_decay_beta_check(decay_raw, dt_bias, a_log, beta_raw, decay, beta, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_gdp_decay_beta",
+            kernels::NEMOCHONK_GDP_DECAY_BETA_SRC,
+            "nemochonk_gdp_decay_beta",
+        )?;
+
+        let mut decay_raw_ptr = decay_raw.buf.as_ptr();
+        let mut dt_bias_ptr = dt_bias.buf.as_ptr();
+        let mut a_log_ptr = a_log.buf.as_ptr();
+        let mut beta_raw_ptr = beta_raw.buf.as_ptr();
+        let mut decay_ptr = decay.buf.as_ptr();
+        let mut beta_ptr = beta.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut decay_raw_ptr as *mut _ as *mut c_void,
+            &mut dt_bias_ptr as *mut _ as *mut c_void,
+            &mut a_log_ptr as *mut _ as *mut c_void,
+            &mut beta_raw_ptr as *mut _ as *mut c_void,
+            &mut decay_ptr as *mut _ as *mut c_void,
+            &mut beta_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+        ];
+        let block = 256u32;
+        let grid = (n_tokens * 72).div_ceil(block as usize) as u32;
+        self.launch_maybe_blob(
+            "nemochonk_gdp_decay_beta",
+            [grid, 1, 1],
+            [block, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(decay_raw_ptr);
+                blob.push_ptr(dt_bias_ptr);
+                blob.push_ptr(a_log_ptr);
+                blob.push_ptr(beta_raw_ptr);
+                blob.push_ptr(decay_ptr);
+                blob.push_ptr(beta_ptr);
+                blob.push_i32(n_tokens_val);
+                blob
+            },
+        )
+    }
+
     /// out = rmsnorm(x, weight, eps)
     pub fn rmsnorm_f32(
         &mut self,
