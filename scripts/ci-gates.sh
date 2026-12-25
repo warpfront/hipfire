@@ -19,7 +19,7 @@
 set -uo pipefail
 # Self-tests git init scratch repos; an exported GIT_DIR/GIT_WORK_TREE would
 # point them at the real repo and rewrite its config (HIPF-1746).
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset $(git rev-parse --local-env-vars)
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 
 failed=()

@@ -11167,6 +11167,31 @@ fn registry_source(source: RegistrySource) -> &'static str {
 mod tests {
     use super::*;
 
+    /// `git` for scratch-repo tests: drops the caller's repo env (HIPF-1792).
+    fn git_test_cmd() -> Command {
+        let mut cmd = Command::new("git");
+        for var in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
     #[test]
     fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
         let mut output = Vec::new();
@@ -16388,7 +16413,7 @@ effort = "high"
     #[test]
     fn update_fetches_and_checks_out_branch_from_local_origin() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
+            let status = git_test_cmd()
                 .current_dir(repo)
                 .args(args)
                 .status()
@@ -16461,7 +16486,7 @@ effort = "high"
     #[test]
     fn update_refuses_branch_with_unpushed_commits() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
+            let status = git_test_cmd()
                 .current_dir(repo)
                 .args(args)
                 .status()
@@ -16547,7 +16572,7 @@ effort = "high"
     }
 
     fn git_test(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = git_test_cmd()
             .current_dir(repo)
             .args(args)
             .status()
@@ -16781,7 +16806,7 @@ effort = "high"
         fs::write(installed.join("scratch.txt"), "untracked-user\n").unwrap();
 
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_test_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -17023,7 +17048,7 @@ effort = "high"
         let previous_head = git_output(&installed, &["rev-parse", "HEAD"]).unwrap();
         fs::write(installed.join("dirty.txt"), "user-edit\n").unwrap();
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_test_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",

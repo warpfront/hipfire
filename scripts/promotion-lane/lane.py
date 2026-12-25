@@ -1752,6 +1752,9 @@ def _self_test_classify(t, scratch):
 
 
 def self_test():
+    # Scratch repos must not see the caller's repo (HIPF-1792).
+    for var in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+        os.environ.pop(var, None)
     t = Counter()
     scratch = tempfile.mkdtemp(prefix="lane-selftest-")
     try:

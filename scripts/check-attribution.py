@@ -94,6 +94,9 @@ def check_range(repo, rng, require):
 
 
 def self_test(scratch_parent):
+    # The scratch repo must not see the caller's repo (HIPF-1792).
+    for var in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+        os.environ.pop(var, None)
     parent = scratch_parent
     os.makedirs(parent, exist_ok=True)
     root = tempfile.mkdtemp(prefix="check-attribution-", dir=parent)

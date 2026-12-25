@@ -20,6 +20,7 @@
 # Exits nonzero if any assertion fails.
 
 set -uo pipefail
+unset $(git rev-parse --local-env-vars)  # scratch repos must not see the caller's repo (HIPF-1792)
 cd "$(dirname "$0")/.."
 REAL=$PWD
 SCRIPT=$REAL/scripts/fmt-sweep-rebase.sh
