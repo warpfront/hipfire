@@ -5,16 +5,29 @@
 //! NemoChonk Nano: a hybrid GDP linear-attention / sparse-attention
 //! architecture with three residual streams and shortcut MoE.
 //!
-//! Phase 0 only: typed `params.json` config and a CPU reference forward.
-//! Not yet here: no weights loader, no GPU forward, no carrier. Nothing in
-//! this crate is wired into the loader or daemon.
+//! Here: typed `params.json` config, a CPU reference forward, the GPU forward
+//! chain (one token at a time), and the HFQ weights/state loader with the
+//! `Architecture` bring-up impl.
+//! Not yet here: no carrier. Nothing in this crate is wired into the loader or
+//! daemon yet.
 
+pub mod arch;
+pub mod bundle;
 pub mod config;
+pub mod forward;
 pub mod oracle;
+pub mod state;
+pub mod weights;
 
+pub use arch::{config_from_hfq, Nemochonk, ARCH_ID};
+pub use bundle::{load_nemochonk_bundle, NemochonkBundle};
+#[cfg(test)]
+mod parity_forward;
 #[cfg(test)]
 mod parity_gdp;
 #[cfg(test)]
 mod parity_moe;
 #[cfg(test)]
 mod parity_wide;
+#[cfg(test)]
+mod small_model;

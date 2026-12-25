@@ -1093,11 +1093,14 @@ struct RawQuantization {
 }
 
 #[cfg(test)]
+pub(crate) use tests::NANO_PARAMS_JSON;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    const NANO_PARAMS_JSON: &str = r#"{
+    pub(crate) const NANO_PARAMS_JSON: &str = r#"{
         "dim": 3072,
         "n_layers": 72,
         "head_dim": 256,

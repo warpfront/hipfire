@@ -1,0 +1,1403 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 tibcsi0407
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! GPU forward chain for NemoChonk Nano: decode on the existing kernels.
+
+use crate::config::{FfnKind, MixerKind, NemochonkConfig};
+use crate::state::{DsaKvState, GdpRingState, NemochonkState};
+use crate::weights::{
+    DenseFfnWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
+    NemochonkWeights,
+};
+use hipfire_runtime::llama::WeightTensor;
+use rdna_compute::{DType, Gpu, GpuTensor};
+
+/// Refuse positions at or beyond the dense-attention cap when the model has
+/// sparse-attention (`*`) blocks.
+pub fn check_position(cfg: &NemochonkConfig, pos: usize) -> Result<(), String> {
+    if cfg.n_dsa() > 0 && pos >= cfg.dsa.topk {
+        return Err(format!(
+            "nemochonk: position {pos} >= dsa.topk {} (dense attention is valid only below dsa.topk)",
+            cfg.dsa.topk
+        ));
+    }
+    Ok(())
+}
+
+/// Largest prompt chunk starting at `pos`: at most 64 rows and, when the model
+/// has attention blocks, never past `dsa.topk`.
+pub fn prompt_chunk_limit(cfg: &NemochonkConfig, pos: usize) -> Result<usize, String> {
+    if cfg.n_dsa() == 0 {
+        return Ok(64);
+    }
+    let limit = cfg.dsa.topk;
+    if pos >= limit {
+        return Err(format!(
+            "nemochonk: position {pos} >= dsa.topk {limit}; no prompt chunk fits"
+        ));
+    }
+    Ok(64.min(limit - pos))
+}
+
+/// Pure guards for one prompt chunk before any launch.
+fn check_chunk(
+    cfg: &NemochonkConfig,
+    position: usize,
+    max_ctx: usize,
+    tokens: &[u32],
+    base: usize,
+) -> Result<(), String> {
+    let rows = tokens.len();
+    if rows == 0 {
+        return Err("nemochonk: prompt chunk is empty; need 1 to 64 tokens".to_string());
+    }
+    if rows > 64 {
+        return Err(format!(
+            "nemochonk: prompt chunk has {rows} tokens; at most 64 tokens are supported"
+        ));
+    }
+    if base != position {
+        return Err(format!(
+            "nemochonk: position {base} != state position {position}"
+        ));
+    }
+    for &token in tokens {
+        if token as usize >= cfg.vocab_size {
+            return Err(format!(
+                "nemochonk: token {token} >= vocab_size {}",
+                cfg.vocab_size
+            ));
+        }
+    }
+    check_position(cfg, base)?;
+    let limit = prompt_chunk_limit(cfg, base)?;
+    if rows > limit {
+        return Err(format!(
+            "nemochonk: prompt chunk of {rows} tokens at position {base} exceeds prompt_chunk_limit {limit} (dsa.topk {})",
+            cfg.dsa.topk
+        ));
+    }
+    let end = base
+        .checked_add(rows)
+        .ok_or_else(|| "nemochonk: prompt chunk end overflows".to_string())?;
+    if end > max_ctx {
+        return Err(format!(
+            "nemochonk: prompt chunk end {end} (base {base} + {rows} rows) exceeds max_ctx {max_ctx}"
+        ));
+    }
+    Ok(())
+}
+
+fn refuse(key: &str, found: usize, supported: &str) -> String {
+    format!("nemochonk: {key} = {found} is unsupported (found: {found}; supported: {supported})")
+}
+
+/// Refuse geometries the fixed-shape kernels in this crate do not implement.
+fn validate_forward_shapes(cfg: &NemochonkConfig) -> Result<(), String> {
+    if cfg.dim == 0 || !cfg.dim.is_multiple_of(32) {
+        return Err(refuse("dim", cfg.dim, "a nonzero multiple of 32"));
+    }
+    if cfg.n_gdp() > 0 {
+        let g = &cfg.gdp;
+        if g.n_qk_heads != 24 {
+            return Err(refuse("gdp.n_qk_heads", g.n_qk_heads, "24"));
+        }
+        if g.n_v_heads != 24 {
+            return Err(refuse("gdp.n_v_heads", g.n_v_heads, "24"));
+        }
+        if g.num_householder != 3 {
+            return Err(refuse("gdp.num_householder", g.num_householder, "3"));
+        }
+        if g.qk_head_dim != 128 {
+            return Err(refuse("gdp.qk_head_dim", g.qk_head_dim, "128"));
+        }
+        if g.v_head_dim != 64 {
+            return Err(refuse("gdp.v_head_dim", g.v_head_dim, "64"));
+        }
+        if g.conv_kernel_size != 4 {
+            return Err(refuse("gdp.conv_kernel_size", g.conv_kernel_size, "4"));
+        }
+    }
+    if cfg.n_dense() > 0 && (cfg.hidden_dim == 0 || !cfg.hidden_dim.is_multiple_of(32)) {
+        return Err(refuse(
+            "hidden_dim",
+            cfg.hidden_dim,
+            "a nonzero multiple of 32",
+        ));
+    }
+    if cfg.n_dsa() > 0 {
+        let width = cfg.n_heads.saturating_mul(cfg.head_dim);
+        if cfg.head_dim == 0 || !width.is_multiple_of(32) {
+            return Err(format!(
+                "nemochonk: head_dim = {} (with n_heads = {}) is unsupported; n_heads * head_dim must be a nonzero multiple of 32",
+                cfg.head_dim, cfg.n_heads
+            ));
+        }
+    }
+    if cfg.n_moe() > 0 {
+        let m = &cfg.moe;
+        if m.num_experts_per_tok != 10 {
+            return Err(refuse(
+                "moe.num_experts_per_tok",
+                m.num_experts_per_tok,
+                "10",
+            ));
+        }
+        if !(10..=512).contains(&m.num_experts) {
+            return Err(refuse("moe.num_experts", m.num_experts, "10..=512"));
+        }
+        if m.expert_latent_dim == 0 || !m.expert_latent_dim.is_multiple_of(32) {
+            return Err(refuse(
+                "moe.expert_latent_dim",
+                m.expert_latent_dim,
+                "a nonzero multiple of 32",
+            ));
+        }
+        if m.expert_hidden_dim == 0 || !m.expert_hidden_dim.is_multiple_of(32) {
+            return Err(refuse(
+                "moe.expert_hidden_dim",
+                m.expert_hidden_dim,
+                "a nonzero multiple of 32",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rows of one batched Q8_0 call. Up to this many rows the batched entry runs,
+/// on gfx1151, kernels that give every row the bits of `gemv_q8_0`; a longer
+/// call falls back to a much slower scalar kernel.
+const Q8_ROWS_PER_CALL: usize = 8;
+
+fn q8_projection(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    if rows == 0 || rows > 64 {
+        return Err(format!("Q8_0 projection supports 1 to 64 rows, got {rows}"));
+    }
+    if w.gpu_dtype != DType::Q8_0 {
+        return Err(format!(
+            "Q8_0 projection expects a Q8_0 weight, got {:?}",
+            w.gpu_dtype
+        ));
+    }
+    if x.dtype != DType::F32 || y.dtype != DType::F32 {
+        return Err("Q8_0 projection expects F32 activations".to_string());
+    }
+    if x.numel() != rows * w.k {
+        return Err(format!(
+            "Q8_0 projection input length {} != rows * k ({})",
+            x.numel(),
+            rows * w.k
+        ));
+    }
+    if y.numel() != rows * w.m {
+        return Err(format!(
+            "Q8_0 projection output length {} != rows * m ({})",
+            y.numel(),
+            rows * w.m
+        ));
+    }
+    for first in (0..rows).step_by(Q8_ROWS_PER_CALL) {
+        let n = (rows - first).min(Q8_ROWS_PER_CALL);
+        let x_part = x.sub_offset(first * w.k, n * w.k);
+        let y_part = y.sub_offset(first * w.m, n * w.m);
+        if n == 1 {
+            gpu.gemv_q8_0(&w.buf, &x_part, &y_part, w.m, w.k)
+        } else {
+            gpu.gemm_q8_0_batched_f32_chunked(&w.buf, &x_part, &y_part, w.m, w.k, n)
+        }
+        .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(())
+}
+
+fn bf16_projection(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    if rows == 0 || rows > 64 {
+        return Err(format!("BF16 projection supports 1 to 64 rows, got {rows}"));
+    }
+    if w.gpu_dtype != DType::BF16 {
+        return Err(format!(
+            "BF16 projection expects a BF16 weight, got {:?}",
+            w.gpu_dtype
+        ));
+    }
+    if x.dtype != DType::F32 || y.dtype != DType::F32 {
+        return Err("BF16 projection expects F32 activations".to_string());
+    }
+    if x.numel() != rows * w.k {
+        return Err(format!(
+            "BF16 projection input length {} != rows * k ({})",
+            x.numel(),
+            rows * w.k
+        ));
+    }
+    if y.numel() != rows * w.m {
+        return Err(format!(
+            "BF16 projection output length {} != rows * m ({})",
+            y.numel(),
+            rows * w.m
+        ));
+    }
+    if rows == 1 {
+        gpu.gemv_bf16_xf32(&w.buf, x, y, w.m, w.k)
+            .map_err(|e| format!("{e:?}"))
+    } else {
+        gpu.gemm_bf16_xf32_batched(&w.buf, x, y, w.m, w.k, rows)
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
+fn embedding(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &NemochonkState,
+    gpu: &mut Gpu,
+    rows: usize,
+) -> Result<(), String> {
+    let dim = cfg.dim;
+    let row_len = rows * dim;
+    let stream0 = state.scratch.streams.sub_offset(0, row_len);
+    let stream1 = state.scratch.streams.sub_offset(row_len, row_len);
+    let stream2 = state.scratch.streams.sub_offset(2 * row_len, row_len);
+    gpu.embedding_lookup_bf16_batched(
+        &weights.tok_embeddings,
+        &stream0,
+        &state.scratch.token_ids,
+        rows,
+        dim,
+    )
+    .map_err(|e| format!("lookup: {e:?}"))?;
+    gpu.copy_f32_buffer(&stream1, &stream0, row_len)
+        .map_err(|e| format!("copy stream 1: {e:?}"))?;
+    gpu.copy_f32_buffer(&stream2, &stream0, row_len)
+        .map_err(|e| format!("copy stream 2: {e:?}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdp_mixer(
+    cfg: &NemochonkConfig,
+    g: &GdpWeights,
+    state: &NemochonkState,
+    gdp_state: &GpuTensor,
+    rings: &GdpRingState,
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    u: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    let qk = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
+    let kk = cfg.gdp.num_householder * qk;
+    let vv = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim;
+    let vk = cfg.gdp.num_householder * vv;
+    let nv = cfg.gdp.n_v_heads;
+    let nb = nv * cfg.gdp.num_householder;
+    let qk_head_dim = cfg.gdp.qk_head_dim;
+    let rank = cfg.gdp.num_householder;
+
+    let q = state.scratch.q.sub_offset(0, rows * qk);
+    let k = state.scratch.k.sub_offset(0, rows * kk);
+    let v = state.scratch.v.sub_offset(0, rows * vk);
+    let gate = state.scratch.gate.sub_offset(0, rows * vv);
+    let decay = state.scratch.decay_raw.sub_offset(0, rows * nv);
+    let beta = state.scratch.beta_raw.sub_offset(0, rows * nb);
+
+    q8_projection(gpu, &g.wq, x, &q, rows).map_err(|e| format!("gdp wq: {e}"))?;
+    q8_projection(gpu, &g.wk, x, &k, rows).map_err(|e| format!("gdp wk: {e}"))?;
+    q8_projection(gpu, &g.wv, x, &v, rows).map_err(|e| format!("gdp wv: {e}"))?;
+    q8_projection(gpu, &g.wo_gate, x, &gate, rows).map_err(|e| format!("gdp wo_gate: {e}"))?;
+    bf16_projection(gpu, &g.w_decay, x, &decay, rows).map_err(|e| format!("gdp w_decay: {e}"))?;
+    bf16_projection(gpu, &g.w_beta, x, &beta, rows).map_err(|e| format!("gdp w_beta: {e}"))?;
+
+    gpu.nemochonk_conv_seq(&q, &g.q_conv, &rings.q, &q, qk, rows)
+        .map_err(|e| format!("gdp q conv: {e:?}"))?;
+    gpu.nemochonk_conv_seq(&k, &g.k_conv, &rings.k, &k, kk, rows)
+        .map_err(|e| format!("gdp k conv: {e:?}"))?;
+    gpu.nemochonk_conv_seq(&v, &g.v_conv, &rings.v, &v, vk, rows)
+        .map_err(|e| format!("gdp v conv: {e:?}"))?;
+
+    gpu.l2_norm_f32(&q, rows * cfg.gdp.n_qk_heads, qk_head_dim, cfg.gdp_l2_eps)
+        .map_err(|e| format!("gdp q l2 norm: {e:?}"))?;
+    gpu.scale_f32(&q, 1.0 / (qk_head_dim as f32).sqrt())
+        .map_err(|e| format!("gdp q scale: {e:?}"))?;
+    gpu.l2_norm_f32(
+        &k,
+        rows * cfg.gdp.n_qk_heads * rank,
+        qk_head_dim,
+        cfg.gdp_l2_eps,
+    )
+    .map_err(|e| format!("gdp k l2 norm: {e:?}"))?;
+
+    if rows == 1 {
+        gpu.alpha_gate_f32(&decay, &g.dt_bias, &g.a_log, nv)
+            .map_err(|e| format!("gdp alpha gate: {e:?}"))?;
+        gpu.sigmoid_f32(&beta)
+            .map_err(|e| format!("gdp beta sigmoid: {e:?}"))?;
+    } else {
+        gpu.nemochonk_gdp_decay_beta(&decay, &g.dt_bias, &g.a_log, &beta, &decay, &beta, rows)
+            .map_err(|e| format!("gdp decay beta: {e:?}"))?;
+    }
+
+    let ov = state.scratch.ov.sub_offset(0, rows * vv);
+    gpu.nemochonk_gdp_scan(gdp_state, &q, &k, &v, &decay, &beta, &ov, rows)
+        .map_err(|e| format!("gdp scan: {e:?}"))?;
+
+    let silu_gate = state.scratch.silu_gate.sub_offset(0, rows * vv);
+    gpu.silu_f32(&gate, &silu_gate)
+        .map_err(|e| format!("gdp gate silu: {e:?}"))?;
+    gpu.mul_f32(&ov, &silu_gate, &ov)
+        .map_err(|e| format!("gdp gate mul: {e:?}"))?;
+    let normed = state.scratch.normed.sub_offset(0, rows * vv);
+    gpu.nemochonk_gdp_norm(&ov, &g.o_norm, &normed, rows, cfg.norm_eps)
+        .map_err(|e| format!("gdp output norm: {e:?}"))?;
+    q8_projection(gpu, &g.wo, &normed, u, rows).map_err(|e| format!("gdp wo: {e}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dsa_mixer(
+    cfg: &NemochonkConfig,
+    d: &DsaWeights,
+    state: &NemochonkState,
+    kv: &DsaKvState,
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    u: &GpuTensor,
+    rows: usize,
+    pos: usize,
+) -> Result<(), String> {
+    let hq = cfg.n_heads * cfg.head_dim;
+    let hkv = cfg.n_kv_heads * cfg.head_dim;
+
+    let q = state.scratch.q.sub_offset(0, rows * hq);
+    let k = state.scratch.k.sub_offset(0, rows * hkv);
+    let v = state.scratch.v.sub_offset(0, rows * hkv);
+
+    q8_projection(gpu, &d.wq, x, &q, rows).map_err(|e| format!("dsa wq: {e}"))?;
+    q8_projection(gpu, &d.wk, x, &k, rows).map_err(|e| format!("dsa wk: {e}"))?;
+    q8_projection(gpu, &d.wv, x, &v, rows).map_err(|e| format!("dsa wv: {e}"))?;
+
+    let attn = state.scratch.attn.sub_offset(0, rows * hq);
+    if rows == 1 {
+        gpu.kv_cache_write(&kv.k, &k, &state.scratch.pos.buf, hkv)
+            .map_err(|e| format!("dsa k cache: {e:?}"))?;
+        gpu.kv_cache_write(&kv.v, &v, &state.scratch.pos.buf, hkv)
+            .map_err(|e| format!("dsa v cache: {e:?}"))?;
+        gpu.attention_f32(
+            &q,
+            &kv.k,
+            &kv.v,
+            &attn,
+            &state.scratch.pos.buf,
+            pos + 1,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            state.max_ctx,
+        )
+        .map_err(|e| format!("dsa attention: {e:?}"))?;
+    } else {
+        let positions = state.scratch.pos.sub_offset(0, rows);
+        gpu.kv_cache_write_f32_batched(&kv.k, &k, &positions, hkv, rows)
+            .map_err(|e| format!("dsa k cache: {e:?}"))?;
+        gpu.kv_cache_write_f32_batched(&kv.v, &v, &positions, hkv, rows)
+            .map_err(|e| format!("dsa v cache: {e:?}"))?;
+        gpu.attention_decode_batched_history(
+            &q,
+            &kv.k,
+            &kv.v,
+            &attn,
+            rows,
+            pos,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+        )
+        .map_err(|e| format!("dsa attention: {e:?}"))?;
+    }
+    q8_projection(gpu, &d.wo, &attn, u, rows).map_err(|e| format!("dsa wo: {e}"))?;
+    Ok(())
+}
+
+fn dense_ffn(
+    cfg: &NemochonkConfig,
+    d: &DenseFfnWeights,
+    state: &NemochonkState,
+    gpu: &mut Gpu,
+    x_ffn: &GpuTensor,
+    u: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    let ffn_mid = state.scratch.ffn_mid.sub_offset(0, rows * d.w1.m);
+    q8_projection(gpu, &d.w1, x_ffn, &ffn_mid, rows).map_err(|e| format!("dense w1: {e}"))?;
+    gpu.relu_clamp_sq(&ffn_mid, cfg.squared_relu_tanh_clamp_scale)
+        .map_err(|e| format!("dense activation: {e:?}"))?;
+    q8_projection(gpu, &d.w2, &ffn_mid, u, rows).map_err(|e| format!("dense w2: {e}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_ffn(
+    cfg: &NemochonkConfig,
+    m: &MoeFfnWeights,
+    state: &NemochonkState,
+    gpu: &mut Gpu,
+    z: &GpuTensor,
+    x_ffn: &GpuTensor,
+    u: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    let dim = cfg.dim;
+    let lat = cfg.moe.expert_latent_dim;
+    let eh = cfg.moe.expert_hidden_dim;
+    let ne = cfg.moe.num_experts;
+    let clamp = cfg.squared_relu_tanh_clamp_scale;
+
+    let moe_logits = state.scratch.moe_logits.sub_offset(0, rows * ne);
+    let ids = state.scratch.ids.sub_offset(0, rows * 10);
+    let wts = state.scratch.wts.sub_offset(0, rows * 10);
+    let lat_tensor = state.scratch.lat.sub_offset(0, rows * lat);
+    let act = state.scratch.act.sub_offset(0, rows * 10 * eh);
+    let dn = state.scratch.dn.sub_offset(0, rows * 10 * lat);
+    let comb_normed = state.scratch.comb_normed.sub_offset(0, rows * lat);
+    let routed = state.scratch.routed.sub_offset(0, rows * dim);
+    let ffn_mid = state.scratch.ffn_mid.sub_offset(0, rows * m.shared_w1.m);
+    let shared_out = state.scratch.shared_out.sub_offset(0, rows * dim);
+
+    bf16_projection(gpu, &m.router_gate, z, &moe_logits, rows)
+        .map_err(|e| format!("moe router gate: {e}"))?;
+    gpu.nemochonk_router_top10(&moe_logits, &m.router_bias, &ids, &wts, rows)
+        .map_err(|e| format!("moe router: {e:?}"))?;
+    q8_projection(gpu, &m.routed_down, z, &lat_tensor, rows)
+        .map_err(|e| format!("moe routed down: {e}"))?;
+    gpu.nemochonk_moe_up(&lat_tensor, &m.experts.w1_ptrs, &ids, &act, clamp, rows)
+        .map_err(|e| format!("moe up: {e:?}"))?;
+    gpu.nemochonk_moe_down(&act, &m.experts.w2_ptrs, &ids, &dn, rows)
+        .map_err(|e| format!("moe down: {e:?}"))?;
+    gpu.nemochonk_comb_norm(
+        &dn,
+        &wts,
+        &m.routed_norm,
+        &comb_normed,
+        cfg.moe.routed_scale,
+        cfg.moe_latent_norm_eps,
+        rows,
+    )
+    .map_err(|e| format!("moe comb norm: {e:?}"))?;
+    q8_projection(gpu, &m.routed_up, &comb_normed, &routed, rows)
+        .map_err(|e| format!("moe routed up: {e}"))?;
+
+    q8_projection(gpu, &m.shared_w1, x_ffn, &ffn_mid, rows)
+        .map_err(|e| format!("moe shared w1: {e}"))?;
+    gpu.relu_clamp_sq(&ffn_mid, clamp)
+        .map_err(|e| format!("moe shared activation: {e:?}"))?;
+    q8_projection(gpu, &m.shared_w2, &ffn_mid, &shared_out, rows)
+        .map_err(|e| format!("moe shared w2: {e}"))?;
+    gpu.add_f32(&routed, &shared_out, u)
+        .map_err(|e| format!("moe add: {e:?}"))?;
+    Ok(())
+}
+
+fn head(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &NemochonkState,
+    gpu: &mut Gpu,
+    rows: usize,
+    all_rows: bool,
+) -> Result<Option<Vec<f32>>, String> {
+    let dim = cfg.dim;
+    let vocab = cfg.vocab_size;
+    if rows == 1 {
+        let streams = state.scratch.streams.sub_offset(0, 3 * dim);
+        let x = state.scratch.x.sub_offset(0, dim);
+        gpu.nemochonk_wide_read(
+            &streams,
+            &weights.readout_logit,
+            &weights.final_norm,
+            &x,
+            1,
+            cfg.norm_eps,
+        )
+        .map_err(|e| format!("readout: {e:?}"))?;
+        q8_projection(gpu, &weights.output, &x, &state.logits, 1)
+            .map_err(|e| format!("output: {e}"))?;
+        if all_rows {
+            let logits = gpu
+                .download_f32(&state.logits)
+                .map_err(|e| format!("nemochonk: download logits: {e:?}"))?;
+            return Ok(Some(logits));
+        }
+        return Ok(None);
+    }
+    if all_rows {
+        let streams = state.scratch.streams.sub_offset(0, 3 * rows * dim);
+        let x = state.scratch.x.sub_offset(0, rows * dim);
+        gpu.nemochonk_wide_read(
+            &streams,
+            &weights.readout_logit,
+            &weights.final_norm,
+            &x,
+            rows,
+            cfg.norm_eps,
+        )
+        .map_err(|e| format!("readout: {e:?}"))?;
+        let mut collected = Vec::with_capacity(rows * vocab);
+        for row in 0..rows {
+            let x_row = x.sub_offset(row * dim, dim);
+            q8_projection(gpu, &weights.output, &x_row, &state.logits, 1)
+                .map_err(|e| format!("output: {e}"))?;
+            let logits = gpu
+                .download_f32(&state.logits)
+                .map_err(|e| format!("nemochonk: download logits: {e:?}"))?;
+            collected.extend_from_slice(&logits);
+        }
+        return Ok(Some(collected));
+    }
+    let last = rows - 1;
+    let compact = state.scratch.z.sub_offset(0, 3 * dim);
+    for stream in 0..3 {
+        let src = state
+            .scratch
+            .streams
+            .sub_offset(stream * rows * dim + last * dim, dim);
+        let dst = compact.sub_offset(stream * dim, dim);
+        gpu.copy_f32_buffer(&dst, &src, dim)
+            .map_err(|e| format!("head stream copy: {e:?}"))?;
+    }
+    let x = state.scratch.x.sub_offset(0, dim);
+    gpu.nemochonk_wide_read(
+        &compact,
+        &weights.readout_logit,
+        &weights.final_norm,
+        &x,
+        1,
+        cfg.norm_eps,
+    )
+    .map_err(|e| format!("readout: {e:?}"))?;
+    q8_projection(gpu, &weights.output, &x, &state.logits, 1)
+        .map_err(|e| format!("output: {e}"))?;
+    Ok(None)
+}
+
+fn check_blocks(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &NemochonkState,
+) -> Result<(), String> {
+    let n = cfg.blocks.len();
+    if weights.blocks.len() != n {
+        return Err(format!(
+            "nemochonk: config has {n} blocks but weights have {}",
+            weights.blocks.len()
+        ));
+    }
+    if state.kv.len() != n || state.gdp_state.len() != n || state.gdp_rings.len() != n {
+        return Err(format!(
+            "nemochonk: config has {n} blocks but state has {} KV, {} GDP state and {} GDP ring slots",
+            state.kv.len(),
+            state.gdp_state.len(),
+            state.gdp_rings.len()
+        ));
+    }
+    for (bi, (block, wblock)) in cfg.blocks.iter().zip(&weights.blocks).enumerate() {
+        match block.mixer {
+            MixerKind::Gdp => {
+                if !matches!(wblock.mixer, MixerWeights::Gdp(_)) {
+                    return Err(format!("nemochonk: block {bi} expected GDP mixer weights"));
+                }
+                if state.gdp_state[bi].is_none() {
+                    return Err(format!("nemochonk: block {bi} missing GDP state"));
+                }
+                if state.gdp_rings[bi].is_none() {
+                    return Err(format!("nemochonk: block {bi} missing GDP rings"));
+                }
+            }
+            MixerKind::Dsa => {
+                if !matches!(wblock.mixer, MixerWeights::Dsa(_)) {
+                    return Err(format!("nemochonk: block {bi} expected DSA mixer weights"));
+                }
+                if state.kv[bi].is_none() {
+                    return Err(format!("nemochonk: block {bi} missing DSA KV state"));
+                }
+            }
+        }
+        match block.ffn {
+            Some(FfnKind::Dense) => {
+                if !matches!(wblock.ffn, Some(FfnWeights::Dense(_))) {
+                    return Err(format!("nemochonk: block {bi} missing dense FFN weights"));
+                }
+                if wblock.ffn_norm.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing ffn_norm"));
+                }
+                if wblock.ffn_connection.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing ffn_connection"));
+                }
+            }
+            Some(FfnKind::Moe) => {
+                if !matches!(wblock.ffn, Some(FfnWeights::Moe(_))) {
+                    return Err(format!("nemochonk: block {bi} missing MoE FFN weights"));
+                }
+                if wblock.shortcut_read_logit.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing shortcut_read_logit"));
+                }
+                if wblock.shortcut_pre_norm.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing shortcut_pre_norm"));
+                }
+                if wblock.ffn_norm.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing ffn_norm"));
+                }
+                if wblock.ffn_connection.is_none() {
+                    return Err(format!("nemochonk: block {bi} missing ffn_connection"));
+                }
+            }
+            None => {
+                if wblock.ffn.is_some() {
+                    return Err(format!(
+                        "nemochonk: block {bi} has FFN weights but no FFN kind"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chain(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &NemochonkState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    base: usize,
+    run_head: bool,
+    all_rows: bool,
+) -> Result<Option<Vec<f32>>, String> {
+    let rows = tokens.len();
+    let dim = cfg.dim;
+    let streams = state.scratch.streams.sub_offset(0, 3 * rows * dim);
+
+    if rows == 1 {
+        gpu.write_u32_stream_ordered(&state.scratch.token_ids.buf, tokens[0])
+            .map_err(|e| format!("nemochonk: token id write: {e:?}"))?;
+        gpu.write_u32_stream_ordered(&state.scratch.pos.buf, base as u32)
+            .map_err(|e| format!("nemochonk: position write: {e:?}"))?;
+    } else {
+        let mut ids = Vec::with_capacity(rows * 4);
+        for &token in tokens {
+            ids.extend_from_slice(&token.to_ne_bytes());
+        }
+        gpu.upload_stream_ordered(&state.scratch.token_ids.buf, &ids)
+            .map_err(|e| format!("nemochonk: token id upload: {e:?}"))?;
+        let mut positions = Vec::with_capacity(rows * 4);
+        for pos in base..base + rows {
+            positions.extend_from_slice(&(pos as i32).to_ne_bytes());
+        }
+        gpu.upload_stream_ordered(&state.scratch.pos.buf, &positions)
+            .map_err(|e| format!("nemochonk: position upload: {e:?}"))?;
+    }
+    embedding(cfg, weights, state, gpu, rows).map_err(|e| format!("nemochonk: embedding: {e}"))?;
+
+    for (bi, (block, wblock)) in cfg.blocks.iter().zip(&weights.blocks).enumerate() {
+        let x = state.scratch.x.sub_offset(0, rows * dim);
+        gpu.nemochonk_wide_read(
+            &streams,
+            &wblock.mixer_connection.read,
+            &wblock.mixer_norm,
+            &x,
+            rows,
+            cfg.norm_eps,
+        )
+        .map_err(|e| format!("nemochonk: block {bi} mixer read: {e:?}"))?;
+
+        let z = if block.ffn == Some(FfnKind::Moe) {
+            let shortcut_read = wblock
+                .shortcut_read_logit
+                .as_ref()
+                .ok_or_else(|| format!("nemochonk: block {bi} missing shortcut_read_logit"))?;
+            let shortcut_norm = wblock
+                .shortcut_pre_norm
+                .as_ref()
+                .ok_or_else(|| format!("nemochonk: block {bi} missing shortcut_pre_norm"))?;
+            let z = state.scratch.z.sub_offset(0, rows * dim);
+            gpu.nemochonk_wide_read(
+                &streams,
+                shortcut_read,
+                shortcut_norm,
+                &z,
+                rows,
+                cfg.norm_eps,
+            )
+            .map_err(|e| format!("nemochonk: block {bi} shortcut read: {e:?}"))?;
+            Some(z)
+        } else {
+            None
+        };
+
+        let u = state.scratch.u.sub_offset(0, rows * dim);
+        match (&block.mixer, &wblock.mixer) {
+            (MixerKind::Gdp, MixerWeights::Gdp(g)) => {
+                let Some(gdp_state) = state.gdp_state[bi].as_ref() else {
+                    return Err(format!("nemochonk: block {bi} missing GDP state"));
+                };
+                let Some(rings) = state.gdp_rings[bi].as_ref() else {
+                    return Err(format!("nemochonk: block {bi} missing GDP rings"));
+                };
+                gdp_mixer(cfg, g, state, gdp_state, rings, gpu, &x, &u, rows)
+                    .map_err(|e| format!("nemochonk: block {bi} {e}"))?;
+            }
+            (MixerKind::Dsa, MixerWeights::Dsa(d)) => {
+                let Some(kv) = state.kv[bi].as_ref() else {
+                    return Err(format!("nemochonk: block {bi} missing DSA KV state"));
+                };
+                dsa_mixer(cfg, d, state, kv, gpu, &x, &u, rows, base)
+                    .map_err(|e| format!("nemochonk: block {bi} {e}"))?;
+            }
+            _ => {
+                return Err(format!("nemochonk: block {bi} mixer kind mismatch"));
+            }
+        }
+
+        gpu.nemochonk_wide_write(
+            &streams,
+            &u,
+            &wblock.mixer_connection.write,
+            &wblock.mixer_connection.retention,
+            cfg.wide_residual_max_forget,
+            rows,
+        )
+        .map_err(|e| format!("nemochonk: block {bi} mixer write: {e:?}"))?;
+
+        if let Some(kind) = block.ffn {
+            let ffn_norm = wblock
+                .ffn_norm
+                .as_ref()
+                .ok_or_else(|| format!("nemochonk: block {bi} missing ffn_norm"))?;
+            let ffn_connection = wblock
+                .ffn_connection
+                .as_ref()
+                .ok_or_else(|| format!("nemochonk: block {bi} missing ffn_connection"))?;
+            let x_ffn = state.scratch.x_ffn.sub_offset(0, rows * dim);
+            gpu.nemochonk_wide_read(
+                &streams,
+                &ffn_connection.read,
+                ffn_norm,
+                &x_ffn,
+                rows,
+                cfg.norm_eps,
+            )
+            .map_err(|e| format!("nemochonk: block {bi} ffn read: {e:?}"))?;
+
+            match (kind, &wblock.ffn) {
+                (FfnKind::Dense, Some(FfnWeights::Dense(d))) => {
+                    dense_ffn(cfg, d, state, gpu, &x_ffn, &u, rows)
+                        .map_err(|e| format!("nemochonk: block {bi} {e}"))?;
+                }
+                (FfnKind::Moe, Some(FfnWeights::Moe(m))) => {
+                    let Some(z) = z.as_ref() else {
+                        return Err(format!("nemochonk: block {bi} missing shortcut read"));
+                    };
+                    moe_ffn(cfg, m, state, gpu, z, &x_ffn, &u, rows)
+                        .map_err(|e| format!("nemochonk: block {bi} {e}"))?;
+                }
+                _ => {
+                    return Err(format!("nemochonk: block {bi} ffn kind mismatch"));
+                }
+            }
+
+            gpu.nemochonk_wide_write(
+                &streams,
+                &u,
+                &ffn_connection.write,
+                &ffn_connection.retention,
+                cfg.wide_residual_max_forget,
+                rows,
+            )
+            .map_err(|e| format!("nemochonk: block {bi} ffn write: {e:?}"))?;
+        }
+    }
+
+    if run_head {
+        let collected = head(cfg, weights, state, gpu, rows, all_rows)
+            .map_err(|e| format!("nemochonk: head: {e}"))?;
+        Ok(collected)
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_tokens(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &mut NemochonkState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    base: usize,
+    run_head: bool,
+    all_rows: bool,
+) -> Result<Option<Vec<f32>>, String> {
+    validate_forward_shapes(cfg)?;
+    check_chunk(cfg, state.position, state.max_ctx, tokens, base)?;
+    if state.poisoned {
+        return Err("nemochonk: state poisoned until reset".to_string());
+    }
+    check_blocks(cfg, weights, state)?;
+
+    let rows = tokens.len();
+    state.poisoned = true;
+    let outcome = run_chain(cfg, weights, state, gpu, tokens, base, run_head, all_rows);
+    match outcome {
+        Ok(collected) => {
+            state.poisoned = false;
+            state.position += rows;
+            Ok(collected)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Run one token at `pos`; the logits stay on the device in `state.logits`.
+/// Without `run_head` the readout and the output head are skipped.
+pub fn decode_device(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &mut NemochonkState,
+    gpu: &mut Gpu,
+    token: u32,
+    pos: usize,
+    run_head: bool,
+) -> Result<(), String> {
+    forward_tokens(cfg, weights, state, gpu, &[token], pos, run_head, false).map(|_| ())
+}
+
+/// Run one token at `pos` and download its logits.
+pub fn decode_step(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &mut NemochonkState,
+    gpu: &mut Gpu,
+    token: u32,
+    pos: usize,
+) -> Result<Vec<f32>, String> {
+    decode_device(cfg, weights, state, gpu, token, pos, true)?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("nemochonk: download logits: {e:?}"))
+}
+
+/// Run a prompt chunk of up to `prompt_chunk_limit` tokens starting at `base`;
+/// the last row's logits stay on the device in `state.logits`.
+pub fn prefill_device(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &mut NemochonkState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    base: usize,
+    run_head: bool,
+) -> Result<(), String> {
+    forward_tokens(cfg, weights, state, gpu, tokens, base, run_head, false).map(|_| ())
+}
+
+/// Run a prompt chunk and return the logits of the last row, or of all rows
+/// one after the other when `want_all_rows` is set. The rows are close to, but
+/// not bit for bit, those of the one-token path.
+pub fn prefill_chunk(
+    cfg: &NemochonkConfig,
+    weights: &NemochonkWeights,
+    state: &mut NemochonkState,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    base: usize,
+    want_all_rows: bool,
+) -> Result<Vec<f32>, String> {
+    match forward_tokens(cfg, weights, state, gpu, tokens, base, true, want_all_rows)? {
+        Some(logits) => Ok(logits),
+        None => gpu
+            .download_f32(&state.logits)
+            .map_err(|e| format!("nemochonk: download logits: {e:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::load_nemochonk_bundle;
+    use crate::config::NANO_PARAMS_JSON;
+    use crate::oracle::{forward_step, OracleState};
+    use crate::small_model::SmallModelFile;
+    use hipfire_runtime::hfq::HfqFile;
+    use hipfire_runtime::kv_backend::KvBackend;
+    use hipfire_runtime::loader_api::{LoadCtx, ModelSource, SpecLoadCfg};
+    use serde_json::{json, Value};
+
+    fn nano_config() -> NemochonkConfig {
+        NemochonkConfig::from_json(NANO_PARAMS_JSON).expect("Nano params parse")
+    }
+
+    fn edited_nano(edit: impl FnOnce(&mut Value)) -> NemochonkConfig {
+        let mut value: Value = serde_json::from_str(NANO_PARAMS_JSON).expect("Nano JSON value");
+        edit(&mut value);
+        NemochonkConfig::from_json(&value.to_string()).expect("edited config parse")
+    }
+
+    fn load_small(
+        gpu: &mut Gpu,
+        tag: &str,
+        max_ctx: usize,
+    ) -> (SmallModelFile, NemochonkWeights, NemochonkState) {
+        let fixture = SmallModelFile::new(tag);
+        let mut hfq = HfqFile::open(&fixture.path).expect("open small HFQ for GPU");
+        let weights =
+            NemochonkWeights::load(&mut hfq, &fixture.config, gpu).expect("load small GPU weights");
+        let state =
+            NemochonkState::new(gpu, &fixture.config, max_ctx).expect("allocate small GPU state");
+        (fixture, weights, state)
+    }
+
+    fn random_tokens(count: usize, vocab: usize, seed: u64) -> Vec<u32> {
+        let mut x = seed | 1;
+        (0..count)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % vocab as u64) as u32
+            })
+            .collect()
+    }
+
+    fn assert_logits_close(label: &str, got: &[f32], reference: &[f32]) {
+        assert_eq!(
+            got.len(),
+            reference.len(),
+            "{label}: logit count got {}, reference {}",
+            got.len(),
+            reference.len()
+        );
+        let mut largest_error = 0.0f32;
+        let mut largest_reference = 0.0f32;
+        let mut place = 0usize;
+        for (i, (&g, &r)) in got.iter().zip(reference).enumerate() {
+            assert!(
+                g.is_finite() && r.is_finite(),
+                "{label}: non-finite logit at {i}: got {g}, reference {r}"
+            );
+            largest_reference = largest_reference.max(r.abs());
+            let error = (g - r).abs();
+            if error > largest_error {
+                largest_error = error;
+                place = i;
+            }
+        }
+        let tolerance = 5.0e-4 * largest_reference;
+        assert!(
+            largest_error <= tolerance,
+            "{label}: largest error {largest_error} at {place}, largest |reference| {largest_reference}, tolerance {tolerance}"
+        );
+    }
+
+    #[test]
+    fn position_cap() {
+        let cfg = nano_config();
+        assert!(check_position(&cfg, 2047).is_ok());
+        for pos in [2048, 2049] {
+            let err = check_position(&cfg, pos).expect_err("position over cap");
+            assert!(
+                err.contains("dsa.topk") && err.contains("2048"),
+                "position error must name dsa.topk and the cap: {err}"
+            );
+        }
+        let dense_only = edited_nano(|v| {
+            v["hybrid_layer_pattern"] = json!("M-".repeat(36));
+            v["dsa"]["sharing"] = json!(vec!["off"; 72].join(","));
+        });
+        assert!(check_position(&dense_only, 100_000).is_ok());
+        assert_eq!(
+            super::prompt_chunk_limit(&dense_only, 100_000).expect("uncapped chunk"),
+            64
+        );
+    }
+
+    #[test]
+    fn prompt_chunk_limit() {
+        let cfg = nano_config();
+        assert_eq!(super::prompt_chunk_limit(&cfg, 0).expect("chunk at 0"), 64);
+        assert_eq!(
+            super::prompt_chunk_limit(&cfg, 2000).expect("chunk at 2000"),
+            48
+        );
+        let err = super::prompt_chunk_limit(&cfg, 2048).expect_err("chunk over cap");
+        assert!(
+            err.contains("dsa.topk") && err.contains("2048"),
+            "chunk error must name dsa.topk and the cap: {err}"
+        );
+    }
+
+    #[test]
+    fn chunk_and_cap_guards() {
+        let cfg = nano_config();
+        let err = check_chunk(&cfg, 0, 2048, &[], 0).expect_err("empty chunk");
+        assert!(err.contains("empty"), "empty-chunk error: {err}");
+
+        let tokens65 = vec![1u32; 65];
+        let err = check_chunk(&cfg, 0, 2048, &tokens65, 0).expect_err("65 tokens");
+        assert!(
+            err.contains("64"),
+            "too-many-tokens error must name the 64-row cap: {err}"
+        );
+
+        let tokens64 = vec![1u32; 64];
+        let err =
+            check_chunk(&cfg, 2000, 2048, &tokens64, 2000).expect_err("64 tokens at base 2000");
+        assert!(
+            err.contains("dsa.topk") && err.contains("limit"),
+            "chunk-limit error must name the limit and dsa.topk: {err}"
+        );
+
+        let err = check_chunk(&cfg, 0, 2048, &[1u32], 1).expect_err("foreign base");
+        assert!(
+            err.contains("position") && err.contains("state position"),
+            "base error must name the state position: {err}"
+        );
+
+        let bad = vec![cfg.vocab_size as u32];
+        let err = check_chunk(&cfg, 0, 2048, &bad, 0).expect_err("token outside vocabulary");
+        assert!(
+            err.contains("vocab_size"),
+            "vocab error must name vocab_size: {err}"
+        );
+
+        let err =
+            check_chunk(&cfg, 100, 128, &tokens64, 100).expect_err("chunk end beyond max_ctx");
+        assert!(err.contains("max_ctx"), "max_ctx end error: {err}");
+
+        let err = check_chunk(&cfg, 2000, 4096, &tokens64, 2000)
+            .expect_err("64 tokens beyond the remaining prompt limit");
+        assert!(
+            err.contains("dsa.topk") && err.contains("limit"),
+            "remaining-limit error must name the limit and dsa.topk: {err}"
+        );
+    }
+
+    #[test]
+    fn refuses_foreign_shapes() {
+        let cfg = edited_nano(|v| {
+            v["gdp"]["n_qk_heads"] = json!(23);
+            v["gdp"]["n_v_heads"] = json!(23);
+        });
+        let err = validate_forward_shapes(&cfg).expect_err("23 GDP heads refused");
+        assert!(err.contains("gdp.n_qk_heads"), "GDP head error: {err}");
+
+        let cfg = edited_nano(|v| v["moe"]["num_experts_per_tok"] = json!(9));
+        let err = validate_forward_shapes(&cfg).expect_err("top-9 refused");
+        assert!(
+            err.contains("moe.num_experts_per_tok"),
+            "top-k error: {err}"
+        );
+
+        let cfg = edited_nano(|v| v["gdp"]["conv_kernel_size"] = json!(3));
+        let err = validate_forward_shapes(&cfg).expect_err("conv-3 refused");
+        assert!(err.contains("gdp.conv_kernel_size"), "conv error: {err}");
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn prefill_matches_decode_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        let (fixture, weights, mut state) = load_small(&mut gpu, "prefill-matches", 128);
+        let cfg = &fixture.config;
+        let vocab = cfg.vocab_size;
+        let tokens = random_tokens(70, vocab, 0x9e37_79b9_7f4a_7c15);
+        let probe_token = random_tokens(1, vocab, 0x1234_5678_9abc_def1)[0];
+        let oracle_weights = fixture.oracle_weights();
+        let mut oracle = OracleState::new(cfg);
+        let mut reference = Vec::with_capacity(tokens.len());
+        for &token in &tokens {
+            let out =
+                forward_step(cfg, &oracle_weights, &mut oracle, token).expect("oracle token step");
+            reference.push(out.logits);
+        }
+        let probe_reference = forward_step(cfg, &oracle_weights, &mut oracle, probe_token)
+            .expect("oracle probe step")
+            .logits;
+
+        state.reset(&mut gpu).expect("reset GPU state");
+        for (pos, &token) in tokens.iter().enumerate() {
+            let got = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+                .expect("GPU decode step");
+            assert_logits_close(&format!("decode row {pos}"), &got, &reference[pos]);
+        }
+        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+            .expect("GPU decode probe step");
+        assert_logits_close("decode probe", &got, &probe_reference);
+
+        state.reset(&mut gpu).expect("reset GPU state");
+        let mut base = 0usize;
+        for size in [4usize, 1, 7, 33, 25] {
+            let chunk = &tokens[base..base + size];
+            let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, true)
+                .expect("GPU all-rows prefill chunk");
+            assert_eq!(
+                logits.len(),
+                size * vocab,
+                "all-rows chunk at base {base}: logit count"
+            );
+            for row in 0..size {
+                assert_logits_close(
+                    &format!("all-rows chunk base {base} row {row}"),
+                    &logits[row * vocab..(row + 1) * vocab],
+                    &reference[base + row],
+                );
+            }
+            base += size;
+            assert_eq!(state.position, base, "position after all-rows chunk");
+        }
+        assert_eq!(base, tokens.len(), "all-rows chunks cover the prompt");
+        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+            .expect("GPU decode probe after all-rows prefill");
+        assert_logits_close("all-rows probe", &got, &probe_reference);
+
+        state.reset(&mut gpu).expect("reset GPU state");
+        let mut base = 0usize;
+        for size in [64usize, 6] {
+            let chunk = &tokens[base..base + size];
+            let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, false)
+                .expect("GPU last-row prefill chunk");
+            assert_eq!(
+                logits.len(),
+                vocab,
+                "last-row chunk at base {base}: logit count"
+            );
+            assert_logits_close(
+                &format!("last-row chunk base {base}"),
+                &logits,
+                &reference[base + size - 1],
+            );
+            base += size;
+            assert_eq!(state.position, base, "position after last-row chunk");
+        }
+        assert_eq!(base, tokens.len(), "last-row chunks cover the prompt");
+        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+            .expect("GPU decode probe after last-row prefill");
+        assert_logits_close("last-row probe", &got, &probe_reference);
+
+        weights.free_gpu(&mut gpu);
+        state.free_gpu(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn q8_projection_rows_match_gemv_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        // Two full calls and a single-row tail. At this shape a batched call of
+        // more than eight rows does not give the bits of the one-row kernel.
+        let (rows, m, k) = (17usize, 3072usize, 768usize);
+        // Q8_0 blocks: one F16 scale and 32 int8 codes.
+        let mut raw = vec![0u8; m * k / 32 * 34];
+        for (i, block) in raw.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            block[..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+            for (j, code) in block[2..].iter_mut().enumerate() {
+                *code = (i * 31 + j * 7) as u8;
+            }
+        }
+        let w = WeightTensor {
+            buf: gpu.upload_raw(&raw, &[raw.len()]).expect("upload weight"),
+            gpu_dtype: DType::Q8_0,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        let x_host: Vec<u8> = (0..rows * k)
+            .flat_map(|i| (((i * 1237) % 2001) as f32 / 1000.0 - 1.0).to_ne_bytes())
+            .collect();
+        let x = gpu.alloc_tensor(&[rows * k], DType::F32).expect("x");
+        gpu.upload_stream_ordered(&x.buf, &x_host)
+            .expect("upload x");
+        let y = gpu.alloc_tensor(&[rows * m], DType::F32).expect("y");
+
+        q8_projection(&mut gpu, &w, &x, &y, rows).expect("batched projection");
+        let batched = gpu.download_f32(&y).expect("download batched");
+        for row in 0..rows {
+            let x_row = x.sub_offset(row * k, k);
+            let y_row = y.sub_offset(row * m, m);
+            // One row goes to gemv_q8_0.
+            q8_projection(&mut gpu, &w, &x_row, &y_row, 1).expect("one row");
+        }
+        let single = gpu.download_f32(&y).expect("download single");
+        let differing = batched
+            .iter()
+            .zip(&single)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differing, 0, "projection rows differ from gemv_q8_0");
+
+        gpu.free_tensor(y).expect("free y");
+        gpu.free_tensor(x).expect("free x");
+        gpu.free_tensor(w.buf).expect("free weight");
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn prefill_attention_is_causal_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        let (fixture, weights, mut state) = load_small(&mut gpu, "causal", 64);
+        let cfg = &fixture.config;
+        let vocab = cfg.vocab_size;
+        let prompt_a = random_tokens(16, vocab, 0x0f1e_2d3c_4b5a_6978);
+        let mut prompt_b = prompt_a.clone();
+        prompt_b[9] = (prompt_b[9] + 1) % vocab as u32;
+        assert_ne!(prompt_a[9], prompt_b[9], "prompts must differ at token 9");
+
+        let logits_a = prefill_chunk(cfg, &weights, &mut state, &mut gpu, &prompt_a, 0, true)
+            .expect("all-rows prompt A");
+        assert_eq!(logits_a.len(), 16 * vocab, "prompt A logit count");
+        state.reset(&mut gpu).expect("reset GPU state");
+        let logits_b = prefill_chunk(cfg, &weights, &mut state, &mut gpu, &prompt_b, 0, true)
+            .expect("all-rows prompt B");
+        assert_eq!(logits_b.len(), 16 * vocab, "prompt B logit count");
+
+        for row in 0..=8 {
+            for (i, (&a, &b)) in logits_a[row * vocab..(row + 1) * vocab]
+                .iter()
+                .zip(&logits_b[row * vocab..(row + 1) * vocab])
+                .enumerate()
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "causal row {row} differs at logit {i}: {a} vs {b}"
+                );
+            }
+        }
+        let changed_rows = (9..16)
+            .filter(|&row| {
+                logits_a[row * vocab..(row + 1) * vocab]
+                    .iter()
+                    .zip(&logits_b[row * vocab..(row + 1) * vocab])
+                    .any(|(&a, &b)| a.to_bits() != b.to_bits())
+            })
+            .count();
+        assert!(
+            changed_rows > 0,
+            "rows 9 and later must not all be the same after token 9 changed"
+        );
+
+        weights.free_gpu(&mut gpu);
+        state.free_gpu(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn nano_prefill_smoke_gpu() {
+        let path = std::env::var("HIPFIRE_NEMOCHONK_HFQ").unwrap_or_else(|_| {
+            panic!("HIPFIRE_NEMOCHONK_HFQ is not set; set it to the Nano HFQ path")
+        });
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        let mut ctx = LoadCtx {
+            path: &path,
+            max_seq: 2048,
+            sequence: None,
+            deepseek4_compute_placement: Default::default(),
+            deepseek4_experts_per_token: None,
+            draft_path: None,
+            kv_mode_override: None,
+            kv_k_override: None,
+            kv_v_override: None,
+            kv_backend: KvBackend::Legacy,
+            kv_adaptive_override: None,
+            state_quant_override: None,
+            qwen_default_q8: false,
+            vision_path: None,
+            mtp_path: None,
+            vision_mode: "auto".to_string(),
+            pp: 1,
+            pp_layer_counts: None,
+            admitted_mesh: None,
+            band_placement: None,
+            spec: SpecLoadCfg::default(),
+            gpu: &mut gpu,
+            gemma4_drafter_path: None,
+            gemma4_draft_len: 3,
+            xdna: None,
+            batch_request: Default::default(),
+            ep_ar_wire: Default::default(),
+        };
+        let src = ModelSource::from_path(&path).expect("Nano HFQ source");
+        let mut bundle = load_nemochonk_bundle(src, &mut ctx).expect("load Nano bundle");
+        drop(ctx);
+        assert_eq!(bundle.config.vocab_size, 262_144);
+
+        let vocab = bundle.config.vocab_size;
+        let tokens: Vec<u32> = (0..64).map(|i| ((i * 1237 + 1) % vocab) as u32).collect();
+        let prefill = prefill_chunk(
+            &bundle.config,
+            &bundle.weights,
+            &mut bundle.state,
+            &mut gpu,
+            &tokens,
+            0,
+            false,
+        )
+        .expect("Nano GPU prefill chunk");
+        assert_eq!(prefill.len(), vocab, "Nano prefill logit count");
+
+        bundle.state.reset(&mut gpu).expect("reset Nano state");
+        let mut decoded = Vec::new();
+        for (pos, &token) in tokens.iter().enumerate() {
+            decoded = decode_step(
+                &bundle.config,
+                &bundle.weights,
+                &mut bundle.state,
+                &mut gpu,
+                token,
+                pos,
+            )
+            .expect("Nano GPU decode step");
+        }
+        assert_eq!(decoded.len(), vocab, "Nano decode logit count");
+
+        let greedy = |logits: &[f32]| -> usize {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+                .map(|(i, _)| i)
+                .expect("Nano vocabulary nonempty")
+        };
+        let prefill_greedy = greedy(&prefill);
+        let decode_greedy = greedy(&decoded);
+        assert_eq!(
+            prefill_greedy, decode_greedy,
+            "64-token prefill and decode must pick the same greedy token"
+        );
+        let largest_difference = prefill
+            .iter()
+            .zip(&decoded)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "Nano prefill smoke: greedy token {prefill_greedy}, largest logit difference {largest_difference}"
+        );
+
+        bundle.weights.free_gpu(&mut gpu);
+        bundle.state.free_gpu(&mut gpu);
+    }
+}

@@ -1,11 +1,11 @@
 # hipfire-arch-nemochonk — map
 
 > **Status:** `research` (vocabulary owned by [`docs/GLOSSARY.md`](../../docs/GLOSSARY.md)).
-> **Layer:** Arch forward — new arch crate for NemoChonk Nano; Phase 0 only (typed config and CPU oracle), not yet wired into loader/daemon.
+> **Layer:** Arch forward — new arch crate for NemoChonk Nano; typed config, CPU oracle, GPU forward chain (one token at a time), and HFQ weights/state loader with `Architecture` bring-up, not yet wired into loader/daemon.
 
 ## Purpose
 
-Typed `params.json` config and CPU reference forward for NemoChonk Nano (72 sublayers, three residual streams, 512 experts top-10). Config validation mirrors Radiance `mistrallarge5.cpp` (commit 127f1647) and Crucible v0.50.0 `NEMOCHONK_DESIGN.md`; the oracle mirrors our own NemoChonk reference forward. No weights loader, no GPU forward, no carrier yet.
+Typed `params.json` config, CPU reference forward, the GPU forward chain (one token at a time), and HFQ weights/state loader with `Architecture` bring-up for NemoChonk Nano (72 sublayers, three residual streams, 512 experts top-10). Config validation mirrors Radiance `mistrallarge5.cpp` (commit 127f1647) and Crucible v0.50.0 `NEMOCHONK_DESIGN.md`; the oracle mirrors our own NemoChonk reference forward. No carrier yet, and nothing is wired into the loader or daemon.
 
 ## Gotchas
 
