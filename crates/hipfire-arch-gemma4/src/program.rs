@@ -726,6 +726,21 @@ impl<'a> ProgramBinding<'a> {
                         post_norm: &moe.post_feedforward_layernorm_2,
                     },
                     scratch: RoutedScratch { ..*scratch },
+                    // A mixed prefill + lanes forward runs the lane rows'
+                    // experts on the one-row indexed kernels, as a pure lane
+                    // forward of the same width does, so the mixed lane rows
+                    // stay bit-identical to the standalone lane decode
+                    // (HIPF-1666). The prompt rows keep the grouped route.
+                    per_row_from: match &r.mixed {
+                        Some(m)
+                            if self.rows > m.prefill_rows
+                                && self.rows - m.prefill_rows
+                                    <= crate::forward::LANE_ROW_MOE_MAX =>
+                        {
+                            Some(m.prefill_rows)
+                        }
+                        _ => None,
+                    },
                 }));
             }
         }
