@@ -523,6 +523,17 @@ still hold it after its bench returned.
   lists `max_active_lanes` per cell (the most requests that held state at the
   same time as any request of the cell); it is a measurement only from daemons
   at or after `f2dd6695c` (HIPF-642), earlier daemons report a constant 1.
+- `expect_serialized` (lanes that must decline every request of the route):
+  a k>1 cell of an engine `batch` arm fails when a sample overlapped (its
+  `serialized_samples` is below its `samples`). The cell needs overlap data,
+  and the bench's overlap-only exit 1 does not fail the arm, as with
+  `require_overlap`. The route
+  `benchmarks/engine-loop-ab/qwen38-27b-mtp-smoke.json` uses it: with
+  `HIPFIRE_MTP_NGRAM=on` (route `env`), each Qwen3.5 MTP request may arm the
+  n-gram modifier, so the MTP window lanes decline it
+  (`LaneDrafter::takes`) and it stays resident (`done.fallback`
+  `lane_to_resident`). A lane that takes such a request fails the k=2 bench
+  (HIPF-1597 B1, HIPF-1801). Run it with `--conc-only`.
 - `exact_rounds` (lanes that run the singleton's windows, Gemma 4 EAGLE): each
   k>1 request that equals its k=1 request (C1 == CN) also reports the same
   `done.rounds`. Greedy verify keeps the ids exact whatever the drafter

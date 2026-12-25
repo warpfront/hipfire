@@ -1892,6 +1892,30 @@ struct LaneFit {
 }
 
 impl LaneFit {
+    /// The fit of a request with speculative config `spec`, `sampler` and
+    /// `forces_tokens` on `lanes`, the staged lanes if any.
+    fn of(
+        lanes: Option<&dyn MeshLanes>,
+        spec: Option<&hipfire_runtime::spec::SpecRequestConfig>,
+        sampler: &SamplerConfig,
+        forces_tokens: bool,
+    ) -> Self {
+        let mut fit = LaneFit {
+            spec: spec.is_some(),
+            sampled: sampler.temperature > 0.0,
+            penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
+            forces_tokens,
+            ..LaneFit::default()
+        };
+        if let Some(lanes) = lanes {
+            fit.ar_lanes = lanes.ar_lanes();
+            fit.windows = lanes.windows();
+            fit.sampled_windows = lanes.sampled_windows();
+            fit.drafter_takes = spec.is_some_and(|config| lanes.windows_take(config));
+        }
+        fit
+    }
+
     /// Why the request stays resident; `None` when it parks.
     fn declined(self) -> Option<&'static str> {
         if !self.spec {
@@ -3139,22 +3163,12 @@ impl Batch for Ctx<'_> {
         let live = self.lives[idx]
             .as_mut()
             .expect("the scheduler names admitted requests");
-        let mut fit = LaneFit {
-            spec: live.spec.is_some(),
-            sampled: live.sampler.temperature > 0.0,
-            penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
-            forces_tokens: live.wire.forces_tokens(),
-            ..LaneFit::default()
-        };
-        if let Some(lanes) = self.state.engine_lanes() {
-            fit.ar_lanes = lanes.ar_lanes();
-            fit.windows = lanes.windows();
-            fit.sampled_windows = lanes.sampled_windows();
-            fit.drafter_takes = live
-                .spec
-                .as_ref()
-                .is_some_and(|spec| lanes.windows_take(&spec.config));
-        }
+        let fit = LaneFit::of(
+            self.state.engine_lanes().map(|lanes| &*lanes),
+            live.spec.as_ref().map(|spec| &spec.config),
+            &live.sampler,
+            live.wire.forces_tokens(),
+        );
         let declined = fit.declined();
         if let Some(reason) = declined {
             live.fell_back(Fallback::LaneToResident, reason);
@@ -3993,6 +4007,134 @@ mod tests {
             .declined(),
             None
         );
+    }
+
+    /// Window lanes whose hooks never run; `$extra` holds their overrides.
+    macro_rules! window_lanes {
+        ($name:ident { $($extra:tt)* }) => {
+            impl MeshLanes for $name {
+                $($extra)*
+                fn windows(&self) -> bool {
+                    true
+                }
+                fn lane_capacity(&self) -> usize {
+                    2
+                }
+                fn free_lanes(&self) -> usize {
+                    2
+                }
+                fn lane_rows(&self) -> usize {
+                    2
+                }
+                fn park(
+                    &mut self,
+                    _: &mut Gpus,
+                    _: u64,
+                    _: &[u32],
+                    _: &[u32],
+                    _: u32,
+                    _: usize,
+                ) -> Result<(), LaneTransferError> {
+                    unreachable!()
+                }
+                fn unpark(
+                    &mut self,
+                    _: &mut Gpus,
+                    _: u64,
+                    _: &[u32],
+                    _: Option<&mut dyn Speculator>,
+                ) -> Result<(), LaneTransferError> {
+                    unreachable!()
+                }
+                fn step_lanes(
+                    &mut self,
+                    _: &mut Gpus,
+                    _: &[(u64, u32, LanePick)],
+                ) -> Result<Vec<DecodeOut>, String> {
+                    unreachable!()
+                }
+                fn free_lane(&mut self, _: u64) {}
+            }
+        };
+    }
+
+    /// Keeps the default `MeshLanes::windows_take`.
+    struct TakingLanes;
+    window_lanes!(TakingLanes {});
+
+    /// Its drafter declines every request.
+    struct DecliningLanes;
+    window_lanes!(DecliningLanes {
+        fn windows_take(&self, _: &hipfire_runtime::spec::SpecRequestConfig) -> bool {
+            false
+        }
+    });
+
+    #[test]
+    fn lane_fit_asks_the_staged_lanes_for_the_request() {
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            repeat_window: 0,
+            ..SamplerConfig::default()
+        };
+        let config = hipfire_runtime::spec::SpecRequestConfig::default();
+        let parks = LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, false);
+        assert!(parks.windows && parks.drafter_takes);
+        assert_eq!(parks.declined(), None);
+        let declined = LaneFit::of(Some(&DecliningLanes), Some(&config), &greedy, false);
+        assert!(declined.windows && !declined.drafter_takes);
+        assert_eq!(
+            declined.declined(),
+            Some("the lane drafter does not serve this request's speculation")
+        );
+        assert!(LaneFit::of(None, Some(&config), &greedy, false)
+            .declined()
+            .is_some());
+        let ar = LaneFit::of(Some(&TakingLanes), None, &greedy, false);
+        assert!(!ar.spec && !ar.drafter_takes);
+    }
+
+    /// Legacy `generate_spec` passes the request's CACTUS delta to Qwen3.5
+    /// DFlash only.
+    #[test]
+    fn only_the_qwen35_dflash_route_passes_its_cactus_delta() {
+        let model = LoadedModel::skeleton(
+            5,
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            repeat_window: 0,
+            ..SamplerConfig::default()
+        };
+        for (route, cactus) in [
+            (GenerationRoute::QwenDflash, 0.1),
+            (GenerationRoute::Qwen4Spec, 0.0),
+        ] {
+            let drafter = crate::engine::spec::NoDrafter;
+            let spec = speculative(
+                &model,
+                route,
+                None,
+                &greedy,
+                7,
+                8,
+                16,
+                false,
+                false,
+                "gfx1151",
+                Some(&drafter),
+                0.1,
+            )
+            .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
+            assert_eq!(spec.config.cactus_delta, cactus, "{route:?}");
+        }
     }
 
     #[test]
