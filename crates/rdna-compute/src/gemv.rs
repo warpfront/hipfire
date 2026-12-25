@@ -1407,7 +1407,7 @@ const NEMO_MOE_BLOCK_THREADS: usize = 32;
 const NEMO_MOE_UP_ROWS_PER_WAVE: usize = 8;
 const NEMO_MOE_DOWN_ROWS_PER_WAVE: usize = 8;
 const NEMO_MOE_GROUP_ROWS_PER_WAVE: usize = 8;
-const NEMO_MOE_GROUP_SLOTS_PER_WAVE: usize = 8;
+const NEMO_MOE_GROUP_SLOTS_PER_WAVE: usize = 4;
 const NEMO_MOE_MAX_EXPERTS: usize = 512;
 
 fn nemo_moe_expect_u32(t: &GpuTensor, expected: usize, what: &str) -> Result<(), String> {
