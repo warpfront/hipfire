@@ -757,7 +757,7 @@ impl Job<'_> {
         let think_close = tokenizer.special_token_id("</think>");
         let plan = match Plan::new(
             &mut **drafter,
-            model.spec_session_reuse(),
+            model,
             (reused, resume_from),
             &spec.config,
             temperature,
