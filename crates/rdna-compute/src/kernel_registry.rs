@@ -320,6 +320,26 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         ["nemochonk_comb_norm"]
     );
     add!(
+        "nemochonk_layer_norm",
+        kernels::NEMOCHONK_LAYER_NORM_SRC,
+        ["nemochonk_layer_norm"]
+    );
+    add!(
+        "nemochonk_index_score",
+        kernels::NEMOCHONK_INDEX_SCORE_SRC,
+        ["nemochonk_index_score"]
+    );
+    add!(
+        "nemochonk_index_select",
+        kernels::NEMOCHONK_INDEX_SELECT_SRC,
+        ["nemochonk_index_select"]
+    );
+    add!(
+        "nemochonk_gather_rows",
+        kernels::NEMOCHONK_GATHER_ROWS_SRC,
+        ["nemochonk_gather_rows"]
+    );
+    add!(
         "nemochonk_moe_up",
         kernels::NEMOCHONK_MOE_UP_SRC,
         ["nemochonk_moe_up"]
@@ -14085,9 +14105,13 @@ mod tests {
         // before ready like the split-K attention.
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
-        // NemoChonk Nano (arch 27): residual streams, GDP, router/combine and
-        // the indexed expert projections.
-        const NEMOCHONK_ADDED_MODULES: [&str; 11] = [
+        // NemoChonk Nano (arch 27): residual streams, GDP, router/combine,
+        // the indexed expert projections and the sparse attention index.
+        const NEMOCHONK_ADDED_MODULES: [&str; 15] = [
+            "nemochonk_layer_norm",
+            "nemochonk_index_score",
+            "nemochonk_index_select",
+            "nemochonk_gather_rows",
             "nemochonk_wide_read",
             "nemochonk_wide_write",
             "nemochonk_conv_seq",

@@ -8404,6 +8404,22 @@ pub const NEMOCHONK_ROUTER_TOP10_SRC: &str =
 pub const NEMOCHONK_COMB_NORM_SRC: &str =
     include_str!("../../../kernels/src/nemochonk_comb_norm.hip");
 
+/// NemoChonk per-row layer normalization with weight and bias.
+pub const NEMOCHONK_LAYER_NORM_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_layer_norm.hip");
+
+/// NemoChonk causal sparse-index scoring over row-major keys.
+pub const NEMOCHONK_INDEX_SCORE_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_index_score.hip");
+
+/// NemoChonk exact top-k selection with ascending position output.
+pub const NEMOCHONK_INDEX_SELECT_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_index_select.hip");
+
+/// NemoChonk device-id row gather with bounds-checked zero fill.
+pub const NEMOCHONK_GATHER_ROWS_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_gather_rows.hip");
+
 /// NemoChonk indexed HFP4G32 up projection and squared activation.
 pub const NEMOCHONK_MOE_UP_SRC: &str = include_str!("../../../kernels/src/nemochonk_moe_up.hip");
 

@@ -28,7 +28,7 @@ pub const MODEL_TYPE: &str = "nemochonk";
 pub enum MixerKind {
     /// GDP linear-attention mixer (`M`).
     Gdp,
-    /// DSA sparse-attention mixer (`*`), run as dense MQA NoPE.
+    /// DSA sparse-attention mixer (`*`).
     Dsa,
 }
 
@@ -71,8 +71,10 @@ pub struct GdpConfig {
 
 /// DSA sparse-attention parameters.
 ///
-/// The indexer geometry and fp8 flags are kept for the weights loader; the
-/// oracle uses only `topk`, the top-level attention geometry and `sharing`.
+/// The fp8 flags are kept for the weights loader; the oracle uses `topk`,
+/// the top-level and indexer attention geometry, `norm_eps`, the sparse
+/// path switches (`match_nope`, `ssmax_scaling`, `rope_head_dim`) and
+/// `sharing`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DsaConfig {
     pub topk: usize,

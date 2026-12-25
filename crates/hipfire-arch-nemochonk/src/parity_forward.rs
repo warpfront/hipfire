@@ -3,7 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 use crate::bundle::load_nemochonk_bundle;
-use crate::forward::{decode_device, decode_step};
+use crate::engine::prompt_rows_at;
+use crate::forward::{decode_device, decode_step, prefill_chunk};
 use crate::oracle::{forward_step, OracleState};
 use crate::small_model::SmallModelFile;
 use crate::state::NemochonkState;
@@ -24,8 +25,8 @@ fn load_small(
     let mut hfq = HfqFile::open(&fixture.path).expect("open small HFQ for GPU");
     let weights =
         NemochonkWeights::load(&mut hfq, &fixture.config, gpu).expect("load small GPU weights");
-    let state =
-        NemochonkState::new(gpu, &fixture.config, max_ctx).expect("allocate small GPU state");
+    let state = NemochonkState::new(gpu, &fixture.config, max_ctx, weights.has_index())
+        .expect("allocate small GPU state");
     (fixture, weights, state)
 }
 
@@ -84,6 +85,79 @@ fn assert_bitwise(step: usize, got: &[f32], expected: &[f32]) {
         equal,
         "step {step}: bitwise mismatch; largest error {largest_error} at {place}"
     );
+}
+
+fn assert_vector_close(step: usize, label: &str, got: &[f32], reference: &[f32]) {
+    assert_eq!(
+        got.len(),
+        reference.len(),
+        "step {step} {label}: length got {}, reference {}",
+        got.len(),
+        reference.len()
+    );
+    let mut largest_error = 0.0f32;
+    let mut place = 0usize;
+    let mut largest_reference = 0.0f32;
+    for (i, (&g, &r)) in got.iter().zip(reference).enumerate() {
+        assert!(
+            g.is_finite() && r.is_finite(),
+            "step {step} {label}: non-finite at {i}: got {g}, reference {r}"
+        );
+        largest_reference = largest_reference.max(r.abs());
+        let error = (g - r).abs();
+        if error > largest_error {
+            largest_error = error;
+            place = i;
+        }
+    }
+    let tolerance = 5.0e-4 * largest_reference;
+    assert!(
+        largest_error <= tolerance,
+        "step {step} {label}: largest error {largest_error} at {place}, largest |reference| {largest_reference}, tolerance {tolerance}"
+    );
+}
+
+fn assert_vector_bits_equal(label: &str, got: &[f32], expected: &[f32]) {
+    assert_eq!(got.len(), expected.len(), "{label}: length");
+    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+        assert!(
+            g.to_bits() == e.to_bits(),
+            "{label}: mismatch at {i}: got {g}, expected {e}"
+        );
+    }
+}
+
+fn random_tokens(count: usize, vocab: usize, seed: u64) -> Vec<u32> {
+    let mut x = seed | 1;
+    (0..count)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % vocab as u64) as u32
+        })
+        .collect()
+}
+
+fn load_indexed_small_topk(
+    gpu: &mut Gpu,
+    tag: &str,
+    topk: usize,
+    max_ctx: usize,
+) -> (SmallModelFile, NemochonkWeights, NemochonkState) {
+    let fixture = SmallModelFile::new_with_indexer_topk(tag, topk);
+    let mut hfq = HfqFile::open(&fixture.path).expect("open indexed small HFQ for GPU");
+    let weights =
+        NemochonkWeights::load(&mut hfq, &fixture.config, gpu).expect("load indexed GPU weights");
+    assert!(
+        weights.has_index(),
+        "indexed fixture must load index weights"
+    );
+    let state = NemochonkState::new(gpu, &fixture.config, max_ctx, weights.has_index())
+        .expect("allocate indexed GPU state");
+    assert!(state.has_index);
+    assert!(state.max_ctx > topk, "state must reach sparse positions");
+    (fixture, weights, state)
 }
 
 #[test]
@@ -415,4 +489,297 @@ fn nano_decode_smoke_gpu() {
 
     bundle.weights.free_gpu(&mut gpu);
     bundle.state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn sparse_decode_matches_oracle_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let (fixture, weights, mut state) =
+        load_indexed_small_topk(&mut gpu, "sparse-decode", topk, 128);
+    let cfg = &fixture.config;
+    let tokens = random_tokens(60, cfg.vocab_size, 0x51a7_e001);
+    let oracle_weights = fixture.oracle_weights();
+    let mut oracle = OracleState::new(cfg);
+
+    for (pos, &token) in tokens.iter().enumerate() {
+        let got_logits = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("GPU sparse decode step");
+        let got_hidden = gpu
+            .download_f32(&state.scratch.x.sub_offset(0, cfg.dim))
+            .expect("download GPU hidden state");
+        let reference = forward_step(cfg, &oracle_weights, &mut oracle, token)
+            .expect("oracle sparse decode step");
+        assert_vector_close(pos, "hidden", &got_hidden, &reference.hidden);
+        assert_logits_close(pos, &got_logits, &reference.logits);
+    }
+    assert_eq!(state.position, 60);
+    assert!(state.position > topk);
+
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn sparse_prefill_matches_oracle_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let (fixture, weights, mut state) =
+        load_indexed_small_topk(&mut gpu, "sparse-prefill", topk, 128);
+    let cfg = &fixture.config;
+    let vocab = cfg.vocab_size;
+    let tokens = random_tokens(65, vocab, 0x51a7_e002);
+    let oracle_weights = fixture.oracle_weights();
+    let mut oracle = OracleState::new(cfg);
+    let mut references = Vec::with_capacity(tokens.len());
+    for &token in &tokens {
+        references.push(
+            forward_step(cfg, &oracle_weights, &mut oracle, token)
+                .expect("oracle sparse prefill step"),
+        );
+    }
+
+    let mut base = 0usize;
+    while base < 60 {
+        let rows = prompt_rows_at(cfg, base, 60, state.max_ctx, state.has_index)
+            .expect("engine prompt schedule");
+        let chunk = &tokens[base..base + rows];
+        let got_logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, true)
+            .expect("GPU sparse prefill chunk");
+        assert_eq!(got_logits.len(), rows * vocab);
+        let got_hidden = gpu
+            .download_f32(&state.scratch.x.sub_offset(0, rows * cfg.dim))
+            .expect("download prefill hidden rows");
+        for row in 0..rows {
+            let pos = base + row;
+            assert_vector_close(
+                pos,
+                "prefill hidden",
+                &got_hidden[row * cfg.dim..(row + 1) * cfg.dim],
+                &references[pos].hidden,
+            );
+            assert_logits_close(
+                pos,
+                &got_logits[row * vocab..(row + 1) * vocab],
+                &references[pos].logits,
+            );
+        }
+        base += rows;
+    }
+    assert_eq!(base, 60);
+
+    for pos in 60..65 {
+        let token = tokens[pos];
+        let got_logits = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("GPU sparse decode after prefill");
+        let got_hidden = gpu
+            .download_f32(&state.scratch.x.sub_offset(0, cfg.dim))
+            .expect("download sparse decode hidden");
+        assert_vector_close(
+            pos,
+            "post-prefill hidden",
+            &got_hidden,
+            &references[pos].hidden,
+        );
+        assert_logits_close(pos, &got_logits, &references[pos].logits);
+    }
+    assert_eq!(state.position, 65);
+
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn sparse_chunk_beyond_topk_matches_oracle_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let (fixture, weights, mut state) =
+        load_indexed_small_topk(&mut gpu, "sparse-chunk", topk, 128);
+    let cfg = &fixture.config;
+    let vocab = cfg.vocab_size;
+    let tokens = random_tokens(80, vocab, 0x51a7_e003);
+    let oracle_weights = fixture.oracle_weights();
+    let mut oracle = OracleState::new(cfg);
+    let mut references = Vec::with_capacity(tokens.len());
+    for &token in &tokens {
+        references.push(
+            forward_step(cfg, &oracle_weights, &mut oracle, token)
+                .expect("oracle sparse chunk step"),
+        );
+    }
+
+    prefill_chunk(
+        cfg,
+        &weights,
+        &mut state,
+        &mut gpu,
+        &tokens[..topk],
+        0,
+        false,
+    )
+    .expect("dense prefix prefill");
+    assert_eq!(state.position, topk);
+    let chunk = &tokens[topk..topk + 64];
+    let got_logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, topk, true)
+        .expect("64-row sparse chunk");
+    assert_eq!(got_logits.len(), 64 * vocab);
+    let got_hidden = gpu
+        .download_f32(&state.scratch.x.sub_offset(0, 64 * cfg.dim))
+        .expect("download 64-row sparse hidden");
+    for row in 0..64 {
+        let pos = topk + row;
+        assert_vector_close(
+            pos,
+            "sparse chunk hidden",
+            &got_hidden[row * cfg.dim..(row + 1) * cfg.dim],
+            &references[pos].hidden,
+        );
+        assert_logits_close(
+            pos,
+            &got_logits[row * vocab..(row + 1) * vocab],
+            &references[pos].logits,
+        );
+    }
+    assert_eq!(state.position, topk + 64);
+
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn sparse_reset_matches_fresh_state_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let (fixture, weights, mut state) =
+        load_indexed_small_topk(&mut gpu, "sparse-reset", topk, 128);
+    let cfg = &fixture.config;
+    let first = random_tokens(48, cfg.vocab_size, 0x51a7_e004);
+    let second = random_tokens(40, cfg.vocab_size, 0x51a7_e005);
+
+    for (pos, &token) in first.iter().enumerate() {
+        decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("first-sequence decode");
+    }
+    state.reset(&mut gpu).expect("reset indexed state");
+    assert_eq!(state.position, 0);
+
+    let oracle_weights = fixture.oracle_weights();
+    let mut oracle = OracleState::new(cfg);
+    let mut reference = Vec::with_capacity(second.len());
+    for &token in &second {
+        reference.push(
+            forward_step(cfg, &oracle_weights, &mut oracle, token).expect("second-sequence oracle"),
+        );
+    }
+
+    let mut reset_logits = Vec::with_capacity(second.len());
+    let mut reset_hidden = Vec::with_capacity(second.len());
+    for (pos, &token) in second.iter().enumerate() {
+        let logits = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("second-sequence decode on reset state");
+        let hidden = gpu
+            .download_f32(&state.scratch.x.sub_offset(0, cfg.dim))
+            .expect("download reset-hidden");
+        assert_vector_close(pos, "reset hidden", &hidden, &reference[pos].hidden);
+        assert_logits_close(pos, &logits, &reference[pos].logits);
+        reset_logits.push(logits);
+        reset_hidden.push(hidden);
+    }
+
+    let mut fresh =
+        NemochonkState::new(&mut gpu, cfg, 128, weights.has_index()).expect("fresh indexed state");
+    for (pos, &token) in second.iter().enumerate() {
+        let logits = decode_step(cfg, &weights, &mut fresh, &mut gpu, token, pos)
+            .expect("second-sequence decode on fresh state");
+        let hidden = gpu
+            .download_f32(&fresh.scratch.x.sub_offset(0, cfg.dim))
+            .expect("download fresh-hidden");
+        assert_vector_bits_equal(
+            &format!("reset-vs-fresh hidden {pos}"),
+            &reset_hidden[pos],
+            &hidden,
+        );
+        assert_vector_bits_equal(
+            &format!("reset-vs-fresh logits {pos}"),
+            &reset_logits[pos],
+            &logits,
+        );
+    }
+
+    fresh.free_gpu(&mut gpu);
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn unindexed_state_serves_indexed_model_below_topk_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let (fixture, weights, mut indexed) =
+        load_indexed_small_topk(&mut gpu, "unindexed-state", topk, 128);
+    indexed.free_gpu(&mut gpu);
+    let cfg = &fixture.config;
+    let mut state = NemochonkState::new(&mut gpu, cfg, topk, false).expect("unindexed state");
+    let tokens = random_tokens(topk, cfg.vocab_size, 0x51a7_e006);
+    let oracle_weights = fixture.oracle_weights();
+    let mut oracle = OracleState::new(cfg);
+
+    for (pos, &token) in tokens.iter().enumerate() {
+        let got_logits = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("dense decode of an indexed model on an unindexed state");
+        let reference =
+            forward_step(cfg, &oracle_weights, &mut oracle, token).expect("oracle dense step");
+        assert_logits_close(pos, &got_logits, &reference.logits);
+    }
+    decode_step(cfg, &weights, &mut state, &mut gpu, 1, topk)
+        .expect_err("an unindexed state must stop at dsa.topk");
+    assert_eq!(state.position, topk);
+
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn unindexed_model_stops_at_topk_gpu() {
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let topk = 16;
+    let fixture = SmallModelFile::new_with_topk("unindexed-topk", topk);
+    let mut hfq = HfqFile::open(&fixture.path).expect("open unindexed small HFQ for GPU");
+    let weights = NemochonkWeights::load(&mut hfq, &fixture.config, &mut gpu)
+        .expect("load unindexed weights");
+    assert!(
+        !weights.has_index(),
+        "unindexed fixture must not load index weights"
+    );
+    let cfg = &fixture.config;
+    let mut state = NemochonkState::new(&mut gpu, cfg, 64, weights.has_index())
+        .expect("allocate unindexed state");
+    assert!(!state.has_index);
+    assert_eq!(
+        state.max_ctx, topk,
+        "unindexed state must stay capped at dsa.topk"
+    );
+
+    for pos in 0..topk {
+        let token = ((pos * 7 + 3) % cfg.vocab_size) as u32;
+        decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
+            .expect("dense decode below unindexed topk");
+    }
+    assert_eq!(state.position, topk);
+    let err = decode_step(cfg, &weights, &mut state, &mut gpu, 1, topk)
+        .expect_err("position dsa.topk must be refused without index");
+    assert!(
+        err.contains("dsa.topk") && err.contains(&topk.to_string()),
+        "unindexed topk refusal must name dsa.topk and the cap: {err}"
+    );
+    assert_eq!(state.position, topk);
+
+    weights.free_gpu(&mut gpu);
+    state.free_gpu(&mut gpu);
 }

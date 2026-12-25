@@ -14983,8 +14983,8 @@ mod nemochonk_carrier_tests {
             assert_eq!(state.dim(), 3072);
             assert_eq!(state.n_layers(), 72);
             assert_eq!(state.vocab_size(), 262_144);
-            assert_eq!(model.max_seq, 2048);
-            assert_eq!(model.physical_cap, 2048);
+            assert_eq!(model.max_seq, 4096);
+            assert_eq!(model.physical_cap, 4096);
             assert_eq!(state.eos_ids(), [tokenizer.eos_id]);
             assert!(model.speculator.is_none());
         }

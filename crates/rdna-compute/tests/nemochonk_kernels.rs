@@ -6,6 +6,10 @@ use std::ffi::c_void;
 
 use hip_bridge::DeviceBuffer;
 use rdna_compute::gemv::{nemochonk_moe_down_check, nemochonk_moe_up_check};
+use rdna_compute::index::{
+    nemochonk_gather_rows_check, nemochonk_index_score_check, nemochonk_index_select_check,
+    nemochonk_layer_norm_check,
+};
 use rdna_compute::kernels;
 use rdna_compute::moe::{nemochonk_comb_norm_check, nemochonk_router_top10_check};
 use rdna_compute::norm::{
@@ -931,4 +935,457 @@ fn nemo_moe_grid_limits_rejected() {
         nemochonk_moe_down_check(&down_act, &ptrs, &ids, &dn, many_tokens),
         "route grid extent",
     );
+}
+
+#[test]
+fn index_layer_norm_shape_checks() {
+    let n = 2;
+    let dim = 7;
+    let eps = 1.0e-5;
+    let x = MetadataTensor::new(n * dim, DType::F32);
+    let weight = MetadataTensor::new(dim, DType::F32);
+    let bias = MetadataTensor::new(dim, DType::F32);
+    let out = MetadataTensor::new(n * dim, DType::F32);
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        n,
+        dim,
+        eps,
+    )
+    .is_ok());
+
+    let zero = MetadataTensor::new(0, DType::F32);
+    assert!(nemochonk_layer_norm_check(
+        &zero.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        n,
+        dim,
+        eps,
+    )
+    .is_err());
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        0,
+        dim,
+        eps,
+    )
+    .is_err());
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        n,
+        0,
+        eps,
+    )
+    .is_err());
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        n,
+        dim,
+        0.0,
+    )
+    .is_err());
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out.tensor,
+        n,
+        dim,
+        f32::NAN,
+    )
+    .is_err());
+
+    let short_x = MetadataTensor::new(n * dim - 1, DType::F32);
+    let short_out = MetadataTensor::new(n * dim - 1, DType::F32);
+    let bf16_x = MetadataTensor::new(n * dim, DType::BF16);
+    let bf16_weight = MetadataTensor::new(dim, DType::BF16);
+    let bf16_bias = MetadataTensor::new(dim, DType::BF16);
+    let bf16_out = MetadataTensor::new(n * dim, DType::BF16);
+    for (bad_x, bad_weight, bad_bias, bad_out) in [
+        (&short_x.tensor, &weight.tensor, &bias.tensor, &out.tensor),
+        (&x.tensor, &weight.tensor, &bias.tensor, &short_out.tensor),
+        (&bf16_x.tensor, &weight.tensor, &bias.tensor, &out.tensor),
+        (&x.tensor, &bf16_weight.tensor, &bias.tensor, &out.tensor),
+        (&x.tensor, &weight.tensor, &bf16_bias.tensor, &out.tensor),
+        (&x.tensor, &weight.tensor, &bias.tensor, &bf16_out.tensor),
+    ] {
+        assert!(
+            nemochonk_layer_norm_check(bad_x, bad_weight, bad_bias, bad_out, n, dim, eps,).is_err()
+        );
+    }
+    let out_on_x = x.alias(n * dim, DType::F32);
+    assert!(nemochonk_layer_norm_check(
+        &x.tensor,
+        &weight.tensor,
+        &bias.tensor,
+        &out_on_x,
+        n,
+        dim,
+        eps,
+    )
+    .is_err());
+}
+
+#[test]
+fn index_score_shape_checks() {
+    let n = 2;
+    let base = 4;
+    let ih = 4;
+    let id = 8;
+    let stride = 8;
+    let end = base + n;
+    let capacity = 8;
+    let iq = MetadataTensor::new(n * ih * id, DType::F32);
+    let iw = MetadataTensor::new(n * ih, DType::F32);
+    let keys = MetadataTensor::new(capacity * id, DType::F32);
+    let score = MetadataTensor::new(n * stride, DType::F32);
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        id,
+        0.75,
+        stride,
+    )
+    .is_ok());
+
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        0,
+        base,
+        ih,
+        id,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        0,
+        id,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        0,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        id,
+        0.75,
+        0,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        9,
+        id,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        257,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        id,
+        f32::NAN,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        n,
+        base,
+        ih,
+        id,
+        0.75,
+        end - 1,
+    )
+    .is_err());
+
+    let short_iq = MetadataTensor::new(n * ih * id - 1, DType::F32);
+    let short_iw = MetadataTensor::new(n * ih - 1, DType::F32);
+    let short_keys = MetadataTensor::new((end - 1) * id, DType::F32);
+    let short_score = MetadataTensor::new(n * stride - 1, DType::F32);
+    let bf16_iq = MetadataTensor::new(n * ih * id, DType::BF16);
+    let bf16_iw = MetadataTensor::new(n * ih, DType::BF16);
+    let bf16_keys = MetadataTensor::new(capacity * id, DType::BF16);
+    let bf16_score = MetadataTensor::new(n * stride, DType::BF16);
+    for (bad_iq, bad_iw, bad_keys, bad_score) in [
+        (&short_iq.tensor, &iw.tensor, &keys.tensor, &score.tensor),
+        (&iq.tensor, &short_iw.tensor, &keys.tensor, &score.tensor),
+        (&iq.tensor, &iw.tensor, &short_keys.tensor, &score.tensor),
+        (&iq.tensor, &iw.tensor, &keys.tensor, &short_score.tensor),
+        (&bf16_iq.tensor, &iw.tensor, &keys.tensor, &score.tensor),
+        (&iq.tensor, &bf16_iw.tensor, &keys.tensor, &score.tensor),
+        (&iq.tensor, &iw.tensor, &bf16_keys.tensor, &score.tensor),
+        (&iq.tensor, &iw.tensor, &keys.tensor, &bf16_score.tensor),
+    ] {
+        assert!(nemochonk_index_score_check(
+            bad_iq, bad_iw, bad_keys, bad_score, n, base, ih, id, 0.75, stride,
+        )
+        .is_err());
+    }
+    let score_on_iq = iq.alias(n * stride, DType::F32);
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score_on_iq,
+        n,
+        base,
+        ih,
+        id,
+        0.75,
+        stride,
+    )
+    .is_err());
+    assert!(nemochonk_index_score_check(
+        &iq.tensor,
+        &iw.tensor,
+        &keys.tensor,
+        &score.tensor,
+        1,
+        i32::MAX as usize,
+        ih,
+        id,
+        0.75,
+        stride,
+    )
+    .is_err());
+}
+
+#[test]
+fn index_select_shape_checks() {
+    let n = 2;
+    let base = 4;
+    let stride = 8;
+    let topk = 4;
+    let end = base + n;
+    let score = MetadataTensor::new(n * stride, DType::F32);
+    let ids = MetadataTensor::new(n * topk, DType::Raw);
+    assert!(
+        nemochonk_index_select_check(&score.tensor, &ids.tensor, n, base, stride, topk,).is_ok()
+    );
+
+    assert!(
+        nemochonk_index_select_check(&score.tensor, &ids.tensor, 0, base, stride, topk,).is_err()
+    );
+    assert!(nemochonk_index_select_check(&score.tensor, &ids.tensor, n, base, 0, topk,).is_err());
+    assert!(nemochonk_index_select_check(&score.tensor, &ids.tensor, n, base, stride, 0,).is_err());
+    assert!(nemochonk_index_select_check(&score.tensor, &ids.tensor, n, 3, stride, topk,).is_err());
+    assert!(
+        nemochonk_index_select_check(&score.tensor, &ids.tensor, n, base, end - 1, topk,).is_err()
+    );
+    assert!(nemochonk_index_select_check(
+        &score.tensor,
+        &ids.tensor,
+        n,
+        i32::MAX as usize,
+        stride,
+        topk,
+    )
+    .is_err());
+
+    let short_score = MetadataTensor::new(n * stride - 1, DType::F32);
+    let short_ids = MetadataTensor::new(n * topk - 1, DType::Raw);
+    let bf16_score = MetadataTensor::new(n * stride, DType::BF16);
+    let bf16_ids = MetadataTensor::new(n * topk, DType::BF16);
+    for (bad_score, bad_ids) in [
+        (&short_score.tensor, &ids.tensor),
+        (&score.tensor, &short_ids.tensor),
+        (&bf16_score.tensor, &ids.tensor),
+        (&score.tensor, &bf16_ids.tensor),
+    ] {
+        assert!(nemochonk_index_select_check(bad_score, bad_ids, n, base, stride, topk,).is_err());
+    }
+    let ids_on_score = score.alias(n * topk, DType::Raw);
+    assert!(
+        nemochonk_index_select_check(&score.tensor, &ids_on_score, n, base, stride, topk,).is_err()
+    );
+}
+
+#[test]
+fn index_gather_shape_checks() {
+    let count = 5;
+    let width = 3;
+    let src_rows = 4;
+    let src = MetadataTensor::new(src_rows * width, DType::F32);
+    let ids = MetadataTensor::new(count, DType::Raw);
+    let out = MetadataTensor::new(count * width, DType::F32);
+    assert!(nemochonk_gather_rows_check(
+        &src.tensor,
+        &ids.tensor,
+        &out.tensor,
+        count,
+        width,
+        src_rows,
+    )
+    .is_ok());
+    let src_with_capacity = MetadataTensor::new((src_rows + 1) * width, DType::F32);
+    assert!(nemochonk_gather_rows_check(
+        &src_with_capacity.tensor,
+        &ids.tensor,
+        &out.tensor,
+        count,
+        width,
+        src_rows,
+    )
+    .is_ok());
+
+    assert!(
+        nemochonk_gather_rows_check(&src.tensor, &ids.tensor, &out.tensor, 0, width, src_rows,)
+            .is_err()
+    );
+    assert!(
+        nemochonk_gather_rows_check(&src.tensor, &ids.tensor, &out.tensor, count, 0, src_rows,)
+            .is_err()
+    );
+    assert!(
+        nemochonk_gather_rows_check(&src.tensor, &ids.tensor, &out.tensor, count, width, 0,)
+            .is_err()
+    );
+
+    let short_src = MetadataTensor::new(src_rows * width - 1, DType::F32);
+    let short_ids = MetadataTensor::new(count - 1, DType::Raw);
+    let short_out = MetadataTensor::new(count * width - 1, DType::F32);
+    let bf16_src = MetadataTensor::new(src_rows * width, DType::BF16);
+    let bf16_ids = MetadataTensor::new(count, DType::BF16);
+    let bf16_out = MetadataTensor::new(count * width, DType::BF16);
+    for (bad_src, bad_ids, bad_out) in [
+        (&short_src.tensor, &ids.tensor, &out.tensor),
+        (&src.tensor, &short_ids.tensor, &out.tensor),
+        (&src.tensor, &ids.tensor, &short_out.tensor),
+        (&bf16_src.tensor, &ids.tensor, &out.tensor),
+        (&src.tensor, &bf16_ids.tensor, &out.tensor),
+        (&src.tensor, &ids.tensor, &bf16_out.tensor),
+    ] {
+        assert!(
+            nemochonk_gather_rows_check(bad_src, bad_ids, bad_out, count, width, src_rows,)
+                .is_err()
+        );
+    }
+    let out_on_src = src.alias(count * width, DType::F32);
+    assert!(nemochonk_gather_rows_check(
+        &src.tensor,
+        &ids.tensor,
+        &out_on_src,
+        count,
+        width,
+        src_rows,
+    )
+    .is_err());
+    let out_on_ids = ids.alias(count * width, DType::F32);
+    assert!(nemochonk_gather_rows_check(
+        &src.tensor,
+        &ids.tensor,
+        &out_on_ids,
+        count,
+        width,
+        src_rows,
+    )
+    .is_err());
+    assert!(nemochonk_gather_rows_check(
+        &src.tensor,
+        &ids.tensor,
+        &out.tensor,
+        i32::MAX as usize,
+        width,
+        src_rows,
+    )
+    .is_err());
+}
+
+#[test]
+fn index_source_entries() {
+    let layer = kernels::NEMOCHONK_LAYER_NORM_SRC;
+    assert_eq!(layer.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(layer.contains("void nemochonk_layer_norm("));
+    assert!(layer.contains("red[0] / (float)dim + eps"));
+
+    let score = kernels::NEMOCHONK_INDEX_SCORE_SRC;
+    assert_eq!(score.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(score.contains("void nemochonk_index_score("));
+    assert!(score.contains("fmaxf(dot, 0.0f) * weight"));
+    assert!(score.contains("score_row[j] = -INFINITY"));
+
+    let select = kernels::NEMOCHONK_INDEX_SELECT_SRC;
+    assert_eq!(select.matches("__global__").count(), 1);
+    assert_eq!(select.matches("void nemochonk_index_select(").count(), 1);
+    assert!(select.contains("pass < 3"));
+    assert!(select.contains("output[slot] = (int)j"));
+
+    let gather = kernels::NEMOCHONK_GATHER_ROWS_SRC;
+    assert_eq!(gather.matches("extern \"C\" __global__ void").count(), 1);
+    assert!(gather.contains("void nemochonk_gather_rows("));
+    assert!(gather.contains("unsigned int value = 0u"));
 }

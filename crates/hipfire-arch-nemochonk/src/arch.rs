@@ -73,6 +73,6 @@ impl Architecture for Nemochonk {
     }
 
     fn new_state(gpu: &mut Gpu, cfg: &Self::Config) -> Result<Self::State, String> {
-        NemochonkState::new(gpu, cfg, cfg.dsa.topk)
+        NemochonkState::new(gpu, cfg, cfg.dsa.topk, false)
     }
 }

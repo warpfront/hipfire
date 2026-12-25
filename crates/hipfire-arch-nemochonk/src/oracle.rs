@@ -29,12 +29,31 @@ pub struct GdpWeights {
     pub wo: Vec<f32>,
 }
 
+/// DSA attention indexer weights.
+pub struct IndexerWeights {
+    /// `attention.indexer.wk.weight`: `id x dim`.
+    pub wk: Vec<f32>,
+    /// `attention.indexer.wq_b.weight`: `ih * id x dim`.
+    pub wq_b: Vec<f32>,
+    /// `attention.indexer.weights_proj.weight`: `ih x dim`.
+    pub weights_proj: Vec<f32>,
+    /// `attention.indexer.k_norm.weight`: `id`.
+    pub k_norm_weight: Vec<f32>,
+    /// `attention.indexer.k_norm.bias`: `id`.
+    pub k_norm_bias: Vec<f32>,
+    /// `attention.indexer.q_input_norm.weight`: `dim`.
+    pub q_norm_weight: Vec<f32>,
+    /// `attention.indexer.q_input_norm.bias`: `dim`.
+    pub q_norm_bias: Vec<f32>,
+}
+
 /// DSA sparse-attention weights.
 pub struct DsaWeights {
     pub wq: Vec<f32>,
     pub wk: Vec<f32>,
     pub wv: Vec<f32>,
     pub wo: Vec<f32>,
+    pub indexer: Option<IndexerWeights>,
 }
 
 /// Dense squared-ReLU FFN weights.
@@ -114,6 +133,7 @@ pub struct OracleState {
     gdp_rings: Vec<GdpRings>,
     dsa_k_caches: Vec<Vec<f32>>,
     dsa_v_caches: Vec<Vec<f32>>,
+    dsa_indexer_k_caches: Vec<Vec<f32>>,
 }
 
 /// Recurrent state for the MTP step.
@@ -140,6 +160,7 @@ impl OracleState {
         let mut gdp_rings = Vec::new();
         let mut dsa_k_caches = Vec::new();
         let mut dsa_v_caches = Vec::new();
+        let mut dsa_indexer_k_caches = Vec::new();
         let n_qk = cfg.gdp.n_qk_heads;
         let n_v = cfg.gdp.n_v_heads;
         let dq = cfg.gdp.qk_head_dim;
@@ -162,6 +183,7 @@ impl OracleState {
                 MixerKind::Dsa => {
                     dsa_k_caches.push(vec![0.0f32; dsa_ctx * kv_heads * head_dim]);
                     dsa_v_caches.push(vec![0.0f32; dsa_ctx * kv_heads * head_dim]);
+                    dsa_indexer_k_caches.push(vec![0.0f32; dsa_ctx * cfg.dsa.head_dim]);
                 }
             }
         }
@@ -171,6 +193,7 @@ impl OracleState {
             gdp_rings,
             dsa_k_caches,
             dsa_v_caches,
+            dsa_indexer_k_caches,
         }
     }
 }
@@ -238,6 +261,59 @@ fn validate_dsa(name: &str, d: &DsaWeights, cfg: &NemochonkConfig) -> Result<(),
     check_len(&format!("{name}.wk"), d.wk.len(), kv_heads * head_dim * dim)?;
     check_len(&format!("{name}.wv"), d.wv.len(), kv_heads * head_dim * dim)?;
     check_len(&format!("{name}.wo"), d.wo.len(), dim * heads * head_dim)?;
+    if let Some(indexer) = &d.indexer {
+        if !cfg.dsa.match_nope {
+            return Err(
+                "nemochonk: indexer requires dsa.match_nope = true (found: false; supported: true)"
+                    .to_string(),
+            );
+        }
+        if cfg.dsa.ssmax_scaling {
+            return Err(
+                "nemochonk: indexer requires dsa.ssmax_scaling = false (found: true; supported: false)"
+                    .to_string(),
+            );
+        }
+        if cfg.dsa.rope_head_dim != 0 {
+            return Err(format!(
+                "nemochonk: indexer requires dsa.rope_head_dim = 0 (found: {}; supported: 0)",
+                cfg.dsa.rope_head_dim
+            ));
+        }
+        let id = cfg.dsa.head_dim;
+        let ih = cfg.dsa.n_heads;
+        check_len(&format!("{name}.indexer.wk"), indexer.wk.len(), id * dim)?;
+        check_len(
+            &format!("{name}.indexer.wq_b"),
+            indexer.wq_b.len(),
+            ih * id * dim,
+        )?;
+        check_len(
+            &format!("{name}.indexer.weights_proj"),
+            indexer.weights_proj.len(),
+            ih * dim,
+        )?;
+        check_len(
+            &format!("{name}.indexer.k_norm_weight"),
+            indexer.k_norm_weight.len(),
+            id,
+        )?;
+        check_len(
+            &format!("{name}.indexer.k_norm_bias"),
+            indexer.k_norm_bias.len(),
+            id,
+        )?;
+        check_len(
+            &format!("{name}.indexer.q_norm_weight"),
+            indexer.q_norm_weight.len(),
+            dim,
+        )?;
+        check_len(
+            &format!("{name}.indexer.q_norm_bias"),
+            indexer.q_norm_bias.len(),
+            dim,
+        )?;
+    }
     Ok(())
 }
 
@@ -370,6 +446,21 @@ impl ModelWeights {
             }
             validate_block(&name, b, cfg)?;
         }
+        let dsa_layers = self
+            .blocks
+            .iter()
+            .filter(|b| matches!(&b.mixer, Mixer::Dsa(_)))
+            .count();
+        let indexed_layers = self
+            .blocks
+            .iter()
+            .filter(|b| matches!(&b.mixer, Mixer::Dsa(d) if d.indexer.is_some()))
+            .count();
+        if indexed_layers != 0 && indexed_layers != dsa_layers {
+            return Err(format!(
+                "nemochonk: indexer weights present in {indexed_layers} of {dsa_layers} DSA layers; an indexer must be present in every DSA layer or none"
+            ));
+        }
         if let Some(mtp) = &self.mtp {
             check_len("mtp.mtp_linear", mtp.mtp_linear.len(), dim * 2 * dim)?;
             check_len("mtp.embed_norm", mtp.embed_norm.len(), dim)?;
@@ -413,6 +504,41 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
         sum += a[i] as f64 * b[i] as f64;
     }
     sum as f32
+}
+
+fn layernorm(v: &[f32], weight: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
+    let n = v.len() as f32;
+    let mut mean = 0.0f32;
+    for &x in v {
+        mean += x;
+    }
+    mean /= n;
+    let mut var = 0.0f32;
+    for &x in v {
+        let d = x - mean;
+        var += d * d;
+    }
+    var /= n;
+    let denom = (var + eps).sqrt();
+    v.iter()
+        .enumerate()
+        .map(|(i, &x)| (x - mean) / denom * weight[i] + bias[i])
+        .collect()
+}
+
+pub(crate) fn select_positions(score: &[f32], topk: usize) -> Vec<usize> {
+    if score.len() <= topk {
+        return (0..score.len()).collect();
+    }
+    let mut order: Vec<usize> = (0..score.len()).collect();
+    order.sort_by(|&a, &b| {
+        let sa = score[a] + 0.0;
+        let sb = score[b] + 0.0;
+        sb.total_cmp(&sa).then(a.cmp(&b))
+    });
+    order.truncate(topk);
+    order.sort_unstable();
+    order
 }
 
 pub(crate) fn wide_read(
@@ -611,38 +737,55 @@ pub(crate) fn gdp_step(
     matvec(&g.wo, &normed, dim, n_v * dv)
 }
 
-fn dsa_step(
+fn indexer_scores(
+    iq: &[f32],
+    iw: &[f32],
+    keys: &[f32],
+    ih: usize,
+    id: usize,
+    count: usize,
+) -> Vec<f32> {
+    let mut scores = vec![0.0f32; count];
+    for j in 0..count {
+        let ik = &keys[j * id..(j + 1) * id];
+        let mut score = 0.0f32;
+        for h in 0..ih {
+            let qh = &iq[h * id..(h + 1) * id];
+            let d = dot(qh, ik);
+            let relu = if d > 0.0 { d } else { 0.0 };
+            score += relu * iw[h];
+        }
+        scores[j] = score;
+    }
+    scores
+}
+
+fn dsa_attention(
     d: &DsaWeights,
-    x: &[f32],
-    pos: usize,
-    k_cache: &mut [f32],
-    v_cache: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    positions: &[usize],
     cfg: &NemochonkConfig,
 ) -> Vec<f32> {
     let dim = cfg.dim;
     let heads = cfg.n_heads;
     let head_dim = cfg.head_dim;
     let kv_heads = cfg.n_kv_heads;
-    let q = matvec(&d.wq, x, heads * head_dim, dim);
-    let k = matvec(&d.wk, x, kv_heads * head_dim, dim);
-    let v = matvec(&d.wv, x, kv_heads * head_dim, dim);
-    let row_off = pos * kv_heads * head_dim;
-    k_cache[row_off..row_off + kv_heads * head_dim].copy_from_slice(&k);
-    v_cache[row_off..row_off + kv_heads * head_dim].copy_from_slice(&v);
     let scale = 1.0 / (head_dim as f32).sqrt();
     let mut attn = vec![0.0f32; heads * head_dim];
     for h in 0..heads {
         let qh = &q[h * head_dim..(h + 1) * head_dim];
-        let mut scores = vec![0.0f32; pos + 1];
+        let mut scores = vec![0.0f32; positions.len()];
         let mut max_s = f32::NEG_INFINITY;
-        for t in 0..=pos {
+        for (idx, &t) in positions.iter().enumerate() {
             let kt = &k_cache[t * kv_heads * head_dim..(t + 1) * kv_heads * head_dim];
             let mut dot = 0.0f32;
             for i in 0..head_dim {
                 dot += qh[i] * kt[i];
             }
             let s = dot * scale;
-            scores[t] = s;
+            scores[idx] = s;
             if s > max_s {
                 max_s = s;
             }
@@ -657,14 +800,105 @@ fn dsa_step(
         }
         for i in 0..head_dim {
             let mut val = 0.0f32;
-            for t in 0..=pos {
+            for (idx, &t) in positions.iter().enumerate() {
                 let vt = &v_cache[t * kv_heads * head_dim..(t + 1) * kv_heads * head_dim];
-                val += scores[t] * vt[i];
+                val += scores[idx] * vt[i];
             }
             attn[h * head_dim + i] = val;
         }
     }
     matvec(&d.wo, &attn, dim, heads * head_dim)
+}
+
+fn dsa_attend_step(
+    d: &DsaWeights,
+    x: &[f32],
+    pos: usize,
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    positions: &[usize],
+    cfg: &NemochonkConfig,
+) -> Vec<f32> {
+    let dim = cfg.dim;
+    let heads = cfg.n_heads;
+    let head_dim = cfg.head_dim;
+    let kv_heads = cfg.n_kv_heads;
+    let q = matvec(&d.wq, x, heads * head_dim, dim);
+    let k = matvec(&d.wk, x, kv_heads * head_dim, dim);
+    let v = matvec(&d.wv, x, kv_heads * head_dim, dim);
+    let row_off = pos * kv_heads * head_dim;
+    k_cache[row_off..row_off + kv_heads * head_dim].copy_from_slice(&k);
+    v_cache[row_off..row_off + kv_heads * head_dim].copy_from_slice(&v);
+    dsa_attention(d, &q, k_cache, v_cache, positions, cfg)
+}
+
+fn dsa_dense_step(
+    d: &DsaWeights,
+    x: &[f32],
+    pos: usize,
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    cfg: &NemochonkConfig,
+) -> Vec<f32> {
+    let positions: Vec<usize> = (0..=pos).collect();
+    dsa_attend_step(d, x, pos, k_cache, v_cache, &positions, cfg)
+}
+
+fn dsa_step(
+    d: &DsaWeights,
+    x: &[f32],
+    pos: usize,
+    k_cache: &mut Vec<f32>,
+    v_cache: &mut Vec<f32>,
+    indexer_cache: &mut Vec<f32>,
+    cfg: &NemochonkConfig,
+) -> Vec<f32> {
+    let kv_row = cfg.n_kv_heads * cfg.head_dim;
+    let need = (pos + 1) * kv_row;
+    if k_cache.len() < need {
+        k_cache.resize(need, 0.0);
+    }
+    if v_cache.len() < need {
+        v_cache.resize(need, 0.0);
+    }
+    if let Some(indexer) = &d.indexer {
+        let id = cfg.dsa.head_dim;
+        let idx_need = (pos + 1) * id;
+        if indexer_cache.len() < idx_need {
+            indexer_cache.resize(idx_need, 0.0);
+        }
+        let ik_raw = matvec(&indexer.wk, x, id, cfg.dim);
+        let ik = layernorm(
+            &ik_raw,
+            &indexer.k_norm_weight,
+            &indexer.k_norm_bias,
+            cfg.dsa.norm_eps,
+        );
+        indexer_cache[pos * id..(pos + 1) * id].copy_from_slice(&ik);
+    }
+    let positions = if let Some(indexer) = &d.indexer {
+        if pos < cfg.dsa.topk {
+            (0..=pos).collect()
+        } else {
+            let ih = cfg.dsa.n_heads;
+            let id = cfg.dsa.head_dim;
+            let x_norm = layernorm(
+                x,
+                &indexer.q_norm_weight,
+                &indexer.q_norm_bias,
+                cfg.dsa.norm_eps,
+            );
+            let iq = matvec(&indexer.wq_b, &x_norm, ih * id, cfg.dim);
+            let w_raw = matvec(&indexer.weights_proj, x, ih, cfg.dim);
+            let norm = ((ih * id) as f32).sqrt();
+            let iw: Vec<f32> = w_raw.iter().map(|&v| v / norm).collect();
+            let score = indexer_scores(&iq, &iw, indexer_cache, ih, id, pos + 1);
+            select_positions(&score, cfg.dsa.topk)
+        }
+    } else {
+        (0..=pos).collect()
+    };
+    dsa_attend_step(d, x, pos, k_cache, v_cache, &positions, cfg)
 }
 
 fn dense_step(d: &DenseWeights, x: &[f32], cfg: &NemochonkConfig) -> Vec<f32> {
@@ -775,9 +1009,11 @@ fn draft_norm(x: &[f32], gain: &[f32], norm_eps: f32) -> Vec<f32> {
 
 /// Run one trunk step for `token`.
 ///
-/// The oracle attends to all earlier positions, which equals the sparse
-/// selection only up to `dsa.topk`; a position at or beyond that
-/// limit is an error.
+/// Without indexer weights the oracle attends to all earlier positions,
+/// which equals the sparse selection only up to `dsa.topk`; a position at
+/// or beyond that limit is an error. With indexer weights in every DSA
+/// layer, positions past `dsa.topk` attend only to the selected keys and
+/// the limit is `cfg.max_pos`.
 pub fn forward_step(
     cfg: &NemochonkConfig,
     weights: &ModelWeights,
@@ -791,11 +1027,24 @@ pub fn forward_step(
             cfg.vocab_size
         ));
     }
-    if cfg.n_dsa() > 0 && state.pos >= cfg.dsa.topk {
-        return Err(format!(
-            "nemochonk: position {} >= dsa.topk {} (the oracle attends to all earlier positions, which equals the sparse selection only up to that length)",
-            state.pos, cfg.dsa.topk
-        ));
+    let has_indexer = weights
+        .blocks
+        .iter()
+        .any(|b| matches!(&b.mixer, Mixer::Dsa(d) if d.indexer.is_some()));
+    if cfg.n_dsa() > 0 {
+        if has_indexer {
+            if state.pos >= cfg.max_pos {
+                return Err(format!(
+                    "nemochonk: position {} >= max_position_embeddings {}",
+                    state.pos, cfg.max_pos
+                ));
+            }
+        } else if state.pos >= cfg.dsa.topk {
+            return Err(format!(
+                "nemochonk: position {} >= dsa.topk {} (the oracle attends to all earlier positions, which equals the sparse selection only up to that length)",
+                state.pos, cfg.dsa.topk
+            ));
+        }
     }
     let dim = cfg.dim;
     let vocab = cfg.vocab_size;
@@ -842,6 +1091,7 @@ pub fn forward_step(
                     state.pos,
                     &mut state.dsa_k_caches[dsa_idx],
                     &mut state.dsa_v_caches[dsa_idx],
+                    &mut state.dsa_indexer_k_caches[dsa_idx],
                     cfg,
                 );
                 dsa_idx += 1;
@@ -910,9 +1160,9 @@ pub fn forward_step(
 
 /// Run one MTP step for `prev_token` and `prev_hidden`.
 ///
-/// The oracle attends to all earlier positions, which equals the sparse
-/// selection only up to `dsa.topk`; a position at or beyond that
-/// limit is an error.
+/// The MTP layer stays dense and attends to all earlier positions, which
+/// equals the sparse selection only up to `dsa.topk`; a position at or
+/// beyond that limit is an error. Indexer weights are ignored.
 pub fn mtp_step(
     cfg: &NemochonkConfig,
     weights: &ModelWeights,
@@ -971,7 +1221,7 @@ pub fn mtp_step(
         Mixer::Dsa(d) => d,
         Mixer::Gdp(_) => return Err("nemochonk: MTP mixer must be DSA".to_string()),
     };
-    let mixer_out = dsa_step(
+    let mixer_out = dsa_dense_step(
         dsa,
         &attn_in,
         state.pos,
@@ -1012,6 +1262,411 @@ pub fn mtp_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit_config_json() -> &'static str {
+        r#"{
+            "dim": 8, "n_layers": 1, "head_dim": 4, "hidden_dim": 16,
+            "n_heads": 2, "n_kv_heads": 1, "rope_theta": 10000.0,
+            "norm_eps": 1e-5, "vocab_size": 8, "tied_embeddings": false,
+            "max_position_embeddings": 32, "hybrid_layer_pattern": "*",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "dsa": {
+                "topk": 4, "n_heads": 2, "head_dim": 4, "rope_head_dim": 0,
+                "match_nope": true, "norm_eps": 1e-6, "sharing": "full",
+                "fp8_indexer": false, "fp8_kv_cache": false
+            },
+            "residual": {
+                "residual_discount": null,
+                "wide_residual": {
+                    "num_residuals": 3, "wide_embedding": false,
+                    "write_init_scale": 0.01,
+                    "retention": {"init": 0.999, "max_forget": 0.1}
+                }
+            }
+        }"#
+    }
+
+    fn unit_config() -> NemochonkConfig {
+        NemochonkConfig::from_json(unit_config_json()).expect("unit config")
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn f(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * ((self.next() >> 40) as f32) / (1u64 << 24) as f32
+        }
+
+        fn vec(&mut self, len: usize, lo: f32, hi: f32) -> Vec<f32> {
+            (0..len).map(|_| self.f(lo, hi)).collect()
+        }
+    }
+
+    fn random_dsa_weights(cfg: &NemochonkConfig, rng: &mut Rng) -> DsaWeights {
+        let dim = cfg.dim;
+        let heads = cfg.n_heads;
+        let head_dim = cfg.head_dim;
+        let kv_heads = cfg.n_kv_heads;
+        let ih = cfg.dsa.n_heads;
+        let id = cfg.dsa.head_dim;
+        DsaWeights {
+            wq: rng.vec(heads * head_dim * dim, -0.3, 0.3),
+            wk: rng.vec(kv_heads * head_dim * dim, -0.3, 0.3),
+            wv: rng.vec(kv_heads * head_dim * dim, -0.3, 0.3),
+            wo: rng.vec(dim * heads * head_dim, -0.3, 0.3),
+            indexer: Some(IndexerWeights {
+                wk: rng.vec(id * dim, -0.3, 0.3),
+                wq_b: rng.vec(ih * id * dim, -0.3, 0.3),
+                weights_proj: rng.vec(ih * dim, -0.5, 0.5),
+                k_norm_weight: rng.vec(id, 0.5, 1.2),
+                k_norm_bias: rng.vec(id, -0.1, 0.1),
+                q_norm_weight: rng.vec(dim, 0.5, 1.2),
+                q_norm_bias: rng.vec(dim, -0.1, 0.1),
+            }),
+        }
+    }
+
+    fn ref_matvec(w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> {
+        let mut y = vec![0.0f32; m];
+        for r in 0..m {
+            let mut sum = 0.0f64;
+            for c in 0..k {
+                sum += w[r * k + c] as f64 * x[c] as f64;
+            }
+            y[r] = sum as f32;
+        }
+        y
+    }
+
+    fn ref_dot(a: &[f32], b: &[f32]) -> f32 {
+        let mut sum = 0.0f64;
+        for i in 0..a.len() {
+            sum += a[i] as f64 * b[i] as f64;
+        }
+        sum as f32
+    }
+
+    fn ref_ln(v: &[f32], weight: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
+        let n = v.len() as f32;
+        let mut mean = 0.0f32;
+        for &x in v {
+            mean += x;
+        }
+        mean /= n;
+        let mut var = 0.0f32;
+        for &x in v {
+            let d = x - mean;
+            var += d * d;
+        }
+        var /= n;
+        let denom = (var + eps).sqrt();
+        v.iter()
+            .enumerate()
+            .map(|(i, &x)| (x - mean) / denom * weight[i] + bias[i])
+            .collect()
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn select_positions_by_hand() {
+        assert_eq!(select_positions(&[1.0, 5.0, 2.0, 4.0, 3.0], 2), vec![1, 3]);
+        assert_eq!(select_positions(&[2.0, 1.0, 1.0, 0.5], 2), vec![0, 1]);
+        let neg_zero = 0.0f32.copysign(-1.0);
+        assert_eq!(neg_zero.to_bits(), 0x8000_0000);
+        assert_eq!(select_positions(&[neg_zero, 0.0, 1.0], 2), vec![0, 2]);
+        assert_eq!(select_positions(&[-5.0, -1.0, -3.0, -2.0], 2), vec![1, 3]);
+        assert_eq!(select_positions(&[3.0, 1.0, 2.0], 3), vec![0, 1, 2]);
+        assert_eq!(select_positions(&[3.0, 1.0, 2.0], 5), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn layernorm_uses_population_variance() {
+        let v = [1.0f32, 2.0, 3.0, 4.0];
+        let weight = [2.0f32, 1.0, 0.5, 1.0];
+        let bias = [0.1f32, -0.2, 0.3, 0.0];
+        let got = layernorm(&v, &weight, &bias, 0.0);
+        let want = [-2.5832816f32, -0.6472136, 0.5236068, 1.3416408];
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-5, "layernorm[{i}] = {g}, expected {w}");
+        }
+    }
+
+    #[test]
+    fn indexer_relu_clips_only_the_dot_and_negative_iw_lowers_score() {
+        let iq = [1.0f32, 0.0];
+        let below = [-10.0f32, 0.0];
+        let clipped = indexer_scores(&iq, &[100.0], &below, 1, 2, 1);
+        assert_eq!(clipped, vec![0.0]);
+        let positive = [2.0f32, 0.0];
+        let up = indexer_scores(&iq, &[10.0], &positive, 1, 2, 1)[0];
+        let down = indexer_scores(&iq, &[-10.0], &positive, 1, 2, 1)[0];
+        assert!(up > 0.0);
+        assert!(down < 0.0);
+        assert!(down < up);
+    }
+
+    #[test]
+    fn sparse_step_matches_independent_rule() {
+        let cfg = unit_config();
+        assert_eq!(cfg.dsa.topk, 4);
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let d = random_dsa_weights(&cfg, &mut rng);
+        let mut x_rng = Rng(0x1234_5678_9abc_def0);
+        let dim = cfg.dim;
+        let heads = cfg.n_heads;
+        let head_dim = cfg.head_dim;
+        let kv_heads = cfg.n_kv_heads;
+        let ih = cfg.dsa.n_heads;
+        let id = cfg.dsa.head_dim;
+        let kv_row = kv_heads * head_dim;
+        let indexer = d.indexer.as_ref().expect("indexer");
+        let mut k_cache = Vec::new();
+        let mut v_cache = Vec::new();
+        let mut idx_cache = Vec::new();
+        let mut ref_k_cache = Vec::new();
+        let mut ref_v_cache = Vec::new();
+        let mut ref_idx_cache: Vec<f32> = Vec::new();
+        for pos in 0..12 {
+            let x = x_rng.vec(dim, -1.0, 1.0);
+            let got = dsa_step(
+                &d,
+                &x,
+                pos,
+                &mut k_cache,
+                &mut v_cache,
+                &mut idx_cache,
+                &cfg,
+            );
+            let ik_raw = ref_matvec(&indexer.wk, &x, id, dim);
+            let ik = ref_ln(
+                &ik_raw,
+                &indexer.k_norm_weight,
+                &indexer.k_norm_bias,
+                cfg.dsa.norm_eps,
+            );
+            if ref_idx_cache.len() < (pos + 1) * id {
+                ref_idx_cache.resize((pos + 1) * id, 0.0);
+            }
+            ref_idx_cache[pos * id..(pos + 1) * id].copy_from_slice(&ik);
+            let mut kept = vec![true; pos + 1];
+            if pos + 1 > cfg.dsa.topk {
+                let x_norm = ref_ln(
+                    &x,
+                    &indexer.q_norm_weight,
+                    &indexer.q_norm_bias,
+                    cfg.dsa.norm_eps,
+                );
+                let iq = ref_matvec(&indexer.wq_b, &x_norm, ih * id, dim);
+                let w_raw = ref_matvec(&indexer.weights_proj, &x, ih, dim);
+                let norm = ((ih * id) as f32).sqrt();
+                let iw: Vec<f32> = w_raw.iter().map(|&v| v / norm).collect();
+                let mut score = vec![0.0f32; pos + 1];
+                for j in 0..=pos {
+                    let key = &ref_idx_cache[j * id..(j + 1) * id];
+                    let mut s = 0.0f32;
+                    for h in 0..ih {
+                        let qh = &iq[h * id..(h + 1) * id];
+                        let dp = ref_dot(qh, key);
+                        let relu = if dp > 0.0 { dp } else { 0.0 };
+                        s += relu * iw[h];
+                    }
+                    score[j] = s;
+                }
+                let mut pairs: Vec<(f32, usize)> = score
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &s)| (s + 0.0, j))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                pairs.truncate(cfg.dsa.topk);
+                kept = vec![false; pos + 1];
+                for (_, j) in pairs {
+                    kept[j] = true;
+                }
+            }
+            let q = ref_matvec(&d.wq, &x, heads * head_dim, dim);
+            let k = ref_matvec(&d.wk, &x, kv_heads * head_dim, dim);
+            let v = ref_matvec(&d.wv, &x, kv_heads * head_dim, dim);
+            if ref_k_cache.len() < (pos + 1) * kv_row {
+                ref_k_cache.resize((pos + 1) * kv_row, 0.0);
+                ref_v_cache.resize((pos + 1) * kv_row, 0.0);
+            }
+            ref_k_cache[pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&k);
+            ref_v_cache[pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&v);
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let mut attn = vec![0.0f32; heads * head_dim];
+            for h in 0..heads {
+                let qh = &q[h * head_dim..(h + 1) * head_dim];
+                let mut scores = vec![0.0f32; pos + 1];
+                let mut max_s = f32::NEG_INFINITY;
+                for t in 0..=pos {
+                    if !kept[t] {
+                        continue;
+                    }
+                    let kt = &ref_k_cache[t * kv_row..(t + 1) * kv_row];
+                    let mut dp = 0.0f32;
+                    for i in 0..head_dim {
+                        dp += qh[i] * kt[i];
+                    }
+                    let s = dp * scale;
+                    scores[t] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for t in 0..=pos {
+                    if kept[t] {
+                        scores[t] = (scores[t] - max_s).exp();
+                        sum += scores[t];
+                    } else {
+                        scores[t] = 0.0;
+                    }
+                }
+                for score in &mut scores {
+                    *score /= sum;
+                }
+                for i in 0..head_dim {
+                    let mut val = 0.0f32;
+                    for t in 0..=pos {
+                        let vt = &ref_v_cache[t * kv_row..(t + 1) * kv_row];
+                        val += scores[t] * vt[i];
+                    }
+                    attn[h * head_dim + i] = val;
+                }
+            }
+            let want = ref_matvec(&d.wo, &attn, dim, heads * head_dim);
+            let mut max_diff = 0.0f32;
+            let mut max_ref = 0.0f32;
+            for (&g, &w) in got.iter().zip(&want) {
+                assert!(g.is_finite() && w.is_finite(), "pos {pos}");
+                max_diff = max_diff.max((g - w).abs());
+                max_ref = max_ref.max(w.abs());
+            }
+            let rel = max_diff / max_ref.max(1e-6);
+            assert!(
+                rel <= 1e-5,
+                "pos {pos}: relative difference {rel} (max_diff {max_diff}, max_ref {max_ref})"
+            );
+        }
+    }
+
+    #[test]
+    fn unselected_current_position_does_not_affect_output() {
+        let cfg = unit_config();
+        let dim = cfg.dim;
+        let id = cfg.dsa.head_dim;
+        let ih = cfg.dsa.n_heads;
+        let heads = cfg.n_heads;
+        let head_dim = cfg.head_dim;
+        let kv_row = cfg.n_kv_heads * head_dim;
+        let mut indexer_wk = vec![0.0f32; id * dim];
+        for i in 0..id {
+            indexer_wk[i * dim + i] = 1.0;
+        }
+        let mut wq_b = vec![0.0f32; ih * id * dim];
+        wq_b[0] = 1.0;
+        let mut weights_proj = vec![0.0f32; ih * dim];
+        weights_proj[0] = 1.0;
+        let mut wv = vec![0.0f32; kv_row * dim];
+        for i in 0..kv_row {
+            wv[i * dim + i] = 1.0;
+        }
+        let mut wq = vec![0.0f32; heads * head_dim * dim];
+        for i in 0..heads * head_dim {
+            wq[i * dim + i] = 1.0;
+        }
+        let mut wk = vec![0.0f32; kv_row * dim];
+        for i in 0..kv_row {
+            wk[i * dim + i] = 1.0;
+        }
+        let mut wo = vec![0.0f32; dim * heads * head_dim];
+        for i in 0..dim {
+            wo[i * (heads * head_dim) + i] = 1.0;
+        }
+        let d = DsaWeights {
+            wq,
+            wk,
+            wv,
+            wo,
+            indexer: Some(IndexerWeights {
+                wk: indexer_wk,
+                wq_b,
+                weights_proj,
+                k_norm_weight: vec![1.0; id],
+                k_norm_bias: vec![0.0; id],
+                q_norm_weight: vec![1.0; dim],
+                q_norm_bias: vec![0.0; dim],
+            }),
+        };
+        let mut x_early = vec![0.0f32; dim];
+        x_early[0] = 1.0;
+        let mut x_cur = vec![0.0f32; dim];
+        for v in x_cur.iter_mut().take(id) {
+            *v = 1.0;
+        }
+        let mut k_cache = Vec::new();
+        let mut v_cache = Vec::new();
+        let mut idx_cache = Vec::new();
+        for pos in 0..5 {
+            let _ = dsa_step(
+                &d,
+                &x_early,
+                pos,
+                &mut k_cache,
+                &mut v_cache,
+                &mut idx_cache,
+                &cfg,
+            );
+        }
+        let out = dsa_step(
+            &d,
+            &x_cur,
+            5,
+            &mut k_cache,
+            &mut v_cache,
+            &mut idx_cache,
+            &cfg,
+        );
+        let indexer = d.indexer.as_ref().unwrap();
+        let x_norm = layernorm(
+            &x_cur,
+            &indexer.q_norm_weight,
+            &indexer.q_norm_bias,
+            cfg.dsa.norm_eps,
+        );
+        let iq = matvec(&indexer.wq_b, &x_norm, ih * id, dim);
+        let w_raw = matvec(&indexer.weights_proj, &x_cur, ih, dim);
+        let norm = ((ih * id) as f32).sqrt();
+        let iw: Vec<f32> = w_raw.iter().map(|&v| v / norm).collect();
+        let score = indexer_scores(&iq, &iw, &idx_cache, ih, id, 6);
+        assert!(score[5] < score[0], "current position must lose: {score:?}");
+        let selected = select_positions(&score, cfg.dsa.topk);
+        assert_eq!(selected, vec![0, 1, 2, 3]);
+        assert!(!selected.contains(&5));
+        let q = matvec(&d.wq, &x_cur, heads * head_dim, dim);
+        let same = dsa_attention(&d, &q, &k_cache, &v_cache, &selected, &cfg);
+        assert_eq!(bits(&same), bits(&out), "dsa_step used different positions");
+        for (i, val) in v_cache[5 * kv_row..6 * kv_row].iter_mut().enumerate() {
+            *val = 1000.0 + i as f32;
+        }
+        let altered = dsa_attention(&d, &q, &k_cache, &v_cache, &selected, &cfg);
+        assert_eq!(
+            bits(&altered),
+            bits(&out),
+            "unselected value row changed output"
+        );
+    }
 
     #[test]
     fn router_tie_chooses_lower_expert_id() {

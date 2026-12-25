@@ -4,7 +4,7 @@
 
 //! NemoChonk HFQ weights: a pure load plan plus its GPU execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::{FfnKind, MixerKind, NemochonkConfig};
 use hipfire_runtime::hfq::HfqFile;
@@ -82,6 +82,13 @@ pub enum TensorRole {
     DsaWk,
     DsaWv,
     DsaWo,
+    IndexerWk,
+    IndexerWqB,
+    IndexerWeightsProj,
+    IndexerKNormWeight,
+    IndexerKNormBias,
+    IndexerQNormWeight,
+    IndexerQNormBias,
     FfnNorm,
     FfnReadLogit,
     FfnWriteLogit,
@@ -181,7 +188,6 @@ pub struct StoredCounts {
 pub struct LoadPlan {
     pub loaded_tensors: usize,
     pub skipped_mtp: usize,
-    pub skipped_indexer: usize,
     pub device_bytes: u64,
     pub host_blobs: usize,
     pub host_pad_bytes: u64,
@@ -377,6 +383,28 @@ fn nres(cfg: &NemochonkConfig) -> usize {
         .as_ref()
         .map(|w| w.num_residuals)
         .unwrap_or(0)
+}
+
+struct IndexerNames {
+    wk: String,
+    wq_b: String,
+    weights_proj: String,
+    k_norm_weight: String,
+    k_norm_bias: String,
+    q_norm_weight: String,
+    q_norm_bias: String,
+}
+
+fn indexer_names(prefix: &str) -> IndexerNames {
+    IndexerNames {
+        wk: format!("{prefix}attention.indexer.wk.weight"),
+        wq_b: format!("{prefix}attention.indexer.wq_b.weight"),
+        weights_proj: format!("{prefix}attention.indexer.weights_proj.weight"),
+        k_norm_weight: format!("{prefix}attention.indexer.k_norm.weight"),
+        k_norm_bias: format!("{prefix}attention.indexer.k_norm.bias"),
+        q_norm_weight: format!("{prefix}attention.indexer.q_input_norm.weight"),
+        q_norm_bias: format!("{prefix}attention.indexer.q_input_norm.bias"),
+    }
 }
 
 fn expected_tensors(cfg: &NemochonkConfig) -> Vec<ExpectedTensor> {
@@ -822,9 +850,74 @@ fn expected_tensors(cfg: &NemochonkConfig) -> Vec<ExpectedTensor> {
     out
 }
 
-enum SkippedGroup {
-    Mtp,
-    Indexer,
+fn expected_indexer_tensors(cfg: &NemochonkConfig) -> Vec<ExpectedTensor> {
+    let dim = cfg.dim;
+    let ih = cfg.dsa.n_heads;
+    let id = cfg.dsa.head_dim;
+    let mut out = Vec::new();
+    for (bi, block) in cfg.blocks.iter().enumerate() {
+        if block.mixer != MixerKind::Dsa {
+            continue;
+        }
+        let prefix = format!("layers.{}.", block.mix);
+        let names = indexer_names(&prefix);
+        bf16_weight(
+            &mut out,
+            names.wk,
+            vec![id, dim],
+            Some(bi),
+            TensorRole::IndexerWk,
+            id,
+            dim,
+        );
+        bf16_weight(
+            &mut out,
+            names.wq_b,
+            vec![ih * id, dim],
+            Some(bi),
+            TensorRole::IndexerWqB,
+            ih * id,
+            dim,
+        );
+        bf16_weight(
+            &mut out,
+            names.weights_proj,
+            vec![ih, dim],
+            Some(bi),
+            TensorRole::IndexerWeightsProj,
+            ih,
+            dim,
+        );
+        widen(
+            &mut out,
+            names.k_norm_weight,
+            vec![id],
+            Some(bi),
+            TensorRole::IndexerKNormWeight,
+        );
+        widen(
+            &mut out,
+            names.k_norm_bias,
+            vec![id],
+            Some(bi),
+            TensorRole::IndexerKNormBias,
+        );
+        widen(
+            &mut out,
+            names.q_norm_weight,
+            vec![dim],
+            Some(bi),
+            TensorRole::IndexerQNormWeight,
+        );
+        widen(
+            &mut out,
+            names.q_norm_bias,
+            vec![dim],
+            Some(bi),
+            TensorRole::IndexerQNormBias,
+        );
+    }
+    out
 }
 
 /// The MTP root tensors keep their flat source names in the converted file.
@@ -835,18 +928,8 @@ const MTP_ROOT_NAMES: [&str; 4] = [
     "mtp_norm_h.weight",
 ];
 
-fn skipped_group(name: &str, n_layers: usize) -> Option<SkippedGroup> {
-    if name.starts_with("mtp_layers.") || MTP_ROOT_NAMES.contains(&name) {
-        return Some(SkippedGroup::Mtp);
-    }
-    let rest = name.strip_prefix("layers.")?;
-    let (index, rest) = rest.split_once('.')?;
-    let index = index.parse::<usize>().ok()?;
-    if index < n_layers && rest.starts_with("attention.indexer.") {
-        Some(SkippedGroup::Indexer)
-    } else {
-        None
-    }
+fn is_mtp_name(name: &str) -> bool {
+    name.starts_with("mtp_layers.") || MTP_ROOT_NAMES.contains(&name)
 }
 
 fn tensor_error(exp: &ExpectedTensor, detail: String) -> String {
@@ -861,19 +944,36 @@ fn tensor_error(exp: &ExpectedTensor, detail: String) -> String {
 
 /// Validate an HFQ tensor list against the config and produce the load plan.
 pub fn plan_load(cfg: &NemochonkConfig, entries: &[PlanEntry]) -> Result<LoadPlan, String> {
-    let expected = expected_tensors(cfg);
+    let mut expected = expected_tensors(cfg);
+    let indexer_expected = expected_indexer_tensors(cfg);
+    let indexer_names: HashSet<&str> = indexer_expected.iter().map(|t| t.name.as_str()).collect();
+    let mut skipped_mtp = 0usize;
+    let mut present_indexer: HashSet<&str> = HashSet::new();
+    for entry in entries {
+        if is_mtp_name(&entry.name) {
+            skipped_mtp += 1;
+            continue;
+        }
+        if indexer_names.contains(entry.name.as_str()) {
+            present_indexer.insert(entry.name.as_str());
+        }
+    }
+    if !indexer_expected.is_empty() && !present_indexer.is_empty() {
+        if present_indexer.len() != indexer_expected.len() {
+            let missing = indexer_expected
+                .iter()
+                .find(|t| !present_indexer.contains(t.name.as_str()))
+                .expect("partial indexer has a missing tensor");
+            return Err(tensor_error(missing, "missing tensor".into()));
+        }
+        expected.extend(indexer_expected);
+    }
     let expected_by_name: HashMap<&str, &ExpectedTensor> =
         expected.iter().map(|t| (t.name.as_str(), t)).collect();
     let mut by_name: HashMap<&str, &PlanEntry> = HashMap::with_capacity(entries.len());
-    let mut skipped_mtp = 0usize;
-    let mut skipped_indexer = 0usize;
 
     for entry in entries {
-        if let Some(group) = skipped_group(&entry.name, cfg.n_layers) {
-            match group {
-                SkippedGroup::Mtp => skipped_mtp += 1,
-                SkippedGroup::Indexer => skipped_indexer += 1,
-            }
+        if is_mtp_name(&entry.name) {
             continue;
         }
         let Some(exp) = expected_by_name.get(entry.name.as_str()).copied() else {
@@ -1040,7 +1140,6 @@ pub fn plan_load(cfg: &NemochonkConfig, entries: &[PlanEntry]) -> Result<LoadPla
     Ok(LoadPlan {
         loaded_tensors,
         skipped_mtp,
-        skipped_indexer,
         device_bytes: payload_bytes,
         host_blobs,
         host_pad_bytes,
@@ -1076,54 +1175,20 @@ pub(crate) fn config_entries(cfg: &NemochonkConfig) -> Vec<PlanEntry> {
     for exp in expected_tensors(cfg) {
         add(exp.name, exp.stored, exp.shape);
     }
-    let add_indexer = |prefix: &str, add: &mut dyn FnMut(String, StoredType, Vec<usize>)| {
-        add(
-            format!("{prefix}attention.indexer.k_norm.bias"),
-            StoredType::Bf16,
-            vec![idim],
-        );
-        add(
-            format!("{prefix}attention.indexer.k_norm.weight"),
-            StoredType::Bf16,
-            vec![idim],
-        );
-        add(
-            format!("{prefix}attention.indexer.q_input_norm.bias"),
-            StoredType::Bf16,
-            vec![dim],
-        );
-        add(
-            format!("{prefix}attention.indexer.q_input_norm.weight"),
-            StoredType::Bf16,
-            vec![dim],
-        );
-        add(
-            format!("{prefix}attention.indexer.weights_proj.weight"),
-            StoredType::Bf16,
-            vec![ih, dim],
-        );
-        add(
-            format!("{prefix}attention.indexer.wk.weight"),
-            StoredType::Bf16,
-            vec![idim, dim],
-        );
-        add(
-            format!("{prefix}attention.indexer.wq_b.weight"),
-            StoredType::Bf16,
-            vec![ih * idim, dim],
-        );
-    };
-
-    for block in &cfg.blocks {
-        if block.mixer == MixerKind::Dsa {
-            let prefix = format!("layers.{}.", block.mix);
-            add_indexer(&prefix, &mut add);
-        }
+    for exp in expected_indexer_tensors(cfg) {
+        add(exp.name, exp.stored, exp.shape);
     }
     if let Some(mtp) = &cfg.mtp {
         for index in 0..mtp.n_layers {
             let p = format!("mtp_layers.{index}.");
-            add_indexer(&p, &mut add);
+            let n = indexer_names(&p);
+            add(n.k_norm_bias, StoredType::Bf16, vec![idim]);
+            add(n.k_norm_weight, StoredType::Bf16, vec![idim]);
+            add(n.q_norm_bias, StoredType::Bf16, vec![dim]);
+            add(n.q_norm_weight, StoredType::Bf16, vec![dim]);
+            add(n.weights_proj, StoredType::Bf16, vec![ih, dim]);
+            add(n.wk, StoredType::Bf16, vec![idim, dim]);
+            add(n.wq_b, StoredType::Bf16, vec![ih * idim, dim]);
             add(
                 format!("{p}attention.wq.weight"),
                 StoredType::Q8F16,
@@ -1224,12 +1289,24 @@ pub struct GdpWeights {
     pub o_norm: GpuTensor,
 }
 
-/// Dense MQA NoPE sparse-attention mixer weights (indexer omitted).
+/// Sparse-attention indexer weights.
+pub struct IndexerWeights {
+    pub wk: WeightTensor,
+    pub wq_b: WeightTensor,
+    pub weights_proj: WeightTensor,
+    pub k_norm_weight: GpuTensor,
+    pub k_norm_bias: GpuTensor,
+    pub q_norm_weight: GpuTensor,
+    pub q_norm_bias: GpuTensor,
+}
+
+/// Dense MQA NoPE sparse-attention mixer weights.
 pub struct DsaWeights {
     pub wq: WeightTensor,
     pub wk: WeightTensor,
     pub wv: WeightTensor,
     pub wo: WeightTensor,
+    pub indexer: Option<IndexerWeights>,
 }
 
 // One value per layer; boxing would buy nothing.
@@ -1347,6 +1424,25 @@ impl DsaWeights {
         self.wk.free_all(gpu);
         self.wv.free_all(gpu);
         self.wo.free_all(gpu);
+        if let Some(indexer) = self.indexer {
+            indexer.free_gpu(gpu);
+        }
+    }
+}
+
+impl IndexerWeights {
+    pub fn free_gpu(self, gpu: &mut rdna_compute::Gpu) {
+        for w in [self.wk, self.wq_b, self.weights_proj] {
+            w.free_all(gpu);
+        }
+        for t in [
+            self.k_norm_weight,
+            self.k_norm_bias,
+            self.q_norm_weight,
+            self.q_norm_bias,
+        ] {
+            free_tensor(gpu, t);
+        }
     }
 }
 
@@ -1415,6 +1511,16 @@ impl BlockWeights {
 }
 
 impl NemochonkWeights {
+    /// Whether the sparse-attention indexer weights were loaded.
+    pub fn has_index(&self) -> bool {
+        self.blocks.iter().any(|block| {
+            matches!(
+                &block.mixer,
+                MixerWeights::Dsa(dsa) if dsa.indexer.is_some()
+            )
+        })
+    }
+
     /// Execute the load plan against an HFQ file, producing GPU-resident
     /// weights. Every failure frees whatever was already uploaded.
     pub fn load(hfq: &mut HfqFile, cfg: &NemochonkConfig, gpu: &mut Gpu) -> Result<Self, String> {
@@ -1429,6 +1535,12 @@ impl NemochonkWeights {
             })
             .collect();
         let plan = plan_load(cfg, &entries)?;
+        let has_indexer = plan.items.iter().any(|item| {
+            matches!(
+                item,
+                PlanItem::Tensor(t) if matches!(t.role, TensorRole::IndexerWk)
+            )
+        });
         let mut store = LoadedStore::default();
         if let Err(err) = execute_plan(hfq, gpu, &plan, &mut store) {
             store.free_gpu(gpu);
@@ -1460,12 +1572,29 @@ impl NemochonkWeights {
                     dt_bias: store.take_f32(&format!("{p}attention.decay.dt_bias")),
                     o_norm: store.take_f32(&format!("{p}attention.o_norm.weight")),
                 }),
-                MixerKind::Dsa => MixerWeights::Dsa(DsaWeights {
-                    wq: store.take_weight(&format!("{p}attention.wq.weight")),
-                    wk: store.take_weight(&format!("{p}attention.wk.weight")),
-                    wv: store.take_weight(&format!("{p}attention.wv.weight")),
-                    wo: store.take_weight(&format!("{p}attention.wo.weight")),
-                }),
+                MixerKind::Dsa => {
+                    let names = indexer_names(&p);
+                    let indexer = if has_indexer {
+                        Some(IndexerWeights {
+                            wk: store.take_weight(&names.wk),
+                            wq_b: store.take_weight(&names.wq_b),
+                            weights_proj: store.take_weight(&names.weights_proj),
+                            k_norm_weight: store.take_f32(&names.k_norm_weight),
+                            k_norm_bias: store.take_f32(&names.k_norm_bias),
+                            q_norm_weight: store.take_f32(&names.q_norm_weight),
+                            q_norm_bias: store.take_f32(&names.q_norm_bias),
+                        })
+                    } else {
+                        None
+                    };
+                    MixerWeights::Dsa(DsaWeights {
+                        wq: store.take_weight(&format!("{p}attention.wq.weight")),
+                        wk: store.take_weight(&format!("{p}attention.wk.weight")),
+                        wv: store.take_weight(&format!("{p}attention.wv.weight")),
+                        wo: store.take_weight(&format!("{p}attention.wo.weight")),
+                        indexer,
+                    })
+                }
             };
             let mixer_norm = store.take_f32(&format!("{p}attention_norm.weight"));
             let mixer_connection = ConnectionLogits {
@@ -1886,4 +2015,45 @@ fn execute_plan(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_name_to_field_mapping() {
+        let layer = "layers.5.";
+        let base = "layers.5.attention.indexer.";
+        let names = indexer_names(layer);
+        assert_eq!(names.wk, format!("{base}wk.weight"));
+        assert_eq!(names.wq_b, format!("{base}wq_b.weight"));
+        assert_eq!(names.weights_proj, format!("{base}weights_proj.weight"));
+        assert_eq!(names.k_norm_weight, format!("{base}k_norm.weight"));
+        assert_eq!(names.k_norm_bias, format!("{base}k_norm.bias"));
+        assert_eq!(names.q_norm_weight, format!("{base}q_input_norm.weight"));
+        assert_eq!(names.q_norm_bias, format!("{base}q_input_norm.bias"));
+    }
+
+    #[test]
+    fn indexer_expected_roles_match_names() {
+        let cfg =
+            NemochonkConfig::from_json(crate::config::NANO_PARAMS_JSON).expect("Nano config parse");
+        let expected = expected_indexer_tensors(&cfg);
+        assert_eq!(expected.len(), 56);
+        for t in &expected {
+            let ExpectedKind::Tensor { role, .. } = t.kind else {
+                panic!("indexer tensor is not a plain tensor")
+            };
+            match role {
+                TensorRole::IndexerKNormWeight => assert!(t.name.ends_with(".k_norm.weight")),
+                TensorRole::IndexerKNormBias => assert!(t.name.ends_with(".k_norm.bias")),
+                TensorRole::IndexerQNormWeight => {
+                    assert!(t.name.ends_with(".q_input_norm.weight"))
+                }
+                TensorRole::IndexerQNormBias => assert!(t.name.ends_with(".q_input_norm.bias")),
+                _ => {}
+            }
+        }
+    }
 }

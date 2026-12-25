@@ -28,6 +28,8 @@ mod parity_forward;
 #[cfg(test)]
 mod parity_gdp;
 #[cfg(test)]
+mod parity_index;
+#[cfg(test)]
 mod parity_moe;
 #[cfg(test)]
 mod parity_wide;

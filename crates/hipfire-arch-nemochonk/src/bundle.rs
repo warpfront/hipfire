@@ -10,7 +10,7 @@ use hipfire_runtime::weight_manifest::StateEntry;
 use crate::arch::config_from_hfq;
 use crate::config::NemochonkConfig;
 use crate::engine::nemochonk_state_manifest;
-use crate::state::NemochonkState;
+use crate::state::{context_limit, NemochonkState};
 use crate::weights::NemochonkWeights;
 
 /// Loaded NemoChonk bundle.
@@ -41,14 +41,21 @@ pub fn load_nemochonk_bundle(
         return Err("nemochonk: safetensors directories are unsupported; load an HFQ file".into());
     };
     let config = config_from_hfq(&hfq)?;
-    if ctx.max_seq > config.dsa.topk {
+    let weights = NemochonkWeights::load(&mut hfq, &config, ctx.gpu)?;
+    let has_index = weights.has_index();
+    let limit = context_limit(&config, has_index);
+    if ctx.max_seq > limit {
+        let limit_name = if config.n_dsa() == 0 || has_index {
+            "max_position_embeddings"
+        } else {
+            "dsa.topk"
+        };
         eprintln!(
-            "nemochonk: requested max_seq {} exceeds dsa.topk {}; capping context",
-            ctx.max_seq, config.dsa.topk
+            "nemochonk: requested max_seq {} exceeds context limit {} ({limit_name}); capping context",
+            ctx.max_seq, limit,
         );
     }
-    let weights = NemochonkWeights::load(&mut hfq, &config, ctx.gpu)?;
-    let state = match NemochonkState::new(ctx.gpu, &config, ctx.max_seq) {
+    let state = match NemochonkState::new(ctx.gpu, &config, ctx.max_seq, has_index) {
         Ok(state) => state,
         Err(err) => {
             weights.free_gpu(ctx.gpu);
@@ -70,8 +77,8 @@ pub fn load_nemochonk_bundle(
 mod tests {
     use super::*;
     use crate::config::NANO_PARAMS_JSON;
-    use crate::state::state_bytes as plan_state_bytes;
-    use crate::weights::{config_entries, plan_load, PlanEntry};
+    use crate::state::{context_limit, state_bytes as plan_state_bytes, state_bytes_at};
+    use crate::weights::{config_entries, plan_load, LoadPlan, PlanEntry, TensorRole};
     use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqFile, HfqMemTensor};
     use hipfire_runtime::kv_backend::KvBackend;
     use hipfire_runtime::loader_api::SpecLoadCfg;
@@ -174,30 +181,109 @@ mod tests {
         ))
     }
 
+    fn indexer_items(plan: &LoadPlan) -> usize {
+        plan.items
+            .iter()
+            .filter(|item| match item {
+                crate::weights::PlanItem::Tensor(t) => matches!(
+                    t.role,
+                    TensorRole::IndexerWk
+                        | TensorRole::IndexerWqB
+                        | TensorRole::IndexerWeightsProj
+                        | TensorRole::IndexerKNormWeight
+                        | TensorRole::IndexerKNormBias
+                        | TensorRole::IndexerQNormWeight
+                        | TensorRole::IndexerQNormBias
+                ),
+                crate::weights::PlanItem::ExpertBlob(_) => false,
+            })
+            .count()
+    }
+
     #[test]
     fn plan_trunk_counts() {
         let cfg = nano_config();
         let entries = config_entries(&cfg);
         let plan = plan_load(&cfg, &entries).expect("Nano plan");
 
-        assert_eq!(plan.loaded_tensors, 29_672);
+        assert_eq!(plan.loaded_tensors, 29_728);
         assert_eq!(plan.counts.hfp4g32, 28_672);
         assert_eq!(plan.counts.q8f16, 313);
-        assert_eq!(plan.counts.bf16, 659);
+        assert_eq!(plan.counts.bf16, 715);
         assert_eq!(plan.counts.f32, 28);
-        assert_eq!(plan.device_bytes, 55_132_590_526);
+        assert_eq!(plan.device_bytes, 55_164_346_814);
         assert_eq!(plan.host_blobs, 56);
         assert_eq!(plan.host_pad_bytes, 58_720_256);
         assert_eq!(plan.pointer_entries, 28_672);
+        assert_eq!(indexer_items(&plan), 56);
     }
 
     #[test]
-    fn plan_skips_mtp_and_indexer() {
+    fn plan_loads_indexer_and_skips_mtp() {
         let cfg = nano_config();
         let entries = config_entries(&cfg);
         let plan = plan_load(&cfg, &entries).expect("Nano plan");
         assert_eq!(plan.skipped_mtp, 1_049);
-        assert_eq!(plan.skipped_indexer, 56);
+        assert_eq!(indexer_items(&plan), 56);
+    }
+
+    #[test]
+    fn plan_refuses_partial_indexer() {
+        let cfg = nano_config();
+        let base = config_entries(&cfg);
+        let missing_name = base
+            .iter()
+            .find(|e| e.name == "layers.5.attention.indexer.k_norm.bias")
+            .expect("indexer norm tensor")
+            .name
+            .clone();
+        let mut missing = base.clone();
+        missing.retain(|e| e.name != missing_name);
+        let err = plan_load(&cfg, &missing).expect_err("partial indexer");
+        assert!(
+            err.contains(&missing_name),
+            "partial-indexer error must name the first missing tensor: {err}"
+        );
+
+        let mut wrong_shape = base.clone();
+        let e = wrong_shape
+            .iter_mut()
+            .find(|e| e.name == "layers.5.attention.indexer.wq_b.weight")
+            .expect("indexer wq_b");
+        e.shape[1] += 1;
+        let err = plan_load(&cfg, &wrong_shape).expect_err("wrong indexer shape");
+        assert!(
+            err.contains("layers.5.attention.indexer.wq_b.weight"),
+            "indexer shape error must name tensor: {err}"
+        );
+
+        let mut wrong_type = base;
+        let e = wrong_type
+            .iter_mut()
+            .find(|e| e.name == "layers.5.attention.indexer.wk.weight")
+            .expect("indexer wk");
+        e.quant_type = 3;
+        let err = plan_load(&cfg, &wrong_type).expect_err("wrong indexer type");
+        assert!(
+            err.contains("layers.5.attention.indexer.wk.weight"),
+            "indexer type error must name tensor: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_without_indexer_matches_before() {
+        let cfg = nano_config();
+        let mut entries = config_entries(&cfg);
+        entries
+            .retain(|e| !(e.name.starts_with("layers.") && e.name.contains(".attention.indexer.")));
+        let plan = plan_load(&cfg, &entries).expect("Nano plan without indexer");
+        assert_eq!(plan.loaded_tensors, 29_672);
+        assert_eq!(plan.counts.bf16, 659);
+        assert_eq!(plan.device_bytes, 55_132_590_526);
+        assert_eq!(plan.host_blobs, 56);
+        assert_eq!(plan.pointer_entries, 28_672);
+        assert_eq!(plan.skipped_mtp, 1_049);
+        assert_eq!(indexer_items(&plan), 0);
     }
 
     #[test]
@@ -290,28 +376,94 @@ mod tests {
     #[test]
     fn state_bytes() {
         let cfg = nano_config();
-        let at = plan_state_bytes(&cfg, 2048).expect("state plan");
+        let at = plan_state_bytes(&cfg, 2048, false).expect("state plan");
         assert_eq!(at.max_ctx, 2048);
         assert_eq!(at.attention_bytes, 33_554_432);
+        assert_eq!(at.index_key_bytes, 0);
         assert_eq!(at.gdp_state_bytes, 25_165_824);
         assert_eq!(at.ring_bytes, 6_488_064);
         assert_eq!(at.scratch_bytes, 31_487_488);
+        assert_eq!(at.index_scratch_bytes, 0);
         assert_eq!(at.total_bytes, 96_695_808);
 
-        let small = plan_state_bytes(&cfg, 512).expect("small state plan");
+        let small = plan_state_bytes(&cfg, 512, false).expect("small state plan");
         assert_eq!(small.max_ctx, 512);
         assert_eq!(small.attention_bytes, 33_554_432 / 4);
+        assert_eq!(small.index_key_bytes, 0);
         assert_eq!(small.gdp_state_bytes, 25_165_824);
         assert_eq!(small.ring_bytes, 6_488_064);
         assert_eq!(small.scratch_bytes, at.scratch_bytes);
+        assert_eq!(small.index_scratch_bytes, 0);
 
-        let over = plan_state_bytes(&cfg, 4096).expect("over-limit state plan");
+        let over = plan_state_bytes(&cfg, 4096, false).expect("over-limit state plan");
         assert_eq!(over.max_ctx, 2048);
         assert_eq!(over.attention_bytes, 33_554_432);
         assert_eq!(over, at);
 
-        let err = plan_state_bytes(&cfg, 0).expect_err("zero context");
+        let err = plan_state_bytes(&cfg, 0, false).expect_err("zero context");
         assert!(err.contains("max_seq"), "zero-context error: {err}");
+    }
+
+    #[test]
+    fn long_context_state_bytes() {
+        let cfg = nano_config();
+        assert_eq!(context_limit(&cfg, false), 2048);
+        assert_eq!(context_limit(&cfg, true), 1_048_576);
+        for positions in [32_768usize, 131_072usize] {
+            let at = state_bytes_at(&cfg, positions).expect("long state plan");
+            assert_eq!(at.max_ctx, positions);
+            let attention = 8u64 * 2 * positions as u64 * 256 * 4;
+            let index_keys = 8u64 * positions as u64 * 128 * 4;
+            let index_scratch = {
+                let elems = 64u64 * 3072
+                    + 64 * 4 * 128
+                    + 64 * 128
+                    + 64 * 4
+                    + 8 * positions as u64
+                    + 8 * 2048
+                    + 2 * 2048 * 256;
+                elems * 4 + 4
+            };
+            assert_eq!(at.attention_bytes, attention);
+            assert_eq!(at.index_key_bytes, index_keys);
+            assert_eq!(at.gdp_state_bytes, 25_165_824);
+            assert_eq!(at.ring_bytes, 6_488_064);
+            assert_eq!(at.scratch_bytes, 31_487_488);
+            assert_eq!(at.index_scratch_bytes, index_scratch);
+            assert_eq!(
+                at.total_bytes,
+                attention
+                    + index_keys
+                    + at.gdp_state_bytes
+                    + at.ring_bytes
+                    + at.scratch_bytes
+                    + index_scratch
+            );
+        }
+
+        let overflow = state_bytes_at(&cfg, usize::MAX).expect_err("huge positions must error");
+        assert!(overflow.contains("overflow"), "overflow error: {overflow}");
+
+        let capped = plan_state_bytes(&cfg, 131_072, false).expect("capped public sizing");
+        assert_eq!(capped.max_ctx, 2048);
+        assert_eq!(capped.index_key_bytes, 0);
+        assert_eq!(capped.index_scratch_bytes, 0);
+        assert_eq!(capped.total_bytes, 96_695_808);
+
+        let indexed = plan_state_bytes(&cfg, 131_072, true).expect("indexed public sizing");
+        assert_eq!(indexed.max_ctx, 131_072);
+        assert_eq!(indexed.attention_bytes, 8u64 * 2 * 131_072 * 256 * 4);
+        assert_eq!(indexed.index_key_bytes, 8u64 * 131_072 * 128 * 4);
+        assert_eq!(indexed.index_scratch_bytes, {
+            let elems = 64u64 * 3072
+                + 64 * 4 * 128
+                + 64 * 128
+                + 64 * 4
+                + 8 * 131_072
+                + 8 * 2048
+                + 2 * 2048 * 256;
+            elems * 4 + 4
+        });
     }
 
     #[test]
@@ -353,9 +505,9 @@ mod tests {
             .collect();
         let plan = plan_load(&parsed, &file_entries).expect("plan toy HFQ");
         std::fs::remove_file(&path).expect("remove toy HFQ");
-        assert_eq!(plan.loaded_tensors, 127);
+        assert_eq!(plan.loaded_tensors, 134);
         assert_eq!(plan.skipped_mtp, 41);
-        assert_eq!(plan.skipped_indexer, 7);
+        assert_eq!(indexer_items(&plan), 7);
         assert_eq!(plan.host_blobs, 4);
         assert_eq!(plan.pointer_entries, 32);
 
@@ -460,12 +612,13 @@ mod tests {
             }
         }
         assert_eq!(pointer_tables, 56);
-        let at = plan_state_bytes(&bundle.config, 2048).expect("state plan");
-        let resident = 55_132_590_526u64
+        let at =
+            plan_state_bytes(&bundle.config, 2048, bundle.weights.has_index()).expect("state plan");
+        let resident = 55_164_346_814u64
             + at.total_bytes
             + 56 * 512 * 8
             + 56 * crate::weights::HOST_TAIL_PAD_BYTES;
-        assert_eq!(resident, 55_288_235_966);
+        assert_eq!(resident, 55_319_992_254);
         bundle.weights.free_gpu(ctx.gpu);
         bundle.state.free_gpu(ctx.gpu);
     }

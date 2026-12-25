@@ -334,9 +334,15 @@ fn temp_hfq(tag: &str) -> PathBuf {
     ))
 }
 
-fn tiny_entries(cfg: &NemochonkConfig) -> (Vec<HfqMemTensor>, HashMap<String, Vec<f32>>) {
+fn tiny_entries(
+    cfg: &NemochonkConfig,
+    with_indexer: bool,
+) -> (Vec<HfqMemTensor>, HashMap<String, Vec<f32>>) {
     let mut rng = Rng(0x0f1e_2d3c_4b5a_6978);
-    let entries = config_entries(cfg);
+    let mut entries = config_entries(cfg);
+    if !with_indexer {
+        entries.retain(|e| !e.name.contains(".attention.indexer."));
+    }
     let mut tensors = Vec::with_capacity(entries.len());
     let mut values = HashMap::new();
     for e in entries {
@@ -369,24 +375,50 @@ fn tiny_entries(cfg: &NemochonkConfig) -> (Vec<HfqMemTensor>, HashMap<String, Ve
 pub(crate) struct SmallModelFile {
     pub(crate) path: PathBuf,
     pub(crate) config: NemochonkConfig,
+    with_indexer: bool,
     tensors: Vec<HfqMemTensor>,
     values: HashMap<String, Vec<f32>>,
 }
 
 impl SmallModelFile {
     pub(crate) fn new(tag: &str) -> Self {
-        let config = tiny_config();
-        let (tensors, values) = tiny_entries(&config);
+        Self::build(tag, false, None)
+    }
+
+    pub(crate) fn new_with_indexer(tag: &str) -> Self {
+        Self::build(tag, true, None)
+    }
+
+    pub(crate) fn new_with_topk(tag: &str, topk: usize) -> Self {
+        Self::build(tag, false, Some(topk))
+    }
+
+    pub(crate) fn new_with_indexer_topk(tag: &str, topk: usize) -> Self {
+        Self::build(tag, true, Some(topk))
+    }
+
+    fn build(tag: &str, with_indexer: bool, topk: Option<usize>) -> Self {
+        let mut value: Value =
+            serde_json::from_str(TINY_CONFIG_JSON).expect("tiny config JSON value");
+        if let Some(topk) = topk {
+            value["dsa"]["topk"] = json!(topk);
+        }
+        let config = if topk.is_some() {
+            NemochonkConfig::from_json(&value.to_string()).expect("edited tiny config parse")
+        } else {
+            tiny_config()
+        };
+        let (tensors, values) = tiny_entries(&config, with_indexer);
         let path = temp_hfq(tag);
         let metadata = json!({
             "architecture": "nemochonk",
-            "config": serde_json::from_str::<Value>(TINY_CONFIG_JSON)
-                .expect("tiny config JSON value"),
+            "config": value,
         })
         .to_string();
         let fixture = Self {
             path,
             config,
+            with_indexer,
             tensors,
             values,
         };
@@ -396,7 +428,7 @@ impl SmallModelFile {
     }
 
     pub(crate) fn oracle_weights(&self) -> ModelWeights {
-        tiny_oracle_weights(&self.config, &self.values)
+        tiny_oracle_weights(&self.config, &self.values, self.with_indexer)
     }
 }
 
@@ -414,7 +446,11 @@ fn take_logits(vals: &HashMap<String, Vec<f32>>, name: &str) -> [f32; 3] {
     [v[0], v[1], v[2]]
 }
 
-fn tiny_oracle_weights(cfg: &NemochonkConfig, vals: &HashMap<String, Vec<f32>>) -> ModelWeights {
+fn tiny_oracle_weights(
+    cfg: &NemochonkConfig,
+    vals: &HashMap<String, Vec<f32>>,
+    with_indexer: bool,
+) -> ModelWeights {
     let get = |name: &str| -> Vec<f32> {
         vals.get(name)
             .unwrap_or_else(|| panic!("missing test tensor {name}"))
@@ -444,6 +480,20 @@ fn tiny_oracle_weights(cfg: &NemochonkConfig, vals: &HashMap<String, Vec<f32>>) 
                 wk: get(&format!("{p}attention.wk.weight")),
                 wv: get(&format!("{p}attention.wv.weight")),
                 wo: get(&format!("{p}attention.wo.weight")),
+                indexer: if with_indexer {
+                    let n = format!("{p}attention.indexer.");
+                    Some(crate::oracle::IndexerWeights {
+                        wk: get(&format!("{n}wk.weight")),
+                        wq_b: get(&format!("{n}wq_b.weight")),
+                        weights_proj: get(&format!("{n}weights_proj.weight")),
+                        k_norm_weight: get(&format!("{n}k_norm.weight")),
+                        k_norm_bias: get(&format!("{n}k_norm.bias")),
+                        q_norm_weight: get(&format!("{n}q_input_norm.weight")),
+                        q_norm_bias: get(&format!("{n}q_input_norm.bias")),
+                    })
+                } else {
+                    None
+                },
             }),
         };
         let shortcut_read_logit = block.ffn.and_then(|_| {
@@ -581,6 +631,12 @@ fn small_model_is_consistent() {
             byte_size: t.data_size as u64,
         })
         .collect();
+    assert!(
+        hfq.tensors()
+            .iter()
+            .all(|t| !t.name.contains(".attention.indexer.")),
+        "default small file must carry no index tensors"
+    );
     let plan = plan_load(cfg, &entries).expect("small load plan");
     assert!(plan.loaded_tensors > 0);
     assert_eq!(plan.skipped_mtp, 0);
@@ -636,4 +692,100 @@ fn small_model_is_consistent() {
         greedy.len() >= 2,
         "six tokens must yield at least two distinct greedy ids: {greedy:?}"
     );
+}
+
+#[test]
+fn small_model_with_indexer_is_consistent() {
+    let fixture = SmallModelFile::new_with_indexer("indexer");
+    let cfg = &fixture.config;
+    let hfq = HfqFile::open(&fixture.path).expect("open indexed small HFQ");
+    assert_eq!(
+        hfq.tensors()
+            .iter()
+            .filter(|t| t.name.contains(".attention.indexer."))
+            .count(),
+        cfg.n_dsa() * 7
+    );
+    let weights = fixture.oracle_weights();
+    let indexed = weights
+        .blocks
+        .iter()
+        .filter(|b| matches!(&b.mixer, Mixer::Dsa(d) if d.indexer.is_some()))
+        .count();
+    assert_eq!(indexed, cfg.n_dsa());
+    weights
+        .validate(cfg)
+        .expect("indexed oracle weights validate");
+    let mut state = OracleState::new(cfg);
+    for &token in &[3u32, 17, 42] {
+        let out = forward_step(cfg, &weights, &mut state, token).expect("indexed oracle step");
+        assert!(out.logits.iter().all(|v| v.is_finite()), "non-finite logit");
+    }
+}
+
+#[test]
+#[ignore = "requires a gfx1151 GPU"]
+fn small_model_indexer_loads_gpu() {
+    use crate::config::MixerKind;
+    use crate::state::NemochonkState;
+    use crate::weights::{MixerWeights, NemochonkWeights};
+    use rdna_compute::Gpu;
+
+    let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+    let fixture = SmallModelFile::new_with_indexer("gpu_indexer");
+    let mut hfq = HfqFile::open(&fixture.path).expect("open small HFQ for GPU");
+    let weights = NemochonkWeights::load(&mut hfq, &fixture.config, &mut gpu)
+        .expect("load small GPU weights");
+    let dsa_block = fixture
+        .config
+        .blocks
+        .iter()
+        .position(|b| b.mixer == MixerKind::Dsa)
+        .expect("a DSA block");
+    let block = fixture.config.blocks[dsa_block];
+    let MixerWeights::Dsa(dsa) = &weights.blocks[dsa_block].mixer else {
+        panic!("DSA block has the wrong mixer")
+    };
+    let indexer = dsa.indexer.as_ref().expect("indexer loaded");
+    let p = format!("layers.{}.attention.indexer.", block.mix);
+    for (suffix, tensor) in [
+        ("wk.weight", &indexer.wk),
+        ("wq_b.weight", &indexer.wq_b),
+        ("weights_proj.weight", &indexer.weights_proj),
+    ] {
+        let name = format!("{p}{suffix}");
+        let expected: Vec<u8> = fixture.values[&name]
+            .iter()
+            .flat_map(|&v| bf16_of(v).to_le_bytes())
+            .collect();
+        let got = gpu
+            .download_raw_bytes(&tensor.buf)
+            .expect("download BF16 indexer weight");
+        assert_eq!(got, expected, "BF16 bits differ for {name}");
+    }
+    for (suffix, tensor) in [
+        ("k_norm.weight", &indexer.k_norm_weight),
+        ("k_norm.bias", &indexer.k_norm_bias),
+        ("q_input_norm.weight", &indexer.q_norm_weight),
+        ("q_input_norm.bias", &indexer.q_norm_bias),
+    ] {
+        let name = format!("{p}{suffix}");
+        let expected = &fixture.values[&name];
+        let got = gpu.download_f32(tensor).expect("download widened norm");
+        assert_eq!(&got, expected, "widened values differ for {name}");
+    }
+
+    let max_ctx = fixture.config.dsa.topk + 40;
+    let state = NemochonkState::new_at(&mut gpu, &fixture.config, max_ctx, true)
+        .expect("allocate state beyond topk");
+    assert_eq!(state.max_ctx, max_ctx);
+    assert!(state.index_scratch.is_some(), "index scratch beyond topk");
+    let with_keys = state
+        .kv
+        .iter()
+        .filter(|slot| slot.as_ref().is_some_and(|kv| kv.index_keys.is_some()))
+        .count();
+    assert_eq!(with_keys, fixture.config.n_dsa());
+    state.free_gpu(&mut gpu);
+    weights.free_gpu(&mut gpu);
 }

@@ -3,18 +3,23 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! NemoChonk Nano persistent state: DSA K/V, GDP recurrent state and rings,
-//! and block scratch at context 2,048.
+//! block scratch, and the sparse-attention index. State capacity follows the
+//! model's context limit, including the index when its weights are loaded.
 
 use crate::config::{MixerKind, NemochonkConfig};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Rows the scratch buffers are sized for (the 64-token chunk budget).
 const SCRATCH_ROWS: usize = 64;
+/// Query rows the sparse-attention index scores at once.
+pub(crate) const INDEX_ROWS: usize = 8;
 
 /// One DSA layer's separate F32 K and V caches.
 pub struct DsaKvState {
     pub k: GpuTensor,
     pub v: GpuTensor,
+    /// F32 indexer keys `[max_ctx, id]`, `Some` when the context exceeds `dsa.topk`.
+    pub index_keys: Option<GpuTensor>,
 }
 
 /// One GDP layer's newest-at-slot-0 convolution rings.
@@ -59,10 +64,28 @@ pub(crate) struct Scratch {
     pub(crate) pos: GpuTensor,
 }
 
+/// Named F32 scratch views over one arena for the sparse-attention index.
+pub(crate) struct IndexScratch {
+    arena: GpuTensor,
+    pub(crate) x_norm: GpuTensor,
+    pub(crate) iq: GpuTensor,
+    pub(crate) ik: GpuTensor,
+    pub(crate) iw: GpuTensor,
+    pub(crate) score: GpuTensor,
+    pub(crate) ids: GpuTensor,
+    pub(crate) k_sel: GpuTensor,
+    pub(crate) v_sel: GpuTensor,
+    /// Own 4-byte buffer holding `topk - 1`; gathered attention reads the
+    /// sequence length from here instead of a real-position buffer.
+    pub(crate) pos: GpuTensor,
+}
+
 /// Persistent state for one sequence.
 pub struct NemochonkState {
-    /// Effective context capacity: `min(requested, cfg.dsa.topk)`.
+    /// Effective context capacity: `min(requested, context_limit)`.
     pub max_ctx: usize,
+    /// Whether the model carries the sparse-attention index weights.
+    pub has_index: bool,
     /// Indexed by config block; `Some` only on DSA blocks.
     pub kv: Vec<Option<DsaKvState>>,
     /// Indexed by config block; `Some` only on GDP blocks.
@@ -71,6 +94,8 @@ pub struct NemochonkState {
     pub gdp_rings: Vec<Option<GdpRingState>>,
     /// Named F32 scratch views (no F16/Q8_1 activation staging exists).
     pub(crate) scratch: Scratch,
+    /// Sparse-attention index scratch, `Some` only beyond `dsa.topk`.
+    pub(crate) index_scratch: Option<IndexScratch>,
     /// Decode logits kept on device (a view into `scratch`).
     pub logits: GpuTensor,
     /// Current token position.
@@ -84,11 +109,25 @@ pub struct NemochonkState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateBytes {
     pub attention_bytes: u64,
+    pub index_key_bytes: u64,
     pub gdp_state_bytes: u64,
     pub ring_bytes: u64,
     pub scratch_bytes: u64,
+    pub index_scratch_bytes: u64,
     pub total_bytes: u64,
     pub max_ctx: usize,
+}
+
+/// Effective context limit; the single place the cap is defined. A model whose
+/// DSA blocks carry indexer weights (or that has no DSA blocks) reaches
+/// `max_position_embeddings`; a DSA model without index weights stays at
+/// `dsa.topk`.
+pub(crate) fn context_limit(cfg: &NemochonkConfig, has_index: bool) -> usize {
+    if cfg.n_dsa() == 0 || has_index {
+        cfg.max_pos
+    } else {
+        cfg.dsa.topk
+    }
 }
 
 fn scratch_mul(a: usize, b: usize, what: &str) -> Result<usize, String> {
@@ -220,12 +259,55 @@ fn scratch_bytes(cfg: &NemochonkConfig) -> Result<u64, String> {
         .ok_or_else(|| "nemochonk: scratch byte size overflows".to_string())
 }
 
-/// Pure state sizing at `max_seq`, capped at `cfg.dsa.topk`.
-pub fn state_bytes(cfg: &NemochonkConfig, max_seq: usize) -> Result<StateBytes, String> {
-    if max_seq == 0 {
-        return Err("nemochonk: max_seq must be greater than zero".into());
+/// Pure ordered index scratch layout: `(name, 4-byte element count)`. `ids`
+/// holds raw I32 bit patterns in F32 slots, like the router ids.
+pub(crate) fn index_scratch_plan(
+    cfg: &NemochonkConfig,
+    max_ctx: usize,
+) -> Result<Vec<(&'static str, usize)>, String> {
+    let rows = SCRATCH_ROWS;
+    let ih = cfg.dsa.n_heads;
+    let id = cfg.dsa.head_dim;
+    let selected = scratch_mul(
+        cfg.dsa.topk,
+        scratch_mul(cfg.n_kv_heads, cfg.head_dim, "index selected KV")?,
+        "index selected KV",
+    )?;
+    Ok(vec![
+        ("x_norm", scratch_mul(rows, cfg.dim, "index x_norm")?),
+        (
+            "iq",
+            scratch_mul(rows, scratch_mul(ih, id, "index query")?, "index query")?,
+        ),
+        ("ik", scratch_mul(rows, id, "index key")?),
+        ("iw", scratch_mul(rows, ih, "index weights")?),
+        ("score", scratch_mul(INDEX_ROWS, max_ctx, "index score")?),
+        ("ids", scratch_mul(INDEX_ROWS, cfg.dsa.topk, "index ids")?),
+        ("k_sel", selected),
+        ("v_sel", selected),
+    ])
+}
+
+fn index_scratch_bytes(cfg: &NemochonkConfig, max_ctx: usize) -> Result<u64, String> {
+    if max_ctx <= cfg.dsa.topk || cfg.n_dsa() == 0 {
+        return Ok(0);
     }
-    let max_ctx = max_seq.min(cfg.dsa.topk);
+    let plan = index_scratch_plan(cfg, max_ctx)?;
+    let elems = plan.iter().try_fold(0u64, |acc, &(_, len)| {
+        acc.checked_add(len as u64)
+            .ok_or_else(|| "nemochonk: index scratch byte size overflows".to_string())
+    })?;
+    elems
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| "nemochonk: index scratch byte size overflows".to_string())
+}
+
+/// Pure state sizing at `max_ctx` positions without a cap.
+pub(crate) fn state_bytes_at(cfg: &NemochonkConfig, max_ctx: usize) -> Result<StateBytes, String> {
+    if max_ctx == 0 {
+        return Err("nemochonk: max_ctx must be greater than zero".into());
+    }
     let n_dsa = cfg.n_dsa();
     let n_gdp = cfg.n_gdp();
     let kv_layer_bytes = (max_ctx as u64)
@@ -237,6 +319,15 @@ pub fn state_bytes(cfg: &NemochonkConfig, max_seq: usize) -> Result<StateBytes, 
         .checked_mul(n_dsa as u64)
         .and_then(|v| v.checked_mul(kv_layer_bytes))
         .ok_or_else(|| "nemochonk: attention cache size overflows".to_string())?;
+    let index_key_bytes = if max_ctx > cfg.dsa.topk {
+        (n_dsa as u64)
+            .checked_mul(max_ctx as u64)
+            .and_then(|v| v.checked_mul(cfg.dsa.head_dim as u64))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "nemochonk: index key cache size overflows".to_string())?
+    } else {
+        0
+    };
 
     let gdp_layer_bytes = (cfg.gdp.n_v_heads as u64)
         .checked_mul(cfg.gdp.v_head_dim as u64)
@@ -269,19 +360,36 @@ pub fn state_bytes(cfg: &NemochonkConfig, max_seq: usize) -> Result<StateBytes, 
         .ok_or_else(|| "nemochonk: GDP ring size overflows".to_string())?;
 
     let scratch_bytes = scratch_bytes(cfg)?;
+    let index_scratch_bytes = index_scratch_bytes(cfg, max_ctx)?;
     let total_bytes = attention_bytes
-        .checked_add(gdp_state_bytes)
+        .checked_add(index_key_bytes)
+        .and_then(|v| v.checked_add(gdp_state_bytes))
         .and_then(|v| v.checked_add(ring_bytes))
         .and_then(|v| v.checked_add(scratch_bytes))
+        .and_then(|v| v.checked_add(index_scratch_bytes))
         .ok_or_else(|| "nemochonk: state size overflows".to_string())?;
     Ok(StateBytes {
         attention_bytes,
+        index_key_bytes,
         gdp_state_bytes,
         ring_bytes,
         scratch_bytes,
+        index_scratch_bytes,
         total_bytes,
         max_ctx,
     })
+}
+
+/// Pure state sizing at `max_seq`, capped by the context limit.
+pub fn state_bytes(
+    cfg: &NemochonkConfig,
+    max_seq: usize,
+    has_index: bool,
+) -> Result<StateBytes, String> {
+    if max_seq == 0 {
+        return Err("nemochonk: max_seq must be greater than zero".into());
+    }
+    state_bytes_at(cfg, max_seq.min(context_limit(cfg, has_index)))
 }
 
 fn alloc_f32(gpu: &mut Gpu, shape: &[usize], what: &str) -> Result<GpuTensor, String> {
@@ -301,11 +409,15 @@ fn free_partial(
     gdp_state: &mut [Option<GpuTensor>],
     gdp_rings: &mut [Option<GdpRingState>],
     scratch: &mut Option<Scratch>,
+    index_scratch: &mut Option<IndexScratch>,
 ) {
     for slot in kv {
         if let Some(kv) = slot.take() {
             let _ = gpu.free_tensor(kv.k);
             let _ = gpu.free_tensor(kv.v);
+            if let Some(index_keys) = kv.index_keys {
+                let _ = gpu.free_tensor(index_keys);
+            }
         }
     }
     for slot in gdp_state {
@@ -322,6 +434,9 @@ fn free_partial(
     }
     if let Some(scratch) = scratch.take() {
         scratch.free_gpu(gpu);
+    }
+    if let Some(index_scratch) = index_scratch.take() {
+        index_scratch.free_gpu(gpu);
     }
 }
 
@@ -417,22 +532,110 @@ impl Scratch {
     }
 }
 
+impl IndexScratch {
+    fn alloc(gpu: &mut Gpu, cfg: &NemochonkConfig, max_ctx: usize) -> Result<Self, String> {
+        let plan = index_scratch_plan(cfg, max_ctx)?;
+        let total = plan.iter().try_fold(0usize, |acc, &(_, len)| {
+            scratch_add(acc, len, "index arena")
+        })?;
+        let arena = alloc_f32(gpu, &[total], "index scratch arena")?;
+        let pos = match gpu.alloc_tensor(&[1], DType::F32) {
+            Ok(pos) => pos,
+            Err(e) => {
+                let _ = gpu.free_tensor(arena);
+                return Err(format!("nemochonk: allocate index position: {e:?}"));
+            }
+        };
+        if let Err(e) = gpu.write_u32_stream_ordered(&pos.buf, (cfg.dsa.topk - 1) as u32) {
+            let _ = gpu.free_tensor(arena);
+            let _ = gpu.free_tensor(pos);
+            return Err(format!("nemochonk: initialize index position: {e:?}"));
+        }
+        let mut views = Vec::with_capacity(plan.len());
+        let mut offset = 0usize;
+        for &(_, len) in &plan {
+            views.push(arena.sub_offset(offset, len));
+            offset += len;
+        }
+        let mut views = views.into_iter();
+        let mut take = || {
+            views
+                .next()
+                .expect("nemochonk: index scratch plan mismatch")
+        };
+        let x_norm = take();
+        let iq = take();
+        let ik = take();
+        let iw = take();
+        let score = take();
+        let ids = take();
+        let k_sel = take();
+        let v_sel = take();
+        debug_assert_eq!(offset, total);
+        Ok(Self {
+            arena,
+            x_norm,
+            iq,
+            ik,
+            iw,
+            score,
+            ids,
+            k_sel,
+            v_sel,
+            pos,
+        })
+    }
+
+    fn free_gpu(self, gpu: &mut Gpu) {
+        let Self { arena, pos, .. } = self;
+        let _ = gpu.free_tensor(arena);
+        let _ = gpu.free_tensor(pos);
+    }
+}
+
 impl NemochonkState {
-    /// Allocate persistent state for `max_seq` positions, capped at
-    /// `cfg.dsa.topk`.
-    pub fn new(gpu: &mut Gpu, cfg: &NemochonkConfig, max_seq: usize) -> Result<Self, String> {
+    /// Allocate persistent state for `max_seq` positions, capped by the
+    /// context limit.
+    pub fn new(
+        gpu: &mut Gpu,
+        cfg: &NemochonkConfig,
+        max_seq: usize,
+        has_index: bool,
+    ) -> Result<Self, String> {
         if max_seq == 0 {
             return Err("nemochonk: max_seq must be greater than zero".into());
         }
-        let max_ctx = max_seq.min(cfg.dsa.topk);
+        Self::new_at(
+            gpu,
+            cfg,
+            max_seq.min(context_limit(cfg, has_index)),
+            has_index,
+        )
+    }
+
+    /// Allocate persistent state for `max_ctx` positions without a cap.
+    pub(crate) fn new_at(
+        gpu: &mut Gpu,
+        cfg: &NemochonkConfig,
+        max_ctx: usize,
+        has_index: bool,
+    ) -> Result<Self, String> {
+        if max_ctx == 0 {
+            return Err("nemochonk: max_ctx must be greater than zero".into());
+        }
         let n_blocks = cfg.blocks.len();
         let mut kv: Vec<Option<DsaKvState>> = (0..n_blocks).map(|_| None).collect();
         let mut gdp_state: Vec<Option<GpuTensor>> = (0..n_blocks).map(|_| None).collect();
         let mut gdp_rings: Vec<Option<GdpRingState>> = (0..n_blocks).map(|_| None).collect();
         let mut scratch: Option<Scratch> = None;
+        let mut index_scratch: Option<IndexScratch> = None;
+        let indexed = has_index && cfg.n_dsa() > 0 && max_ctx > cfg.dsa.topk;
 
         let result: Result<(), String> = (|| {
             scratch = Some(Scratch::alloc(gpu, cfg)?);
+            if indexed {
+                index_scratch = Some(IndexScratch::alloc(gpu, cfg, max_ctx)?);
+            }
             let hist = cfg.gdp.conv_kernel_size.saturating_sub(1);
             let q_ch = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
             let k_ch = cfg.gdp.num_householder * cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
@@ -457,7 +660,19 @@ impl NemochonkState {
                                 return Err(e);
                             }
                         };
-                        kv[bi] = Some(DsaKvState { k, v });
+                        let index_keys = if indexed {
+                            match alloc_f32(gpu, &[max_ctx, cfg.dsa.head_dim], "DSA index keys") {
+                                Ok(t) => Some(t),
+                                Err(e) => {
+                                    let _ = gpu.free_tensor(k);
+                                    let _ = gpu.free_tensor(v);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        kv[bi] = Some(DsaKvState { k, v, index_keys });
                     }
                     MixerKind::Gdp => {
                         let state_elems =
@@ -488,17 +703,26 @@ impl NemochonkState {
         })();
 
         if let Err(err) = result {
-            free_partial(gpu, &mut kv, &mut gdp_state, &mut gdp_rings, &mut scratch);
+            free_partial(
+                gpu,
+                &mut kv,
+                &mut gdp_state,
+                &mut gdp_rings,
+                &mut scratch,
+                &mut index_scratch,
+            );
             return Err(err);
         }
         let scratch = scratch.expect("nemochonk: scratch allocated");
         let logits = scratch.logits.sub_offset(0, cfg.vocab_size);
         Ok(Self {
             max_ctx,
+            has_index,
             kv,
             gdp_state,
             gdp_rings,
             scratch,
+            index_scratch,
             logits,
             position: 0,
             poisoned: false,
@@ -506,7 +730,7 @@ impl NemochonkState {
     }
 
     /// Reset for a new sequence: zero GDP state, rings and scratch; set the
-    /// position to zero. K/V rows are overwritten by position as written.
+    /// position to zero. K/V rows and index keys are overwritten as written.
     pub fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         for (bi, slot) in self.gdp_state.iter().enumerate() {
             if let Some(state) = slot {
@@ -521,6 +745,9 @@ impl NemochonkState {
             }
         }
         memset_zero(gpu, &self.scratch.arena, "scratch")?;
+        if let Some(index_scratch) = &self.index_scratch {
+            memset_zero(gpu, &index_scratch.arena, "index scratch")?;
+        }
         self.position = 0;
         self.poisoned = false;
         Ok(())
@@ -533,11 +760,15 @@ impl NemochonkState {
             gdp_state,
             gdp_rings,
             scratch,
+            index_scratch,
             ..
         } = self;
         for kv in kv.into_iter().flatten() {
             let _ = gpu.free_tensor(kv.k);
             let _ = gpu.free_tensor(kv.v);
+            if let Some(index_keys) = kv.index_keys {
+                let _ = gpu.free_tensor(index_keys);
+            }
         }
         for t in gdp_state.into_iter().flatten() {
             let _ = gpu.free_tensor(t);
@@ -548,5 +779,52 @@ impl NemochonkState {
             let _ = gpu.free_tensor(r.v);
         }
         scratch.free_gpu(gpu);
+        if let Some(index_scratch) = index_scratch {
+            index_scratch.free_gpu(gpu);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NANO_PARAMS_JSON;
+    use serde_json::{json, Value};
+
+    fn edited_nano(edit: impl FnOnce(&mut Value)) -> NemochonkConfig {
+        let mut value: Value = serde_json::from_str(NANO_PARAMS_JSON).expect("Nano JSON value");
+        edit(&mut value);
+        NemochonkConfig::from_json(&value.to_string()).expect("edited config parse")
+    }
+
+    #[test]
+    fn context_limit_for_indexed_unindexed_and_dense_models() {
+        let cfg = NemochonkConfig::from_json(NANO_PARAMS_JSON).expect("Nano params parse");
+        assert_eq!(context_limit(&cfg, false), cfg.dsa.topk);
+        assert_eq!(context_limit(&cfg, true), cfg.max_pos);
+        assert_eq!(context_limit(&cfg, true), 1_048_576);
+
+        let topk_100 = edited_nano(|v| v["dsa"]["topk"] = json!(100));
+        assert_eq!(context_limit(&topk_100, false), 100);
+        assert_eq!(context_limit(&topk_100, true), 1_048_576);
+
+        let dense_only = edited_nano(|v| {
+            v["hybrid_layer_pattern"] = json!("M-".repeat(36));
+            v["dsa"]["sharing"] = json!(vec!["off"; 72].join(","));
+        });
+        assert_eq!(dense_only.n_dsa(), 0);
+        assert_eq!(context_limit(&dense_only, false), dense_only.max_pos);
+        assert_eq!(context_limit(&dense_only, true), dense_only.max_pos);
+    }
+
+    #[test]
+    fn unindexed_limit_is_not_raised() {
+        let cfg = NemochonkConfig::from_json(NANO_PARAMS_JSON).expect("Nano params parse");
+        assert_eq!(context_limit(&cfg, false), 2048);
+        let bytes = state_bytes(&cfg, 131_072, false).expect("unindexed state bytes");
+        assert_eq!(bytes.max_ctx, 2048);
+        assert_eq!(bytes.index_key_bytes, 0);
+        assert_eq!(bytes.index_scratch_bytes, 0);
+        assert_eq!(bytes.total_bytes, 96_695_808);
     }
 }

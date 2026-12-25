@@ -4,8 +4,8 @@
 
 use hipfire_arch_nemochonk::config::{Block, FfnKind, MixerKind, NemochonkConfig};
 use hipfire_arch_nemochonk::oracle::{
-    forward_step, mtp_step, BlockWeights, DenseWeights, DsaWeights, Ffn, GdpWeights, Mixer,
-    ModelWeights, MoeWeights, MtpState, MtpWeights, OracleState,
+    forward_step, mtp_step, BlockWeights, DenseWeights, DsaWeights, Ffn, GdpWeights,
+    IndexerWeights, Mixer, ModelWeights, MoeWeights, MtpState, MtpWeights, OracleState,
 };
 
 const SEED: u64 = 0x1234_5678_9abc_def0;
@@ -161,6 +161,22 @@ fn gen_dsa(cfg: &NemochonkConfig, rng: &mut Xor) -> DsaWeights {
         wk: gen_bf16(rng, kv_heads * head_dim * dim, 0.05),
         wv: gen_bf16(rng, kv_heads * head_dim * dim, 0.05),
         wo: gen_bf16(rng, dim * heads * head_dim, 0.05),
+        indexer: None,
+    }
+}
+
+fn gen_indexer(cfg: &NemochonkConfig, rng: &mut Xor) -> IndexerWeights {
+    let dim = cfg.dim;
+    let ih = cfg.dsa.n_heads;
+    let id = cfg.dsa.head_dim;
+    IndexerWeights {
+        wk: gen_bf16(rng, id * dim, 0.05),
+        wq_b: gen_bf16(rng, ih * id * dim, 0.05),
+        weights_proj: gen_bf16(rng, ih * dim, 0.5),
+        k_norm_weight: gen_norm(rng, id),
+        k_norm_bias: gen_bf16(rng, id, 0.1),
+        q_norm_weight: gen_norm(rng, dim),
+        q_norm_bias: gen_bf16(rng, dim, 0.1),
     }
 }
 
@@ -262,7 +278,7 @@ fn gen_mtp(cfg: &NemochonkConfig, rng: &mut Xor) -> MtpWeights {
     }
 }
 
-fn generate_weights(cfg: &NemochonkConfig, seed: u64) -> ModelWeights {
+fn generate_weights_impl(cfg: &NemochonkConfig, seed: u64, with_indexer: bool) -> ModelWeights {
     let mut rng = Xor(seed);
     let dim = cfg.dim;
     let vocab = cfg.vocab_size;
@@ -276,14 +292,40 @@ fn generate_weights(cfg: &NemochonkConfig, seed: u64) -> ModelWeights {
         .map(|b| gen_block(cfg, &mut rng, b))
         .collect();
     let mtp = Some(gen_mtp(cfg, &mut rng));
-    ModelWeights {
+    let mut weights = ModelWeights {
         embedding,
         output,
         readout_read_logit,
         readout_norm,
         blocks,
         mtp,
+    };
+    if with_indexer {
+        for (b, cb) in weights.blocks.iter_mut().zip(&cfg.blocks) {
+            if cb.mixer == MixerKind::Dsa {
+                if let Mixer::Dsa(d) = &mut b.mixer {
+                    d.indexer = Some(gen_indexer(cfg, &mut rng));
+                }
+            }
+        }
     }
+    weights
+}
+
+fn generate_weights(cfg: &NemochonkConfig, seed: u64) -> ModelWeights {
+    generate_weights_impl(cfg, seed, false)
+}
+
+fn generate_indexed_weights(cfg: &NemochonkConfig, seed: u64) -> ModelWeights {
+    generate_weights_impl(cfg, seed, true)
+}
+
+fn topk4_json() -> String {
+    toy_config_json().replace("\"topk\": 2048", "\"topk\": 4")
+}
+
+fn topk4_config() -> NemochonkConfig {
+    NemochonkConfig::from_json(&topk4_json()).expect("topk 4 toy config")
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -419,6 +461,163 @@ fn dsa_topk_position_limit() {
     assert!(forward_step(&cfg, &weights, &mut state, 3).is_ok());
     assert!(forward_step(&cfg, &weights, &mut state, 3).is_ok());
     let err = forward_step(&cfg, &weights, &mut state, 3).unwrap_err();
+    assert!(err.contains("dsa.topk"), "{err}");
+}
+
+#[test]
+fn first_topk_steps_match_without_indexer() {
+    let cfg = topk4_config();
+    assert_eq!(cfg.dsa.topk, 4);
+    let plain = generate_weights(&cfg, SEED);
+    let indexed = generate_indexed_weights(&cfg, SEED);
+    let tokens = [3u32, 17, 42, 5, 60, 1, 9, 23, 31, 7, 14, 55];
+    assert!(tokens.len() >= 12);
+    let mut plain_state = OracleState::new(&cfg);
+    let mut indexed_state = OracleState::new(&cfg);
+    for (step, &tok) in tokens.iter().enumerate() {
+        let out = forward_step(&cfg, &indexed, &mut indexed_state, tok).expect("indexed step");
+        assert!(
+            out.logits.iter().all(|v| v.is_finite()),
+            "non-finite logits at step {step}"
+        );
+        if step < cfg.dsa.topk {
+            let base = forward_step(&cfg, &plain, &mut plain_state, tok).expect("plain step");
+            assert_eq!(
+                bits(&out.logits),
+                bits(&base.logits),
+                "logits at step {step}"
+            );
+            assert_eq!(
+                bits(&out.hidden),
+                bits(&base.hidden),
+                "hidden at step {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexer_field_lengths_are_checked() {
+    let cfg = topk4_config();
+    let fields = [
+        "indexer.wk",
+        "indexer.wq_b",
+        "indexer.weights_proj",
+        "indexer.k_norm_weight",
+        "indexer.k_norm_bias",
+        "indexer.q_norm_weight",
+        "indexer.q_norm_bias",
+    ];
+    for field in fields {
+        let mut weights = generate_indexed_weights(&cfg, SEED);
+        let indexer = weights
+            .blocks
+            .iter_mut()
+            .find_map(|b| match &mut b.mixer {
+                Mixer::Dsa(d) => d.indexer.as_mut(),
+                Mixer::Gdp(_) => None,
+            })
+            .expect("one indexed DSA layer");
+        match field {
+            "indexer.wk" => {
+                indexer.wk.pop();
+            }
+            "indexer.wq_b" => {
+                indexer.wq_b.pop();
+            }
+            "indexer.weights_proj" => {
+                indexer.weights_proj.pop();
+            }
+            "indexer.k_norm_weight" => {
+                indexer.k_norm_weight.pop();
+            }
+            "indexer.k_norm_bias" => {
+                indexer.k_norm_bias.pop();
+            }
+            "indexer.q_norm_weight" => {
+                indexer.q_norm_weight.pop();
+            }
+            "indexer.q_norm_bias" => {
+                indexer.q_norm_bias.pop();
+            }
+            _ => unreachable!("unknown field"),
+        }
+        let mut state = OracleState::new(&cfg);
+        let err = forward_step(&cfg, &weights, &mut state, 3).unwrap_err();
+        assert!(err.contains(field), "field {field}: {err}");
+    }
+}
+
+#[test]
+fn indexer_in_only_some_dsa_layers_is_an_error() {
+    let json = toy_config_json()
+        .replace(
+            "\"hybrid_layer_pattern\": \"M-M*EME\"",
+            "\"hybrid_layer_pattern\": \"M*M*EME\"",
+        )
+        .replace(
+            "\"sharing\": \"off,off,off,full,off,off,off\"",
+            "\"sharing\": \"off,full,off,full,off,off,off\"",
+        );
+    let cfg = NemochonkConfig::from_json(&json).expect("two-star config");
+    assert_eq!(cfg.n_dsa(), 2);
+    let mut weights = generate_indexed_weights(&cfg, SEED);
+    let mut removed = false;
+    for b in &mut weights.blocks {
+        if let Mixer::Dsa(d) = &mut b.mixer {
+            if !removed {
+                d.indexer = None;
+                removed = true;
+            }
+        }
+    }
+    assert!(removed);
+    let mut state = OracleState::new(&cfg);
+    let err = forward_step(&cfg, &weights, &mut state, 3).unwrap_err();
+    assert!(err.contains("indexer"), "{err}");
+    assert!(err.contains("DSA layers"), "{err}");
+}
+
+#[test]
+fn indexer_rejects_match_nope_false() {
+    let json = topk4_json().replace("\"match_nope\": true", "\"match_nope\": false");
+    let cfg = NemochonkConfig::from_json(&json).expect("match_nope false config");
+    assert!(!cfg.dsa.match_nope);
+    let weights = generate_indexed_weights(&cfg, SEED);
+    let mut state = OracleState::new(&cfg);
+    let err = forward_step(&cfg, &weights, &mut state, 3).unwrap_err();
+    assert!(err.contains("match_nope"), "{err}");
+}
+
+#[test]
+fn indexed_model_errors_at_max_pos() {
+    let cfg = topk4_config();
+    let weights = generate_indexed_weights(&cfg, SEED);
+    let mut state = OracleState::new(&cfg);
+    state.pos = cfg.max_pos;
+    let err = forward_step(&cfg, &weights, &mut state, 3).unwrap_err();
+    assert!(err.contains("max_position_embeddings"), "{err}");
+}
+
+#[test]
+fn mtp_step_ignores_indexer_and_keeps_topk_limit() {
+    let cfg = topk4_config();
+    let plain = generate_indexed_weights(&cfg, SEED);
+    let mut indexed = generate_indexed_weights(&cfg, SEED);
+    let mut rng = Xor(0xabcd_ef01_2345_6789);
+    match &mut indexed.mtp.as_mut().unwrap().layer.mixer {
+        Mixer::Dsa(d) => d.indexer = Some(gen_indexer(&cfg, &mut rng)),
+        Mixer::Gdp(_) => panic!("MTP mixer must be DSA"),
+    }
+    let hidden: Vec<f32> = (0..cfg.dim).map(|i| (i as f32) * 0.01 - 0.15).collect();
+    let mut plain_state = MtpState::new(&cfg);
+    let mut indexed_state = MtpState::new(&cfg);
+    for step in 0..cfg.dsa.topk {
+        let a = mtp_step(&cfg, &plain, &mut plain_state, &hidden, 7).expect("plain mtp");
+        let b = mtp_step(&cfg, &indexed, &mut indexed_state, &hidden, 7).expect("indexed mtp");
+        assert_eq!(bits(&a), bits(&b), "mtp step {step}");
+    }
+    let err = mtp_step(&cfg, &indexed, &mut indexed_state, &hidden, 7).unwrap_err();
     assert!(err.contains("dsa.topk"), "{err}");
 }
 

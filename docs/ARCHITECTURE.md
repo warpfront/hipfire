@@ -450,7 +450,7 @@ the facade/re-export plus bring-up/carrier surface. Other runtime-owned pieces
 | `hipfire-arch-deepseek4` | DeepSeek V4 Flash (HC, compressed-KV indexer, optional MTP/DSpark) |
 | `hipfire-arch-minimax` | MiniMax-M2 MoE |
 | `hipfire-arch-lfm2moe` | LFM2.5 dense + LFM2.5-MoE hybrid short-conv / GQA |
-| `hipfire-arch-nemochonk` | NemoChonk Nano: HFQ weights/state, GPU forward, and single-device engine AR up to 2,048 positions |
+| `hipfire-arch-nemochonk` | NemoChonk Nano: HFQ weights/state, GPU forward, and single-device engine AR up to the model's `max_position_embeddings` (sparse attention index included) |
 | `hipfire-arch-lfm2-vl` | LFM2-VL SigLIP2-NaFlex vision tower + projector on the arch-11 carrier |
 | `hipfire-arch-cohere2moe` | Cohere2-MoE / North-Mini-Code |
 | `hipfire-arch-gemma4` | Gemma 4 hybrid sliding/full attention text (13), eager dense and lowered/MoE bundles; EAGLE drafter id 22 |

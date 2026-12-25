@@ -187,7 +187,8 @@ pub fn nemochonk_step_graph(
 fn check_prompt_start(
     prompt_len: usize,
     max_ctx: usize,
-    dsa_topk: usize,
+    cfg: &NemochonkConfig,
+    has_index: bool,
     reused: usize,
 ) -> Result<(), String> {
     if reused != 0 {
@@ -197,25 +198,31 @@ fn check_prompt_start(
         return Err("nemochonk prompt: an empty prompt is not a prefill".into());
     }
     if prompt_len > max_ctx {
+        let cap = if cfg.n_dsa() > 0 && !has_index {
+            format!("dsa.topk {}", cfg.dsa.topk)
+        } else {
+            format!("max_position_embeddings {}", cfg.max_pos)
+        };
         return Err(format!(
-            "nemochonk prompt: {prompt_len} tokens exceed max_ctx {max_ctx} (dsa.topk {dsa_topk})"
+            "nemochonk prompt: {prompt_len} tokens exceed max_ctx {max_ctx} ({cap})"
         ));
     }
     Ok(())
 }
 
 /// Rows in the next prompt chunk, with the family's own cut-sensitive schedule.
-fn prompt_rows_at(
+pub(crate) fn prompt_rows_at(
     cfg: &NemochonkConfig,
     position: usize,
     prompt_len: usize,
     max_ctx: usize,
+    has_index: bool,
 ) -> Result<usize, String> {
-    check_prompt_start(prompt_len, max_ctx, cfg.dsa.topk, 0)?;
+    check_prompt_start(prompt_len, max_ctx, cfg, has_index, 0)?;
     let remaining = prompt_len.checked_sub(position).ok_or_else(|| {
         format!("nemochonk prompt: position {position} is past prompt length {prompt_len}")
     })?;
-    Ok(prompt_chunk_limit(cfg, position)?.min(remaining))
+    Ok(prompt_chunk_limit(cfg, has_index, position)?.min(remaining))
 }
 
 /// The pure input to the step binding's `prepare_epoch` method.
@@ -332,7 +339,8 @@ impl MeshFamily for NemochonkBundle {
         check_prompt_start(
             prompt.len(),
             self.state.max_ctx,
-            self.config.dsa.topk,
+            &self.config,
+            self.state.has_index,
             reused,
         )?;
         self.state.reset(device(gpus)?)
@@ -351,6 +359,7 @@ impl MeshFamily for NemochonkBundle {
             self.state.position,
             prompt.len(),
             self.state.max_ctx,
+            self.state.has_index,
         )
     }
 
@@ -741,7 +750,7 @@ mod tests {
         let mut position = 0;
         let mut chunks = Vec::new();
         while position < 130 {
-            let rows = prompt_rows_at(&cfg, position, 130, max_ctx).unwrap();
+            let rows = prompt_rows_at(&cfg, position, 130, max_ctx, false).unwrap();
             assert!(rows > 0);
             chunks.push(rows);
             position += rows;
@@ -751,7 +760,7 @@ mod tests {
         position = 0;
         let mut last = 0;
         while position < 2048 {
-            let rows = prompt_rows_at(&cfg, position, 2048, max_ctx).unwrap();
+            let rows = prompt_rows_at(&cfg, position, 2048, max_ctx, false).unwrap();
             assert!(rows > 0);
             last = rows;
             position += rows;
@@ -760,17 +769,52 @@ mod tests {
         assert_eq!(last, 64, "a full context ends on a full chunk");
 
         for prompt_len in [0, 2049] {
-            let error = check_prompt_start(prompt_len, max_ctx, cfg.dsa.topk, 0)
+            let error = check_prompt_start(prompt_len, max_ctx, &cfg, false, 0)
                 .expect_err("invalid prompt length");
             if prompt_len == 2049 {
                 assert!(error.contains("2049"));
                 assert!(error.contains("2048") && error.contains("dsa.topk"));
             }
-            assert!(prompt_rows_at(&cfg, 0, prompt_len, max_ctx).is_err());
+            assert!(prompt_rows_at(&cfg, 0, prompt_len, max_ctx, false).is_err());
         }
-        let error = check_prompt_start(1, max_ctx, cfg.dsa.topk, 1)
+        let error = check_prompt_start(1, max_ctx, &cfg, false, 1)
             .expect_err("reused state is not supported");
         assert!(error.contains("no reusable prompt state"));
+    }
+
+    #[test]
+    fn prompt_schedule_with_index() {
+        let cfg = nano_config();
+        let max_ctx = 2200;
+        let mut position = 0;
+        let mut chunks = Vec::new();
+        while position < 2200 {
+            let rows = prompt_rows_at(&cfg, position, 2200, max_ctx, true).unwrap();
+            assert!(rows > 0);
+            if position < cfg.dsa.topk {
+                assert!(
+                    position + rows <= cfg.dsa.topk,
+                    "chunk at {position}+{rows} crosses dsa.topk {}",
+                    cfg.dsa.topk
+                );
+            }
+            chunks.push(rows);
+            position += rows;
+        }
+        let mut expected = vec![64usize; 32];
+        expected.extend([64, 64, 24]);
+        assert_eq!(chunks, expected);
+        assert_eq!(position, 2200);
+
+        let error = check_prompt_start(2201, max_ctx, &cfg, true, 0)
+            .expect_err("prompt longer than capacity");
+        assert!(error.contains("2201") && error.contains("2200"));
+        assert!(error.contains("max_position_embeddings"));
+        assert!(prompt_rows_at(&cfg, 0, 2201, max_ctx, true).is_err());
+
+        let error = check_prompt_start(1_048_577, 1_048_576, &cfg, true, 0)
+            .expect_err("prompt longer than model capacity");
+        assert!(error.contains("1048577") && error.contains("1048576"));
     }
 
     #[test]
@@ -886,7 +930,7 @@ mod tests {
         let mut hfq = HfqFile::open(&fixture.path).expect("open small HFQ for engine GPU");
         let weights = NemochonkWeights::load(&mut hfq, &fixture.config, gpu)
             .expect("load small engine GPU weights");
-        let state = NemochonkState::new(gpu, &fixture.config, max_ctx)
+        let state = NemochonkState::new(gpu, &fixture.config, max_ctx, weights.has_index())
             .expect("allocate small engine GPU state");
         let mesh_state = nemochonk_state_manifest(&fixture.config);
         NemochonkBundle {

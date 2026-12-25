@@ -5,7 +5,7 @@
 //! GPU forward chain for NemoChonk Nano: decode on the existing kernels.
 
 use crate::config::{FfnKind, MixerKind, NemochonkConfig};
-use crate::state::{DsaKvState, GdpRingState, NemochonkState};
+use crate::state::{context_limit, DsaKvState, GdpRingState, NemochonkState, INDEX_ROWS};
 use crate::weights::{
     DenseFfnWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
     NemochonkWeights,
@@ -13,36 +13,58 @@ use crate::weights::{
 use hipfire_runtime::llama::WeightTensor;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
-/// Refuse positions at or beyond the dense-attention cap when the model has
+/// Refuse positions at or beyond the model's context limit when the model has
 /// sparse-attention (`*`) blocks.
-pub fn check_position(cfg: &NemochonkConfig, pos: usize) -> Result<(), String> {
-    if cfg.n_dsa() > 0 && pos >= cfg.dsa.topk {
-        return Err(format!(
-            "nemochonk: position {pos} >= dsa.topk {} (dense attention is valid only below dsa.topk)",
-            cfg.dsa.topk
-        ));
+pub fn check_position(cfg: &NemochonkConfig, has_index: bool, pos: usize) -> Result<(), String> {
+    if cfg.n_dsa() > 0 && pos >= context_limit(cfg, has_index) {
+        let limit = context_limit(cfg, has_index);
+        let message = if has_index {
+            format!(
+                "nemochonk: position {pos} >= max_position_embeddings {limit} (the sparse attention index supports positions below max_position_embeddings)"
+            )
+        } else {
+            format!(
+                "nemochonk: position {pos} >= dsa.topk {limit} (dense attention is valid only below dsa.topk)"
+            )
+        };
+        return Err(message);
     }
     Ok(())
 }
 
-/// Largest prompt chunk starting at `pos`: at most 64 rows and, when the model
-/// has attention blocks, never past `dsa.topk`.
-pub fn prompt_chunk_limit(cfg: &NemochonkConfig, pos: usize) -> Result<usize, String> {
+/// Largest prompt chunk starting at `pos`: at most 64 rows, never crossing
+/// `dsa.topk` so each chunk is entirely dense or entirely sparse.
+pub fn prompt_chunk_limit(
+    cfg: &NemochonkConfig,
+    has_index: bool,
+    pos: usize,
+) -> Result<usize, String> {
     if cfg.n_dsa() == 0 {
         return Ok(64);
     }
-    let limit = cfg.dsa.topk;
+    let limit = context_limit(cfg, has_index);
     if pos >= limit {
-        return Err(format!(
-            "nemochonk: position {pos} >= dsa.topk {limit}; no prompt chunk fits"
-        ));
+        let message = if has_index {
+            format!(
+                "nemochonk: position {pos} >= max_position_embeddings {limit}; no prompt chunk fits"
+            )
+        } else {
+            format!("nemochonk: position {pos} >= dsa.topk {limit}; no prompt chunk fits")
+        };
+        return Err(message);
     }
-    Ok(64.min(limit - pos))
+    let topk = cfg.dsa.topk;
+    if pos < topk {
+        Ok(64.min(topk - pos))
+    } else {
+        Ok(64.min(limit - pos))
+    }
 }
 
 /// Pure guards for one prompt chunk before any launch.
 fn check_chunk(
     cfg: &NemochonkConfig,
+    has_index: bool,
     position: usize,
     max_ctx: usize,
     tokens: &[u32],
@@ -70,12 +92,20 @@ fn check_chunk(
             ));
         }
     }
-    check_position(cfg, base)?;
-    let limit = prompt_chunk_limit(cfg, base)?;
+    check_position(cfg, has_index, base)?;
+    let limit = prompt_chunk_limit(cfg, has_index, base)?;
     if rows > limit {
+        let caps = if has_index {
+            format!(
+                "dsa.topk {}, max_position_embeddings {}",
+                cfg.dsa.topk,
+                context_limit(cfg, true)
+            )
+        } else {
+            format!("dsa.topk {}", cfg.dsa.topk)
+        };
         return Err(format!(
-            "nemochonk: prompt chunk of {rows} tokens at position {base} exceeds prompt_chunk_limit {limit} (dsa.topk {})",
-            cfg.dsa.topk
+            "nemochonk: prompt chunk of {rows} tokens at position {base} exceeds prompt_chunk_limit {limit} ({caps})",
         ));
     }
     let end = base
@@ -259,6 +289,22 @@ fn bf16_projection(
     }
 }
 
+/// Reinterpret a slice of F32 scratch slots as Raw I32 words. The index
+/// kernels accept ids only as `DType::Raw`; offsets and lengths count words
+/// (one F32 slot each), so cut the F32 sub-view first and then change tags.
+fn raw_i32_view(
+    ids: &GpuTensor,
+    offset_words: usize,
+    len_words: usize,
+) -> Result<GpuTensor, String> {
+    let mut view = ids
+        .try_sub_offset(offset_words, len_words)
+        .map_err(|e| format!("nemochonk: raw index id view: {e}"))?;
+    view.shape = vec![len_words];
+    view.dtype = DType::Raw;
+    Ok(view)
+}
+
 fn embedding(
     cfg: &NemochonkConfig,
     weights: &NemochonkWeights,
@@ -389,43 +435,177 @@ fn dsa_mixer(
     q8_projection(gpu, &d.wk, x, &k, rows).map_err(|e| format!("dsa wk: {e}"))?;
     q8_projection(gpu, &d.wv, x, &v, rows).map_err(|e| format!("dsa wv: {e}"))?;
 
-    let attn = state.scratch.attn.sub_offset(0, rows * hq);
     if rows == 1 {
         gpu.kv_cache_write(&kv.k, &k, &state.scratch.pos.buf, hkv)
             .map_err(|e| format!("dsa k cache: {e:?}"))?;
         gpu.kv_cache_write(&kv.v, &v, &state.scratch.pos.buf, hkv)
             .map_err(|e| format!("dsa v cache: {e:?}"))?;
-        gpu.attention_f32(
-            &q,
-            &kv.k,
-            &kv.v,
-            &attn,
-            &state.scratch.pos.buf,
-            pos + 1,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            state.max_ctx,
-        )
-        .map_err(|e| format!("dsa attention: {e:?}"))?;
     } else {
         let positions = state.scratch.pos.sub_offset(0, rows);
         gpu.kv_cache_write_f32_batched(&kv.k, &k, &positions, hkv, rows)
             .map_err(|e| format!("dsa k cache: {e:?}"))?;
         gpu.kv_cache_write_f32_batched(&kv.v, &v, &positions, hkv, rows)
             .map_err(|e| format!("dsa v cache: {e:?}"))?;
-        gpu.attention_decode_batched_history(
-            &q,
-            &kv.k,
-            &kv.v,
-            &attn,
+    }
+
+    // Every row writes its indexer key row, including dense chunks, so the
+    // sparse path sees keys for the whole prompt prefix.
+    if let (Some(keys), Some(indexer)) = (kv.index_keys.as_ref(), d.indexer.as_ref()) {
+        let index_scratch = state
+            .index_scratch
+            .as_ref()
+            .ok_or_else(|| "nemochonk: sparse index scratch missing".to_string())?;
+        let id = cfg.dsa.head_dim;
+        let ik_raw = index_scratch.ik.sub_offset(0, rows * id);
+        bf16_projection(gpu, &indexer.wk, x, &ik_raw, rows)
+            .map_err(|e| format!("dsa index wk: {e}"))?;
+        let keys_out = keys.sub_offset(pos * id, rows * id);
+        gpu.nemochonk_layer_norm(
+            &ik_raw,
+            &indexer.k_norm_weight,
+            &indexer.k_norm_bias,
+            &keys_out,
             rows,
-            pos,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
+            id,
+            cfg.dsa.norm_eps,
         )
-        .map_err(|e| format!("dsa attention: {e:?}"))?;
+        .map_err(|e| format!("dsa index k norm: {e:?}"))?;
+    }
+
+    let attn = state.scratch.attn.sub_offset(0, rows * hq);
+    if pos < cfg.dsa.topk {
+        if pos + rows > cfg.dsa.topk {
+            return Err(format!(
+                "nemochonk: prompt chunk at position {pos} with {rows} rows crosses dsa.topk {}",
+                cfg.dsa.topk
+            ));
+        }
+        if rows == 1 {
+            gpu.attention_f32(
+                &q,
+                &kv.k,
+                &kv.v,
+                &attn,
+                &state.scratch.pos.buf,
+                pos + 1,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                state.max_ctx,
+            )
+            .map_err(|e| format!("dsa attention: {e:?}"))?;
+        } else {
+            gpu.attention_decode_batched_history(
+                &q,
+                &kv.k,
+                &kv.v,
+                &attn,
+                rows,
+                pos,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+            )
+            .map_err(|e| format!("dsa attention: {e:?}"))?;
+        }
+    } else {
+        let indexer = d
+            .indexer
+            .as_ref()
+            .ok_or_else(|| "nemochonk: sparse attention requires indexer weights".to_string())?;
+        let keys = kv
+            .index_keys
+            .as_ref()
+            .ok_or_else(|| "nemochonk: sparse attention requires index keys".to_string())?;
+        let index_scratch = state
+            .index_scratch
+            .as_ref()
+            .ok_or_else(|| "nemochonk: sparse attention requires index scratch".to_string())?;
+
+        let dim = cfg.dim;
+        let ih = cfg.dsa.n_heads;
+        let id = cfg.dsa.head_dim;
+        let topk = cfg.dsa.topk;
+        let x_norm = index_scratch.x_norm.sub_offset(0, rows * dim);
+        gpu.nemochonk_layer_norm(
+            x,
+            &indexer.q_norm_weight,
+            &indexer.q_norm_bias,
+            &x_norm,
+            rows,
+            dim,
+            cfg.dsa.norm_eps,
+        )
+        .map_err(|e| format!("dsa index q norm: {e:?}"))?;
+        let iq = index_scratch.iq.sub_offset(0, rows * ih * id);
+        bf16_projection(gpu, &indexer.wq_b, &x_norm, &iq, rows)
+            .map_err(|e| format!("dsa index wq_b: {e}"))?;
+        let iw = index_scratch.iw.sub_offset(0, rows * ih);
+        bf16_projection(gpu, &indexer.weights_proj, x, &iw, rows)
+            .map_err(|e| format!("dsa index weights_proj: {e}"))?;
+        let iw_scale = 1.0f32 / ((ih * id) as f32).sqrt();
+        let stride = state.max_ctx;
+        for first in (0..rows).step_by(INDEX_ROWS) {
+            let n = (rows - first).min(INDEX_ROWS);
+            let base = pos + first;
+            let iq_group = iq.sub_offset(first * ih * id, n * ih * id);
+            let iw_group = iw.sub_offset(first * ih, n * ih);
+            let score_group = index_scratch.score.sub_offset(0, n * stride);
+            gpu.nemochonk_index_score(
+                &iq_group,
+                &iw_group,
+                keys,
+                &score_group,
+                n,
+                base,
+                ih,
+                id,
+                iw_scale,
+                stride,
+            )
+            .map_err(|e| format!("dsa index score: {e:?}"))?;
+            let ids_group = raw_i32_view(&index_scratch.ids, 0, n * topk)?;
+            gpu.nemochonk_index_select(&score_group, &ids_group, n, base, stride, topk)
+                .map_err(|e| format!("dsa index select: {e:?}"))?;
+
+            for t in 0..n {
+                let ids = raw_i32_view(&index_scratch.ids, t * topk, topk)?;
+                gpu.nemochonk_gather_rows(
+                    &kv.k,
+                    &ids,
+                    &index_scratch.k_sel,
+                    topk,
+                    hkv,
+                    state.max_ctx,
+                )
+                .map_err(|e| format!("dsa index gather k: {e:?}"))?;
+                gpu.nemochonk_gather_rows(
+                    &kv.v,
+                    &ids,
+                    &index_scratch.v_sel,
+                    topk,
+                    hkv,
+                    state.max_ctx,
+                )
+                .map_err(|e| format!("dsa index gather v: {e:?}"))?;
+                let row = first + t;
+                let q_row = q.sub_offset(row * hq, hq);
+                let attn_row = attn.sub_offset(row * hq, hq);
+                gpu.attention_f32(
+                    &q_row,
+                    &index_scratch.k_sel,
+                    &index_scratch.v_sel,
+                    &attn_row,
+                    &index_scratch.pos.buf,
+                    topk,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    topk,
+                )
+                .map_err(|e| format!("dsa sparse attention: {e:?}"))?;
+            }
+        }
     }
     q8_projection(gpu, &d.wo, &attn, u, rows).map_err(|e| format!("dsa wo: {e}"))?;
     Ok(())
@@ -597,6 +777,18 @@ fn check_blocks(
     weights: &NemochonkWeights,
     state: &NemochonkState,
 ) -> Result<(), String> {
+    // A state without index buffers is capped at dsa.topk, where attention is
+    // dense, so it also serves an indexed model (`Architecture::new_state`).
+    if state.has_index && !weights.has_index() {
+        return Err(
+            "nemochonk: state has a sparse index but the weights have no index tensors".to_string(),
+        );
+    }
+    if state.has_index && state.max_ctx > cfg.dsa.topk && state.index_scratch.is_none() {
+        return Err(
+            "nemochonk: indexed state beyond dsa.topk is missing index scratch".to_string(),
+        );
+    }
     let n = cfg.blocks.len();
     if weights.blocks.len() != n {
         return Err(format!(
@@ -629,8 +821,13 @@ fn check_blocks(
                 if !matches!(wblock.mixer, MixerWeights::Dsa(_)) {
                     return Err(format!("nemochonk: block {bi} expected DSA mixer weights"));
                 }
-                if state.kv[bi].is_none() {
+                let Some(kv) = state.kv[bi].as_ref() else {
                     return Err(format!("nemochonk: block {bi} missing DSA KV state"));
+                };
+                if state.has_index && state.max_ctx > cfg.dsa.topk && kv.index_keys.is_none() {
+                    return Err(format!(
+                        "nemochonk: block {bi} missing DSA index keys beyond dsa.topk"
+                    ));
                 }
             }
         }
@@ -851,7 +1048,14 @@ fn forward_tokens(
     all_rows: bool,
 ) -> Result<Option<Vec<f32>>, String> {
     validate_forward_shapes(cfg)?;
-    check_chunk(cfg, state.position, state.max_ctx, tokens, base)?;
+    check_chunk(
+        cfg,
+        state.has_index,
+        state.position,
+        state.max_ctx,
+        tokens,
+        base,
+    )?;
     if state.poisoned {
         return Err("nemochonk: state poisoned until reset".to_string());
     }
@@ -963,8 +1167,8 @@ mod tests {
         let mut hfq = HfqFile::open(&fixture.path).expect("open small HFQ for GPU");
         let weights =
             NemochonkWeights::load(&mut hfq, &fixture.config, gpu).expect("load small GPU weights");
-        let state =
-            NemochonkState::new(gpu, &fixture.config, max_ctx).expect("allocate small GPU state");
+        let state = NemochonkState::new(gpu, &fixture.config, max_ctx, weights.has_index())
+            .expect("allocate small GPU state");
         (fixture, weights, state)
     }
 
@@ -1013,21 +1217,27 @@ mod tests {
     #[test]
     fn position_cap() {
         let cfg = nano_config();
-        assert!(check_position(&cfg, 2047).is_ok());
+        assert!(check_position(&cfg, false, 2047).is_ok());
         for pos in [2048, 2049] {
-            let err = check_position(&cfg, pos).expect_err("position over cap");
+            let err = check_position(&cfg, false, pos).expect_err("position over cap");
             assert!(
                 err.contains("dsa.topk") && err.contains("2048"),
                 "position error must name dsa.topk and the cap: {err}"
             );
         }
+        assert!(check_position(&cfg, true, 1_048_575).is_ok());
+        let err = check_position(&cfg, true, 1_048_576).expect_err("indexed position over cap");
+        assert!(
+            err.contains("max_position_embeddings") && err.contains("1048576"),
+            "indexed position error must name max_position_embeddings: {err}"
+        );
         let dense_only = edited_nano(|v| {
             v["hybrid_layer_pattern"] = json!("M-".repeat(36));
             v["dsa"]["sharing"] = json!(vec!["off"; 72].join(","));
         });
-        assert!(check_position(&dense_only, 100_000).is_ok());
+        assert!(check_position(&dense_only, false, 100_000).is_ok());
         assert_eq!(
-            super::prompt_chunk_limit(&dense_only, 100_000).expect("uncapped chunk"),
+            super::prompt_chunk_limit(&dense_only, false, 100_000).expect("uncapped chunk"),
             64
         );
     }
@@ -1035,61 +1245,178 @@ mod tests {
     #[test]
     fn prompt_chunk_limit() {
         let cfg = nano_config();
-        assert_eq!(super::prompt_chunk_limit(&cfg, 0).expect("chunk at 0"), 64);
         assert_eq!(
-            super::prompt_chunk_limit(&cfg, 2000).expect("chunk at 2000"),
+            super::prompt_chunk_limit(&cfg, false, 0).expect("chunk at 0"),
+            64
+        );
+        assert_eq!(
+            super::prompt_chunk_limit(&cfg, false, 2000).expect("chunk at 2000"),
             48
         );
-        let err = super::prompt_chunk_limit(&cfg, 2048).expect_err("chunk over cap");
+        let err = super::prompt_chunk_limit(&cfg, false, 2048).expect_err("chunk over cap");
         assert!(
             err.contains("dsa.topk") && err.contains("2048"),
             "chunk error must name dsa.topk and the cap: {err}"
+        );
+
+        assert_eq!(
+            super::prompt_chunk_limit(&cfg, true, 0).expect("indexed chunk at 0"),
+            64
+        );
+        assert_eq!(
+            super::prompt_chunk_limit(&cfg, true, 2000).expect("indexed chunk at 2000"),
+            48
+        );
+        assert_eq!(
+            super::prompt_chunk_limit(&cfg, true, 2048).expect("indexed sparse chunk"),
+            64
+        );
+        let err = super::prompt_chunk_limit(&cfg, true, 1_048_576)
+            .expect_err("indexed chunk over max_position_embeddings");
+        assert!(
+            err.contains("max_position_embeddings") && err.contains("1048576"),
+            "indexed chunk error must name max_position_embeddings: {err}"
         );
     }
 
     #[test]
     fn chunk_and_cap_guards() {
         let cfg = nano_config();
-        let err = check_chunk(&cfg, 0, 2048, &[], 0).expect_err("empty chunk");
+        let err = check_chunk(&cfg, false, 0, 2048, &[], 0).expect_err("empty chunk");
         assert!(err.contains("empty"), "empty-chunk error: {err}");
 
         let tokens65 = vec![1u32; 65];
-        let err = check_chunk(&cfg, 0, 2048, &tokens65, 0).expect_err("65 tokens");
+        let err = check_chunk(&cfg, false, 0, 2048, &tokens65, 0).expect_err("65 tokens");
         assert!(
             err.contains("64"),
             "too-many-tokens error must name the 64-row cap: {err}"
         );
 
         let tokens64 = vec![1u32; 64];
-        let err =
-            check_chunk(&cfg, 2000, 2048, &tokens64, 2000).expect_err("64 tokens at base 2000");
+        let err = check_chunk(&cfg, false, 2000, 2048, &tokens64, 2000)
+            .expect_err("64 tokens at base 2000");
         assert!(
             err.contains("dsa.topk") && err.contains("limit"),
             "chunk-limit error must name the limit and dsa.topk: {err}"
         );
+        let err = check_chunk(&cfg, true, 2000, 4096, &tokens64, 2000)
+            .expect_err("indexed chunk crossing dsa.topk");
+        assert!(
+            err.contains("dsa.topk") && err.contains("limit"),
+            "indexed crossing-chunk error must name dsa.topk and the limit: {err}"
+        );
+        assert!(
+            check_chunk(&cfg, true, 2048, 4096, &tokens64, 2048).is_ok(),
+            "a full sparse chunk beyond dsa.topk must be accepted"
+        );
 
-        let err = check_chunk(&cfg, 0, 2048, &[1u32], 1).expect_err("foreign base");
+        let err = check_chunk(&cfg, false, 0, 2048, &[1u32], 1).expect_err("foreign base");
         assert!(
             err.contains("position") && err.contains("state position"),
             "base error must name the state position: {err}"
         );
 
         let bad = vec![cfg.vocab_size as u32];
-        let err = check_chunk(&cfg, 0, 2048, &bad, 0).expect_err("token outside vocabulary");
+        let err = check_chunk(&cfg, false, 0, 2048, &bad, 0).expect_err("token outside vocabulary");
         assert!(
             err.contains("vocab_size"),
             "vocab error must name vocab_size: {err}"
         );
 
-        let err =
-            check_chunk(&cfg, 100, 128, &tokens64, 100).expect_err("chunk end beyond max_ctx");
+        let err = check_chunk(&cfg, false, 100, 128, &tokens64, 100)
+            .expect_err("chunk end beyond max_ctx");
         assert!(err.contains("max_ctx"), "max_ctx end error: {err}");
 
-        let err = check_chunk(&cfg, 2000, 4096, &tokens64, 2000)
+        let err = check_chunk(&cfg, false, 2000, 4096, &tokens64, 2000)
             .expect_err("64 tokens beyond the remaining prompt limit");
         assert!(
             err.contains("dsa.topk") && err.contains("limit"),
             "remaining-limit error must name the limit and dsa.topk: {err}"
+        );
+    }
+
+    #[test]
+    fn chunk_schedule_never_crosses_topk() {
+        fn schedule(
+            cfg: &NemochonkConfig,
+            has_index: bool,
+            prompt_len: usize,
+        ) -> Vec<(usize, usize)> {
+            let mut position = 0;
+            let mut chunks = Vec::new();
+            while position < prompt_len {
+                let rows = super::prompt_chunk_limit(cfg, has_index, position)
+                    .expect("chunk limit")
+                    .min(prompt_len - position);
+                assert!(rows > 0, "a chunk must make progress");
+                chunks.push((position, rows));
+                position += rows;
+            }
+            chunks
+        }
+
+        fn assert_no_crossing(cfg: &NemochonkConfig, chunks: &[(usize, usize)]) {
+            for &(start, rows) in chunks {
+                if start < cfg.dsa.topk {
+                    assert!(
+                        start + rows <= cfg.dsa.topk,
+                        "chunk {start}+{rows} crosses dsa.topk {}",
+                        cfg.dsa.topk
+                    );
+                } else {
+                    assert!(
+                        start >= cfg.dsa.topk,
+                        "chunk {start}+{rows} must start at or beyond dsa.topk {}",
+                        cfg.dsa.topk
+                    );
+                }
+            }
+        }
+
+        let cfg = nano_config();
+        let chunks = schedule(&cfg, true, 2200);
+        let rows: Vec<usize> = chunks.iter().map(|&(_, rows)| rows).collect();
+        let mut expected = vec![64usize; 32];
+        expected.extend([64, 64, 24]);
+        assert_eq!(rows, expected, "topk 2048 prompt 2200 schedule");
+        assert_no_crossing(&cfg, &chunks);
+
+        let short = edited_nano(|v| v["dsa"]["topk"] = json!(100));
+        let chunks = schedule(&short, true, 300);
+        let rows: Vec<usize> = chunks.iter().map(|&(_, rows)| rows).collect();
+        assert_eq!(
+            rows,
+            [64, 36, 64, 64, 64, 8],
+            "topk 100 prompt 300 schedule"
+        );
+        assert_no_crossing(&short, &chunks);
+    }
+
+    #[test]
+    fn raw_i32_view_offsets_and_metadata() {
+        // A metadata-only tensor has a zero-byte buffer, so the in-bounds view
+        // is the empty one while nonzero offsets/lengths check word arithmetic.
+        let ids = GpuTensor::null_for_test();
+        let view = raw_i32_view(&ids, 0, 0).expect("empty raw id view");
+        assert_eq!(view.dtype, DType::Raw);
+        assert_eq!(view.shape, vec![0]);
+        assert_eq!(view.numel(), 0);
+        assert_eq!(view.buf.size(), 0);
+        let err = match raw_i32_view(&ids, 3, 4) {
+            Ok(_) => panic!("offset and length must exceed the empty buffer"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("28 > 0"),
+            "offset and length must count 4-byte words: {err}"
+        );
+        let err = match raw_i32_view(&ids, 1, 0) {
+            Ok(_) => panic!("an offset must exceed the empty buffer"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("4 > 0"),
+            "an offset alone must count 4-byte words: {err}"
         );
     }
 
