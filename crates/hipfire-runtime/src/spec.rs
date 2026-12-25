@@ -1130,6 +1130,14 @@ pub trait Speculator {
         None
     }
 
+    /// Whether a request with no `HIPFIRE_SPEC_RETIRE` and no measured line
+    /// ([`Self::retire_break_even`] `None`) retires on the shared
+    /// [`crate::spec_retire::DEFAULT_BREAK_EVEN`]. `false`: it never retires
+    /// (the Inkling-2 DSpark route, which has no measured line).
+    fn retires_on_default_line(&self) -> bool {
+        true
+    }
+
     /// Who decides speculate-vs-AR for this speculator's requests
     /// ([`FloorControl`]). Default [`FloorControl::Unsupported`]: a speculator
     /// with an AR step keeps the count-based [`crate::spec_retire`] policy.
@@ -1971,6 +1979,11 @@ pub trait MtpDrafter {
         None
     }
 
+    /// [`Speculator::retires_on_default_line`] of this drafter. Default `true`.
+    fn mtp_retires_on_default_line(&self) -> bool {
+        true
+    }
+
     /// [`Speculator::fork_lane`] of this drafter. Default `None`.
     fn mtp_fork_lane(
         &mut self,
@@ -2256,6 +2269,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     fn retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         self.arch.mtp_retire_break_even()
+    }
+
+    fn retires_on_default_line(&self) -> bool {
+        self.arch.mtp_retires_on_default_line()
     }
 }
 

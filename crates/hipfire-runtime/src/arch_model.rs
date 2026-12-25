@@ -376,6 +376,21 @@ pub trait ArchModel: Send + std::any::Any {
     fn spec_target(&mut self) -> Option<&mut dyn crate::spec::SpecTarget> {
         None
     }
+
+    /// Run `f` once on the speculative verifier of one request and return
+    /// `true`; `false` (`f` did not run): the model is no speculative target.
+    /// The default lends [`Self::spec_target`]. A model whose verifier wraps
+    /// it (with per-request state of its own) overrides this: it builds the
+    /// verifier for the call and resolves it after `f` returns.
+    fn with_spec_target(&mut self, f: &mut dyn FnMut(&mut dyn crate::spec::SpecTarget)) -> bool {
+        match self.spec_target() {
+            Some(target) => {
+                f(target);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2536,6 +2536,12 @@ impl MtpDrafter for DsparkDrafter {
     fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         self.retire
     }
+
+    fn mtp_retires_on_default_line(&self) -> bool {
+        // The committed binding (the Inkling route) retires only on a measured
+        // line or `HIPFIRE_SPEC_RETIRE` (see `with_retire_break_even`).
+        !matches!(self.binding, DsparkBinding::Committed(_))
+    }
 }
 
 /// Build the generic DSpark speculator wrapping any [`DsparkBody`]. The

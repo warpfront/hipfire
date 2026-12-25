@@ -41,6 +41,7 @@ use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::any::Any;
+use std::ops::DerefMut;
 use verify_window::{HeadOut, Ticket, VerifyWindow, WindowLease, WindowRows, MAX_WINDOW_ROWS};
 
 /// The scalar tap seam on the target forward.
@@ -57,6 +58,8 @@ pub trait InklingTapForward {
         position: usize,
         taps: &GpuTensor,
     ) -> Result<u32, String>;
+    /// The downcast hook of the target ([`SpecTarget::as_any_mut`]).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
     /// Drop all sequence state (position 0).
     fn reset_state(&mut self, gpu: &mut Gpu) -> Result<(), String>;
     /// Return the target to its state before the last verify window, which
@@ -398,9 +401,9 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
     }
 }
 
-impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
+impl<F: InklingTapForward> SpecTarget for InklingSpecTarget<F> {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
+        self.fwd.as_any_mut()
     }
 
     fn reset_recurrent(&mut self, gpu: &mut Gpu) -> Result<(), String> {
@@ -763,8 +766,10 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
 /// one-row decode with taps otherwise),
 /// both with the DSpark taps captured. The pick is the host argmax of the row's
 /// logits, the rule plain AR applies at temperature 0 (`llama::argmax`).
-pub struct BundleTapForward {
-    bundle: Box<Inkling2Bundle>,
+pub struct BundleTapForward<B = Box<Inkling2Bundle>> {
+    /// The bundle: owned (a request that moved it out of the model state) or
+    /// borrowed in place ([`ArchModel::with_spec_target`]).
+    bundle: B,
     /// The last prefill block's logits (see [`InklingTapForward::take_last_logits`]).
     last_logits: Option<Vec<f32>>,
     /// The load's batched-window arena ([`attach_copy_window`]), moved out of
@@ -839,8 +844,8 @@ pub fn window_tape_report(bundle: &Inkling2Bundle) -> Option<verify_window::Wind
     Some(window.tape_report(crate::decode_serve::window_stats(bundle)))
 }
 
-impl BundleTapForward {
-    pub fn new(mut bundle: Box<Inkling2Bundle>) -> Self {
+impl<B: DerefMut<Target = Inkling2Bundle>> BundleTapForward<B> {
+    pub fn new(mut bundle: B) -> Self {
         let window = bundle
             .gpu_state
             .as_mut()
@@ -857,7 +862,7 @@ impl BundleTapForward {
     /// ticket resolved: a published window is finalized (the committed prefix
     /// stands); an unresolved one (a failed request, the state is reset by the
     /// caller's rollback) is force-closed so the state accepts a reset.
-    pub fn into_bundle(mut self) -> Box<Inkling2Bundle> {
+    pub fn into_bundle(mut self) -> B {
         if let Some(mut w) = self.window.take() {
             if self.ticket.take().is_some() || w.is_open() {
                 match w.open_published() {
@@ -893,7 +898,11 @@ impl BundleTapForward {
     }
 }
 
-impl InklingTapForward for BundleTapForward {
+impl<B: DerefMut<Target = Inkling2Bundle>> InklingTapForward for BundleTapForward<B> {
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        &mut *self.bundle
+    }
+
     fn forward_row_taps(
         &mut self,
         gpu: &mut Gpu,

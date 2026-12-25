@@ -173,6 +173,9 @@ struct Replay {
 }
 
 impl InklingTapForward for Replay {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
     fn forward_row_taps(
         &mut self,
         gpu: &mut Gpu,

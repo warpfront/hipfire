@@ -7022,67 +7022,78 @@ pub fn generate_inkling(
 
     let spec = inkling_spec_route(
         m,
+        id,
         temp,
         repeat_penalty,
         repeat_window,
         presence_penalty,
         frequency_penalty,
     );
-    // G12: plain AR turns run on the engine loop when the flag is set and the
-    // load admits it; a decline (nothing emitted) keeps the loop below. Dispatch
-    // before `emit_generation_start` (`opened: false`) so engine-side pre-execution
-    // refusals (`max_tokens == 0`, `prompt_len == max_seq - 1`, quarantine) emit
-    // only `error`, matching the batch route. The speculative routes stay on their
-    // legacy loops.
+    // The request contract of the speculative routes (DFlash 2, DSpark, the
+    // copy lane), the same on both loops.
+    let spec_config = SpecRequestConfig {
+        temp,
+        top_p,
+        top_k,
+        min_p: min_p.unwrap_or(0.0),
+        rng_seed: u64::from(request_seed),
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+        ..SpecRequestConfig::default()
+    };
+    // G12: AR and speculative turns run on the engine loop when the flag is
+    // set and the load admits them; a decline (nothing emitted) keeps the
+    // loops below. Dispatch before `emit_generation_start` (`opened: false`)
+    // so engine-side pre-execution refusals (`max_tokens == 0`,
+    // `prompt_len == max_seq - 1`, quarantine) emit only `error`, matching the
+    // batch route.
     if crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr) {
-        if spec {
-            crate::engine::fell_back(
-                id,
-                crate::engine::Fallback::EngineToLegacy,
-                "the Inkling-2 speculative route has no engine loop",
-            );
-        } else {
-            let protocol = crate::engine::inkling::InklingWire {
-                markers: frame_markers.clone(),
-                tools,
-                eos: eos_tok,
-            };
-            let request = crate::engine::run::Request {
-                sampler: hipfire_runtime::sampler::SamplerConfig {
-                    temperature: temp,
-                    top_p,
-                    repeat_penalty,
-                    repeat_window,
-                    presence_penalty,
-                    frequency_penalty,
-                    blocked_tokens: Vec::new(),
-                    top_k,
-                    min_p,
-                },
-                max_tokens,
-                seed: request_seed,
-                opened: false,
-                // The legacy admission above checked prompt + max_tokens <=
-                // max_seq; the engine keeps one trailer row, so at the cap it
-                // decodes one token less instead of refusing.
-                context_fit: true,
-                generated_only_penalties: false,
-                spec: None,
-            };
-            match crate::engine::run::run(
-                m,
-                gpu,
-                stdout,
-                id,
-                crate::ar::GenerationRoute::InklingAr,
-                &prompt_ids,
-                &protocol,
-                request,
-            ) {
-                crate::engine::run::Outcome::Served => return,
-                crate::engine::run::Outcome::Declined(reason) => {
-                    crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
-                }
+        let protocol = crate::engine::inkling::InklingWire {
+            markers: frame_markers.clone(),
+            tools,
+            eos: eos_tok,
+        };
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig {
+                temperature: temp,
+                top_p,
+                repeat_penalty,
+                repeat_window,
+                presence_penalty,
+                frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k,
+                min_p,
+            },
+            max_tokens,
+            seed: request_seed,
+            opened: false,
+            // The legacy admission above checked prompt + max_tokens <=
+            // max_seq; the engine keeps one trailer row, so at the cap it
+            // decodes one token less instead of refusing (a speculative
+            // request that cannot also hold one window declines to legacy).
+            context_fit: true,
+            generated_only_penalties: false,
+            spec: spec.then(|| crate::engine::spec::SpecRequest {
+                config: spec_config,
+                stamp: inkling_spec_engine_done,
+            }),
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            crate::ar::GenerationRoute::InklingAr,
+            &prompt_ids,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
             }
         }
     }
@@ -7129,18 +7140,7 @@ pub fn generate_inkling(
             frame_markers,
             tools,
             t0,
-            SpecRequestConfig {
-                temp,
-                top_p,
-                top_k,
-                min_p: min_p.unwrap_or(0.0),
-                rng_seed: u64::from(request_seed),
-                repeat_penalty,
-                repeat_window,
-                presence_penalty,
-                frequency_penalty,
-                ..SpecRequestConfig::default()
-            },
+            spec_config,
         );
         return;
     }
@@ -7325,7 +7325,7 @@ pub fn generate_inkling(
             t0,
             decode_t0,
             prefill_s,
-            retire: None,
+            spec: None,
         },
     );
 }
@@ -7342,8 +7342,9 @@ struct InklingTurnEnd {
     t0: Instant,
     decode_t0: Instant,
     prefill_s: f64,
-    /// The spec → AR retirement of the DSpark route (`None`: the AR route).
-    retire: Option<InklingRetireReport>,
+    /// The speculative fields of the DSpark / DFlash 2 route (`None`: the AR
+    /// route).
+    spec: Option<InklingSpecReport>,
 }
 
 /// The turn's tail, after the last token: flush the frame router, honour a
@@ -7366,7 +7367,7 @@ fn inkling_finish_turn(
         t0,
         decode_t0,
         prefill_s,
-        retire,
+        spec,
     } = end;
     frames.finish_into(frame_events);
     hipfire_engine::emit::emit_channel_events(stdout, id, frame_events);
@@ -7423,8 +7424,8 @@ fn inkling_finish_turn(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
-    if let Some(retire) = &retire {
-        retire.write_done(&mut pending_done);
+    if let Some(spec) = &spec {
+        spec.write_done(&mut pending_done);
     }
     // Calls are released only on this staged terminal (`tool_calls`), never
     // mid-stream.
@@ -7475,9 +7476,11 @@ fn inkling_spec_ar_reason(
 
 /// Whether this Inkling turn runs the explicit DSpark route: a draft head is
 /// attached and [`inkling_spec_ar_reason`] finds nothing keeping the turn on
-/// plain AR. A turn that stays on AR on a draft-attached load says why on stderr.
+/// plain AR. A turn that stays on AR on a draft-attached load says why on
+/// stderr and on its terminals (`spec_to_ar`, engine loop only).
 fn inkling_spec_route(
     m: &LoadedModel,
+    id: &str,
     temp: f32,
     repeat_penalty: f32,
     repeat_window: usize,
@@ -7507,6 +7510,7 @@ fn inkling_spec_route(
             eprintln!(
                 "[inkling2] speculation attached (mechanism={mechanism}) but this turn runs plain AR: {reason}"
             );
+            crate::engine::fell_back(id, crate::engine::Fallback::SpecToAr, reason);
             false
         }
     }
@@ -7584,6 +7588,46 @@ impl InklingRetireReport {
         done["spec_retire_cycle"] = serde_json::json!(self.retire_cycle);
         done["ar_tokens"] = serde_json::json!(self.ar_tokens);
     }
+}
+
+/// The speculative fields of an Inkling `done`, the same on both loops:
+/// `cycles` (speculative windows, AR steps excluded), `accepted` (drafts
+/// accepted over them), `tau` (tokens per window) and the retirement keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InklingSpecReport {
+    windows: usize,
+    accepted: usize,
+    retire: InklingRetireReport,
+}
+
+impl InklingSpecReport {
+    fn write_done(&self, done: &mut serde_json::Value) {
+        let tau = if self.windows > 0 {
+            (self.accepted + self.windows) as f64 / self.windows as f64
+        } else {
+            1.0
+        };
+        done["cycles"] = self.windows.into();
+        done["accepted"] = self.accepted.into();
+        done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
+        self.retire.write_done(done);
+    }
+}
+
+/// [`InklingSpecReport`] of a speculative Inkling request on the engine loop.
+/// The engine counts a retirement as the legacy turn does: sticky, so its
+/// windows all precede it.
+fn inkling_spec_engine_done(done: &mut serde_json::Value, s: &crate::engine::spec::SpecDone) {
+    InklingSpecReport {
+        windows: s.tally.windows,
+        accepted: s.tally.accepted,
+        retire: InklingRetireReport {
+            retired_at: s.tally.retired_at,
+            retire_cycle: s.tally.windows,
+            ar_tokens: s.tally.ar_steps,
+        },
+    }
+    .write_done(done);
 }
 
 /// The spec → AR retirement policy of one Inkling DSpark turn: the shared
@@ -7995,7 +8039,11 @@ fn generate_inkling_spec(
                     t0,
                     decode_t0,
                     prefill_s,
-                    retire: Some(retire),
+                    spec: Some(InklingSpecReport {
+                        windows,
+                        accepted,
+                        retire,
+                    }),
                 },
             );
         }

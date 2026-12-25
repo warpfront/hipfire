@@ -255,7 +255,10 @@ impl Plan {
     ) -> Result<Self, String> {
         let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
         let retire_armed = (temperature <= 1e-6 || drafter.supports_sampled_ar_step())
-            && drafter.supports_ar_step();
+            && drafter.supports_ar_step()
+            && (retire_raw.is_some()
+                || drafter.retire_break_even().is_some()
+                || drafter.retires_on_default_line());
         let retire_line = retire_armed
             .then(|| {
                 crate::qwen::spec_retire_break_even(
@@ -1338,5 +1341,70 @@ pub(super) mod tests {
         let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: true };
         let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None).unwrap();
         assert_eq!(plan.route, Some(SessionRoute::Ar));
+    }
+
+    /// A drafter with an AR step and no measured line retires on the shared
+    /// default line unless it declines it (the Inkling-2 DSpark route, whose
+    /// legacy loop never retires without a line or `HIPFIRE_SPEC_RETIRE`).
+    #[test]
+    fn a_drafter_without_a_default_line_never_retires() {
+        struct LineDrafter {
+            default_line: bool,
+        }
+        impl Speculator for LineDrafter {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<SpecStep, String> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                unreachable!()
+            }
+            fn block_size(&self) -> usize {
+                4
+            }
+            fn ctx_capacity(&self) -> usize {
+                1 << 20
+            }
+            fn supports_ar_step(&self) -> bool {
+                true
+            }
+            fn retires_on_default_line(&self) -> bool {
+                self.default_line
+            }
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let cfg = SpecRequestConfig::default();
+        let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: false };
+        for (default_line, want) in [
+            (true, Some(hipfire_runtime::spec_retire::DEFAULT_BREAK_EVEN)),
+            (false, None),
+        ] {
+            let mut drafter = LineDrafter { default_line };
+            let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None).unwrap();
+            assert_eq!(plan.retire, want, "default_line={default_line}");
+        }
     }
 }
