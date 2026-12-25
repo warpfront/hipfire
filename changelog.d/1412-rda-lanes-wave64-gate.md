@@ -6,7 +6,9 @@
   so `RdaLanesOp` and `RdaRollbackOp` now fail fast with the typed error
   `unsupported rda.lanes_wave32_only for non-wave32/fp32` on gfx906, gfx908,
   gfx90c, gfx900, gfx90a, gfx950, CDNA and unknown archs. The one-lane RDA
-  route is unchanged on every arch. Raon DFlash2 partial-accept rollback
-  selects the one-lane replay route on those archs (HIPF-1643).
-  `rda_lanes_oracle` prints `REFUSED` and exits 0
-  on a refused arch instead of panicking.
+  route is unchanged on every arch. On those archs, Raon DFlash2
+  partial-accept rollback resolves the default `recurrence` mode to
+  `replay` (`RollbackMode::on_arch`, HIPF-1643) for the verify (the ring is
+  not armed) and for the commit, so a partial accept does not fail. Wave32
+  archs are unchanged. `rda_lanes_oracle` and `raon_dflash_oracle rollback`
+  print `REFUSED` and exit 0 on a refused arch (HIPF-1683).

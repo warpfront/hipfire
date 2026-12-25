@@ -401,7 +401,7 @@ without a `Gpu` use `FeatureFlags::process()`:
 | `kernel.t5_gpu` | `HIPFIRE_T5_GPU` | `true` | `false` runs the diffusion T5/CLIP conditioning on the host f32 reference. |
 | `attention.raon_mirror_q8` | `HIPFIRE_RAON_MIRROR_Q8` | `null` | Raon MLA Q8 mirror: on / off / `force`; anything else fails the load. |
 | `kernel.raon_prefill` | `HIPFIRE_RAON_PREFILL` | `null` | Raon prefill `batched` (default) or `serial`. |
-| `speculation.raon_dflash_rollback` | `HIPFIRE_RAON_DFLASH_ROLLBACK` | `null` | Raon DFlash rollback `recurrence` (default) or `replay`. |
+| `speculation.raon_dflash_rollback` | `HIPFIRE_RAON_DFLASH_ROLLBACK` | `null` | Raon DFlash rollback `recurrence` (default) or `replay`. Non-wave32 archs fall back to `replay`. |
 | `kernel.raon_railgun` | `HIPFIRE_RAON_RAILGUN` | `null` | Raon railgun decode `auto` / on / off. |
 | `speculation.raon_verify_rowexact` | `HIPFIRE_RAON_VERIFY_ROWEXACT` | `null` | Raon row-exact verify blocks `auto` / on / off. |
 | `kernel.raon_shared_ffn` | `HIPFIRE_RAON_SHARED_FFN` | `null` | Quantizer only: Raon always-active FFN storage `qt44` / `q8f16` / `bf16`. |
