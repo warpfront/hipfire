@@ -602,6 +602,12 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
         }
     }
     assert!(canonical_rows(&layers, false, false, vec![rows.clone()]).is_ok());
+    let mut band = rows.clone();
+    band.push(rows[0].clone());
+    assert!(canonical_rows(&layers, false, false, vec![band]).is_err());
+    let mut band = rows.clone();
+    band[0].0 = "unknown".into();
+    assert!(canonical_rows(&layers, false, false, vec![band]).is_err());
     let extra: Vec<_> = [
         "gdn[L0].stream",
         "gdn[L0].carry",
@@ -611,6 +617,19 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
     .map(|key| (key.to_owned(), String::new()))
     .into();
     assert!(canonical_rows(&layers, false, true, vec![rows.clone(), extra.clone()]).is_ok());
+    let mut captured = extra.clone();
+    for layer in 0..2 {
+        for field in ["ring", "inputs", "recurrence"] {
+            captured.push((format!("row_capture[L{layer}].{field}"), field.to_owned()));
+        }
+    }
+    let complete =
+        canonical_rows(&layers, false, true, vec![rows.clone(), captured.clone()]).unwrap();
+    let mut expected: Vec<_> = rows.iter().chain(&captured).collect();
+    expected.sort_unstable();
+    assert_eq!(json!(complete), json!(expected));
+    captured.pop();
+    assert!(canonical_rows(&layers, false, true, vec![rows.clone(), captured]).is_err());
     assert!(canonical_rows(&layers, false, false, vec![rows.clone(), extra.clone()]).is_err());
     for i in 0..extra.len() {
         let mut partial = extra.clone();
@@ -673,6 +692,52 @@ struct MtpRun<'a> {
     canonical_state: bool,
 }
 
+fn merge_mtp_heads(
+    rank_rows: &mut [Vec<Value>],
+    owner: usize,
+    canonical: bool,
+    heads: Vec<(String, Vec<u8>)>,
+) -> R<()> {
+    let rows = rank_rows
+        .get_mut(if canonical { 0 } else { owner })
+        .ok_or("PP state rows miss the head's record")?;
+    rows.extend(
+        heads
+            .into_iter()
+            .map(|(name, bytes)| json!([format!("mtp.{name}"), sha256_hex(&bytes)])),
+    );
+    if canonical {
+        rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    }
+    Ok(())
+}
+
+#[test]
+fn mtp_heads_follow_the_canonical_record_or_the_output_owner() {
+    let heads = || vec![("z".to_owned(), b"abc".to_vec()), ("a".to_owned(), vec![])];
+    let a = json!([
+        "mtp.a",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ]);
+    let z = json!([
+        "mtp.z",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    ]);
+    let first = json!(["hyper_feedback", "first"]);
+    let last = json!(["ple_history.eos", "last"]);
+    for owner in [0, 1] {
+        let mut canonical = vec![first.clone(), last.clone()];
+        merge_mtp_heads(std::slice::from_mut(&mut canonical), owner, true, heads()).unwrap();
+        assert_eq!(
+            canonical,
+            [first.clone(), a.clone(), z.clone(), last.clone()]
+        );
+    }
+    let mut bands = [vec![first.clone()], vec![last.clone()]];
+    merge_mtp_heads(&mut bands, 1, false, heads()).unwrap();
+    assert_eq!(bands, [vec![first], vec![last, z, a]]);
+}
+
 /// Rank `rank`'s state digest rows: `Qwen4State::debug_digest` (trunk) then
 /// the SHA-256 of every resident MTP head byte family (`mtp.<name>`).
 fn mtp_state_rows(
@@ -698,12 +763,12 @@ fn mtp_state_rows(
                 .map(|(name, value)| json!([name, value]))
                 .collect()
         };
-        for (name, bytes) in bundle.lab_resident_head_items(gpu)? {
-            rows.push(json!([format!("mtp.{name}"), sha256_hex(&bytes)]));
-        }
-        if canonical {
-            rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
-        }
+        merge_mtp_heads(
+            std::slice::from_mut(&mut rows),
+            0,
+            canonical,
+            bundle.lab_resident_head_items(gpu)?,
+        )?;
         Ok(rows)
     };
     if rank == 0 {
@@ -728,18 +793,12 @@ fn mtp_pp_state_rows(bundle: &Qwen4Bundle, gpus: &mut Gpus, canonical: bool) -> 
         .get_mut(owner)
         .ok_or("PP output owner is not a mesh device")?;
     gpu.bind_thread().map_err(e)?;
-    let head_rows: Vec<Value> = bundle
-        .lab_resident_head_items(gpu)?
-        .into_iter()
-        .map(|(name, bytes)| json!([format!("mtp.{name}"), sha256_hex(&bytes)]))
-        .collect();
-    let rows = rank_rows
-        .get_mut(if canonical { 0 } else { owner })
-        .ok_or("PP state rows miss the head's record")?;
-    rows.extend(head_rows);
-    if canonical {
-        rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
-    }
+    merge_mtp_heads(
+        &mut rank_rows,
+        owner,
+        canonical,
+        bundle.lab_resident_head_items(gpu)?,
+    )?;
     Ok(rank_rows)
 }
 
