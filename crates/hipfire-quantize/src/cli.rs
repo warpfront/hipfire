@@ -166,6 +166,11 @@ pub(crate) struct QuantizeArgs {
     #[arg(long, default_value = "q8f16")]
     pub format: String,
 
+    /// `--format nemochonk` only: carrier for the dense trunk tensors.
+    #[arg(long, value_name = "TYPE", default_value = "q8f16",
+          value_parser = ["q8f16", "bf16"])]
+    pub trunk_quant: String,
+
     /// Rayon worker threads (defaults to 80% of available cores).
     #[arg(long, env = "HIPFIRE_QUANT_THREADS", value_name = "N")]
     pub threads: Option<usize>,
@@ -612,6 +617,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     #[cfg(feature = "qwen4-dev-profiles")]
     ("qwen4_dev_tiny", &[Qwen4DevTiny]),
     ("format", &[Inkling2Dspark, EarlySpecial, Raon, Main]),
+    ("trunk_quant", &[EarlySpecial]),
     ("head_quant", &[EarlySpecial]),
     ("head_only", &[EarlySpecial]),
     ("arch_id", &[ReapOverlay, Main]),
@@ -688,6 +694,28 @@ fn route_label(route: Route) -> &'static str {
 /// Err for the first flag given on the command line (clap defaults and
 /// environment values do not count) that `route` never reads.
 pub(crate) fn reject_unreachable(matches: &clap::ArgMatches, route: Route) -> Result<(), String> {
+    if route == EarlySpecial {
+        let format = matches
+            .get_one::<String>("format")
+            .map(String::as_str)
+            .unwrap_or("q8f16");
+        if format != "nemochonk"
+            && matches.value_source("trunk_quant") == Some(clap::parser::ValueSource::CommandLine)
+        {
+            return Err(format!(
+                "--trunk-quant has no effect with --format {format}; remove it"
+            ));
+        }
+        if format == "nemochonk" {
+            for (id, flag) in [("head_quant", "--head-quant"), ("head_only", "--head-only")] {
+                if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+                    return Err(format!(
+                        "{flag} has no effect with --format nemochonk; remove it"
+                    ));
+                }
+            }
+        }
+    }
     for (id, routes) in FLAG_ROUTES {
         if routes.contains(&route) {
             continue;
@@ -910,6 +938,56 @@ mod route_tests {
                 err.starts_with(&format!("{flag} has no effect")),
                 "{route:?}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn trunk_quant_format_guard() {
+        let base = ["--input", "i", "--output", "o"];
+        let mut valid = base.to_vec();
+        valid.extend(["--format", "nemochonk", "--trunk-quant", "bf16"]);
+        reject_unreachable(&matches(&valid), EarlySpecial).unwrap();
+
+        for format in ["q8", "maple"] {
+            let mut argv = base.to_vec();
+            argv.extend(["--format", format, "--trunk-quant", "q8f16"]);
+            let route = if format == "maple" {
+                EarlySpecial
+            } else {
+                Main
+            };
+            let err = reject_unreachable(&matches(&argv), route).unwrap_err();
+            assert!(err.starts_with("--trunk-quant has no effect"), "{err}");
+        }
+
+        assert!(QuantizeArgs::command()
+            .try_get_matches_from([
+                "hipfire-quantize",
+                "--input",
+                "i",
+                "--output",
+                "o",
+                "--format",
+                "nemochonk",
+                "--trunk-quant",
+                "q4",
+            ])
+            .is_err());
+
+        for flag in ["--head-quant", "--head-only"] {
+            let mut argv = base.to_vec();
+            argv.extend(["--format", "nemochonk", flag]);
+            if flag == "--head-quant" {
+                argv.push("q8");
+            }
+            let err = reject_unreachable(&matches(&argv), EarlySpecial).unwrap_err();
+            assert!(err.starts_with(&format!("{flag} has no effect")), "{err}");
+        }
+
+        for format in ["maple", "ds4-dense-e8soa-overlay"] {
+            let mut argv = base.to_vec();
+            argv.extend(["--format", format, "--head-quant", "q8", "--head-only"]);
+            reject_unreachable(&matches(&argv), EarlySpecial).unwrap();
         }
     }
 
