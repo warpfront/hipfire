@@ -157,6 +157,17 @@ fn validate_forward_shapes(cfg: &NemochonkConfig) -> Result<(), String> {
         ));
     }
     if cfg.n_dsa() > 0 {
+        let d = &cfg.dsa;
+        if d.n_heads != 4 {
+            return Err(refuse("dsa.n_heads", d.n_heads, "4"));
+        }
+        if d.head_dim == 0 || d.head_dim > 256 || !d.head_dim.is_multiple_of(4) {
+            return Err(refuse(
+                "dsa.head_dim",
+                d.head_dim,
+                "a nonzero multiple of 4 up to 256",
+            ));
+        }
         let width = cfg.n_heads.saturating_mul(cfg.head_dim);
         if cfg.head_dim == 0 || !width.is_multiple_of(32) {
             return Err(format!(
@@ -1439,6 +1450,14 @@ mod tests {
         let cfg = edited_nano(|v| v["gdp"]["conv_kernel_size"] = json!(3));
         let err = validate_forward_shapes(&cfg).expect_err("conv-3 refused");
         assert!(err.contains("gdp.conv_kernel_size"), "conv error: {err}");
+
+        let cfg = edited_nano(|v| v["dsa"]["n_heads"] = json!(3));
+        let err = validate_forward_shapes(&cfg).expect_err("index head count refused");
+        assert!(err.contains("dsa.n_heads"), "index head error: {err}");
+
+        let cfg = edited_nano(|v| v["dsa"]["head_dim"] = json!(10));
+        let err = validate_forward_shapes(&cfg).expect_err("index width refused");
+        assert!(err.contains("dsa.head_dim"), "index width error: {err}");
     }
 
     #[test]

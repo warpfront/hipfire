@@ -195,6 +195,79 @@ mod tests {
         assert!(error <= 1.0e-5, "index score relative error={error}");
     }
 
+    fn check_score_rows_bitwise_gpu(gpu: &mut Gpu, id: usize, seed: &mut u64) {
+        let n = 8;
+        let base = 5000;
+        let ih = 4;
+        let end = base + n;
+        let stride = end + 3;
+        let iw_scale = 0.75f32;
+        let sentinel = 123.0f32;
+        let iq = fill(n * ih * id, seed);
+        let iw = fill(n * ih, seed);
+        let keys = fill(end * id, seed);
+        let iq_gpu = gpu
+            .upload_f32(&iq, &[n, ih, id])
+            .expect("upload index queries");
+        let iw_gpu = gpu.upload_f32(&iw, &[n, ih]).expect("upload index weights");
+        let keys_gpu = gpu
+            .upload_f32(&keys, &[end, id])
+            .expect("upload index keys");
+        let score_gpu = gpu
+            .upload_f32(&vec![sentinel; n * stride], &[n, stride])
+            .expect("allocate index scores");
+        gpu.nemochonk_index_score(
+            &iq_gpu, &iw_gpu, &keys_gpu, &score_gpu, n, base, ih, id, iw_scale, stride,
+        )
+        .expect("index score launch");
+        let actual = gpu.download_f32(&score_gpu).expect("download index scores");
+        for t in 0..n {
+            for j in 0..stride {
+                let value = actual[t * stride + j];
+                if j >= end {
+                    assert_eq!(value.to_bits(), sentinel.to_bits(), "score tail changed");
+                } else if j > base + t {
+                    assert_eq!(value.to_bits(), f32::NEG_INFINITY.to_bits());
+                }
+            }
+        }
+        for t in 0..n {
+            let one_iq = gpu
+                .upload_f32(&iq[t * ih * id..(t + 1) * ih * id], &[1, ih, id])
+                .expect("upload one-row index queries");
+            let one_iw = gpu
+                .upload_f32(&iw[t * ih..(t + 1) * ih], &[1, ih])
+                .expect("upload one-row index weights");
+            let one_score = gpu
+                .upload_f32(&vec![sentinel; stride], &[1, stride])
+                .expect("allocate one-row index scores");
+            gpu.nemochonk_index_score(
+                &one_iq,
+                &one_iw,
+                &keys_gpu,
+                &one_score,
+                1,
+                base + t,
+                ih,
+                id,
+                iw_scale,
+                stride,
+            )
+            .expect("one-row index score launch");
+            let one = gpu
+                .download_f32(&one_score)
+                .expect("download one-row index scores");
+            // The one-row call ends at its own position; compare its written prefix.
+            for j in 0..=base + t {
+                assert_eq!(
+                    actual[t * stride + j].to_bits(),
+                    one[j].to_bits(),
+                    "row {t}, position {j} bits differ"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a gfx1151 GPU"]
     fn layer_norm_matches_plain_loop_gpu() {
@@ -213,12 +286,22 @@ mod tests {
         for (n, base, id) in [
             (1, 0, 128),
             (5, 9, 8),
+            (7, 1021, 128),
             (1, 700, 128),
             (1, 99_999, 128),
             (8, 99_999, 128),
+            (1, 0, 256),
         ] {
             check_score_gpu(&mut gpu, n, base, 4, id, &mut seed);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn index_score_rows_match_one_row_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open GPU 0");
+        let mut seed = 0x524f5753u64;
+        check_score_rows_bitwise_gpu(&mut gpu, 128, &mut seed);
     }
 
     #[derive(Clone, Copy)]

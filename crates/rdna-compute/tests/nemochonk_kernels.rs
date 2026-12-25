@@ -1119,32 +1119,21 @@ fn index_score_shape_checks() {
         0,
     )
     .is_err());
-    assert!(nemochonk_index_score_check(
-        &iq.tensor,
-        &iw.tensor,
-        &keys.tensor,
-        &score.tensor,
-        n,
-        base,
-        9,
-        id,
-        0.75,
-        stride,
-    )
-    .is_err());
-    assert!(nemochonk_index_score_check(
-        &iq.tensor,
-        &iw.tensor,
-        &keys.tensor,
-        &score.tensor,
-        n,
-        base,
-        ih,
-        257,
-        0.75,
-        stride,
-    )
-    .is_err());
+    for (bad_ih, bad_id) in [(8, id), (ih, 6), (ih, 260)] {
+        assert!(nemochonk_index_score_check(
+            &iq.tensor,
+            &iw.tensor,
+            &keys.tensor,
+            &score.tensor,
+            n,
+            base,
+            bad_ih,
+            bad_id,
+            0.75,
+            stride,
+        )
+        .is_err());
+    }
     assert!(nemochonk_index_score_check(
         &iq.tensor,
         &iw.tensor,

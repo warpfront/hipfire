@@ -331,6 +331,12 @@ impl Gpu {
     }
 }
 
+const NEMO_INDEX_SCORE_BLOCK_THREADS: usize = 256;
+// Must match the default #define NEMO_INDEX_SCORE_ROWS in the HIP source.
+const NEMO_INDEX_SCORE_ROWS_PER_TILE: usize = 4;
+// Eight waves x eight keys per block. Must match the #define in the HIP source.
+const NEMO_INDEX_SCORE_KEYS_PER_BLOCK: usize = 64;
+
 /// Pure host validation for [`Gpu::nemochonk_index_score`].
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_index_score_check(
@@ -349,8 +355,13 @@ pub fn nemochonk_index_score_check(
     if n == 0 || ih == 0 || id == 0 || stride == 0 {
         return Err(format!("{OP}: n, ih, id, and stride must be nonzero"));
     }
-    if ih > 8 || id > 256 {
-        return Err(format!("{OP}: ih must be <= 8 and id must be <= 256"));
+    if ih != 4 {
+        return Err(format!("{OP}: ih must be 4"));
+    }
+    if id > 256 || !id.is_multiple_of(4) {
+        return Err(format!(
+            "{OP}: id must be a nonzero multiple of 4 up to 256"
+        ));
     }
     if n > i32::MAX as usize
         || base > i32::MAX as usize
@@ -394,7 +405,9 @@ pub fn nemochonk_index_score_check(
     nemo_expect_f32(iw, iw_len, "iw")?;
     nemo_expect_f32(keys, keys_len, "keys")?;
     nemo_expect_f32(score, score_len, "score")?;
-    if end.div_ceil(256) > u32::MAX as usize {
+    if end.div_ceil(NEMO_INDEX_SCORE_KEYS_PER_BLOCK) > u32::MAX as usize
+        || n.div_ceil(NEMO_INDEX_SCORE_ROWS_PER_TILE) > u32::MAX as usize
+    {
         return Err(format!("{OP}: launch grid exceeds u32"));
     }
 
@@ -459,8 +472,12 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             OP,
-            [end.div_ceil(256) as u32, n as u32, 1],
-            [256, 1, 1],
+            [
+                end.div_ceil(NEMO_INDEX_SCORE_KEYS_PER_BLOCK) as u32,
+                n.div_ceil(NEMO_INDEX_SCORE_ROWS_PER_TILE) as u32,
+                1,
+            ],
+            [NEMO_INDEX_SCORE_BLOCK_THREADS as u32, 1, 1],
             0,
             &mut params,
             || {
@@ -478,5 +495,34 @@ impl Gpu {
                 blob
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod nemo_index_score_rows_tests {
+    use super::{NEMO_INDEX_SCORE_KEYS_PER_BLOCK, NEMO_INDEX_SCORE_ROWS_PER_TILE};
+    use crate::kernels;
+
+    fn kernel_define(name: &str) -> usize {
+        let prefix = format!("#define {name} ");
+        kernels::NEMOCHONK_INDEX_SCORE_SRC
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .expect("kernel define")
+            .trim()
+            .parse::<usize>()
+            .expect("kernel define is an integer")
+    }
+
+    #[test]
+    fn rows_match_kernel_default() {
+        assert_eq!(
+            kernel_define("NEMO_INDEX_SCORE_ROWS"),
+            NEMO_INDEX_SCORE_ROWS_PER_TILE
+        );
+        assert_eq!(
+            kernel_define("NEMO_INDEX_SCORE_KEYS_PER_BLOCK"),
+            NEMO_INDEX_SCORE_KEYS_PER_BLOCK
+        );
     }
 }
