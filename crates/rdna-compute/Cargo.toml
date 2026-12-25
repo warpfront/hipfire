@@ -1487,3 +1487,10 @@ required-features = ["lab"]
 [[example]]
 name = "bench_lane_slots_vs_arena"
 required-features = ["lab"]
+
+# HIPF-1708 RM2/BV6 chunked-admission probe for the gfx1151 prefill GEMM
+# (dispatch route vs direct RM2/BV6 vs chunked, FNV output hashes); run with
+# --features lab.
+[[example]]
+name = "muse_rm2_probe"
+required-features = ["lab"]
