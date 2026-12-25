@@ -26979,10 +26979,11 @@ impl Gpu {
     /// each output is bitwise the single-warp kernel's. The tile launches only M/64
     /// workgroups for each 64 rows, and the single-warp kernel reads the weights once for
     /// each 16 rows. At 1..16 rows the single-warp kernel is 2-4.7× faster at every M
-    /// (HIPF-1569). The tile is faster from 49 rows (4 single-warp row tiles) at
-    /// M 4096..8192 — at M = 16384 it already wins from 33..40 rows — and from 17 rows at
-    /// M >= 32768 (an lm_head). M in 1024..4096 (Qwen4-35B mixer out-projections, M = 2048)
-    /// takes the tile only at prefill widths.
+    /// (HIPF-1569). The HIPF-1569 crossover measurements chose the thresholds, which live
+    /// only in [`q8_0_wmma_4w_ok_for`]; this doc does not restate them, so it cannot go
+    /// stale against the predicate (HIPF-1748). Qualitatively the tile serves the prefill
+    /// projections — the Qwen4-35B mixer out-projections (M = 2048) only at prefill
+    /// widths — and an lm_head-wide M at far narrower widths.
     pub fn q8_0_wmma_4w_ok(&self, m: usize, n: usize) -> bool {
         q8_0_wmma_4w_ok_for(&self.arch_caps, m, n)
     }
@@ -27034,8 +27035,8 @@ impl Gpu {
             // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp. A ragged N
             // (a 1147-row prompt) keeps the tile: the last 64-row tile clamps its X loads.
             // The few-row rule (HIPF-1569) keeps the single-warp kernel below the chosen
-            // thresholds: under 49 rows at M 4096..32767, under 17 rows at M >= 32768, and
-            // under 256 rows at M 1024..4095 — the rule of q8_0_wmma_4w_ok_for.
+            // thresholds — the thresholds live in q8_0_wmma_4w_ok_for, not in this comment
+            // (HIPF-1748).
             if self.q8_0_wmma_4w_ok(m, n) {
                 return self.gemm_q8_0_wmma_4w(a_raw, x, y, m, k, n);
             }
