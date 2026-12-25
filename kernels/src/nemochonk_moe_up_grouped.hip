@@ -12,9 +12,20 @@
 #define NEMO_MOE_GROUP_SLOTS 8
 #endif
 
+#ifndef NEMO_MOE_GROUP_DECODE_ONCE
+#define NEMO_MOE_GROUP_DECODE_ONCE 1
+#endif
+
 #if (NEMO_MOE_GROUP_ROWS != 4 && NEMO_MOE_GROUP_ROWS != 8 && NEMO_MOE_GROUP_ROWS != 16) || \
     (NEMO_MOE_GROUP_SLOTS != 4 && NEMO_MOE_GROUP_SLOTS != 8 && NEMO_MOE_GROUP_SLOTS != 16)
 #error "NEMO_MOE_GROUP_ROWS and NEMO_MOE_GROUP_SLOTS must be 4, 8, or 16"
+#endif
+
+#if (NEMO_MOE_GROUP_ROWS * NEMO_MOE_GROUP_SLOTS <= 64)
+#define NEMO_MOE_GROUP_ACC(lane, r, s) acc[(r)][(s)]
+#else
+#define NEMO_MOE_GROUP_ACC(lane, r, s) \
+    acc[(lane)][(r)][(s)]
 #endif
 
 // UE8M0 exponent zero is the denormal 2^-127, not a zero float bit pattern.
@@ -80,7 +91,12 @@ extern "C" __global__ void nemochonk_moe_up_grouped(
 
     float row_scale[NEMO_MOE_GROUP_ROWS];
     bool valid_row[NEMO_MOE_GROUP_ROWS];
+    // Small tiles keep accumulators in registers instead of shared memory.
+    #if (NEMO_MOE_GROUP_ROWS * NEMO_MOE_GROUP_SLOTS <= 64)
+    float acc[NEMO_MOE_GROUP_ROWS][NEMO_MOE_GROUP_SLOTS];
+    #else
     __shared__ float acc[32][NEMO_MOE_GROUP_ROWS][NEMO_MOE_GROUP_SLOTS];
+    #endif
     #pragma unroll
     for (int r = 0; r < NEMO_MOE_GROUP_ROWS; ++r) {
         const int row = row0 + r;
@@ -90,7 +106,8 @@ extern "C" __global__ void nemochonk_moe_up_grouped(
                   _Float16, nemo_moe_up_grouped_load_u16(matrix + (long long)row * row_stride))
             : 0.0f;
         #pragma unroll
-        for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s) acc[lane][r][s] = 0.0f;
+        for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s)
+            NEMO_MOE_GROUP_ACC(lane, r, s) = 0.0f;
     }
 
     const int words = latent / 8;
@@ -113,6 +130,54 @@ extern "C" __global__ void nemochonk_moe_up_grouped(
             }
         }
 
+        #if NEMO_MOE_GROUP_DECODE_ONCE
+        // Decode each row word once and reuse it for every valid slot.
+        float xv[NEMO_MOE_GROUP_SLOTS][8];
+        #pragma unroll
+        for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s) {
+            if (!valid_slot[s]) continue;
+            const long long token = (long long)route[s] / 10LL;
+            const float* input = lat + token * (long long)latent;
+            const float4 x0 = *(const float4*)(input + (long long)w * 8);
+            const float4 x1 = *(const float4*)(input + (long long)w * 8 + 4);
+            xv[s][0] = x0.x;
+            xv[s][1] = x0.y;
+            xv[s][2] = x0.z;
+            xv[s][3] = x0.w;
+            xv[s][4] = x1.x;
+            xv[s][5] = x1.y;
+            xv[s][6] = x1.z;
+            xv[s][7] = x1.w;
+        }
+        #pragma unroll
+        for (int r = 0; r < NEMO_MOE_GROUP_ROWS; ++r) {
+            if (!valid_row[r]) continue;
+            float decoded[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned int t = (word[r] >> (4 * i)) & 0x000F000Fu;
+                const unsigned int h = ((t & 0x00070007u) << 9) | ((t & 0x00080008u) << 12);
+                decoded[i] = (float)__builtin_bit_cast(
+                    _Float16, (unsigned short)(h & 0xFFFFu));
+                decoded[i + 4] = (float)__builtin_bit_cast(
+                    _Float16, (unsigned short)(h >> 16));
+            }
+            #pragma unroll
+            for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s) {
+                if (!valid_slot[s]) continue;
+                float sum_lo = 0.0f;
+                float sum_hi = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum_lo = fmaf(decoded[i], xv[s][i], sum_lo);
+                    sum_hi = fmaf(decoded[i + 4], xv[s][i + 4], sum_hi);
+                }
+                const float sum = sum_lo + sum_hi;
+                NEMO_MOE_GROUP_ACC(lane, r, s) = fmaf(
+                    sum * 16384.0f, block_scale[r], NEMO_MOE_GROUP_ACC(lane, r, s));
+            }
+        }
+        #else
         #pragma unroll
         for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s) {
             if (!valid_slot[s]) continue;
@@ -138,20 +203,24 @@ extern "C" __global__ void nemochonk_moe_up_grouped(
                     sum_hi = fmaf(vhi, xv[i + 4], sum_hi);
                 }
                 const float sum = sum_lo + sum_hi;
-                acc[lane][r][s] = fmaf(
-                    sum * 16384.0f, block_scale[r], acc[lane][r][s]);
+                NEMO_MOE_GROUP_ACC(lane, r, s) = fmaf(
+                    sum * 16384.0f, block_scale[r], NEMO_MOE_GROUP_ACC(lane, r, s));
             }
         }
+        #endif
     }
 
     #pragma unroll
     for (int r = 0; r < NEMO_MOE_GROUP_ROWS; ++r) {
+        if (!valid_row[r]) continue;
         #pragma unroll
         for (int s = 0; s < NEMO_MOE_GROUP_SLOTS; ++s) {
-            float v = acc[lane][r][s];
+            // Validity is uniform across the wave, so empty pairs skip shuffles.
+            if (!valid_slot[s]) continue;
+            float v = NEMO_MOE_GROUP_ACC(lane, r, s);
             for (int offset = 16; offset > 0; offset >>= 1)
                 v += __shfl_down(v, offset);
-            if (lane == 0 && valid_row[r] && valid_slot[s]) {
+            if (lane == 0) {
                 const float sum = fmaxf(v, 0.0f);
                 const float y = clamp * tanhf(sum / clamp);
                 act[(long long)route[s] * rows + (row0 + r)] = y * y;
@@ -159,3 +228,4 @@ extern "C" __global__ void nemochonk_moe_up_grouped(
         }
     }
 }
+#undef NEMO_MOE_GROUP_ACC
