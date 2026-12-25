@@ -2657,8 +2657,8 @@ impl Batch for Ctx<'_> {
             let think_close = self.tokenizer.special_token_id("</think>");
             let plan = Plan::new(
                 drafter,
-                reused,
-                None,
+                self.state.spec_session_reuse(),
+                (reused, None),
                 &spec.config,
                 live.sampler.temperature,
                 self.gpus.devices.first(),
