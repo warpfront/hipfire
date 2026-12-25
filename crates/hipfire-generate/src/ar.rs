@@ -905,6 +905,7 @@ pub enum GenerationRoute {
     GlimmerAr,
     GlimmerSpec,
     InklingAr,
+    NemochonkAr,
     PipelineParallel,
     DotsOcr,
     Unknown,
@@ -939,6 +940,7 @@ impl GenerationRoute {
         Self::GlimmerAr,
         Self::GlimmerSpec,
         Self::InklingAr,
+        Self::NemochonkAr,
         Self::PipelineParallel,
         Self::DotsOcr,
         Self::Unknown,
@@ -1039,6 +1041,7 @@ impl GenerationRoute {
                 | Self::RaonAr
                 | Self::RaonSpec
                 | Self::LfmAr
+                | Self::NemochonkAr
         )
     }
 
@@ -1089,6 +1092,7 @@ impl GenerationRoute {
             Self::GlimmerAr => "glimmer_ar",
             Self::GlimmerSpec => "glimmer_spec",
             Self::InklingAr => "inkling_ar",
+            Self::NemochonkAr => "nemochonk_ar",
             Self::PipelineParallel => "pipeline_parallel",
             Self::DotsOcr => "dots_ocr",
             Self::Unknown => "unknown",
@@ -1507,6 +1511,7 @@ define_route_start!(llama_spec_route_start, 0);
 define_route_start!(glimmer_ar_route_start, 14);
 define_route_start!(glimmer_spec_route_start, 14);
 define_route_start!(inkling_ar_route_start, 24);
+define_route_start!(nemochonk_ar_route_start, 27);
 define_route_start!(pipeline_parallel_route_start, 5);
 define_route_start!(dots_ocr_route_start, 8);
 define_route_start!(unknown_route_start, 255);
@@ -1540,6 +1545,7 @@ define_route_terminal!(llama_spec_route_terminal, GenerationRoute::LlamaSpec);
 define_route_terminal!(glimmer_ar_route_terminal, GenerationRoute::GlimmerAr);
 define_route_terminal!(glimmer_spec_route_terminal, GenerationRoute::GlimmerSpec);
 define_route_terminal!(inkling_ar_route_terminal, GenerationRoute::InklingAr);
+define_route_terminal!(nemochonk_ar_route_terminal, GenerationRoute::NemochonkAr);
 define_route_terminal!(
     pipeline_parallel_route_terminal,
     GenerationRoute::PipelineParallel
@@ -1676,6 +1682,11 @@ pub fn generation_route_adapter(route: GenerationRoute) -> Option<GenerationRout
             route,
             start: inkling_ar_route_start,
             terminal: inkling_ar_route_terminal,
+        },
+        GenerationRoute::NemochonkAr => GenerationRouteAdapter {
+            route,
+            start: nemochonk_ar_route_start,
+            terminal: nemochonk_ar_route_terminal,
         },
         GenerationRoute::PipelineParallel => GenerationRouteAdapter {
             route,
@@ -2088,6 +2099,9 @@ pub fn select_generation_route(i: &GenerationRouteInputs) -> GenerationRoute {
         // drafter/MTP/n-gram, so a speculator must NOT change the route —
         // an arch-24 turn is always plain AR.
         24 => return GenerationRoute::InklingAr,
+        // NemoChonk (arch 27). One route: plain AR, no spec variant; a
+        // speculator never changes the route.
+        27 => return GenerationRoute::NemochonkAr,
         8 => return GenerationRoute::DotsOcr,
         _ => {}
     }
@@ -3392,6 +3406,46 @@ pub fn generate(
                 tools,
                 messages_history,
                 request_seed,
+            );
+            return;
+        }
+        GenerationRoute::NemochonkAr => {
+            let _ = (
+                budget_alert_at_tok,
+                budget_alert_text,
+                assistant_prefix,
+                think_mode,
+                cactus_delta,
+                logprobs_top_k,
+                min_tokens,
+                user_explicit_sampling,
+            );
+            let _ = crate::engine::nemochonk::try_run_nemochonk_engine(
+                m,
+                gpu,
+                stdout,
+                id,
+                prompt,
+                system_prompt,
+                tools,
+                messages_history,
+                max_think_tokens,
+                hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                request_seed,
+                stop,
+                reasoning_effort,
+                enable_thinking,
             );
             return;
         }
@@ -7073,6 +7127,7 @@ pub fn reset_core_arch_key(arch_id: u32) -> &'static str {
         13 => "gemma4",
         14 => "muse_glimmer",
         19 => "raon1_mini",
+        27 => "nemochonk",
         _ => "unknown",
     }
 }
@@ -7577,6 +7632,73 @@ mod route_scope_tests {
         clear_generation_route();
         clear_terminal_control();
         set_active_attempt_id(0);
+    }
+
+    #[test]
+    fn nemochonk_arch_27_selects_its_route_and_arm_returns() {
+        let _guard = route_lock();
+        assert_eq!(
+            GenerationRoute::ALL
+                .iter()
+                .filter(|&&r| r == GenerationRoute::NemochonkAr)
+                .count(),
+            1
+        );
+        let route = GenerationRoute::NemochonkAr;
+        assert_eq!(route.name(), "nemochonk_ar");
+        assert!(route.supports_stop());
+        assert!(route.supports_min_tokens());
+        assert!(!route.supports_tools());
+        assert_eq!(reset_core_arch_key(27), "nemochonk");
+        let adapter = generation_route_adapter(route).expect("nemochonk adapter");
+        assert_eq!(adapter.route, GenerationRoute::NemochonkAr);
+
+        let base = || GenerationRouteInputs {
+            arch_id: 27,
+            ep: false,
+            dense_tp: false,
+            pp: 1,
+            has_speculator: false,
+            speculator_is_mtp: false,
+            speculator_is_dflash2: false,
+            speculator_supports_penalties: false,
+            deepseek4_spec_requested: false,
+            ngram_can_sample: false,
+            temp: 0.0,
+            user_explicit_sampling: false,
+            min_p: None,
+            nonneutral_penalties: false,
+            force_ar_chat: false,
+            supports_temp_verify: false,
+            supports_chain_nucleus_verify: false,
+            kv_adaptive: false,
+        };
+        for has_speculator in [false, true] {
+            let mut i = base();
+            i.has_speculator = has_speculator;
+            assert_eq!(select_generation_route(&i), GenerationRoute::NemochonkAr);
+        }
+        // EP keeps neighbour semantics: EP precedes the arch short-circuit,
+        // and no EP producer serves arch 27, so an EP request stays unknown.
+        for has_speculator in [false, true] {
+            let mut i = base();
+            i.ep = true;
+            i.has_speculator = has_speculator;
+            assert_eq!(select_generation_route(&i), GenerationRoute::Unknown);
+        }
+
+        let src = include_str!("ar.rs");
+        let generate = &src[src.find("pub fn generate(").expect("generate")..];
+        let arm = generate
+            .find("GenerationRoute::NemochonkAr => {")
+            .expect("nemochonk generate arm");
+        let rest = &generate[arm..];
+        let end = rest[1..]
+            .find("\n        GenerationRoute::")
+            .map_or(rest.len(), |offset| offset + 1);
+        let body = &rest[..end];
+        assert!(body.contains("try_run_nemochonk_engine"));
+        assert!(body.contains("return;"));
     }
 }
 

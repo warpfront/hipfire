@@ -31,6 +31,7 @@ pub mod inkling;
 pub mod lfm2;
 pub mod maple;
 pub mod mesh;
+pub mod nemochonk;
 pub mod plain;
 pub mod run;
 pub mod sched;
@@ -88,6 +89,7 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Deepseek4Ar,
     crate::ar::GenerationRoute::GlimmerAr,
     crate::ar::GenerationRoute::GlimmerSpec,
+    crate::ar::GenerationRoute::NemochonkAr,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is

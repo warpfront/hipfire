@@ -41,6 +41,7 @@ use hipfire_arch_lfm3_omni as lfm3_omni;
 use hipfire_arch_lfm3_vl::lfm3_vl;
 use hipfire_arch_minimax as minimax;
 use hipfire_arch_muse_glimmer as glimmer;
+use hipfire_arch_nemochonk as nemochonk;
 use hipfire_arch_qwen35::qwen35::{self};
 use hipfire_arch_qwen35::speculative::DeltaNetSnapshot;
 use hipfire_arch_qwen35::Qwen35Bundle;
@@ -535,6 +536,7 @@ pub fn arch_label(arch_id: u32) -> &'static str {
         18 => "embedding_gemma2",
         19 => "raon1_mini",
         24 => "inkling2",
+        27 => "nemochonk",
         40 => "flux_mmdit",
         45 => "flux2_mmdit",
         _ => "qwen3",
@@ -740,6 +742,7 @@ const REGISTRY: &[&dyn Carrier] = &[
     &EmbeddingGemma2Carrier,
     &RaonCarrier,
     &Inkling2Carrier,
+    &NemochonkCarrier,
 ];
 
 // ─── Constants ────────────────────────────────────────────────────────
@@ -757,6 +760,9 @@ const LFM2_TEMPLATE: &str =
 
 /// Built-in Gemma 4 IT chat template (arch_id=13).
 const GEMMA4_TEMPLATE: &str = include_str!("../../hipfire-runtime/templates/gemma-4-it.jinja");
+
+/// Built-in NemoChonk chat template (arch_id=27).
+const NEMOCHONK_TEMPLATE: &str = include_str!("../../hipfire-runtime/templates/nemochonk.jinja");
 
 // `DflashState`, `load_dflash_state`, and the `DflashSpeculator`
 // impl now live in `hipfire_arch_qwen35::dflash_spec` — all qwen35 + runtime
@@ -966,6 +972,7 @@ pub struct Deepseek4HeterogeneousBundle {
 /// (orphan rule). Field-identical to the prior loader-local struct. `eos_tok` is
 /// resolved at load time and rides along so the generate path doesn't re-tokenize.
 pub use lfm2moe::Lfm2MoeBundle;
+pub use nemochonk::NemochonkBundle;
 pub use raon::RaonBundle;
 
 pub use inkling2::Inkling2Bundle;
@@ -1965,6 +1972,15 @@ fn resolve_chat_template(hfq: &HfqFile, model_path: &str) -> (Option<String>, Op
             return (
                 Some(LFM2_TEMPLATE.to_string()),
                 Some("built-in fallback: LFM2 liquidai template".to_string()),
+            );
+        }
+        27 => {
+            if let Some(t) = hfq.chat_template() {
+                return (Some(t), Some(SRC_EMBEDDED_HFQ.to_string()));
+            }
+            return (
+                Some(NEMOCHONK_TEMPLATE.to_string()),
+                Some("built-in fallback: NemoChonk template".to_string()),
             );
         }
         12 => {
@@ -7544,6 +7560,19 @@ mod registry_tests {
     }
 
     #[test]
+    fn arch_27_claims_only_hfq() {
+        use super::{arch_label, carrier_for};
+        assert_eq!(arch_label(27), "nemochonk");
+        let carrier = carrier_for(27).expect("nemochonk carrier missing");
+        assert_eq!(carrier.name(), "nemochonk");
+        assert!(carrier.claims_arch_id(27, false));
+        assert!(!carrier.claims_arch_id(27, true));
+        assert!(REGISTRY
+            .iter()
+            .all(|candidate| !candidate.claims_arch_id(27, true)));
+    }
+
+    #[test]
     fn deepseek4_kv_mode_is_truthful_and_fail_closed() {
         use hipfire_config::Deepseek4CompressorCache::{F16, F32};
 
@@ -7631,6 +7660,7 @@ mod registry_tests {
             (11, false, "lfm2moe"),
             (12, false, "cohere2moe"),
             (19, false, "raon1_mini"),
+            (27, false, "nemochonk"),
             (40, false, "flux"),
             (40, true, "flux"),
             (45, false, "flux"),
@@ -8104,11 +8134,18 @@ mod registry_tests {
                 ..text_only
             }
         );
+        assert_eq!(
+            caps_of("nemochonk"),
+            ArchCaps {
+                reasoning_contract: ReasoningContract::MessageFrames,
+                ..text_only
+            }
+        );
 
         // ── continuous_batch_route: 5|6 -> Qwen35, 14 -> MuseGlimmer, 16 -> Qwen4 (11/LFM2 refuses) ──
         // The Some/None half duplicates caps().supports_continuous_batch; the
         // variant picks between distinct staging bodies in batch_staging.
-        for id in 0u32..=22 {
+        for id in (0u32..=22).chain([27]) {
             let want = match id {
                 5 | 6 => Some(ContinuousBatchRoute::Qwen35),
                 14 => Some(ContinuousBatchRoute::MuseGlimmer),
@@ -8132,7 +8169,7 @@ mod registry_tests {
         }
 
         // ── bench_decode_route: 9, 11, 5|6, 13, 14, 16, 19; everything else Unsupported ──
-        for id in 0u32..=22 {
+        for id in (0u32..=22).chain([27]) {
             let want = match id {
                 9 => BenchDecodeRoute::Deepseek4,
                 11 => BenchDecodeRoute::Lfm2Moe,
@@ -8147,7 +8184,7 @@ mod registry_tests {
         }
 
         // ── vision_route: 8 -> DotsOcr, 5|6 -> QwenVl, 11 -> Lfm2Vl; gated by supports_images ──
-        for id in 0u32..=14 {
+        for id in (0u32..=14).chain([27]) {
             let want = match id {
                 8 => VisionRoute::DotsOcr,
                 5 | 6 => VisionRoute::QwenVl,
@@ -8162,7 +8199,7 @@ mod registry_tests {
         // arch (and the toy sentinel) stays None, pinning the fail-closed
         // gate in both directions (text generate refuses 40/45,
         // img_generate refuses everything else). ──
-        for id in (0u32..=14).chain([20, 40, 45, 22, 0xFF]) {
+        for id in (0u32..=14).chain([20, 40, 45, 22, 27, 0xFF]) {
             let want = match id {
                 40 => ImgRoute::Flux,
                 45 => ImgRoute::Flux2,
@@ -8198,7 +8235,7 @@ mod registry_tests {
         // ── generation_early_route: 13 -> Gemma4, 14 -> MuseGlimmer; arch 22
         // (Gemma4 EAGLE drafter sidecar) must stay None — it is never a
         // primary generate target.
-        for id in (0u32..=14).chain([22]) {
+        for id in (0u32..=14).chain([22, 27]) {
             let want = match id {
                 13 => Some(GenerationEarlyRoute::Gemma4),
                 14 => Some(GenerationEarlyRoute::MuseGlimmer),

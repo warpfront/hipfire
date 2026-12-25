@@ -1,11 +1,11 @@
 # hipfire-arch-nemochonk — map
 
-> **Status:** `research` (vocabulary owned by [`docs/GLOSSARY.md`](../../docs/GLOSSARY.md)).
-> **Layer:** Arch forward — new arch crate for NemoChonk Nano; typed config, CPU oracle, GPU forward chain (one token at a time), and HFQ weights/state loader with `Architecture` bring-up, not yet wired into loader/daemon.
+> **Status:** `research` — HFQ load + single-device engine AR up to 2,048 positions; not product-admitted.
+> **Layer:** Arch forward — new arch crate for NemoChonk Nano; typed config, CPU oracle, GPU forward chain, HFQ weights/state loader with `Architecture` bring-up, and the one-owner engine-loop/`ArchModel` traits.
 
 ## Purpose
 
-Typed `params.json` config, CPU reference forward, the GPU forward chain (one token at a time), and HFQ weights/state loader with `Architecture` bring-up for NemoChonk Nano (72 sublayers, three residual streams, 512 experts top-10). Config validation mirrors Radiance `mistrallarge5.cpp` (commit 127f1647) and Crucible v0.50.0 `NEMOCHONK_DESIGN.md`; the oracle mirrors our own NemoChonk reference forward. No carrier yet, and nothing is wired into the loader or daemon.
+Typed `params.json` config, CPU reference forward, the GPU forward chain, and HFQ weights/state loader with `Architecture` bring-up for NemoChonk Nano (72 sublayers, three residual streams, 512 experts top-10). The bundle also supplies the one-owner engine-loop family and `ArchModel` adapter. The loader's `NemochonkCarrier` loads HFQ bundles and reports the state's actual capacity, 2,048 positions for Nano; no session cache, speculator, or vision is attached. Config validation mirrors Radiance `mistrallarge5.cpp` (commit 127f1647) and Crucible v0.50.0 `NEMOCHONK_DESIGN.md`; the oracle mirrors our own NemoChonk reference forward.
 
 ## Gotchas
 

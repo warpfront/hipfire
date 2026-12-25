@@ -9,8 +9,9 @@ description = "NemoChonk Nano architecture: typed config, CPU oracle and HFQ wei
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 hipfire-runtime = { path = "../hipfire-runtime" }
+hipfire-dispatch = { path = "../hipfire-dispatch", features = ["deltanet"] }
 rdna-compute = { path = "../rdna-compute" }
 
 [features]
 default = ["deltanet"]
-deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet"]
+deltanet = ["rdna-compute/deltanet", "hipfire-runtime/deltanet", "hipfire-dispatch/deltanet"]

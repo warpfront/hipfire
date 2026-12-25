@@ -12179,6 +12179,7 @@ fn arch_default_template(arch_id: u32) -> Option<String> {
         5 | 6 => Some(super::FROGGERIC_QWEN35_TEMPLATE.to_string()),
         11 => Some(super::LFM2_TEMPLATE.to_string()),
         13 => Some(super::GEMMA4_TEMPLATE.to_string()),
+        27 => Some(super::NEMOCHONK_TEMPLATE.to_string()),
         _ => None,
     }
 }
@@ -14724,6 +14725,327 @@ impl Carrier for Inkling2Carrier {
             }
         }
         Some(true)
+    }
+}
+
+// ─── NemochonkCarrier ────────────────────────────────────────────────
+
+fn nemochonk_eos_id(tokenizer: &hipfire_runtime::tokenizer::Tokenizer) -> u32 {
+    tokenizer.eos_id
+}
+
+pub struct NemochonkCarrier;
+impl Carrier for NemochonkCarrier {
+    fn name(&self) -> &'static str {
+        "nemochonk"
+    }
+    fn claims_arch_id(&self, arch_id: u32, is_dir: bool) -> bool {
+        arch_id == hipfire_arch_nemochonk::ARCH_ID && !is_dir
+    }
+    fn caps(&self) -> saddle_core::caps::ArchCaps {
+        // The chat template owns the effort ladder (low, high, max) and is the
+        // only control: the daemon probes it at load and serve forwards only
+        // those rungs.
+        saddle_core::caps::ArchCaps {
+            reasoning_contract: saddle_core::caps::ReasoningContract::MessageFrames,
+            ..Default::default()
+        }
+    }
+    fn sampling_defaults(&self) -> saddle_core::sampling::SamplingDefaults {
+        saddle_core::sampling::SamplingDefaults::new(1.0, 1.0, 1.0)
+    }
+    // Refuse an option request at admission, before a resident model is torn down.
+    fn admit_source(
+        &self,
+        _source: &ModelSource,
+        _path: &str,
+        draft_path: Option<&str>,
+        options: crate::admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        self.admit_options(draft_path, options)
+    }
+    fn admit_options(
+        &self,
+        draft_path: Option<&str>,
+        options: crate::admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        let spec = options.spec;
+        let unsupported = [
+            (draft_path.is_some(), "draft model (draft_path)"),
+            (spec.mtp == Some(true), "MTP (speculation.mtp = on)"),
+            (
+                spec.dflash == Some(true),
+                "DFlash (speculation.dflash = on)",
+            ),
+            (
+                spec.dspark == Some(true),
+                "DSpark (speculation.dspark = on)",
+            ),
+            (
+                spec.ngram_draft == Some(true),
+                "n-gram draft (speculation.ngram_draft)",
+            ),
+            (options.kv_adaptive, "adaptive KV"),
+            (options.eagle_drafter, "EAGLE drafter"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "nemochonk: unsupported option(s): {}; turn them off to load NemoChonk Nano",
+                unsupported.join(", ")
+            ));
+        }
+        Ok(())
+    }
+    fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
+        if ctx.pp > 1 {
+            return Err(crate::pp_unsupported_message(
+                "nemochonk",
+                matches!(src, ModelSource::Dir(_)),
+                ctx.pp,
+            ));
+        }
+        let meta = resolve_source_meta(&src, ctx.path)?;
+        let options = crate::admission::SourceAdmissionOptions {
+            spec: ctx.spec,
+            kv_adaptive: crate::admission::qwen4_kv_adaptive_requested(ctx.kv_adaptive_override),
+            eagle_drafter: ctx.gemma4_drafter_path.is_some(),
+            ..Default::default()
+        };
+        self.admit_options(ctx.draft_path, options)?;
+        let mut bundle = hipfire_arch_nemochonk::load_nemochonk_bundle(src, ctx)?;
+        let eos_id = nemochonk_eos_id(&meta.tokenizer);
+        bundle.eos_tok = eos_id;
+        bundle.stop_tokens = vec![eos_id];
+        let max_ctx = bundle.state.max_ctx;
+        Ok(LoadedModel {
+            state: Some(Box::new(bundle)),
+            ..LoadedModel::skeleton(
+                meta.arch_id,
+                meta.tokenizer,
+                max_ctx,
+                max_ctx,
+                ctx.path.to_string(),
+                meta.chat_template,
+                meta.chat_template_source,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod nemochonk_carrier_tests {
+    use super::NemochonkCarrier;
+    use crate::admission::SourceAdmissionOptions;
+    use crate::Carrier;
+
+    fn options(f: impl FnOnce(&mut SourceAdmissionOptions)) -> SourceAdmissionOptions {
+        let mut options = SourceAdmissionOptions::default();
+        f(&mut options);
+        options
+    }
+
+    #[test]
+    fn admit_options_refuses_every_unsupported_request() {
+        let carrier = NemochonkCarrier;
+        let plain = SourceAdmissionOptions::default();
+        assert!(carrier.admit_options(None, plain).is_ok());
+        let cases: Vec<(&str, Option<&str>, SourceAdmissionOptions)> = vec![
+            ("draft model", Some("draft.hfq"), plain),
+            ("MTP", None, options(|o| o.spec.mtp = Some(true))),
+            ("DFlash", None, options(|o| o.spec.dflash = Some(true))),
+            ("DSpark", None, options(|o| o.spec.dspark = Some(true))),
+            ("n-gram", None, options(|o| o.spec.ngram_draft = Some(true))),
+            ("adaptive KV", None, options(|o| o.kv_adaptive = true)),
+            ("EAGLE", None, options(|o| o.eagle_drafter = true)),
+        ];
+        for (name, draft, options) in cases {
+            let error = carrier.admit_options(draft, options).expect_err(name);
+            assert!(error.contains(name), "{name}: {error}");
+        }
+    }
+
+    // The same refusals come at admission, before a resident model goes.
+    #[test]
+    fn admit_source_refuses_like_admit_options() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+        let dir = std::env::temp_dir().join(format!("hipfire-nemochonk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("admit.hfq");
+        let tensors = [HfqMemTensor {
+            name: "model.embed_tokens.weight".into(),
+            quant_type: 1,
+            shape: vec![4, 4],
+            group_size: 0,
+            data: vec![0u8; 32],
+        }];
+        write_hfqm_package_mem(&path, 27, "{}", &tensors).unwrap();
+        let path = path.to_str().unwrap();
+        let source = hipfire_runtime::loader_api::ModelSource::from_path(path).unwrap();
+        let plain = SourceAdmissionOptions::default();
+        let carrier = NemochonkCarrier;
+        assert!(carrier.admit_source(&source, path, None, plain).is_ok());
+        assert!(carrier
+            .admit_source(&source, path, Some("draft.hfq"), plain)
+            .is_err());
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn admit_options_accepts_plain_auto_and_off_settings() {
+        let carrier = NemochonkCarrier;
+        assert!(carrier
+            .admit_options(None, SourceAdmissionOptions::default())
+            .is_ok());
+        let automatic = options(|o| {
+            o.spec.mtp = None;
+            o.spec.dflash = None;
+            o.spec.dspark = None;
+            o.spec.ngram_draft = None;
+        });
+        assert!(carrier.admit_options(None, automatic).is_ok());
+        let off = options(|o| {
+            o.spec.mtp = Some(false);
+            o.spec.dflash = Some(false);
+            o.spec.dspark = Some(false);
+            o.spec.ngram_draft = Some(false);
+        });
+        assert!(carrier.admit_options(None, off).is_ok());
+    }
+
+    #[test]
+    fn eos_id_comes_from_the_tokenizer() {
+        let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"a":0,"</s>":7},"merges":[]},"added_tokens":[{"id":7,"content":"</s>","special":true}]}"#,
+        )
+        .expect("test tokenizer");
+        assert_eq!(tokenizer.eos_id, 7);
+        assert_eq!(super::nemochonk_eos_id(&tokenizer), 7);
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU and the Nano HFQ"]
+    fn nemochonk_carrier_load_gpu() {
+        use hipfire_runtime::kv_backend::KvBackend;
+        use hipfire_runtime::loader_api::{LoadCtx, ModelSource, SpecLoadCfg};
+        use rdna_compute::Gpu;
+
+        let path = std::env::var("HIPFIRE_NEMOCHONK_HFQ")
+            .expect("set HIPFIRE_NEMOCHONK_HFQ to the Nano HFQ path");
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        let mut ctx = LoadCtx {
+            path: &path,
+            max_seq: 4096,
+            sequence: None,
+            deepseek4_compute_placement: Default::default(),
+            deepseek4_experts_per_token: None,
+            draft_path: None,
+            kv_mode_override: None,
+            kv_k_override: None,
+            kv_v_override: None,
+            kv_backend: KvBackend::Legacy,
+            kv_adaptive_override: None,
+            state_quant_override: None,
+            qwen_default_q8: false,
+            vision_path: None,
+            mtp_path: None,
+            vision_mode: "auto".to_string(),
+            pp: 1,
+            pp_layer_counts: None,
+            admitted_mesh: None,
+            band_placement: None,
+            spec: SpecLoadCfg::default(),
+            gpu: &mut gpu,
+            gemma4_drafter_path: None,
+            gemma4_draft_len: 3,
+            xdna: None,
+            batch_request: Default::default(),
+            ep_ar_wire: Default::default(),
+        };
+        let src = ModelSource::from_path(&path).expect("open Nano HFQ");
+        let model = NemochonkCarrier
+            .load(src, &mut ctx)
+            .expect("load Nano through the carrier");
+        {
+            let tokenizer = model.tokenizer.as_ref().expect("loaded tokenizer");
+            // `encode` puts <s> in front of a text that does not begin with it.
+            assert_eq!(
+                tokenizer.encode("</s>"),
+                [tokenizer.bos_id, tokenizer.eos_id],
+                "</s> must be one tokenizer token"
+            );
+            let state = model.state.as_ref().expect("loaded NemoChonk state");
+            assert_eq!(model.arch_id, 27);
+            assert_eq!(state.arch_key(), "nemochonk");
+            assert_eq!(state.dim(), 3072);
+            assert_eq!(state.n_layers(), 72);
+            assert_eq!(state.vocab_size(), 262_144);
+            assert_eq!(model.max_seq, 2048);
+            assert_eq!(model.physical_cap, 2048);
+            assert_eq!(state.eos_ids(), [tokenizer.eos_id]);
+            assert!(model.speculator.is_none());
+        }
+        crate::unload_model(model, &mut gpu).expect("free Nano model");
+    }
+
+    // The HFQ path: the file's own template wins, else the built-in one.
+    #[test]
+    fn hfq_source_gets_a_chat_template_and_the_tekken_tokenizer() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+        use hipfire_runtime::loader_api::ModelSource;
+
+        let tekken =
+            include_str!("../../hipfire-runtime/tests/fixtures/tekken_tokenizer/tekken.json");
+        let dir = std::env::temp_dir().join(format!("hipfire-nemochonk-ct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tensors = [HfqMemTensor {
+            name: "model.embed_tokens.weight".into(),
+            quant_type: 1,
+            shape: vec![4, 4],
+            group_size: 0,
+            data: vec![0u8; 32],
+        }];
+        let meta_of = |file: &str, metadata: serde_json::Value| {
+            let path = dir.join(file);
+            write_hfqm_package_mem(&path, 27, &metadata.to_string(), &tensors).unwrap();
+            let path = path.to_str().unwrap();
+            let source = ModelSource::from_path(path).unwrap();
+            let meta = super::resolve_source_meta(&source, path).expect("source meta");
+            let _ = std::fs::remove_file(path);
+            meta
+        };
+
+        // What the converter writes: a tokenizer and no template.
+        let meta = meta_of("plain.hfq", serde_json::json!({ "tekken": tekken }));
+        assert_eq!(
+            meta.chat_template.as_deref(),
+            Some(crate::NEMOCHONK_TEMPLATE)
+        );
+        assert!(meta.chat_template_source.unwrap().contains("built-in"));
+        // What the daemon publishes and serve accepts as `reasoning_effort`.
+        let effort = hipfire_runtime::prompt_frame::probe_effort_capability(
+            &meta.tokenizer,
+            crate::NEMOCHONK_TEMPLATE,
+        );
+        assert!(effort.native);
+        assert_eq!(effort.supported, ["low", "high", "max"]);
+        assert_eq!(
+            meta.tokenizer.encode("</s>"),
+            [meta.tokenizer.bos_id, meta.tokenizer.eos_id]
+        );
+
+        let meta = meta_of(
+            "embedded.hfq",
+            serde_json::json!({
+                "tekken": tekken,
+                "tokenizer_config": { "chat_template": "own" },
+            }),
+        );
+        assert_eq!(meta.chat_template.as_deref(), Some("own"));
+        let _ = std::fs::remove_dir(&dir);
     }
 }
 

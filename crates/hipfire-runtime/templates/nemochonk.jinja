@@ -1,0 +1,74 @@
+{#- enable_thinking has no counterpart in this format and is ignored. -#}
+{%- macro render_content(content) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- elif content is sequence and content is not string -%}
+{%- for part in content -%}
+{%- if part is mapping and part['type'] == 'text' -%}
+{{- part['text'] | default('') -}}
+{%- else -%}
+{{- raise_exception('Unsupported content part in message') -}}
+{%- endif -%}
+{%- endfor -%}
+{%- elif content is none or content is undefined -%}
+{%- else -%}
+{{- raise_exception('Invalid message content') -}}
+{%- endif -%}
+{%- endmacro -%}
+{%- set effort = reasoning_effort | default('high') -%}
+{%- if effort not in ('low', 'high', 'max') -%}
+{{- raise_exception('Unsupported reasoning_effort: ' ~ effort) -}}
+{%- endif -%}
+{{- bos_token -}}
+{#- System messages come first, one block each. -#}
+{%- for message in messages -%}
+{%- if message['role'] == 'system' -%}
+{{- '[SYSTEM_PROMPT]' -}}
+{{- render_content(message['content']) -}}
+{{- '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- endfor -%}
+{#- Tools and model settings stand before the first user message. -#}
+{%- set ns = namespace(settings=false) -%}
+{%- for message in messages -%}
+{%- if message['role'] == 'user' -%}
+{%- if not ns.settings -%}
+{%- set ns.settings = true -%}
+{%- if tools -%}
+{{- '[AVAILABLE_TOOLS]' -}}
+{{- tools | tojson -}}
+{{- '[/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' -}}
+{{- effort -}}
+{{- '"}[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{{- '[INST]' -}}
+{{- render_content(message['content']) -}}
+{{- '[/INST]' -}}
+{%- elif message['role'] == 'assistant' -%}
+{%- if message['reasoning_content'] -%}
+{{- '[THINK]' -}}
+{{- message['reasoning_content'] -}}
+{{- '[/THINK]' -}}
+{%- endif -%}
+{{- render_content(message['content']).rstrip(' ') -}}
+{%- if message['tool_calls'] -%}
+{%- for tool_call in message['tool_calls'] -%}
+{{- '[TOOL_CALLS]' -}}
+{{- tool_call['name'] -}}
+{{- '[ARGS]' -}}
+{%- if tool_call['arguments'] is string -%}
+{{- tool_call['arguments'] -}}
+{%- else -%}
+{{- tool_call['arguments'] | tojson -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{{- '</s>' -}}
+{%- elif message['role'] == 'tool' -%}
+{{- '[TOOL_RESULTS]' -}}
+{{- render_content(message['content']) -}}
+{{- '[/TOOL_RESULTS]' -}}
+{%- endif -%}
+{%- endfor -%}

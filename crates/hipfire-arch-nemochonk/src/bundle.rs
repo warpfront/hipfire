@@ -5,9 +5,11 @@
 //! NemoChonk bundle load through the arch-agnostic loader contract.
 
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource};
+use hipfire_runtime::weight_manifest::StateEntry;
 
 use crate::arch::config_from_hfq;
 use crate::config::NemochonkConfig;
+use crate::engine::nemochonk_state_manifest;
 use crate::state::NemochonkState;
 use crate::weights::NemochonkWeights;
 
@@ -20,6 +22,8 @@ pub struct NemochonkBundle {
     pub eos_tok: u32,
     /// Set from the tokenizer's special tokens; empty until a carrier sets it.
     pub stop_tokens: Vec<u32>,
+    /// Persistent state placements used by the one-owner engine mesh.
+    pub(crate) mesh_state: Vec<StateEntry>,
 }
 
 /// Load an HFQ model into a GPU-resident bundle.
@@ -51,12 +55,14 @@ pub fn load_nemochonk_bundle(
             return Err(err);
         }
     };
+    let mesh_state = nemochonk_state_manifest(&config);
     Ok(NemochonkBundle {
         config,
         weights,
         state,
         eos_tok: 0,
         stop_tokens: Vec::new(),
+        mesh_state,
     })
 }
 
