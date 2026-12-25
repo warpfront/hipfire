@@ -1621,6 +1621,11 @@ impl Qwen4Manifest {
         if self.expert_keep.is_some() {
             return Err(WeightError::EpPlacement("qwen4.expert_keep artifacts do not support ExpertSharded/EP placement; use one device".into()));
         }
+        if matches!(self.identity.recipe, Qwen4TierRecipe::FlashNextSlab { .. }) {
+            return Err(WeightError::EpPlacement(
+                "Flash-Next expert slabs do not support EP; use packed trunk experts".into(),
+            ));
+        }
         if self.identity.recipe.is_stock_fp8() {
             return Err(WeightError::EpPlacement(format!(
                 "the stock-FP8 recipe loads every routed expert fully resident on one device \
@@ -7937,6 +7942,12 @@ mod tests {
             assert_eq!(mtp_bands, 1);
             assert_eq!(arenas_seen.len(), 48);
         }
+
+        // The packed MTP head alone cannot supply the trunk's EP groups.
+        assert!(matches!(
+            base.with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks: 2 }),
+            Err(WeightError::EpPlacement(_))
+        ));
     }
 
     #[test]
