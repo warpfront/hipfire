@@ -313,6 +313,44 @@ pub fn prefill_embed_step(
         .map_err(|e| format!("lfm2moe: download logits (embed prefill): {e:?}"))
 }
 
+/// Prefill one position from row `row` of the device `[n, hidden]` F32
+/// `embeds` (the engine vision seam's projected visual rows), the device-side
+/// form of [`prefill_embed_step`]. The head runs only when `run_head`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_device_row(
+    cfg: &Lfm2MoeConfig,
+    weights: &Lfm2MoeWeights,
+    state: &mut Lfm2MoeState,
+    gpu: &mut Gpu,
+    embeds: &GpuTensor,
+    row: usize,
+    position: u32,
+    run_head: bool,
+) -> Result<(), String> {
+    if state.retained_state_poisoned {
+        return Err("lfm2moe: retained state poisoned until reset".to_string());
+    }
+    if (position as usize) >= state.max_seq {
+        return Err(format!(
+            "lfm2moe: position {} >= max_seq {}",
+            position, state.max_seq
+        ));
+    }
+    let row_bytes = cfg.hidden_size * std::mem::size_of::<f32>();
+    if (row + 1) * row_bytes > embeds.buf.size() {
+        return Err(format!(
+            "lfm2moe: visual row {row} outside a {}-byte embedding buffer",
+            embeds.buf.size()
+        ));
+    }
+    gpu.hip
+        .memcpy_htod(&state.pos_buf, &(position as i32).to_ne_bytes())
+        .map_err(|e| format!("lfm2moe: htod pos: {e:?}"))?;
+    gpu.memcpy_dtod_at_auto(&state.h.buf, 0, &embeds.buf, row * row_bytes, row_bytes)
+        .map_err(|e| format!("lfm2moe: copy visual row: {e:?}"))?;
+    decode_step_layers_and_head_opt(cfg, weights, state, gpu, position, None, run_head)
+}
+
 #[doc(hidden)]
 pub fn run_retained_decode_body(
     cfg: &Lfm2MoeConfig,

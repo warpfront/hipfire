@@ -256,15 +256,27 @@ fn reject_if_too_large(ow: u32, oh: u32) -> Result<(), String> {
     }
 }
 
-fn preprocess(img: image::DynamicImage, cfg: &VisionConfig) -> Result<Prepared, String> {
-    let (orig_w, orig_h) = (img.width() as usize, img.height() as usize);
+/// The sub-image layout HF's processor picks for an `orig_w`×`orig_h` image:
+/// a `grid_cols`×`grid_rows` grid of `tile_size` tiles (row-major) plus an
+/// optional thumbnail when `split`, else one image resized to
+/// `new_h`×`new_w`. Shared by [`preprocess`] and [`probe_geometry`] so the
+/// header probe and the pixel path cannot disagree on token counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TilePlan {
+    pub split: bool,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub thumbnail: bool,
+    pub new_h: usize,
+    pub new_w: usize,
+}
+
+pub fn plan_tiles(orig_h: usize, orig_w: usize, cfg: &VisionConfig) -> Result<TilePlan, String> {
     if orig_w.checked_mul(orig_h).unwrap_or(usize::MAX) > MAX_DIMENSION_PIXELS {
         return Err(format!(
             "image dimensions ({orig_w}x{orig_h}) exceed maximum ({MAX_DIMENSION_PIXELS} pixels)"
         ));
     }
-
-    let filter = resize_filter(cfg.resample)?;
     let total_factor = cfg.patch_size * cfg.downsample_factor;
     let (new_h, new_w) = smart_resize(
         orig_h,
@@ -275,11 +287,7 @@ fn preprocess(img: image::DynamicImage, cfg: &VisionConfig) -> Result<Prepared, 
         cfg.patch_size,
         cfg.downsample_factor,
     );
-
     let do_split = cfg.do_image_splitting && !(cfg.min_tiles == 1 && cfg.max_tiles == 1);
-    let mut sub_images: Vec<SubImage> = Vec::new();
-    let (grid_cols, grid_rows);
-
     if is_too_large(orig_h, orig_w, cfg) && do_split {
         let ar = orig_w as f64 / orig_h as f64;
         let (gc, gr) = find_closest_aspect_ratio(
@@ -289,6 +297,86 @@ fn preprocess(img: image::DynamicImage, cfg: &VisionConfig) -> Result<Prepared, 
             orig_h,
             cfg.tile_size,
         );
+        return Ok(TilePlan {
+            split: true,
+            grid_cols: gc,
+            grid_rows: gr,
+            thumbnail: cfg.use_thumbnail && !(gc == 1 && gr == 1),
+            new_h,
+            new_w,
+        });
+    }
+    Ok(TilePlan {
+        split: false,
+        grid_cols: 1,
+        grid_rows: 1,
+        thumbnail: false,
+        new_h,
+        new_w,
+    })
+}
+
+/// Visual token geometry of an `orig_w`×`orig_h` image from its header
+/// dimensions alone (no pixel decode), in the order [`preprocess`] emits
+/// sub-images. `tiles` is set only for a multi-tile grid.
+pub fn probe_geometry(
+    orig_h: usize,
+    orig_w: usize,
+    cfg: &VisionConfig,
+) -> Result<hipfire_runtime::vision::VisionGeometry, String> {
+    let plan = plan_tiles(orig_h, orig_w, cfg)?;
+    let ps = cfg.patch_size;
+    let resized = cfg.tokens_for_grid(plan.new_h / ps, plan.new_w / ps);
+    let n_tiles = plan.grid_cols * plan.grid_rows;
+    let (n_visual_tokens, grid, tiles) = if plan.split && n_tiles > 1 {
+        let per_tile = cfg.tokens_per_tile();
+        let thumbnail_tokens = if plan.thumbnail { resized } else { 0 };
+        (
+            per_tile * n_tiles + thumbnail_tokens,
+            (plan.new_h / ps, plan.new_w / ps),
+            Some(hipfire_runtime::vision::TiledGeometry {
+                tile_rows: plan.grid_rows,
+                tile_cols: plan.grid_cols,
+                tokens_per_tile: per_tile,
+                thumbnail_tokens,
+            }),
+        )
+    } else if plan.split {
+        let side = cfg.tile_size / ps;
+        (cfg.tokens_per_tile(), (side, side), None)
+    } else {
+        (resized, (plan.new_h / ps, plan.new_w / ps), None)
+    };
+    Ok(hipfire_runtime::vision::VisionGeometry {
+        n_visual_tokens,
+        grid_h: grid.0,
+        grid_w: grid.1,
+        tiles,
+    })
+}
+
+/// The HF processor's image markers in `tokenizer`: `<|image_start|>`, the
+/// `<image>` placeholder, `<|image_end|>` and the optional
+/// `<|img_thumbnail|>`. `None` when a required marker is missing (not a VL
+/// tokenizer). Tile markers resolve per request at expansion.
+pub fn placeholder_spec(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+) -> Option<hipfire_runtime::vision::VisionPlaceholderSpec> {
+    Some(hipfire_runtime::vision::VisionPlaceholderSpec::Tiled {
+        image_start: tokenizer.special_token_id("<|image_start|>")?,
+        image_end: tokenizer.special_token_id("<|image_end|>")?,
+        pad_token: tokenizer.special_token_id("<image>")?,
+        thumbnail_marker: tokenizer.special_token_id("<|img_thumbnail|>"),
+    })
+}
+
+fn preprocess(img: image::DynamicImage, cfg: &VisionConfig) -> Result<Prepared, String> {
+    let plan = plan_tiles(img.height() as usize, img.width() as usize, cfg)?;
+    let filter = resize_filter(cfg.resample)?;
+    let (new_h, new_w) = (plan.new_h, plan.new_w);
+    let mut sub_images: Vec<SubImage> = Vec::new();
+    if plan.split {
+        let (gc, gr) = (plan.grid_cols, plan.grid_rows);
         let big = img.resize_exact(
             (cfg.tile_size * gc) as u32,
             (cfg.tile_size * gr) as u32,
@@ -306,21 +394,17 @@ fn preprocess(img: image::DynamicImage, cfg: &VisionConfig) -> Result<Prepared, 
                 sub_images.push(sub_from_dynamic(tile, tw, tw, cfg, filter));
             }
         }
-        if cfg.use_thumbnail && !(gc == 1 && gr == 1) {
-            sub_images.push(sub_from_dynamic(img.clone(), new_h, new_w, cfg, filter));
+        if plan.thumbnail {
+            sub_images.push(sub_from_dynamic(img, new_h, new_w, cfg, filter));
         }
-        grid_cols = gc;
-        grid_rows = gr;
     } else {
         sub_images.push(sub_from_dynamic(img, new_h, new_w, cfg, filter));
-        grid_cols = 1;
-        grid_rows = 1;
     }
 
     Ok(Prepared {
         sub_images,
-        grid_cols,
-        grid_rows,
+        grid_cols: plan.grid_cols,
+        grid_rows: plan.grid_rows,
     })
 }
 
@@ -433,6 +517,42 @@ mod tests {
         c.max_image_tokens = 65_536;
         c.do_image_splitting = false;
         c
+    }
+
+    /// The header probe is what the engine expands the prompt from; it must
+    /// give the token layout the pixel path then encodes, for a single
+    /// resized image, a 1×1 split, and a multi-tile grid with thumbnail.
+    #[test]
+    fn probe_geometry_matches_preprocess() {
+        let mut cfg = VisionConfig::default();
+        cfg.tile_size = 64;
+        cfg.min_image_tokens = 1;
+        cfg.max_image_tokens = 4; // too large above 8192 px (tolerance 2)
+        let cases = [
+            (48u32, 40u32, None),
+            (90, 90, None), // too large, but the 1×1 grid wins: one tile, no thumbnail
+            (130, 130, Some((2, 2))),
+            (200, 100, Some((4, 2))),
+        ];
+        for (w, h, tiles) in cases {
+            let prepared = load_and_preprocess_from_bytes(&solid_png(9, 9, 9, w, h), &cfg).unwrap();
+            let geom = probe_geometry(h as usize, w as usize, &cfg).unwrap();
+            assert_eq!(geom.n_visual_tokens, prepared.total_tokens(&cfg), "{w}x{h}");
+            let got = geom.tiles.map(|t| (t.tile_cols, t.tile_rows));
+            assert_eq!(got, tiles, "{w}x{h}");
+            assert_eq!(
+                got.unwrap_or((1, 1)),
+                (prepared.grid_cols, prepared.grid_rows)
+            );
+            if let Some(t) = geom.tiles {
+                let thumb = prepared.sub_images.last().unwrap();
+                assert_eq!(
+                    t.thumbnail_tokens,
+                    cfg.tokens_for_grid(thumb.gh(&cfg), thumb.gw(&cfg))
+                );
+                assert_eq!(prepared.sub_images.len(), t.tile_rows * t.tile_cols + 1);
+            }
+        }
     }
 
     fn solid_png(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> {

@@ -14873,6 +14873,10 @@ impl Carrier for Lfm2MoeCarrier {
             Ok(mut b) => {
                 b.vision_config = vision_cfg_out;
                 b.vision_weights = vision_w_out;
+                b.vision_spec = b
+                    .vision_weights
+                    .as_ref()
+                    .and_then(|_| hipfire_arch_lfm2_vl::placeholder_spec(&meta.tokenizer));
                 b
             }
             Err(e) => {

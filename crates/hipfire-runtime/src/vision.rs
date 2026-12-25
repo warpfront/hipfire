@@ -827,6 +827,27 @@ impl MediaIdentity {
                 .collect(),
         }
     }
+
+    /// `tokens` with every position of each media slot replaced by an id
+    /// derived from the slot's fingerprint and offset, for caches keyed by token
+    /// ids alone. Derived ids have the high bit set, so they never equal a
+    /// vocabulary id, and distinct images behind identical placeholders differ.
+    pub fn key_tokens<'a>(&self, tokens: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        if self.slots.iter().all(|s| s.slot_start >= tokens.len()) {
+            return std::borrow::Cow::Borrowed(tokens);
+        }
+        let mut keyed = tokens.to_vec();
+        for s in &self.slots {
+            let fp = &s.fingerprint.0;
+            let seed = u32::from_le_bytes([fp[0], fp[1], fp[2], fp[3]]);
+            let end = s.slot_start.saturating_add(s.len).min(keyed.len());
+            for (i, t) in keyed.iter_mut().enumerate().take(end).skip(s.slot_start) {
+                let offset = (i - s.slot_start) as u32;
+                *t = 0x8000_0000 | ((seed ^ offset.wrapping_mul(0x9E37_79B9)) & 0x7FFF_FFFF);
+            }
+        }
+        std::borrow::Cow::Owned(keyed)
+    }
 }
 
 // ─── Declarative placeholder expansion ──────────────────────────────────────
@@ -1080,7 +1101,8 @@ where
 }
 
 /// Convenience wrapper for [`expand_placeholders`] that resolves LFM2-VL tile
-/// markers (`<|img_row_{r}_col_{c}|>`) directly from `tokenizer`.
+/// markers directly from `tokenizer`. The markers count from 1
+/// (`<|img_row_1_col_1|>` is the top-left tile), as in HF's processor.
 pub fn expand_placeholders_with_tokenizer(
     tokenizer: &Tokenizer,
     template_tokens: &[u32],
@@ -1096,7 +1118,7 @@ pub fn expand_placeholders_with_tokenizer(
         geometries,
         fingerprints,
         |row, col| {
-            let name = format!("<|img_row_{row}_col_{col}|>");
+            let name = format!("<|img_row_{}_col_{}|>", row + 1, col + 1);
             tokenizer
                 .special_token_id(&name)
                 .ok_or_else(|| format!("tokenizer missing {name}"))
@@ -1552,6 +1574,35 @@ mod tests {
         );
         assert_eq!(exp_t.media.slots[0].slot_start, 2);
         assert_eq!(exp_t.media.slots[0].len, 10);
+    }
+
+    /// Token-keyed caches see different keys for different images behind the
+    /// same placeholder ids, the same key for the same image, and plain text
+    /// unchanged; a key never equals a vocabulary id.
+    #[test]
+    fn media_key_tokens_separates_images_and_keeps_text() {
+        let slot = |fp: &[u8]| MediaSlot {
+            fingerprint: ImageFingerprint::from_bytes(fp),
+            slot_start: 2,
+            len: 3,
+        };
+        let tokens = [7u32, 8, 9, 9, 9, 10, 11];
+        let a = MediaIdentity::new(vec![slot(b"A")]);
+        let b = MediaIdentity::new(vec![slot(b"B")]);
+        let ka = a.key_tokens(&tokens);
+        let kb = b.key_tokens(&tokens);
+        assert_eq!(&ka[..2], &tokens[..2]);
+        assert_eq!(&ka[5..], &tokens[5..]);
+        assert!(ka[2..5].iter().all(|&t| t & 0x8000_0000 != 0));
+        assert_ne!(ka[2..5], kb[2..5]);
+        assert_ne!(ka[2], ka[3], "each slot position has its own key");
+        assert_eq!(ka, MediaIdentity::new(vec![slot(b"A")]).key_tokens(&tokens));
+        // A prefix that ends inside the slot keys only its own positions.
+        assert_eq!(a.key_tokens(&tokens[..3])[..], ka[..3]);
+        assert!(matches!(
+            MediaIdentity::empty().key_tokens(&tokens),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]

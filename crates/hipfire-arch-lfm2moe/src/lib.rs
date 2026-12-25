@@ -34,6 +34,7 @@ pub mod lfm2moe;
 mod program;
 pub mod session;
 pub mod spec_impl;
+mod vision;
 
 pub use arch::Lfm2Moe;
 pub use batch::Lfm2DecodeBatchState;

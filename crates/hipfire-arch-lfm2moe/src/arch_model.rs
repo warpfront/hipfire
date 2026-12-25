@@ -41,6 +41,7 @@ impl ArchModel for Lfm2MoeBundle {
         }
         self.engine.spec_prompt.clear();
         self.engine.resident_turn_start = 0;
+        self.engine.forget_media(gpu);
         Ok(())
     }
 
@@ -56,6 +57,29 @@ impl ArchModel for Lfm2MoeBundle {
     ) -> usize {
         self.session()
             .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+    }
+
+    /// Media-aware: the session keys image spans by fingerprint
+    /// ([`MediaIdentity::key_tokens`]), so a snapshot or live prefix never
+    /// carries another image's rows behind identical `<image>` placeholders.
+    ///
+    /// [`MediaIdentity::key_tokens`]: hipfire_runtime::vision::MediaIdentity::key_tokens
+    fn session_plan_media_capped(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        media: Option<&hipfire_runtime::vision::MediaIdentity>,
+        cap: usize,
+    ) -> usize {
+        let keyed = media.map_or(std::borrow::Cow::Borrowed(prompt), |m| m.key_tokens(prompt));
+        self.session_plan_capped(&keyed, route, cap)
+    }
+
+    fn vision_encoder(&self) -> Option<&dyn hipfire_runtime::vision::VisionEncoder> {
+        (self.vision_config.is_some()
+            && self.vision_weights.is_some()
+            && self.vision_spec.is_some())
+        .then_some(self as &dyn hipfire_runtime::vision::VisionEncoder)
     }
 
     fn session_plan_is_live(
@@ -79,8 +103,12 @@ impl ArchModel for Lfm2MoeBundle {
     }
 
     fn session_commit_live(&mut self, consumed: &[u32]) {
+        if consumed.is_empty() {
+            self.engine.prompt_media = hipfire_runtime::vision::MediaIdentity::empty();
+        }
         if let Some(mut session) = self.engine.session.take() {
-            session.commit_live(self, consumed);
+            let keyed = self.engine.prompt_media.key_tokens(consumed);
+            session.commit_live(self, &keyed);
             self.engine.session = Some(session);
         }
         self.engine.spec_prompt.clear();
@@ -129,6 +157,7 @@ impl ArchModel for Lfm2MoeBundle {
             stop_tokens: _,
             vision_config: _,
             vision_weights,
+            vision_spec: _,
             engine,
         } = *self;
         // Free engine lanes and session cache before resident state/weights.

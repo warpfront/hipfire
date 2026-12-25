@@ -45,6 +45,7 @@ use hipfire_runtime::multi_gpu::executor::{
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::session_cache::{SessionDriver, SessionRoute};
 use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::vision::{MediaIdentity, PrefillMedia};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::recurrent_lanes::{CausalConvLanesEntry, RecLane};
 use rdna_compute::tensor_ops::{copy_regions, CopyRegion};
@@ -581,6 +582,11 @@ pub struct Lfm2EngineState {
     lanes: Option<Lfm2Lanes>,
     lane_store: Option<LaneStore>,
     resident_prefill: Option<Lfm2ResidentPrefill>,
+    /// Media of the resident turn's prompt: the session keys its image spans
+    /// with it ([`MediaIdentity::key_tokens`]).
+    pub(crate) prompt_media: MediaIdentity,
+    /// Visual rows of the prompt in prefill, released once the prompt is done.
+    pending_media: Option<PrefillMedia>,
 }
 
 impl Lfm2EngineState {
@@ -593,6 +599,8 @@ impl Lfm2EngineState {
             lanes: None,
             lane_store: None,
             resident_prefill: None,
+            prompt_media: MediaIdentity::empty(),
+            pending_media: None,
         }
     }
 
@@ -606,8 +614,19 @@ impl Lfm2EngineState {
         if let Some(prefill) = self.resident_prefill.take() {
             prefill.free_gpu(gpu);
         }
+        if let Some(media) = self.pending_media.take() {
+            media.free_gpu(gpu);
+        }
         if let Some(mut session) = self.session.take() {
             session.clear(gpu);
+        }
+    }
+
+    /// Drop the resident turn's media and free any visual rows still pending.
+    pub(crate) fn forget_media(&mut self, gpu: &mut Gpu) {
+        self.prompt_media = MediaIdentity::empty();
+        if let Some(media) = self.pending_media.take() {
+            media.free_gpu(gpu);
         }
     }
 }
@@ -1030,17 +1049,46 @@ impl MeshStepBindings for Lfm2EngineBindings<'_> {
             }
             MeshRoute::Prefill => {
                 let last = self.tokens.len() - 1;
+                // A placeholder row takes its projected visual row from the
+                // device embeddings in place of the token's embedding lookup.
+                let media = self.engine.pending_media.as_ref().and_then(|pm| {
+                    let embeds = pm.visual_embeds.as_ref()?;
+                    Some((
+                        pm.plan
+                            .splice_ranges(epoch.start_position, self.tokens.len()),
+                        embeds,
+                    ))
+                });
                 for (offset, &token) in self.tokens.iter().enumerate() {
                     let run_head = self.head.is_some() && offset == last;
-                    forward::decode_device(
-                        self.cfg,
-                        self.weights,
-                        self.state,
-                        gpu,
-                        token,
-                        (epoch.start_position + offset) as u32,
-                        run_head,
-                    )
+                    let position = (epoch.start_position + offset) as u32;
+                    let visual = media.as_ref().and_then(|(ranges, embeds)| {
+                        ranges
+                            .iter()
+                            .find(|r| (r.dst_row..r.dst_row + r.rows).contains(&offset))
+                            .map(|r| (*embeds, r.emb_row + offset - r.dst_row))
+                    });
+                    match visual {
+                        Some((embeds, row)) => forward::prefill_device_row(
+                            self.cfg,
+                            self.weights,
+                            self.state,
+                            gpu,
+                            embeds,
+                            row,
+                            position,
+                            run_head,
+                        ),
+                        None => forward::decode_device(
+                            self.cfg,
+                            self.weights,
+                            self.state,
+                            gpu,
+                            token,
+                            position,
+                            run_head,
+                        ),
+                    }
                     .map_err(|e| format!("lfm2 prefill step: {e}"))?;
                 }
             }
@@ -1137,6 +1185,7 @@ impl MeshStepBindings for Lfm2EngineBindings<'_> {
         if let Some(session) = self.engine.session.as_mut() {
             session.forget_live();
         }
+        self.engine.forget_media(gpu);
         Ok(())
     }
 
@@ -1178,6 +1227,32 @@ impl MeshStepBindings for Lfm2EngineBindings<'_> {
 }
 
 impl Lfm2MoeBundle {
+    /// Begin a resident turn on `prompt` (session-keyed tokens) that reuses
+    /// `reused` rows of the live state or a snapshot.
+    fn begin_resident(&mut self, gpu: &mut Gpu, prompt: &[u32], reused: usize) -> Result<()> {
+        if prompt.is_empty() || reused >= prompt.len() {
+            return Err(format!(
+                "lfm2 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
+                prompt.len()
+            ));
+        }
+        match self.with_session(|session, bundle| {
+            session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
+        }) {
+            Some(result) => result.map(drop)?,
+            None if reused == 0 => {
+                self.state.reset(gpu)?;
+                self.state.kv.compact_offset = 0;
+            }
+            None => {
+                return Err(format!(
+                    "lfm2 session cache is not attached; cannot reuse {reused} tokens"
+                ));
+            }
+        }
+        self.save_resident_turn_mark(gpu, reused)
+    }
+
     /// Stage `n` engine lanes on the runtime lane store (`drafter` = n-gram for
     /// speculative window lanes).
     pub fn stage_engine_lanes(
@@ -2133,28 +2208,34 @@ impl MeshFamily for Lfm2MoeBundle {
     }
 
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
-        if prompt.is_empty() || reused >= prompt.len() {
-            return Err(format!(
-                "lfm2 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
-                prompt.len()
-            ));
-        }
+        self.begin_multimodal_prompt(gpus, prompt, reused, None)
+    }
+
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<PrefillMedia>,
+    ) -> Result<()> {
         let gpu = device(gpus)?;
-        match self.with_session(|session, bundle| {
-            session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
-        }) {
-            Some(result) => result.map(drop)?,
-            None if reused == 0 => {
-                self.state.reset(gpu)?;
-                self.state.kv.compact_offset = 0;
+        self.engine.forget_media(gpu);
+        let identity = media
+            .as_ref()
+            .map_or_else(MediaIdentity::empty, |m| m.identity.clone());
+        match self.begin_resident(gpu, &identity.key_tokens(prompt), reused) {
+            Ok(()) => {
+                self.engine.prompt_media = identity;
+                self.engine.pending_media = media;
+                Ok(())
             }
-            None => {
-                return Err(format!(
-                    "lfm2 session cache is not attached; cannot reuse {reused} tokens"
-                ));
+            Err(error) => {
+                if let Some(media) = media {
+                    media.free_gpu(gpu);
+                }
+                Err(error)
             }
         }
-        self.save_resident_turn_mark(gpu, reused)
     }
 
     fn next_prompt_rows(
@@ -2175,11 +2256,17 @@ impl MeshFamily for Lfm2MoeBundle {
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
+        let gpu = device(gpus)?;
+        if end >= prompt.len() {
+            if let Some(media) = self.engine.pending_media.take() {
+                media.free_gpu(gpu);
+            }
+        }
         if self.session().and_then(SessionDriver::next_boundary) != Some(end) {
             return Ok(());
         }
-        let gpu = device(gpus)?;
-        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
+        let keyed = self.engine.prompt_media.key_tokens(&prompt[..end]);
+        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &keyed))
             .unwrap_or(Ok(()))
     }
 

@@ -369,6 +369,7 @@ mod tests {
             stop_tokens: vec![2],
             vision_config: None,
             vision_weights: None,
+            vision_spec: None,
         }
     }
 

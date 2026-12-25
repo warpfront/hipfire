@@ -16,5 +16,7 @@ pub mod image;
 pub mod vision;
 
 pub use config::{vision_config_from_hfq, VisionConfig};
-pub use image::{load_and_preprocess, load_and_preprocess_from_bytes, Prepared};
+pub use image::{
+    load_and_preprocess, load_and_preprocess_from_bytes, placeholder_spec, probe_geometry, Prepared,
+};
 pub use vision::{load_vision_weights, vision_forward, VisionWeights};
