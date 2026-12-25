@@ -131,6 +131,9 @@ constexpr int x_stride_for() { return mmq_x >= 32 ? 40 : 33; }
 // At mmq_x=32 (stride 40): 20,480 + 2,048 + 4,608 = 27,136 B per WG.
 // At mmq_x=8  (stride 33): 16,896 + 2,048 + 1,152 = 20,096 B per WG.
 // Budget: ≤ 32 KiB/WG so 2 WGs/CU fit in 64 KiB cap. Verified ✅.
+// VGPR budget (Pele's hipcc compile on the MI50, HIPF-1783 review):
+//   mmq_x=8 -> 60 VGPRs, mmq_x=16 -> 81, up to mmq_x=56 -> 96 VGPRs,
+//   0 scratch registers, 2-4 waves/SIMD — no spills at any mmq_x.
 
 struct block_q8_1_mmq {
     half2 ds4[4];
