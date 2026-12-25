@@ -408,7 +408,9 @@ pub const Q8_0_DECODE_WIDE_MAX_K: usize = 1536;
 ///
 /// * `gemm_q8_0_batched_f32_chunked` (the Q8 `rows > 1` trunk arm) is the
 ///   singleton on gfx1151 few-row calls (its staged / wide row kernels or the
-///   `gemv_q8_0_rows` tile) and inside an admitted eager verify scope
+///   `gemv_q8_0_rows` tile), on gfx906 few-row calls (2..=8 route rows and
+///   `n` at most 8: the per-row singleton arm, one `gemv_q8_0` launch per
+///   row, HIPF-1663), and inside an admitted eager verify scope
 ///   (`wide_verify_rows` set, not recording/capture), where it runs `gemv_q8_0`
 ///   per row (exact by construction) or, for `rows > 8` with the lab switch on,
 ///   the row-tile twin below. Every other call runs the scalar
