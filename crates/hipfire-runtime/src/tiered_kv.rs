@@ -202,6 +202,20 @@ impl WindowMap {
         self.keys = None;
     }
 
+    fn invalidate_for_truncate(&mut self, owner: u64) -> HipResult<()> {
+        // install() only publishes single-owner selections. An empty map
+        // has no archive to protect, even if the window has been reused.
+        if let Some(first) = self.keys().and_then(|keys| keys.first()) {
+            if first.owner != owner {
+                return Err(invalid(
+                    "tiered KV: cannot truncate another archive's window",
+                ));
+            }
+        }
+        self.invalidate();
+        Ok(())
+    }
+
     fn install(
         &mut self,
         keys: &[BlockKey],
@@ -301,7 +315,7 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 impl PinnedKvArchive {
     pub fn new(layout: ArchiveLayout) -> HipResult<Self> {
         let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| invalid("tiered KV: owner identity exhausted"))?;
         Ok(Self {
             layout,
@@ -429,7 +443,7 @@ impl PinnedKvArchive {
                 "tiered KV: truncate requires an existing block boundary",
             ));
         }
-        window.map.invalidate();
+        window.map.invalidate_for_truncate(self.owner)?;
         self.blocks.retain(|&start, _| start < tokens);
         Ok(())
     }
@@ -511,6 +525,23 @@ mod tests {
             revision,
             start_token,
         }
+    }
+
+    #[test]
+    fn equal_layout_does_not_grant_truncate_ownership() {
+        let layout = ArchiveLayout::new(config()).unwrap();
+        let owner = PinnedKvArchive::new(layout).unwrap();
+        let other = PinnedKvArchive::new(layout).unwrap();
+        let mut map = WindowMap::new(layout);
+        let published = [key(owner.owner, 0, 1), key(owner.owner, 128, 2)];
+        map.install(&published, |_, _| Ok(())).unwrap();
+        assert!(map.invalidate_for_truncate(other.owner).is_err());
+        assert_eq!(map.keys(), Some(published.as_slice()));
+        map.invalidate_for_truncate(owner.owner).unwrap();
+        assert!(map.keys().is_none());
+        map.install(&[], |_, _| unreachable!()).unwrap();
+        map.invalidate_for_truncate(other.owner).unwrap();
+        assert!(map.keys().is_none());
     }
 
     #[test]

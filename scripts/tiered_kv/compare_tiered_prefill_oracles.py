@@ -296,7 +296,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     report = {"schema": "hipfire.tiered_prefill_comparison.v3", "oracle_schema": SCHEMA,
               "scope": SCOPE, "pass": False, "state_comparison_pass": False,
-              "long_decode_pass": False, "inputs": {}, "guard_evidence": {},
+              "long_decode_pass": False, "inputs": {}, "guard_evidence": {}, "max_sample_gap_seconds": {},
               "sparse_later_tokens_required_equal": False}
     try:
         output = args.out.open("x", encoding="utf-8")
@@ -324,7 +324,8 @@ def main(argv=None):
                 # even after an observed successful child exit. Cleanup signals
                 # therefore do not imply a limit trip; status, both exit codes
                 # and the validated sampled peak are the authoritative contract.
-                validate_sampled_guard(guard, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
+                report["max_sample_gap_seconds"][arm] = validate_sampled_guard(
+                    guard, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
                 report["guard_evidence"][arm] = "sampled_guard_passed_not_hard_cap_proof"
             report["state_comparison_pass"] = True
             report["long_decode_pass"] = all(s["long_decode_pass"] for s in statuses.values())

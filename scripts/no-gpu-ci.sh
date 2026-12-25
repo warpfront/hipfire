@@ -40,7 +40,7 @@ cargo test -p hipfire-config --bins
 # race tests: their pinned rustc diagnostics catch API changes that alter them.
 cargo test -p peacemaker-author --test '*'
 
-# The default --lib shards do not enable the tiered KV lab paths.
+# The --lib shards cover the pure tests; also verify explicit lab builds here.
 cargo test --locked -p hipfire-runtime --features lab --lib -- tiered_kv::
 cargo test --locked -p hipfire-arch-qwen35 --features lab --lib -- tiered:: bounded_lab_
 

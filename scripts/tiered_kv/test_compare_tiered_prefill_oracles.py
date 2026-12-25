@@ -120,7 +120,7 @@ def guard(arm, path):
             "exit_code": 0, "child_exit_code": 0, "pci_bdf": "0000:03:00.0",
             "command": ["oracle", "--mode", arm, "--out", str(path)],
             "limit_bytes": 1000, "safety_margin_bytes": 100, "guard_limit_bytes": 900,
-            "sample_interval_seconds": .05, "samples": [
+            "sample_interval_seconds": .05, "elapsed_seconds": .06, "samples": [
                 {"gtt_used_bytes": 0, "raw_gtt": "0\n", "vram_used_bytes": 100, "raw": "100\n", "elapsed_seconds": 0},
                 {"gtt_used_bytes": 0, "raw_gtt": "0\n", "vram_used_bytes": 200, "raw": "200\n", "elapsed_seconds": .05}],
             "baseline_bytes": 100, "peak_bytes": 200, "peak_delta_bytes": 100,
@@ -341,6 +341,7 @@ class ComparisonTests(unittest.TestCase):
         result, report = self.invoke({"bounded": value})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sampled_guard_passed", report["guard_evidence"]["bounded"])
+        self.assertEqual(report["max_sample_gap_seconds"], {"bounded": .05})
 
     def test_completed_guard_may_have_normal_process_group_cleanup_signals(self):
         value = guard("bounded", self.folder / "bounded.json")

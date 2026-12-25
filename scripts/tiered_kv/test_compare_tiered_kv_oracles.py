@@ -44,13 +44,15 @@ def fixture(arm):
             "text": "decoded text", "trace": trace, "tiered": None}
     if arm in ("bounded", "wrong-rope"):
         data["tiered"] = {"selected_block_starts": [0, 896], "selected_rows": 256,
-                          "partial_prompt_rows": 0, "host_archive_bytes": 1280 * 34 * 4,
+                          "partial_prompt_rows": 0, "host_archive_bytes": 1024 * 34 * 4,
                           "committed_archived_rows": 1024, "fixed_kv_bytes": 512 * 34 * 4,
                           "physical_cap": 512, "initial_prefill_bounded": False,
                           "decode_restaging": False,
                           "staged_history_verified": True,
                           "staged_history_verified_bytes": 256 * 34 * 4,
                           "staged_history_verified_sides": 4,
+                          "staged_history_verified_blocks_per_side": 2,
+                          "staged_history_verified_tail_rows_per_side": 0,
                           "row_bytes_per_side": 34, "full_attention_layers": 2}
         # Later sparse attention is allowed to diverge from baseline tokens/logits.
         data["trace"][1]["token"] = 999
@@ -93,7 +95,7 @@ class ComparisonTests(unittest.TestCase):
                 "exit_code": 0, "child_exit_code": 0, "pci_bdf": "0000:03:00.0",
                 "command": ["oracle", "--mode", arm, "--out", str(self.paths[arm])],
                 "limit_bytes": 1000, "safety_margin_bytes": 100, "guard_limit_bytes": 900,
-                "sample_interval_seconds": .05, "baseline_bytes": 100, "peak_bytes": 200,
+                "sample_interval_seconds": .05, "elapsed_seconds": .06, "baseline_bytes": 100, "peak_bytes": 200,
                 "peak_delta_bytes": 100,
                 "samples": [{"elapsed_seconds": 0, "gtt_used_bytes": 0, "raw_gtt": "0\n", "vram_used_bytes": 100, "raw": "100\n"},
                             {"elapsed_seconds": .05, "gtt_used_bytes": 0, "raw_gtt": "0\n", "vram_used_bytes": 200, "raw": "200\n"}]}
@@ -214,6 +216,8 @@ class ComparisonTests(unittest.TestCase):
 
     def test_staged_history_fields_required_for_both_bounded_arms(self):
         keys = ("staged_history_verified", "staged_history_verified_bytes",
+                "host_archive_bytes", "staged_history_verified_blocks_per_side",
+                "staged_history_verified_tail_rows_per_side",
                 "staged_history_verified_sides", "row_bytes_per_side", "full_attention_layers")
         for arm in ("bounded", "wrong-rope"):
             for key in keys:
@@ -224,6 +228,10 @@ class ComparisonTests(unittest.TestCase):
 
     def test_staged_history_false_and_wrong_counts_are_rejected(self):
         mutations = (("staged_history_verified", False), ("staged_history_verified", 1),
+                     ("host_archive_bytes", 1), ("host_archive_bytes", 1280 * 34 * 4),
+                     ("staged_history_verified_blocks_per_side", 3),
+                     ("staged_history_verified_tail_rows_per_side", 1),
+                     ("staged_history_verified_tail_rows_per_side", False),
                      ("staged_history_verified_bytes", 256 * 34 * 2),
                      ("staged_history_verified_bytes", True),
                      ("staged_history_verified_sides", 2),
@@ -249,6 +257,7 @@ class ComparisonTests(unittest.TestCase):
             if data["tiered"]:
                 tiered = data["tiered"]
                 tiered["partial_prompt_rows"] = 17
+                tiered["staged_history_verified_tail_rows_per_side"] = 17
                 tiered["physical_cap"] += 17
                 tiered["fixed_kv_bytes"] = tiered["physical_cap"] * 34 * 4
                 tiered["staged_history_verified_bytes"] = (256 + 17) * 34 * 4
@@ -267,6 +276,7 @@ class ComparisonTests(unittest.TestCase):
             tiered["staged_history_verified_sides"] = sides
             tiered["staged_history_verified_bytes"] = 256 * tiered["row_bytes_per_side"] * sides
             tiered["fixed_kv_bytes"] = 512 * tiered["row_bytes_per_side"] * sides
+            tiered["host_archive_bytes"] = 1024 * tiered["row_bytes_per_side"] * sides
             self.assert_failure("bounded mismatch in " + key)
             self.data["wrong-rope"]["tiered"] = copy.deepcopy(original)
 
@@ -316,10 +326,32 @@ class ComparisonTests(unittest.TestCase):
         self.assert_failure("requires the bounded arm", arms=("baseline", "identity", "wrong-rope"))
         arm = self.data["wrong-rope"]
         arm["tiered"].update(selected_block_starts=[0, 768, 896], selected_rows=384,
+                             staged_history_verified_blocks_per_side=3,
                              physical_cap=640, fixed_kv_bytes=640 * 34 * 4,
                              staged_history_verified_bytes=384 * 34 * 4)
         arm["final_state"]["visible_rows"] = 639
         self.assert_failure("bounded mismatch in selected_block_starts")
+
+    def test_guard_requires_strict_times_and_reports_largest_sample_gap(self):
+        guard = self.guard("baseline")
+        for time in (0, .01):
+            guard["samples"][0]["elapsed_seconds"] = time
+            guard["samples"][1]["elapsed_seconds"] = 0
+            self.assert_failure("strictly increase", guards={"baseline": guard})
+        guard = self.guard("baseline")
+        guard["samples"].append(dict(guard["samples"][-1], elapsed_seconds=.25))
+        self.assert_failure("exceeds elapsed_seconds", guards={"baseline": guard})
+        guard["elapsed_seconds"] = .26
+        result, report = self.invoke(guards={"baseline": guard})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["max_sample_gap_seconds"], {"baseline": .2})
+
+    def test_guard_reports_unsampled_end_of_run(self):
+        guard = self.guard("baseline")
+        guard["elapsed_seconds"] = 30.05
+        result, report = self.invoke(guards={"baseline": guard})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["max_sample_gap_seconds"], {"baseline": 30.0})
 
     def test_guard_cannot_be_reused_at_the_same_path(self):
         guard = self.guard("baseline")

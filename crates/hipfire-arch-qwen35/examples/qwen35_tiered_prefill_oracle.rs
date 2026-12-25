@@ -440,6 +440,7 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
             "physical_cap":physical,"initial_physical_cap":physical,"max_seq":max_seq,
             "initial_full_history_allocation":mode != "bounded","decode_restaging":false});
         let diagnostics = json!({
+            "build_commit":option_env!("HIPFIRE_BUILD_COMMIT_OVERRIDE"),
             "row_bytes_per_side":row,"full_attention_layers":fa.len(),
             "fixed_kv_bytes":layout.device_capacity_bytes(),
             "transient_kv_slabs":"at most two bounded slabs during window installation",

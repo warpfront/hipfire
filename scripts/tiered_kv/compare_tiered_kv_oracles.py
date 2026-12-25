@@ -156,6 +156,12 @@ def validate_oracle(data, arm):
                         f"{arm}.staged_history_verified_sides", 1)
         require(sides == layers * 2,
                 f"{arm}: staged_history_verified_sides must cover K and V of every FA layer")
+        for key, expected_count in (("staged_history_verified_blocks_per_side", len(starts)),
+                                    ("staged_history_verified_tail_rows_per_side", tail)):
+            require(integer(tiered.get(key), f"{arm}.{key}") == expected_count,
+                    f"{arm}: {key} does not match the staged window")
+        require(tiered["host_archive_bytes"] == complete * 128 * row * sides,
+                f"{arm}: host_archive_bytes must cover only the complete archived blocks")
         verified = integer(tiered.get("staged_history_verified_bytes"),
                            f"{arm}.staged_history_verified_bytes", 1)
         require(verified == (selected + tail) * row * sides,
@@ -250,12 +256,17 @@ def validate_guard(data, arm, oracle_path, oracle, oracle_sha256):
                 and int(raw_gtt) == gtt, f"{arm}: guard raw GTT sample mismatch")
         values.append(value + gtt)
         times.append(finite_number(sample.get("elapsed_seconds"), f"{arm} guard sample time"))
-    require(times == sorted(times), f"{arm}: guard sample times are not monotonic")
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    require(min(gaps) > 0, f"{arm}: guard sample times must strictly increase")
+    elapsed = finite_number(data.get("elapsed_seconds"), f"{arm}: guard elapsed_seconds")
+    require(times[-1] <= elapsed, f"{arm}: guard sample exceeds elapsed_seconds")
     for key in ("baseline_bytes", "peak_bytes", "peak_delta_bytes"):
         integer(data.get(key), f"{arm} guard.{key}")
     require(data["baseline_bytes"] == values[0] and data["peak_bytes"] == max(values)
             and data["peak_delta_bytes"] == max(values) - values[0]
             and max(values) <= threshold, f"{arm}: inconsistent/exceeded guard peak")
+    # Include unobserved edges, not only gaps between consecutive samples.
+    return max(times[0], max(gaps), elapsed - times[-1])
 
 
 def unique_object(pairs):
@@ -286,7 +297,8 @@ def main(argv=None):
     report = {"schema": "hipfire.tiered_kv_comparison.v1", "pass": False,
               "oracle_schema": SCHEMA,
               "scope": SCOPE, "inputs": {}, "checks": [],
-              "guard_evidence": {}, "sparse_later_tokens_required_equal": False}
+              "guard_evidence": {}, "max_sample_gap_seconds": {},
+              "sparse_later_tokens_required_equal": False}
     try:
         output = args.out.open("x", encoding="utf-8")
     except OSError as exc:
@@ -315,7 +327,8 @@ def main(argv=None):
                 report["guard_evidence"][arm] = "not_supplied"
             for arm, path in guards.items():
                 data = load_evidence(path, report, arm + "_guard")
-                validate_guard(data, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
+                report["max_sample_gap_seconds"][arm] = validate_guard(
+                    data, arm, paths[arm], arms[arm], report["inputs"][arm]["sha256"])
                 report["guard_evidence"][arm] = "sampled_guard_passed_not_hard_cap_proof"
             report["pass"] = True
             result = 0

@@ -314,7 +314,7 @@ impl Qwen35EngineState {
 
     /// The lab adapter borrows the resident KV and recurrent buffers directly.
     /// Lane backing can exist before the runtime publishes the lane store.
-    #[cfg(feature = "lab")]
+    #[cfg(any(test, feature = "lab"))]
     pub(crate) fn idle_for_tiered_kv(&self) -> bool {
         self.lanes.is_none()
             && self.lane_store.is_none()
@@ -1842,7 +1842,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "lab")]
     #[test]
     fn bounded_lab_requires_an_idle_engine() {
         let mut state = Qwen35EngineState::new(&test_config(false));

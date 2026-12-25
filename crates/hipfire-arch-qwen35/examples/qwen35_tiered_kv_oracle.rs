@@ -602,6 +602,7 @@ fn run(args: &BTreeMap<String, String>) -> Result<Value> {
         "scope":"lab positional/state oracle; not serving/performance/quality admission",
         "model":model,"model_sha256":model_sha,"prompt_file":prompt_file,
         "oracle_binary_sha256":binary_sha,
+        "build_commit":option_env!("HIPFIRE_BUILD_COMMIT_OVERRIDE"),
         "user_prompt_sha256":hash(user.as_bytes()),"rendered_prompt_sha256":hash(rendered.as_bytes()),
         "prompt_tokens_sha256":hash(&ids.iter().flat_map(|i|i.to_le_bytes()).collect::<Vec<_>>()),
         "prompt_tokens":ids.len(),"max_seq":max_seq,"requested_decode_tokens":decode,

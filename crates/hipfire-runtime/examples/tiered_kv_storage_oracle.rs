@@ -13,6 +13,7 @@ use hipfire_runtime::tiered_kv::streaming::StreamingPrefill;
 use hipfire_runtime::tiered_kv::{ArchiveConfig, ArchiveLayout, FixedKvWindow, PinnedKvArchive};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 
 const HEADS: usize = 24;
@@ -392,11 +393,13 @@ fn run_storage(
         host_limit_bytes: GIB,
         device_limit_bytes: GIB,
     })?;
-    let mut other = PinnedKvArchive::new(other_layout)?;
-    if other.truncate(0, &mut window_owner).is_ok()
-        || window_owner.keys() != Some(before.as_slice())
-    {
-        return Err("foreign truncate invalidated a live window".into());
+    for foreign_layout in [other_layout, layout] {
+        let mut other = PinnedKvArchive::new(foreign_layout)?;
+        if other.truncate(0, &mut window_owner).is_ok()
+            || window_owner.keys() != Some(before.as_slice())
+        {
+            return Err("foreign truncate invalidated a live window".into());
+        }
     }
     if archive.truncate(history - 1, &mut window_owner).is_ok() {
         return Err("unaligned truncate accepted".into());
@@ -439,6 +442,8 @@ fn run_storage(
         return Err("pending capacity reservation leak".into());
     }
     let result = json!({"schema_version":1,"pass":true,"scope":"synthetic storage and attention only",
+        "build_commit":option_env!("HIPFIRE_BUILD_COMMIT_OVERRIDE"),
+        "oracle_binary_sha256":format!("{:x}",Sha256::digest(std::fs::read(std::env::current_exe()?)?)),
         "bdf":bdf,"arch":gpu.arch,"managed_limit_bytes":cap,"managed_peak_observed_bytes":peak_managed,
         "synthetic_resident_reserve_bytes":resident_bytes,"history_tokens":history,
         "window_tokens":window,"generation_reserve_tokens":8192,
@@ -447,6 +452,7 @@ fn run_storage(
         "raw_vram_before":{"free":raw_before.0,"total":raw_before.1},
         "first_stage_bytes":first_bytes,"repeat_stage_bytes":repeat_bytes,
         "one_block_delta_bytes":changed_bytes,"reload_after_truncate_bytes":reloaded_bytes,
+        "same_layout_foreign_truncate_refused":true,
         "stream_failure_and_truncate_controls":true,"allocation_cap_negative_control":true,"invalid_selection_controls":true,
         "prefix":all_prefix,"sparse":sparse_result,"restored":restored_result,
         "growth":growth,"managed_snapshots":snapshots});

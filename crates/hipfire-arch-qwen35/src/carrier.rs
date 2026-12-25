@@ -928,7 +928,7 @@ fn load_bundle_impl(
 }
 
 /// Pure validation: no clamping, no env override, and no full-history fallback.
-#[cfg(feature = "lab")]
+#[cfg(any(test, feature = "lab"))]
 fn validate_bounded_lab_cap(max_seq: usize, physical_cap: usize) -> Result<usize, String> {
     if physical_cap == 0 || physical_cap >= max_seq {
         return Err(format!(
@@ -938,7 +938,7 @@ fn validate_bounded_lab_cap(max_seq: usize, physical_cap: usize) -> Result<usize
     Ok(physical_cap)
 }
 
-#[cfg(feature = "lab")]
+#[cfg(any(test, feature = "lab"))]
 fn validate_bounded_lab_kv(
     backend: KvBackend,
     pair: kv_mode::KvPair,
@@ -1965,7 +1965,6 @@ mod tests {
         assert!(m.contains("`t0`") && m.contains("quant_type 44"), "{m}");
     }
 
-    #[cfg(feature = "lab")]
     #[test]
     fn bounded_lab_cap_is_exact_and_never_clamped() {
         assert_eq!(validate_bounded_lab_cap(1_000_000, 513).unwrap(), 513);
@@ -1986,7 +1985,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "lab")]
     #[test]
     fn bounded_lab_kv_envelope_is_fail_closed() {
         use kv_mode::{KvMode, KvPair};
