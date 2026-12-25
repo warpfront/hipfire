@@ -27033,9 +27033,9 @@ impl Gpu {
             // the single-warp kernel, so bitwise identical; 2-3.5× at
             // M=4096 K=6656 B=64..256. Narrow M (k/v, M=256) stays single-warp. A ragged N
             // (a 1147-row prompt) keeps the tile: the last 64-row tile clamps its X loads.
-            // The few-row rule (HIPF-1569) keeps the single-warp kernel below the measured
-            // crossover: under 49 rows at M 4096..32767, under 17 rows at M >= 32768, and
-            // under 256 rows at M 1024..4095 — the thresholds of q8_0_wmma_4w_ok_for.
+            // The few-row rule (HIPF-1569) keeps the single-warp kernel below the chosen
+            // thresholds: under 49 rows at M 4096..32767, under 17 rows at M >= 32768, and
+            // under 256 rows at M 1024..4095 — the rule of q8_0_wmma_4w_ok_for.
             if self.q8_0_wmma_4w_ok(m, n) {
                 return self.gemm_q8_0_wmma_4w(a_raw, x, y, m, k, n);
             }
@@ -55002,7 +55002,11 @@ mod tests {
         }
 
         // Non-gfx1151 archs never take the tile, at any shape that gfx1151 would.
-        for arch in ["gfx90c", "gfx1036", "gfx1100", "gfx1201"] {
+        // gfx1150/gfx1152 kill an is_rdna35_apu() widening of the arch gate (mutant M7,
+        // HIPF-1655); gfx906 adds a wave64 GCN5 arch next to gfx90c.
+        for arch in [
+            "gfx90c", "gfx906", "gfx1036", "gfx1100", "gfx1150", "gfx1152", "gfx1201",
+        ] {
             for (m, n) in [(4096usize, 49usize), (32768, 17), (1024, 256), (2048, 256)] {
                 assert!(
                     !q8_0_wmma_4w_ok_for(&caps(arch), m, n),
@@ -55014,7 +55018,15 @@ mod tests {
         let gfx1151 = caps("gfx1151");
 
         // M % 64 != 0 never takes the tile, even inside a clause's M and n range.
-        for (m, n) in [(4097usize, 49usize), (1025, 256), (32769, 17), (4095, 256)] {
+        // 4128 = 64·64 + 32 kills an m % 32 widening of the row gate (mutant M8,
+        // HIPF-1655): every other cell here is odd, so m % 32 == 0 would pass them.
+        for (m, n) in [
+            (4097usize, 49usize),
+            (1025, 256),
+            (32769, 17),
+            (4095, 256),
+            (4128, 49),
+        ] {
             assert!(
                 !q8_0_wmma_4w_ok_for(&gfx1151, m, n),
                 "gfx1151 (m={m}, n={n}): M % 64 != 0 must stay single-warp"
