@@ -61,6 +61,20 @@ impl SpecTarget for Cohere2MoeBundle {
         self
     }
 
+    fn session_begin(
+        &mut self,
+        _gpu: &mut Gpu,
+        prompt: &[u32],
+        reused: usize,
+        route: hipfire_runtime::session_cache::SessionRoute,
+    ) -> Result<bool, String> {
+        if route != hipfire_runtime::session_cache::SessionRoute::Ar {
+            return Ok(false);
+        }
+        self.engine.begin_prompt(&mut self.state, prompt, reused)?;
+        Ok(true)
+    }
+
     fn reset_recurrent(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         self.state
             .reset(gpu)

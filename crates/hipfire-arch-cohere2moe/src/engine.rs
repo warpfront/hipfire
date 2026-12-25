@@ -138,7 +138,7 @@ impl Cohere2MoeEngineState {
         commit_live_prefix(&mut self.live_tokens, consumed, next_pos);
     }
 
-    fn begin_prompt(
+    pub(crate) fn begin_prompt(
         &mut self,
         state: &mut Cohere2MoeState,
         prompt: &[u32],
@@ -530,10 +530,10 @@ fn run_lane_epoch(
                 gpu,
                 tokens,
                 rows,
-                &staged.positions,
+                &staged.positions.try_sub_offset(0, tokens.len())?,
                 hipfire_dispatch::families::attention::AttnSlots {
                     slot_descs: &staged.slot_descs,
-                    row_slot: &staged.row_slots,
+                    row_slot: &staged.row_slots.try_sub_offset(0, tokens.len())?,
                 },
             )
             .map_err(|e| format!("cohere2moe lane batch: {e}"))
