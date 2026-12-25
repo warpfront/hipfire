@@ -3050,6 +3050,12 @@ impl Gpu {
     /// floats/lane, full-head absmax, one f16 scale writer, contiguous packed
     /// code stores. Grid [n_kv_heads,1,1] (F's head-grid divergence from q8's
     /// block-per-32 shape), block [32,1,1]. Called twice (K, then V), like q8.
+    ///
+    /// head_dim 256 only: the kernel writes a fixed 32 lanes x 8 dims per
+    /// head whatever `head_dim` says, so any other head_dim overruns the head
+    /// and the scales (hd128) or silently writes half the codes (hd512).
+    /// Refused below before any launch; the KV pool already refuses this
+    /// geometry at allocation.
     pub fn kv_cache_write_fp8_e4m3(
         &mut self,
         dst: &GpuTensor,
@@ -3058,6 +3064,15 @@ impl Gpu {
         n_kv_heads: usize,
         head_dim: usize,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "kv_cache_write_fp8_e4m3: the fp8 KV kernels pin 32 lanes x 8 \
+                     dims per head, so head_dim must be 256 (got {head_dim})"
+                ),
+            ));
+        }
         self.bind_thread()?;
         let row = fp8_e4m3_row_bytes(n_kv_heads, head_dim);
         check_native_kv_capacity(dst, 1, row, "kv_cache_write_fp8_e4m3")?;
@@ -11680,6 +11695,11 @@ impl Gpu {
     /// re-captures when the route's context class changes (the DFlash verify
     /// graph), and under capture the route is taken only when
     /// [`Self::fp8_fa2_split_verify_capture_ready`] holds.
+    ///
+    /// head_dim 256 only: the scalar tile reader decodes the fixed 32 lanes x
+    /// 8 dims per head the writer pins, so any other head_dim reads codes no
+    /// kernel wrote. Refused below before any launch; the internal VerifyAttn
+    /// and FA2-split diversions already admit head_dim 256 only.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_flash_fp8_e4m3_tile_batched(
         &mut self,
@@ -11700,6 +11720,16 @@ impl Gpu {
         block_cols: usize,
         live_ctx: Option<usize>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_flash_fp8_e4m3_tile_batched: the fp8 KV kernels pin \
+                     32 lanes x 8 dims per head, so head_dim must be 256 \
+                     (got {head_dim})"
+                ),
+            ));
+        }
         self.bind_thread()?;
         check_native_kv_capacity(
             k_cache,
@@ -12906,6 +12936,11 @@ impl Gpu {
     /// `[2+head_dim]` f32 partials into the shared q8 gated MQ-rotate
     /// reducer, which only touches f32 partials/gate/scales and is therefore
     /// KV-format-neutral. `None` keeps the plain shared reduce.
+    ///
+    /// head_dim 256 only: the scalar tile reader decodes the fixed 32 lanes x
+    /// 8 dims per head the writer pins, so any other head_dim reads codes no
+    /// kernel wrote. Refused below before any launch; the GQA-pair diversion
+    /// already admits head_dim 256 only.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_flash_fp8_e4m3_tile(
         &mut self,
@@ -12923,6 +12958,15 @@ impl Gpu {
         output_gate: Option<&GpuTensor>,
         output_awq_scale: Option<&GpuTensor>,
     ) -> HipResult<()> {
+        if head_dim != 256 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!(
+                    "attention_flash_fp8_e4m3_tile: the fp8 KV kernels pin 32 lanes \
+                     x 8 dims per head, so head_dim must be 256 (got {head_dim})"
+                ),
+            ));
+        }
         self.bind_thread()?;
         check_native_kv_capacity(
             k_cache,

@@ -31,6 +31,11 @@
 //      guard, so the JIT compile refuses before any launch. On gfx1201 the
 //      same entry points must refuse any head_dim but 256 (the kernels pin
 //      a fixed 32 lanes x 8 dims per head), proven there before the launch.
+//      The non-slot fp8 entry points (`kv_cache_write_fp8_e4m3`,
+//      `attention_flash_fp8_e4m3_tile_batched`,
+//      `attention_flash_fp8_e4m3_tile`) pin the same fixed geometry and must
+//      refuse any head_dim but 256 with the named error on ANY arch, proven
+//      here before the arch branch (HIPF-1613).
 //   4. fp8 slots parity (exact gfx1201 only, replaces check 3 there) — the
 //      same descriptor contract as 1a-1c and 2 for the fp8 tier: zero-base,
 //      non-zero-base over a NaN-poisoned slot 0, two-slot mix, and write
@@ -780,6 +785,79 @@ fn main() {
     // slots write/attend parity there instead, and the head_dim gate is
     // proven there: the kernels pin a fixed 32 lanes x 8 dims per head, so
     // any head_dim but 256 must be refused before the launch.
+    //
+    // head_dim gate for the non-slot fp8 entry points (arch-independent):
+    // `kv_cache_write_fp8_e4m3`, `attention_flash_fp8_e4m3_tile_batched` and
+    // `attention_flash_fp8_e4m3_tile` pin the same fixed 32 lanes x 8 dims
+    // per head, so they must refuse any head_dim but 256 with the named
+    // error before bind_thread/any launch — on ANY arch, not just the
+    // gfx1201 admission host (proof host for HIPF-1613: gfx1151). The
+    // buffers are the hd256 ones; the refusal fires before any buffer is
+    // read, so the mismatched head_dim argument is what proves the gate.
+    for hd in [128usize, 512] {
+        let err = gpu
+            .kv_cache_write_fp8_e4m3(&q, &q, &pos.buf, N_KV_HEADS, hd)
+            .err()
+            .expect("check 3: fp8 single write must refuse head_dim != 256");
+        assert!(
+            err.message.contains("head_dim must be 256"),
+            "check 3: fp8 single write refused hd={hd} with the wrong error: {err}"
+        );
+        eprintln!("check 3 fp8 single write refused hd={hd}: {err}");
+        let fp8_out = out_dev(&mut gpu);
+        let fp8_partials = out_dev(&mut gpu);
+        let err = gpu
+            .attention_flash_fp8_e4m3_tile_batched(
+                &q,
+                &q,
+                &q,
+                &fp8_out,
+                &pos,
+                N_HEADS,
+                N_KV_HEADS,
+                hd,
+                SLAB_TOKENS,
+                MAX_CTX,
+                BATCH,
+                &fp8_partials,
+                None,
+                0,
+                0,
+                None,
+            )
+            .err()
+            .expect("check 3: fp8 batched attend must refuse head_dim != 256");
+        assert!(
+            err.message.contains("head_dim must be 256"),
+            "check 3: fp8 batched attend refused hd={hd} with the wrong error: {err}"
+        );
+        eprintln!("check 3 fp8 batched attend refused hd={hd}: {err}");
+        let err = gpu
+            .attention_flash_fp8_e4m3_tile(
+                &q,
+                &q,
+                &q,
+                &fp8_out,
+                &pos.buf,
+                1,
+                N_HEADS,
+                N_KV_HEADS,
+                hd,
+                SLAB_TOKENS,
+                &fp8_partials,
+                None,
+                None,
+            )
+            .err()
+            .expect("check 3: fp8 single attend must refuse head_dim != 256");
+        assert!(
+            err.message.contains("head_dim must be 256"),
+            "check 3: fp8 single attend refused hd={hd} with the wrong error: {err}"
+        );
+        eprintln!("check 3 fp8 single attend refused hd={hd}: {err}");
+        gpu.free_tensor(fp8_out).expect("free fp8 out");
+        gpu.free_tensor(fp8_partials).expect("free fp8 partials");
+    }
     if gpu.arch == "gfx1201" {
         eprintln!("check 3 fp8 fail-closed: skipped on gfx1201 (admission host)");
         fp8_slots_parity(&mut gpu, &q, &pos, &mut rng);
