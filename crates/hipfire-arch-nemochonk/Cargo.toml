@@ -1,0 +1,10 @@
+[package]
+name = "hipfire-arch-nemochonk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NemoChonk Nano architecture: Phase-0 typed config and CPU oracle"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

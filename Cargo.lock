@@ -1550,6 +1550,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hipfire-arch-nemochonk"
+version = "0.4.6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hipfire-arch-qwen2"
 version = "0.4.6"
 dependencies = [

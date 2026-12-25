@@ -32,6 +32,7 @@ members = [
     "crates/hipfire-arch-muse-glimmer",
     "crates/hipfire-arch-toy",
     "crates/hipfire-arch-inkling2",
+    "crates/hipfire-arch-nemochonk",
     "crates/hipfire-arch-qwen2",
     "crates/hipfire-arch-lfm2moe",
     "crates/hipfire-arch-lfm3",
