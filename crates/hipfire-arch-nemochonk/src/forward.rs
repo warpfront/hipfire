@@ -206,10 +206,18 @@ fn validate_forward_shapes(cfg: &NemochonkConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Rows of one batched Q8_0 call. Up to this many rows the batched entry runs,
-/// on gfx1151, kernels that give every row the bits of `gemv_q8_0`; a longer
-/// call falls back to a much slower scalar kernel.
+/// Rows of one exact Q8_0 call. The loop uses at most this many rows and, on
+/// gfx1151, kernels that give every row the bits of `gemv_q8_0`; longer exact
+/// calls fall back to a much slower scalar kernel.
 const Q8_ROWS_PER_CALL: usize = 8;
+
+/// Longer calls round activations and dequantised weights to F16; the
+/// `q8_batched_legacy` flag brings the exact loop back.
+const Q8_MATRIX_MIN_ROWS: usize = 9;
+
+fn q8_matrix_route(rows: usize, k: usize, has_wmma: bool, legacy: bool) -> bool {
+    rows >= Q8_MATRIX_MIN_ROWS && k != 0 && k.is_multiple_of(32) && has_wmma && !legacy
+}
 
 fn q8_projection(
     gpu: &mut Gpu,
@@ -243,6 +251,16 @@ fn q8_projection(
             y.numel(),
             rows * w.m
         ));
+    }
+    if q8_matrix_route(
+        rows,
+        w.k,
+        gpu.arch_caps.has_wmma(),
+        gpu.flags.q8_batched_legacy,
+    ) {
+        gpu.gemm_q8_0_batched_chunked(&w.buf, x, y, w.m, w.k, rows)
+            .map_err(|e| format!("{e:?}"))?;
+        return Ok(());
     }
     for first in (0..rows).step_by(Q8_ROWS_PER_CALL) {
         let n = (rows - first).min(Q8_ROWS_PER_CALL);
@@ -1215,6 +1233,12 @@ mod tests {
     use hipfire_runtime::loader_api::{LoadCtx, ModelSource, SpecLoadCfg};
     use serde_json::{json, Value};
 
+    // Relative to the largest reference logit. The matrix route rounds each Q8
+    // projection to F16 (measured up to 4.0e-4 per projection). On the small
+    // model the worst row is 2.2e-2: there the rounding changes one top-10
+    // router choice. This is about twice that.
+    const PREFILL_MATRIX_TOLERANCE: f32 = 4.4e-2;
+
     fn nano_config() -> NemochonkConfig {
         NemochonkConfig::from_json(NANO_PARAMS_JSON).expect("Nano params parse")
     }
@@ -1251,7 +1275,76 @@ mod tests {
             .collect()
     }
 
-    fn assert_logits_close(label: &str, got: &[f32], reference: &[f32]) {
+    fn q8_test_weight(gpu: &Gpu, m: usize, k: usize) -> (Vec<u8>, WeightTensor) {
+        // Q8_0 blocks: one F16 scale and 32 int8 codes.
+        let mut raw = vec![0u8; m * k / 32 * 34];
+        for (i, block) in raw.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            block[..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+            for (j, code) in block[2..].iter_mut().enumerate() {
+                *code = (i * 31 + j * 7) as u8;
+            }
+        }
+        let w = WeightTensor {
+            buf: gpu.upload_raw(&raw, &[raw.len()]).expect("upload weight"),
+            gpu_dtype: DType::Q8_0,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        (raw, w)
+    }
+
+    fn q8_test_activations(rows: usize, k: usize, pass: usize) -> Vec<f32> {
+        (0..rows * k)
+            .map(|i| {
+                let n = (i * 1237 + pass * 7919 + 17) % 2001;
+                n as f32 / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn q8_test_dequantized(raw: &[u8], m: usize, k: usize) -> Vec<f64> {
+        let blocks_per_row = k / 32;
+        let mut weights = vec![0.0; m * k];
+        for (i, block) in raw.as_chunks::<34>().0.iter().enumerate() {
+            let scale =
+                hipfire_runtime::llama::f16_to_f32(u16::from_le_bytes([block[0], block[1]])) as f64;
+            let row = i / blocks_per_row;
+            let first = (i % blocks_per_row) * 32;
+            for j in 0..32 {
+                weights[row * k + first + j] = scale * f64::from(block[2 + j] as i8);
+            }
+        }
+        weights
+    }
+
+    #[test]
+    fn q8_matrix_route_cpu() {
+        for rows in [1usize, 8, 9, 64] {
+            for k in [0usize, 31, 32, 768] {
+                let expected = rows >= Q8_MATRIX_MIN_ROWS && k != 0 && k.is_multiple_of(32);
+                assert_eq!(
+                    q8_matrix_route(rows, k, true, false),
+                    expected,
+                    "rows={rows}, k={k}"
+                );
+                assert!(
+                    !q8_matrix_route(rows, k, false, false),
+                    "matrix cores must be required: rows={rows}, k={k}"
+                );
+                assert!(
+                    !q8_matrix_route(rows, k, true, true),
+                    "legacy flag must select the exact loop: rows={rows}, k={k}"
+                );
+            }
+        }
+    }
+
+    fn assert_logits_close(label: &str, got: &[f32], reference: &[f32], relative_tolerance: f32) {
         assert_eq!(
             got.len(),
             reference.len(),
@@ -1274,7 +1367,7 @@ mod tests {
                 place = i;
             }
         }
-        let tolerance = 5.0e-4 * largest_reference;
+        let tolerance = relative_tolerance * largest_reference;
         assert!(
             largest_error <= tolerance,
             "{label}: largest error {largest_error} at {place}, largest |reference| {largest_reference}, tolerance {tolerance}"
@@ -1537,65 +1630,72 @@ mod tests {
             .expect("oracle probe step")
             .logits;
 
+        std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = true;
         state.reset(&mut gpu).expect("reset GPU state");
         for (pos, &token) in tokens.iter().enumerate() {
             let got = decode_step(cfg, &weights, &mut state, &mut gpu, token, pos)
                 .expect("GPU decode step");
-            assert_logits_close(&format!("decode row {pos}"), &got, &reference[pos]);
+            assert_logits_close(&format!("decode row {pos}"), &got, &reference[pos], 5.0e-4);
         }
         let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
             .expect("GPU decode probe step");
-        assert_logits_close("decode probe", &got, &probe_reference);
+        assert_logits_close("decode probe", &got, &probe_reference, 5.0e-4);
 
-        state.reset(&mut gpu).expect("reset GPU state");
-        let mut base = 0usize;
-        for size in [4usize, 1, 7, 33, 25] {
-            let chunk = &tokens[base..base + size];
-            let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, true)
-                .expect("GPU all-rows prefill chunk");
-            assert_eq!(
-                logits.len(),
-                size * vocab,
-                "all-rows chunk at base {base}: logit count"
-            );
-            for row in 0..size {
-                assert_logits_close(
-                    &format!("all-rows chunk base {base} row {row}"),
-                    &logits[row * vocab..(row + 1) * vocab],
-                    &reference[base + row],
+        for (legacy, tolerance) in [(true, 5.0e-4), (false, PREFILL_MATRIX_TOLERANCE)] {
+            std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = legacy;
+            state.reset(&mut gpu).expect("reset GPU state");
+            let mut base = 0usize;
+            for size in [4usize, 1, 7, 33, 25] {
+                let chunk = &tokens[base..base + size];
+                let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, true)
+                    .expect("GPU all-rows prefill chunk");
+                assert_eq!(
+                    logits.len(),
+                    size * vocab,
+                    "all-rows chunk at base {base}: logit count"
                 );
+                for row in 0..size {
+                    assert_logits_close(
+                        &format!("all-rows chunk base {base} row {row}"),
+                        &logits[row * vocab..(row + 1) * vocab],
+                        &reference[base + row],
+                        tolerance,
+                    );
+                }
+                base += size;
+                assert_eq!(state.position, base, "position after all-rows chunk");
             }
-            base += size;
-            assert_eq!(state.position, base, "position after all-rows chunk");
-        }
-        assert_eq!(base, tokens.len(), "all-rows chunks cover the prompt");
-        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
-            .expect("GPU decode probe after all-rows prefill");
-        assert_logits_close("all-rows probe", &got, &probe_reference);
+            assert_eq!(base, tokens.len(), "all-rows chunks cover the prompt");
+            // The only check of the state that a prefill leaves behind.
+            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+                .expect("GPU decode probe after all-rows prefill");
+            assert_logits_close("all-rows probe", &got, &probe_reference, tolerance);
 
-        state.reset(&mut gpu).expect("reset GPU state");
-        let mut base = 0usize;
-        for size in [64usize, 6] {
-            let chunk = &tokens[base..base + size];
-            let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, false)
-                .expect("GPU last-row prefill chunk");
-            assert_eq!(
-                logits.len(),
-                vocab,
-                "last-row chunk at base {base}: logit count"
-            );
-            assert_logits_close(
-                &format!("last-row chunk base {base}"),
-                &logits,
-                &reference[base + size - 1],
-            );
-            base += size;
-            assert_eq!(state.position, base, "position after last-row chunk");
+            state.reset(&mut gpu).expect("reset GPU state");
+            let mut base = 0usize;
+            for size in [64usize, 6] {
+                let chunk = &tokens[base..base + size];
+                let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, false)
+                    .expect("GPU last-row prefill chunk");
+                assert_eq!(
+                    logits.len(),
+                    vocab,
+                    "last-row chunk at base {base}: logit count"
+                );
+                assert_logits_close(
+                    &format!("last-row chunk base {base}"),
+                    &logits,
+                    &reference[base + size - 1],
+                    tolerance,
+                );
+                base += size;
+                assert_eq!(state.position, base, "position after last-row chunk");
+            }
+            assert_eq!(base, tokens.len(), "last-row chunks cover the prompt");
+            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+                .expect("GPU decode probe after last-row prefill");
+            assert_logits_close("last-row probe", &got, &probe_reference, tolerance);
         }
-        assert_eq!(base, tokens.len(), "last-row chunks cover the prompt");
-        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
-            .expect("GPU decode probe after last-row prefill");
-        assert_logits_close("last-row probe", &got, &probe_reference);
 
         weights.free_gpu(&mut gpu);
         state.free_gpu(&mut gpu);
@@ -1605,28 +1705,11 @@ mod tests {
     #[ignore = "requires a gfx1151 GPU"]
     fn q8_projection_rows_match_gemv_gpu() {
         let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = true;
         // Two full calls and a single-row tail. At this shape a batched call of
         // more than eight rows does not give the bits of the one-row kernel.
         let (rows, m, k) = (17usize, 3072usize, 768usize);
-        // Q8_0 blocks: one F16 scale and 32 int8 codes.
-        let mut raw = vec![0u8; m * k / 32 * 34];
-        for (i, block) in raw.as_chunks_mut::<34>().0.iter_mut().enumerate() {
-            block[..2].copy_from_slice(&0x1c00u16.to_le_bytes());
-            for (j, code) in block[2..].iter_mut().enumerate() {
-                *code = (i * 31 + j * 7) as u8;
-            }
-        }
-        let w = WeightTensor {
-            buf: gpu.upload_raw(&raw, &[raw.len()]).expect("upload weight"),
-            gpu_dtype: DType::Q8_0,
-            m,
-            k,
-            row_stride: 0,
-            awq_scale: None,
-            lloyd_lut_e4m3: None,
-            lloyd_lut_f16: None,
-            lloyd_lut_c16: None,
-        };
+        let (_, w) = q8_test_weight(&gpu, m, k);
         let x_host: Vec<u8> = (0..rows * k)
             .flat_map(|i| (((i * 1237) % 2001) as f32 / 1000.0 - 1.0).to_ne_bytes())
             .collect();
@@ -1654,6 +1737,109 @@ mod tests {
         gpu.free_tensor(y).expect("free y");
         gpu.free_tensor(x).expect("free x");
         gpu.free_tensor(w.buf).expect("free weight");
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn q8_projection_matrix_route_is_close_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = false;
+        for (m, k) in [
+            (3072usize, 768usize),
+            (256usize, 2560usize),
+            (4096usize, 1024usize),
+        ] {
+            let (raw, w) = q8_test_weight(&gpu, m, k);
+            let weights = q8_test_dequantized(&raw, m, k);
+            let mut largest_ratio = 0.0f64;
+            for rows in [9usize, 16, 17, 63, 64] {
+                let initial = q8_test_activations(rows, k, 0);
+                let stale = q8_test_activations(rows, k, 1);
+                assert_ne!(initial, stale, "stale-input pass must change x");
+                let x = gpu.alloc_tensor(&[rows * k], DType::F32).expect("x");
+                let y = gpu
+                    .alloc_tensor(&[(rows + 1) * m], DType::F32)
+                    .expect("y with sentinel row");
+                let y_active = y.sub_offset(0, rows * m);
+                let reference_y = gpu
+                    .alloc_tensor(&[rows * m], DType::F32)
+                    .expect("reference y");
+
+                for (pass, inputs) in [&initial, &stale].into_iter().enumerate() {
+                    let x_host: Vec<u8> = inputs
+                        .iter()
+                        .flat_map(|value| value.to_ne_bytes())
+                        .collect();
+                    gpu.upload_stream_ordered(&x.buf, &x_host)
+                        .expect("upload x");
+                    let sentinel = f32::from_bits(0x7fc0_1234);
+                    let y_host: Vec<u8> = (0..(rows + 1) * m)
+                        .flat_map(|_| sentinel.to_ne_bytes())
+                        .collect();
+                    gpu.upload_stream_ordered(&y.buf, &y_host)
+                        .expect("fill y and sentinel row");
+                    q8_projection(&mut gpu, &w, &x, &y_active, rows)
+                        .expect("matrix-route projection");
+
+                    for row in 0..rows {
+                        let x_row = x.sub_offset(row * k, k);
+                        let y_row = reference_y.sub_offset(row * m, m);
+                        q8_projection(&mut gpu, &w, &x_row, &y_row, 1)
+                            .expect("one-row reference projection");
+                    }
+                    let matrix = gpu.download_f32(&y).expect("download matrix y");
+                    let reference = gpu
+                        .download_f32(&reference_y)
+                        .expect("download reference y");
+                    for (i, value) in matrix[rows * m..].iter().enumerate() {
+                        assert_eq!(
+                            value.to_bits(),
+                            sentinel.to_bits(),
+                            "sentinel row changed at output index {}",
+                            rows * m + i
+                        );
+                    }
+
+                    for row in 0..rows {
+                        for col in 0..m {
+                            let matrix_value = matrix[row * m + col];
+                            let reference_value = reference[row * m + col];
+                            let error = (matrix_value as f64 - reference_value as f64).abs();
+                            let weight_row = &weights[col * k..(col + 1) * k];
+                            let input_row = &inputs[row * k..(row + 1) * k];
+                            let sum = weight_row
+                                .iter()
+                                .zip(input_row)
+                                .map(|(&weight, &input)| (weight * f64::from(input)).abs())
+                                .sum::<f64>();
+                            let bound = 1.25 * 2f64.powi(-10) * sum;
+                            assert!(
+                                error <= bound,
+                                "m={m}, k={k}, rows={rows}, row={row}, output index={col}, matrix={matrix_value}, reference={reference_value}, bound={bound}, error={error}, pass={pass}"
+                            );
+                            let ratio = if bound == 0.0 {
+                                if error == 0.0 {
+                                    0.0
+                                } else {
+                                    f64::INFINITY
+                                }
+                            } else {
+                                error / bound
+                            };
+                            if ratio > largest_ratio {
+                                largest_ratio = ratio;
+                            }
+                        }
+                    }
+                }
+
+                gpu.free_tensor(reference_y).expect("free reference y");
+                gpu.free_tensor(y).expect("free y");
+                gpu.free_tensor(x).expect("free x");
+            }
+            eprintln!("q8 matrix route m={m}, k={k}: largest error/bound ratio {largest_ratio}");
+            gpu.free_tensor(w.buf).expect("free weight");
+        }
     }
 
     #[test]

@@ -145,6 +145,10 @@ fn load_indexed_small_topk(
     topk: usize,
     max_ctx: usize,
 ) -> (SmallModelFile, NemochonkWeights, NemochonkState) {
+    // These tests check the attention index against the oracle at decode
+    // tolerance, so prompt chunks take the exact Q8 loop here. The matrix
+    // route rounds to F16 and has its own tolerance in the forward tests.
+    std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = true;
     let fixture = SmallModelFile::new_with_indexer_topk(tag, topk);
     let mut hfq = HfqFile::open(&fixture.path).expect("open indexed small HFQ for GPU");
     let weights =
