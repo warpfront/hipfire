@@ -29,6 +29,7 @@ run() {
     "$@" || failed+=("$*")
 }
 
+# ci-gates.sh unsets git's local env vars; this script relies on that (HIPF-1792).
 run bash scripts/ci-gates.sh "${1:-origin/beta}"
 if cargo deny --version >/dev/null 2>&1; then
     run cargo deny check bans licenses sources
