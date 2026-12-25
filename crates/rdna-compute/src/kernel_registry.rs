@@ -704,6 +704,39 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         kernels::ATTENTION_FLASH_Q8_0_REDUCE_SRC,
         ["attention_flash_q8_0_reduce"]
     );
+    // Row-exact slotted Q8 flash pair and ring write (HIPF-1793), gated off
+    // by default behind HIPFIRE_Q8_SLOT_ROWS_EXACT (attention.rs
+    // `attention_flash_q8_0_rows_exact_slots`,
+    // `kv_cache_write_q8_0_ring_slots`). The runtime admission is gfx1151
+    // only (arch_caps::q8_slot_rows_exact_enabled), so the inventory entries
+    // are gfx1151 only as well. The launcher strips the kv_slot_desc_paged.h
+    // include and prepends KV_SLOT_DESC_PAGED_H, so the registered source is
+    // the post-strip text the ensure_kernel call supplies.
+    if crate::arch_caps::q8_slot_rows_exact_enabled(arch) {
+        add!(
+            "attention_flash_q8_0_tile_rows_exact",
+            kernels::kv_slot_desc_source(kernels::ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_SRC, true),
+            ["attention_flash_q8_0_tile_rows_exact"]
+        );
+        add!(
+            "attention_flash_q8_0_tile_rows_exact_dpp_gfx1151",
+            kernels::kv_slot_desc_source(
+                kernels::ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_DPP_GFX1151_SRC,
+                true
+            ),
+            ["attention_flash_q8_0_tile_rows_exact"]
+        );
+        add!(
+            "attention_flash_q8_0_reduce_rows_exact",
+            kernels::ATTENTION_FLASH_Q8_0_REDUCE_ROWS_EXACT_SRC,
+            ["attention_flash_q8_0_reduce_rows_exact"]
+        );
+        add!(
+            "kv_cache_write_q8_0_ring_slots",
+            kernels::kv_slot_desc_source(kernels::KV_CACHE_WRITE_Q8_0_RING_SLOTS_SRC, true),
+            ["kv_cache_write_q8_0_ring_slots"]
+        );
+    }
     // Gemma 4 decode twins of the two modules above (attention.rs
     // `attention_flash_q8_0_windowed_impl` with `gemma_tiles`).
     add!(

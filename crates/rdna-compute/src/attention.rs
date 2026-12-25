@@ -12898,6 +12898,317 @@ impl Gpu {
         }
         Ok(())
     }
+
+    /// Admission for the row-exact slotted Q8 flash pair (HIPF-1793).
+    ///
+    /// True only where the singleton decode route itself runs the plain
+    /// `attention_flash_q8_0_tile` + `attention_flash_q8_0_reduce` pair, so
+    /// the rows-exact twins reproduce the singleton arithmetic bitwise:
+    /// gfx1151, head_dim 128/256/512 (the hd64 twin and the non-multiple-of-
+    /// 128 `attention_q8_0_kv` fallback are not ported), and not the gfx1151
+    /// GQA decode pair shape, which the singleton routes to its own kernels.
+    /// `max_seq` is one slot's capacity (uniform across slots); `window` is
+    /// the sliding-window span, `<= 0` full causal. The DPP tile switch is
+    /// mirrored by the launcher, not refused here.
+    pub fn attention_flash_q8_0_rows_exact_slots_admitted(
+        &self,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        max_seq: usize,
+        window: i32,
+    ) -> bool {
+        if !self.arch_caps.is_gfx1151()
+            || rows == 0
+            || n_heads == 0
+            || n_kv_heads == 0
+            || n_heads % n_kv_heads != 0
+            || !matches!(head_dim, 128 | 256 | 512)
+            || max_seq == 0
+            || window < 0
+        {
+            return false;
+        }
+        let tile_size = q8_flash_tile_size(&self.arch, n_heads, n_kv_heads, head_dim, max_seq);
+        !q8_decode_attn_gqa_gfx1151_admitted(self, n_heads, n_kv_heads, head_dim, tile_size, window)
+    }
+
+    /// Ring-addressed slotted Q8_0 KV write (HIPF-1793). Each row quantizes
+    /// its K or V row with the singleton writer's arithmetic and stores it in
+    /// its own slot slab at `pos % cache_capacity` (`window > 0`, the singleton
+    /// sliding decode contract) or at `pos` (`window <= 0`, the singleton full
+    /// decode contract). `cache_capacity` is one slot's capacity, uniform
+    /// across slots; the descriptors supply only the slab base addresses.
+    /// Grid [total_blocks, batch_size], block 32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_cache_write_q8_0_ring_slots(
+        &mut self,
+        dst: &GpuTensor,
+        src: &GpuTensor,
+        positions: &GpuTensor,
+        n_kv_heads: usize,
+        head_dim: usize,
+        batch_size: usize,
+        slot_descs: &GpuTensor,
+        row_slot: &GpuTensor,
+        use_v_base: bool,
+        window: i32,
+        cache_capacity: usize,
+    ) -> HipResult<()> {
+        const NAME: &str = "kv_cache_write_q8_0_ring_slots";
+        self.bind_thread()?;
+        // The runtime hipcc compile has no -I to kernels/src: strip the
+        // kv_slot_desc_paged.h include and prepend the header text (same
+        // mechanism as the other slot-engine descriptor kernels). The
+        // descriptors are the slot engine's 32-byte paged format
+        // (block_table null = legacy contiguous mode).
+        let src_text =
+            kernels::kv_slot_desc_source(kernels::KV_CACHE_WRITE_Q8_0_RING_SLOTS_SRC, true);
+        self.ensure_kernel(NAME, &src_text, NAME)?;
+        let mut d = dst.buf.as_ptr();
+        let mut s = src.buf.as_ptr();
+        let mut p = positions.buf.as_ptr();
+        let mut nkv = n_kv_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut bs = batch_size as i32;
+        let mut desc_ptr = slot_descs.buf.as_ptr();
+        let mut rs_ptr = row_slot.buf.as_ptr();
+        let mut vb = use_v_base as i32;
+        let mut wn = window;
+        let mut cap = cache_capacity as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut d as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+            &mut p as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut desc_ptr as *mut _ as *mut c_void,
+            &mut rs_ptr as *mut _ as *mut c_void,
+            &mut vb as *mut _ as *mut c_void,
+            &mut wn as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
+        ];
+        let total_blocks = (n_kv_heads * head_dim / 32) as u32;
+        let kv_row_bytes = n_kv_heads * head_dim * 4;
+        let (s_base, p_base, rs_base) = (s, p, rs_ptr);
+        for (off, len) in row_launch_chunks(batch_size) {
+            s = shift_row_ptr(s_base, off, kv_row_bytes);
+            p = shift_row_ptr(p_base, off, 4);
+            rs_ptr = shift_row_ptr(rs_base, off, 4);
+            bs = len as i32;
+            self.launch_maybe_blob(
+                NAME,
+                [total_blocks, len as u32, 1],
+                [32, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(d);
+                    b.push_ptr(s);
+                    b.push_ptr(p);
+                    b.push_i32(nkv);
+                    b.push_i32(hd);
+                    b.push_i32(bs);
+                    b.push_ptr(desc_ptr);
+                    b.push_ptr(rs_ptr);
+                    b.push_i32(vb);
+                    b.push_i32(wn);
+                    b.push_i32(cap);
+                    b
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Row-exact slotted Q8 flash attention (HIPF-1793): the singleton decode
+    /// tile + reduce pair, launched once for all rows over their own slot
+    /// slabs. Per-row outputs are bitwise identical to launching
+    /// `attention_flash_q8_0_windowed` on each row's slot slab viewed as a
+    /// standalone cache of capacity `max_seq` (one slot's capacity, uniform
+    /// across slots) at that row's position, with the same `window`.
+    ///
+    /// `positions` holds the logical position of each of the `batch_size`
+    /// rows; `slot_descs`/`row_slot` address each row's K/V slab. `partials`
+    /// must hold at least one row of partials
+    /// (`n_heads * max_tiles * (2 + head_dim)` floats, `max_tiles` from
+    /// `max_seq` and the same tile size `q8_flash_tile_size` resolves for the
+    /// singleton route); the launcher chunks the rows to fit it. Rows whose
+    /// position exceeds `max_seq` are served by the ring scan when
+    /// `window > 0`; with `window <= 0` every `positions[r] + 1` must not
+    /// exceed `max_seq` (producer invariant, as on the singleton route).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_flash_q8_0_rows_exact_slots(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &GpuTensor,
+        v_cache: &GpuTensor,
+        out: &GpuTensor,
+        positions: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        batch_size: usize,
+        partials: &GpuTensor,
+        window: i32,
+        slot_descs: &GpuTensor,
+        row_slot: &GpuTensor,
+    ) -> HipResult<()> {
+        const TILE: &str = "attention_flash_q8_0_tile_rows_exact";
+        const REDUCE: &str = "attention_flash_q8_0_reduce_rows_exact";
+        if !self.attention_flash_q8_0_rows_exact_slots_admitted(
+            n_heads, n_kv_heads, head_dim, batch_size, max_seq, window,
+        ) {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "unsupported row-exact slot attention geometry",
+            ));
+        }
+        self.bind_thread()?;
+        let tile_size = q8_flash_tile_size(&self.arch, n_heads, n_kv_heads, head_dim, max_seq);
+        let max_tiles = max_seq.div_ceil(tile_size);
+        let stride = 2 + head_dim;
+        // One row of partials must fit; the launcher chunks the rows to the
+        // buffer, like the other slotted launchers.
+        let row_elems = n_heads
+            .checked_mul(max_tiles)
+            .and_then(|n| n.checked_mul(stride))
+            .ok_or_else(|| hip_bridge::HipError::new(1, "row-exact partials extent overflows"))?;
+        let partials_elems = partials.buf.size() / 4;
+        if partials_elems < row_elems {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "row-exact slot attention partials buffer holds less than one row",
+            ));
+        }
+        let rows_per_chunk = (partials_elems / row_elems).max(1).min(batch_size);
+        // Mirror the singleton launcher's DPP tile selection so the
+        // row-exact arithmetic matches the singleton in both modes.
+        let dpp = self.arch_caps.is_gfx1151()
+            && hipfire_config::developer_var("HIPFIRE_GFX1151_ATTENTION_TILE_DPP").as_deref()
+                == Ok("1");
+        let (tile_module, tile_src) = if dpp {
+            (
+                "attention_flash_q8_0_tile_rows_exact_dpp_gfx1151",
+                kernels::ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_DPP_GFX1151_SRC,
+            )
+        } else {
+            (TILE, kernels::ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_SRC)
+        };
+        let tile_src = kernels::kv_slot_desc_source(tile_src, true);
+        self.ensure_kernel(tile_module, &tile_src, TILE)?;
+        let reduce_src = kernels::ATTENTION_FLASH_Q8_0_REDUCE_ROWS_EXACT_SRC;
+        self.ensure_kernel(REDUCE, reduce_src, REDUCE)?;
+
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        // The kernels index q, out, positions and row_slot by the GLOBAL row
+        // (batch_offset + local row), so those pointers stay at the batch
+        // base; only the partials buffer is reused per chunk with local row
+        // indexing, as the kernel indexes partials by the local row.
+        let q_ptr = q.buf.as_ptr();
+        let out_ptr = out.buf.as_ptr();
+        let pos_ptr = positions.buf.as_ptr();
+        let rs_ptr = row_slot.buf.as_ptr();
+        let p_ptr = partials.buf.as_ptr();
+        let k_ptr = k_cache.buf.as_ptr();
+        let v_ptr = v_cache.buf.as_ptr();
+        let desc_ptr = slot_descs.buf.as_ptr();
+        for chunk_start in (0..batch_size).step_by(rows_per_chunk) {
+            let chunk_rows = rows_per_chunk.min(batch_size - chunk_start);
+            let nh = n_heads as i32;
+            let nkv = n_kv_heads as i32;
+            let hd = head_dim as i32;
+            let ms = max_seq as i32;
+            let sc = scale;
+            let ts = tile_size as i32;
+            let wn = window;
+            let bo = chunk_start as i32;
+            let mt = max_tiles as i32;
+            // ── Tile kernel ── grid [n_heads, max_tiles, chunk_rows]. The
+            // full superset grid is graph/replay-safe: the kernel returns
+            // early for tiles past the row's own seq_len, as the singleton
+            // tile does.
+            let mut tile_params: Vec<*mut c_void> = vec![
+                &q_ptr as *const _ as *mut c_void,
+                &k_ptr as *const _ as *mut c_void,
+                &v_ptr as *const _ as *mut c_void,
+                &p_ptr as *const _ as *mut c_void,
+                &pos_ptr as *const _ as *mut c_void,
+                &nh as *const _ as *mut c_void,
+                &nkv as *const _ as *mut c_void,
+                &hd as *const _ as *mut c_void,
+                &ms as *const _ as *mut c_void,
+                &sc as *const _ as *mut c_void,
+                &ts as *const _ as *mut c_void,
+                &wn as *const _ as *mut c_void,
+                &bo as *const _ as *mut c_void,
+                &desc_ptr as *const _ as *mut c_void,
+                &rs_ptr as *const _ as *mut c_void,
+            ];
+            self.launch_maybe_blob(
+                TILE,
+                [n_heads as u32, max_tiles as u32, chunk_rows as u32],
+                [32, 1, 1],
+                ((tile_size + head_dim) * 4) as u32,
+                &mut tile_params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(q_ptr);
+                    b.push_ptr(k_ptr);
+                    b.push_ptr(v_ptr);
+                    b.push_ptr(p_ptr);
+                    b.push_ptr(pos_ptr);
+                    b.push_i32(nh);
+                    b.push_i32(nkv);
+                    b.push_i32(hd);
+                    b.push_i32(ms);
+                    b.push_f32(sc);
+                    b.push_i32(ts);
+                    b.push_i32(wn);
+                    b.push_i32(bo);
+                    b.push_ptr(desc_ptr);
+                    b.push_ptr(rs_ptr);
+                    b
+                },
+            )?;
+            // ── Reduce kernel ── grid [n_heads, chunk_rows]
+            let mut red_params: Vec<*mut c_void> = vec![
+                &p_ptr as *const _ as *mut c_void,
+                &out_ptr as *const _ as *mut c_void,
+                &nh as *const _ as *mut c_void,
+                &hd as *const _ as *mut c_void,
+                &pos_ptr as *const _ as *mut c_void,
+                &ts as *const _ as *mut c_void,
+                &mt as *const _ as *mut c_void,
+                &bo as *const _ as *mut c_void,
+            ];
+            self.launch_maybe_blob(
+                REDUCE,
+                [n_heads as u32, chunk_rows as u32, 1],
+                [256, 1, 1],
+                (max_tiles * 4) as u32,
+                &mut red_params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(p_ptr);
+                    b.push_ptr(out_ptr);
+                    b.push_i32(nh);
+                    b.push_i32(hd);
+                    b.push_ptr(pos_ptr);
+                    b.push_i32(ts);
+                    b.push_i32(mt);
+                    b.push_i32(bo);
+                    b
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Native fp8-E4M3 flash decode (F slice, gfx1201-only): tile + shared
     /// f32 reduce, mirroring `attention_flash_q8_0_windowed_impl` at window=0
     /// (Qwen dense has no sliding window; fp8 has no ring variant, so the

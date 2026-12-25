@@ -1487,3 +1487,6 @@ required-features = ["lab"]
 [[example]]
 name = "bench_lane_slots_vs_arena"
 required-features = ["lab"]
+[[example]]
+name = "q8_slot_rows_exact_oracle"
+required-features = ["lab"]

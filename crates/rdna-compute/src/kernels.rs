@@ -9298,6 +9298,38 @@ pub const ATTENTION_FLASH_Q8_0_TILE_DPP_GFX1151_SRC: &str = concat!(
     include_str!("../../../kernels/src/attention_flash_q8_0_tile.hip")
 );
 
+/// Row-exact slotted flash tile (HIPF-1793): the singleton decode tile
+/// arithmetic verbatim, with per-row positions, Q rows, slot-descriptor K/V
+/// slab bases and per-row partials. Grid [n_heads, launch_tiles, chunk_rows].
+/// Pair with [`ATTENTION_FLASH_Q8_0_REDUCE_ROWS_EXACT_SRC`]. The launcher
+/// strips the `kv_slot_desc_paged.h` include and prepends
+/// [`KV_SLOT_DESC_PAGED_H`] (the runtime hipcc compile has no -I to
+/// kernels/src); the descriptors are the slot engine's 32-byte paged format.
+pub const ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_SRC: &str =
+    include_str!("../../../kernels/src/attention_flash_q8_0_tile_rows_exact.hip");
+
+/// DPP twin of [`ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_SRC`]: the same body
+/// with `HIPFIRE_GFX1151_ATTENTION_TILE_DPP_REDUCE`, selected under the same
+/// `HIPFIRE_GFX1151_ATTENTION_TILE_DPP` switch as the singleton DPP tile so
+/// the row-exact route matches the singleton arithmetic in both modes.
+pub const ATTENTION_FLASH_Q8_0_TILE_ROWS_EXACT_DPP_GFX1151_SRC: &str = concat!(
+    "#define HIPFIRE_GFX1151_ATTENTION_TILE_DPP_REDUCE 1\n",
+    include_str!("../../../kernels/src/attention_flash_q8_0_tile_rows_exact.hip")
+);
+
+/// Row-exact slotted flash reduce (HIPF-1793): the singleton decode reduce
+/// arithmetic verbatim, with per-row positions, partials rows and output
+/// rows. Grid [n_heads, chunk_rows].
+pub const ATTENTION_FLASH_Q8_0_REDUCE_ROWS_EXACT_SRC: &str =
+    include_str!("../../../kernels/src/attention_flash_q8_0_reduce_rows_exact.hip");
+
+/// Ring-addressed slotted Q8_0 KV write (HIPF-1793): the batched slotted
+/// writer's quantization verbatim, writing each row at pos % cache_capacity
+/// (window > 0) or pos (window <= 0) inside its own slot slab, matching the
+/// singleton ring/plain writers. Grid [total_blocks, batch_size].
+pub const KV_CACHE_WRITE_Q8_0_RING_SLOTS_SRC: &str =
+    include_str!("../../../kernels/src/kv_cache_write_q8_0_ring_slots.hip");
+
 /// Flash attention reduce kernel — combines tile partials via online softmax
 /// correction. Grid: [n_heads]. Reads per-tile {max, sum, out[head_dim]},
 /// combines across tiles, normalizes, writes final output.
