@@ -10,6 +10,7 @@
 //! [`Speculator`] trait, and [`build_dflash_speculator`] (its env-resolving
 //! constructor). All types here are qwen35 + runtime types — no loader types —
 //! so the loader only calls in; it never owns the DFlash mechanics.
+use crate::lane_windows::DflashWindowDrafter;
 use crate::qwen35::{self, DeltaNetState, Qwen35Config, Qwen35Scratch, Qwen35Weights, StateQuant};
 use crate::speculative::{
     apply_host_ar_trunc, bytes_fit_admitted_context, sample_categorical,
@@ -2761,7 +2762,11 @@ impl DflashSpeculator {
         self.lookup = state;
     }
 
-    /// Drop an armed lookup once VMM DFlash lanes are staged for this load,
+    pub(crate) fn window_lane_is_greedy(&self) -> bool {
+        self.sample_temp <= 1e-6 && self.sample_cactus == 0.0
+    }
+
+    /// Drop an armed lookup once Qwen3.5 DFlash window lanes are staged,
     /// printing `[dflash] lookup: off (<why>)`. Lanes never run lookup and a
     /// request can move between the singleton and a lane mid-decode, so an
     /// armed singleton would make a request's text depend on server load
@@ -3050,14 +3055,16 @@ impl Speculator for DflashSpeculator {
         Ok(true)
     }
 
+    /// A vacant speculator (its state moved into a window lane) rebuilds it
+    /// on the next `prefill` (`ensure_live`), before any step: the request
+    /// plan treats it as live.
     fn supports_ar_step(&self) -> bool {
-        self.df.is_some()
+        self.df.is_some() || self.vacant.is_some()
     }
 
-    /// The driver owns speculate-vs-AR while the singleton lane state is
-    /// present (a vacant speculator has no AR step).
+    /// The driver owns speculate-vs-AR, as [`Self::supports_ar_step`].
     fn floor_control(&mut self) -> hipfire_runtime::spec::FloorControl<'_> {
-        if self.df.is_some() {
+        if self.supports_ar_step() {
             hipfire_runtime::spec::FloorControl::Driver(&mut self.floor)
         } else {
             hipfire_runtime::spec::FloorControl::Unsupported
@@ -3682,6 +3689,23 @@ impl Speculator for DflashSpeculator {
             Some(df) => df.verify_pm4.report_json(),
             None => DflashVerifyPm4::disabled("singleton lane state vacant").report_json(),
         })
+    }
+
+    fn fork_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn hipfire_runtime::lane_store::LaneDrafter>, String>> {
+        let assets = match self.vmm_assets() {
+            Ok(assets) => assets,
+            Err(error) => return Some(Err(error)),
+        };
+        if !(2..=63).contains(&assets.block_size) {
+            return Some(Err(format!(
+                "Qwen3.5 DFlash window block {} outside 2..=63",
+                assets.block_size
+            )));
+        }
+        Some(Ok(Box::new(DflashWindowDrafter::new(assets.block_size))))
     }
 
     fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

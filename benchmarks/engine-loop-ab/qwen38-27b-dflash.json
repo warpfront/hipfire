@@ -1,0 +1,54 @@
+{
+  "name": "qwen38-27b-dflash",
+  "eos_ids": [
+    248046,
+    248044
+  ],
+  "model": "~/.hipfire/models/qwen3.8-27b.mq4-xts",
+  "load": {
+    "max_seq": 8192,
+    "draft": "~/.hipfire/models/qwen38-27b-dflash-mq4.hfq"
+  },
+  "max_tokens": 64,
+  "perf_decode_tokens": 128,
+  "expect_engine": true,
+  "conc": {
+    "ack_exact_greedy": true,
+    "k": "1,2,4",
+    "workloads": [
+      "stateless"
+    ],
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "args": [
+      "--num-prompts",
+      "16",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "8192",
+      "--spec",
+      "dflash"
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ]
+  },
+  "env": {
+    "HIPFIRE_DFLASH_LOOKUP": "0"
+  }
+}

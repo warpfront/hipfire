@@ -1,0 +1,52 @@
+{
+  "name": "qwen38-27b-mtp",
+  "eos_ids": [
+    248046,
+    248044
+  ],
+  "model": "~/.hipfire/models/qwen3.8-27b.mq4-xts",
+  "load": {
+    "max_seq": 8192,
+    "mtp": "~/.hipfire/models/qwen3.8-27b.mtp",
+    "mtp_mode": "on"
+  },
+  "max_tokens": 64,
+  "perf_decode_tokens": 128,
+  "expect_engine": true,
+  "conc": {
+    "ack_exact_greedy": true,
+    "k": "1,2,4",
+    "workloads": [
+      "stateless"
+    ],
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "args": [
+      "--num-prompts",
+      "16",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "8192",
+      "--spec",
+      "mtp"
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ]
+  }
+}

@@ -173,6 +173,7 @@ pub(super) fn run_lane_epoch(
             let (head, hidden) = match rows.capture {
                 LaneCapture::Head { output, .. } => (Some(output), None),
                 LaneCapture::Hidden(hidden) => (None, Some(hidden)),
+                LaneCapture::Own => return Err("gemma4 lanes keep no own window outputs".into()),
             };
             forward::forward_lane_rows(
                 cfg,
@@ -419,7 +420,7 @@ mod tests {
     const MODES: [LaneRowExact; 3] = [Off, Greedy, GreedySeeded];
 
     fn ack(mixed: bool, windows: bool, sampled: bool, mode: LaneRowExact) -> ExactAck {
-        lane_rows_exact(mixed, windows, sampled, mode, 64)
+        lane_rows_exact(mixed, windows, false, sampled, mode, 64)
     }
 
     /// The load ack's `continuous_batch_exact` must be false exactly when

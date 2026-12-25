@@ -229,6 +229,8 @@ struct AutoLoopLoad<'a> {
     /// `Some((engine_auto_supported, deepseek4_admits_ok))` when a
     /// single-device DeepSeek4 bundle is loaded.
     deepseek4: Option<(bool, bool)>,
+    /// [`qwen35_auto_text`] of the load.
+    qwen35_text: bool,
 }
 
 /// Pure carrier- and route-selection wiring for [`select_auto_loop`].
@@ -256,6 +258,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             qwen2_ar,
             dots_ocr_text_ar,
             load.lfm2_text,
+            load.qwen35_text,
         )
     })
 }
@@ -281,6 +284,12 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
             deepseek4: m
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
+            qwen35_text: qwen35_auto_text(
+                m.qwen35().is_some(),
+                m.pp <= 1 && m.ep.is_none(),
+                m.vision_weights().is_some(),
+                m.speculator.as_ref().map(|s| s.name()),
+            ),
         }),
         gpu_arch,
     )
@@ -330,6 +339,20 @@ fn lfm2_auto_text(
         && hipfire_arch_lfm2moe::engine_auto_formats_supported(cfg, weights).is_ok()
 }
 
+/// Whether `auto` runs a Qwen3.5 load's text routes (AR, MTP) on the engine:
+/// single device, no vision tower, no drafter or the MTP drafter. A DFlash
+/// load stays on legacy: its window lanes verify slower than serial windows
+/// on gfx1151 (HIPF-1597). Image turns of a VL load stay on legacy until
+/// their own gate passes (HIPF-1288).
+fn qwen35_auto_text(
+    is_qwen35: bool,
+    single_device: bool,
+    vision: bool,
+    drafter: Option<&str>,
+) -> bool {
+    is_qwen35 && single_device && !vision && drafter.is_none_or(|name| name == "mtp")
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
 /// HIPF-522/HIPF-865), Maple-Preview on gfx1151 (AR; HIPF-1284), and LFM2.5 text
@@ -342,6 +365,9 @@ fn lfm2_auto_text(
 /// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
 /// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
+/// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
+/// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
+#[allow(clippy::too_many_arguments)]
 fn auto_runs_engine(
     gemma4: bool,
     maple: bool,
@@ -351,12 +377,14 @@ fn auto_runs_engine(
     qwen2_ar: bool,
     dots_ocr_text_ar: bool,
     lfm2_text: bool,
+    qwen35_text: bool,
 ) -> bool {
+    let gfx1151 = gpu_arch == "gfx1151";
     gemma4
         || deepseek4_ar
         || qwen2_ar
         || dots_ocr_text_ar
-        || ((maple || lfm2_text) && gpu_arch == "gfx1151")
+        || ((maple || lfm2_text || qwen35_text) && gfx1151)
         || qwen4.is_some_and(|p| p.is_flash_next())
 }
 
@@ -1538,7 +1566,17 @@ mod tests {
         for arch in ["gfx1151", "gfx1100", "gfx1201"] {
             for p in [P::FlashNext, P::FlashNextArOnly, P::FlashNextStockMtp] {
                 assert!(
-                    auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
+                    auto_runs_engine(
+                        false,
+                        false,
+                        Some(&p),
+                        arch,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false
+                    ),
                     "{p:?} {arch}"
                 );
             }
@@ -1548,38 +1586,53 @@ mod tests {
             });
             for p in [P::Moe35bA3b, synthetic] {
                 assert!(
-                    !auto_runs_engine(false, false, Some(&p), arch, false, false, false, false),
+                    !auto_runs_engine(
+                        false,
+                        false,
+                        Some(&p),
+                        arch,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false
+                    ),
                     "{p:?} {arch}"
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false, false),
+                auto_runs_engine(true, false, None, arch, false, false, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false, false),
+                auto_runs_engine(false, true, None, arch, false, false, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, true),
+                auto_runs_engine(false, false, None, arch, false, false, false, true, false),
                 arch == "gfx1151",
                 "LFM2 text {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false, false),
+                auto_runs_engine(false, false, None, arch, true, false, false, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false, false),
+                auto_runs_engine(false, false, None, arch, false, true, false, false, false),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true, false),
+                auto_runs_engine(false, false, None, arch, false, false, true, false, false),
                 "dots-ocr {arch}"
             );
+            assert_eq!(
+                auto_runs_engine(false, false, None, arch, false, false, false, false, true),
+                arch == "gfx1151",
+                "Qwen3.5 text {arch}"
+            );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false, false, false, false),
+                !auto_runs_engine(false, false, None, arch, false, false, false, false, false),
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
@@ -1629,6 +1682,7 @@ mod tests {
             lfm2_text: false,
             qwen4_profile: None,
             deepseek4: None,
+            qwen35_text: false,
         };
 
         for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
@@ -1686,6 +1740,18 @@ mod tests {
                     gpu_arch
                 ),
                 "dots-ocr with speculator must stay legacy on {gpu_arch}"
+            );
+
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        qwen35_text: true,
+                        ..plain(5)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151",
+                "Qwen3.5 text {gpu_arch}"
             );
 
             // Gemma 4, Maple-Preview (gfx1151 only), Qwen4 Flash-Next and gated DeepSeek4 AR.
@@ -2505,12 +2571,23 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_routes_are_opt_in_only_and_do_not_flip_auto() {
+    fn qwen35_auto_takes_single_device_ar_and_mtp_text_loads_only() {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenAr));
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
-        // Slice 1 keeps `auto` on legacy for Qwen3.5: no family condition holds for it.
-        assert!(!auto_runs_engine(
-            false, false, None, "gfx1151", false, false, false, false
-        ));
+        assert!(qwen35_auto_text(true, true, false, None), "AR");
+        assert!(qwen35_auto_text(true, true, false, Some("mtp")), "MTP");
+        assert!(
+            !qwen35_auto_text(true, true, false, Some("dflash")),
+            "DFlash"
+        );
+        assert!(
+            !qwen35_auto_text(true, false, false, None),
+            "PP or dense TP"
+        );
+        assert!(!qwen35_auto_text(true, true, true, None), "vision tower");
+        assert!(
+            !qwen35_auto_text(false, true, false, None),
+            "another family"
+        );
     }
 }

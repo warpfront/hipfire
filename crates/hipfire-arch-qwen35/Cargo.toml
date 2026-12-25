@@ -199,3 +199,8 @@ required-features = ["deltanet"]
 name = "dflash_prompt_end_state_equality"
 path = "tests/dflash_prompt_end_state_equality.rs"
 required-features = ["deltanet"]
+
+[[test]]
+name = "dflash_vacant_floor_hw"
+path = "tests/dflash_vacant_floor_hw.rs"
+required-features = ["deltanet"]

@@ -825,11 +825,8 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
-        let qwen_inputs = (matches!(
-            route,
-            GenerationRoute::Qwen4Ar | GenerationRoute::MiniMaxAr | GenerationRoute::LfmAr
-        ) && drafter.is_some())
-        .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        let qwen_inputs = (routes_per_request(route) && drafter.is_some())
+            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
             .original_msg
@@ -1066,6 +1063,10 @@ impl Driver {
             logprobs,
             &self.gpu_arch,
             drafter,
+            req.original_msg
+                .get("cactus_delta")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
         );
         let (spec, declined) = match spec {
             Ok(spec) => (Some(spec), None),
@@ -1466,6 +1467,7 @@ fn speculative(
     logprobs: bool,
     gpu_arch: &str,
     drafter: Option<&dyn Speculator>,
+    cactus_delta: f32,
 ) -> Result<SpecRequest, Option<String>> {
     // `Err(None)`: no drafter; `Err(Some(reason))`: the request decodes AR.
     let drafter = drafter.ok_or(None)?;
@@ -1489,7 +1491,10 @@ fn speculative(
         });
     }
     match route {
-        GenerationRoute::Qwen4Spec | GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec => {
+        GenerationRoute::Qwen4Spec
+        | GenerationRoute::MiniMaxSpec
+        | GenerationRoute::LfmSpec
+        | GenerationRoute::QwenDflash => {
             if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
                 return Err(Some(reason));
             }
@@ -1503,7 +1508,13 @@ fn speculative(
                 sampler,
                 u64::from(seed),
                 stops,
-                0.0,
+                // The Qwen3.5 DFlash request's CACTUS delta, as legacy
+                // `generate_spec` passes it (the selector refuses a nonzero one).
+                if route == GenerationRoute::QwenDflash {
+                    cactus_delta
+                } else {
+                    0.0
+                },
             );
             if !crate::common::spec_ctx_request_fits(
                 prompt_len,
@@ -1851,6 +1862,54 @@ fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
             }
         }
         _ => {}
+    }
+}
+
+/// AR routes whose loaded drafter picks each request's route as the singleton
+/// selector does; Qwen3.5 DFlash and MTP windows since HIPF-1597.
+fn routes_per_request(route: GenerationRoute) -> bool {
+    matches!(
+        route,
+        GenerationRoute::Qwen4Ar
+            | GenerationRoute::MiniMaxAr
+            | GenerationRoute::LfmAr
+            | GenerationRoute::QwenAr
+    )
+}
+
+/// What [`Batch::lane_takes`] weighs: the staged lanes and the request.
+#[derive(Clone, Copy, Default)]
+struct LaneFit {
+    ar_lanes: bool,
+    windows: bool,
+    sampled_windows: bool,
+    /// [`MeshLanes::windows_take`] of the request's speculative config.
+    drafter_takes: bool,
+    spec: bool,
+    sampled: bool,
+    penalties: bool,
+    forces_tokens: bool,
+}
+
+impl LaneFit {
+    /// Why the request stays resident; `None` when it parks.
+    fn declined(self) -> Option<&'static str> {
+        if !self.spec {
+            return (!self.ar_lanes).then_some("the lanes take no AR requests");
+        }
+        if !self.windows {
+            Some("the lanes run no speculative windows")
+        } else if self.sampled && !self.sampled_windows {
+            Some("the lanes do not continue a sampled window stream")
+        } else if self.penalties {
+            Some("lane windows apply no penalties")
+        } else if self.forces_tokens {
+            Some("a minimum token count or think budget forces tokens, lane windows do not")
+        } else if !self.drafter_takes {
+            Some("the lane drafter does not serve this request's speculation")
+        } else {
+            None
+        }
     }
 }
 
@@ -2476,6 +2535,10 @@ impl<'a> Ctx<'a> {
 }
 
 impl Batch for Ctx<'_> {
+    fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+        self.gpus.devices.first().map(|gpu| gpu.first_use_marker())
+    }
+
     /// The lanes minus those finished requests hold until their terminal
     /// settles (records give their lane up on demand).
     fn lane_capacity(&mut self) -> usize {
@@ -3073,25 +3136,26 @@ impl Batch for Ctx<'_> {
     /// A minimum token count or a think budget keeps a speculative request
     /// resident: the lane's windows stop at EOS and are never forced.
     fn lane_takes(&mut self, idx: usize) -> bool {
-        let (windows, sampled, ar) = self.lanes().map_or((false, false, false), |lanes| {
-            (lanes.windows(), lanes.sampled_windows(), lanes.ar_lanes())
-        });
-        let live = self.live(idx);
-        let declined = match &live.spec {
-            None if !ar => Some("the lanes take no AR requests"),
-            None => None,
-            Some(_) if !windows => Some("the lanes run no speculative windows"),
-            Some(_) if live.sampler.temperature > 0.0 && !sampled => {
-                Some("the lanes do not continue a sampled window stream")
-            }
-            Some(_) if hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0 => {
-                Some("lane windows apply no penalties")
-            }
-            Some(_) if live.wire.forces_tokens() => {
-                Some("a minimum token count or think budget forces tokens, lane windows do not")
-            }
-            Some(_) => None,
+        let live = self.lives[idx]
+            .as_mut()
+            .expect("the scheduler names admitted requests");
+        let mut fit = LaneFit {
+            spec: live.spec.is_some(),
+            sampled: live.sampler.temperature > 0.0,
+            penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
+            forces_tokens: live.wire.forces_tokens(),
+            ..LaneFit::default()
         };
+        if let Some(lanes) = self.state.engine_lanes() {
+            fit.ar_lanes = lanes.ar_lanes();
+            fit.windows = lanes.windows();
+            fit.sampled_windows = lanes.sampled_windows();
+            fit.drafter_takes = live
+                .spec
+                .as_ref()
+                .is_some_and(|spec| lanes.windows_take(&spec.config));
+        }
+        let declined = fit.declined();
         if let Some(reason) = declined {
             live.fell_back(Fallback::LaneToResident, reason);
         }
@@ -3859,6 +3923,90 @@ mod tests {
             ("session reuse", (true, true, false, false, false, 1)),
         ] {
             assert!(!join(broken), "{case}");
+        }
+    }
+
+    /// HIPF-1597: each rule alone keeps a speculative request resident; an
+    /// n-gram or CACTUS request the lane drafter declines never reaches its
+    /// park (where it would fail the request).
+    #[test]
+    fn a_speculative_request_parks_only_when_every_rule_holds() {
+        let parks = LaneFit {
+            windows: true,
+            drafter_takes: true,
+            spec: true,
+            ..LaneFit::default()
+        };
+        assert_eq!(parks.declined(), None);
+        let sampled = LaneFit {
+            sampled: true,
+            ..parks
+        };
+        assert_eq!(
+            LaneFit {
+                sampled_windows: true,
+                ..sampled
+            }
+            .declined(),
+            None
+        );
+        for (case, fit) in [
+            (
+                "no windows",
+                LaneFit {
+                    windows: false,
+                    ..parks
+                },
+            ),
+            ("sampled", sampled),
+            (
+                "penalties",
+                LaneFit {
+                    penalties: true,
+                    ..parks
+                },
+            ),
+            (
+                "forced tokens",
+                LaneFit {
+                    forces_tokens: true,
+                    ..parks
+                },
+            ),
+            (
+                "drafter declines",
+                LaneFit {
+                    drafter_takes: false,
+                    ..parks
+                },
+            ),
+        ] {
+            assert!(fit.declined().is_some(), "{case}");
+        }
+        let ar = LaneFit::default();
+        assert!(ar.declined().is_some());
+        assert_eq!(
+            LaneFit {
+                ar_lanes: true,
+                ..ar
+            }
+            .declined(),
+            None
+        );
+    }
+
+    #[test]
+    fn qwen35_ar_routes_per_request_with_its_drafter() {
+        for route in [
+            GenerationRoute::QwenAr,
+            GenerationRoute::Qwen4Ar,
+            GenerationRoute::MiniMaxAr,
+            GenerationRoute::LfmAr,
+        ] {
+            assert!(routes_per_request(route), "{route:?}");
+        }
+        for route in [GenerationRoute::Gemma4Ar, GenerationRoute::LlamaAr] {
+            assert!(!routes_per_request(route), "{route:?}");
         }
     }
 
