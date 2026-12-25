@@ -402,7 +402,7 @@ mod tests {
     #[test]
     #[ignore = "requires a gfx1151 GPU"]
     fn gdp_scan_matches_oracle_gpu() {
-        for tokens in [1, 3] {
+        for tokens in [1, 3, 64] {
             let state_len = 24 * 64 * 128;
             let ov_len = tokens * 24 * 64;
             let mut seed = 0x5343414eu64 + tokens as u64;
@@ -477,6 +477,97 @@ mod tests {
             faulty_ov[0] += 1.0;
             assert!(relative_max_error(&actual_ov, &faulty_ov) > 2.0e-5);
         }
+    }
+
+    fn run_scan_chunks(
+        gpu: &mut Gpu,
+        case: &ScanCase,
+        initial_state: &[f32],
+        chunks: &[usize],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let state_gpu = gpu
+            .upload_f32(initial_state, &[24, 64, 128])
+            .expect("upload state");
+        let q_gpu = gpu
+            .upload_f32(&case.q_norm, &[64, 24, 128])
+            .expect("upload q");
+        let k_gpu = gpu
+            .upload_f32(&case.k_norm, &[64, 72, 128])
+            .expect("upload k");
+        let v_gpu = gpu
+            .upload_f32(&case.v_post, &[64, 72, 64])
+            .expect("upload v");
+        let decay_gpu = gpu
+            .upload_f32(&case.decay, &[64, 24])
+            .expect("upload decay");
+        let beta_gpu = gpu.upload_f32(&case.beta, &[64, 72]).expect("upload beta");
+        let ov_gpu = gpu
+            .upload_f32(&vec![0.0; 64 * 24 * 64], &[64, 24, 64])
+            .expect("allocate ov");
+        let mut offset = 0usize;
+        for &count in chunks {
+            gpu.nemochonk_gdp_scan(
+                &state_gpu,
+                &q_gpu.sub_offset(offset * 24 * 128, count * 24 * 128),
+                &k_gpu.sub_offset(offset * 72 * 128, count * 72 * 128),
+                &v_gpu.sub_offset(offset * 72 * 64, count * 72 * 64),
+                &decay_gpu.sub_offset(offset * 24, count * 24),
+                &beta_gpu.sub_offset(offset * 72, count * 72),
+                &ov_gpu.sub_offset(offset * 24 * 64, count * 24 * 64),
+                count,
+            )
+            .expect("scan launch");
+            offset += count;
+        }
+        assert_eq!(offset, 64);
+        let state = gpu.download_f32(&state_gpu).expect("download state");
+        let ov = gpu.download_f32(&ov_gpu).expect("download ov");
+        (state, ov)
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn gdp_scan_split_matches_single_gpu() {
+        let state_len = 24 * 64 * 128;
+        let mut seed = 0x5343414eu64 + 64;
+        let initial_state: Vec<f32> = fill(state_len, &mut seed)
+            .into_iter()
+            .map(|value| 0.1 * value)
+            .collect();
+        let case = scan_case(&initial_state, 64, &mut seed);
+        let mut gpu = Gpu::init_with_device(0).expect("open GPU 0");
+        let (whole_state, whole_ov) = run_scan_chunks(&mut gpu, &case, &initial_state, &[64]);
+        let (split_state, split_ov) = run_scan_chunks(&mut gpu, &case, &initial_state, &[40, 24]);
+        let (single_state, single_ov) =
+            run_scan_chunks(&mut gpu, &case, &initial_state, &vec![1; 64]);
+        assert!(
+            whole_ov
+                .iter()
+                .zip(&split_ov)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "64 vs 40+24 ov bits differ"
+        );
+        assert!(
+            whole_state
+                .iter()
+                .zip(&split_state)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "64 vs 40+24 state bits differ"
+        );
+        assert!(
+            whole_ov
+                .iter()
+                .zip(&single_ov)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "64 vs 64x1 ov bits differ"
+        );
+        assert!(
+            whole_state
+                .iter()
+                .zip(&single_state)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "64 vs 64x1 state bits differ"
+        );
     }
 
     #[test]

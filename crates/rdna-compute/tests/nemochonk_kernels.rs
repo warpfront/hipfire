@@ -18,7 +18,7 @@ use rdna_compute::moe::{nemochonk_comb_norm_check, nemochonk_router_top10_check}
 use rdna_compute::norm::{
     nemochonk_conv_seq_check, nemochonk_gdp_decay_beta_check, nemochonk_gdp_norm_check,
     nemochonk_gdp_scan_check, nemochonk_wide_read_check, nemochonk_wide_write_check,
-    relu_clamp_sq_check,
+    relu_clamp_sq_check, NEMOCHONK_GDP_SCAN_ROWS,
 };
 use rdna_compute::{DType, GpuTensor};
 
@@ -501,6 +501,21 @@ fn gdp_source_entries() {
     assert!(decay_beta.contains("x > 20.0f"));
     assert!(decay_beta.contains("x < -20.0f"));
     assert!(decay_beta.contains("expf(-beta_raw[i])"));
+}
+
+#[test]
+fn gdp_scan_rows_matches_kernel_default() {
+    let scan = kernels::NEMOCHONK_GDP_SCAN_SRC;
+    let default = scan
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("#define NEMO_GDP_SCAN_ROWS ")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+        })
+        .expect("kernel defines the default NEMO_GDP_SCAN_ROWS");
+    assert_eq!(NEMOCHONK_GDP_SCAN_ROWS, default);
+    assert!(scan.contains("#ifndef NEMO_GDP_SCAN_ROWS"));
+    assert!(scan.contains("#error"));
 }
 
 #[test]

@@ -638,6 +638,10 @@ pub fn nemochonk_gdp_norm_check(
     Ok(())
 }
 
+/// Rows one wave owns in `nemochonk_gdp_scan`; matches the default of
+/// `NEMO_GDP_SCAN_ROWS` in `kernels/src/nemochonk_gdp_scan.hip`.
+pub const NEMOCHONK_GDP_SCAN_ROWS: usize = 4;
+
 /// Pure host validation for [`Gpu::nemochonk_gdp_scan`].
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_gdp_scan_check(
@@ -1073,7 +1077,9 @@ impl Gpu {
             &mut n_tokens_val as *mut _ as *mut c_void,
         ];
         let block = 256u32;
-        let grid = (24usize * 64).div_ceil(block as usize) as u32;
+        // Eight waves per block, each owning NEMOCHONK_GDP_SCAN_ROWS rows
+        // of one head: 24 heads * 64 rows / (8 waves * rows per wave).
+        let grid = (24usize * 64 / ((block as usize / 32) * NEMOCHONK_GDP_SCAN_ROWS)) as u32;
         self.launch_maybe_blob(
             "nemochonk_gdp_scan",
             [grid, 1, 1],
