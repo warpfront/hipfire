@@ -27148,11 +27148,15 @@ impl Gpu {
     /// few-row route with the trunk projection; other shapes use staged / wide
     /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
     /// In admitted eager verify, the fallthrough uses a supported row tile
-    /// or [`Self::gemv_q8_0`] for each row. On gfx906 a call with 2..=8 route
-    /// rows and `n` at most 8 takes the per-row singleton arm
-    /// ([`Self::gemv_q8_0_rows_exact`], HIPF-1663). Every other call runs
-    /// scalar `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up
-    /// to 64 rows.
+    /// or [`Self::gemv_q8_0`] for each row. On gfx906 the route precedence is:
+    /// admitted eager exact verify first, then the HIPF-1678 wide-head arm
+    /// (`n` <= 16, m >= 32768, K above the wide-GEMV bound ->
+    /// [`Self::gemm_q8_0_batched_wide_exact`]), then the HIPF-1663 few-row arm
+    /// (2..=8 route rows and `n` at most 8 -> per-row singleton
+    /// [`Self::gemv_q8_0_rows_exact`]); every other call runs scalar
+    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
+    /// Before HIPF-1678 a wide-head call outside the few-row range (for example
+    /// a Glimmer verify at n = 9) ran scalar, not the per-row singleton.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
@@ -55487,12 +55491,12 @@ mod tests {
             }
         }
         // Call-site pin: the arm fires inside `gemm_q8_0_batched_f32_chunked`
-        // BEFORE the scalar fallthrough. The few-row pin below is a no-op
-        // until HIPF-1663 (#1435) lands; once it does, it kills the wrong
-        // merge order (few-row arm above this arm) on CPU — verified by the
-        // HIPF-1733 re-review, which found the wrong order otherwise passes
-        // these tests 25/0 and only the ignored MI50 GPU contract test
-        // catches it.
+        // BEFORE the scalar fallthrough. The few-row pin below is live now
+        // that HIPF-1663 (#1435) is merged into beta: it kills the wrong
+        // order (few-row arm above this arm) on CPU — verified by the
+        // HIPF-1776/1782/1799 re-reviews (wrong order fails with "head arm
+        // must sit before the HIPF-1663 few-row arm", right order passes;
+        // removing the pin lets the wrong order pass).
         let source = include_str!("gemm.rs");
         let method = source
             .split("pub fn gemm_q8_0_batched_f32_chunked(")
@@ -55510,12 +55514,16 @@ mod tests {
             "head arm must sit before the scalar fallthrough"
         );
         assert!(method.contains("return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);"));
-        if let Some(few_row) = method.find("if q8_0_gfx906_few_row_selected(") {
-            assert!(
-                arm < few_row,
-                "head arm must sit before the HIPF-1663 few-row arm"
-            );
-        }
+        // HIPF-1663 is merged into beta, so the few-row arm must be present:
+        // fail loudly (not silently pass) if its call is ever renamed or
+        // reformatted (HIPF-1799 N2).
+        let few_row = method
+            .find("if q8_0_gfx906_few_row_selected(")
+            .expect("HIPF-1663 few-row arm present");
+        assert!(
+            arm < few_row,
+            "head arm must sit before the HIPF-1663 few-row arm"
+        );
     }
 
     #[test]
