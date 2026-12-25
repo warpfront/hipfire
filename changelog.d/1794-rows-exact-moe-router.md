@@ -1,0 +1,3 @@
+### Changes
+
+- **Added (MoE prefill router dispatch): a gated row-exact router projection for the sigmoid routed-no-shared recipe (#1794).** The new `MoeQ8RouterPolicy::RowsExact` policy runs the Q8_0 router through `gemv_q8_0_rows_exact`, whose every row is bitwise the singleton decode GEMV, and refuses any other recipe or router dtype instead of falling back to a WMMA projection. The `DispatcherEntry` fallback admits the same row-exact launch with or without a selection bias (the bias is applied by the top-k stage, not by the projection); no in-tree family bound that combination before, so no existing route changes. No family binds the new policy yet; the family binding and the served gate stay with the model-family owner.

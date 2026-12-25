@@ -109,6 +109,15 @@ fn router_shared_fuse_allowed(
         && env_enabled
 }
 
+/// Admission of the gated row-exact router projection (HIPF-1794): the sigmoid
+/// routed-no-shared recipe with a Q8_0 router, with or without a selection
+/// bias (the bias is applied by the top-k stage, not by this projection). The
+/// admitted launch is `gemv_q8_0_rows_exact`, bitwise the singleton decode
+/// GEMV per row; every other shape refuses instead of falling back to WMMA.
+fn rows_exact_router_admitted(recipe: MoeRecipe, router_dtype: rdna_compute::DType) -> bool {
+    recipe == MoeRecipe::SigmoidRoutedNoShared && router_dtype == rdna_compute::DType::Q8_0
+}
+
 /// Admission of the fused BF16 decode router: the route stage's plain wave64
 /// arm (exact gfx1201, GPU softmax top-k, no expert keep mask, not grouped, no
 /// router/shared fuse, no A3B norm fold) or its exact wave64 arm (exact gfx1151,
@@ -1458,6 +1467,34 @@ impl<'a> SealedMoeOp<'a> {
                     _ => params.x_rot_batch,
                 };
                 let result = match prelude.q8_router_policy {
+                    // Gated row-exact router (HIPF-1794): the opt-in policy runs the
+                    // few-row launch whose every row is bitwise the singleton decode
+                    // GEMV. The gate fails closed: a shape the row-exact launch does
+                    // not serve refuses instead of falling back to a WMMA projection.
+                    // First arm: the policy wins over every shared-fold guard below.
+                    MoeQ8RouterPolicy::RowsExact => {
+                        if rows_exact_router_admitted(params.recipe, prelude.router.dtype) {
+                            static GEMV_ROUTER: OnceLock<crate::families::gemv::GemvFamily> =
+                                OnceLock::new();
+                            GEMV_ROUTER
+                                .get_or_init(crate::families::gemv::GemvFamily::new)
+                                .run_rows_exact(
+                                    self.state.dispatch_ctx(),
+                                    gpu,
+                                    &prelude.router,
+                                    x,
+                                    prelude.router_logits,
+                                    params.batch_size,
+                                )
+                        } else {
+                            Err(DispatchError::UnsupportedVariant {
+                                family: "moe",
+                                variant: "rows-exact-router-gate",
+                                arch: "",
+                                quant: "",
+                            })
+                        }
+                    }
                     _ if carry => self.router_projection_carrying_shared_iu4(gpu, params),
                     // A BF16 router reads the natural activation (the BF16 recipe's router
                     // projection, as the grouped route's `batch_projection`).
@@ -1556,10 +1593,15 @@ impl<'a> SealedMoeOp<'a> {
                         .map_err(|e| DispatchError::Hip(e.to_string()))
                     }
                     _ => {
-                        if params.recipe == MoeRecipe::SigmoidRoutedNoShared
-                            && prelude.selection_bias.is_some()
-                            && prelude.router.dtype == rdna_compute::DType::Q8_0
-                        {
+                        // HIPF-1794: the row-exact router launch is bitwise the
+                        // singleton decode GEMV per row, so the dispatcher entry
+                        // admits it for the sigmoid routed-no-shared recipe with a
+                        // Q8_0 router with or without a selection bias (the bias is
+                        // applied by the top-k stage, not by this projection). No
+                        // in-tree family bound DispatcherEntry with an unbiased
+                        // sigmoid Q8_0 router before this change, so no existing
+                        // route moves.
+                        if rows_exact_router_admitted(params.recipe, prelude.router.dtype) {
                             static GEMV_ROUTER: OnceLock<crate::families::gemv::GemvFamily> =
                                 OnceLock::new();
                             GEMV_ROUTER
@@ -7017,6 +7059,35 @@ mod tests {
             Some(2048),
             false
         ));
+    }
+
+    #[test]
+    fn rows_exact_router_admits_only_sigmoid_q8() {
+        use rdna_compute::DType;
+        // The North-Mini-Code shape: unbiased sigmoid routing, Q8_0 router.
+        assert!(rows_exact_router_admitted(
+            MoeRecipe::SigmoidRoutedNoShared,
+            DType::Q8_0
+        ));
+        // Every other recipe refuses, also with a Q8_0 router.
+        assert!(!rows_exact_router_admitted(
+            MoeRecipe::SoftmaxRoutedNoShared,
+            DType::Q8_0
+        ));
+        assert!(!rows_exact_router_admitted(
+            MoeRecipe::SoftmaxGatedShared {
+                bf16_round_trip: false,
+                shared_after_combine: false,
+            },
+            DType::Q8_0
+        ));
+        // The sigmoid recipe with any other router dtype refuses.
+        for dtype in [DType::MQ4G256, DType::F32, DType::F16, DType::Q8G256] {
+            assert!(!rows_exact_router_admitted(
+                MoeRecipe::SigmoidRoutedNoShared,
+                dtype
+            ));
+        }
     }
 
     #[test]
