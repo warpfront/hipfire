@@ -48,6 +48,12 @@ required-features = ["lab"]
 name = "raon_band_oracle"
 required-features = ["lab"]
 
+# Packed MLA lane ops oracle (HIPF-1819): the lane ops against the separate
+# singleton calls, on synthetic Raon-geometry data. Built with --features lab.
+[[example]]
+name = "mla_lanes_oracle"
+required-features = ["lab"]
+
 [[example]]
 name = "raon_mesh_oracle"
 required-features = ["lab"]
