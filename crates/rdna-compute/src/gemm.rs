@@ -24425,6 +24425,15 @@ impl Gpu {
         result
     }
 
+    /// Minimum RM2/BV6 grid blocks for the exact-gfx1151 chunked admission
+    /// in [`Self::gemm_hfq4g256_batched_lmhead`] (HIPF-1708). The probe
+    /// measured RM2/BV6 ahead of the auto route at 128 blocks (M=4096, one
+    /// 96-row chunk: 405 us against 592 us, 1.46x) and 208 blocks (M=6656,
+    /// one chunk: 499 us against 783 us of k2, 1.6x), and BEHIND it at 64
+    /// blocks (M=2048, one chunk: 341 us against 220 us, 1.5x slower), so
+    /// smaller grids stay on the auto route. Logs: kit logs2/r2-*.log.
+    const GFX1151_RM2_CHUNK_MIN_BLOCKS: usize = 128;
+
     /// WMMA lm_head fast path for DFlash. Computes y = A @ x at batch>1 via
     /// the residual-WMMA kernel on pre-zeroed y — 8-10× faster than the
     /// scalar `gemm_hfq4g256` on 9B lm_head (batch=16, vocab=248K, k=2560).
@@ -24476,26 +24485,68 @@ impl Gpu {
             return if arch.starts_with("gfx12") {
                 self.gemm_hfq4g256_residual_wmma_gfx12(a_raw, x, y, m, k, batch_size)
             } else {
-                // Muse RM2/BV6 residual (bitwise equal to k2): exact gfx1100
-                // gate/up (M=19968, K=6656, B=192), and gfx1151 full 96-column
-                // tiles, where it reuses each B fragment across 2 row tiles and
-                // each A fragment across 6 batch tiles (3.6-6x over k2 at the
-                // Glimmer B=192 shapes). Narrow outputs (k/v, M=256) keep k2:
-                // their RM2 grid is too small to fill the GPU. Y is already
-                // zeroed once above; residual does Y+=. Ok(false) must not be
-                // treated as success — fall through.
-                let rm2 = if self.arch_caps.is_gfx1100() {
-                    m == 19_968 && k == 6_656 && batch_size == 192
-                } else {
-                    self.arch_caps.is_gfx1151()
-                        && batch_size % 96 == 0
-                        && (m / 32) * (batch_size / 96) >= 256
-                };
-                if rm2
-                    && self
-                        .gemm_hfq4g256_residual_muse_gfx1100_rm(a_raw, x, y, m, k, batch_size, 2)?
-                {
-                    return Ok(());
+                // Muse RM2/BV6 residual (byte-identical to the k2 route): the
+                // kernel reuses each B fragment across 2 row tiles and each A
+                // fragment across 6 batch tiles. gfx1100 keeps its exact
+                // gate/up shape gate (M=19968, K=6656, B=192). Exact gfx1151
+                // admits the kernel at arbitrary prefill batch sizes
+                // (HIPF-1708): full 96-row chunks take RM2/BV6, the tail rows
+                // keep the auto route below. Measured on gfx1151 with the
+                // HIPF-1708 probe (kit ~/mesh-validation/HIPF-1708): RM2/BV6
+                // beats k2 per dispatch by 2.4x at (M=19968, B=96), 1.3x at
+                // (M=19968, B=192, LDS-capped grid), 1.6x at (M=6656, B=96)
+                // and 2.0x at (M=6656, B=192); every arm's output hash is
+                // identical to k2's. Narrow outputs (k/v, M=256) keep the auto
+                // route: their RM2 grid is too small to fill the GPU (the
+                // block floor below). Y is already zeroed once above; residual
+                // does Y+=. Ok(false) must not be treated as success — fall
+                // through.
+                if self.arch_caps.is_gfx1100() {
+                    let rm2 = m == 19_968 && k == 6_656 && batch_size == 192;
+                    if rm2
+                        && self.gemm_hfq4g256_residual_muse_gfx1100_rm(
+                            a_raw, x, y, m, k, batch_size, 2,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    return self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size);
+                }
+                if self.arch_caps.is_gfx1151() && m % 32 == 0 && k % 256 == 0 {
+                    let full = batch_size / 96 * 96;
+                    let blocks = (m / 32) * (full / 96);
+                    if self.flags.hfq4g256_rm2_chunk {
+                        if full > 0 && blocks >= Self::GFX1151_RM2_CHUNK_MIN_BLOCKS {
+                            let tail = batch_size - full;
+                            let x_chunk = x.sub_offset(0, full * k);
+                            let y_chunk = y.sub_offset(0, full * m);
+                            if self.gemm_hfq4g256_residual_muse_gfx1100_rm(
+                                a_raw, &x_chunk, &y_chunk, m, k, full, 2,
+                            )? {
+                                if tail > 0 {
+                                    let x_tail = x.sub_offset(full * k, tail * k);
+                                    let y_tail = y.sub_offset(full * m, tail * m);
+                                    self.gemm_hfq4g256_residual_wmma(
+                                        a_raw, &x_tail, &y_tail, m, k, tail,
+                                    )?;
+                                }
+                                return Ok(());
+                            }
+                            // RM2 precondition failed inside the launcher: no
+                            // launch happened, fall through to the auto route
+                            // for the whole batch.
+                        }
+                    } else {
+                        // Kill switch: the previous full-tile gate.
+                        let rm2 = batch_size % 96 == 0 && blocks >= 256;
+                        if rm2
+                            && self.gemm_hfq4g256_residual_muse_gfx1100_rm(
+                                a_raw, x, y, m, k, batch_size, 2,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
                 self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size)
             };
