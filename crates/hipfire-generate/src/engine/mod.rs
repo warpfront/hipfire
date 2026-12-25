@@ -280,7 +280,17 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
                     m.ep.is_some(),
                 )
             }),
-            qwen4_profile: m.qwen4().map(|b| &b.config.profile),
+            qwen4_profile: m
+                .qwen4()
+                .filter(|b| {
+                    !b.config.profile.is_moe_35b()
+                        || qwen4_35b_auto_route(
+                            m.pp,
+                            b.ep_mesh().is_some(),
+                            m.speculator.as_ref().map(|s| s.name()),
+                        )
+                })
+                .map(|b| &b.config.profile),
             deepseek4: m
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
@@ -362,8 +372,8 @@ fn qwen35_auto_text(
 /// approved the Gemma 4 and Flash-Next flip by family (HIPF-1016 D1).
 /// Maple-Preview and LFM2.5 have no receipt on another arch, so they keep their
 /// own loop there. DeepSeek V4 admits only the gated single-device Flash MQ2R AR
-/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
-/// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
+/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Qwen4-35B-A3B joins only
+/// on gfx1151 after the single-device route check. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
 /// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
 /// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
@@ -385,7 +395,11 @@ fn auto_runs_engine(
         || qwen2_ar
         || dots_ocr_text_ar
         || ((maple || lfm2_text || qwen35_text) && gfx1151)
-        || qwen4.is_some_and(|p| p.is_flash_next())
+        || qwen4.is_some_and(|p| p.is_flash_next() || (gfx1151 && p.is_moe_35b()))
+}
+
+fn qwen4_35b_auto_route(pp: usize, ep: bool, drafter: Option<&str>) -> bool {
+    pp == 1 && !ep && matches!(drafter, None | Some("mtp" | "dflash2"))
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -1559,6 +1573,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen4_35b_auto_only_admits_single_device_ar_mtp_and_dflash2() {
+        for drafter in [None, Some("mtp"), Some("dflash2")] {
+            assert!(qwen4_35b_auto_route(1, false, drafter));
+            assert!(!qwen4_35b_auto_route(2, false, drafter));
+            assert!(!qwen4_35b_auto_route(1, true, drafter));
+        }
+        assert!(!qwen4_35b_auto_route(1, false, Some("dflash")));
+    }
+
+    #[test]
     fn auto_runs_engine_only_for_gated_routes() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
@@ -1585,8 +1609,8 @@ mod tests {
                 equation_source: Qwen4EquationSource::PinnedUpstream,
             });
             for p in [P::Moe35bA3b, synthetic] {
-                assert!(
-                    !auto_runs_engine(
+                assert_eq!(
+                    auto_runs_engine(
                         false,
                         false,
                         Some(&p),
@@ -1597,6 +1621,7 @@ mod tests {
                         false,
                         false
                     ),
+                    matches!(p, P::Moe35bA3b) && arch == "gfx1151",
                     "{p:?} {arch}"
                 );
             }
@@ -1780,13 +1805,16 @@ mod tests {
                 }),
                 gpu_arch
             ));
-            assert!(!auto_loop_for_load(
-                Some(AutoLoopLoad {
-                    qwen4_profile: Some(&P::Moe35bA3b),
-                    ..plain(16)
-                }),
-                gpu_arch
-            ));
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        qwen4_profile: Some(&P::Moe35bA3b),
+                        ..plain(16)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151"
+            );
             assert!(auto_loop_for_load(
                 Some(AutoLoopLoad {
                     deepseek4: Some((true, true)),
