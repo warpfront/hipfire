@@ -9,10 +9,7 @@
 //! (never an error). The tier that actually ran is reported back where a call returns one.
 
 use crate::types::DispatchError;
-use rdna_compute::{
-    q8_0_gfx906_mmq_head_class, q8_mmq_gfx11_admits, Gpu, GpuTensor, Q8A8Activations,
-    Q8MmqActivations,
-};
+use rdna_compute::{q8_mmq_gfx11_admits, Gpu, GpuTensor, Q8A8Activations, Q8MmqActivations};
 
 /// Activation precision of one prefill GEMM site.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -187,30 +184,6 @@ pub fn q8_0_prefill_gemm(
     k: usize,
     rows: usize,
 ) -> Result<PrefillActTier, DispatchError> {
-    // HIPF-1727: gfx906 Q8_0 MMQ head arm at prefill widths. Same shape
-    // class as the decode/verify gate in `gemm_q8_0_batched_f32_chunked`
-    // (`q8_0_gfx906_mmq_head_class`: m >= 32768, k above the wide-GEMV
-    // bound, k % 128 == 0), so a Q8_0 lm_head on the MI50 takes the
-    // wave64 dp4a MMQ kernel for prompt-processing rows too, where the
-    // scalar `gemm_q8_0_batched` fallthrough otherwise re-streams the
-    // weight per 64-row chunk. Kept self-contained here (not in
-    // `q8_0_weight_admits` / `q8_0_prefill_runs`) so no other tier
-    // consumer's admission changes; the runtime admission
-    // (`prefill_quant_admitted`: rows >= 64, no capture, no recording)
-    // and the 4-byte weight-base alignment the kernel's dword loads need
-    // are checked at this arm. Numerics change by design (Q8_1
-    // activations + per-32-K fold order; bit-identical to the gfx11 Q8_0
-    // MMQ kernels on the same quantized activations) — same drift class
-    // as the decode/verify arm.
-    if tier == PrefillActTier::A8
-        && prefill_quant_admitted(gpu, rows)
-        && gpu.arch_caps.is_gfx906()
-        && q8_0_gfx906_mmq_head_class(m, k)
-        && (w.buf.as_ptr() as usize) % 4 == 0
-    {
-        hip!(gpu.gemm_q8_0_mmq_gfx906_batched(w, x, y, m, k, rows))?;
-        return Ok(tier);
-    }
     if q8_0_prefill_runs(gpu, tier, m, k, rows) {
         match tier {
             PrefillActTier::A8

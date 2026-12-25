@@ -19,16 +19,21 @@
 //!   per 32-K block b, ascending, acc = fma(RN(w_scale[b] * d_x[b]),
 //!   (float)dot32_b, acc) from +0, where the activation side replicates
 //!   `quantize_q8_1_mmq_ds4` exactly (per-32-K amax, d = amax/127,
-//!   q = lrintf(clamp(x/d, -127, 127)), d stored as f16) and w_scale is
+//!   q = lrintf(clamp(x * (1/d), -127, 127)), d stored as f16) and w_scale is
 //!   the weight's f16 scale read exactly. Tolerance: 0 (bit-exact); the
 //!   assert reports the max abs diff and mismatched word count.
-//! - OUT OF CLASS: K % 32 != 128 at head M keeps the wide_exact bytes;
+//! - OUT OF CLASS: K % 128 != 0 at head M keeps the wide_exact bytes;
 //!   n = 17 and small M keep the scalar `gemm_q8_0_batched` bytes; a
 //!   misaligned weight base keeps the wide_exact bytes (the kernel's
 //!   dword loads need 4-byte alignment).
 //! - VARIANTS: M % 128 == 0 with n % mmq_x == 0 takes the `_full_set_`
 //!   variant; odd tails (M = 32832 = 256*128 + 64, n = 3) take the
 //!   checked `_x{N}` variant with row/col clamps.
+//! - INDEPENDENT COVERAGE: direct launcher calls at (M, K, N) =
+//!   (128, 384, 16), (129, 384, 9), (129, 384, 65) — shapes the gate
+//!   never routes — bit-exact against the CPU reference with Y
+//!   pre-filled with a nonzero sentinel (full-set store, row clamp,
+//!   second column tile).
 //!
 //! `#[ignore]`d: needs a HIP GPU. Run explicitly on the MI50:
 //!
@@ -40,6 +45,7 @@ const M_HEAD: usize = 32832; // 256*128 + 64: >= 32768, odd 128-row tail (row cl
 const M_FULL: usize = 32768; // % 128 == 0: _full_set_ variant at n % mmq_x == 0
 const K_HEAD: usize = 2688; // 21*128: > 1536, % 128 == 0, != 2560 (the shared-k arm)
 const K_WIDE_ONLY: usize = 2592; // > 1536, % 32 == 0, % 128 != 0: wide_exact keeps it
+const K_WIDE_64: usize = 1600; // > 1536, % 64 == 0, % 128 == 64: kills the k%128->k%64 mutant
 const M_SMALL: usize = 97; // odd, below the class's m >= 32768
 
 fn next(seed: &mut u64) -> u64 {
@@ -230,6 +236,24 @@ fn check_out_of_class(gpu: &mut Gpu, seed: &mut u64) {
         "K % 128 != 0 at head M: must keep the wide_exact bytes"
     );
 
+    // K = 1600: % 64 == 0 but % 128 == 64 at head M. The MMQ gate must
+    // still refuse (its window is 128 K) and wide_exact keeps the class —
+    // on hardware this kills the k % 128 -> k % 64 gate mutant, which the
+    // pure boundary list also covers (HIPF-1783 review).
+    let w = make_q8_0_weight(gpu, M_HEAD, K_WIDE_64, seed);
+    let (x, _) = make_x(gpu, n, K_WIDE_64, seed);
+    let y = gpu.zeros(&[n * M_HEAD], DType::F32).expect("alloc y");
+    gpu.gemm_q8_0_batched_f32_chunked(&w, &x, &y, M_HEAD, K_WIDE_64, n)
+        .expect("chunked call");
+    let y_ref = gpu.zeros(&[n * M_HEAD], DType::F32).expect("alloc y ref");
+    gpu.gemm_q8_0_batched_wide_exact(&w, &x, &y_ref, M_HEAD, K_WIDE_64, n)
+        .expect("wide_exact call");
+    assert_eq!(
+        bits(gpu, &y),
+        bits(gpu, &y_ref),
+        "K=1600 (% 64 == 0, % 128 == 64) at head M: must keep the wide_exact bytes"
+    );
+
     // n = 17: above the arm's n <= 16 bound, scalar in every arm order.
     let w = make_q8_0_weight(gpu, M_HEAD, K_HEAD, seed);
     let n = 17usize;
@@ -261,6 +285,61 @@ fn check_out_of_class(gpu: &mut Gpu, seed: &mut u64) {
         bits(gpu, &y_ref),
         "small M n=4: out of the head class must keep the scalar bytes"
     );
+}
+
+/// Independent coverage (HIPF-1783 review should-fix): direct
+/// `gemm_q8_0_mmq_gfx906_batched` calls at shapes the decode/verify gate
+/// never routes, each compared BIT-EXACT (tolerance 0) against the CPU
+/// reference, with Y pre-filled with a nonzero per-element sentinel — a
+/// kernel that skips an output element leaves the sentinel behind.
+/// (128, 384, 16): M % 128 == 0 and n == mmq_x -> the full-set store.
+/// (129, 384, 9): odd M tail -> the row clamp. (129, 384, 65): n = 65 ->
+/// mmq_x = 64, the second column tile with a 1-column tail.
+fn check_independent_coverage(gpu: &mut Gpu, seed: &mut u64) {
+    for (m, k, n) in [
+        (128usize, 384usize, 16usize),
+        (129usize, 384usize, 9usize),
+        (129usize, 384usize, 65usize),
+    ] {
+        let w = make_q8_0_weight(gpu, m, k, seed);
+        let w_bytes = download_raw(gpu, &w);
+        let (x, x_host) = make_x(gpu, n, k, seed);
+        // Large finite, per-element distinct sentinels, far outside any
+        // plausible output magnitude.
+        let sentinel: Vec<f32> = (0..n * m)
+            .map(|i| f32::from_bits(0x7E00_0000u32 + i as u32))
+            .collect();
+        let y = gpu
+            .upload_f32(&sentinel, &[n * m])
+            .expect("upload y sentinel");
+        gpu.gemm_q8_0_mmq_gfx906_batched(&w, &x, &y, m, k, n)
+            .expect("direct mmq call");
+        let got = bits(gpu, &y);
+        let want = cpu_reference(&w_bytes, &x_host, m, k, n);
+        let mut max_diff = 0.0f32;
+        let mut mismatched = 0usize;
+        let mut sentinel_left = 0usize;
+        for (i, (&b, &wref)) in got.iter().zip(want.iter()).enumerate() {
+            let a = f32::from_bits(b);
+            if a.to_bits() == sentinel[i].to_bits() {
+                sentinel_left += 1;
+            }
+            if a.to_bits() != wref.to_bits() {
+                mismatched += 1;
+                max_diff = max_diff.max((a - wref).abs());
+            }
+        }
+        assert_eq!(
+            sentinel_left, 0,
+            "independent ({m},{k},{n}): every output element must be written \
+             (sentinel survivors: {sentinel_left})",
+        );
+        assert_eq!(
+            mismatched, 0,
+            "independent ({m},{k},{n}): CPU reference must be bit-exact \
+             (tolerance 0); mismatched={mismatched} max_abs_diff={max_diff:e}",
+        );
+    }
 }
 
 fn check_misaligned_weight_base(gpu: &mut Gpu, seed: &mut u64) {
@@ -313,5 +392,6 @@ fn glimmer_q8_0_mmq_gfx906() {
     check_head_class(&mut gpu, &mut seed);
     check_full_variant(&mut gpu, &mut seed);
     check_out_of_class(&mut gpu, &mut seed);
+    check_independent_coverage(&mut gpu, &mut seed);
     check_misaligned_weight_base(&mut gpu, &mut seed);
 }

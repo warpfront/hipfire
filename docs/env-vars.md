@@ -539,7 +539,7 @@ EmbeddingGemma 2 (arch 18) reads the same two knobs through the shared encoder s
 | `HIPFIRE_AR_GRAPH` | Typed `experimental.graph.ar` (default `true`): autoregressive-forward hipGraph capture when otherwise eligible. **Windows exact gfx1100 defaults off** (AR graph replay silently produced wrong output there, #655); Linux gfx1100 and every other arch keep it on. An explicit `1`/`0` from config or env always wins. |
 | `HIPFIRE_MQ3V25_A4` | Symmetric MQ3 (qt49, `mq3v2.symmetric`) W3A4 integer-WMMA prefill. Default on for exact gfx1100 and gfx1201 with a symmetric qt49 artifact; `=0` is the kill switch and restores the F16 route (as does `kernel.iu4_prefill=false`). gfx1151 and other arches stay F16. |
 | `HIPFIRE_VERIFY_GRAPH` / `_TIMING` / `_TREE` | verify-side graph diag |
-| `HIPFIRE_MMQ` / `HIPFIRE_WO_MMQ` | MMQ activation |
+| `HIPFIRE_MMQ` / `HIPFIRE_WO_MMQ` | MMQ activation. Also the kill switch for the gfx906 Q8_0 MMQ head arm (HIPF-1727): `HIPFIRE_MMQ=0` (`mmq_override = Some(false)`) keeps that arm on the HIPF-1678 wide_exact route. |
 | `HIPFIRE_MMQ_SCREEN` / `HIPFIRE_MMQ_SCREEN_THRESHOLD` / `HIPFIRE_MMQ_MIN_BATCH` | screening |
 | `HIPFIRE_GFX12_GATE_UP_TILE_LOOP` | gfx1201: on unless `0`; ignored elsewhere. Exact gfx1201, MQ4G256V2 MLP gate+up one-tile verify kernel (`gemm_gate_up_mq4g256v2_wmma_gfx12`, N 1..=16 on the plain arm): launches a reduced row-tile grid (`ceil(row_tiles / t)`, `t = ceil(row_tiles / (CUs * 32))`) and loops over row tiles with stride `gridDim.x`. Byte-identical; `0` restores grid x = row tiles. |
 | `HIPFIRE_PREFILL_BATCHED` / `HIPFIRE_PREFILL_CHUNK_ROWS` | batched prefill knobs (config mirrors). |

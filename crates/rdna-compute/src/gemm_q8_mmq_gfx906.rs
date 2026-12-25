@@ -43,15 +43,15 @@ fn q8_bytes(m: usize, k: usize) -> usize {
     m * (k / 32) * 34
 }
 
-/// The lm_head shape class the gfx906 Q8_0 MMK kernel serves (pure): a
+/// The lm_head shape class the gfx906 Q8_0 MMQ kernel serves (pure): a
 /// wide Q8_0 weight (m >= 32768) with K above the wide-GEMV bound and
 /// K % 128 == 0 (the kernel's 128-K window; K % 128 == 0 also makes the
 /// 34 B-block row stride a multiple of 4, which the kernel's dword loads
-/// require). Shared by the decode/verify gate
-/// ([`q8_0_gfx906_mmq_head_selected`]) and the prefill dispatch arm in
-/// `hipfire-dispatch`'s `q8_prefill.rs` so both admit exactly the same
-/// class.
-pub fn q8_0_gfx906_mmq_head_class(m: usize, k: usize) -> bool {
+/// require). Private: the only user is the decode/verify gate below (the
+/// prefill-width arm that briefly shared it was dead code — no product
+/// caller reaches `q8_0_prefill_gemm` with an A8 tier on gfx906 — and was
+/// removed in the HIPF-1783 review should-fixes).
+fn q8_0_gfx906_mmq_head_class(m: usize, k: usize) -> bool {
     m >= 32768 && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K && k % 128 == 0
 }
 
@@ -65,6 +65,12 @@ pub fn q8_0_gfx906_mmq_head_class(m: usize, k: usize) -> bool {
 /// misaligned view keeps the wide_exact route) and `capture` follows the
 /// HFQ4 gfx906 MMQ gate convention (the Q8_1 pre-quantize allocates
 /// through the MMQ scratch, so graph capture keeps the wide_exact route).
+/// `mmq_on` is the `HIPFIRE_MMQ` kill switch (`flags.mmq_override !=
+/// Some(false)`): this is a default-on route that changes numerics, so
+/// `=0` must restore the wide_exact route. Unlike capture, Redline
+/// recording is NOT excluded: `ensure_q8_1_mmq_x` records through
+/// `&mut replay` (the same convention as the HFQ4 gfx906 MMQ gates), so
+/// a recorded decode body replays the MMQ launch as captured.
 pub fn q8_0_gfx906_mmq_head_selected(
     is_gfx906: bool,
     n: usize,
@@ -72,8 +78,14 @@ pub fn q8_0_gfx906_mmq_head_selected(
     k: usize,
     aligned: bool,
     capture: bool,
+    mmq_on: bool,
 ) -> bool {
-    is_gfx906 && aligned && !capture && (1..=16).contains(&n) && q8_0_gfx906_mmq_head_class(m, k)
+    is_gfx906
+        && mmq_on
+        && aligned
+        && !capture
+        && (1..=16).contains(&n)
+        && q8_0_gfx906_mmq_head_class(m, k)
 }
 
 impl Gpu {
@@ -243,28 +255,33 @@ mod tests {
         // Exhaustive over the boundary space against an independently
         // written expression: every single-condition mutant (arch, n
         // bounds, m bound, k bound, k alignment, weight alignment,
-        // capture) flips at least one cell.
+        // capture, kill switch) flips at least one cell. k = 1600
+        // (k % 64 == 0 && k % 128 != 0) kills the k % 128 -> k % 64
+        // mutant (HIPF-1783 review N2).
         for is_gfx906 in [false, true] {
             for n in [0, 1, 2, 8, 16, 17, 64, usize::MAX] {
                 for m in [0, 32767, 32768, 32769, 202048, usize::MAX] {
-                    for k in [0, 32, 1536, 1537, 1664, 2592, 6656, usize::MAX] {
+                    for k in [0, 32, 1536, 1537, 1600, 1664, 2592, 6656, usize::MAX] {
                         for aligned in [false, true] {
                             for capture in [false, true] {
-                                let want = is_gfx906
-                                    && aligned
-                                    && !capture
-                                    && (1..=16).contains(&n)
-                                    && m >= 32768
-                                    && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
-                                    && k % 128 == 0;
-                                assert_eq!(
-                                    q8_0_gfx906_mmq_head_selected(
-                                        is_gfx906, n, m, k, aligned, capture
-                                    ),
-                                    want,
-                                    "is_gfx906={is_gfx906} n={n} m={m} k={k} \
-                                     aligned={aligned} capture={capture}",
-                                );
+                                for mmq_on in [false, true] {
+                                    let want = is_gfx906
+                                        && mmq_on
+                                        && aligned
+                                        && !capture
+                                        && (1..=16).contains(&n)
+                                        && m >= 32768
+                                        && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
+                                        && k % 128 == 0;
+                                    assert_eq!(
+                                        q8_0_gfx906_mmq_head_selected(
+                                            is_gfx906, n, m, k, aligned, capture, mmq_on
+                                        ),
+                                        want,
+                                        "is_gfx906={is_gfx906} n={n} m={m} k={k} \
+                                         aligned={aligned} capture={capture} mmq_on={mmq_on}",
+                                    );
+                                }
                             }
                         }
                     }
@@ -278,8 +295,11 @@ mod tests {
         // Call-site pin: the arm fires inside
         // `gemm_q8_0_batched_f32_chunked` BEFORE the HIPF-1678 wide_exact
         // arm (its reach is a strict subset: same class plus k % 128 == 0,
-        // alignment and capture), which itself sits before the scalar
-        // fallthrough.
+        // alignment, capture and the kill switch), which itself sits before
+        // the scalar fallthrough. The argument list is pinned in full:
+        // the loose `contains("self.graphs.capture_mode")` pin proved
+        // nothing (the same text appears in the exact_verify call, and the
+        // capture -> false mutant survived it — HIPF-1783 review N1).
         let source = include_str!("gemm.rs");
         let method = source
             .split("pub fn gemm_q8_0_batched_f32_chunked(")
@@ -298,7 +318,24 @@ mod tests {
             "Q8_0 MMQ arm must sit before the wide_exact arm, which sits before the scalar fallthrough"
         );
         assert!(method.contains("return self.gemm_q8_0_mmq_gfx906_batched(a_raw, x, y, m, k, n);"));
-        assert!(method.contains("self.graphs.capture_mode"));
+        // The full argument list of the gate call, in order: arch cap, n,
+        // m, k, weight alignment, capture, kill switch.
+        let call = &method[arm..];
+        let call = &call[..call.find(") {").unwrap()];
+        for arg in [
+            "self.arch_caps.is_gfx906()",
+            "n,",
+            "m,",
+            "k,",
+            "(a_raw.buf.as_ptr() as usize) % 4 == 0",
+            "self.graphs.capture_mode",
+            "self.flags.mmq_override != Some(false)",
+        ] {
+            assert!(
+                call.contains(arg),
+                "gate call argument list must contain `{arg}`; got: {call}"
+            );
+        }
     }
 
     #[test]
