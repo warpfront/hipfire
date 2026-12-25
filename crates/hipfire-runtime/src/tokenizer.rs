@@ -8,7 +8,7 @@
 use crate::gguf::{GgufFile, MetaValue};
 use regex::Regex;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -57,6 +57,12 @@ const RAON_PRETOK_RUST_REGEX: &str = r" ?[一-龥぀-ゟ゠-ヿ]+| ?(?:[\p{L}--[
 /// at load (never canonical-GPT-2 fallback). A plain CJK class without
 /// lookahead (DeepSeek V3/V4 `[一-龥぀-ゟ゠-ヿ]+`) takes the general path.
 const RAON_PRETOK_MARKER: &str = "[一-龥";
+/// Mistral Tekken's pattern, matched as the exact literal. Its two number
+/// alternatives are emulated by one maximal `\p{N}+` match followed by
+/// right-aligned groups of three; the whitespace tail is handled like Raon's.
+const TEKKEN_PRETOK_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Lookahead-free form of [`TEKKEN_PRETOK_PATTERN`] for the `regex` crate.
+const TEKKEN_PRETOK_RUST_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|(?P<hf_ws_tail>\s+)";
 
 fn raon_like(pattern: &str) -> bool {
     // The general path emulates the `\s+(?!\S)|` tail itself; any other lookaround needs Raon.
@@ -116,6 +122,31 @@ impl PretokSplitter {
         Self::compile_with_mode(pattern, false)
     }
 
+    /// Compile a pattern whose number runs and whitespace tail use the shared
+    /// Raon/Tekken emulation.
+    fn compile_numbered(
+        pattern: &str,
+        rust_pattern: &str,
+        drop_gaps: bool,
+    ) -> Result<Self, String> {
+        let re = Regex::new(rust_pattern).map_err(|e| e.to_string())?;
+        let group = re
+            .capture_names()
+            .position(|n| n == Some(WS_TAIL_GROUP))
+            .ok_or_else(|| "whitespace tail group missing".to_string())?;
+        Ok(Self {
+            re,
+            ws_tail: Some(WsTail {
+                group,
+                ws_only: Regex::new(r"\A\s+\z").map_err(|e| e.to_string())?,
+            }),
+            digit_groups: false,
+            number_groups: Some(Regex::new(r"\A\p{N}").map_err(|e| e.to_string())?),
+            source: pattern.to_owned(),
+            drop_gaps,
+        })
+    }
+
     fn compile_with_mode(pattern: &str, drop_gaps: bool) -> Result<Self, String> {
         if pattern == DIGIT_GROUPS_RIGHT_PATTERN {
             return Ok(Self {
@@ -128,22 +159,10 @@ impl PretokSplitter {
             });
         }
         if pattern == RAON_PRETOK_PATTERN {
-            let re = Regex::new(RAON_PRETOK_RUST_REGEX).map_err(|e| e.to_string())?;
-            let group = re
-                .capture_names()
-                .position(|n| n == Some(WS_TAIL_GROUP))
-                .ok_or_else(|| "whitespace tail group missing".to_string())?;
-            return Ok(Self {
-                re,
-                ws_tail: Some(WsTail {
-                    group,
-                    ws_only: Regex::new(r"\A\s+\z").map_err(|e| e.to_string())?,
-                }),
-                digit_groups: false,
-                number_groups: Some(Regex::new(r"\A\p{N}").map_err(|e| e.to_string())?),
-                source: pattern.to_owned(),
-                drop_gaps,
-            });
+            return Self::compile_numbered(pattern, RAON_PRETOK_RUST_REGEX, drop_gaps);
+        }
+        if pattern == TEKKEN_PRETOK_PATTERN {
+            return Self::compile_numbered(pattern, TEKKEN_PRETOK_RUST_REGEX, drop_gaps);
         }
         if raon_like(pattern) {
             return Err(
@@ -561,6 +580,9 @@ pub enum TokenizerError {
     /// requiring an exact emulation but cannot honor; loading would silently
     /// mis-tokenize, so it is refused.
     UnsupportedPreTokenizer { reason: String },
+    /// A Tekken JSON document is structurally inconsistent with its declared
+    /// vocabulary or special-token layout.
+    InvalidTekken { reason: String },
 }
 
 impl fmt::Display for TokenizerError {
@@ -584,6 +606,9 @@ impl fmt::Display for TokenizerError {
             ),
             Self::UnsupportedPreTokenizer { reason } => {
                 write!(f, "unsupported pre_tokenizer: {reason}")
+            }
+            Self::InvalidTekken { reason } => {
+                write!(f, "invalid Tekken tokenizer: {reason}; the model file's tokenizer is damaged — re-download the model")
             }
         }
     }
@@ -639,6 +664,9 @@ pub struct Tokenizer {
     /// Special tokens: strings like "<|im_start|>" → their token ID.
     /// Sorted longest-first for greedy matching.
     special_tokens: Vec<(String, u32)>,
+    /// Number of leading Tekken vocabulary entries whose strings are direct
+    /// special names rather than GPT-2 byte-encoded text. Zero for other formats.
+    tekken_special_count: usize,
     pub bos_id: u32,
     /// Prepend `bos_id` in `encode()` when the model's HF tokenizer_config has
     /// `add_bos_token: true` (e.g. Cohere2: true, BOS=`<BOS_TOKEN>`=2). Without
@@ -876,6 +904,62 @@ fn sp_dummy_prefix_from_hf_json(tok: &serde_json::Value) -> bool {
         || pre_tokenizer.map(pretokenizer_prepends).unwrap_or(false)
 }
 
+/// Upper bound for a Tekken file's `default_num_special_tokens`.
+const TEKKEN_MAX_SPECIAL_TOKENS: usize = 1 << 16;
+
+#[derive(serde::Deserialize)]
+struct TekkenFile {
+    config: TekkenConfig,
+    vocab: Vec<TekkenVocabEntry>,
+    #[serde(default)]
+    special_tokens: Option<Vec<TekkenSpecialEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct TekkenConfig {
+    pattern: String,
+    default_vocab_size: usize,
+    default_num_special_tokens: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct TekkenVocabEntry {
+    rank: usize,
+    token_bytes: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TekkenSpecialEntry {
+    rank: usize,
+    token_str: String,
+}
+
+fn invalid_tekken(reason: impl Into<String>) -> TokenizerError {
+    TokenizerError::InvalidTekken {
+        reason: reason.into(),
+    }
+}
+
+/// Tekken's generated names are decodable vocabulary entries, but are not
+/// special tokens and must not be matched in input text.
+fn tekken_placeholder(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("<SPECIAL_") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix('>') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn tekken_token_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(byte_to_gpt2_char(b));
+    }
+    out
+}
+
 impl Tokenizer {
     /// Load tokenizer from GGUF metadata.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, TokenizerError> {
@@ -977,6 +1061,7 @@ impl Tokenizer {
             merge_pair_rank,
             byte_to_id,
             special_tokens,
+            tekken_special_count: 0,
             bos_id,
             eos_id,
             add_bos: false,
@@ -986,6 +1071,178 @@ impl Tokenizer {
             ignore_merges_max_chunk_bytes: None,
             sp_dummy_prefix,
             hf_pretok: None,
+            normalizer_nfc: false,
+            sp_bpe: false,
+            token_bytes_cache: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Load Mistral's Tekken JSON vocabulary. Tekken stores raw token bytes,
+    /// while the shared encoder uses GPT-2's byte-to-character alphabet.
+    pub fn from_tekken_json(json_str: &str) -> Result<Self, TokenizerError> {
+        use base64::Engine as _;
+
+        let file: TekkenFile = serde_json::from_str(json_str)?;
+        let splitter = PretokSplitter::compile(&file.config.pattern)
+            .map_err(|reason| TokenizerError::UnsupportedPreTokenizer { reason })?;
+        let listed = file
+            .special_tokens
+            .as_ref()
+            .ok_or_else(|| invalid_tekken("special_tokens is missing"))?;
+        let s = file.config.default_num_special_tokens;
+        // `s` sizes the allocations below; published files declare 1,000.
+        if s > TEKKEN_MAX_SPECIAL_TOKENS {
+            return Err(invalid_tekken(format!(
+                "default_num_special_tokens ({s}) is larger than {TEKKEN_MAX_SPECIAL_TOKENS}"
+            )));
+        }
+        if listed.len() > s {
+            return Err(invalid_tekken(format!(
+                "more special tokens listed ({}) than default_num_special_tokens ({s})",
+                listed.len()
+            )));
+        }
+        let n = file
+            .config
+            .default_vocab_size
+            .checked_sub(s)
+            .ok_or_else(|| {
+                invalid_tekken("default_vocab_size is smaller than default_num_special_tokens")
+            })?;
+        if n < 256 {
+            return Err(invalid_tekken(format!(
+                "default vocabulary has fewer than 256 byte tokens (n={n})"
+            )));
+        }
+        if n > file.vocab.len() {
+            return Err(invalid_tekken(format!(
+                "default vocabulary needs {n} entries but the file has {}",
+                file.vocab.len()
+            )));
+        }
+        for (i, entry) in listed.iter().enumerate() {
+            if entry.rank != i {
+                return Err(invalid_tekken(format!(
+                    "special token at index {i} has rank {}",
+                    entry.rank
+                )));
+            }
+        }
+
+        let mut special_names = Vec::with_capacity(s);
+        let mut seen_names = HashSet::with_capacity(s);
+        for rank in 0..s {
+            let name = match listed.get(rank) {
+                Some(entry) => entry.token_str.clone(),
+                None => format!("<SPECIAL_{rank}>"),
+            };
+            if name.is_empty() {
+                return Err(invalid_tekken(format!(
+                    "special token at rank {rank} has an empty name"
+                )));
+            }
+            if !seen_names.insert(name.clone()) {
+                return Err(invalid_tekken(format!(
+                    "special token name {name:?} is repeated at rank {rank}"
+                )));
+            }
+            special_names.push(name);
+        }
+        let bos_id = special_names
+            .iter()
+            .position(|name| name == "<s>")
+            .ok_or_else(|| invalid_tekken("no special token named <s>"))?;
+        let eos_id = special_names
+            .iter()
+            .position(|name| name == "</s>")
+            .ok_or_else(|| invalid_tekken("no special token named </s>"))?;
+
+        let mut vocab = Vec::with_capacity(file.config.default_vocab_size);
+        vocab.extend(special_names.iter().cloned());
+        let mut token_to_id = HashMap::with_capacity(n + s);
+        let mut raw_tokens: Vec<Vec<u8>> = Vec::with_capacity(n);
+        let mut raw_to_id = HashMap::with_capacity(n);
+        let mut longest_token_bytes = 1usize;
+        for (rank, entry) in file.vocab.iter().take(n).enumerate() {
+            if entry.rank != rank {
+                return Err(invalid_tekken(format!(
+                    "vocabulary entry at index {rank} has rank {}",
+                    entry.rank
+                )));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&entry.token_bytes)
+                .map_err(|e| {
+                    invalid_tekken(format!("vocabulary entry {rank} has invalid base64: {e}"))
+                })?;
+            if bytes.is_empty() {
+                return Err(invalid_tekken(format!("vocabulary entry {rank} is empty")));
+            }
+            if rank < 256 && bytes.as_slice() != [rank as u8] {
+                return Err(invalid_tekken(format!(
+                    "byte vocabulary entry {rank} is not its single byte"
+                )));
+            }
+            let id = (s + rank) as u32;
+            if raw_to_id.insert(bytes.clone(), id).is_some() {
+                return Err(invalid_tekken(format!(
+                    "vocabulary entry {rank} repeats an earlier token"
+                )));
+            }
+            let mapped = tekken_token_string(&bytes);
+            vocab.push(mapped.clone());
+            token_to_id.insert(mapped, id);
+            longest_token_bytes = longest_token_bytes.max(bytes.len());
+            raw_tokens.push(bytes);
+        }
+
+        // Ordinary entries are inserted first so a same-named ordinary token
+        // keeps its place in the raw BPE lookup. Special literals still use
+        // `special_tokens` for atomic matching during `encode`.
+        let mut special_tokens = Vec::new();
+        for (rank, name) in special_names.iter().enumerate() {
+            if !tekken_placeholder(name) {
+                special_tokens.push((name.clone(), rank as u32));
+                token_to_id.entry(name.clone()).or_insert(rank as u32);
+            }
+        }
+        special_tokens.sort_by_key(|t| Reverse(t.0.len()));
+
+        let mut merges = Vec::with_capacity(n);
+        for rank in 0..n {
+            merges.push((s + rank) as u32);
+        }
+        let mut merge_pair_rank = HashMap::new();
+        for (rank, token) in raw_tokens.iter().enumerate().skip(256) {
+            for split in 1..token.len() {
+                let left = raw_to_id.get(&token[..split]).copied();
+                let right = raw_to_id.get(&token[split..]).copied();
+                if let (Some(left), Some(right)) = (left, right) {
+                    merge_pair_rank.insert((left, right), rank as u32);
+                }
+            }
+        }
+        let byte_to_id = std::array::from_fn(|b| (s + b) as u32);
+
+        Ok(Tokenizer {
+            vocab,
+            token_to_id,
+            merges,
+            merge_pair_rank,
+            byte_to_id: Some(byte_to_id),
+            special_tokens,
+            tekken_special_count: s,
+            bos_id: bos_id as u32,
+            eos_id: eos_id as u32,
+            add_bos: true,
+            eot_id: None,
+            gen_eos_ids: Vec::new(),
+            is_gpt2_bpe: true,
+            ignore_merges_max_chunk_bytes: Some(longest_token_bytes),
+            sp_dummy_prefix: false,
+            hf_pretok: Some(Gpt2Pretokenizer {
+                splitters: vec![splitter],
+            }),
             normalizer_nfc: false,
             sp_bpe: false,
             token_bytes_cache: std::sync::OnceLock::new(),
@@ -1165,6 +1422,7 @@ impl Tokenizer {
             merge_pair_rank,
             byte_to_id,
             special_tokens,
+            tekken_special_count: 0,
             bos_id,
             eos_id,
             add_bos: false,
@@ -1184,11 +1442,13 @@ impl Tokenizer {
     ///
     ///   1. `meta.tokenizer` as a HuggingFace `tokenizer.json` blob —
     ///      the format the safetensors-side quantizer writes.
-    ///   2. `meta.gguf_meta.tokenizer.ggml.*` array fields — the format the
+    ///   2. `meta.tekken` as a Mistral Tekken JSON blob — the format the
+    ///      NemoChonk converter writes.
+    ///   3. `meta.gguf_meta.tokenizer.ggml.*` array fields — the format the
     ///      GGUF-side quantizer writes (preserves the original GGUF
     ///      tokenizer verbatim, no HF-format translation).
     ///
-    /// Returns `Err(MetadataMissing)` if neither is present.
+    /// Returns `Err(MetadataMissing)` if none is present.
     ///
     /// Load tokenizer from a tokenizer.json file on disk.
     /// Returns `Ok(None)` if the file is missing or unreadable; `Err` if the
@@ -1283,13 +1543,16 @@ impl Tokenizer {
             t.ensure_chatml_terminator();
             return Ok(t);
         }
+        if let Some(tekken_str) = meta.get("tekken").and_then(|v| v.as_str()) {
+            return Self::from_tekken_json(tekken_str);
+        }
         if let Some(gguf_meta) = meta.get("gguf_meta") {
             let mut t = Self::from_gguf_meta_json(gguf_meta)?;
             t.ensure_chatml_terminator();
             return Ok(t);
         }
         Err(TokenizerError::MetadataMissing {
-            field: "tokenizer | gguf_meta",
+            field: "tokenizer | tekken | gguf_meta",
         })
     }
 
@@ -1388,6 +1651,7 @@ impl Tokenizer {
             merge_pair_rank,
             byte_to_id,
             special_tokens,
+            tekken_special_count: 0,
             bos_id,
             eos_id,
             add_bos: false,
@@ -1510,6 +1774,10 @@ impl Tokenizer {
         let Some(tok) = self.vocab.get(id as usize) else {
             return;
         };
+        if (id as usize) < self.tekken_special_count {
+            out.extend_from_slice(tok.as_bytes());
+            return;
+        }
         if self.is_gpt2_bpe {
             for ch in tok.chars() {
                 match ch {
@@ -2988,6 +3256,7 @@ mod token_text_stream_tests {
             merge_pair_rank: HashMap::new(),
             byte_to_id: None,
             special_tokens: Vec::new(),
+            tekken_special_count: 0,
             bos_id: 0,
             eos_id: 0,
             add_bos: false,
@@ -3141,6 +3410,7 @@ mod bpe_tests {
             merge_pair_rank,
             byte_to_id: Some(byte_to_id_arr),
             special_tokens: Vec::new(),
+            tekken_special_count: 0,
             bos_id: 0,
             eos_id: 0,
             add_bos: false,
@@ -4033,6 +4303,7 @@ mod sp_tests {
             merge_pair_rank: HashMap::new(),
             byte_to_id: None,
             special_tokens: Vec::new(),
+            tekken_special_count: 0,
             bos_id: 0,
             eos_id: 0,
             add_bos: false,
@@ -5439,5 +5710,358 @@ mod raon_pretok_tests {
         let ids = tok.encode("hi");
         assert!(!ids.contains(&259200) && !ids.contains(&259202));
         assert_eq!(tok.encode("<|im_start|>a<|im_end|>").first(), Some(&259201));
+    }
+}
+
+#[cfg(test)]
+mod tekken_tests {
+    use super::*;
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+    use std::collections::{HashMap, HashSet};
+
+    fn make_tekken(extra: &[Vec<u8>], listed: &[&str], special_count: usize) -> Value {
+        let mut vocab: Vec<Value> = (0..256)
+            .map(|rank| {
+                json!({
+                    "rank": rank,
+                    "token_bytes": base64::engine::general_purpose::STANDARD.encode([rank as u8]),
+                    "token_str": null,
+                })
+            })
+            .collect();
+        for (i, bytes) in extra.iter().enumerate() {
+            vocab.push(json!({
+                "rank": 256 + i,
+                "token_bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "token_str": null,
+            }));
+        }
+        let vocab_size = special_count + vocab.len();
+        let specials: Vec<Value> = listed
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| json!({"rank": rank, "token_str": name, "is_control": true}))
+            .collect();
+        json!({
+            "config": {
+                "pattern": TEKKEN_PRETOK_PATTERN,
+                "default_vocab_size": vocab_size,
+                "default_num_special_tokens": special_count,
+            },
+            "vocab": vocab,
+            "special_tokens": specials,
+        })
+    }
+
+    fn valid() -> Value {
+        make_tekken(
+            &[b"ab".to_vec(), b"ba".to_vec()],
+            &["<s>", "</s>", "[X]"],
+            3,
+        )
+    }
+
+    fn load(value: &Value) -> Result<Tokenizer, TokenizerError> {
+        Tokenizer::from_tekken_json(&value.to_string())
+    }
+
+    fn assert_invalid(value: Value, expected_reason: &str) {
+        let error = match load(&value) {
+            Ok(_) => panic!("invalid Tekken document loaded"),
+            Err(error) => error,
+        };
+        match error {
+            TokenizerError::InvalidTekken { reason } => {
+                assert!(
+                    reason.contains(expected_reason),
+                    "reason {reason:?} does not contain {expected_reason:?}"
+                );
+            }
+            other => panic!("expected InvalidTekken, got {other:?}"),
+        }
+    }
+
+    fn assert_pieces(text: &str, expected: &[&str]) {
+        let splitter = PretokSplitter::compile(TEKKEN_PRETOK_PATTERN).expect("Tekken pattern");
+        let mut pieces = Vec::new();
+        splitter.split(text, &mut pieces);
+        let got: Vec<String> = pieces.into_iter().map(str::to_owned).collect();
+        let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(got, expected, "text={text:?}");
+    }
+
+    #[test]
+    fn pattern_pieces_follow_the_tekken_rules() {
+        for (text, expected) in [
+            ("1", &["1"][..]),
+            ("12", &["12"][..]),
+            ("123", &["123"][..]),
+            ("1234", &["1", "234"][..]),
+            ("12345", &["12", "345"][..]),
+            ("123456", &["123", "456"][..]),
+            ("1234567", &["1", "234", "567"][..]),
+            ("a   b", &["a", "  ", " b"][..]),
+            ("a   \n", &["a", "   \n"][..]),
+            ("HTTPServer", &["HTTPServer"][..]),
+            ("ABCdef", &["ABCdef"][..]),
+            ("e\u{301}clair", &["e\u{301}clair"][..]),
+            ("1\u{301}234", &["1", "\u{301}", "234"][..]),
+            ("//\n", &["//\n"][..]),
+            ("//comment\n", &["//", "comment", "\n"][..]),
+        ] {
+            assert_pieces(text, expected);
+        }
+    }
+
+    #[test]
+    fn special_names_and_placeholders() {
+        let tok = load(&make_tekken(
+            &[b"ab".to_vec()],
+            &["<s>", "</s>", "<SPECIAL_2>", "[X]"],
+            5,
+        ))
+        .expect("valid special layout");
+        assert_eq!(tok.special_token_id("[X]"), Some(3));
+        assert_eq!(tok.special_token_id("<SPECIAL_2>"), None);
+        assert_eq!(tok.special_token_id("<SPECIAL_4>"), None);
+        assert_eq!(tok.decode_bytes(&[2]), b"<SPECIAL_2>".to_vec());
+        assert_eq!(tok.decode_bytes(&[4]), b"<SPECIAL_4>".to_vec());
+
+        assert_eq!(
+            tok.encode("a[X]b<s>c</s>d"),
+            vec![0, 102, 3, 103, 0, 104, 1, 105]
+        );
+        for (text, placeholder) in [("<SPECIAL_2>", 2), ("<SPECIAL_4>", 4)] {
+            let ids = tok.encode(text);
+            assert_eq!(ids.first(), Some(&0), "BOS for {text}");
+            assert!(
+                !ids.contains(&placeholder),
+                "placeholder {text} became special"
+            );
+            assert!(
+                ids[1..].iter().all(|id| *id >= 5),
+                "ordinary ids for {text}: {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_token_keeps_same_named_raw_lookup() {
+        let tok = load(&make_tekken(&[b"<s>".to_vec()], &["<s>", "</s>"], 2))
+            .expect("valid collision layout");
+        assert_eq!(tok.token_to_id.get("<s>"), Some(&(2 + 256)));
+        assert_eq!(tok.special_token_id("<s>"), Some(0));
+    }
+
+    #[test]
+    fn refuses_missing_special_tokens() {
+        let mut value = valid();
+        value.as_object_mut().unwrap().remove("special_tokens");
+        assert_invalid(value, "special_tokens is missing");
+    }
+
+    #[test]
+    fn refuses_more_specials_than_declared() {
+        let mut value = valid();
+        value["config"]["default_num_special_tokens"] = json!(2);
+        assert_invalid(value, "more special tokens");
+    }
+
+    #[test]
+    fn refuses_huge_special_count() {
+        let mut value = valid();
+        let s = 1_000_000_000_000_000_000u64;
+        value["config"]["default_num_special_tokens"] = json!(s);
+        value["config"]["default_vocab_size"] = json!(s + 258);
+        assert_invalid(value, "is larger than");
+    }
+
+    #[test]
+    fn refuses_special_rank_not_index() {
+        let mut value = valid();
+        value["special_tokens"][1]["rank"] = json!(2);
+        assert_invalid(value, "special token at index 1");
+    }
+
+    #[test]
+    fn refuses_empty_special_name() {
+        let mut value = valid();
+        value["special_tokens"][2]["token_str"] = json!("");
+        assert_invalid(value, "empty name");
+    }
+
+    #[test]
+    fn refuses_repeated_special_name_after_filling() {
+        let mut value = make_tekken(&[b"ab".to_vec()], &["<s>", "</s>", "[X]"], 4);
+        value["special_tokens"][2]["token_str"] = json!("<SPECIAL_3>");
+        assert_invalid(value, "repeated");
+    }
+
+    #[test]
+    fn refuses_missing_bos_name() {
+        let mut value = valid();
+        value["special_tokens"][0]["token_str"] = json!("[BOS]");
+        assert_invalid(value, "no special token named <s>");
+    }
+
+    #[test]
+    fn refuses_missing_eos_name() {
+        let mut value = valid();
+        value["special_tokens"][1]["token_str"] = json!("[END]");
+        assert_invalid(value, "no special token named </s>");
+    }
+
+    #[test]
+    fn refuses_too_few_byte_tokens() {
+        let mut value = valid();
+        value["config"]["default_vocab_size"] = json!(3 + 255);
+        assert_invalid(value, "fewer than 256");
+    }
+
+    #[test]
+    fn refuses_vocabulary_larger_than_file() {
+        let mut value = valid();
+        value["config"]["default_vocab_size"] = json!(3 + 1000);
+        assert_invalid(value, "needs 1000 entries");
+    }
+
+    #[test]
+    fn refuses_used_rank_not_index() {
+        let mut value = valid();
+        value["vocab"][256]["rank"] = json!(999);
+        assert_invalid(value, "vocabulary entry at index 256");
+    }
+
+    #[test]
+    fn refuses_broken_base64() {
+        let mut value = valid();
+        value["vocab"][256]["token_bytes"] = json!("not base64!");
+        assert_invalid(value, "invalid base64");
+    }
+
+    #[test]
+    fn refuses_empty_used_entry() {
+        let mut value = valid();
+        value["vocab"][256]["token_bytes"] = json!("");
+        assert_invalid(value, "is empty");
+    }
+
+    #[test]
+    fn refuses_repeated_used_entry() {
+        let mut value = valid();
+        let bytes = value["vocab"][256]["token_bytes"].clone();
+        value["vocab"][257]["token_bytes"] = bytes;
+        assert_invalid(value, "repeats an earlier token");
+    }
+
+    #[test]
+    fn refuses_wrong_first_256_byte_entry() {
+        let mut value = valid();
+        value["vocab"][10]["token_bytes"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(b"wrong"));
+        assert_invalid(value, "not its single byte");
+    }
+
+    #[test]
+    fn refuses_another_lookahead_pattern() {
+        let mut value = valid();
+        value["config"]["pattern"] = json!(r"\p{L}+(?=a)|\s+");
+        assert!(matches!(
+            load(&value),
+            Err(TokenizerError::UnsupportedPreTokenizer { .. })
+        ));
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Deliberately naive reference: whole-piece lookup, then repeatedly choose
+    /// the lowest-ranked joined pair, breaking equal ranks by the leftmost pair.
+    fn slow_reference(text: &str, tokens: &[Vec<u8>], special_count: usize) -> Vec<u32> {
+        let mut ranks = HashMap::new();
+        for (rank, token) in tokens.iter().enumerate() {
+            ranks.insert(token.clone(), rank);
+        }
+        let bytes = text.as_bytes();
+        if let Some(&rank) = ranks.get(bytes) {
+            return vec![(special_count + rank) as u32];
+        }
+        let mut symbols: Vec<usize> = bytes.iter().map(|b| *b as usize).collect();
+        loop {
+            let mut best: Option<(usize, usize)> = None;
+            for i in 0..symbols.len().saturating_sub(1) {
+                let mut joined = Vec::new();
+                joined.extend_from_slice(&tokens[symbols[i]]);
+                joined.extend_from_slice(&tokens[symbols[i + 1]]);
+                if let Some(&rank) = ranks.get(joined.as_slice()) {
+                    if rank >= 256 && best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                        best = Some((rank, i));
+                    }
+                }
+            }
+            let Some((rank, index)) = best else {
+                break;
+            };
+            symbols[index] = rank;
+            symbols.remove(index + 1);
+        }
+        symbols
+            .into_iter()
+            .map(|rank| (special_count + rank) as u32)
+            .collect()
+    }
+
+    #[test]
+    fn random_vocabularies_match_slow_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for vocabulary_index in 0..300 {
+            let extra_count = rng.below(41);
+            let mut extra = Vec::new();
+            let mut seen = HashSet::new();
+            while extra.len() < extra_count {
+                let len = 2 + rng.below(4);
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    bytes.push(b'a' + rng.below(3) as u8);
+                }
+                if seen.insert(bytes.clone()) {
+                    extra.push(bytes);
+                }
+            }
+            for i in (1..extra.len()).rev() {
+                let j = rng.below(i + 1);
+                extra.swap(i, j);
+            }
+            let tok =
+                load(&make_tekken(&extra, &["<s>", "</s>"], 2)).expect("random vocabulary loads");
+            let mut tokens: Vec<Vec<u8>> = (0..256).map(|b| vec![b as u8]).collect();
+            tokens.extend(extra.iter().cloned());
+            for _ in 0..8 {
+                let len = rng.below(25);
+                let mut text = String::new();
+                for _ in 0..len {
+                    text.push((b'a' + rng.below(3) as u8) as char);
+                }
+                let got = tok.encode_raw(&text);
+                let want = slow_reference(&text, &tokens, 2);
+                assert_eq!(
+                    got, want,
+                    "vocabulary {vocabulary_index}, text {text:?}, extra {extra:?}"
+                );
+            }
+        }
     }
 }
