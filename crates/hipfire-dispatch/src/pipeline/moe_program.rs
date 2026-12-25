@@ -118,6 +118,18 @@ fn rows_exact_router_admitted(recipe: MoeRecipe, router_dtype: rdna_compute::DTy
     recipe == MoeRecipe::SigmoidRoutedNoShared && router_dtype == rdna_compute::DType::Q8_0
 }
 
+/// Admission of the few-row Path 1 expert route (indexed batched GEMV instead
+/// of Path 2 grouped WMMA) for a sigmoid epoch: the existing biased-sigmoid
+/// gate, or the gated row-exact router policy `RowsExact` (HIPF-1794), which
+/// selects the whole row-exact few-row route. Every other recipe refuses.
+fn few_row_path1_admitted(
+    recipe: MoeRecipe,
+    has_selection_bias: bool,
+    rows_exact_policy: bool,
+) -> bool {
+    recipe == MoeRecipe::SigmoidRoutedNoShared && (has_selection_bias || rows_exact_policy)
+}
+
 /// Admission of the fused BF16 decode router: the route stage's plain wave64
 /// arm (exact gfx1201, GPU softmax top-k, no expert keep mask, not grouped, no
 /// router/shared fuse, no A3B norm fold) or its exact wave64 arm (exact gfx1151,
@@ -5118,17 +5130,31 @@ pub(super) fn select_prefill(
         ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify,
         host_gate_up || host_down,
     );
-    // Few-row biased sigmoid MoE epochs (<= 16 AR decode rows, or <= 64
-    // speculative verify rows on uniform MQ4 experts): keep Path 1 indexed
-    // batched GEMV instead of Path 2 16-row grouped WMMA/MMQ. Larger standard
-    // prefill chunks (> 16 rows) keep fast Path 2 grouped WMMA while the Q8_0
-    // router above stays on FP32 `run_rows_exact`.
+    // Few-row sigmoid MoE epochs (<= 16 AR decode rows, or <= 64 speculative
+    // verify rows on uniform MQ4 experts): keep Path 1 indexed batched GEMV
+    // instead of Path 2 16-row grouped WMMA/MMQ. Larger standard prefill
+    // chunks (> 16 rows) keep fast Path 2 grouped WMMA while the Q8_0 router
+    // above stays on FP32 `run_rows_exact`.
+    //
+    // HIPF-1794: the gated row-exact router policy `RowsExact` also keeps
+    // Path 1 at few rows, so one opt-in selects the whole row-exact few-row
+    // route (router via `gemv_q8_0_rows_exact`, experts via the indexed
+    // batched GEMV). The stage-by-stage probe on the North-Mini-Code weights
+    // proved every Path 1 stage bitwise the singleton decode route at
+    // n = 1, 2, 3, 4, 8, 16, 17, 32, 64, 65. No family binds `RowsExact`
+    // yet, so no existing route moves.
     let keep_path1 = params.batch_size <= 16
         || (ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify
             && params.batch_size <= 64);
-    if params.recipe == MoeRecipe::SigmoidRoutedNoShared
-        && params.prelude.selection_bias.is_some()
-        && keep_path1
+    let rows_exact_policy = matches!(
+        params.prelude.q8_router_policy,
+        MoeQ8RouterPolicy::RowsExact
+    );
+    if few_row_path1_admitted(
+        params.recipe,
+        params.prelude.selection_bias.is_some(),
+        rows_exact_policy,
+    ) && keep_path1
         && route.is_none()
         && !params.dtypes.routed_has_mixed_experts
         && matches!(
@@ -7088,6 +7114,43 @@ mod tests {
                 dtype
             ));
         }
+    }
+
+    #[test]
+    fn few_row_path1_admits_biased_or_rows_exact_sigmoid() {
+        // The existing biased-sigmoid gate is unchanged.
+        assert!(few_row_path1_admitted(
+            MoeRecipe::SigmoidRoutedNoShared,
+            true,
+            false
+        ));
+        // HIPF-1794: the row-exact router policy admits the unbiased sigmoid
+        // epoch (the North-Mini-Code shape) to the Path 1 expert route.
+        assert!(few_row_path1_admitted(
+            MoeRecipe::SigmoidRoutedNoShared,
+            false,
+            true
+        ));
+        // An unbiased sigmoid epoch without the row-exact policy keeps Path 2.
+        assert!(!few_row_path1_admitted(
+            MoeRecipe::SigmoidRoutedNoShared,
+            false,
+            false
+        ));
+        // Every other recipe refuses, also under the row-exact policy.
+        assert!(!few_row_path1_admitted(
+            MoeRecipe::SoftmaxRoutedNoShared,
+            false,
+            true
+        ));
+        assert!(!few_row_path1_admitted(
+            MoeRecipe::SoftmaxGatedShared {
+                bf16_round_trip: false,
+                shared_after_combine: false,
+            },
+            true,
+            true
+        ));
     }
 
     #[test]
