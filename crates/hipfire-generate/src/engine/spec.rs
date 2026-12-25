@@ -1050,6 +1050,7 @@ mod tests {
 
     #[test]
     fn batch_abort_poll_matches_the_exact_admission_generation() {
+        let _guard = crate::ar::generation_test_lock();
         let id = format!("spec-abort-generation-{}", std::process::id());
         let attempt_id = 1;
         let old = hipfire_engine::terminal::batch_announce_terminal(&id, attempt_id)

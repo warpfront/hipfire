@@ -1547,10 +1547,11 @@ pub(super) fn plan_reuse(
     prompt: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<usize, LaneTransferError> {
-    plan_reuse_media(state, records, gpus, prompt, None, drafter)
+    plan_reuse_media_with_resume(state, records, gpus, prompt, None, drafter)
+        .map(|(reused, _)| reused)
 }
 
-/// Pure read-only preview of [`plan_reuse_media`]: computes the expected reuse
+/// Read-only preview of [`plan_reuse_media_with_resume`]: compute the reuse
 /// length from resident state and parked [`LaneRecord`]s without mutating any
 /// GPU or lane state.
 pub(super) fn peek_reuse_media(
@@ -1570,20 +1571,6 @@ pub(super) fn peek_reuse_media(
     }
 }
 
-/// Media-aware [`plan_reuse`]: validates `media` on both the resident session
-/// cache and parked [`LaneRecord`]s before moving state.
-pub(super) fn plan_reuse_media(
-    state: &mut dyn ArchModel,
-    records: &mut Vec<LaneRecord>,
-    gpus: &mut Gpus,
-    prompt: &[u32],
-    media: Option<&hipfire_runtime::vision::MediaIdentity>,
-    drafter: Option<&mut (dyn Speculator + 'static)>,
-) -> Result<usize, LaneTransferError> {
-    plan_reuse_media_with_resume(state, records, gpus, prompt, media, drafter)
-        .map(|(reused, _)| reused)
-}
-
 /// Media-aware prefix reuse on the resident state, plus any divergent-render
 /// checkpoint position `resume_from` that the drafter must rewind to before
 /// suffix prefill.
@@ -1593,12 +1580,35 @@ pub(super) fn plan_reuse_media_with_resume(
     gpus: &mut Gpus,
     prompt: &[u32],
     media: Option<&hipfire_runtime::vision::MediaIdentity>,
-    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<(usize, Option<usize>), LaneTransferError> {
     if let [gpu] = &mut gpus.devices[..] {
         gpu.resume_eager()
             .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
     }
+    plan_resident_reuse(
+        state,
+        records,
+        prompt,
+        media,
+        drafter,
+        |lanes, tag, tokens, drafter| lanes.unpark(gpus, tag, tokens, drafter),
+    )
+}
+
+fn plan_resident_reuse(
+    state: &mut dyn ArchModel,
+    records: &mut Vec<LaneRecord>,
+    prompt: &[u32],
+    media: Option<&hipfire_runtime::vision::MediaIdentity>,
+    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+    unpark: impl FnOnce(
+        &mut dyn MeshLanes,
+        u64,
+        &[u32],
+        Option<&mut dyn Speculator>,
+    ) -> Result<(), LaneTransferError>,
+) -> Result<(usize, Option<usize>), LaneTransferError> {
     let plan = |state: &dyn ArchModel, drafter: Option<&dyn Speculator>| match drafter {
         Some(drafter) => Plan::reuse_with_resume_media(state, drafter, prompt, media),
         None => (
@@ -1617,7 +1627,7 @@ pub(super) fn plan_reuse_media_with_resume(
     let record = records.remove(at);
     if let Some(lanes) = state.engine_lanes() {
         let unpark_drafter = drafter.as_deref_mut().map(|d| d as &mut dyn Speculator);
-        match lanes.unpark(gpus, record.tag, &record.tokens[..rows], unpark_drafter) {
+        match unpark(lanes, record.tag, &record.tokens[..rows], unpark_drafter) {
             Ok(()) => {}
             Err(LaneTransferError::Refused(error)) => {
                 eprintln!("[engine] lane record {} not continued: {error}", record.tag);
@@ -3455,6 +3465,16 @@ mod tests {
                 None
             }
             fn free_gpu(self: Box<Self>, _gpu: &mut Gpu) {}
+            fn spec_session_reuse(&self) -> bool {
+                true
+            }
+            fn spec_reuse_plan(
+                &self,
+                _prompt: &[u32],
+                _drafter: &dyn Speculator,
+            ) -> Option<(usize, Option<usize>)> {
+                Some((5, Some(2)))
+            }
             fn session_plan_media_capped(
                 &self,
                 _prompt: &[u32],
@@ -3510,7 +3530,7 @@ mod tests {
         assert_eq!(peek_reuse_media(&model, &[], &prompt, None, None), 0);
 
         // Speculative path (`drafter = Some`) delegates through Plan::reuse_media.
-        let drafter = super::super::spec::NoDrafter;
+        let mut drafter = super::super::spec::NoDrafter;
         assert_eq!(
             peek_reuse_media(&model, &[], &prompt, Some(&media_a), Some(&drafter)),
             6
@@ -3545,6 +3565,29 @@ mod tests {
             peek_reuse_media(&model_long, &records, &prompt, Some(&media_a), None),
             8
         );
+
+        // Text has a separate rewind point. Image prompts must use the
+        // media-aware session instead, even with speculative reuse enabled.
+        let mut model = model;
+        let mut plan = |records: &mut Vec<LaneRecord>, media| {
+            plan_resident_reuse(
+                &mut model,
+                records,
+                &prompt,
+                media,
+                Some(&mut drafter),
+                |_, _, _, _| panic!("unexpected unpark"),
+            )
+            .unwrap()
+        };
+        assert_eq!(plan(&mut vec![], None), (5, Some(2)));
+        assert_eq!(plan(&mut vec![], Some(&media_a)), (6, None));
+        let mut records = Vec::from(records);
+        assert_eq!(plan(&mut records, Some(&media_b)), (0, None));
+        assert_eq!(records.len(), 1);
+        records[0].media = MediaIdentity::empty();
+        assert_eq!(plan(&mut records, Some(&media_b)), (0, None));
+        assert_eq!(records.len(), 1);
     }
 
     /// HIPF-1404 S1: handoffs of two assignment passes reach the singleton

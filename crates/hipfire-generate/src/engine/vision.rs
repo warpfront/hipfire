@@ -629,9 +629,11 @@ mod tests {
             check_encoded_visual_shape(expected_elems + dim, expected_bytes + 4096, rows, dim)
                 .is_err()
         );
-        // Arithmetic overflows rejected cleanly.
-        assert!(check_encoded_visual_shape(0, usize::MAX, usize::MAX, 2).is_err());
-        assert!(check_encoded_visual_shape(0, usize::MAX, usize::MAX / 2, 1).is_err());
+        // Arithmetic overflows rejected with wrap-to-zero / equal-elem inputs (kills B7 and B8).
+        assert!(check_encoded_visual_shape(0, usize::MAX, (usize::MAX / 2) + 1, 2).is_err());
+        assert!(
+            check_encoded_visual_shape((usize::MAX / 4) + 1, 0, (usize::MAX / 4) + 1, 1).is_err()
+        );
     }
 
     #[test]
