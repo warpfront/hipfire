@@ -53,6 +53,12 @@ const SHAPES: &[(usize, usize, usize)] = &[
     (4096, 6656, 192),
     (2048, 6656, 96),
     (2048, 6656, 192),
+    // XLDS-tail shapes (HIPF-1831 nit 4): tails of 8 rows take the XLDS
+    // route (1..=16 tail rows), which no earlier probe or model row
+    // measured. B=104 -> full 96 + tail 8; B=200 -> full 192 + tail 8.
+    (6656, 6656, 104),
+    (6656, 6656, 200),
+    (19968, 6656, 104),
 ];
 
 /// Synthesize HFQ4-G256 weight bytes: per (row, group) a varying
@@ -164,6 +170,13 @@ fn main() {
         let iters = if b * m > 1_000_000 { 5 } else { 9 };
 
         // Arm 1: the dispatch route (variant from the process env).
+        // COMPARATOR LABEL (HIPF-1831 S4): this calls
+        // gemm_hfq4g256_residual_wmma directly, BELOW the batched_lmhead
+        // gate, so HIPF-1789 (the variant pin not disabling the gate) does
+        // not affect this arm — the pin is read inside residual_wmma and
+        // each pinned arm runs the kernel on its label. This arm is the
+        // auto-route comparator; only its pairing with Arm 3 measures what
+        // HIPF-1708 changes.
         let (us, hash) = time_arm(&mut gpu, &d_y, m, b, iters, |g| {
             g.gemm_hfq4g256_residual_wmma(&d_a, &d_x, &d_y, m, k, b)
                 .unwrap();
@@ -207,6 +220,12 @@ fn main() {
 
         // Arm 3: the planned chunked admission — RM2/BV6 on the full 96-row
         // chunks plus the dispatch route on the tail rows, one Y memset.
+        // COMPARATOR LABEL (HIPF-1831 S4): this is a MANUAL split that mimics
+        // the gate, not the gate itself, and the tail call goes through
+        // residual_wmma, so the variant pin ALSO selects the tail kernel.
+        // Only the chunked arm run with the auto variant (the r2-auto row) is
+        // the production composition; a pinned-variant chunked row mixes an
+        // RM2 chunk with a pinned tail and is not a production A/B.
         let full = b / 96 * 96;
         if full > 0 && m % 32 == 0 && k % 256 == 0 {
             let tail = b - full;
