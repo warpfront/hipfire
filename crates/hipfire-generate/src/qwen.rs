@@ -2676,7 +2676,7 @@ pub(crate) fn plan_qwen4_session(
 ///
 /// [`ArchModel::spec_session_reuse`]: hipfire_runtime::arch_model::ArchModel::spec_session_reuse
 /// [`Speculator::session_route`]: hipfire_runtime::spec::Speculator::session_route
-fn spec_session_route(
+pub(crate) fn spec_session_route(
     model: &dyn hipfire_runtime::arch_model::ArchModel,
     spec: &dyn hipfire_runtime::spec::Speculator,
 ) -> Option<SessionRoute> {
@@ -13012,7 +13012,7 @@ mod qwen4_session_target_tests {
 }
 
 #[cfg(test)]
-mod plan_spec_session_tests {
+pub(crate) mod plan_spec_session_tests {
     use super::plan_spec_session;
     use hipfire_runtime::arch_model::ArchModel;
     use hipfire_runtime::llama::KvCache;
@@ -13022,8 +13022,8 @@ mod plan_spec_session_tests {
 
     /// `Ar` reuse points at 4096 and 8192 plus a live hit at 10000; `Mtp`
     /// keeps only the 4096 snapshot.
-    struct Model {
-        spec_reuse: bool,
+    pub(crate) struct Model {
+        pub(crate) spec_reuse: bool,
     }
 
     impl ArchModel for Model {

@@ -219,7 +219,8 @@ impl Plan {
         } else {
             model.session_plan_media(
                 prompt,
-                drafter.session_route().unwrap_or(SessionRoute::Mtp),
+                // Without a generic session, Gemma 4 restores in its own Mtp prefill.
+                crate::qwen::spec_session_route(model, drafter).unwrap_or(SessionRoute::Mtp),
                 media,
             )
         };
@@ -245,7 +246,7 @@ impl Plan {
     /// inside its own step.
     pub fn new(
         drafter: &mut dyn Speculator,
-        spec_session_reuse: bool,
+        model: &dyn ArchModel,
         (reused, resume_from): (usize, Option<usize>),
         config: &SpecRequestConfig,
         temperature: f32,
@@ -284,7 +285,7 @@ impl Plan {
             floor_snapshot,
         );
         // A live media prefix (dots-ocr) does not imply a target session_begin.
-        let route = drafter.session_route().filter(|_| spec_session_reuse);
+        let route = crate::qwen::spec_session_route(model, drafter);
         drafter.configure_request(*config);
         let retire = match floor_policy {
             crate::qwen::SpecFloorPolicy::CountsLine(line) => Some(line),
@@ -1136,7 +1137,8 @@ mod tests {
             FloorSnapshotSource::LoadCalibrated,
         );
         let cfg = SpecRequestConfig::default();
-        let plan = Plan::new(&mut drafter, false, (0, None), &cfg, 0.0, None, None)
+        let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: false };
+        let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None)
             .expect("driver-owned floor must be admitted on the engine loop");
         assert!(plan.floor_policy.driver());
         let mut m = model(4, true);
@@ -1161,12 +1163,14 @@ mod tests {
 
         let mut drafter = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 64, false);
         let cfg = SpecRequestConfig::default();
+        let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: false };
         for reused in [0, 6] {
             let plan =
-                Plan::new(&mut drafter, false, (reused, None), &cfg, 0.0, None, None).unwrap();
+                Plan::new(&mut drafter, &target, (reused, None), &cfg, 0.0, None, None).unwrap();
             assert_eq!((plan.route, plan.reused), (None, reused));
         }
-        let plan = Plan::new(&mut drafter, true, (0, None), &cfg, 0.0, None, None).unwrap();
+        let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: true };
+        let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None).unwrap();
         assert_eq!(plan.route, Some(SessionRoute::Ar));
     }
 }

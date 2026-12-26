@@ -2657,7 +2657,7 @@ impl Batch for Ctx<'_> {
             let think_close = self.tokenizer.special_token_id("</think>");
             let plan = Plan::new(
                 drafter,
-                self.state.spec_session_reuse(),
+                self.state,
                 (reused, None),
                 &spec.config,
                 live.sampler.temperature,
@@ -3579,6 +3579,37 @@ mod tests {
         );
         // Text-only turn after image turn must not reuse the record.
         assert_eq!(continued_record_media(&records, &followup, None), None);
+    }
+
+    #[test]
+    fn speculative_reuse_matches_prefill_on_both_engine_paths() {
+        use crate::qwen::plan_spec_session_tests::Model;
+        use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+
+        let prompt = vec![0; 11_000];
+        let mut ngram = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 12_000, false);
+        let check = |spec_reuse, drafter: &mut (dyn Speculator + 'static), expected| {
+            let mut model = Model { spec_reuse };
+            let peek = peek_reuse_media(&model, &[], &prompt, None, Some(drafter));
+            let reuse = plan_resident_reuse(
+                &mut model,
+                &mut vec![],
+                &prompt,
+                None,
+                Some(drafter),
+                |_, _, _, _| panic!("unexpected unpark"),
+            )
+            .unwrap();
+            let plan =
+                Plan::new(drafter, &model, reuse, &Default::default(), 0.0, None, None).unwrap();
+            assert_eq!((plan.route, plan.reused), expected);
+            assert_eq!(peek, plan.reused);
+            assert_eq!(Plan::reuse(&model, drafter, &prompt), plan.reused);
+        };
+        // Gemma 4's own prefill can restore only the Mtp point, not the longer Ar hit.
+        check(false, &mut ngram, (None, 4096));
+        check(true, &mut ngram, (Some(SessionRoute::Ar), 10_000));
+        check(true, &mut super::super::spec::NoDrafter, (None, 0));
     }
 
     #[test]
