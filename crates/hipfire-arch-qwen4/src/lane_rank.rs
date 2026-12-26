@@ -1783,6 +1783,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ignore_window_eos_is_lane_local_and_runs_greedy_mtp_through_eos() {
+        let mut single = Single::new(false);
+        single.root.set_driver_terminates(true);
+        single.admit(1, Some(77), Some(3));
+        single.admit(2, Some(88), Some(3));
+        single.root.ignore_window_eos(epoch(1)).unwrap();
+        for (tag, drafts, picks) in [
+            (1, vec![5, 77, 9], vec![5, 77, 9, 1]),
+            (2, vec![6, 88, 10], vec![6, 88, 10, 2]),
+        ] {
+            single.script.borrow_mut().windows.insert(
+                (tag, 0),
+                WindowScript {
+                    drafts,
+                    picks,
+                    keep_going: Vec::new(),
+                    drop_last: Vec::new(),
+                },
+            );
+        }
+        let (_, out, _) = single.step(
+            &[Single::request(1, 3), Single::request(2, 3)],
+            LabRoutes::Batched,
+            wall(30_000.0),
+        );
+        let ignored = out
+            .lanes
+            .iter()
+            .find(|lane| lane.key.request_epoch == epoch(1))
+            .unwrap();
+        let peer = out
+            .lanes
+            .iter()
+            .find(|lane| lane.key.request_epoch == epoch(2))
+            .unwrap();
+        assert_eq!(ignored.emitted, vec![5, 77, 9, 1]);
+        assert_eq!(peer.emitted, vec![6, 88]);
+    }
+
+    #[test]
+    fn ignore_window_eos_rejects_stale_and_in_flight_lanes() {
+        let mut single = Single::new(false);
+        assert!(single.root.ignore_window_eos(epoch(1)).is_err());
+        single.admit(1, Some(77), Some(3));
+        single
+            .root
+            .plan_window(None, &[Single::request(1, 3)], &budgets(LabRoutes::Batched))
+            .unwrap();
+        assert!(single.root.ignore_window_eos(epoch(1)).is_err());
+    }
+
     /// A prefill tile or an unusable wall keeps the wall out of the fit while
     /// the floor still prices at the model's units; an incomplete rank or a
     /// warm bind spends the probe unpriced.

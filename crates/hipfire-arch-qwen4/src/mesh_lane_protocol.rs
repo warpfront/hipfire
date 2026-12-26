@@ -4216,10 +4216,26 @@ impl MeshRoot {
     /// tokens): not a proposal, no RNG draw, no policy observation; the
     /// generated IDs and the position are untouched.
     pub fn force_seed(&mut self, epoch: RequestEpoch, token: u32) -> Result<(), ProtocolError> {
+        self.idle_lane(epoch, "force_seed (in-flight step)")?.seed = token;
+        Ok(())
+    }
+
+    /// The driver checks EOS after each token, including inside the window.
+    pub(crate) fn ignore_window_eos(&mut self, epoch: RequestEpoch) -> Result<(), ProtocolError> {
+        self.idle_lane(epoch, "ignore_window_eos (in-flight step)")?
+            .eos = None;
+        Ok(())
+    }
+
+    fn idle_lane(
+        &mut self,
+        epoch: RequestEpoch,
+        op: &'static str,
+    ) -> Result<&mut RootLane, ProtocolError> {
         self.check_live()?;
         if self.in_flight(epoch) {
             return Err(ProtocolError::Phase {
-                op: "force_seed (in-flight step)",
+                op,
                 actual: self.phase,
             });
         }
@@ -4230,8 +4246,7 @@ impl MeshRoot {
         if lane.status != LaneStatus::Live {
             return Err(ProtocolError::LaneNotLive(epoch));
         }
-        lane.seed = token;
-        Ok(())
+        Ok(lane)
     }
 
     /// Apply the previous published step's price now, to the cost model and
