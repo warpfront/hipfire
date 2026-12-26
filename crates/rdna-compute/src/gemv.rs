@@ -1239,22 +1239,28 @@ pub(crate) fn mq6_split_name(x4: bool, rows: usize, w: usize, s: usize) -> &'sta
             }
         };
     }
-    names!(3 4 5 6 7 8)
+    names!(2 3 4 5 6 7 8)
 }
 
 /// `(W, S)` of the packed-epilogue MQ6 kernels (exact gfx1201) for `rows` and total output
 /// rows `m_total`, or `None` to keep the
-/// incumbent route: 3..=8 rows and trunk-sized shapes (`m_total <= 16384`: the
-/// GDN / QSA projections and out projections; the LM head is [`mq6_head_pk_config`]'s) only. The
-/// launch geometry is the incumbent's ([`mq6_rows_split_config`]), so the only
-/// difference to the `_split_` kernel is the packed epilogue.
+/// incumbent route: 2..=8 rows and trunk-sized shapes (`m_total <= 16384`: the
+/// GDN / QSA projections and out projections; the LM head is [`mq6_head_pk_config`]'s) only. For
+/// 3..=8 rows the launch geometry is the incumbent's ([`mq6_rows_split_config`]); for 2 rows
+/// (where no `_split_` kernel exists and the incumbent falls back to the one-wave-per-row
+/// kernel) exact gfx1201 uses `(4, 4)` across all trunk shapes (measured fastest on every
+/// trunk shape up to M = 12352 in `mq6_r8_pk_oracle`).
 pub(crate) fn mq6_rows_pk_config(
+    gfx1201: bool,
     arch: &str,
     rows: usize,
     m_total: usize,
 ) -> Option<(usize, usize)> {
-    if m_total > 16384 {
+    if !gfx1201 || m_total > 16384 {
         return None;
+    }
+    if rows == 2 {
+        return Some((4, 4));
     }
     mq6_rows_split_config(arch, rows, m_total)
 }
@@ -1279,7 +1285,7 @@ pub(crate) fn mq6_head_pk_config(
     m: usize,
     k: usize,
 ) -> Option<(usize, usize)> {
-    if !gfx1201 || m <= 16384 || !(3..=8).contains(&rows) {
+    if !gfx1201 || m <= 16384 || !(2..=8).contains(&rows) {
         return None;
     }
     Some(if rows <= 4 || k <= 2048 {
@@ -1307,7 +1313,7 @@ pub(crate) fn mq6_pk_name(x4: bool, rows: usize, w: usize, s: usize) -> &'static
             }
         };
     }
-    names!(3 4 5 6 7 8)
+    names!(2 3 4 5 6 7 8)
 }
 
 #[cfg(test)]
@@ -1359,15 +1365,17 @@ mod mq6_rows_split_tests {
 
     #[test]
     fn pk_config_mirrors_split_for_trunk_shapes_only() {
-        for rows in 3..=8 {
+        for rows in 2..=8 {
             for m in [2560, 7808, 8192, 8240, 16384] {
-                assert_eq!(
-                    mq6_rows_pk_config("gfx1201", rows, m),
+                let want = if rows == 2 {
+                    Some((4, 4))
+                } else {
                     mq6_rows_split_config("gfx1201", rows, m)
-                );
+                };
+                assert_eq!(mq6_rows_pk_config(true, "gfx1201", rows, m), want);
             }
-            assert_eq!(mq6_rows_pk_config("gfx1201", rows, 16385), None);
-            assert_eq!(mq6_rows_pk_config("gfx1201", rows, 248320), None);
+            assert_eq!(mq6_rows_pk_config(true, "gfx1201", rows, 16385), None);
+            assert_eq!(mq6_rows_pk_config(true, "gfx1201", rows, 248320), None);
             for x4 in [false, true] {
                 for (w, s) in [(8, 4), (4, 4), (4, 1)] {
                     let n = mq6_pk_name(x4, rows, w, s);
@@ -1376,15 +1384,16 @@ mod mq6_rows_split_tests {
                 }
             }
         }
-        for rows in [0, 1, 2, 9] {
-            assert_eq!(mq6_rows_pk_config("gfx1201", rows, 2560), None);
+        for rows in [0, 1, 9] {
+            assert_eq!(mq6_rows_pk_config(true, "gfx1201", rows, 2560), None);
         }
-        assert_eq!(mq6_rows_pk_config("gfx1151", 8, 2560), None);
+        assert_eq!(mq6_rows_pk_config(false, "gfx1151", 8, 2560), None);
+        assert_eq!(mq6_rows_pk_config(false, "gfx1100", 2, 2560), None);
     }
 
     #[test]
     fn head_pk_config_is_gfx1201_head_shapes_only() {
-        for rows in 3..=8 {
+        for rows in 2..=8 {
             assert_eq!(mq6_head_pk_config(true, rows, 248320, 2048), Some((8, 4)));
             assert_eq!(mq6_head_pk_config(true, rows, 16385, 2048), Some((8, 4)));
             // Wider heads keep the two-row-per-wave tile only up to four rows.
@@ -1396,7 +1405,7 @@ mod mq6_rows_split_tests {
             // Every other arch keeps the incumbent route.
             assert_eq!(mq6_head_pk_config(false, rows, 248320, 2048), None);
         }
-        for rows in [0, 1, 2, 9] {
+        for rows in [0, 1, 9] {
             assert_eq!(mq6_head_pk_config(true, rows, 248320, 2048), None);
         }
     }
@@ -23467,7 +23476,7 @@ impl Gpu {
             let pk = self
                 .flags
                 .qwen4_mq6_r8_pk_enabled()
-                .then(|| mq6_rows_pk_config(&self.arch, rows, m_total))
+                .then(|| mq6_rows_pk_config(self.arch_caps.is_gfx1201(), &self.arch, rows, m_total))
                 .flatten();
             if let Some((w, s)) = pk.or_else(|| mq6_rows_split_config(&self.arch, rows, m_total)) {
                 let (module, src, name) = if pk.is_some() {
@@ -26203,7 +26212,7 @@ impl Gpu {
                 .flags
                 .qwen4_mq6_r8_pk_enabled()
                 .then(|| {
-                    mq6_rows_pk_config(&self.arch, rows, m)
+                    mq6_rows_pk_config(self.arch_caps.is_gfx1201(), &self.arch, rows, m)
                         .or_else(|| mq6_head_pk_config(self.arch_caps.is_gfx1201(), rows, m, k))
                 })
                 .flatten();

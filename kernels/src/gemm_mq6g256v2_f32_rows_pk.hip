@@ -5,7 +5,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
-// Packed-epilogue stream-split few-row MQ6G256V2 kernels (3..8 rows), opt-in
+// Packed-epilogue stream-split few-row MQ6G256V2 kernels (2..8 rows), opt-in
 // (HIPFIRE_QWEN4_MQ6_R8_PK=1, default off):
 //   gemm_mq6g256v2_f32_rows_pk_r{R}_w{W}_s{S}      one matrix
 //   gemm_mq6g256v2_f32_rows_x4_pk_r{R}_w{W}_s{S}   four matrices, one launch
@@ -234,6 +234,6 @@ __device__ __forceinline__ void mq6_pk_rows(
         mq6_pk_rows<R, W, S>(A, x, y, M, K, b * W, lds); }
 
 #define MQ6_PK_R(R) MQ6_PK(R, 4, 1, 2) MQ6_PK(R, 4, 4, 4) MQ6_PK(R, 8, 4, 2)
-MQ6_PK_R(3) MQ6_PK_R(4) MQ6_PK_R(5) MQ6_PK_R(6) MQ6_PK_R(7) MQ6_PK_R(8)
+MQ6_PK_R(2) MQ6_PK_R(3) MQ6_PK_R(4) MQ6_PK_R(5) MQ6_PK_R(6) MQ6_PK_R(7) MQ6_PK_R(8)
 #undef MQ6_PK_R
 #undef MQ6_PK
