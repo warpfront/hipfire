@@ -1179,7 +1179,30 @@ pub(crate) fn run() {
             );
             std::process::exit(2);
         }
+        if let Some(down_grid) = args.qwen4_expert_down_grid {
+            if !matches!(
+                down_grid,
+                crate::cli::Qwen4ExpertGrid::Symmetric
+                    | crate::cli::Qwen4ExpertGrid::W5
+                    | crate::cli::Qwen4ExpertGrid::W6
+            ) {
+                eprintln!(
+                    "error: --qwen4-expert-down-grid accepts only symmetric, w5, or w6 (got {down_grid:?})"
+                );
+                std::process::exit(2);
+            }
+            if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric) {
+                eprintln!(
+                    "error: --qwen4-expert-down-grid packs symmetric down experts; \
+                     --qwen4-expert-grid asymmetric contradicts it"
+                );
+                std::process::exit(2);
+            }
+        }
         let symmetric_experts = args.qwen4_expert_codes.is_some()
+            || args.qwen4_layer_map.is_some()
+            || !args.qwen4_grid_codes.is_empty()
+            || args.qwen4_expert_down_grid.is_some()
             || matches!(
                 args.qwen4_expert_grid,
                 Some(
@@ -1243,6 +1266,17 @@ pub(crate) fn run() {
             } else {
                 None
             };
+        let layer_map = args.qwen4_layer_map.as_deref().map(|path| {
+            crate::qwen4::parse_layer_map_file(path).unwrap_or_else(|e| {
+                eprintln!("error: --qwen4-layer-map {}: {e}", path.display());
+                std::process::exit(2);
+            })
+        });
+        let grid_codes = crate::qwen4::parse_grid_codes_specs(&args.qwen4_grid_codes)
+            .unwrap_or_else(|e| {
+                eprintln!("error: --qwen4-grid-codes: {e}");
+                std::process::exit(2);
+            });
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {
@@ -1255,6 +1289,9 @@ pub(crate) fn run() {
                 symmetric_experts,
                 w6_experts,
                 w5_experts,
+                args.qwen4_expert_down_grid,
+                layer_map,
+                grid_codes,
             )
         };
         match result {

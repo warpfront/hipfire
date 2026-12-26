@@ -205,6 +205,7 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
         bits: 4,
+        down_bits: 4,
     };
     let (record, report) = solve_expert(
         4,
@@ -426,6 +427,8 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         experts: None,
         force: false,
         bits: 4,
+        down_bits: None,
+        reuse_gate_up: None,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
     let partial = SolveArgs {
@@ -550,6 +553,8 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         experts: args.experts.clone(),
         force: args.force,
         bits: args.bits,
+        down_bits: args.down_bits,
+        reuse_gate_up: args.reuse_gate_up.clone(),
     }
 }
 
@@ -564,6 +569,7 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
             alphas: DEFAULT_ALPHAS.to_vec(),
             awq_groups: false,
             bits,
+            down_bits: bits,
         };
         let (record, report) = solve_expert(
             0,
@@ -603,18 +609,42 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
 #[test]
 fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
     assert_eq!(
-        receipt_format_and_grid(4).unwrap(),
-        ("MQ4G256V2", "MQ4G128V2", "symmetric, z = f16(-8 s)")
+        receipt_format_and_grid(4, 4).unwrap(),
+        (
+            "MQ4G256V2",
+            "MQ4G128V2",
+            "symmetric, z = f16(-8 s)".to_string(),
+            1
+        )
     );
     assert_eq!(
-        receipt_format_and_grid(5).unwrap(),
-        ("W5G256", "W5G128", "symmetric, z = f16(-16 s)")
+        receipt_format_and_grid(5, 5).unwrap(),
+        (
+            "W5G256",
+            "W5G128",
+            "symmetric, z = f16(-16 s)".to_string(),
+            3
+        )
     );
     assert_eq!(
-        receipt_format_and_grid(6).unwrap(),
-        ("W6G256", "W6G128", "symmetric, z = f16(-32 s)")
+        receipt_format_and_grid(6, 6).unwrap(),
+        (
+            "W6G256",
+            "W6G128",
+            "symmetric, z = f16(-32 s)".to_string(),
+            2
+        )
     );
-    assert!(receipt_format_and_grid(3).is_err());
+    assert_eq!(
+        receipt_format_and_grid(5, 6).unwrap(),
+        (
+            "W5G256",
+            "W6G128",
+            "symmetric, gate_up z = f16(-16 s), down z = f16(-32 s)".to_string(),
+            5
+        )
+    );
+    assert!(receipt_format_and_grid(3, 4).is_err());
 
     let mut rng = Rng(77);
     let (gate, down) = weights(&mut rng);
@@ -628,19 +658,90 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         std::env::temp_dir().join(format!("hipfire-gptq3-resume-bits-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    for bits in [4u8, 5, 6] {
-        let rec = rtn_record_with_bits(0, 0, &w, bits).unwrap();
-        let path = dir.join(format!("E000_b{bits}.qxc"));
+    for (gu_b, dn_b) in [(4u8, 4u8), (5, 5), (6, 6), (5, 6), (6, 4)] {
+        let rec = rtn_record_with_codecs(0, 0, &w, gu_b, dn_b).unwrap();
+        let path = dir.join(format!("E000_b{gu_b}_{dn_b}.qxc"));
         fs::write(&path, rec.encode()).unwrap();
-        assert!(check_existing_record_bits(&path, bits).is_ok());
-        for other in [4u8, 5, 6] {
-            if other != bits {
-                assert!(
-                    check_existing_record_bits(&path, other).is_err(),
-                    "resuming {bits}-bit record with --bits {other} must fail"
-                );
-            }
-        }
+        assert!(check_existing_record_bits(&path, gu_b, dn_b).is_ok());
+        assert!(check_existing_record_bits(&path, gu_b, if dn_b == 4 { 5 } else { 4 }).is_err());
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
+    let mut rng = Rng(53);
+    let distribution = Distribution::new(&mut rng);
+    let (gate, down) = weights(&mut rng);
+    let train = expert_hessians(&distribution.hessians(&mut rng, 600), 600);
+    let w = ExpertWeights {
+        gate_up: &gate,
+        down: &down,
+        hidden: HIDDEN,
+        inter: INTER,
+    };
+    for (gu_bits, down_bits) in [(4u8, 5u8), (5, 6), (6, 4)] {
+        let config = SolverConfig {
+            alphas: DEFAULT_ALPHAS.to_vec(),
+            awq_groups: false,
+            bits: gu_bits,
+            down_bits,
+        };
+        let (record, report) = solve_expert(0, 2, &w, &train, None, &config).unwrap();
+        let obj = report.train.expect("train objective present");
+        assert!(obj.gate_up.final_ < obj.gate_up.rtn);
+        assert!(obj.down.final_ < obj.down.rtn);
+        let encoded = record.encode();
+        assert_eq!(
+            u32::from_le_bytes(encoded[4..8].try_into().unwrap()),
+            crate::qwen4_expert_codes::RECORD_VERSION_MIXED
+        );
+        let decoded = ExpertRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded, record);
+    }
+
+    // Positive --reuse-gate-up check: preserves gate_up bytes verbatim and solves down at new width.
+    let prior_cfg = SolverConfig {
+        alphas: DEFAULT_ALPHAS.to_vec(),
+        awq_groups: false,
+        bits: 5,
+        down_bits: 5,
+    };
+    let (prior, _) = solve_expert(0, 0, &w, &train, None, &prior_cfg).unwrap();
+    let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6).unwrap();
+    assert_eq!(reused.gate_up, prior.gate_up);
+    assert_eq!(reused.down.bit_width().unwrap(), 6);
+    assert!(reuse_report.train.unwrap().down.final_ < reuse_report.train.unwrap().down.rtn);
+
+    // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up bits mismatch.
+    let dir =
+        std::env::temp_dir().join(format!("hipfire-gptq3-reuse-guard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let write_receipt = |awq_groups: bool, sha: &str, bits: u8| {
+        let receipt = json!({
+            "bits": bits,
+            "gate_up": {"format": if bits == 5 { "W5G256" } else { "MQ4G256V2" }},
+            "method": {"awq_groups": awq_groups, "bits": bits},
+            "capture": {"train_receipt_sha256": sha},
+            "records": [{"expert": 0, "group_alphas": if awq_groups { json!([0.2]) } else { Value::Null }}],
+        });
+        fs::write(
+            dir.join(receipt_file_name(0)),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+    };
+    write_receipt(false, "sha-aaa", 5);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_ok());
+    // Refuses current --awq-groups.
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, true).is_err());
+    // Refuses capture SHA mismatch.
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false).is_err());
+    // Refuses gate_up bits mismatch.
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false).is_err());
+    // Refuses prior --awq-groups receipt.
+    write_receipt(true, "sha-aaa", 5);
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
