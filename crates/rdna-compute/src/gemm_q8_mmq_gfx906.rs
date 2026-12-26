@@ -318,24 +318,24 @@ mod tests {
             "Q8_0 MMQ arm must sit before the wide_exact arm, which sits before the scalar fallthrough"
         );
         assert!(method.contains("return self.gemm_q8_0_mmq_gfx906_batched(a_raw, x, y, m, k, n);"));
-        // The full argument list of the gate call, in order: arch cap, n,
-        // m, k, weight alignment, capture, kill switch.
+        // The full argument list of the gate call as ONE exact string,
+        // whitespace-stripped on both sides: order AND polarity are
+        // pinned, so the swap/polarity mutants O1 (aligned <-> capture),
+        // O2 (`!capture_mode`, which would run MMQ during hipGraph
+        // capture) and O3 (m <-> k) all die (HIPF-1836 should-fix 2; the
+        // previous contains-per-arg pin only checked the argument SET and
+        // all three survived it).
         let call = &method[arm..];
         let call = &call[..call.find(") {").unwrap()];
-        for arg in [
-            "self.arch_caps.is_gfx906()",
-            "n,",
-            "m,",
-            "k,",
-            "(a_raw.buf.as_ptr() as usize) % 4 == 0",
-            "self.graphs.capture_mode",
-            "self.flags.mmq_override != Some(false)",
-        ] {
-            assert!(
-                call.contains(arg),
-                "gate call argument list must contain `{arg}`; got: {call}"
-            );
-        }
+        let squashed: String = call.chars().filter(|c| !c.is_whitespace()).collect();
+        let expected = "q8_0_gfx906_mmq_head_selected(\
+            self.arch_caps.is_gfx906(),n,m,k,(a_raw.buf.as_ptr()asusize)%4==0,\
+            self.graphs.capture_mode,self.flags.mmq_override!=Some(false),";
+        let expected: String = expected.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(
+            squashed, expected,
+            "gate call must match the exact argument list (order and polarity pinned)"
+        );
     }
 
     #[test]
