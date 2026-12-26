@@ -15,7 +15,10 @@
 //! calls the scalar `gemm_q8_0_batched` directly (the fallback other archs
 //! can take) at K = 1536 and ASSERTS it drifts, proving the comparison can
 //! detect drift (HIPF-1837 S1: at K = 2816 the scalar path coincidentally
-//! matches the per-row head, so it cannot serve as a control).
+//! matches the per-row head, so it cannot serve as a control). The main loop
+//! and the control share one `count_bad` helper (HIPF-1860 S1) so a mutant
+//! that vacuums the comparison trips the control assert instead of passing
+//! silently.
 //!
 //! Run under the halo GPU lock:
 //!   halo-gpu-run --issue HIPF-1611 --device gfx1151 -- <binary> --ignored \
@@ -61,6 +64,29 @@ fn bits(gpu: &Gpu, t: &GpuTensor) -> Vec<u32> {
 
 fn ibits(gpu: &mut Gpu, t: &GpuTensor) -> Vec<u8> {
     gpu.download_raw_bytes(t).unwrap()
+}
+
+/// Count mismatching f32 words between two row-major logits buffers over the
+/// rows selected by `mask`. HIPF-1860 S1: the main comparison and the positive
+/// control MUST share this one expression. With two copies (as before) a
+/// mutant that makes the main loop vacuous — compare `a` with `a` — leaves the
+/// control's own copy intact, so the test passes while proving nothing. With
+/// one helper, any mutant that breaks the comparison also zeroes the control
+/// count and the `assert!(badc > 0)` below fires (or inflates `bad` and the
+/// `fails` counter fires), so the mutant is killed either way.
+fn count_bad(a: &[u32], b: &[u32], rows: usize, m: usize, mask: u64) -> usize {
+    let mut bad = 0usize;
+    for r in 0..rows {
+        if mask & (1u64 << r) == 0 {
+            continue;
+        }
+        bad += a[r * m..(r + 1) * m]
+            .iter()
+            .zip(&b[r * m..(r + 1) * m])
+            .filter(|(p, q)| p != q)
+            .count();
+    }
+    bad
 }
 
 #[test]
@@ -132,17 +158,7 @@ fn batched_lane_head_matches_per_row_head() {
             }
             gpu.logit_softcap_f32(&yb, rows * m, cap).unwrap();
             let (a, b) = (bits(&gpu, &ya), bits(&gpu, &yb));
-            let mut bad = 0usize;
-            for r in 0..rows {
-                if active_mask & (1u64 << r) == 0 {
-                    continue;
-                }
-                bad += a[r * m..(r + 1) * m]
-                    .iter()
-                    .zip(&b[r * m..(r + 1) * m])
-                    .filter(|(p, q)| p != q)
-                    .count();
-            }
+            let bad = count_bad(&a, &b, rows, m, active_mask);
             let ia = gpu.alloc_tensor(&[rows], DType::F32).unwrap();
             let ib = gpu.alloc_tensor(&[rows], DType::F32).unwrap();
             gpu.argmax_f32_batched(&ya, &ia, m, rows).unwrap();
@@ -165,18 +181,20 @@ fn batched_lane_head_matches_per_row_head() {
                 "{} k={k} rows={rows} active_mask={active_mask:#x}: mismatching active logits {bad} top1_mismatch {top1_bad}",
                 if pass { "PASS" } else { "FAIL" },
             );
-            // Positive control (HIPF-1837 S1): the scalar gemm_q8_0_batched
-            // every non-gfx1151 arch can fall back to, run at K = 1536 where
-            // HIPF-1690 measured 31544/1M mismatching words against the
-            // per-row head. Asserted, not print-only: at K = 2816 the scalar
-            // path coincidentally matches (0 mismatches in every run), so a
-            // control there could never fail and would prove nothing.
+            // Positive control (HIPF-1837 S1, shared helper per HIPF-1860 S1): the
+            // scalar gemm_q8_0_batched every non-gfx1151 arch can fall back
+            // to, run at K = 1536 where HIPF-1690 measured 31544/1M
+            // mismatching words against the per-row head. Asserted, not
+            // print-only: at K = 2816 the scalar path coincidentally matches
+            // (0 mismatches in every run), so a control there could never
+            // fail and would prove nothing. It compares every row (full_mask)
+            // through the same count_bad helper as the main loop.
             if k == 1536 && rows == 4 {
                 let yc = gpu.alloc_tensor(&[rows * m], DType::F32).unwrap();
                 gpu.gemm_q8_0_batched(&w, &normed, &yc, m, k, rows).unwrap();
                 gpu.logit_softcap_f32(&yc, rows * m, cap).unwrap();
                 let c = bits(&gpu, &yc);
-                let badc = a.iter().zip(&c).filter(|(p, q)| p != q).count();
+                let badc = count_bad(&a, &c, rows, m, full_mask);
                 println!(
                     "CONTROL scalar gemm_q8_0_batched k={k} rows=4: mismatching logits {badc}/{}",
                     rows * m
