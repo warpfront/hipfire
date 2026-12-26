@@ -2545,14 +2545,53 @@ def batch_occupancy_self_test():
         assert not judge({**b, "attempt_id": 2} if e is b else e for e in wire)["overlap"]
 
 
+def batch_schedule_self_test():
+    """Check the turn-1 submissions from the route files, not just the schedule helper."""
+    from unittest import mock
+
+    def generate_many(specs, then=None, after=None):
+        # run_batch extends the same message lists after each turn.
+        groups.append(copy.deepcopy(specs))
+        ids = [rid for rid, _, _ in specs]
+        ids.extend(rid for rid, _ in (then or {}).values())
+        ids.extend(rid for _, rid, _ in (after or {}).values())
+        return {rid: {"text": rid} for rid in ids}
+
+    args = argparse.Namespace(daemon="fake", timeout=1)
+    routes = Path(__file__).resolve().parents[1] / "benchmarks/engine-loop-ab"
+    paired = routes / "qwen38-27b-ar.json"
+    assert paired.is_file()
+    with tempfile.TemporaryDirectory() as out, mock.patch.multiple(
+            __name__, Daemon=mock.DEFAULT, wait_gpu_released=mock.DEFAULT) as mocks:
+        mocks["Daemon"].return_value.generate_many.side_effect = generate_many
+        for path in sorted(routes.glob("*.json")):
+            route = json.loads(path.read_text())
+            if "model" not in route:
+                assert path != paired
+                continue
+            mt = route.get("max_tokens", 64)
+            for arm in ARMS:
+                groups = []
+                prefix = f"{out}/{route['name']}.batch.{arm}"
+                Path(prefix + ".jsonl").touch()
+                Path(prefix + ".stderr").touch()
+                run_batch(args, route, arm, out)
+                expected = ([["P1", "P~1", "D1"], ["P1r"], ["D1r", "D~1"]] if path == paired else
+                            [["P1", "P~1", "D1", "D~1"], ["P1r", "D1r"]])
+                ids = [[rid for rid, _, _ in group] for group in groups]
+                assert ids[1:2 + len(expected)] == [*expected, ["D2"]], (path, arm, ids)
+                first = {rid: req["messages"] for rid, req, _ in groups[0]}
+                for group in groups[1:1 + len(expected)]:
+                    for rid, req, abort in group:
+                        start = rid.split("1")[0] + "0"
+                        messages = first[start] + [{"role": "assistant", "content": start},
+                                                   {"role": "user", "content": BATCH_TURNS[rid[0]][1]}]
+                        assert req == batch_req(messages, 4 * mt if rid == "D1" else mt), (path, arm, rid)
+                        assert abort == {"P1": "start", "D1": 8}.get(rid), (path, arm, rid)
+
+
 def batch_self_test():
-    hist = {c: [{"content": c}] for c in ("P", "P~", "D", "D~")}
-    for paired, expected in ((False, [["P1", "P~1", "D1", "D~1"], ["P1r", "D1r"]]),
-                             (True, [["P1", "P~1", "D1"], ["P1r"], ["D1r", "D~1"]])):
-        groups = batch_turn_one(hist, 64, paired)
-        assert [[rid for rid, _, _ in group] for group in groups] == expected
-        assert [(rid, req["max_tokens"], abort) for group in groups for rid, req, abort in group if abort] == [
-            ("P1", 64, "start"), ("D1", 256, 8)]
+    batch_schedule_self_test()
 
     def row(text="ab", typ="done", cached=0, prefill=5, finish="stop", batched=True, loop="engine", mt=64):
         done = {"cached_tokens": cached, "prefill_tokens": prefill, "finish_reason": finish, "loop": loop,
