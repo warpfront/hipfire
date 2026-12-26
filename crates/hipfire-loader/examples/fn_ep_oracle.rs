@@ -590,7 +590,11 @@ fn canonical_rows(
 
 #[test]
 fn canonical_carry_requires_both_keys_on_every_linear_layer() {
-    let layers = [LayerType::LinearAttention, LayerType::LinearAttention];
+    let layers = [
+        LayerType::LinearAttention,
+        LayerType::LinearAttention,
+        LayerType::FullAttention,
+    ];
     let mut rows = vec![];
     for key in ["ple_history.previous", "ple_history.eos", "hyper_feedback"] {
         rows.push((key.to_owned(), String::new()));
@@ -601,7 +605,21 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
             rows.push((format!("gdn[L{layer}].{field}"), String::new()));
         }
     }
+    rows.push(("layer[L2].position".into(), String::new()));
+    for field in [
+        "marks",
+        "full_keys",
+        "full_values",
+        "raw_index_keys",
+        "pooled_keys",
+        "partial_keys",
+        "partial_values",
+        "selected_indices",
+    ] {
+        rows.push((format!("qsa[L2].{field}"), field.to_owned()));
+    }
     assert!(canonical_rows(&layers, false, false, vec![rows.clone()]).is_ok());
+    assert!(canonical_rows(&layers, true, false, vec![rows.clone()]).is_err());
     let mut band = rows.clone();
     band.push(rows[0].clone());
     assert!(canonical_rows(&layers, false, false, vec![band]).is_err());
@@ -617,19 +635,27 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
     .map(|key| (key.to_owned(), String::new()))
     .into();
     assert!(canonical_rows(&layers, false, true, vec![rows.clone(), extra.clone()]).is_ok());
-    let mut captured = extra.clone();
+    let mut captured = vec![];
     for layer in 0..2 {
         for field in ["ring", "inputs", "recurrence"] {
-            captured.push((format!("row_capture[L{layer}].{field}"), field.to_owned()));
+            captured.push((
+                format!("row_capture[L{layer}].{field}"),
+                format!("{layer}:{field}"),
+            ));
         }
     }
-    let complete =
-        canonical_rows(&layers, false, true, vec![rows.clone(), captured.clone()]).unwrap();
-    let mut expected: Vec<_> = rows.iter().chain(&captured).collect();
-    expected.sort_unstable();
-    assert_eq!(json!(complete), json!(expected));
+    let mut band = rows.clone();
+    band.extend_from_slice(&extra);
+    for (carry, base) in [(false, &rows), (true, &band)] {
+        let complete =
+            canonical_rows(&layers, false, carry, vec![base.clone(), captured.clone()]).unwrap();
+        let mut expected: Vec<_> = base.iter().chain(&captured).collect();
+        expected.sort_unstable();
+        assert_eq!(json!(complete), json!(expected));
+    }
     captured.pop();
-    assert!(canonical_rows(&layers, false, true, vec![rows.clone(), captured]).is_err());
+    assert!(canonical_rows(&layers, false, false, vec![rows.clone(), captured.clone()]).is_err());
+    assert!(canonical_rows(&layers, false, true, vec![band, captured]).is_err());
     assert!(canonical_rows(&layers, false, false, vec![rows.clone(), extra.clone()]).is_err());
     for i in 0..extra.len() {
         let mut partial = extra.clone();
