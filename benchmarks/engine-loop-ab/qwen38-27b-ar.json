@@ -10,6 +10,7 @@
   "max_tokens": 64,
   "perf_decode_tokens": 128,
   "expect_engine": true,
+  "batch_pair_decode_twins": true,
   "multi_turn_eos_row": true,
   "eos_ids": [
     248046,

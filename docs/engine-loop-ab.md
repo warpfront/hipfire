@@ -112,6 +112,11 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 - `conc`: the concurrency matrix, see Concurrency.
 - `batch_load` (default `{"continuous_batch_size": 4, "serve_vmm_batch": {}}`):
   merged over `load` for the batch-path cache scenario.
+- `batch_pair_decode_twins` (default false): on Qwen3.5 27B AR, send P1, P~1
+  and D1 in step 2. In step 3, send P1r alone, then D1r and D~1 together.
+  The long P prompt can otherwise start one twin a decode epoch later.
+  With non-exact lanes, the two states can then differ even without an abort.
+  All token, abort and reuse checks still apply.
 - `batch_reuse` (default `"turn"`): what a batch-path follow-up must reuse.
   `"turn"`: its conversation's whole committed previous turn. `"prompt"`: a
   prefix of the previous prompt only, at least legacy's reuse; set it on the
