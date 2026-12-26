@@ -976,7 +976,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "gfx906-cdna3-prefill-routes",
         predicates: &[CaptureMode],
-        condition: "gfx906 dp4a, CDNA3 rocBLAS/MFMA and gfx942 E8 rocBLAS branches gated `!capture_mode` in gemm_{qkvza,qkv,gate_up}_hfq{4,6}g256, gemm_hfq4g256(_residual), gemm_hfq6g256_{residual,batched_lmhead}, rocblas_gemm_mfp4e8_soa_prefill_auto",
+        condition: "gfx906 dp4a, CDNA3 rocBLAS/MFMA and gfx942 E8 rocBLAS branches gated `!capture_mode` in gemm_{qkvza,qkv,gate_up}_hfq{4,6}g256, gemm_hfq4g256(_residual), gemm_hfq6g256_{residual,batched_lmhead}, rocblas_gemm_mfp4e8_soa_prefill_auto, and the HIPF-1727 gfx906 Q8_0 MMQ head arm in gemm_q8_0_batched_f32_chunked (the Q8_1 activation pre-quantize allocates through the MMQ scratch, so capture keeps the wide_exact route)",
         effect: KernelSelection,
         switches: "eager: dp4a/rocBLAS/MFMA; captured: fp16 wave64 / WMMA fallbacks",
         kernels: &["gemm_*dp4a*", "gemm_*mfma*"],
@@ -5172,8 +5172,11 @@ pub const SITES: &[Site] = &[
     Site {
         file: "rdna-compute/src/gemm.rs",
         function: "gemm_q8_0_batched_f32_chunked",
-        occurrences: 2,
-        decisions: &["qwen4-wide-verify-recorded-ar-guard"],
+        occurrences: 3,
+        decisions: &[
+            "qwen4-wide-verify-recorded-ar-guard",
+            "gfx906-cdna3-prefill-routes",
+        ],
     },
     Site {
         file: "rdna-compute/src/gemm_mq6_fp8.rs",
