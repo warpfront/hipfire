@@ -1,6 +1,6 @@
 {
   "name": "qwen38-27b-ar",
-  "model": "/home/bjoern/.hipfire/models/qwen3.8-27b.mq4-xts",
+  "model": "~/.hipfire/models/qwen3.8-27b.mq4-xts",
   "load": {
     "max_seq": 8192
   },
@@ -16,12 +16,12 @@
     248044
   ],
   "conc": {
-    "k": "1,2,4",
+    "k": "1,2,3,4",
     "workloads": [
       "stateless",
       "multiturn"
     ],
-    "runs": 2,
+    "runs": 3,
     "arms": [
       [
         "legacy",

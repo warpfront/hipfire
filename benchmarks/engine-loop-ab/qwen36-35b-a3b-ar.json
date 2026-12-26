@@ -1,0 +1,35 @@
+{
+  "name": "qwen36-35b-a3b-ar",
+  "model": "~/.hipfire/models/qwen3.6-35b-a3b.mq4p",
+  "load": {
+    "max_seq": 8192
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off"
+  },
+  "max_tokens": 64,
+  "perf_decode_tokens": 128,
+  "expect_engine": true,
+  "multi_turn_eos_row": true,
+  "eos_ids": [248046, 248044],
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": ["stateless", "multiturn"],
+    "runs": 3,
+    "arms": [
+      ["legacy", "noslots"],
+      ["engine", "batch"]
+    ],
+    "ack_exact_greedy": false,
+    "ref": ["legacy", "noslots"],
+    "target": ["legacy", "noslots"],
+    "require_overlap": true,
+    "lane_drift": true,
+    "args": [
+      "--num-prompts", "8",
+      "--max-tokens", "64",
+      "--max-seq", "8192",
+      "--spec", "off"
+    ]
+  }
+}
