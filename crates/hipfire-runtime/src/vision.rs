@@ -1162,12 +1162,15 @@ pub enum VisionEncodeError {
     Validation(String),
     /// Device allocation, upload, or vision-tower forward failure.
     Device(String),
+    /// Outstanding, uncancelled GPU work after a failed encode: the process
+    /// must report and exit without GPU cleanup (the supervisor restarts it).
+    TerminalSync(String),
 }
 
 impl std::fmt::Display for VisionEncodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Validation(msg) | Self::Device(msg) => f.write_str(msg),
+            Self::Validation(msg) | Self::Device(msg) | Self::TerminalSync(msg) => f.write_str(msg),
         }
     }
 }
@@ -1182,16 +1185,19 @@ pub trait VisionEncoder: Send {
     fn probe(&self, payload: &ImagePayload) -> Result<VisionGeometry, String>;
 
     /// Preprocess and encode one image on `gpu`, polling `abort` between layers.
+    /// `sole_image`: this is the only image the request encodes.
     ///
     /// Returns:
     /// - `Ok(Some(tensor))`: device-resident `[n_visual, dim]` F32 embeddings.
     /// - `Ok(None)`: aborted cleanly before completion (all temporaries freed).
     /// - `Err(VisionEncodeError::Validation(msg))`: corrupt/invalid image on CPU.
     /// - `Err(VisionEncodeError::Device(msg))`: GPU allocation/forward error.
+    /// - `Err(VisionEncodeError::TerminalSync(msg))`: the caller must exit.
     fn encode(
         &self,
         gpu: &mut Gpu,
         payload: &ImagePayload,
+        sole_image: bool,
         abort: &dyn Fn() -> bool,
     ) -> Result<Option<GpuTensor>, VisionEncodeError>;
 

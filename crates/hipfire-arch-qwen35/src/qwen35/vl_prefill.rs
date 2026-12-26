@@ -49,9 +49,14 @@
 //! text semantics. Device memory is freed by [`VlPrefillGuard::release`]; the
 //! guard's `Drop` only clears the thread-local so a forgotten release cannot
 //! leave a stale scope that corrupts a later text prefill.
+//!
+//! The engine loop (`crate::engine`) owns the plan and the device embeddings
+//! of an image prompt itself and installs them with [`enter`] for exactly one
+//! batched prefill forward; [`EpochScope::exit`] hands them back. No scope
+//! lives across engine epochs, decode steps or requests.
 
 use hip_bridge::{HipError, HipResult};
-use rdna_compute::{DType, Gpu, GpuTensor};
+use rdna_compute::{Gpu, GpuTensor};
 use std::cell::RefCell;
 
 use super::config::{MropeCtx, Qwen35Config};
@@ -291,8 +296,8 @@ impl ChunkRoute {
 
 struct Active {
     plan: VlPlan,
-    /// Device F32 `[n_visual, dim]`, uploaded once.
-    embeds: GpuTensor,
+    /// Device F32 `[n_visual, dim]`; `None` when the plan splices no rows.
+    embeds: Option<GpuTensor>,
     dim: usize,
 }
 
@@ -325,8 +330,8 @@ impl VlPrefillGuard {
     pub fn release(self, gpu: &mut Gpu) -> HipResult<()> {
         let old = ACTIVE.with(|a| a.borrow_mut().take());
         std::mem::forget(self);
-        match old {
-            Some(Active { embeds, .. }) => gpu.free_tensor(embeds),
+        match old.and_then(|a| a.embeds) {
+            Some(embeds) => gpu.free_tensor(embeds),
             None => Ok(()),
         }
     }
@@ -373,9 +378,9 @@ pub fn install(gpu: &mut Gpu, inputs: VlPrefillInputs<'_>) -> HipResult<VlPrefil
         ));
     }
     let tensor = if n_visual > 0 {
-        gpu.upload_f32(embeds, &[n_visual, dim])?
+        Some(gpu.upload_f32(embeds, &[n_visual, dim])?)
     } else {
-        gpu.alloc_tensor(&[dim.max(1)], DType::F32)?
+        None
     };
     ACTIVE.with(|a| {
         *a.borrow_mut() = Some(Active {
@@ -385,6 +390,60 @@ pub fn install(gpu: &mut Gpu, inputs: VlPrefillInputs<'_>) -> HipResult<VlPrefil
         })
     });
     Ok(VlPrefillGuard { _private: () })
+}
+
+/// Scope of one engine prefill epoch: [`enter`] moves the request's plan and
+/// device embeddings in for exactly one batched forward, [`EpochScope::exit`]
+/// hands them back. The engine keeps both between epochs, so no scope
+/// outlives the forward that reads it.
+pub struct EpochScope {
+    _private: (),
+}
+
+impl EpochScope {
+    /// Uninstall the scope; the plan and embeddings return to the caller.
+    pub fn exit(self) -> (VlPlan, Option<GpuTensor>) {
+        let old = ACTIVE.with(|a| a.borrow_mut().take());
+        std::mem::forget(self);
+        let a = old.expect("an epoch scope is installed until exit");
+        (a.plan, a.embeds)
+    }
+}
+
+impl Drop for EpochScope {
+    fn drop(&mut self) {
+        // Unwinding past a forward: drop the scope so later prefills are
+        // unaffected. The embeddings leak until process exit.
+        if let Some(a) = ACTIVE.with(|a| a.borrow_mut().take()) {
+            std::mem::forget(a.embeds);
+        }
+    }
+}
+
+/// Install `plan` with its device embeddings (`[rows, dim]` F32) for one
+/// engine prefill epoch. On error the plan and embeddings come back.
+pub fn enter(
+    plan: VlPlan,
+    embeds: Option<GpuTensor>,
+    dim: usize,
+) -> Result<EpochScope, (String, VlPlan, Option<GpuTensor>)> {
+    let rows = embeds.as_ref().map_or(0, |t| t.numel() / dim.max(1));
+    if is_active() {
+        return Err((
+            "VL prefill: a scope is already installed".into(),
+            plan,
+            embeds,
+        ));
+    }
+    if dim == 0 || plan.embed_rows_needed() > rows {
+        let msg = format!(
+            "VL prefill: spans address {} embedding rows but only {rows} exist",
+            plan.embed_rows_needed()
+        );
+        return Err((msg, plan, embeds));
+    }
+    ACTIVE.with(|a| *a.borrow_mut() = Some(Active { plan, embeds, dim }));
+    Ok(EpochScope { _private: () })
 }
 
 /// Whether a VL prefill context is installed on this thread.
@@ -468,10 +527,14 @@ pub(crate) fn splice_image_rows(
             ));
         }
         for c in a.plan.splice_ranges(start, n) {
+            let embeds = a
+                .embeds
+                .as_ref()
+                .ok_or_else(|| HipError::new(0, "VL prefill: no embeddings for an image row"))?;
             gpu.memcpy_dtod_at_auto(
                 &x_batch.buf,
                 c.dst_row * row_bytes,
-                &a.embeds.buf,
+                &embeds.buf,
                 c.emb_row * row_bytes,
                 c.rows * row_bytes,
             )?;

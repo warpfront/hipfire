@@ -12,6 +12,7 @@ use hipfire_runtime::mesh_family::{MeshFamily, MeshLanes};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{SpecTarget, Speculator};
+use hipfire_runtime::vision::{MediaIdentity, VisionEncoder};
 use rdna_compute::Gpu;
 
 impl ArchModel for Qwen35Bundle {
@@ -49,6 +50,7 @@ impl ArchModel for Qwen35Bundle {
             .map_err(|e| format!("qwen35 reset_session_state: {e}"))?;
         self.kv_cache.compact_offset = 0;
         self.engine.clear_checkpoints(gpu);
+        self.engine.release_vl_prefill(gpu);
         self.engine.reset_host_live();
         Ok(())
     }
@@ -62,6 +64,36 @@ impl ArchModel for Qwen35Bundle {
             .engine
             .plan_ar_reuse(prompt, self.kv_cache.compact_offset);
         planned.min(cap)
+    }
+
+    fn session_plan_media_capped(
+        &self,
+        prompt: &[u32],
+        route: SessionRoute,
+        media: Option<&MediaIdentity>,
+        cap: usize,
+    ) -> usize {
+        match media.filter(|m| !m.is_empty()) {
+            None => self.session_plan_capped(prompt, route, cap),
+            Some(media) => {
+                let planned =
+                    self.engine
+                        .plan_media_reuse(prompt, media, self.kv_cache.compact_offset);
+                // DeltaNet rows cannot rewind below the live end.
+                if planned <= cap {
+                    planned
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn vision_encoder(&self) -> Option<&dyn VisionEncoder> {
+        (self.vision_config.is_some()
+            && self.vision_weights.is_some()
+            && self.engine.vision_tokens.is_some())
+        .then_some(self as &dyn VisionEncoder)
     }
 
     fn session_commit_live(&mut self, consumed: &[u32]) {

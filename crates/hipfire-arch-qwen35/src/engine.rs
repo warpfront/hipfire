@@ -19,6 +19,16 @@
 //! active AR rows (weights read once per epoch); [`EpochRecipe::ExactLaneRows`]
 //! runs each AR row on its own swapped-in state through
 //! [`qwen35::forward_scratch`] for singleton-exact bits.
+//!
+//! Qwen3.5-VL image prompts arrive through
+//! [`MeshFamily::begin_multimodal_prompt`] with device visual embeddings, the
+//! splice spans and 3D M-RoPE phases of the whole conversation. Batched prompt
+//! chunks take the legacy VL cuts and splice and rotate through
+//! [`vl_prefill::enter`], one scope per forward; other loads prefill per
+//! token. Decode rotates at `slot + rope_delta` ([`qwen35::forward_scratch_mrope`]).
+//! An image conversation continues only as a pure extension with the same
+//! images ([`Qwen35EngineState::plan_media_reuse`]) and never parks in a lane
+//! (lanes decode at 1D slot phases).
 
 use crate::dflash_cb::{self, DflashCbScratch, DflashCbVerifyLane};
 use crate::dflash_spec::DflashWindowMark;
@@ -35,10 +45,13 @@ use crate::forward_slots::vmm::{
 use crate::forward_slots::{
     embed_lookup_slots, final_logits_per_slot, run_layers_slots, LayerKvAddr, SlotKvTier,
 };
+use crate::qwen35::vl_prefill::{self, VlPlan};
+use crate::qwen35::MropeCtx;
 use crate::qwen35::{
     self, DeltaNetState, LayerType, PrefillBatchScratch, Qwen35Config, Qwen35Scratch, Qwen35Weights,
 };
 use crate::speculative::{self, DeltaNetSnapshot, TurnCheckpoint};
+use hipfire_arch_qwen35_vl::{image as vl_image, qwen35_vl};
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::batched::q8_prefill_wmma_enabled;
 use hipfire_dispatch::pipeline::step_graph::{OpKind, StepGraph};
@@ -62,6 +75,10 @@ use hipfire_runtime::multi_gpu::executor::{
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::slot_batch::SlotBatch;
 use hipfire_runtime::spec::{GreedyAccept, SpecTarget, Speculator};
+use hipfire_runtime::vision::{
+    ImagePayload, MediaIdentity, PrefillMedia, VisionEncodeError, VisionEncoder, VisionGeometry,
+    VisionPlaceholderSpec,
+};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::attention::VmmKvFormat;
 use rdna_compute::kv_slots::{validate_vmm_rows, VmmKvSlotDesc};
@@ -255,6 +272,45 @@ impl Qwen35EngineLanes {
     }
 }
 
+/// Prefill inputs of one image prompt, from `begin_multimodal_prompt` until
+/// its last rows ran.
+struct VlPrefill {
+    /// Splice spans and phases; moved into the epoch scope during one
+    /// batched forward ([`vl_prefill::enter`]).
+    plan: Option<VlPlan>,
+    /// Device `[rows, dim]` F32 embeddings of the images this prompt encodes.
+    embeds: Option<GpuTensor>,
+    /// The per-token route's host copy of `embeds` (`None` = batched route).
+    host: Option<Vec<f32>>,
+}
+
+impl VlPrefill {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        if let Some(t) = self.embeds {
+            let _ = gpu.free_tensor(t);
+        }
+    }
+
+    /// Run one batched `forward` with the plan and embeddings installed
+    /// ([`vl_prefill::enter`]); both come back to `self` on every return.
+    fn in_scope(&mut self, dim: usize, forward: impl FnOnce() -> Result<()>) -> Result<()> {
+        let plan = self.plan.take().ok_or("qwen35 image prefill has no plan")?;
+        let scope = match vl_prefill::enter(plan, self.embeds.take(), dim) {
+            Ok(scope) => scope,
+            Err((error, plan, embeds)) => {
+                self.plan = Some(plan);
+                self.embeds = embeds;
+                return Err(error);
+            }
+        };
+        let res = forward();
+        let (plan, embeds) = scope.exit();
+        self.plan = Some(plan);
+        self.embeds = embeds;
+        res
+    }
+}
+
 /// Slot-indexed DeltaNet view for `run_layers_slots`.
 struct DnTable<'a>(Vec<Option<&'a DeltaNetState>>);
 
@@ -298,6 +354,15 @@ pub struct Qwen35EngineState {
     pub(crate) mtp_window_scratch: Option<MtpCbScratch>,
     lanes: Option<Qwen35EngineLanes>,
     lane_store: Option<LaneStore>,
+    /// `<|vision_start|>`, `<|image_pad|>` and `<|vision_end|>` of the load's
+    /// tokenizer; set by the loader on a load with a vision tower.
+    pub vision_tokens: Option<[u32; 3]>,
+    /// Images of the live conversation (`live_tokens`).
+    live_media: MediaIdentity,
+    /// 3D M-RoPE phases of the live conversation from slot 0; `None` keeps
+    /// 1D RoPE (a text conversation).
+    mrope: Option<MropeCtx>,
+    vl_prefill: Option<VlPrefill>,
 }
 
 impl Qwen35EngineState {
@@ -320,6 +385,10 @@ impl Qwen35EngineState {
             mtp_window_scratch: None,
             lanes: None,
             lane_store: None,
+            vision_tokens: None,
+            live_media: MediaIdentity::empty(),
+            mrope: None,
+            vl_prefill: None,
         }
     }
 
@@ -392,15 +461,35 @@ impl Qwen35EngineState {
     pub fn reset_host_live(&mut self) {
         self.position = 0;
         self.live_tokens.clear();
+        self.live_media = MediaIdentity::empty();
+        self.mrope = None;
         self.resident_turn_start = 0;
         self.chunk_max = None;
         self.turn_boundary = None;
+    }
+
+    /// Whether the live conversation holds images (3D M-RoPE rows).
+    pub fn live_has_media(&self) -> bool {
+        !self.live_media.is_empty()
+    }
+
+    /// Whether an image prompt's prefill inputs are still held.
+    pub fn has_vl_prefill(&self) -> bool {
+        self.vl_prefill.is_some()
+    }
+
+    /// Free the pending image prompt's device embeddings, if any.
+    pub fn release_vl_prefill(&mut self, gpu: &mut Gpu) {
+        if let Some(vl) = self.vl_prefill.take() {
+            vl.free_gpu(gpu);
+        }
     }
 
     /// Free every device owner held by the engine state (lanes, store,
     /// checkpoints and window scratch). Must run before resident KV/weights are freed.
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
         self.clear_checkpoints(gpu);
+        self.release_vl_prefill(gpu);
         if let Some(lanes) = self.lanes.take() {
             lanes.free_gpu(gpu);
         }
@@ -410,12 +499,46 @@ impl Qwen35EngineState {
         self.free_window_scratch(gpu);
     }
 
+    /// Prefix an image prompt (`media`, non-empty) keeps of the live
+    /// conversation: only a pure forward extension, as DeltaNet rows cannot
+    /// rewind to an earlier image. The live images must sit at the same slots
+    /// with the same content, and no image of the prompt may straddle the
+    /// boundary. A text conversation (1D phases equal the 3D phases of rows
+    /// before the first image) is a valid prefix too.
+    pub fn plan_media_reuse(
+        &self,
+        prompt: &[u32],
+        media: &MediaIdentity,
+        kv_compact_offset: usize,
+    ) -> usize {
+        let live = self.live_tokens.len();
+        if kv_compact_offset != 0
+            || live == 0
+            || live >= prompt.len()
+            || live != self.position
+            || prompt[..live] != self.live_tokens[..]
+            || !self.live_media.prefix_matches(media, live)
+            || media
+                .slots()
+                .iter()
+                .any(|s| s.slot_start < live && s.slot_start + s.len > live)
+        {
+            return 0;
+        }
+        live
+    }
+
     /// Plan AR prefix reuse for `prompt` against resident live state and
     /// DeltaNet resume checkpoints. Pure forward continuation returns `lcp`
     /// when `lcp == live_tokens.len() && lcp < prompt.len()`; a divergent
     /// render returns the highest verified checkpoint `<= lcp` (and `< prompt.len()`).
+    /// A text prompt never continues an image conversation's 3D phases.
     pub fn plan_ar_reuse(&self, prompt: &[u32], kv_compact_offset: usize) -> usize {
-        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+        if prompt.is_empty()
+            || kv_compact_offset != 0
+            || self.live_tokens.is_empty()
+            || self.live_has_media()
+        {
             return 0;
         }
         let lcp = hipfire_runtime::prefix::lcp(&self.live_tokens, prompt);
@@ -460,7 +583,11 @@ impl Qwen35EngineState {
         drafter: &dyn Speculator,
         kv_compact_offset: usize,
     ) -> (usize, Option<usize>) {
-        if prompt.is_empty() || kv_compact_offset != 0 || self.live_tokens.is_empty() {
+        if prompt.is_empty()
+            || kv_compact_offset != 0
+            || self.live_tokens.is_empty()
+            || self.live_has_media()
+        {
             return (0, None);
         }
         let live = &self.live_tokens;
@@ -510,6 +637,10 @@ impl Qwen35EngineState {
     pub fn commit_live(&mut self, consumed: &[u32]) {
         self.live_tokens.clear();
         self.live_tokens.extend_from_slice(consumed);
+        self.live_media = self.live_media.truncate_to(consumed.len());
+        if consumed.is_empty() {
+            self.mrope = None;
+        }
         self.position = consumed.len();
         self.resident_turn_start = 0;
         self.chunk_max = None;
@@ -936,6 +1067,29 @@ fn step_one_exact(
 
 const NO_MESH: &str = "the Qwen3.5 one-owner mesh keeps its session and rollback on the bundle";
 
+/// Adaptive KV: downshift the moment the start-tier buffer fills at `pos`.
+fn adaptive_downshift(
+    adaptive: &mut Option<KvAdaptive>,
+    gpu: &mut Gpu,
+    kv: &mut KvCache,
+    pos: usize,
+    site: &str,
+) -> Result<()> {
+    let Some(ad) = adaptive.as_mut() else {
+        return Ok(());
+    };
+    let steps = ad
+        .maybe_downshift(gpu, kv, pos)
+        .map_err(|e| format!("adaptive KV transition failed during {site}: {e}"))?;
+    for step in steps {
+        eprintln!(
+            "[adaptive-kv] downshift @ pos {pos} (engine {site}): {step:?} (K={:?} V={:?})",
+            ad.cur_k, ad.cur_v
+        );
+    }
+    Ok(())
+}
+
 struct Qwen35EngineBindings<'a> {
     cfg: &'a Qwen35Config,
     weights: &'a Qwen35Weights,
@@ -1039,7 +1193,8 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
         match epoch.route {
             MeshRoute::Decode => {
                 let token = self.tokens[0];
-                qwen35::forward_scratch(
+                // `None` (a text conversation) is the plain `forward_scratch`.
+                qwen35::forward_scratch_mrope(
                     gpu,
                     self.weights,
                     self.cfg,
@@ -1048,40 +1203,100 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
                     self.kv_cache,
                     self.dn_state,
                     self.scratch,
+                    self.engine.mrope.as_ref(),
                 )
                 .map_err(|e| format!("qwen35 decode forward: {e}"))?;
                 self.engine.position = epoch.start_position + 1;
-                if let Some(ad) = self.engine.kv_adaptive.as_mut() {
-                    match ad.maybe_downshift(gpu, self.kv_cache, self.engine.position) {
-                        Ok(steps) => {
-                            for step in steps {
-                                eprintln!(
-                                    "[adaptive-kv] downshift @ pos {} (engine decode): {:?} (K={:?} V={:?})",
-                                    self.engine.position, step, ad.cur_k, ad.cur_v
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "adaptive KV transition failed during decode: {e}"
-                            ));
-                        }
-                    }
-                }
+                adaptive_downshift(
+                    &mut self.engine.kv_adaptive,
+                    gpu,
+                    self.kv_cache,
+                    self.engine.position,
+                    "decode",
+                )?;
             }
             MeshRoute::Prefill => {
-                qwen35::forward_prefill_batch_ordinary(
-                    gpu,
-                    self.weights,
-                    self.cfg,
-                    self.tokens,
-                    epoch.start_position,
-                    self.kv_cache,
-                    self.dn_state,
-                    self.scratch,
-                )
-                .map_err(|e| format!("qwen35 batch prefill: {e}"))?;
-                self.engine.position = epoch.start_position + self.tokens.len();
+                let Qwen35EngineState {
+                    vl_prefill,
+                    mrope,
+                    kv_adaptive,
+                    position,
+                    ..
+                } = &mut *self.engine;
+                match vl_prefill.as_mut() {
+                    None => qwen35::forward_prefill_batch_ordinary(
+                        gpu,
+                        self.weights,
+                        self.cfg,
+                        self.tokens,
+                        epoch.start_position,
+                        self.kv_cache,
+                        self.dn_state,
+                        self.scratch,
+                    )
+                    .map_err(|e| format!("qwen35 batch prefill: {e}"))?,
+                    // Per-token image prompt (MoE, a KV tier without batched
+                    // attention, `HIPFIRE_VL_PREFILL=token`), as legacy.
+                    Some(VlPrefill {
+                        plan: Some(plan),
+                        host: Some(host),
+                        ..
+                    }) => {
+                        let dim = self.cfg.dim;
+                        for (i, &token) in self.tokens.iter().enumerate() {
+                            let pos = epoch.start_position + i;
+                            let res = match plan.splice_ranges(pos, 1).first() {
+                                Some(c) => qwen35::forward_scratch_embed_mrope(
+                                    gpu,
+                                    self.weights,
+                                    self.cfg,
+                                    &host[c.emb_row * dim..(c.emb_row + 1) * dim],
+                                    pos,
+                                    self.kv_cache,
+                                    self.dn_state,
+                                    self.scratch,
+                                    mrope.as_ref(),
+                                ),
+                                None => qwen35::forward_scratch_mrope(
+                                    gpu,
+                                    self.weights,
+                                    self.cfg,
+                                    token,
+                                    pos,
+                                    self.kv_cache,
+                                    self.dn_state,
+                                    self.scratch,
+                                    mrope.as_ref(),
+                                ),
+                            };
+                            res.map_err(|e| format!("qwen35 image prefill row {pos}: {e}"))?;
+                            *position = pos + 1;
+                            adaptive_downshift(
+                                kv_adaptive,
+                                gpu,
+                                self.kv_cache,
+                                pos + 1,
+                                "prefill",
+                            )?;
+                        }
+                    }
+                    // Batched image prompt: the plan and embeddings are in
+                    // scope for exactly this forward.
+                    Some(vl) => vl.in_scope(self.cfg.dim, || {
+                        qwen35::forward_prefill_batch_ordinary(
+                            gpu,
+                            self.weights,
+                            self.cfg,
+                            self.tokens,
+                            epoch.start_position,
+                            self.kv_cache,
+                            self.dn_state,
+                            self.scratch,
+                        )
+                        .map_err(|e| format!("qwen35 batch image prefill: {e}"))
+                    })?,
+                }
+                *position = epoch.start_position + self.tokens.len();
             }
             MeshRoute::Verify => {
                 return Err("Qwen3.5 mesh bindings do not run verify epochs".into())
@@ -1181,6 +1396,7 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
                 ad.reset_with_cache(gpu, self.kv_cache);
             }
         }
+        self.engine.release_vl_prefill(gpu);
         self.engine.clear_checkpoints(gpu);
         self.engine.reset_host_live();
         Ok(())
@@ -1386,6 +1602,13 @@ impl LaneStateFamily for Qwen35Bundle {
         _prompt: &[u32],
         _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
+        // A lane decodes at 1D slot phases; an image conversation's rows past
+        // the prompt sit at `slot + rope_delta`, so it stays resident.
+        if self.engine.live_has_media() {
+            return Err(LaneTransferError::Refused(
+                "an image conversation keeps 3D M-RoPE phases the engine lanes do not run".into(),
+            ));
+        }
         let gpu = device(gpus)?;
         let staged = self
             .engine
@@ -1581,6 +1804,8 @@ impl LaneStateFamily for Qwen35Bundle {
         self.engine.position = keep;
         self.engine.live_tokens.clear();
         self.engine.live_tokens.extend_from_slice(&tokens[..keep]);
+        self.engine.live_media = MediaIdentity::empty();
+        self.engine.mrope = None;
         self.engine.resident_turn_start = 0;
         self.engine.chunk_max = None;
         invalidate_resident_graphs(gpu);
@@ -2027,6 +2252,215 @@ impl MeshFamily for Qwen35Bundle {
     }
 
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        if reused > 0 && self.engine.live_has_media() {
+            return Err(
+                "qwen35 prefill: a text prompt cannot continue an image conversation".into(),
+            );
+        }
+        self.engine.release_vl_prefill(device(gpus)?);
+        self.begin_resident(gpus, prompt, reused)?;
+        self.engine.live_media = MediaIdentity::empty();
+        self.engine.mrope = None;
+        Ok(())
+    }
+
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<PrefillMedia>,
+    ) -> Result<()> {
+        let Some(media) = media else {
+            return self.begin_prompt(gpus, prompt, reused);
+        };
+        match self.plan_image(gpus, prompt, reused, &media) {
+            Ok(image) => {
+                let PrefillMedia {
+                    visual_embeds,
+                    identity,
+                    ..
+                } = media;
+                self.begin_image(gpus, prompt, reused, image, visual_embeds, identity)
+            }
+            Err(error) => {
+                if let Some(gpu) = gpus.devices.first_mut() {
+                    media.free_gpu(gpu);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn next_prompt_rows(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize> {
+        let gpu = device(gpus)?;
+        let pos = self.engine.position;
+        let remaining = prompt.len().saturating_sub(pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let chunk_max = self
+            .engine
+            .chunk_max
+            .unwrap_or_else(|| qwen35::prefill_max_batch(gpu));
+        // An image prompt cuts its chunks as legacy VL: the exact planner never
+        // leaves the singleton tail the batched entry hands to the per-token
+        // fallback; no DeltaNet checkpoints (an image turn only ever
+        // continues as a pure extension). The per-token route runs one row
+        // per epoch, so the driver polls a cancel before every row (legacy).
+        if let Some(vl) = &self.engine.vl_prefill {
+            return if vl.host.is_some() {
+                Ok(1)
+            } else {
+                qwen35::prefill::next_exact_prefill_chunk_len(remaining, chunk_max).ok_or_else(
+                    || {
+                        format!(
+                            "qwen35 image prefill: cannot split {remaining} rows under {chunk_max}"
+                        )
+                    },
+                )
+            };
+        }
+        // Ignore scheduler row limits: DeltaNet Q8 requant cadence depends on
+        // the exact ordinary chunk cuts (same invariant as legacy `ar.rs`).
+        let first = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, chunk_max)
+            .unwrap_or(remaining.min(chunk_max).max(1));
+        let ceiling = crate::npu_trunk::outer_chunk_rows(&self.scratch, chunk_max, pos, remaining);
+        let outer = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, ceiling)
+            .unwrap_or(remaining.min(ceiling).max(1));
+        let mut turn = TurnCheckpoint {
+            boundary: self.engine.turn_boundary,
+            pin: self.engine.user_turn_ckpt,
+        };
+        let ckpt_max = self.engine.ckpt_max.max(1);
+        speculative::take_turn_checkpoint_before_chunk(
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            pos,
+            first,
+            ckpt_max,
+            &mut turn,
+            (&prompt[..pos], &[][..]),
+        );
+        self.engine.user_turn_ckpt = turn.pin;
+        Ok(outer)
+    }
+
+    fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
+        let gpu = device(gpus)?;
+        adaptive_downshift(
+            &mut self.engine.kv_adaptive,
+            gpu,
+            &mut self.kv_cache,
+            end,
+            "prefill",
+        )?;
+        if let Some(vl) = &self.engine.vl_prefill {
+            if end == prompt.len() {
+                // The batched image prompt ends ordinary prefill with one
+                // seal; the per-token route takes none (both as legacy).
+                if vl.host.is_none() {
+                    self.dn_state
+                        .seal_streams(gpu, end)
+                        .map_err(|e| format!("qwen35 engine image prefill seal: {e}"))?;
+                }
+                self.engine.release_vl_prefill(gpu);
+                self.engine.chunk_max = None;
+                self.engine.turn_boundary = None;
+            }
+            return Ok(());
+        }
+        let mut turn = TurnCheckpoint {
+            boundary: self.engine.turn_boundary,
+            pin: self.engine.user_turn_ckpt,
+        };
+        let ckpt_interval = self.engine.ckpt_interval.max(1);
+        let ckpt_max = self.engine.ckpt_max.max(1);
+        crate::npu_trunk::take_pair_checkpoint(
+            &self.scratch,
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            ckpt_interval,
+            ckpt_max,
+            &mut turn,
+            end,
+            (&prompt[..end], &[][..]),
+        );
+        self.engine.user_turn_ckpt = turn.pin;
+        speculative::take_turn_checkpoint(
+            &mut self.engine.checkpoints,
+            &self.dn_state,
+            &self.kv_cache,
+            gpu,
+            end,
+            ckpt_interval,
+            ckpt_max,
+            turn,
+            (&prompt[..end], &[][..]),
+        );
+        if end == prompt.len() {
+            // Single prefill -> decode fence at actual prompt end (never per chunk).
+            self.dn_state
+                .seal_streams(gpu, end)
+                .map_err(|e| format!("qwen35 engine prefill seal: {e}"))?;
+            self.engine.chunk_max = None;
+            self.engine.turn_boundary = None;
+        }
+        Ok(())
+    }
+
+    fn prompt_epoch_drains(&self, _end: usize) -> bool {
+        false
+    }
+
+    fn prepare_epoch(&mut self, _gpus: &mut Gpus, _route: MeshRoute, rows: usize) -> Result<usize> {
+        Ok(rows)
+    }
+
+    fn with_bindings(
+        &mut self,
+        input: EpochInput<'_>,
+        run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
+    ) -> Result<()> {
+        if input.device_token.is_some() {
+            return Err("a Qwen3.5 decode epoch takes its token from the host".into());
+        }
+        run(&mut Qwen35EngineBindings {
+            cfg: &self.config,
+            weights: &self.weights,
+            scratch: &self.scratch,
+            kv_cache: &mut self.kv_cache,
+            dn_state: &mut self.dn_state,
+            engine: &mut self.engine,
+            tokens: input.tokens,
+            head: input.head,
+            lanes: input.lanes,
+            prepared: None,
+            ran: false,
+        })
+    }
+
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        self.engine
+            .lane_store
+            .is_some()
+            .then_some(self as &mut dyn MeshLanes)
+    }
+}
+
+impl Qwen35Bundle {
+    /// Resident half of a prompt begin, text or image: reset or continue KV
+    /// and DeltaNet at `reused`, and plan the outer chunk ceiling.
+    fn begin_resident(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
         if prompt.is_empty() || reused >= prompt.len() {
             return Err(format!(
                 "qwen35 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
@@ -2136,143 +2570,244 @@ impl MeshFamily for Qwen35Bundle {
         Ok(())
     }
 
-    fn next_prompt_rows(
-        &mut self,
+    /// Check an image prompt and build its prefill plan, before any state
+    /// changes: the reuse is a pure extension of the live conversation, the
+    /// phases cover the whole prompt from slot 0, and the route is chosen
+    /// (batched chunks as legacy, else per token).
+    fn plan_image(
+        &self,
         gpus: &mut Gpus,
         prompt: &[u32],
-        _limit: usize,
-    ) -> Result<usize> {
+        reused: usize,
+        media: &PrefillMedia,
+    ) -> Result<ImagePlan> {
+        if reused > 0
+            && reused
+                != self.engine.plan_media_reuse(
+                    prompt,
+                    &media.identity,
+                    self.kv_cache.compact_offset,
+                )
+        {
+            return Err(format!(
+                "qwen35 image prefill: cannot reuse {reused} tokens of the live conversation"
+            ));
+        }
+        let phases = media
+            .plan
+            .mrope()
+            .ok_or("qwen35 image prefill: the prompt carries no M-RoPE phases")?;
+        if media.plan.prompt_start() != 0
+            || media.plan.prompt_end() != prompt.len()
+            || phases.base != 0
+            || phases.positions.len() != prompt.len()
+            || phases.section != self.config.mrope_section
+        {
+            return Err(format!(
+                "qwen35 image prefill: phases for {} rows (section {:?}) do not cover the {}-row prompt (section {:?})",
+                phases.positions.len(),
+                phases.section,
+                prompt.len(),
+                self.config.mrope_section
+            ));
+        }
+        let mrope = MropeCtx::new(&self.config, 0, phases.positions.clone(), phases.rope_delta);
+        let spans = media
+            .plan
+            .spans()
+            .iter()
+            .map(|s| vl_prefill::ImageSpan {
+                slot_start: s.slot_start,
+                len: s.len,
+                emb_row_start: s.emb_row_start,
+            })
+            .collect();
+        let plan = VlPlan::new(spans, 0, prompt.len(), Some(mrope.clone()))?;
+        let rows = media
+            .visual_embeds
+            .as_ref()
+            .map_or(0, |t| t.numel() / self.config.dim);
+        if plan.embed_rows_needed() > rows {
+            return Err(format!(
+                "qwen35 image prefill: spans address {} embedding rows but {rows} exist",
+                plan.embed_rows_needed()
+            ));
+        }
         let gpu = device(gpus)?;
-        let pos = self.engine.position;
-        let remaining = prompt.len().saturating_sub(pos);
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let chunk_max = self
-            .engine
-            .chunk_max
-            .unwrap_or_else(|| qwen35::prefill_max_batch(gpu));
-        // Ignore scheduler row limits: DeltaNet Q8 requant cadence depends on
-        // the exact ordinary chunk cuts (same invariant as legacy `ar.rs`).
-        let first = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, chunk_max)
-            .unwrap_or(remaining.min(chunk_max).max(1));
-        let ceiling = crate::npu_trunk::outer_chunk_rows(&self.scratch, chunk_max, pos, remaining);
-        let outer = qwen35::prefill::ordinary_serve_prefill_chunk_len(remaining, ceiling)
-            .unwrap_or(remaining.min(ceiling).max(1));
-        let mut turn = TurnCheckpoint {
-            boundary: self.engine.turn_boundary,
-            pin: self.engine.user_turn_ckpt,
+        let token_forced = hipfire_config::developer_var("HIPFIRE_VL_PREFILL")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("token"));
+        let route = if token_forced {
+            Err("HIPFIRE_VL_PREFILL=token".to_string())
+        } else if prompt.len() - reused < 2 {
+            Err("prompt below the 2-row batch minimum".to_string())
+        } else {
+            vl_prefill::vl_batched_prefill_admitted(
+                gpu,
+                &self.weights,
+                &self.config,
+                &self.kv_cache,
+                &self.dn_state,
+            )
         };
-        let ckpt_max = self.engine.ckpt_max.max(1);
-        speculative::take_turn_checkpoint_before_chunk(
-            &mut self.engine.checkpoints,
-            &self.dn_state,
-            &self.kv_cache,
-            gpu,
-            pos,
-            first,
-            ckpt_max,
-            &mut turn,
-            (&prompt[..pos], &[][..]),
-        );
-        self.engine.user_turn_ckpt = turn.pin;
-        Ok(outer)
-    }
-
-    fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
-        let gpu = device(gpus)?;
-        if let Some(ad) = self.engine.kv_adaptive.as_mut() {
-            match ad.maybe_downshift(gpu, &mut self.kv_cache, end) {
-                Ok(steps) => {
-                    for step in steps {
-                        eprintln!(
-                            "[adaptive-kv] downshift @ pos {} (engine prefill): {:?} (K={:?} V={:?})",
-                            end, step, ad.cur_k, ad.cur_v
-                        );
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("adaptive KV transition failed during prefill: {e}"));
-                }
-            }
+        match &route {
+            Ok(()) => eprintln!("[engine/vl] prefill: batched"),
+            Err(why) => eprintln!("[engine/vl] prefill: per-token ({why})"),
         }
-        let mut turn = TurnCheckpoint {
-            boundary: self.engine.turn_boundary,
-            pin: self.engine.user_turn_ckpt,
-        };
-        let ckpt_interval = self.engine.ckpt_interval.max(1);
-        let ckpt_max = self.engine.ckpt_max.max(1);
-        crate::npu_trunk::take_pair_checkpoint(
-            &self.scratch,
-            &mut self.engine.checkpoints,
-            &self.dn_state,
-            &self.kv_cache,
-            gpu,
-            ckpt_interval,
-            ckpt_max,
-            &mut turn,
-            end,
-            (&prompt[..end], &[][..]),
-        );
-        self.engine.user_turn_ckpt = turn.pin;
-        speculative::take_turn_checkpoint(
-            &mut self.engine.checkpoints,
-            &self.dn_state,
-            &self.kv_cache,
-            gpu,
-            end,
-            ckpt_interval,
-            ckpt_max,
-            turn,
-            (&prompt[..end], &[][..]),
-        );
-        if end == prompt.len() {
-            // Single prefill -> decode fence at actual prompt end (never per chunk).
-            self.dn_state
-                .seal_streams(gpu, end)
-                .map_err(|e| format!("qwen35 engine prefill seal: {e}"))?;
-            self.engine.chunk_max = None;
-            self.engine.turn_boundary = None;
-        }
-        Ok(())
-    }
-
-    fn prompt_epoch_drains(&self, _end: usize) -> bool {
-        false
-    }
-
-    fn prepare_epoch(&mut self, _gpus: &mut Gpus, _route: MeshRoute, rows: usize) -> Result<usize> {
-        Ok(rows)
-    }
-
-    fn with_bindings(
-        &mut self,
-        input: EpochInput<'_>,
-        run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
-    ) -> Result<()> {
-        if input.device_token.is_some() {
-            return Err("a Qwen3.5 decode epoch takes its token from the host".into());
-        }
-        run(&mut Qwen35EngineBindings {
-            cfg: &self.config,
-            weights: &self.weights,
-            scratch: &self.scratch,
-            kv_cache: &mut self.kv_cache,
-            dn_state: &mut self.dn_state,
-            engine: &mut self.engine,
-            tokens: input.tokens,
-            head: input.head,
-            lanes: input.lanes,
-            prepared: None,
-            ran: false,
+        Ok(ImagePlan {
+            plan,
+            mrope,
+            batched: route.is_ok(),
         })
     }
 
-    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.engine
-            .lane_store
-            .is_some()
-            .then_some(self as &mut dyn MeshLanes)
+    /// Begin the resident state for a checked image prompt and keep its
+    /// prefill inputs until its last rows ran. Frees `embeds` on error.
+    fn begin_image(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        image: ImagePlan,
+        embeds: Option<GpuTensor>,
+        identity: MediaIdentity,
+    ) -> Result<()> {
+        let free = |gpus: &mut Gpus, embeds: Option<GpuTensor>| {
+            if let (Some(t), Some(gpu)) = (embeds, gpus.devices.first_mut()) {
+                let _ = gpu.free_tensor(t);
+            }
+        };
+        if let Err(error) = device(gpus)
+            .map(|gpu| self.engine.release_vl_prefill(gpu))
+            .and_then(|()| self.begin_resident(gpus, prompt, reused))
+        {
+            free(gpus, embeds);
+            return Err(error);
+        }
+        let (embeds, host) = if image.batched {
+            (embeds, None)
+        } else {
+            let host = match embeds.as_ref().map(|t| gpus.devices[0].download_f32(t)) {
+                None => Vec::new(),
+                Some(Ok(rows)) => rows,
+                Some(Err(e)) => {
+                    free(gpus, embeds);
+                    return Err(format!("qwen35 image prefill: embedding download: {e:?}"));
+                }
+            };
+            free(gpus, embeds);
+            (None, Some(host))
+        };
+        self.engine.vl_prefill = Some(VlPrefill {
+            plan: Some(image.plan),
+            embeds,
+            host,
+        });
+        self.engine.live_media = identity;
+        self.engine.mrope = Some(image.mrope);
+        Ok(())
+    }
+}
+
+/// A checked image prompt ([`Qwen35Bundle::plan_image`]).
+struct ImagePlan {
+    plan: VlPlan,
+    mrope: MropeCtx,
+    batched: bool,
+}
+
+/// Qwen3.5-VL (arch 5 and 6) on the shared vision seam: framed
+/// `<|vision_start|><|image_pad|>…<|vision_end|>` images, 3D M-RoPE, and the
+/// `hipfire-arch-qwen35-vl` tower (with the optional VCN decode).
+impl VisionEncoder for Qwen35Bundle {
+    fn spec(&self) -> VisionPlaceholderSpec {
+        let [start, pad, end] = self
+            .engine
+            .vision_tokens
+            .expect("vision_encoder() exists only with the vision tokens");
+        VisionPlaceholderSpec::Framed {
+            start_token: Some(start),
+            pad_token: pad,
+            end_token: Some(end),
+        }
+    }
+
+    fn probe(&self, payload: &ImagePayload) -> std::result::Result<VisionGeometry, String> {
+        let cfg = self.vision_config.as_ref().ok_or("no vision tower")?;
+        let (img_h, img_w) = vl_image::preprocessed_dims(
+            payload.height as usize,
+            payload.width as usize,
+            cfg.patch_size,
+            cfg.spatial_merge_size,
+        )?;
+        let (grid_h, grid_w) = (img_h / cfg.patch_size, img_w / cfg.patch_size);
+        let n_visual_tokens = grid_h * grid_w / (cfg.spatial_merge_size * cfg.spatial_merge_size);
+        if n_visual_tokens == 0 {
+            return Err("an image produced no visual tokens".into());
+        }
+        Ok(VisionGeometry {
+            n_visual_tokens,
+            grid_h,
+            grid_w,
+            tiles: None,
+        })
+    }
+
+    fn encode(
+        &self,
+        gpu: &mut Gpu,
+        payload: &ImagePayload,
+        sole_image: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
+        let (Some(cfg), Some(weights)) = (&self.vision_config, &self.vision_weights) else {
+            return Err(VisionEncodeError::Device("no vision tower".into()));
+        };
+        let (img_h, img_w) = vl_image::preprocessed_dims(
+            payload.height as usize,
+            payload.width as usize,
+            cfg.patch_size,
+            cfg.spatial_merge_size,
+        )
+        .map_err(VisionEncodeError::Validation)?;
+        // VCN decode only for the sole image a request encodes, as legacy.
+        let rows = match qwen35_vl::encode_image(
+            gpu,
+            weights,
+            cfg,
+            &payload.bytes,
+            img_h,
+            img_w,
+            sole_image,
+            abort,
+        ) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(None),
+            Err(qwen35_vl::EncodeFail::Request(e)) => return Err(VisionEncodeError::Validation(e)),
+            Err(qwen35_vl::EncodeFail::Forward(phase, e)) => {
+                return Err(VisionEncodeError::Device(format!("{phase}: {e}")))
+            }
+            Err(qwen35_vl::EncodeFail::TerminalSync(msg)) => {
+                return Err(VisionEncodeError::TerminalSync(msg))
+            }
+        };
+        let dim = self.config.dim;
+        gpu.upload_f32(&rows, &[rows.len() / dim, dim])
+            .map(Some)
+            .map_err(|e| VisionEncodeError::Device(format!("visual embedding upload: {e:?}")))
+    }
+
+    fn max_images(&self) -> usize {
+        usize::MAX
+    }
+
+    fn mrope_section(&self) -> Option<[usize; 3]> {
+        Some(self.config.mrope_section)
+    }
+
+    fn spatial_merge_size(&self) -> usize {
+        self.vision_config
+            .as_ref()
+            .map_or(2, |cfg| cfg.spatial_merge_size)
     }
 }
 
@@ -2469,6 +3004,103 @@ mod tests {
             select_unpark_restore(4, hash, None, [(4, hash + 1)].into_iter()),
             None
         );
+    }
+
+    #[test]
+    fn media_reuse_is_a_pure_extension_with_the_same_images() {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaSlot};
+        let slot = |fp: u8, slot_start: usize, len: usize| MediaSlot {
+            fingerprint: ImageFingerprint([fp; 32]),
+            slot_start,
+            len,
+        };
+        let media = |slots: Vec<MediaSlot>| MediaIdentity::new(slots);
+        let cfg = test_config(false);
+        let mut engine = Qwen35EngineState::new(&cfg);
+        // Live conversation: [1, 9, 9, 9, 2, 3] with image A on slots 1..4.
+        engine.commit_live(&[1, 9, 9, 9, 2, 3]);
+        engine.live_media = media(vec![slot(0xA, 1, 3)]);
+        let live_a = media(vec![slot(0xA, 1, 3)]);
+        let next = [1, 9, 9, 9, 2, 3, 4, 5];
+        assert_eq!(engine.plan_media_reuse(&next, &live_a, 0), 6);
+        // A new image after the live end is fine.
+        let plus_b = media(vec![slot(0xA, 1, 3), slot(0xB, 6, 2)]);
+        assert_eq!(
+            engine.plan_media_reuse(&[1, 9, 9, 9, 2, 3, 9, 9], &plus_b, 0),
+            6
+        );
+        // A text mismatch with the same images never reuses.
+        assert_eq!(
+            engine.plan_media_reuse(&[1, 9, 9, 9, 2, 7, 4, 5], &live_a, 0),
+            0
+        );
+        // A replaced image with the same pad tokens never aliases.
+        assert_eq!(
+            engine.plan_media_reuse(&next, &media(vec![slot(0xB, 1, 3)]), 0),
+            0
+        );
+        // Nothing left to compute, a cursor off the live end, compacted KV.
+        assert_eq!(engine.plan_media_reuse(&next[..6], &live_a, 0), 0);
+        assert_eq!(engine.plan_media_reuse(&next, &live_a, 1), 0);
+        engine.position = 5;
+        assert_eq!(engine.plan_media_reuse(&next, &live_a, 0), 0);
+        // A text conversation is a prefix.
+        engine.commit_live(&[1, 2, 3]);
+        engine.live_media = MediaIdentity::empty();
+        let after = media(vec![slot(0xA, 3, 2)]);
+        assert_eq!(engine.plan_media_reuse(&[1, 2, 3, 9, 9, 4], &after, 0), 3);
+        // An image may not straddle the live end, even with equal tokens and
+        // images.
+        engine.commit_live(&[1, 9, 9]);
+        engine.live_media = live_a.clone();
+        assert_eq!(engine.plan_media_reuse(&[1, 9, 9, 9, 5], &live_a, 0), 0);
+        // A cancel clears the record and the phases with it.
+        engine.live_media = live_a.clone();
+        engine.mrope = Some(MropeCtx::new(&cfg, 0, vec![[0; 3]; 3], 0));
+        engine.commit_live(&[]);
+        assert!(!engine.live_has_media() && engine.mrope.is_none());
+    }
+
+    #[test]
+    fn text_and_spec_reuse_never_continue_an_image_conversation() {
+        use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
+        use hipfire_runtime::vision::{ImageFingerprint, MediaSlot};
+        let cfg = test_config(false);
+        let mut engine = Qwen35EngineState::new(&cfg);
+        let drafter = ChainSpeculator::new(NgramDrafter::new(2, 4), 4, 64, false);
+        let next = [1, 9, 9, 9, 2, 3, 4, 5];
+        engine.commit_live(&next[..6]);
+        // A text conversation continues on both routes.
+        assert_eq!(engine.plan_ar_reuse(&next, 0), 6);
+        assert_eq!(engine.plan_spec_reuse(&next, &drafter, 0), (6, None));
+        engine.live_media = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint([0xA; 32]),
+            slot_start: 1,
+            len: 3,
+        }]);
+        assert_eq!(engine.plan_ar_reuse(&next, 0), 0);
+        assert_eq!(engine.plan_spec_reuse(&next, &drafter, 0), (0, None));
+    }
+
+    #[test]
+    fn image_prefill_scope_returns_the_plan_on_every_exit() {
+        let mut vl = VlPrefill {
+            plan: Some(VlPlan::new(Vec::new(), 0, 4, None).unwrap()),
+            embeds: None,
+            host: None,
+        };
+        // A forward error inside the scope.
+        let err = vl.in_scope(8, || {
+            assert!(vl_prefill::is_active());
+            Err("forward failed".into())
+        });
+        assert_eq!(err, Err("forward failed".to_string()));
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        // A refused entry (dim 0) hands the plan back too.
+        assert!(vl.in_scope(0, || Ok(())).is_err());
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        assert_eq!(vl.in_scope(8, || Ok(())), Ok(()));
+        assert!(vl.plan.is_some() && !vl_prefill::is_active());
     }
 
     #[test]

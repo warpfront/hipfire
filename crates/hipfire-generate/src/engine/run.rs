@@ -57,10 +57,10 @@ pub struct Request {
     pub generated_only_penalties: bool,
 }
 
-/// Multimodal prompt inputs prepared by `engine::vision::run_vision` before
-/// encoding unencoded images inside [`run_multimodal`].
+/// Multimodal prompt inputs a vision route prepared (`engine::vision::run_vision`
+/// or a family's own render) before [`run_multimodal`] encodes unencoded images.
 #[derive(Clone, Copy)]
-pub(super) struct MultimodalInput<'a> {
+pub(crate) struct MultimodalInput<'a> {
     pub expanded: &'a ExpandedPrompt,
     pub payloads: &'a [ImagePayload],
 }
@@ -157,7 +157,7 @@ fn prepare_reuse(
         super::serve::peek_reuse_media,
         |model, gpu, mm, estimate, stdout| {
             apply_media_prep(
-                prepare_prefill_media(model, gpu, mm.expanded, mm.payloads, estimate, id),
+                prepare_prefill_media(model, gpu, stdout, mm.expanded, mm.payloads, estimate, id),
                 route,
                 stdout,
                 id,
@@ -242,7 +242,7 @@ pub fn run(
 /// Serve a multimodal `prompt` on the engine loop, encoding only images not
 /// covered by media-aware prefix reuse.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_multimodal(
+pub(crate) fn run_multimodal(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
     stdout: &mut Stdout,
@@ -487,6 +487,7 @@ impl Job<'_> {
                     prepare_prefill_media(
                         &*state,
                         &mut gpus.devices[0],
+                        stdout,
                         mm.expanded,
                         mm.payloads,
                         reused,
@@ -820,6 +821,7 @@ impl Job<'_> {
                     prepare_prefill_media(
                         &*model,
                         &mut gpus.devices[0],
+                        stdout,
                         mm.expanded,
                         mm.payloads,
                         reused,
