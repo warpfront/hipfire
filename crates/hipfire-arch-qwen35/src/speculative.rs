@@ -36,6 +36,7 @@ use hipfire_runtime::dflash::{self, DflashConfig, DflashScratch, DflashWeights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::{self, KvCache, VMode};
 use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::spec_sampling::{cactus_gamma, cactus_rewrite_dense};
 use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_runtime::tp_shard::ShardConfig;
 use rdna_compute::dflash_sampled_accept::DflashAcceptScratch;
@@ -5212,8 +5213,7 @@ fn dflash_sampled_accept_q_rows_with(
         );
         let p_t = scratch[t];
         let accept_prob = if use_cactus {
-            let bump = (2.0 * cfg.cactus_delta * p_t * (1.0 - p_t)).max(0.0).sqrt();
-            (p_t + bump).min(1.0)
+            cactus_gamma(p_t, cfg.cactus_delta)
         } else {
             p_t
         };
@@ -5222,19 +5222,7 @@ fn dflash_sampled_accept_q_rows_with(
             accept_len += 1;
         } else {
             if use_cactus {
-                let qn = p_t.clamp(0.0, 1.0);
-                let gamma_star = accept_prob;
-                if qn >= 1.0 - 1e-6 {
-                    for v in scratch.iter_mut() {
-                        *v = 0.0;
-                    }
-                    scratch[t] = 1.0;
-                } else {
-                    let scale = (1.0 - gamma_star) / (1.0 - qn);
-                    for (j, v) in scratch.iter_mut().enumerate() {
-                        *v = if j == t { gamma_star } else { scale * *v };
-                    }
-                }
+                cactus_rewrite_dense(scratch, t, accept_prob);
             }
             let u2 = next_u();
             rejected_bonus = Some(match q {

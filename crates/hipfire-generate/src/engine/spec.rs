@@ -314,6 +314,30 @@ impl Plan {
     }
 }
 
+/// The engine's one CACTUS check, for every route and both entry points.
+/// A delta acts only on a sampled request (`temp > 1e-6`) with a finite
+/// positive delta; any other delta is cleared. A delta that remains needs a
+/// drafter that applies the shared rule ([`Speculator::supports_cactus`]);
+/// `Err` is the reason the request does not speculate.
+pub(crate) fn admit_cactus(
+    config: &mut SpecRequestConfig,
+    drafter: &dyn Speculator,
+) -> Result<(), String> {
+    let delta = config.cactus_delta;
+    if !(config.temp > 1e-6 && delta > 0.0 && delta.is_finite()) {
+        config.cactus_delta = 0.0;
+        return Ok(());
+    }
+    if drafter.supports_cactus() {
+        Ok(())
+    } else {
+        Err(format!(
+            "drafter {} does not apply CACTUS (cactus_delta {delta})",
+            drafter.name()
+        ))
+    }
+}
+
 /// A client abort of a speculative request past its prompt: a target that
 /// keeps sessions keeps the `fed` rows of `history` it ran live (target and
 /// drafter sit at that row between forwards), as the legacy cancel does, so
@@ -997,6 +1021,33 @@ pub(super) mod tests {
             state.push(t);
         }
         out
+    }
+
+    /// HIPF-1724: a delta acts only on a sampled request with a finite
+    /// positive delta; a drafter without the shared rule refuses it.
+    #[test]
+    fn admit_cactus_clears_idle_deltas_and_refuses_unsupported_drafters() {
+        let config = |temp: f32, cactus_delta: f32| SpecRequestConfig {
+            temp,
+            cactus_delta,
+            ..SpecRequestConfig::default()
+        };
+        for (temp, delta) in [
+            (0.0, 0.1),
+            (1e-7, 0.1),
+            (0.7, 0.0),
+            (0.7, -0.1),
+            (0.7, f32::NAN),
+            (0.7, f32::INFINITY),
+        ] {
+            let mut c = config(temp, delta);
+            assert_eq!(admit_cactus(&mut c, &NoDrafter), Ok(()), "{temp} {delta}");
+            assert_eq!(c.cactus_delta.to_bits(), 0f32.to_bits(), "{temp} {delta}");
+        }
+        let mut c = config(0.7, 0.1);
+        let refused = admit_cactus(&mut c, &NoDrafter).unwrap_err();
+        assert!(refused.contains("does not apply CACTUS"), "{refused}");
+        assert_eq!(c.cactus_delta, 0.1);
     }
 
     #[test]

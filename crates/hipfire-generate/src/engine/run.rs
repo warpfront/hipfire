@@ -663,7 +663,7 @@ impl Job<'_> {
             request,
             multimodal,
         } = self;
-        let spec = request.spec.expect("a speculative route");
+        let mut spec = request.spec.expect("a speculative route");
         let LoadedModel {
             state,
             tokenizer,
@@ -719,6 +719,9 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
+        if let Err(reason) = super::spec::admit_cactus(&mut spec.config, &**drafter) {
+            return Outcome::Declined(reason);
+        }
         // The drafter's context bounds the request too (one window past the
         // budget); a request it cannot hold keeps the legacy AR fallback.
         let ctx_capacity = drafter.ctx_capacity().min(*physical_cap);

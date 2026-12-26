@@ -1010,6 +1010,14 @@ pub trait Speculator {
         false
     }
 
+    /// Whether a sampled verify applies [`SpecRequestConfig::cactus_delta`]
+    /// through the shared CACTUS rule ([`crate::spec_sampling::verify_cactus_draft`]
+    /// or its dense twin). The engine loop does not speculate a request with
+    /// a delta on a drafter that returns `false`. Default `false`.
+    fn supports_cactus(&self) -> bool {
+        false
+    }
+
     /// Short, human-readable drafter identity for per-request debug output
     /// (e.g. "dspark", "mtp", "dflash", "ngram"). The daemon logs this at
     /// request end so it's unambiguous which drafter actually ran (several
@@ -1920,6 +1928,11 @@ pub trait MtpDrafter {
         false
     }
 
+    /// [`Speculator::supports_cactus`] for an MTP drafter. Default `false`.
+    fn supports_cactus(&self) -> bool {
+        false
+    }
+
     /// Per-request MTP+ngram counters. Default empty; Qwen MTP overrides.
     fn request_stats(&self) -> MtpRequestStats {
         MtpRequestStats::default()
@@ -2206,6 +2219,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     fn supports_temp_verify(&self) -> bool {
         self.arch.supports_temp_verify()
+    }
+
+    fn supports_cactus(&self) -> bool {
+        self.arch.supports_cactus()
     }
 
     fn configure_request(&mut self, cfg: SpecRequestConfig) {

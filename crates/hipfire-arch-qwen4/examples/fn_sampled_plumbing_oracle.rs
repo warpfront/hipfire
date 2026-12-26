@@ -661,11 +661,12 @@ fn local_law_selfcheck(seed: u64) -> R<u64> {
         };
         let mut rrng = srng;
         let mut tgt = RtDist::default();
-        let acc = accept_sampled_prefix(&drafts, &rqs, eos, &mut rrng, &mut tgt, |row, out| {
-            *out = rps[row].clone();
-            Ok(())
-        })
-        .map_err(|e| Fail { code: 2, msg: e })?;
+        let acc =
+            accept_sampled_prefix(&drafts, &rqs, eos, 0.0, &mut rrng, &mut tgt, |row, out| {
+                *out = rps[row].clone();
+                Ok(())
+            })
+            .map_err(|e| Fail { code: 2, msg: e })?;
         if acc.committed != committed
             || acc.accepted != accepted
             || acc.hit_eos != hit
@@ -1403,10 +1404,18 @@ fn host_reference(win: &Win, qs: &[SparseDist], eos: Option<u32>) -> R<RefOut> {
     if let (Some(rps), Some(rqs)) = (rt_vec(&win.ps), rt_vec(qs)) {
         let mut rrng = win.rng_start;
         let mut tgt = RtDist::default();
-        let acc = accept_sampled_prefix(&win.drafts, &rqs, eos, &mut rrng, &mut tgt, |row, out| {
-            *out = rps[row].clone();
-            Ok(())
-        })
+        let acc = accept_sampled_prefix(
+            &win.drafts,
+            &rqs,
+            eos,
+            0.0,
+            &mut rrng,
+            &mut tgt,
+            |row, out| {
+                *out = rps[row].clone();
+                Ok(())
+            },
+        )
         .map_err(|e| Fail {
             code: 2,
             msg: format!("host accept: {e}"),
@@ -3030,6 +3039,7 @@ fn run_timing_policy(
                         &tw.win.drafts,
                         &tw.qs_rt,
                         tw.win.eos,
+                        0.0,
                         &mut rng,
                         &mut tgt,
                         |row, o| {

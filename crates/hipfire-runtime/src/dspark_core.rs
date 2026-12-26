@@ -1531,6 +1531,8 @@ impl SampledWindow {
             q.get(..drafts.len())
                 .ok_or("sampled verify: missing proposal laws")?,
             Some(eos),
+            // The committed binding does not report CACTUS support.
+            0.0,
             rng,
             p,
             |row, out| {
@@ -2833,6 +2835,7 @@ mod sampled_tests {
                 &[draft],
                 std::slice::from_ref(&q),
                 None,
+                0.0,
                 &mut rng,
                 &mut target,
                 |_, out| {
