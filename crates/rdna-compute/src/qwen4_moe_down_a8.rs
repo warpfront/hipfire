@@ -483,7 +483,7 @@ impl Gpu {
         debug_assert!(self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top));
         let n_exp_i32 = i32::try_from(n_exp)
             .map_err(|_| HipError::new(0, "qwen4_moe_down_a8: expert count exceeds i32"))?;
-        let planar = self.mq4_experts_planar();
+        let planar = self.down_expert_layout == crate::Qwen4ExpertLayout::Mq4Planar;
         let entry = Kind::Indexed.entry(planar);
         let x_rows = batch_size * k_top;
         let xq = self.qwen4_moe_down_a8_quantize(hidden_batch.buf.as_ptr(), x_rows)?;
@@ -589,7 +589,7 @@ impl Gpu {
         grouped_rows: usize,
     ) -> bool {
         self.arch == "gfx1201"
-            && self.mq4_experts_planar()
+            && self.down_expert_layout == crate::Qwen4ExpertLayout::Mq4Planar
             && m == DOWN_M
             && k == DOWN_K
             && x_row_div == 1
@@ -659,16 +659,16 @@ impl Gpu {
         pm: bool,
         n_blocks: u32,
     ) -> HipResult<()> {
+        let planar = self.down_expert_layout == crate::Qwen4ExpertLayout::Mq4Planar;
         if pm && !(nodz && self.qwen4_moe_down_c8_pm_covers(m, k, x_row_div, grouped_rows)) {
             return Err(HipError::new(
                 1,
                 &format!(
-                    "qwen4_moe_down_c8_pm_gfx1201: {} planar={} nodz={nodz} M={m} K={k} x_row_div={x_row_div} grouped_rows={grouped_rows} outside the module",
-                    self.arch, self.mq4_experts_planar()
+                    "qwen4_moe_down_c8_pm_gfx1201: {} planar={planar} nodz={nodz} M={m} K={k} x_row_div={x_row_div} grouped_rows={grouped_rows} outside the module",
+                    self.arch
                 ),
             ));
         }
-        let planar = self.mq4_experts_planar();
         // Dead rows (sentinel tiles, pad slots) are not stored unless HIPFIRE_QWEN4_MOE_DEAD_STORES=1:
         // the one switch of the incumbent grouped down and of this route.
         let entry = if pm {

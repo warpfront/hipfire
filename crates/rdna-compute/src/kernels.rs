@@ -12743,3 +12743,33 @@ pub const QWEN4_MOE_EP_A8_W5_SRC: &str = concat!(
 /// Single-row and batched MoE GEMV kernels for `W5G256` / `W5G128` (5.125 bpw planar W5) on gfx1201.
 pub const GEMV_W5_MOE_K8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemv_w5_moe_k8.gfx12.hip");
+/// 3.25 bpw Viterbi trellis (`TQ3G256` qt=58 / `TQ3G128` qt=59) A8 grouped MoE WMMA
+/// kernels on gfx1201.
+pub const QWEN4_MOE_EP_A8_TQ3_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_tq3.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `TQ3G256` / `TQ3G128` (3.25 bpw trellis) on gfx1201.
+pub const GEMV_TQ3_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_tq3_moe_k8.gfx12.hip");
+/// 3.125 bpw symmetric planar W3 (`W3G256` qt=60 / `W3G128` qt=61) A8 grouped MoE WMMA
+/// kernels on gfx1201: zero-LDS branchless SWAR 3-bit unpack.
+pub const QWEN4_MOE_EP_A8_W3_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_w3.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `W3G256` / `W3G128` (3.125 bpw planar W3) on gfx1201.
+pub const GEMV_W3_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_w3_moe_k8.gfx12.hip");
+/// 2.125 bpw symmetric planar W2 (`W2G256` qt=66 / `W2G128` qt=67) A8 grouped MoE WMMA
+/// kernels on gfx1201: zero-LDS branchless SWAR 2-bit unpack.
+pub const QWEN4_MOE_EP_A8_W2_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_w2.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `W2G256` / `W2G128` (2.125 bpw planar W2) on gfx1201.
+pub const GEMV_W2_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_w2_moe_k8.gfx12.hip");

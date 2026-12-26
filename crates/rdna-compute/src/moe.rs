@@ -4196,7 +4196,7 @@ impl Gpu {
         )?;
         // Exact gfx1201 symmetric experts, 1..=48 tokens: the int8 A8 routed down (one fold for
         // every row count, bytewise equal to the grouped A8 entry); see qwen4_moe_down_a8.rs.
-        if !self.expert_layout.is_wide()
+        if !self.down_expert_layout.is_non_mq4()
             && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top)
         {
             require_span(
@@ -4224,7 +4224,7 @@ impl Gpu {
             && !self.graphs.capture_mode;
         // DESIGN F1: drop-zero planar experts bind the planar twin module (same ABI, grid and
         // arithmetic); the physical row-tile PM twin reads the shipped layout only.
-        let planar = self.mq4_experts_planar();
+        let planar = self.down_expert_layout == crate::Qwen4ExpertLayout::Mq4Planar;
         let (module, src, planar_func): (&'static str, &'static str, bool) = if planar {
             (
                 "gemv_mq4g128v2p_moe_down_top10_indexed_batched_expanded",
@@ -4272,7 +4272,21 @@ impl Gpu {
         };
         // Only the frozen eager admission selects the physical eight-row PM
         // tile. Narrow, capture and generic prefill keep their original ABI.
-        let (module, src, func, rows_per_block, block_threads) = match self.expert_layout {
+        let (module, src, func, rows_per_block, block_threads) = match self.down_expert_layout {
+            crate::Qwen4ExpertLayout::Tq3 => (
+                "gemv_tq3_moe_k8_gfx12",
+                kernels::GEMV_TQ3_MOE_K8_GFX12_SRC,
+                "gemv_tq3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
+            crate::Qwen4ExpertLayout::W3 => (
+                "gemv_w3_moe_k8_gfx12",
+                kernels::GEMV_W3_MOE_K8_GFX12_SRC,
+                "gemv_w3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
             crate::Qwen4ExpertLayout::W6 => (
                 "gemv_w6_moe_k8_gfx12",
                 kernels::GEMV_W6_MOE_K8_GFX12_SRC,
@@ -4287,11 +4301,18 @@ impl Gpu {
                 1usize,
                 32u32,
             ),
+            crate::Qwen4ExpertLayout::W2 => (
+                "gemv_w2_moe_k8_gfx12",
+                kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 (module, src, func, rows_per_block, block_threads)
             }
         };
-        if !self.expert_layout.is_wide()
+        if !self.down_expert_layout.is_non_mq4()
             && batch_size > 8
             && !planar
             && self.row_tile_twin_enabled(crate::gemv::WideTwinFamily::Mq4, batch_size)

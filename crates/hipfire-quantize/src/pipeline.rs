@@ -1171,11 +1171,15 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
         if args.qwen4_expert_codes.is_some()
-            && args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
+            && matches!(
+                args.qwen4_expert_grid,
+                Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
+            )
         {
             eprintln!(
-                "error: --qwen4-expert-codes packs symmetric experts; \
-                 --qwen4-expert-grid asymmetric contradicts it"
+                "error: --qwen4-expert-codes packs symmetric MQ4 experts; \
+                 --qwen4-expert-grid {:?} contradicts it",
+                args.qwen4_expert_grid
             );
             std::process::exit(2);
         }
@@ -1183,23 +1187,28 @@ pub(crate) fn run() {
             if !matches!(
                 down_grid,
                 crate::cli::Qwen4ExpertGrid::Symmetric
+                    | crate::cli::Qwen4ExpertGrid::W2
+                    | crate::cli::Qwen4ExpertGrid::W3
+                    | crate::cli::Qwen4ExpertGrid::Trellis3
                     | crate::cli::Qwen4ExpertGrid::W5
                     | crate::cli::Qwen4ExpertGrid::W6
             ) {
                 eprintln!(
-                    "error: --qwen4-expert-down-grid accepts only symmetric, w5, or w6 (got {down_grid:?})"
+                    "error: --qwen4-expert-down-grid accepts only symmetric, w2, w3, trellis3, \
+                     w5, or w6 (got {down_grid:?})"
                 );
                 std::process::exit(2);
             }
             if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric) {
                 eprintln!(
-                    "error: --qwen4-expert-down-grid packs symmetric down experts; \
+                    "error: --qwen4-expert-down-grid packs symmetric/planar/trellis down experts; \
                      --qwen4-expert-grid asymmetric contradicts it"
                 );
                 std::process::exit(2);
             }
         }
         let symmetric_experts = args.qwen4_expert_codes.is_some()
+            || args.qwen4_w3_expert_codes.is_some()
             || args.qwen4_layer_map.is_some()
             || !args.qwen4_grid_codes.is_empty()
             || args.qwen4_expert_down_grid.is_some()
@@ -1207,13 +1216,21 @@ pub(crate) fn run() {
                 args.qwen4_expert_grid,
                 Some(
                     crate::cli::Qwen4ExpertGrid::Symmetric
+                        | crate::cli::Qwen4ExpertGrid::W3
+                        | crate::cli::Qwen4ExpertGrid::Trellis3
+                        | crate::cli::Qwen4ExpertGrid::Hybrid
                         | crate::cli::Qwen4ExpertGrid::W6
                         | crate::cli::Qwen4ExpertGrid::W5
+                        | crate::cli::Qwen4ExpertGrid::W2
                         | crate::cli::Qwen4ExpertGrid::HybridW6
                 )
             );
+        let trellis3_experts =
+            args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Trellis3);
+        let w3_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W3);
         let w6_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W6);
         let w5_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W5);
+        let w2_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W2);
         let parse_layer_list = |spec: &str, flag: &str| -> std::collections::BTreeSet<usize> {
             const MAX_LAYER_INDEX: usize = 1024;
             let mut set = std::collections::BTreeSet::new();
@@ -1256,6 +1273,16 @@ pub(crate) fn run() {
             }
             set
         };
+        let hybrid_mq4_layers =
+            if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Hybrid) {
+                let spec = args.qwen4_mq4_layers.as_deref().unwrap_or_else(|| {
+                    eprintln!("error: --qwen4-expert-grid hybrid requires --qwen4-mq4-layers");
+                    std::process::exit(2);
+                });
+                Some(parse_layer_list(spec, "--qwen4-mq4-layers"))
+            } else {
+                None
+            };
         let hybrid_w6_layers =
             if args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::HybridW6) {
                 let spec = args.qwen4_w6_layers.as_deref().unwrap_or_else(|| {
@@ -1285,10 +1312,15 @@ pub(crate) fn run() {
                 Path::new(&args.output),
                 mode,
                 args.qwen4_expert_codes.as_deref(),
+                args.qwen4_w3_expert_codes.as_deref(),
+                hybrid_mq4_layers,
                 hybrid_w6_layers,
                 symmetric_experts,
+                trellis3_experts,
+                w3_experts,
                 w6_experts,
                 w5_experts,
+                w2_experts,
                 args.qwen4_expert_down_grid,
                 layer_map,
                 grid_codes,
