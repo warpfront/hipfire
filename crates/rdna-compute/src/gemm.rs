@@ -87,14 +87,17 @@ fn q8_0_gfx906_few_row_selected(
 }
 
 /// gfx906 HIPF-1678 head arm: wide-weight small-batch Q8_0 calls route to
-/// [`Gpu::gemm_q8_0_batched_wide_exact`] (weight load shared across up to 8
-/// rows) instead of the scalar [`Gpu::gemm_q8_0_batched`] fallthrough, which
-/// issues all 64 predicated batch slots per weight load at any `n`. Pure; the
-/// single place the gate is decided. Takes the capability bool, not the arch
-/// string (the direction ratchet rejects new `arch == "gfx906"` literals in
-/// src). Must sit before the HIPF-1663 few-row per-row arm when both are
-/// present: both gates accept m >= 32768, k > 1536, n = 2..8, and wide_exact
-/// wins that class at every batch.
+/// [`Gpu::gemm_q8_0_batched_wide_exact_w64r4c4`] (HIPF-1721: 64-thread
+/// blocks, eight output rows per block, four per wave64 half, host sub-batch
+/// cap 4; bitwise equal to [`Gpu::gemm_q8_0_batched_wide_exact`], the r1
+/// route, whose weight load was shared across up to 8 rows) instead of the
+/// scalar [`Gpu::gemm_q8_0_batched`] fallthrough, which issues all 64
+/// predicated batch slots per weight load at any `n`. Pure; the single place
+/// the gate is decided. Takes the capability bool, not the arch string (the
+/// direction ratchet rejects new `arch == "gfx906"` literals in src). Must
+/// sit before the HIPF-1663 few-row per-row arm when both are present: both
+/// gates accept m >= 32768, k > 1536, n = 2..8, and the head arm wins that
+/// class at every batch.
 fn q8_0_gfx906_wide_head_selected(is_gfx906: bool, n: usize, m: usize, k: usize) -> bool {
     is_gfx906 && n <= 16 && m >= 32768 && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K && k % 32 == 0
 }
@@ -27049,6 +27052,84 @@ impl Gpu {
         Ok(())
     }
 
+    /// gfx906 wave64 row-tile variant of [`Self::gemm_q8_0_batched_wide_exact`]
+    /// (HIPF-1721). Same four-way FP32 summation contract and bitwise equal
+    /// outputs, but each 64-thread block computes eight output rows (four per
+    /// wave64 half) and loads each X element once per block instead of once
+    /// per output row, so the input re-read cost of the baseline drops by the
+    /// row tile and both halves of the wave64 do work. The host sub-batches
+    /// the batch at MAX_BATCH=4 (the kernel's accumulator budget is
+    /// 4 rows x 4 accumulators x 4 slots = 64 floats per lane, 109 VGPRs
+    /// measured, no spills). At B = 5..16 that is ceil(B/4) launches, so the
+    /// weight is read more than once; the measured ratios include it.
+    /// Microbench on the MI50 at the Muse Glimmer 1.5
+    /// lm_head shape M=202048 K=6656, B=1..16, real weight bytes, bitwise
+    /// checked against `gemm_q8_0_batched_wide_exact` at every B: median per
+    /// call 1.7x-2.7x faster at every B (HIPF-1721 microbench; evidence
+    /// posted on the issue).
+    pub fn gemm_q8_0_batched_wide_exact_w64r4c4(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        debug_assert!(
+            k > 0 && k % 32 == 0,
+            "gemm_q8_0_batched_wide_exact_w64r4c4: K must be a positive multiple of 32"
+        );
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemm_q8_0_batched_wide_exact_w64r4c4",
+            kernels::GEMM_Q8_0_BATCHED_WIDE_EXACT_W64R4C4_SRC,
+            "gemm_q8_0_batched_wide_exact_w64r4c4",
+        )?;
+
+        const MAX_BATCH: usize = 4;
+        const ROWS_PER_BLOCK: usize = 8;
+        let mut off = 0;
+        while off < batch_size {
+            let take = (batch_size - off).min(MAX_BATCH);
+            let x_sub = x.sub_offset(off * k, take * k);
+            let y_sub = y.sub_offset(off * m, take * m);
+            let mut a_ptr = a_raw.buf.as_ptr();
+            let mut x_ptr = x_sub.buf.as_ptr();
+            let mut y_ptr = y_sub.buf.as_ptr();
+            let mut m_val = m as i32;
+            let mut k_val = k as i32;
+            let mut bs_val = take as i32;
+            let mut params: Vec<*mut c_void> = vec![
+                &mut a_ptr as *mut _ as *mut c_void,
+                &mut x_ptr as *mut _ as *mut c_void,
+                &mut y_ptr as *mut _ as *mut c_void,
+                &mut m_val as *mut _ as *mut c_void,
+                &mut k_val as *mut _ as *mut c_void,
+                &mut bs_val as *mut _ as *mut c_void,
+            ];
+            self.launch_maybe_blob(
+                "gemm_q8_0_batched_wide_exact_w64r4c4",
+                [m.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1],
+                [64, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(a_ptr);
+                    b.push_ptr(x_ptr);
+                    b.push_ptr(y_ptr);
+                    b.push_i32(m_val);
+                    b.push_i32(k_val);
+                    b.push_i32(bs_val);
+                    b
+                },
+            )?;
+            off += take;
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::gemm_q8_0_batched_chunked`] runs `gemm_q8_0_wmma` (or a gfx11 wmma sibling
     /// that takes the same F16 X) for an `[n, k]` activation and `m` output rows on a gfx11
     /// (RDNA3 / RDNA3.5) device. Those launchers skip their F32->F16 convert for an F16-typed X,
@@ -27151,6 +27232,7 @@ impl Gpu {
     /// or [`Self::gemv_q8_0`] for each row. On gfx906 the route precedence is:
     /// admitted eager exact verify first, then the HIPF-1678 wide-head arm
     /// (`n` <= 16, m >= 32768, K above the wide-GEMV bound ->
+    /// [`Self::gemm_q8_0_batched_wide_exact_w64r4c4`], bitwise equal to
     /// [`Self::gemm_q8_0_batched_wide_exact`]), then the HIPF-1663 few-row arm
     /// (2..=8 route rows and `n` at most 8 -> per-row singleton
     /// [`Self::gemv_q8_0_rows_exact`]); every other call runs scalar
@@ -27234,21 +27316,26 @@ impl Gpu {
         // (HIPF-1678 microbench on the MI50 at the Muse Glimmer lm_head shape
         // M=202048 K=6656: scalar 89-388 ms against wide_exact 10-116 ms at
         // n=1..16). Route the wide-weight small-batch calls to
-        // `gemm_q8_0_batched_wide_exact`, which shares each weight load across
-        // up to 8 rows and keeps the four-accumulator FP32 contract. The gate
+        // `gemm_q8_0_batched_wide_exact_w64r4c4` (HIPF-1721), the wave64
+        // row-tile twin of `gemm_q8_0_batched_wide_exact`: bitwise equal
+        // outputs, 1.7x-2.7x faster at the measured Glimmer shape M=202048
+        // K=6656, B=1..16 (HIPF-1721 microbench on the MI50); other heads of
+        // the class are unmeasured. The gate
         // names the lm_head shape class (wide M, K above the wide-GEMV domain)
         // so the HIPF-1663 few-row per-row arm keeps every other shape
         // untouched; this arm must sit before that arm when both are present.
         // The gate is shape-only, so it also fires on every other gfx906
         // Q8_0 head of this shape class (other model families, engine lane
-        // rows, strict EAGLE) — those calls change bytes too: wide_exact
-        // uses the four-chain `gemv_q8_0_wide` summation order, not the
-        // scalar order (component-level KLD on real lm_head weights
-        // <= 9e-13 nats, 0 top-1 flips on the probed rows; greedy ids
-        // equal up to 64 tokens on the tested prompts — accepted drift,
-        // HIPF-1678 maintainer decision, not a byte-equality guarantee).
+        // rows, strict EAGLE) — those calls change bytes too: the arm
+        // kernel (wide_exact, replaced by its bitwise-equal twin w64r4c4
+        // in HIPF-1721) uses the four-chain `gemv_q8_0_wide` summation
+        // order, not the scalar order (component-level KLD on real
+        // lm_head weights <= 9e-13 nats, 0 top-1 flips on the probed
+        // rows; greedy ids equal up to 64 tokens on the tested prompts
+        // — accepted drift, HIPF-1678 maintainer decision, not a
+        // byte-equality guarantee).
         if q8_0_gfx906_wide_head_selected(self.arch_caps.is_gfx906(), n, m, k) {
-            return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);
+            return self.gemm_q8_0_batched_wide_exact_w64r4c4(a_raw, x, y, m, k, n);
         }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all
         // 64 predicated batch slots per weight load at any `batch_size`, so a
@@ -55525,7 +55612,8 @@ mod tests {
             arm < fallthrough,
             "head arm must sit before the scalar fallthrough"
         );
-        assert!(method.contains("return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);"));
+        assert!(method
+            .contains("return self.gemm_q8_0_batched_wide_exact_w64r4c4(a_raw, x, y, m, k, n);"));
         // HIPF-1663 is merged into beta, so the few-row arm must be present:
         // fail loudly (not silently pass) if its call is ever renamed or
         // reformatted (HIPF-1799 N2).

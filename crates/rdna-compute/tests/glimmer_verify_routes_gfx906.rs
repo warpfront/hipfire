@@ -12,6 +12,10 @@
 //!   the exact bytes of a direct `gemm_q8_0_batched_wide_exact` call, and
 //!   those bytes differ from the old scalar `gemm_q8_0_batched` route (the
 //!   arm must actually fire; a vacuous pass is a failure).
+//!   Since HIPF-1721 the arm dispatches to
+//!   `gemm_q8_0_batched_wide_exact_w64r4c4` (wave64 row tile, bitwise equal
+//!   outputs), and the test also pins a direct w64r4c4 call against
+//!   wide_exact, at K_HEAD with a nonzero Q8_0 tail block.
 //!   Out-of-class calls keep the scalar `gemm_q8_0_batched` bytes.
 //! - MQ4: `gemm_hfq4g256_batched_lmhead` at the wide-projection class
 //!   (batch in 4..=16, m >= 6656, k >= 6656, k % 256 == 0) holds the bytes
@@ -104,7 +108,19 @@ fn check_head_class(gpu: &mut Gpu, seed: &mut u64) {
         assert_eq!(
             got, want,
             "head class n={n}: chunked call must hold the wide_exact bytes \
-             (pins the arm order against the HIPF-1663 few-row arm at n in 2..=8)"
+             (pins the arm order against the HIPF-1663 few-row arm at n in 2..=8; \
+             since HIPF-1721 the arm dispatches to the w64r4c4 row-tile twin, so \
+             this also pins that twin's bytes against wide_exact at K_HEAD with \
+             a nonzero tail)"
+        );
+        // Direct call of the HIPF-1721 row-tile launcher: same bytes.
+        let y_w64 = gpu.zeros(&[n * M_HEAD], DType::F32).expect("alloc y w64");
+        gpu.gemm_q8_0_batched_wide_exact_w64r4c4(&w, &x, &y_w64, M_HEAD, K_HEAD, n)
+            .expect("w64r4c4 call");
+        assert_eq!(
+            bits(gpu, &y_w64),
+            want,
+            "head class n={n}: direct w64r4c4 call must hold the wide_exact bytes"
         );
         // The arm must actually fire: the wide_exact bytes differ from the
         // old scalar route on this input (HIPF-1726 probe: 82-89 % of words
@@ -134,6 +150,45 @@ fn check_head_class(gpu: &mut Gpu, seed: &mut u64) {
         bits(gpu, &y_ref),
         "head class n=17: above n <= 16 must keep the scalar batched bytes"
     );
+    // Partial row tile with quad-group tail 3 (HIPF-1721 review S1, comment
+    // corrected per the HIPF-1834 review): M = M_HEAD + 5 = 32773 leaves five
+    // rows in the last 8-row tile (32768..32772). Half 0 computes four rows
+    // (32768..32771), half 1 computes one row (32772); rows >= M are
+    // skipped. K = 83 * 32 gives blocks_per_row = 83, so tail = 83 & 3 = 3
+    // and the tail loop runs t = 0, 1, 2 (three leftover Q8_0 blocks;
+    // t == 3 never runs because t < tail). The gate admits both shapes
+    // (m >= 32768, k % 32 == 0), and K_HEAD above only exercises tail 1
+    // with M % 8 == 0.
+    let m_partial = M_HEAD + 5;
+    let k_tail3 = 2656usize; // 83 * 32, quad-group tail 3
+    let w_partial = make_q8_0_weight(gpu, m_partial, k_tail3, seed);
+    for n in [1usize, 4, 9] {
+        let x = make_x(gpu, n, k_tail3, seed);
+        let y = gpu.zeros(&[n * m_partial], DType::F32).expect("alloc y");
+        gpu.gemm_q8_0_batched_f32_chunked(&w_partial, &x, &y, m_partial, k_tail3, n)
+            .expect("chunked call");
+        let got = bits(gpu, &y);
+        let y_ref = gpu
+            .zeros(&[n * m_partial], DType::F32)
+            .expect("alloc y ref");
+        gpu.gemm_q8_0_batched_wide_exact(&w_partial, &x, &y_ref, m_partial, k_tail3, n)
+            .expect("wide_exact call");
+        let want = bits(gpu, &y_ref);
+        assert_eq!(
+            got, want,
+            "partial tile n={n}: M % 8 = 5 with quad tail 3 must hold the wide_exact bytes"
+        );
+        let y_w64 = gpu
+            .zeros(&[n * m_partial], DType::F32)
+            .expect("alloc y w64");
+        gpu.gemm_q8_0_batched_wide_exact_w64r4c4(&w_partial, &x, &y_w64, m_partial, k_tail3, n)
+            .expect("w64r4c4 call");
+        assert_eq!(
+            bits(gpu, &y_w64),
+            want,
+            "partial tile n={n}: direct w64r4c4 call must hold the wide_exact bytes"
+        );
+    }
 }
 
 fn check_head_out_of_class(gpu: &mut Gpu, seed: &mut u64) {

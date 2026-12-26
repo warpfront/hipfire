@@ -8194,6 +8194,13 @@ pub const QWEN4_GEMV_Q8_0_WIDE_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_q8_0_wide.hip");
 pub const GEMM_Q8_0_BATCHED_WIDE_EXACT_SRC: &str =
     include_str!("../../../kernels/src/gemm_q8_0_batched_wide_exact.hip");
+/// gfx906 wave64 row-tile twin of [`GEMM_Q8_0_BATCHED_WIDE_EXACT_SRC`]
+/// (HIPF-1721, module `gemm_q8_0_batched_wide_exact_w64r4c4`): eight output
+/// rows per 64-thread block, four per wave64 half, each X element loaded
+/// once per block and reused across the half's four rows. Bitwise equal
+/// outputs (same per-row accumulation order and 32-lane reduction tree).
+pub const GEMM_Q8_0_BATCHED_WIDE_EXACT_W64R4C4_SRC: &str =
+    include_str!("../../../kernels/src/gemm_q8_0_batched_wide_exact_w64.hip");
 
 pub const GEMV_Q8_0_SRC: &str = include_str!("../../../kernels/src/gemv_q8_0.hip");
 /// Row-exact multi-row twins of the rows == 1 decode Q8_0 GEMV singletons
