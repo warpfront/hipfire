@@ -357,7 +357,8 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
     let (Some(state), Some(_)) = (m.state.as_deref_mut(), m.tokenizer.as_ref()) else {
         return Err("the model has no state or tokenizer".into());
     };
-    if spec && state.spec_target().is_none() {
+    // A probe: `f` does nothing (a lent verifier is built and resolved idle).
+    if spec && !state.with_spec_target(&mut |_| {}) {
         return Err("the model is no speculative target".into());
     }
     let family = state
@@ -738,8 +739,11 @@ impl Job<'_> {
                         | GenerationRoute::Qwen2Spec
                         | GenerationRoute::MiniMaxSpec
                         | GenerationRoute::LfmSpec
+                        // `generate_inkling` fitted the budget and declines a
+                        // request without room for the trailer row.
+                        | GenerationRoute::InklingAr
                 ) {
-                    // The DFlash handler already fitted the final prompt.
+                    // The handler already fitted the final prompt.
                     n
                 } else {
                     crate::common::fit_max_tokens(n, used, cap)
@@ -872,23 +876,26 @@ impl Job<'_> {
             Ok(Some(early_exit)) => early_exit,
             Err(err) => Exit::Failed(err),
             Ok(None) => {
-                let target = model.spec_target().expect("admitted above");
-                drive(
-                    &mut run,
-                    &mut DraftForwards {
-                        gpu: &mut gpus.devices[0],
-                        target,
-                        id,
-                        prompt,
-                        route: plan.route,
-                        resume_from: plan.resume_from,
-                        budget,
-                        temperature,
-                        prompt_done: &mut prompt_done,
-                        batch_admission: None,
-                    },
-                    &mut *emitter,
-                )
+                let mut exit = None;
+                model.with_spec_target(&mut |target| {
+                    exit = Some(drive(
+                        &mut run,
+                        &mut DraftForwards {
+                            gpu: &mut gpus.devices[0],
+                            target,
+                            id,
+                            prompt,
+                            route: plan.route,
+                            resume_from: plan.resume_from,
+                            budget,
+                            temperature,
+                            prompt_done: &mut prompt_done,
+                            batch_admission: None,
+                        },
+                        &mut *emitter,
+                    ));
+                });
+                exit.expect("admitted above")
             }
         };
         let outcome = SpecEnd {
