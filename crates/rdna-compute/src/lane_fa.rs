@@ -233,6 +233,11 @@ impl Gpu {
     /// Native fp8-E4M3 KV write of `lanes.len()` (1..=16) lanes in ONE launch:
     /// byte-identical to one `kv_cache_write_fp8_e4m3_batched` per lane (see
     /// the kernel header). Exact gfx1201 only (the kernel is).
+    ///
+    /// head_dim 256 only (HIPF-1613 S1): the kernel pins the same fixed
+    /// 32 lanes x 8 dims per head as `kv_cache_write_fp8_e4m3`, so any other
+    /// head_dim overruns the head and the scales (hd128) or writes half the
+    /// codes (hd512). Refused below before `bind_thread`/any launch.
     pub fn kv_cache_write_fp8_e4m3_lanes(
         &mut self,
         lanes: &[LaneFaWrite<'_>],
@@ -244,6 +249,7 @@ impl Gpu {
             "kv_cache_write_fp8_e4m3_lanes: {} lanes outside 1..={LANE_FA_MAX}",
             lanes.len()
         );
+        crate::attention::check_fp8_pinned_head_dim("kv_cache_write_fp8_e4m3_lanes", head_dim)?;
         self.bind_thread()?;
         let row = crate::attention::fp8_e4m3_row_bytes(n_kv_heads, head_dim);
         for l in lanes {
