@@ -6,13 +6,12 @@
 //! EOS stop, message-frame router and tool-call terminal
 //! (`generate_inkling`) unchanged.
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Verdict};
 use crate::dense::{inkling_terminal, inkling_tool_names};
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::AsstTurnCache;
 use hipfire_runtime::emit_text::{MessageFrameMarkers, MessageFrameRouter, ThinkRouteEvent};
-use hipfire_runtime::prompt_frame::ToolCall;
 use std::io::Stdout;
 
 /// Inkling-2-Mini as `generate_inkling` speaks it, for one request.
@@ -93,16 +92,15 @@ impl InklingStream {
 
     /// Flush the router; a tool-protocol violation fails the turn, a length
     /// cut releases no call.
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         self.frames.finish_into(&mut self.events);
         hipfire_engine::emit::emit_channel_events(out, id, &mut self.events);
-        let (reason, calls) = inkling_terminal(!length, &self.frames)
-            .map_err(|reason| format!("malformed Inkling-2-Mini tool call: {reason}"))?;
+        let (reason, calls) = inkling_terminal(!length, &self.frames).map_err(|reason| {
+            (
+                format!("malformed Inkling-2-Mini tool call: {reason}"),
+                "validation",
+            )
+        })?;
         hipfire_engine::emit::emit_tool_calls_event(out, id, &calls);
         Ok((reason, calls))
     }
@@ -134,7 +132,7 @@ impl Emit for InklingEmit<'_> {
 }
 
 impl ProtocolEmit for InklingEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, self.host.id, length)
     }
 

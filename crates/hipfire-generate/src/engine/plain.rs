@@ -6,15 +6,13 @@
 //! Qwen2 (`arch_id = 7`) and dots-ocr (`arch_id = 8`), and LLaMA's ChatML
 //! relative-position wire adapter (`LlamaWire`).
 
-use super::chatml::{ChatMl, ChatMlStream, Host, ProtocolEmit, WireProtocol};
+use super::chatml::{ChatMl, ChatMlStream, Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Fallback, Verdict};
 use crate::ar::GenerationRoute;
 use crate::dense::{emit_active_attempt_error, emit_dense_token_text};
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
-use hipfire_runtime::prompt_frame::{
-    AssistantPrefix, ChatFrame, JinjaChatFrame, Message, Role, ToolCall,
-};
+use hipfire_runtime::prompt_frame::{AssistantPrefix, ChatFrame, JinjaChatFrame, Message, Role};
 use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::tokenizer::{TokenTextStream, Tokenizer};
 use std::io::{Stdout, Write};
@@ -433,12 +431,7 @@ impl PlainStream {
         Ok((Verdict::Continue, Vec::new()))
     }
 
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         let tail = self.text.flush();
         if !tail.is_empty() {
             if self.cache_turn {
@@ -506,7 +499,7 @@ impl Emit for PlainEmit<'_> {
 }
 
 impl ProtocolEmit for PlainEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, self.host.id, length)
     }
 
@@ -581,7 +574,7 @@ impl Emit for LlamaEmit<'_> {
 }
 
 impl ProtocolEmit for LlamaEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, length)
     }
 
