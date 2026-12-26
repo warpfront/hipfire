@@ -1238,8 +1238,9 @@ pub(super) mod tests {
         assert_eq!(m.trims[0].2, None, "an abort trims without a replay");
     }
 
-    /// An abort that lands while a window runs emits none of it and keeps
-    /// no prefix: the request rolls back.
+    /// An abort that lands while a window runs emits none of it; the window
+    /// trims to its seed's row, so the target holds the committed history,
+    /// which `keep_fed` keeps (as when the abort lands between windows).
     #[test]
     fn an_abort_during_a_window_emits_none_of_it() {
         let mut m = model(4, true);
@@ -1251,8 +1252,16 @@ pub(super) mod tests {
         let (exit, run) = run(&mut m, &mut wire, 12);
         assert_eq!(exit, Exit::Aborted);
         assert_eq!(wire.emitted.len(), 1, "only the prompt's pick");
-        assert!(m.trims.is_empty());
-        assert_eq!(run.position, 0);
+        assert_eq!(m.trims.len(), 1);
+        assert_eq!(m.trims[0].1.len(), 1, "the seed's row only");
+        assert_eq!(m.trims[0].2, None, "an abort trims without a replay");
+        assert_eq!(m.ran, [&m.prompt[..], &wire.history[..]].concat());
+        assert_eq!(run.position, m.prompt.len() + wire.history.len());
+        assert!(fed_keepable(
+            m.prompt.len() + wire.history.len(),
+            run.position,
+            m.prompt.len()
+        ));
     }
 
     #[test]
