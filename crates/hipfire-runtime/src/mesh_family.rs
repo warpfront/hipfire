@@ -459,6 +459,15 @@ pub trait MeshLanes {
     }
     /// Free `tag`'s lane (host only; the next park reuses its state).
     fn free_lane(&mut self, tag: u64);
+    /// Direct lanes own the prompt from the first row. No resident state can migrate.
+    fn direct_lanes(&self) -> bool {
+        false
+    }
+    /// Release all rank-local state before the scheduler reuses the slot.
+    fn release_direct(&mut self, _gpus: &mut Gpus, tag: u64) -> Result<()> {
+        self.free_lane(tag);
+        Ok(())
+    }
     /// The position a cancelled request's lane rewinds to (its turn-start
     /// snapshot): kept as the record of that prefix, [`Self::unpark`] restores
     /// it. `None`: the lane cannot rewind and is freed.
@@ -488,6 +497,10 @@ pub trait MeshLanes {
     /// ([`Self::step_windows`]).
     fn windows(&self) -> bool {
         false
+    }
+    /// Drafter and block size when the mesh owns the window rather than a resident speculator.
+    fn native_window(&self) -> Option<(&'static str, usize)> {
+        None
     }
     /// Whether an AR request parks into these lanes ([`Self::park`]); by
     /// default only lanes that run no windows take one.

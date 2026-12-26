@@ -3842,6 +3842,12 @@ fn resolve_device_ids(n_devices: usize) -> HipResult<Vec<i32>> {
             .map(|p| p.parse::<i32>())
             .collect::<Result<_, _>>()
             .map_err(|e| HipError::new(0, &format!("hardware.devices parse: {e}")))?;
+        if !ids.is_empty()
+            && ids.len() < n_devices
+            && crate::config::get().emulate_gpus == Some(n_devices)
+        {
+            return Ok(ids.into_iter().cycle().take(n_devices).collect());
+        }
         if ids.len() < n_devices {
             return Err(HipError::new(
                 0,

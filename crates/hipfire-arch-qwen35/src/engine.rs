@@ -298,6 +298,7 @@ pub struct Qwen35EngineState {
     pub(crate) mtp_window_scratch: Option<MtpCbScratch>,
     lanes: Option<Qwen35EngineLanes>,
     lane_store: Option<LaneStore>,
+    pp_lanes: Option<crate::pp_lanes::Qwen35PpLanes>,
 }
 
 impl Qwen35EngineState {
@@ -320,6 +321,7 @@ impl Qwen35EngineState {
             mtp_window_scratch: None,
             lanes: None,
             lane_store: None,
+            pp_lanes: None,
         }
     }
 
@@ -400,6 +402,10 @@ impl Qwen35EngineState {
     /// Free every device owner held by the engine state (lanes, store,
     /// checkpoints and window scratch). Must run before resident KV/weights are freed.
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
+        debug_assert!(
+            self.pp_lanes.is_none(),
+            "Qwen35 PP lanes must be freed with Gpus before engine state"
+        );
         self.clear_checkpoints(gpu);
         if let Some(lanes) = self.lanes.take() {
             lanes.free_gpu(gpu);
@@ -549,15 +555,60 @@ impl Qwen35Bundle {
         Ok(())
     }
 
+    pub fn stage_pp_lanes(
+        &mut self,
+        gpus: &mut Gpus,
+        requested: usize,
+        max_seq: usize,
+    ) -> std::result::Result<(), String> {
+        if self.engine.pp_lanes.is_some()
+            || self.engine.lane_store.is_some()
+            || self.engine.lanes.is_some()
+        {
+            return Err("qwen35 engine lanes are already staged".into());
+        }
+        let pp_scratch = self
+            .pp_scratch_set
+            .as_ref()
+            .ok_or_else(|| "qwen35 PP direct lanes require a pipeline-parallel load".to_string())?;
+        let lanes = crate::pp_lanes::Qwen35PpLanes::new(
+            gpus,
+            &self.config,
+            &self.weights,
+            pp_scratch,
+            &self.kv_cache,
+            &self.dn_state,
+            requested,
+            max_seq,
+        )?;
+        self.engine.pp_lanes = Some(lanes);
+        Ok(())
+    }
+
+    pub fn free_pp_lanes(&mut self, gpus: &mut Gpus) -> std::result::Result<(), String> {
+        match self.engine.pp_lanes.take() {
+            Some(lanes) => lanes.free_gpu_multi(gpus),
+            None => Ok(()),
+        }
+    }
+
     pub fn engine_lanes_sampled(&self) -> Option<bool> {
-        self.engine.lane_store.as_ref().map(LaneStore::sampled)
+        if self.engine.pp_lanes.is_some() {
+            Some(false)
+        } else {
+            self.engine.lane_store.as_ref().map(LaneStore::sampled)
+        }
     }
 
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        self.engine
-            .lane_store
-            .as_ref()
-            .map(|store| store.rows_exact(row_budget))
+        if self.engine.pp_lanes.is_some() {
+            Some(ExactAck::of(false, row_budget, |_, _, _| false))
+        } else {
+            self.engine
+                .lane_store
+                .as_ref()
+                .map(|store| store.rows_exact(row_budget))
+        }
     }
 
     /// Set the one-shot user-turn checkpoint boundary for the next engine AR
@@ -1224,6 +1275,49 @@ impl MeshStepBindings for Qwen35EngineBindings<'_> {
 }
 
 impl LaneStateFamily for Qwen35Bundle {
+    fn direct_slots(&self) -> Option<&hipfire_runtime::lane_store::DirectSlots> {
+        self.engine.pp_lanes.as_ref().map(|lanes| &lanes.slots)
+    }
+
+    fn direct_prefill(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, LaneTransferError> {
+        let scratch = self
+            .pp_scratch_set
+            .as_ref()
+            .ok_or_else(|| LaneTransferError::Refused("qwen35 PP scratch is unavailable".into()))?;
+        let lanes = self.engine.pp_lanes.as_mut().ok_or_else(|| {
+            LaneTransferError::Refused("qwen35 PP direct lanes are not staged".into())
+        })?;
+        lanes.prefill_joint(gpus, &self.config, &self.weights, scratch, prompts)
+    }
+
+    fn direct_step(
+        &mut self,
+        gpus: &mut Gpus,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>> {
+        let scratch = self
+            .pp_scratch_set
+            .as_ref()
+            .ok_or("qwen35 PP scratch is unavailable")?;
+        self.engine
+            .pp_lanes
+            .as_mut()
+            .ok_or("qwen35 PP direct lanes are not staged")?
+            .step(gpus, &self.config, &self.weights, scratch, rows)
+    }
+
+    fn direct_reset(&mut self, gpus: &mut Gpus, tag: u64) -> Result<()> {
+        self.engine
+            .pp_lanes
+            .as_mut()
+            .ok_or("qwen35 PP direct lanes are not staged")?
+            .release(gpus, &self.config, tag)
+    }
+
     fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
         // DescriptorSwap: each lane allocates its own VMM KvCache and DeltaNetState.
         Ok(LaneSlots {
@@ -2011,7 +2105,10 @@ impl MeshFamily for Qwen35Bundle {
     }
 
     fn admit(&self, gpus: &Gpus) -> Result<()> {
-        if self.pp_scratch_set.is_some() {
+        if let Some(pp_scratch) = self.pp_scratch_set.as_ref() {
+            if self.engine.pp_lanes.is_some() && gpus.devices.len() == pp_scratch.per_device.len() {
+                return Ok(());
+            }
             return Err("Qwen3.5 pipeline parallel keeps the legacy loop".into());
         }
         match gpus.devices.len() {
@@ -2269,9 +2366,7 @@ impl MeshFamily for Qwen35Bundle {
     }
 
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.engine
-            .lane_store
-            .is_some()
+        (self.engine.lane_store.is_some() || self.engine.pp_lanes.is_some())
             .then_some(self as &mut dyn MeshLanes)
     }
 }

@@ -14,11 +14,12 @@
 //!   that is alone also decodes there exactly as the batch of one does
 //!   (device-token greedy decode, nothing drained between tokens). Requests
 //!   wait for it in arrival order.
-//! - **Joint prompts.** Two or more queued cold prompts that the lanes take
-//!   ([`Batch::joins`]) skip that wait: they prefill together in lanes of
-//!   their own, in joint forwards byte-equal to the singleton's prefill
-//!   ([`Batch::prefill_joint`]), within the free lanes and the tick's row
-//!   budget, and their first tokens stream with the tick's burst.
+//! - **Joint prompts.** Ordinary backends prefill two or more queued cold
+//!   prompts the lanes take ([`Batch::joins`]) together in lanes of their own,
+//!   in joint forwards byte-equal to singleton prefill
+//!   ([`Batch::prefill_joint`]), within free lanes and the tick's row budget.
+//!   Direct-only backends use this path even for one long prompt and never fall
+//!   back to resident prefill; their first tokens stream with the burst.
 //! - **Lanes.** A greedy request that decodes while others are live moves into
 //!   a lane of its own ([`Batch::park`]); every tick runs one decode epoch
 //!   over the decoding lanes, at most `lane_rows` of them, round-robin. A lane
@@ -96,6 +97,14 @@ pub trait Batch {
     /// Minimum prompt-row grid step for adaptive leftovers after earlier rows ran.
     fn prompt_grid_step(&mut self) -> usize {
         1
+    }
+    /// Whether cold requests must enter lanes directly instead of the resident state.
+    fn direct_lanes(&mut self) -> bool {
+        false
+    }
+    /// Whether direct lane prefills create speculative window lanes.
+    fn direct_windows(&mut self) -> bool {
+        false
     }
     /// Whether [`Self::prefill_with_lanes`] may run on this backend.
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
@@ -382,42 +391,57 @@ impl Scheduler {
     }
 
     /// One joint prompt epoch: the queued prompts [`Batch::joins`] takes, in
-    /// arrival order while they fit the free lanes and the tick's row
-    /// budget, prefill together, each into a lane of its own, when there are
-    /// two or more (one alone takes the resident state). Each one's first
-    /// token streams with the tick's burst.
+    /// arrival order while they fit the free lanes and the tick's row budget,
+    /// prefill together. Direct-only backends use every free lane regardless
+    /// of prompt size and send even one cold prompt here.
     fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
+        let direct = b.direct_lanes();
         let lane_count = self.lanes().count();
         let held = lane_count + usize::from(self.resident.is_some());
-        let free = b.lane_capacity().saturating_sub(held);
+        let capacity = b.lane_capacity();
+        let free = capacity.saturating_sub(held);
+        if direct && capacity == 0 {
+            while let Some(idx) = self.queue.front().copied() {
+                ended.push(self.end(
+                    idx,
+                    Exit::Failed("direct lane prefill is unavailable".into()),
+                ));
+            }
+            return;
+        }
         // A lone queued prompt joins only when peer lanes are already decoding
         // and the family prefers batched lane prefill over serial resident
         // prefill plus park copy.
-        let allow_lone_peer = lane_count > 0
+        let allow_lone_peer = !direct
+            && lane_count > 0
             && self.resident.is_none()
             && self
                 .queue
                 .front()
                 .is_some_and(|&idx| b.joins_with_peers(idx));
-        let min_pick = if allow_lone_peer { 1 } else { 2 };
+        let min_pick = if direct || allow_lone_peer { 1 } else { 2 };
         if self.queue.len() < min_pick || free < min_pick {
             return;
         }
-        let has_window_lanes = self
-            .lanes()
-            .any(|l| self.reqs[l].as_ref().is_some_and(|r| r.window));
-        let resident_spec = self
-            .resident
-            .is_some_and(|idx| self.run_mut(idx).drafting().is_some());
-        let row_budget = b.row_budget();
-        let dynamic_budget = if lane_count > 0 && !has_window_lanes && !resident_spec {
-            b.prompt_row_budget(lane_count, self.queue.len())
+        let budget = if direct {
+            usize::MAX
         } else {
+            let has_window_lanes = self
+                .lanes()
+                .any(|l| self.reqs[l].as_ref().is_some_and(|r| r.window));
+            let resident_spec = self
+                .resident
+                .is_some_and(|idx| self.run_mut(idx).drafting().is_some());
+            let row_budget = b.row_budget();
+            let dynamic_budget = if lane_count > 0 && !has_window_lanes && !resident_spec {
+                b.prompt_row_budget(lane_count, self.queue.len())
+            } else {
+                row_budget
+            };
             row_budget
+                .min(dynamic_budget)
+                .saturating_sub(self.prompt_rows)
         };
-        let budget = row_budget
-            .min(dynamic_budget)
-            .saturating_sub(self.prompt_rows);
         let (mut picked, mut rows) = (Vec::new(), 0);
         let queue: Vec<usize> = self.queue.iter().copied().collect();
         for idx in queue {
@@ -425,12 +449,20 @@ impl Scheduler {
                 break;
             }
             let Some(n) = b.joins(idx) else {
+                if direct {
+                    ended.push(self.end(
+                        idx,
+                        Exit::Failed("request cannot prefill directly into lanes".into()),
+                    ));
+                }
                 continue;
             };
-            if n > budget - rows {
-                break;
+            if !direct {
+                if n > budget - rows {
+                    break;
+                }
+                rows += n;
             }
-            rows += n;
             picked.push(idx);
         }
         if picked.len() < min_pick {
@@ -438,6 +470,14 @@ impl Scheduler {
         }
         let runs = match b.prefill_joint(&picked) {
             Ok(Some(runs)) if runs.len() == picked.len() => runs,
+            Ok(None) if direct => {
+                for idx in picked {
+                    ended.push(
+                        self.end(idx, Exit::Failed("direct lane prefill was refused".into())),
+                    );
+                }
+                return;
+            }
             Ok(None) => return,
             failed => {
                 let error = failed.err().unwrap_or_else(|| {
@@ -454,11 +494,12 @@ impl Scheduler {
         };
         self.prompt_rows = self.prompt_rows.saturating_add(rows);
         self.queue.retain(|idx| !picked.contains(idx));
+        let direct_windows = direct && b.direct_windows();
         for (idx, (run, first)) in picked.into_iter().zip(runs) {
             let req = self.reqs[idx].as_mut().expect("a queued request is live");
             req.place = Place::Lane;
             req.fresh = true;
-            req.window = matches!(first, Next::Top1(_));
+            req.window = matches!(first, Next::Top1(_)) && (!direct || direct_windows);
             req.run = Some(run);
             b.commit_prompt(idx);
             let run = self.run_mut(idx);
@@ -520,6 +561,9 @@ impl Scheduler {
         let lanes = self.lanes().count();
         let capacity = b.lane_capacity();
         if lanes > 0 && lanes >= capacity {
+            return false;
+        }
+        if b.direct_lanes() {
             return false;
         }
         self.queue.pop_front();
@@ -1232,6 +1276,10 @@ mod tests {
         /// Requests the lanes never take cold.
         no_join: Vec<usize>,
         joint_refused: bool,
+        /// Direct-only topology: cold requests cannot use the resident state.
+        direct: bool,
+        /// Direct lanes that run speculative windows.
+        direct_windows: bool,
         /// The client aborts this request while the joint prefill runs.
         abort_during_joint: Option<usize>,
         /// Each resident prompt epoch's `(idx, rows asked)`.
@@ -1368,6 +1416,13 @@ mod tests {
 
         fn lane_rows(&mut self) -> usize {
             self.rows
+        }
+        fn direct_lanes(&mut self) -> bool {
+            self.direct
+        }
+
+        fn direct_windows(&mut self) -> bool {
+            self.direct_windows
         }
 
         fn note_active_lanes(&mut self, idx: usize, active: usize) {
@@ -1570,6 +1625,8 @@ mod tests {
                         let seed = pick(state);
                         self.seeds.insert(idx, seed);
                         Next::Top1(seed)
+                    } else if self.direct {
+                        Next::Top1(pick(state))
                     } else if self.sampled.contains(&idx) {
                         Next::Logits(row_of(state))
                     } else {
@@ -1919,6 +1976,138 @@ mod tests {
         assert_eq!(b.joins_asked, 0, "a lone prompt is never asked to join");
         assert!(b.calls.contains(&Call::Prefill(2)));
         assert_eq!(b.emitted[&2], alone()[2]);
+    }
+
+    #[test]
+    fn direct_ar_prefills_single_and_long_prompts_in_lanes() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 3, 3);
+        b.joint = true;
+        b.direct = true;
+        b.row_budget = 1;
+        let mut s = Scheduler::default();
+        for idx in [0, 2, 3] {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        assert!(ended
+            .iter()
+            .all(|e| { e.place == Place::Lane && matches!(e.exit, Exit::Finished(_)) }));
+        let reference = alone();
+        for idx in [0, 2, 3] {
+            assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
+        }
+        assert_eq!(joints(&b), [vec![0, 2, 3]]);
+        assert!(b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Lanes(rows) if rows.len() > 1)));
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Prefill(_) | Call::Park(_))));
+
+        let mut b = fake(&prompts, 4, 4);
+        b.joint = true;
+        b.direct = true;
+        b.row_budget = 1;
+        let mut s = Scheduler::default();
+        s.admit(2);
+        let ended = run_all(&mut s, &mut b);
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0].exit, Exit::Finished(_)));
+        assert_eq!(ended[0].place, Place::Lane);
+        assert_eq!(b.emitted[&2], reference[2]);
+        assert_eq!(
+            joints(&b),
+            [vec![2]],
+            "a lone long prompt still goes direct"
+        );
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Prefill(_) | Call::Park(_))));
+    }
+
+    #[test]
+    fn direct_window_prefill_enters_window_steps() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 3, 3);
+        b.joint = true;
+        b.direct = true;
+        b.direct_windows = true;
+        b.windows = true;
+        b.spec = vec![0, 2, 3];
+        let mut s = Scheduler::default();
+        for idx in [0, 2, 3] {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        assert!(ended
+            .iter()
+            .all(|e| { e.place == Place::Lane && matches!(e.exit, Exit::Finished(_)) }));
+        let reference = alone();
+        for idx in [0, 2, 3] {
+            assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
+        }
+        assert_eq!(joints(&b), [vec![0, 2, 3]]);
+        assert!(b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Windows(rows) if rows.len() > 1)));
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Prefill(_) | Call::Park(_))));
+    }
+
+    #[test]
+    fn a_direct_joint_abort_does_not_stream_or_fall_back_to_resident() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 2, 2);
+        b.joint = true;
+        b.direct = true;
+        b.abort_during_joint = Some(2);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(2);
+        let ended = run_all(&mut s, &mut b);
+        let aborted = ended.iter().find(|e| e.idx == 2).unwrap();
+        assert_eq!(aborted.exit, Exit::Aborted);
+        assert_eq!(aborted.place, Place::Lane);
+        assert!(!b.emitted.contains_key(&2));
+        assert_eq!(b.emitted[&0], alone()[0]);
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Prefill(_) | Call::Park(_))));
+        assert!(matches!(
+            ended.iter().find(|e| e.idx == 0).unwrap().exit,
+            Exit::Finished(_)
+        ));
+    }
+
+    #[test]
+    fn a_refused_direct_prefill_fails_without_resident_fallback() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.joint = true;
+        b.direct = true;
+        b.joint_refused = true;
+        let mut s = Scheduler::default();
+        s.admit(2);
+        let ended = run_all(&mut s, &mut b);
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0].exit, Exit::Failed(_)));
+        assert_eq!(ended[0].place, Place::Queued);
+        assert!(
+            !s.busy(),
+            "a refusal must not leave the direct request queued"
+        );
+        assert!(
+            b.calls.is_empty(),
+            "refusal did not start or prefill the resident"
+        );
     }
 
     #[test]

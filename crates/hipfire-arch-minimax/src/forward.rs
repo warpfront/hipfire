@@ -710,6 +710,161 @@ pub fn lane_rows_exact_supported(
                 )
         })
 }
+pub(crate) fn q8_batched_f32(
+    gpu: &mut Gpu,
+    weight: &GpuTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    m: usize,
+    k: usize,
+    rows: usize,
+) -> hip_bridge::HipResult<()> {
+    gpu.gemm_q8_0_batched_f32_chunked(weight, x, y, m, k, rows)
+}
+
+pub(crate) fn moe_gate_up_batched(
+    gpu: &mut Gpu,
+    layer: &MiniMaxLayerWeights,
+    topk_idx: &GpuTensor,
+    x_rot: &GpuTensor,
+    gate: &GpuTensor,
+    up: &GpuTensor,
+    hidden: usize,
+    inter: usize,
+    top_k: usize,
+    rows: usize,
+) -> Result<(), String> {
+    match layer.experts[0].gate_up.gpu_dtype {
+        DType::MQ4G256 | DType::HFQ4G256 => gpu
+            .gemv_hfq4g256_moe_gate_up_k8_indexed_batched(
+                &layer.expert_gate_up_ptrs,
+                topk_idx,
+                x_rot,
+                gate,
+                up,
+                2 * inter,
+                hidden,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        DType::MQ2G256Lloyd => gpu
+            .deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed_batched_k4(
+                &layer.expert_gate_up_ptrs,
+                topk_idx,
+                x_rot,
+                gate,
+                up,
+                2 * inter,
+                hidden,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        other => Err(format!("gate/up dtype {other:?} has no batched kernel")),
+    }
+}
+
+pub(crate) fn moe_down_batched(
+    gpu: &mut Gpu,
+    layer: &MiniMaxLayerWeights,
+    topk_idx: &GpuTensor,
+    topk_w: &GpuTensor,
+    x_rot: &GpuTensor,
+    down_exp: &GpuTensor,
+    out: &GpuTensor,
+    hidden: usize,
+    inter: usize,
+    top_k: usize,
+    rows: usize,
+    exact: bool,
+) -> Result<(), String> {
+    match layer.experts[0].down.gpu_dtype {
+        DType::MQ4G256 | DType::HFQ4G256 => {
+            gpu.gemv_hfq4g256_moe_down_k8_indexed_batched_expanded(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                x_rot,
+                down_exp,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            gpu.moe_down_combine_k8_batched(down_exp, topk_w, out, hidden, top_k, rows)
+                .map_err(|e| format!("{e:?}"))
+        }
+        DType::MQ6G256 | DType::HFQ6G256 => {
+            gpu.gemv_hfq6g256_moe_down_k8_indexed_batched_expanded(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                x_rot,
+                down_exp,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            gpu.moe_down_combine_k8_batched(down_exp, topk_w, out, hidden, top_k, rows)
+                .map_err(|e| format!("{e:?}"))
+        }
+        DType::MQ2G256Lloyd if exact => gpu
+            .gemv_mq2g256_lloyd_down_rows_exact(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                topk_w,
+                x_rot,
+                out,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        DType::MQ3G256Lloyd if exact => gpu
+            .gemv_mq3g256_lloyd_down_rows_exact(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                topk_w,
+                x_rot,
+                out,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        DType::MQ2G256Lloyd => gpu
+            .deepseek4_gemv_mq2g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                topk_w,
+                x_rot,
+                out,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        DType::MQ3G256Lloyd => gpu
+            .deepseek4_gemv_mq3g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
+                &layer.expert_down_ptrs,
+                topk_idx,
+                topk_w,
+                x_rot,
+                out,
+                hidden,
+                inter,
+                top_k,
+                rows,
+            )
+            .map_err(|e| format!("{e:?}")),
+        other => Err(format!("down dtype {other:?} has no batched kernel")),
+    }
+}
 
 /// Batched forward over `B` tokens in ONE pass — the spec-decode VERIFY forward
 /// and fast-prefill keystone. Fills the KV cache for all B positions and returns
@@ -883,7 +1038,7 @@ pub(crate) fn forward_rows(
         if exact {
             g.gemv_q8_0_rows_exact(a, x, y, m, k, rows)
         } else if lanes.is_some() {
-            g.gemm_q8_0_batched_f32_chunked(a, x, y, m, k, rows)
+            q8_batched_f32(g, a, x, y, m, k, rows)
         } else {
             g.gemm_q8_0_batched_chunked(a, x, y, m, k, rows)
         }
@@ -1270,40 +1425,10 @@ pub(crate) fn forward_rows(
             continue;
         }
 
-        let edt = layer.experts[0].gate_up.gpu_dtype;
-        match edt {
-            DType::MQ4G256 | DType::HFQ4G256 => gpu
-                .gemv_hfq4g256_moe_gate_up_k8_indexed_batched(
-                    &layer.expert_gate_up_ptrs,
-                    &topk_idx,
-                    &ffn_x_rot,
-                    &gate,
-                    &up,
-                    2 * inter,
-                    hidden,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch gate_up hfq4: {e:?}"))?,
-            DType::MQ2G256Lloyd => gpu
-                .deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed_batched_k4(
-                    &layer.expert_gate_up_ptrs,
-                    &topk_idx,
-                    &ffn_x_rot,
-                    &gate,
-                    &up,
-                    2 * inter,
-                    hidden,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch gate_up mq2l: {e:?}"))?,
-            other => {
-                return Err(format!(
-                    "minimax L{l} forward_batch: gate_up dtype {other:?} has no batched kernel yet"
-                ));
-            }
-        }
+        moe_gate_up_batched(
+            gpu, layer, &topk_idx, &ffn_x_rot, &gate, &up, hidden, inter, k_top, b,
+        )
+        .map_err(|e| format!("minimax L{l} batch gate_up: {e}"))?;
 
         // AWQ-aware silu·mul·rotate (down weight; b*k_top expert streams).
         fused_silu_mul_rotate_mq_batched_for(
@@ -1317,96 +1442,10 @@ pub(crate) fn forward_rows(
         )
         .map_err(|e| format!("minimax L{l} batch silu_mul_rotate: {e}"))?;
 
-        let ddt = layer.experts[0].down.gpu_dtype;
-        match ddt {
-            DType::MQ4G256 | DType::HFQ4G256 => {
-                gpu.gemv_hfq4g256_moe_down_k8_indexed_batched_expanded(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &rot,
-                    &down_exp,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch down hfq4: {e:?}"))?;
-                gpu.moe_down_combine_k8_batched(&down_exp, &topk_w, &x, hidden, k_top, b)
-                    .map_err(|e| format!("minimax L{l} batch combine: {e:?}"))?;
-            }
-            DType::MQ6G256 | DType::HFQ6G256 => {
-                gpu.gemv_hfq6g256_moe_down_k8_indexed_batched_expanded(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &rot,
-                    &down_exp,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch down hfq6: {e:?}"))?;
-                gpu.moe_down_combine_k8_batched(&down_exp, &topk_w, &x, hidden, k_top, b)
-                    .map_err(|e| format!("minimax L{l} batch combine: {e:?}"))?;
-            }
-            DType::MQ2G256Lloyd if exact => gpu
-                .gemv_mq2g256_lloyd_down_rows_exact(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &topk_w,
-                    &rot,
-                    &x,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} exact down mq2l: {e:?}"))?,
-            DType::MQ3G256Lloyd if exact => gpu
-                .gemv_mq3g256_lloyd_down_rows_exact(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &topk_w,
-                    &rot,
-                    &x,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} exact down mq3l: {e:?}"))?,
-            DType::MQ2G256Lloyd => gpu
-                .deepseek4_gemv_mq2g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &topk_w,
-                    &rot,
-                    &x,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch down mq2l: {e:?}"))?,
-            DType::MQ3G256Lloyd => gpu
-                .deepseek4_gemv_mq3g256_lloyd_moe_down_residual_scaled_indexed_batched_k4(
-                    &layer.expert_down_ptrs,
-                    &topk_idx,
-                    &topk_w,
-                    &rot,
-                    &x,
-                    hidden,
-                    inter,
-                    k_top,
-                    b,
-                )
-                .map_err(|e| format!("minimax L{l} batch down mq3l: {e:?}"))?,
-            other => {
-                return Err(format!(
-                    "minimax L{l} forward_batch: down dtype {other:?} has no batched kernel yet"
-                ));
-            }
-        }
+        moe_down_batched(
+            gpu, layer, &topk_idx, &topk_w, &rot, &down_exp, &x, hidden, inter, k_top, b, exact,
+        )
+        .map_err(|e| format!("minimax L{l} batch down: {e}"))?;
     }
     if lanes.is_none() {
         state.n_tokens = start_pos + b;
@@ -1421,15 +1460,8 @@ pub(crate) fn forward_rows(
             gpu.gemv_q8_0_rows_exact(&head.buf, &final_norm, lanes.logits, head.m, head.k, b)
                 .map_err(|e| format!("minimax exact lane rows lm_head: {e:?}"))?;
         } else if head.gpu_dtype == DType::Q8_0 {
-            gpu.gemm_q8_0_batched_f32_chunked(
-                &head.buf,
-                &final_norm,
-                lanes.logits,
-                head.m,
-                head.k,
-                b,
-            )
-            .map_err(|e| format!("minimax lane rows lm_head: {e:?}"))?;
+            q8_batched_f32(gpu, &head.buf, &final_norm, lanes.logits, head.m, head.k, b)
+                .map_err(|e| format!("minimax lane rows lm_head: {e:?}"))?;
         } else {
             weight_gemm(gpu, head, &final_norm, lanes.logits, b)
                 .map_err(|e| format!("minimax lane rows lm_head: {e:?}"))?;

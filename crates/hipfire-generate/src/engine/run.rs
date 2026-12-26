@@ -295,14 +295,7 @@ fn run_inner(
         request,
         multimodal,
     };
-    if let Some(mut gpus) = m.pp_gpus.take() {
-        let outcome = with_runner(m, &gpus.mesh.clone(), |m, runner| {
-            job.serve(m, runner, &mut gpus)
-        });
-        m.pp_gpus = Some(gpus);
-        return outcome.unwrap_or_else(Outcome::Declined);
-    }
-    on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
+    on_load_mesh(m, gpu, n_layers, |m, runner, gpus| {
         job.serve(m, runner, gpus)
     })
     .unwrap_or_else(Outcome::Declined)
@@ -366,14 +359,30 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
     family.admit(gpus)
 }
 
-/// Run `body` on the daemon's device lent as the load's one-owner mesh, with
-/// the load's runner on it. `Err`: no mesh or runner (nothing ran).
-pub(super) fn on_one_owner<R>(
+/// Use the load's band devices, or lend the daemon device to the root owner.
+pub(super) fn on_load_mesh<R>(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
     n_layers: usize,
     body: impl FnOnce(&mut LoadedModel, &mut MeshRunner, &mut Gpus) -> R,
 ) -> Result<R, String> {
+    if let Some(pool) = m.ep_lanes.as_deref_mut() {
+        let mut ep = m.ep.take().expect("staged EP devices");
+        pool.attach(ep.inner);
+        let outcome = with_runner(m, &ep.gpus.mesh.clone(), |m, runner| {
+            body(m, runner, &mut ep.gpus)
+        });
+        ep.inner = m.ep_lanes.as_deref_mut().expect("lent EP pool").detach();
+        m.ep = Some(ep);
+        return outcome;
+    }
+    if let Some(mut gpus) = m.pp_gpus.take() {
+        let outcome = with_runner(m, &gpus.mesh.clone(), |m, runner| {
+            body(m, runner, &mut gpus)
+        });
+        m.pp_gpus = Some(gpus);
+        return outcome;
+    }
     let mesh = match m.engine.as_ref().map(MeshRunner::mesh) {
         Some(mesh) if mesh.n_devices() == 1 => mesh.clone(),
         _ => DeviceMesh::single().map_err(|error| format!("one-owner mesh: {error}"))?,

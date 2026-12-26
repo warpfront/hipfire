@@ -1120,6 +1120,8 @@ pub struct LoadedModel {
     pub engine_lanes_declined: bool,
     pub pp_dn_la_to_device: Option<Vec<u8>>,
     pub ep: Option<EpState>,
+    /// Independent lane backing; borrows the singleton's weights only during a drive.
+    pub ep_lanes: Option<Box<dyn EpLanePool>>,
     // Shared arch state — every arch lives here as `Box<dyn ArchModel>`.
     // Previously `ModelState::DotsOcr` / `ModelState::Qwen35` etc; now a
     // trait object so adding an architecture does not edit a closed enum.
@@ -1233,6 +1235,7 @@ impl LoadedModel {
             arch_id,
             pp: 1,
             ep: None,
+            ep_lanes: None,
             pp_gpus: None,
             engine: None,
             engine_lanes_declined: false,
@@ -1761,6 +1764,13 @@ impl LoadedModel {
             )
         }
     }
+}
+
+/// An EP lane pool never owns a second copy of the loaded rank weights.
+pub trait EpLanePool: hipfire_runtime::arch_model::ArchModel {
+    fn attach(&mut self, inner: EpArch);
+    fn detach(&mut self) -> EpArch;
+    fn free_pool(self: Box<Self>, gpus: &mut Gpus) -> Result<(), String>;
 }
 
 /// Expert-parallel serving state.
@@ -5721,8 +5731,11 @@ fn load_model_ep_qwen35(
             "init_ep mesh records Ep={ep} for {n} devices, expected tp={tp} (mesh axis out of sync with constructed ranks)"
         ));
     }
+    let diagnostic = tp == 4
+        && hipfire_runtime::config::get().emulate_gpus == Some(tp)
+        && gpus.devices.iter().all(|dev| dev.arch_caps.is_gfx1151());
     for (idx, dev) in gpus.devices.iter().enumerate() {
-        if !dev.arch_caps.is_gfx1201() {
+        if !diagnostic && !dev.arch_caps.is_gfx1201() {
             return Err(format!(
                 "EP qwen35 requires all {tp}×gfx1201, rank {idx} is {}",
                 dev.arch.as_str()
@@ -6713,7 +6726,10 @@ pub fn unload_model(mut m: LoadedModel, gpu: &mut rdna_compute::Gpu) -> Result<(
     // all-reduce buffer that would otherwise leak per load/unload cycle.)
     if let Some(ep) = m.ep.take() {
         let EpState { mut gpus, inner } = ep;
-        let mut ep_first_err: Option<String> = None;
+        let mut ep_first_err = m
+            .ep_lanes
+            .take()
+            .and_then(|pool| pool.free_pool(&mut gpus).err());
         match inner {
             EpArch::Ds4 {
                 weights,
@@ -7003,12 +7019,14 @@ pub fn unload_model(mut m: LoadedModel, gpu: &mut rdna_compute::Gpu) -> Result<(
             }
         }
         let mut gpus = m.pp_gpus.take().expect("pp>1 must carry pp_gpus");
+        let mut freed = Ok(());
         if let Some(state) = m.state.take() {
             // multi-GPU resources. Otherwise just drop the box (original match did
             // the same — non-qwen35 pp>1 is unreachable and had an empty arm).
             if let Ok(mut b) =
                 (state as Box<dyn Any>).downcast::<hipfire_arch_qwen35::Qwen35Bundle>()
             {
+                freed = b.free_pp_lanes(&mut gpus);
                 if let Some(scratch_set) = b.pp_scratch_set.take() {
                     scratch_set.free_gpu_multi(&mut gpus);
                 }
@@ -7025,7 +7043,7 @@ pub fn unload_model(mut m: LoadedModel, gpu: &mut rdna_compute::Gpu) -> Result<(
             g.drain_pool();
         }
         let _ = gpu;
-        return Ok(());
+        return freed;
     }
     // Quiesce retained-PM4 (if any) before freeing any captured owner. Unknown
     // quiescence → keep model quarantined; daemon restart is containment.

@@ -136,9 +136,33 @@ pub fn stage_continuous_batch(
                     // lanes, so pass its drafter through even when req.spec is false.
                     .filter(|_| req.spec || qwen35)
                     .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
-                let staged = m.state.as_deref_mut().and_then(|state| {
-                    state.stage_engine_lanes(gpu, requested, req.sampled, drafter)
-                });
+                let staged = if qwen35 && m.pp > 1 {
+                    Some(
+                        if hipfire_runtime::config::get().engine_loop != Some(true)
+                            || drafter.is_some()
+                            || req.row_budget < requested
+                            || hipfire_config::qwen4_lane_row_exact()
+                                != hipfire_config::LaneRowExact::Off
+                        {
+                            Err(
+                                "Qwen3.5 PP requires AR, batch_exact=off and one row per lane"
+                                    .into(),
+                            )
+                        } else {
+                            let mut gpus = m.pp_gpus.take().expect("PP devices");
+                            let staged = m
+                                .qwen35_mut()
+                                .expect("checked Qwen3.5 bundle")
+                                .stage_pp_lanes(&mut gpus, requested, max_seq);
+                            m.pp_gpus = Some(gpus);
+                            staged
+                        },
+                    )
+                } else {
+                    m.state.as_deref_mut().and_then(|state| {
+                        state.stage_engine_lanes(gpu, requested, req.sampled, drafter)
+                    })
+                };
                 m.speculator = speculator;
                 if let Some(staged) = staged {
                     return Ok(match staged {
@@ -226,7 +250,7 @@ pub fn stage_continuous_batch(
     // Stage Qwen35DecodeBatchState (single-GPU) or
     // Qwen35DecodeBatchEpState (EP TP=4 pure gfx1201) + host scheduler.
     // `continuous_batch_capable` reflects the newly staged state, not the previous.
-    // EP is batch-only: TP must be 4 and exactly 4×gfx1201, else fail closed.
+    // EP4 requires physical gfx1201 or the explicit engine diagnostic below.
     // Allocation failure advertises false and preserves sequential/poison handling.
     if requested > 1 && m.pp == 1 && m.ep.is_none() {
         match crate::continuous_batch_route(m.arch_id) {
@@ -343,16 +367,27 @@ pub fn stage_continuous_batch(
             }
         }
     } else if requested > 1 && m.pp == 1 && m.ep.is_some() {
-        // EP Qwen35 pure expert-parallel batch route: TP=4, 4×gfx1201, batch-only.
+        // The EP pool validates that all four emulated ranks alias one gfx1151.
         let tp_ok =
             m.ep.as_ref()
                 .map(|ep| ep.gpus.devices.len() == 4)
                 .unwrap_or(false);
-        let gfx_ok =
-            m.ep.as_ref()
-                .map(|ep| ep.gpus.devices.iter().all(|d| d.arch_caps.is_gfx1201()))
-                .unwrap_or(false);
-        let arch_ok = matches!(m.arch_id, 5 | 6);
+        let runtime = hipfire_runtime::config::get();
+        if runtime.engine_loop == Some(true)
+            && hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off
+        {
+            eprintln!(
+                "[daemon][EP] independent rows require batch_exact=off; keeping sequential EP"
+            );
+        }
+        let diagnostic = runtime.engine_loop == Some(true) && runtime.emulate_gpus == Some(4);
+        let gfx_ok = m.ep.as_ref().is_some_and(|ep| {
+            ep.gpus.devices.iter().all(|d| d.arch_caps.is_gfx1201())
+                || (diagnostic && ep.gpus.devices.iter().all(|d| d.arch_caps.is_gfx1151()))
+        });
+        let arch_ok = matches!(m.arch_id, 5 | 6)
+            && (runtime.engine_loop != Some(true)
+                || hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off);
         if !arch_ok || !tp_ok || !gfx_ok {
             eprintln!("[daemon][EP] continuous batch requires arch 5/6, TP=4, 4×gfx1201 (arch_ok={arch_ok} tp_ok={tp_ok} gfx_ok={gfx_ok}) — fail closed");
             out.capable = false;
@@ -1015,6 +1050,12 @@ fn stage_qwen4_lanes(
         store.stage_policy().describe()
     );
     let row_budget = store.row_budget();
+    // The direct window driver cannot assign an AR-only slot a draft ring.
+    let slots = if topology == "ep" && hipfire_runtime::config::get().engine_loop == Some(true) {
+        store.spec().and_then(|s| s.spec_lanes).unwrap_or(requested)
+    } else {
+        requested
+    };
     // The greedy text contract (`Qwen4Bundle::greedy_verify_exact`): applied to the singleton
     // drafter and stated once where a lone greedy MTP request could otherwise verify on rows
     // other than the lanes'.
@@ -1039,7 +1080,7 @@ fn stage_qwen4_lanes(
     }
     BatchStaging {
         capable: true,
-        slots: requested,
+        slots,
         vmm: true,
         row_budget,
         lane_capacity: max_seq,

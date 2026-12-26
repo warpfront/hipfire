@@ -60,7 +60,7 @@ pub fn drive(
     sched: &mut ContinuousBatchScheduler,
     gpu: &mut rdna_compute::Gpu,
     m: &mut LoadedModel,
-    params: VmmBatchParams,
+    max_batch_tokens: usize,
     route: GenerationRoute,
     stdout: &mut Stdout,
     inbox: &mut DaemonInbox,
@@ -71,32 +71,21 @@ pub fn drive(
     if route == GenerationRoute::GlimmerAr {
         super::glimmer::clear_handoffs();
     }
-    let state = m
-        .state
-        .as_deref_mut()
-        .ok_or_else(|| BatchDriveError::Gpu("missing model state".into()))?;
-    let n_layers = if route == GenerationRoute::Deepseek4Ar {
-        state.n_layers()
-    } else {
-        state
-            .mesh_family()
-            .ok_or_else(|| BatchDriveError::Gpu("the model declares no engine family".into()))?
-            .n_layers()
-    };
+    let n_layers = m.state.as_deref().map_or(0, ArchModel::n_layers);
     let mut driver = Driver {
         lives: (0..sched.max_batch).map(|_| None).collect(),
         core: Scheduler::new(
             route == GenerationRoute::Qwen4Ar
                 && m.speculator.as_ref().is_some_and(|d| d.name() == "mtp"),
         ),
-        max_batch_tokens: params.max_batch_tokens,
+        max_batch_tokens,
         route,
         gpu_arch: gpu.arch.clone(),
         poisoned: false,
         handoffs: Vec::new(),
         sep_prefill_tick: None,
     };
-    let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
+    let result = super::run::on_load_mesh(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
         if let Err(error) = &result {
             driver.fail_all(sched, m, runner, gpus, stdout, error);
@@ -838,7 +827,11 @@ impl Driver {
             fit,
             prompt.len(),
             req.max_tokens,
-            m.max_seq,
+            if m.ep_lanes.is_some() {
+                m.max_seq.min(sched.lane_capacity)
+            } else {
+                m.max_seq
+            },
             m.physical_cap,
         ) {
             Ok(budget) => budget,
@@ -853,7 +846,7 @@ impl Driver {
             }
         };
         let wire = if route == GenerationRoute::Deepseek4Ar {
-            let Some(eos_tok) = m.deepseek4().map(|bundle| bundle.eos_tok) else {
+            let Some(eos_tok) = super::deepseek4::eos(m) else {
                 refuse(
                     sched,
                     stdout,
@@ -909,12 +902,16 @@ impl Driver {
                 spec,
             }
         } else if request_route == GenerationRoute::MiniMaxAr {
-            let Some(state) = m.state.as_deref() else {
+            let eos = if m.ep_lanes.is_some() {
+                vec![m.minimax_eos_tok]
+            } else if let Some(state) = m.state.as_deref() {
+                state.eos_ids()
+            } else {
                 refuse(sched, stdout, "MiniMax bundle missing", "validation");
                 return Ok(());
             };
             Wire::MiniMax {
-                eos: state.eos_ids(),
+                eos,
                 stream: PlainStream::new_minimax(started_in_think),
             }
         } else if request_route == GenerationRoute::LfmAr {
@@ -979,6 +976,7 @@ impl Driver {
             let mut eos = m
                 .state
                 .as_deref()
+                .or_else(|| m.ep_lanes.as_deref().map(|pool| pool as &dyn ArchModel))
                 .map_or_else(Vec::new, |state| state.eos_ids());
             if eos.is_empty()
                 && !matches!(
@@ -1072,6 +1070,11 @@ impl Driver {
             Ok(spec) => (Some(spec), None),
             Err(declined) => (None, declined),
         };
+        if m.qwen4().is_some_and(|b| b.ep_mesh_lanes_armed()) && declined.is_some() {
+            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            self.handoffs.push(handoff);
+            return Ok(());
+        }
         let tag = NEXT_TAG
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
@@ -1223,12 +1226,14 @@ impl Driver {
                             None,
                         )
                     }
-                    _ => {
-                        if let Some(lanes) = lanes_of(m) {
+                    _ => match lanes_of(m) {
+                        Some(lanes) if lanes.direct_lanes() => lanes.release_direct(gpus, live.tag),
+                        Some(lanes) => {
                             cancel_lane(lanes, &mut runner.records, live.tag, &live.prompt);
+                            Ok(())
                         }
-                        Ok(())
-                    }
+                        None => Ok(()),
+                    },
                 };
                 let generated = done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 // An unattested state is never handed to the next request.
@@ -1292,7 +1297,11 @@ impl Driver {
                 _ if keeps_records => runner.records.push(record),
                 _ => {
                     if let Some(lanes) = lanes_of(m) {
-                        lanes.free_lane(live.tag);
+                        if let Err(error) = lanes.release_direct(gpus, live.tag) {
+                            self.poisoned = true;
+                            fail_terminal(self.route, stdout, &key, admission, &error);
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -1328,7 +1337,9 @@ impl Driver {
                 let _ = runner.end(request, gpus);
             }
             if let Some(lanes) = lanes_of(m) {
-                lanes.free_lane(live.tag);
+                if lanes.release_direct(gpus, live.tag).is_err() {
+                    self.poisoned = true;
+                }
             }
             held.push((live.key, live.admission));
         }
@@ -1354,6 +1365,9 @@ pub fn forget_records(m: &mut LoadedModel) {
 
 /// The load's engine lanes, when its family staged them.
 fn lanes_of(m: &mut LoadedModel) -> Option<&mut dyn MeshLanes> {
+    if let Some(pool) = m.ep_lanes.as_deref_mut() {
+        return pool.engine_lanes();
+    }
     m.state.as_deref_mut()?.engine_lanes()
 }
 
@@ -2275,6 +2289,7 @@ impl<'a> Ctx<'a> {
     ) -> Result<Self, String> {
         let LoadedModel {
             state,
+            ep_lanes,
             tokenizer,
             seq_pos,
             conversation_tokens,
@@ -2286,7 +2301,10 @@ impl<'a> Ctx<'a> {
             sched,
             lives,
             runner,
-            state: state.as_deref_mut().ok_or("the model has no state")?,
+            state: match ep_lanes.as_deref_mut() {
+                Some(pool) => pool,
+                None => state.as_deref_mut().ok_or("the model has no state")?,
+            },
             gpus,
             tokenizer: tokenizer.as_ref().ok_or("tokenizer missing")?,
             stdout,
@@ -2410,6 +2428,11 @@ impl<'a> Ctx<'a> {
             }
             .and_then(|()| self.rollback(live.request)),
             Place::Resident => self.rollback(live.request),
+            Place::Lane if self.direct_lanes() => self
+                .state
+                .engine_lanes()
+                .ok_or("the load staged no engine lanes")?
+                .release_direct(self.gpus, live.tag),
             Place::Lane if matches!(exit, Exit::Aborted) => match self.state.engine_lanes() {
                 Some(lanes) => {
                     cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
@@ -2509,8 +2532,12 @@ impl<'a> Ctx<'a> {
         live.wire.stamp_done(&mut done, &metrics);
         live.stamp_fallback(&mut done);
         live.publish_fallback();
-        if let (Some((spec_done, invalidated)), Some(spec)) = (spec, live.spec.as_ref()) {
-            (spec.stamp)(&mut done, &spec_done);
+        if let Some((spec_done, invalidated)) = spec {
+            // Native EP windows have no resident SpecRequest.
+            match live.spec.as_ref() {
+                Some(spec) => (spec.stamp)(&mut done, &spec_done),
+                None => crate::qwen::qwen_spec_engine_done(&mut done, &spec_done),
+            }
             live.invalidated = invalidated;
         }
         stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
@@ -2535,6 +2562,14 @@ impl<'a> Ctx<'a> {
 }
 
 impl Batch for Ctx<'_> {
+    fn direct_lanes(&mut self) -> bool {
+        self.state.engine_lanes().is_some_and(|l| l.direct_lanes())
+    }
+
+    fn direct_windows(&mut self) -> bool {
+        self.state.engine_lanes().is_some_and(|l| l.windows())
+    }
+
     fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
         self.gpus.devices.first().map(|gpu| gpu.first_use_marker())
     }
@@ -2999,6 +3034,9 @@ impl Batch for Ctx<'_> {
     fn joins(&mut self, idx: usize) -> Option<usize> {
         let live = self.lives[idx].as_ref()?;
         let rows = live.prompt.len();
+        if self.state.engine_lanes().is_some_and(|l| l.direct_lanes()) {
+            return Some(rows);
+        }
         let takes = match &live.spec {
             None => cold_ar(self.state, &self.runner.records, &live.prompt),
             Some(_) => {
@@ -3057,9 +3095,10 @@ impl Batch for Ctx<'_> {
             .map(|d| (d.name(), d.block_size()));
         let lanes = self
             .state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
+            .engine_lanes()
             .ok_or("the load staged no engine lanes")?;
+        let direct = lanes.direct_lanes();
+        let native_ep = lanes.native_window();
         if lanes.free_lanes() + self.runner.records.len() < idxs.len() {
             return Ok(None);
         }
@@ -3096,7 +3135,9 @@ impl Batch for Ctx<'_> {
             let live = self.live(idx);
             live.reused = 0;
             live.prompt_done = Some(done);
-            let first = match (out, live.spec.is_some(), drafter) {
+            let window = live.spec.is_some() || native_ep.is_some();
+            let first = match (out, window, native_ep.or(drafter)) {
+                (DecodeOut::Top1(seed), false, _) if direct => Next::Top1(seed),
                 (DecodeOut::Logits(row), false, _) => Next::Logits(row),
                 (DecodeOut::Top1(seed), true, Some((name, block))) => {
                     live.lane_spec = Some(SpecDone {
@@ -3112,8 +3153,10 @@ impl Batch for Ctx<'_> {
                 _ => {
                     // The requests end still queued, so nothing else frees their lanes.
                     let tags: Vec<u64> = idxs.iter().map(|&idx| self.live(idx).tag).collect();
-                    if let Ok(lanes) = self.lanes() {
-                        tags.into_iter().for_each(|tag| lanes.free_lane(tag));
+                    if let Some(lanes) = self.state.engine_lanes() {
+                        for tag in tags {
+                            lanes.release_direct(self.gpus, tag)?;
+                        }
                     }
                     return Err("a joint lane's first token does not fit its route".into());
                 }
@@ -3281,8 +3324,7 @@ impl Batch for Ctx<'_> {
             .collect();
         let windows = self
             .state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
+            .engine_lanes()
             .ok_or("the load staged no engine lanes")?
             .step_windows(self.gpus, &tagged)?;
         Ok(rows
@@ -3305,8 +3347,7 @@ impl Batch for Ctx<'_> {
     fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String> {
         let tag = self.live(idx).tag;
         self.state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
+            .engine_lanes()
             .ok_or("the load staged no engine lanes")?
             .trim_window(self.gpus, tag, kept)
     }

@@ -3803,11 +3803,15 @@ pub fn admit_source_with_options(
         // device.
         let carrier = carrier_res?;
         // #666 G2: refuse an unsatisfiable rank count before any teardown or
-        // GPU init (`init_ep` needs one device per rank).
-        if let Some(refusal) =
-            tp_geometry_refusal(tp, effective_visible_device_count(hints.rank_archs))
-        {
-            return Err(refusal);
+        // GPU init. Explicit EP emulation aliases logical ranks onto visible devices.
+        let visible = effective_visible_device_count(hints.rank_archs);
+        if let Some(refusal) = tp_geometry_refusal(tp, visible) {
+            if visible == Some(0)
+                || hipfire_runtime::config::get().emulate_gpus != Some(tp)
+                || carrier.tp_mesh_axis(&source, tp)? != DimKind::Ep
+            {
+                return Err(refusal);
+            }
         }
         // The mesh axis (MoE -> Ep, dense -> Tp) and the carrier's own
         // topology gate on it (Qwen3.5 MoE: tp=2|4 where experts divide

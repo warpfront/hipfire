@@ -7412,8 +7412,12 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
     }
 
     fn engine_lanes_sampled(&self) -> Option<bool> {
-        let lanes = self.lanes().filter(|_| self.lane_topology() == "single")?;
-        Some(lanes.sampled())
+        let lanes = self.lanes()?;
+        if self.lane_topology() == "single" {
+            Some(lanes.sampled())
+        } else {
+            (hipfire_runtime::config::get().engine_loop == Some(true)).then_some(false)
+        }
     }
 
     fn pipeline_mesh(&self) -> bool {
@@ -7530,6 +7534,15 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         if self.pp.is_some() || self.ep.is_some() {
             return None;
         }
+        Some(self)
+    }
+    /// Multi-device lane executors own prompts and rank-local lane state;
+    /// they do not have a one-owner mesh family.
+    fn engine_lanes(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshLanes> {
+        if self.lane_topology() == "single" {
+            return self.mesh_family()?.mesh_lanes();
+        }
+        self.engine_lanes_sampled()?;
         Some(self)
     }
 
