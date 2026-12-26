@@ -1,4 +1,5 @@
 import copy
+import queue
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,8 +172,29 @@ class DflashShadowVerdictTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
+class DaemonPipeTests(unittest.TestCase):
+    def test_windows_queue_preserves_line_protocol_and_timeout(self):
+        class Proc:
+            poll = lambda self: None
+            stdout = object()
+
+            def __init__(self):
+                self.stdin = self
+
+            def write(self, _line):
+                pass
+
+            def flush(self):
+                pass
+
+        daemon = harness.Daemon.__new__(harness.Daemon)
+        daemon.proc = Proc()
+        daemon.timeout_s = 1
+        daemon._lines = queue.Queue()
+        daemon._lines.put('{"type":"pong"}\n')
+        self.assertEqual(daemon.request({"type": "ping"}), {"type": "pong"})
+        with self.assertRaises(TimeoutError):
+            daemon.request({"type": "ping"})
 
 
 class Inkling2RouteProofTests(unittest.TestCase):
@@ -192,6 +214,13 @@ class Inkling2RouteProofTests(unittest.TestCase):
         arms = {a: {"rows": [self.row(a)], "log": marker[a]} for a in marker}
         arms.update(over)
         return {"arms": arms}
+
+    def test_graph_and_default_opt_ar_graph_in_on_windows(self):
+        for arm in ("pm4", "graph"):
+            self.assertEqual(harness.INKLING2_ARMS[arm][0]["HIPFIRE_AR_GRAPH"], "1")
+        # The default arm stays unpinned: no AR graph env at all.
+        self.assertIsNone(harness.INKLING2_ARMS["default"][0]["HIPFIRE_AR_GRAPH"])
+        self.assertEqual(harness.INKLING2_ARMS["eager"][0]["HIPFIRE_GRAPH"], "0")
 
     def test_exact_route_and_digest_pass(self):
         self.assertEqual(harness.inkling2_failures(self.report()), [])
@@ -215,3 +244,7 @@ class Inkling2RouteProofTests(unittest.TestCase):
         report = self.report()
         del report["arms"]["graph"]
         self.assertTrue(any("graph: arm missing" in f for f in harness.inkling2_failures(report)))
+
+
+if __name__ == "__main__":
+    unittest.main()
