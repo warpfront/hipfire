@@ -367,6 +367,7 @@ pub(crate) fn rows_layer_program<'a>(
         projection,
         weights.mq2r_backend,
         Some(weights),
+        None,
     )?;
     push_mix(&mut program, cfg, pbs, gpu, true, rows);
     if let Some(slot) = capture_slot {
@@ -430,6 +431,7 @@ pub(crate) fn push_ffn<'a>(
     projection: RowsProjection,
     backend: Mq2rBackend,
     owner: Option<&DeepseekV4Weights>,
+    routed_out: Option<&'a GpuTensor>,
 ) -> Result<(), String> {
     program.push(
         Stage::HcPreFfn,
@@ -447,6 +449,7 @@ pub(crate) fn push_ffn<'a>(
             projection,
             backend,
             owner,
+            routed_out,
         )?,
     );
     Ok(())
@@ -1397,6 +1400,7 @@ fn expert_ffn_rows<'a>(
     projection: RowsProjection,
     backend: Mq2rBackend,
     owner: Option<&DeepseekV4Weights>,
+    routed_out: Option<&'a GpuTensor>,
 ) -> Result<Step<'a>, String> {
     let rows = window.rows;
     let shared_w1 = layer.shared_w1.as_ref().unwrap();
@@ -1472,7 +1476,7 @@ fn expert_ffn_rows<'a>(
                 expert_gate_up_ptrs: layer.expert_gate_up_ptrs.as_ref().unwrap(),
                 expert_down_ptrs: layer.expert_w2_ptrs.as_ref().unwrap(),
                 x_rot: &pbs.ffn_x_rot_batch,
-                ffn_out: &pbs.ffn_out_batch,
+                ffn_out: routed_out.unwrap_or(&pbs.ffn_out_batch),
                 expert_token_counts: &pbs.moe_expert_token_counts,
                 expert_offsets: &pbs.moe_expert_offsets,
                 sorted_slot_index: &pbs.moe_sorted_slot_index,
@@ -1871,6 +1875,7 @@ pub(crate) fn drafter_stage_program<'a>(
         projection,
         backend,
         // A DSpark stage's experts are resident (the mapped owner refuses the sidecar).
+        None,
         None,
     )?;
     push_mix(&mut program, cfg, pbs, gpu, true, block);

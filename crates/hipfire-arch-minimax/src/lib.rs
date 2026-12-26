@@ -24,6 +24,7 @@ pub mod arch;
 pub mod arch_model;
 pub mod carrier;
 pub mod engine;
+pub mod ep_lane;
 pub mod forward;
 pub mod minimax;
 pub(crate) mod program;

@@ -3577,6 +3577,28 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)
     }
+    /// [`Self::ep_release_lane`] that tolerates lanes already freed on all or
+    /// some ranks, as can happen when queued work fails during admission.
+    /// Cleanup uses the forced path so a prior failed step cannot strand
+    /// lane state on a peer; ranks with no matching epoch are no-ops.
+    pub(crate) fn ep_free_lane(&mut self, epoch: &RequestEpoch) -> Result<(), BundleError> {
+        let mesh = self.ep_mesh_release(epoch);
+        let release = |bundle: &mut Self| {
+            if bundle
+                .lanes
+                .as_ref()
+                .is_some_and(|s| s.lane(epoch).is_some())
+            {
+                bundle.release_lane(epoch).map_err(bundle_text)
+            } else {
+                Ok(())
+            }
+        };
+        let lanes = self
+            .ep_run_ranks(true, |b| Ok(release(b)), &|b, _, _| Ok(release(b)))
+            .and_then(|results| results.into_iter().collect::<Result<(), _>>());
+        mesh.and(lanes).map_err(BundleError::Forward)
+    }
 
     /// `poison_lane` returns nothing: a mesh failure or disagreement is
     /// logged (the mesh is poisoned and the next replicated call reports it).

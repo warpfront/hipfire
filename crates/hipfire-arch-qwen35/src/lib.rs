@@ -125,6 +125,8 @@ pub mod mtp_spec;
 pub mod mtp_speculator;
 pub mod npu_trunk;
 #[cfg(feature = "deltanet")]
+pub(crate) mod pp_lanes;
+#[cfg(feature = "deltanet")]
 pub mod qwen35;
 #[cfg(feature = "deltanet")]
 pub mod serve_engine;
