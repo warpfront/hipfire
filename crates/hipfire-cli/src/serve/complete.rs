@@ -61,6 +61,15 @@ pub(crate) struct ThinkChannelRouter {
     semantic_reasoning: Option<bool>,
 }
 
+fn buffer_lfm3_text(
+    arch: Option<&str>,
+    streaming: bool,
+    images: &[String],
+    audio: Option<&str>,
+) -> bool {
+    arch == Some("lfm3") && !streaming && images.is_empty() && audio.is_none()
+}
+
 // A closed LFM3 prompt can still produce a thought without an opening marker.
 // Only a buffered response can use the later close to classify that prefix.
 fn finish_lfm3_reply(content: &mut String, reasoning: &mut String, started: bool) {
@@ -2251,6 +2260,7 @@ fn validate_json_schema_subset(schema: &serde_json::Value, path: &str) -> Result
 pub(crate) fn complete_request_attempt(
     shared: &ServeShared,
     body: &serde_json::Value,
+    streaming: bool,
     guard: AdmissionGuard,
     identity: &(String, u64),
     attempt_id: u64,
@@ -2344,10 +2354,13 @@ pub(crate) fn complete_request_attempt(
                 .current_arch
                 .as_deref()
                 .is_some_and(|arch| arch.to_ascii_lowercase().contains("qwen"));
-        let buffer_lfm3 = runtime.current_arch.as_deref() == Some("lfm3")
-            && images_base64.is_empty()
-            && audio_base64.is_none()
-            && body.get("stream").and_then(serde_json::Value::as_bool) != Some(true);
+        // Messages and Responses keep the stream flag outside the lowered chat body.
+        let buffer_lfm3 = buffer_lfm3_text(
+            runtime.current_arch.as_deref(),
+            streaming,
+            &images_base64,
+            audio_base64.as_deref(),
+        );
         let normalized_messages = contract.messages;
         let conversation_messages = contract.conversation_messages;
         let tool_choice_policy = contract.tool_choice_policy;
@@ -3040,6 +3053,7 @@ pub(crate) fn multi_slot_request_supported(body: &serde_json::Value) -> Result<(
 pub(crate) fn complete_request_cancellable(
     shared: &ServeShared,
     body: &serde_json::Value,
+    streaming: bool,
     guard: AdmissionGuard,
     request_identity: Option<(String, u64)>,
     cancelled: &AtomicBool,
@@ -3087,6 +3101,7 @@ pub(crate) fn complete_request_cancellable(
         let outcome = complete_request_attempt(
             shared,
             body,
+            streaming,
             guard,
             &identity,
             attempt_id,
@@ -4494,6 +4509,16 @@ mod tests {
             normalized_on[0]["tool_calls"][0]["arguments"],
             serde_json::Value::String("not-json".into())
         );
+    }
+
+    #[test]
+    fn lfm3_buffer_excludes_streams_media_and_other_families() {
+        let arch = Some("lfm3");
+        assert!(buffer_lfm3_text(arch, false, &[], None));
+        assert!(!buffer_lfm3_text(arch, true, &[], None));
+        assert!(!buffer_lfm3_text(arch, false, &["image".into()], None));
+        assert!(!buffer_lfm3_text(arch, false, &[], Some("audio")));
+        assert!(!buffer_lfm3_text(Some("qwen3"), false, &[], None));
     }
 
     #[test]
