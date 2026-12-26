@@ -764,7 +764,7 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
         );
         assert_eq!(mixed_logits.len(), standalone_logits.len());
         for (i, (ref_row, mix_row)) in standalone_logits.iter().zip(&mixed_logits).enumerate() {
-            let (_exact, _diffs, max_abs, lane_kld, lane_top1) = logit_stats(ref_row, mix_row);
+            let (exact, _diffs, max_abs, lane_kld, lane_top1) = logit_stats(ref_row, mix_row);
             println!(
                 "E1_MIX_LANE_LOGITS|limit={limit}|lane={i}|max_abs={max_abs:.3e}|kld={lane_kld:.3e}|top1_eq={lane_top1}"
             );
@@ -776,6 +776,18 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
                 lane_kld <= 1e-2,
                 "E1_MIX_LANE_LOGITS limit={limit} lane={i}: KLD {lane_kld:.3e} exceeds 1e-2"
             );
+            // HIPF-1611 / HIPF-1837 S2: on gfx1151 the mixed lane logits must
+            // be bit-identical to the standalone lane decode. HIPF-1666 made
+            // the lane hidden states identical, and the HIPF-1611 batched
+            // lane LM head must not move a single logit word. This pins the
+            // forward.rs batched arm bit for bit through the real forward
+            // path (the op-level pin is tests/lane_head_hw.rs).
+            if gpu.arch_caps.is_gfx1151() {
+                assert!(
+                    exact,
+                    "E1_MIX_LANE_LOGITS limit={limit} lane={i}: not bit-identical to standalone on gfx1151 (max_abs={max_abs:.3e}, kld={lane_kld:.3e})"
+                );
+            }
         }
     }
 }
