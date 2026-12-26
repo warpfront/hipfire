@@ -133,6 +133,32 @@ fn planar_source_identity(
 }
 
 impl Qwen4EpSeal {
+    /// Validate rank zero before a packed MTP head can supply the only group.
+    /// `prepare` applies the load's drop-zero decision to the placed manifest.
+    pub fn seal_for_load(
+        manifest: Qwen4Manifest,
+        trunk_layers: usize,
+        ranks: usize,
+        physical_devices: &[i32],
+        source: &SourceIdentity,
+        generation: &str,
+        prepare: impl FnOnce(Qwen4Manifest) -> Result<Qwen4Manifest, String>,
+    ) -> Result<Self, String> {
+        let placed = manifest
+            .with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks })
+            .map_err(|error| format!("qwen4: {error}"))?;
+        let prepared = prepare(placed)?;
+        Self::seal(
+            &prepared,
+            trunk_layers,
+            ranks,
+            physical_devices,
+            source,
+            generation,
+        )
+        .map_err(|error| format!("qwen4: {error}"))
+    }
+
     /// Seal the routed expert groups of `manifest` (trunk layers labelled by
     /// layer, the MTP head as `trunk_layers`) over a fresh `ranks`-way EP mesh
     /// whose rank `r` runs on `physical_devices[r]`, from `source`'s sealed
