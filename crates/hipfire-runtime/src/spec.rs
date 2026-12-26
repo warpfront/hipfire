@@ -672,6 +672,38 @@ pub trait SpecTarget {
         Err("target does not expose embed_row".into())
     }
 
+    /// Look up `token_ids` and write their F32 embedding rows (`[token_ids.len(), dim]`)
+    /// directly into device buffer `out`, avoiding any DtoH/HtoD round-trip.
+    /// Returns `Ok(true)` if written on-device, or `Ok(false)` to fall back to `embed_row`.
+    fn embed_rows_device(
+        &mut self,
+        _gpu: &mut Gpu,
+        _token_ids: &[u32],
+        _out: &GpuTensor,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Like [`verify_block`](Self::verify_block), but leaves the newly captured
+    /// extract-layer features in the target's own GPU capture buffer
+    /// ([`Self::dflash_capture_device`]) instead of downloading them to a host `Vec<f32>`.
+    /// Returns `Ok(None)` when unsupported (caller falls back to `verify_block`).
+    fn verify_block_keep_capture_device(
+        &mut self,
+        _gpu: &mut Gpu,
+        _block: &[u32],
+        _position: usize,
+        _scratch: &mut dyn SpecScratch,
+    ) -> Result<Option<Vec<u32>>, String> {
+        Ok(None)
+    }
+
+    /// Device buffer holding the most recently captured DFlash2 feature rows
+    /// (`[rows, feature_width]` F32) written by [`Self::verify_block_keep_capture_device`].
+    fn dflash_capture_device(&self) -> Option<&GpuTensor> {
+        None
+    }
+
     /// Configure which residual-hidden layer indices the target captures into
     /// the `hidden_out` sink of [`spec_advance`](Self::spec_advance) /
     /// [`verify_block`](Self::verify_block). Called by a hidden-conditioned drafter
