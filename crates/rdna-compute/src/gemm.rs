@@ -86,6 +86,44 @@ fn q8_0_gfx906_few_row_selected(
     is_gfx906 && (2..=few_row_limit).contains(&route_rows) && n <= few_row_limit
 }
 
+/// gfx906 HIPF-1678 head arm: wide-weight small-batch Q8_0 calls route to
+/// [`Gpu::gemm_q8_0_batched_wide_exact`] (weight load shared across up to 8
+/// rows) instead of the scalar [`Gpu::gemm_q8_0_batched`] fallthrough, which
+/// issues all 64 predicated batch slots per weight load at any `n`. Pure; the
+/// single place the gate is decided. Takes the capability bool, not the arch
+/// string (the direction ratchet rejects new `arch == "gfx906"` literals in
+/// src). Must sit before the HIPF-1663 few-row per-row arm when both are
+/// present: both gates accept m >= 32768, k > 1536, n = 2..8, and wide_exact
+/// wins that class at every batch.
+fn q8_0_gfx906_wide_head_selected(is_gfx906: bool, n: usize, m: usize, k: usize) -> bool {
+    is_gfx906 && n <= 16 && m >= 32768 && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K && k % 32 == 0
+}
+
+/// gfx906 HIPF-1678 MQ4 arm: wide-projection batched calls route to zero-init
+/// Y plus [`Gpu::gemm_hfq4g256_residual_mmq_gfx906`] instead of the scalar
+/// [`Gpu::gemm_hfq4g256`] fallthrough. Pure; the single place the gate is
+/// decided (the `mmq_screen` consult stays at the call site, mirroring the
+/// residual dispatcher). The `capture` parameter follows the
+/// [`q8_0_exact_verify_scope`] convention: the call site passes
+/// `self.graphs.capture_mode`, which the railgun-cert recording inventory
+/// counts at the call site.
+fn hfq4g256_gfx906_mmq_selected(
+    is_gfx906: bool,
+    batch_size: usize,
+    m: usize,
+    k: usize,
+    fp16_disabled: bool,
+    capture: bool,
+) -> bool {
+    is_gfx906
+        && (4..=16).contains(&batch_size)
+        && m >= 6_656
+        && k >= 6_656
+        && k % 256 == 0
+        && !fp16_disabled
+        && !capture
+}
+
 fn q8_0_verify_extents(m: usize, k: usize, rows: usize) -> Option<[usize; 3]> {
     if m == 0
         || m > i32::MAX as usize
@@ -24462,6 +24500,58 @@ impl Gpu {
                 self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size)
             };
         }
+        // gfx906 (wave64, no WMMA): the scalar `gemm_hfq4g256` fallthrough
+        // re-reads the full weight per call at any batch. The MMQ gfx906
+        // kernel wins from batch 4 up on the wide projection shapes
+        // (HIPF-1678 microbench on the MI50 with real Muse Glimmer .mq4r
+        // weight bytes: gate M=19968 K=6656 at B=4: 386 us vs 1310 us
+        // current; down M=6656 K=19968 at B=8: 801 us vs 1695 us), while
+        // the current dp4a kernel keeps winning on the narrower q/o/
+        // attn_gate/k/v shapes and at B=2..3 — the m/k gate names exactly
+        // the gate/up/down class (both dims >= 6656) so those keep the
+        // current route. `k % 256 == 0` below is the MMQ body's
+        // group-stride invariant (always true for this format; kept as
+        // documentation). The batch upper bound keeps prefill chunks
+        // (batch above 16) on the current route: the microbench measured
+        // only B = 1..9 and 16, and the win is the verify window
+        // (trace B = 2..9). NOTE: prefill tail chunks of 4..16 rows and
+        // short prompts also fall in this batch range and take MMQ here.
+        // Zero-init Y and run the residual MMQ kernel
+        // (Y += collapses to =); the mmq_screen consult mirrors the
+        // residual dispatcher so rejected weights keep the current path.
+        // The MMQ route changes the logits: a different kernel and
+        // summation order (~3e-7 relative L2 on the real .mq4r projection
+        // weights, HIPF-1678/1733 probes). Both routes already consume
+        // Q8_1-quantized activations on gfx906 — the old `gemm_hfq4g256`
+        // fallthrough takes the dp4a route, which quantizes x to Q8_1 —
+        // so the drift is NOT a new quantize step. Greedy ids stayed
+        // equal to the pre-change route on the tested prompts up to 64
+        // tokens (HIPF-1678 evidence), which is not a byte-equality
+        // guarantee; at 128 tokens the DF2-long run flips one argmax
+        // (accepted drift, HIPF-1678 maintainer decision).
+        if hfq4g256_gfx906_mmq_selected(
+            self.arch_caps.is_gfx906(),
+            batch_size,
+            m,
+            k,
+            self.flags.fp16_disabled,
+            self.graphs.capture_mode,
+        ) {
+            let use_mmq = if self.mmq_screen.enabled {
+                self.mmq_screen_weight(a_raw, m, k)
+            } else {
+                true
+            };
+            if use_mmq {
+                match self.active_stream.as_ref() {
+                    Some(stream) => self
+                        .hip
+                        .memset_async(&y.buf, 0, batch_size * m * 4, stream)?,
+                    None => self.hip.memset(&y.buf, 0, batch_size * m * 4)?,
+                }
+                return self.gemm_hfq4g256_residual_mmq_gfx906(a_raw, x, y, m, k, batch_size);
+            }
+        }
         self.gemm_hfq4g256(a_raw, x, y, m, k, batch_size)
     }
 
@@ -27058,11 +27148,15 @@ impl Gpu {
     /// few-row route with the trunk projection; other shapes use staged / wide
     /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
     /// In admitted eager verify, the fallthrough uses a supported row tile
-    /// or [`Self::gemv_q8_0`] for each row. On gfx906 a call with 2..=8 route
-    /// rows and `n` at most 8 takes the per-row singleton arm
-    /// ([`Self::gemv_q8_0_rows_exact`], HIPF-1663). Every other call runs
-    /// scalar `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up
-    /// to 64 rows.
+    /// or [`Self::gemv_q8_0`] for each row. On gfx906 the route precedence is:
+    /// admitted eager exact verify first, then the HIPF-1678 wide-head arm
+    /// (`n` <= 16, m >= 32768, K above the wide-GEMV bound ->
+    /// [`Self::gemm_q8_0_batched_wide_exact`]), then the HIPF-1663 few-row arm
+    /// (2..=8 route rows and `n` at most 8 -> per-row singleton
+    /// [`Self::gemv_q8_0_rows_exact`]); every other call runs scalar
+    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
+    /// Before HIPF-1678 a wide-head call outside the few-row range (for example
+    /// a Glimmer verify at n = 9) ran scalar, not the per-row singleton.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
@@ -27133,6 +27227,28 @@ impl Gpu {
                 self.gemv_q8_0(a_raw, &x_row, &y_row, m, k)?;
             }
             return Ok(());
+        }
+        // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all 64
+        // predicated batch slots per weight load at any `n`, so a small-batch
+        // call on a wide weight costs up to ~7x the bandwidth-bound time
+        // (HIPF-1678 microbench on the MI50 at the Muse Glimmer lm_head shape
+        // M=202048 K=6656: scalar 89-388 ms against wide_exact 10-116 ms at
+        // n=1..16). Route the wide-weight small-batch calls to
+        // `gemm_q8_0_batched_wide_exact`, which shares each weight load across
+        // up to 8 rows and keeps the four-accumulator FP32 contract. The gate
+        // names the lm_head shape class (wide M, K above the wide-GEMV domain)
+        // so the HIPF-1663 few-row per-row arm keeps every other shape
+        // untouched; this arm must sit before that arm when both are present.
+        // The gate is shape-only, so it also fires on every other gfx906
+        // Q8_0 head of this shape class (other model families, engine lane
+        // rows, strict EAGLE) — those calls change bytes too: wide_exact
+        // uses the four-chain `gemv_q8_0_wide` summation order, not the
+        // scalar order (component-level KLD on real lm_head weights
+        // <= 9e-13 nats, 0 top-1 flips on the probed rows; greedy ids
+        // equal up to 64 tokens on the tested prompts — accepted drift,
+        // HIPF-1678 maintainer decision, not a byte-equality guarantee).
+        if q8_0_gfx906_wide_head_selected(self.arch_caps.is_gfx906(), n, m, k) {
+            return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);
         }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all
         // 64 predicated batch slots per weight load at any `batch_size`, so a
@@ -55359,6 +55475,135 @@ mod tests {
             .unwrap();
         assert!(method.contains("q8_0_gfx906_few_row_selected("));
         assert!(method.contains("self.arch_caps.is_gfx906()"));
+    }
+
+    #[test]
+    fn q8_0_gfx906_wide_head_gate_boundaries_and_call_site() {
+        // Exhaustive over the boundary space (2*8*6*8 = 768 cases) against an
+        // independently written expression: every single-condition mutant
+        // (arch, n bound, m bound, k bound, alignment) flips at least one
+        // cell (verified by the HIPF-1733 re-review: 8/8 gate mutants
+        // killed across both gate tests).
+        for is_gfx906 in [false, true] {
+            for n in [0, 1, 2, 8, 16, 17, 64, usize::MAX] {
+                for m in [0, 32767, 32768, 32769, 202048, usize::MAX] {
+                    for k in [0, 32, 1536, 1537, 1568, 2592, 6656, usize::MAX] {
+                        let want = is_gfx906
+                            && n <= 16
+                            && m >= 32768
+                            && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
+                            && k % 32 == 0;
+                        assert_eq!(
+                            q8_0_gfx906_wide_head_selected(is_gfx906, n, m, k),
+                            want,
+                            "is_gfx906={is_gfx906} n={n} m={m} k={k}",
+                        );
+                    }
+                }
+            }
+        }
+        // Call-site pin: the arm fires inside `gemm_q8_0_batched_f32_chunked`
+        // BEFORE the scalar fallthrough. The few-row pin below is live now
+        // that HIPF-1663 (#1435) is merged into beta: it kills the wrong
+        // order (few-row arm above this arm) on CPU — verified by the
+        // HIPF-1776/1782/1799 re-reviews (wrong order fails with "head arm
+        // must sit before the HIPF-1663 few-row arm", right order passes;
+        // removing the pin lets the wrong order pass).
+        let source = include_str!("gemm.rs");
+        let method = source
+            .split("pub fn gemm_q8_0_batched_f32_chunked(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        let arm = method.find("q8_0_gfx906_wide_head_selected(").unwrap();
+        let fallthrough = method
+            .find("self.gemm_q8_0_batched(a_raw, x, y, m, k, n)")
+            .unwrap();
+        assert!(
+            arm < fallthrough,
+            "head arm must sit before the scalar fallthrough"
+        );
+        assert!(method.contains("return self.gemm_q8_0_batched_wide_exact(a_raw, x, y, m, k, n);"));
+        // HIPF-1663 is merged into beta, so the few-row arm must be present:
+        // fail loudly (not silently pass) if its call is ever renamed or
+        // reformatted (HIPF-1799 N2).
+        let few_row = method
+            .find("if q8_0_gfx906_few_row_selected(")
+            .expect("HIPF-1663 few-row arm present");
+        assert!(
+            arm < few_row,
+            "head arm must sit before the HIPF-1663 few-row arm"
+        );
+    }
+
+    #[test]
+    fn hfq4g256_gfx906_mmq_gate_boundaries_and_call_site() {
+        // Exhaustive over the boundary space (2*9*6*7*2*2 = 3,024 cases)
+        // against an independently written expression (verified by the
+        // HIPF-1733 re-review: all single-condition gate mutants killed).
+        for is_gfx906 in [false, true] {
+            for b in [0, 1, 3, 4, 5, 16, 17, 192, usize::MAX] {
+                for m in [0, 6655, 6656, 6657, 19968, usize::MAX] {
+                    for k in [0, 256, 6655, 6656, 6657, 19968, usize::MAX] {
+                        for fp16_disabled in [false, true] {
+                            for capture in [false, true] {
+                                let want = is_gfx906
+                                    && (4..=16).contains(&b)
+                                    && m >= 6_656
+                                    && k >= 6_656
+                                    && k % 256 == 0
+                                    && !fp16_disabled
+                                    && !capture;
+                                assert_eq!(
+                                    hfq4g256_gfx906_mmq_selected(
+                                        is_gfx906,
+                                        b,
+                                        m,
+                                        k,
+                                        fp16_disabled,
+                                        capture
+                                    ),
+                                    want,
+                                    "is_gfx906={is_gfx906} b={b} m={m} k={k} \
+                                     fp16_disabled={fp16_disabled} capture={capture}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Call-site pin: the arm fires inside `gemm_hfq4g256_batched_lmhead`
+        // before the scalar fallthrough, and the `capture_mode` consult stays
+        // at the call site (the railgun-cert recording inventory counts the
+        // token there, SITES row `gemm_hfq4g256_batched_lmhead`).
+        let source = include_str!("gemm.rs");
+        let method = source
+            .split("pub fn gemm_hfq4g256_batched_lmhead(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        let arm = method.find("hfq4g256_gfx906_mmq_selected(").unwrap();
+        let fallthrough = method
+            .find("self.gemm_hfq4g256(a_raw, x, y, m, k, batch_size)")
+            .unwrap();
+        assert!(
+            arm < fallthrough,
+            "MQ4 arm must sit before the scalar fallthrough"
+        );
+        assert!(method.contains("self.graphs.capture_mode"));
+        // Arch-atom pin (HIPF-1733 N1): kills a call-site swap of
+        // `is_gfx906()` for another wave64 capability (e.g.
+        // `is_wave64_native()`, which differs on CDNA).
+        assert!(method
+            .contains("hfq4g256_gfx906_mmq_selected(\n            self.arch_caps.is_gfx906(),"));
+        assert!(method.contains(
+            "return self.gemm_hfq4g256_residual_mmq_gfx906(a_raw, x, y, m, k, batch_size);"
+        ));
     }
 
     #[test]
