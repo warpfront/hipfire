@@ -218,6 +218,7 @@ const Q8_ROWS_PER_CALL: usize = 8;
 
 /// Longer calls round activations and dequantised weights to F16; the
 /// `q8_batched_legacy` flag brings the exact loop back.
+// selector-receipt: receipts/selectors/nemochonk_q8_matrix_min_rows.json
 const Q8_MATRIX_MIN_ROWS: usize = 9;
 
 fn q8_matrix_route(rows: usize, k: usize, has_wmma: bool, legacy: bool) -> bool {
