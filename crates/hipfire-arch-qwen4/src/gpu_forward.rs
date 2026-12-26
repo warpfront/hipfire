@@ -1125,13 +1125,18 @@ pub(crate) struct Moe35bPlanFacts {
     /// few-row grouped chain of the load runs the seed-matched split gate/up and the ninepath
     /// down, whose every row is the single-row decode (`GroupedExact`).
     pub(crate) grouped_exact_tables: bool,
+    /// Every MoE layer has built `Q8G256` decode copies for the five slots `BatchedRows`
+    /// requires (`shared_gate`, `shared_up`, `shared_down`, `router`, `selector`: slots `4..=8`).
+    /// False when an `.hc8` sidecar keeps router/selector in exact BF16 or decode copies were not
+    /// built.
+    pub(crate) batched_rows_q8g: bool,
     /// Rows the verify scratch allocated (the spec logit rows).
     pub(crate) allocated_rows: usize,
 }
 
 /// The verify plan of a load for the production single-GPU 35B geometry: on gfx1201
-/// `BatchedRows { max_rows: min(8, allocated) }`; on gfx1151 `GroupedExact` of the same rows
-/// when the expert tables admit the seed-matched grouped chain
+/// `BatchedRows { max_rows: min(8, allocated) }` when `batched_rows_q8g` holds; on gfx1151
+/// `GroupedExact` of the same rows when the expert tables admit the seed-matched grouped chain
 /// ([`Moe35bPlanFacts::grouped_exact_tables`]); `Unqualified` for everything else. The
 /// per-cell promotion table ([`moe35b_cell_qualified`]) is separate: the plan says the route
 /// exists on this load, the table says the cell passed its gates.
@@ -1151,11 +1156,15 @@ pub(crate) fn moe35b_verify_plan_of(facts: &Moe35bPlanFacts) -> Moe35bVerifyPlan
     }
     let max_rows = max_rows as u8;
     match facts.arch {
-        Some(Moe35bCellArch::Gfx1201) => Moe35bVerifyPlan::BatchedRows { max_rows },
+        Some(Moe35bCellArch::Gfx1201) if facts.batched_rows_q8g => {
+            Moe35bVerifyPlan::BatchedRows { max_rows }
+        }
         Some(Moe35bCellArch::Gfx1151) if facts.grouped_exact_tables => {
             Moe35bVerifyPlan::GroupedExact { max_rows }
         }
-        Some(Moe35bCellArch::Gfx1151) | None => Moe35bVerifyPlan::Unqualified,
+        Some(Moe35bCellArch::Gfx1201 | Moe35bCellArch::Gfx1151) | None => {
+            Moe35bVerifyPlan::Unqualified
+        }
     }
 }
 
@@ -18388,6 +18397,17 @@ impl Qwen4GpuForward {
                     .iter()
                     .flatten()
                     .all(Qwen4MoeLayerRuntime::moe35b_uniform_mq4_experts),
+            batched_rows_q8g: self.moe_count() > 0
+                && self.moe.iter().enumerate().all(|(layer, moe)| {
+                    moe.is_none()
+                        || (4..DECODE_Q8_PER_LAYER).all(|slot| {
+                            self.decode_q8
+                                .get(layer * DECODE_Q8_PER_LAYER + slot)
+                                .is_some_and(|copy| {
+                                    decode_copy_is_built(copy) && copy.dtype == DType::Q8G256
+                                })
+                        })
+                }),
             allocated_rows,
         }
     }
@@ -23607,6 +23627,7 @@ mod row_exact_verify_tests {
             no_taps: true,
             bindings_equal: true,
             grouped_exact_tables: true,
+            batched_rows_q8g: true,
             allocated_rows: 8,
         }
     }
@@ -23650,7 +23671,7 @@ mod row_exact_verify_tests {
                 "{allocated} allocated rows"
             );
         }
-        let refusals: [fn(&mut Moe35bPlanFacts); 7] = [
+        let refusals: [fn(&mut Moe35bPlanFacts); 8] = [
             |f| f.moe_35b = false,
             |f| f.arch = None,
             |f| f.single_gpu = false,
@@ -23658,6 +23679,7 @@ mod row_exact_verify_tests {
             |f| f.no_cpu_experts = false,
             |f| f.no_taps = false,
             |f| f.bindings_equal = false,
+            |f| f.batched_rows_q8g = false,
         ];
         for (index, refuse) in refusals.iter().enumerate() {
             let mut facts = qualified_facts();
