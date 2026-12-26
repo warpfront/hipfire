@@ -1312,39 +1312,75 @@ fn forward_rows_impl(
     }
     if let Some(l) = lanes {
         if per_token_hidden_out.is_none() {
-            // Lane rows take the one-row decode's head per row (its gemv, not the
-            // batched/per-row-download head below): 2.4 ms a row instead of 7.6
-            // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
             let out = l
                 .head
                 .ok_or("gemma4 lane rows without hidden rows take a head")?;
             let vocab = cfg.vocab_size;
-            let lm_head = weights.lm_head.dispatch_ref();
-            let geo = Geometry::eager(cfg);
-            let rows = (0..lane_rows)
-                .map(|i| {
-                    Ok((
-                        x.sub_offset((prefill_rows + i) * dim, dim),
-                        out.logits.try_sub_offset(i * vocab, vocab)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let mut head_steps = Vec::with_capacity(3 * lane_rows);
-            for (i, (x_row, logits_row)) in rows.iter().enumerate() {
-                if i < 64 && (l.active_mask & (1u64 << i)) == 0 {
-                    continue;
+            if is_mixed && weights.lm_head.gpu_dtype == DType::Q8_0 && gpu.arch_caps.is_gfx1151() {
+                // Mixed tick on gfx1151 (HIPF-1611): one norm over the lane
+                // rows, one batched Q8 head read for all of them (chunked at
+                // the few-row route), one softcap, one device argmax. The
+                // vocabulary weights are read once per chunk instead of once
+                // per row. The arch gate matters: on gfx1151 the chunked
+                // dispatch is bitwise-equal to the per-row gemv (tests/
+                // lane_head_hw.rs), while other archs can fall back to the
+                // scalar batched GEMM, whose reduction order differs at
+                // K <= 1536 (HIPF-1690). The prompt's last row keeps the
+                // single-row head below (Gate E1 compares its logits
+                // bit-for-bit). The pure lane forward keeps the per-row head
+                // (HIPF-545). The full output span is checked once up front
+                // so the chunk sub_offsets below cannot panic on a short
+                // buffer (HIPF-1690 N1; the per-row arm returns Err via
+                // try_sub_offset).
+                out.logits
+                    .try_sub_offset(0, lane_rows * vocab)
+                    .map_err(|e| format!("gemma4 lane head logits span: {e}"))?;
+                let normed = bufs.alloc(lane_rows * dim, "lane_head_normed")?;
+                let x_lanes = x.sub_offset(prefill_rows * dim, lane_rows * dim);
+                gpu.rmsnorm_batched(&x_lanes, &weights.final_norm, &normed, lane_rows, dim, eps)
+                    .map_err(|e| format!("gemma4 lane head rmsnorm: {e:?}"))?;
+                q8_head_rows(gpu, &weights.lm_head, &normed, &out.logits, lane_rows, true)
+                    .map_err(|e| format!("gemma4 lane head batched: {e}"))?;
+                if cfg.final_logit_softcapping > 0.0 {
+                    gpu.logit_softcap_f32(
+                        &out.logits,
+                        lane_rows * vocab,
+                        cfg.final_logit_softcapping,
+                    )
+                    .map_err(|e| format!("gemma4 lane head softcap: {e:?}"))?;
                 }
-                head(
-                    &geo,
-                    &weights.final_norm,
-                    &lm_head,
-                    x_row,
-                    &state.tmp,
-                    logits_row,
-                    &mut head_steps,
-                );
+            } else {
+                // Lane rows take the one-row decode's head per row (its gemv, not the
+                // batched/per-row-download head below): 2.4 ms a row instead of 7.6
+                // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
+                let lm_head = weights.lm_head.dispatch_ref();
+                let geo = Geometry::eager(cfg);
+                let rows = (0..lane_rows)
+                    .map(|i| {
+                        Ok((
+                            x.sub_offset((prefill_rows + i) * dim, dim),
+                            out.logits.try_sub_offset(i * vocab, vocab)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let mut head_steps = Vec::with_capacity(3 * lane_rows);
+                for (i, (x_row, logits_row)) in rows.iter().enumerate() {
+                    if i < 64 && (l.active_mask & (1u64 << i)) == 0 {
+                        continue;
+                    }
+                    head(
+                        &geo,
+                        &weights.final_norm,
+                        &lm_head,
+                        x_row,
+                        &state.tmp,
+                        logits_row,
+                        &mut head_steps,
+                    );
+                }
+                execute_steps(gpu, &ctx, &head_steps)
+                    .map_err(|e| format!("gemma4 lane head: {e}"))?;
             }
-            execute_steps(gpu, &ctx, &head_steps).map_err(|e| format!("gemma4 lane head: {e}"))?;
             if let Some(top1) = out.top1 {
                 gpu.argmax_f32_batched(out.logits, top1, vocab, lane_rows)
                     .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
