@@ -2963,7 +2963,6 @@ pub fn generate(
                 assistant_prefix,
                 think_mode,
                 user_explicit_sampling,
-                cactus_delta,
             );
             crate::dense::generate_gemma4(
                 m,
@@ -2990,6 +2989,7 @@ pub fn generate(
                 tools,
                 messages_history,
                 logprobs_top_k,
+                cactus_delta,
             );
             return;
         }
@@ -2999,7 +2999,6 @@ pub fn generate(
                 budget_alert_text,
                 assistant_prefix,
                 user_explicit_sampling,
-                cactus_delta,
             );
             let _ = (
                 repeat_penalty,
@@ -3025,6 +3024,7 @@ pub fn generate(
                 tools,
                 messages_history,
                 request_seed,
+                cactus_delta,
             );
             return;
         }
@@ -3973,6 +3973,7 @@ pub fn generate(
                 max_tokens,
                 request_seed,
                 false,
+                cactus_delta,
             ) {
                 return;
             }

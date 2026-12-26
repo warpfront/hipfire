@@ -745,6 +745,7 @@ pub fn try_run_dots_text_engine(
     max_tokens: usize,
     request_seed: u32,
     opened: bool,
+    cactus_delta: f32,
 ) -> bool {
     if !super::runs_on_engine(GenerationRoute::DotsOcr) {
         return false;
@@ -786,7 +787,7 @@ pub fn try_run_dots_text_engine(
             &sampler,
             u64::from(request_seed),
             false,
-            0.0,
+            cactus_delta,
         );
         super::spec::SpecRequest {
             config,

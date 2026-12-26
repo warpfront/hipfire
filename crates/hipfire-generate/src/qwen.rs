@@ -4566,7 +4566,7 @@ pub(crate) fn qwen_spec_config(
         top_p: sampler.top_p,
         top_k: sampler.top_k,
         min_p: sampler.min_p.unwrap_or(0.0),
-        cactus_delta,
+        cactus_delta: 0.0,
         rng_seed: seed,
         allow_ngram_modifier: mtp
             && !pp_mesh
@@ -4579,6 +4579,8 @@ pub(crate) fn qwen_spec_config(
         logprobs: false,
         penalty_generated_only,
     }
+    // Engine and legacy (`generate_spec`) share this normalization.
+    .with_cactus_delta(cactus_delta)
 }
 
 /// The Qwen spec route's speculative `done` fields for an engine-loop
