@@ -49,6 +49,23 @@ pub const EP_A8_ROTATE128_SYMBOL: &str = "qwen4_moe_rotate128_i8";
 /// Module and entries of the gate/up GEMM with the rotate128 down producer folded into its epilogue
 /// (glue fold sub-fold `c`, [`Gpu::gemm_qwen4_moe_gate_up_silu_a8_rot_sym`]).
 pub const EP_A8_ROT_MODULE: &str = "qwen4_moe_ep_a8_rot_gfx12";
+/// Module of the optimized small-M / verify A8 MoE entries (fused gate/up + rotate128 for both
+/// non-planar QT44 and drop-zero planar, plus vectorized b128 down GEMM).
+pub const EP_A8_OPT_MODULE: &str = "qwen4_moe_ep_a8_opt_gfx12";
+/// Module of the 6.125 bpw symmetric planar W6 (`W6G256` / `W6G128`) A8 MoE WMMA entries.
+pub const EP_A8_W6_MODULE: &str = "qwen4_moe_ep_a8_w6_gfx12";
+/// Module of the 5.125 bpw symmetric planar W5 (`W5G256` / `W5G128`) A8 MoE WMMA entries.
+pub const EP_A8_W5_MODULE: &str = "qwen4_moe_ep_a8_w5_gfx12";
+
+/// Developer kill switch for the optimized fused gate/up + rotate128 + b128 down A8 route
+/// (`=0` disables for A/B comparison against the legacy unfused A8 chain; default on).
+pub const QWEN4_MOE_OPT_ROT_ENV: &str = "HIPFIRE_QWEN4_MOE_OPT_ROT";
+
+static EP_A8_OPT_ROT_ENABLED: LazyLock<bool> = LazyLock::new(|| {
+    hipfire_config::developer_var(QWEN4_MOE_OPT_ROT_ENV)
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+});
 
 /// `block_i8_128` bytes (`float d; int s; signed char qs[128]`).
 const BLOCK_I8_128_BYTES: usize = 136;
@@ -110,6 +127,81 @@ pub fn ep_a8_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
     })
 }
 
+/// Symbol of the optimized fused gate/up + rotate128 entry (both non-planar QT44 and planar).
+pub fn ep_a8_opt_gate_up_rot_symbol(planar: bool, nt: usize) -> Option<&'static str> {
+    Some(match (planar, nt) {
+        (false, 1) => "qwen4_moe_ep_a8_opt_gate_up_rot_nt1",
+        (false, 2) => "qwen4_moe_ep_a8_opt_gate_up_rot_nt2",
+        (true, 1) => "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt1",
+        (true, 2) => "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the optimized vectorized b128 down entry (both non-planar QT53 and planar).
+pub fn ep_a8_opt_down_symbol(planar: bool, nt: usize) -> Option<&'static str> {
+    Some(match (planar, nt) {
+        (false, 1) => "qwen4_moe_ep_a8_opt_down_nt1",
+        (false, 2) => "qwen4_moe_ep_a8_opt_down_nt2",
+        (true, 1) => "qwen4_moe_ep_a8_opt_down_planar_nt1",
+        (true, 2) => "qwen4_moe_ep_a8_opt_down_planar_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W6 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_w6_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w6_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_w6_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W6 planar unfused gate/up entry.
+pub fn ep_a8_w6_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w6_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_w6_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W6 planar down entry.
+pub fn ep_a8_w6_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w6_down_nt1",
+        2 => "qwen4_moe_ep_a8_w6_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_w5_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_w5_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar unfused gate/up entry.
+pub fn ep_a8_w5_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_w5_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the W5 planar down entry.
+pub fn ep_a8_w5_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_w5_down_nt1",
+        2 => "qwen4_moe_ep_a8_w5_down_nt2",
+        _ => return None,
+    })
+}
 /// Tile-run width of a launch of `grouped_rows` grouped rows: one 16-slot tile per CTA below two tiles'
 /// worth of work, two tiles per CTA (the weight stream is read once per pair) from there.
 pub fn ep_a8_select_nt(_down: bool, grouped_rows: usize) -> usize {
@@ -296,6 +388,28 @@ impl Gpu {
             .map(|buf| buf.size().min(self.scratch.int8_mmq_x_scratch_bytes));
         ep_a8_scratch_ready(usable, rows, k_top, hidden, intermediate)
     }
+
+    /// Whether the dedicated down int8 sidecar (`int8_mmq_down_x_scratch`) is already reserved to
+    /// hold `total_slots` flat slots of width `intermediate`, so the fused gate/up + rotate128
+    /// epilogue never grows or relocates the buffer (safe during both eager runs and Redline
+    /// recording).
+    pub fn qwen4_moe_a8_down_scratch_ready(&self, total_slots: usize, intermediate: usize) -> bool {
+        if intermediate == 0 || intermediate % 128 != 0 || total_slots == 0 {
+            return false;
+        }
+        let Some(need) = (intermediate / 128)
+            .checked_mul(total_slots)
+            .and_then(|blocks| blocks.checked_mul(BLOCK_I8_128_BYTES))
+        else {
+            return false;
+        };
+        let usable = self
+            .scratch
+            .int8_mmq_down_x_scratch
+            .as_ref()
+            .map(|buf| buf.size().min(self.scratch.int8_mmq_down_x_scratch_bytes));
+        usable.is_some_and(|have| have >= need)
+    }
 }
 
 fn err(what: &str) -> HipError {
@@ -303,7 +417,9 @@ fn err(what: &str) -> HipError {
 }
 
 fn first_launch_receipt(stage: usize, line: impl FnOnce() -> String) {
-    static SEEN: [AtomicBool; 3] = [
+    static SEEN: [AtomicBool; 5] = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
@@ -454,8 +570,91 @@ impl Gpu {
                     .ok_or_else(|| err("prewarm: unbuilt down tile-run width"))?;
                 self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
             }
+            for nt in EP_A8_GATE_UP_NTS {
+                let func = ep_a8_opt_gate_up_rot_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt opt gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let func = ep_a8_opt_down_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt opt down tile-run width"))?;
+                self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
+            }
         }
+        self.prewarm_qwen4_moe_wide_experts(
+            self.expert_layout == crate::Qwen4ExpertLayout::W5,
+            self.expert_layout == crate::Qwen4ExpertLayout::W6,
+        )?;
         self.prewarm_moe_down_combine()
+    }
+
+    /// Prewarm W5 (`W5G256`/`W5G128`) and/or W6 (`W6G256`/`W6G128`) A8 WMMA and K8 GEMV modules
+    /// from the layer dtypes actually present in the model (including hybrid W5/W6/MQ4 loads,
+    /// where the uniform `w5_experts`/`w6_experts` device flags are false). Exact gfx1201 only.
+    pub fn prewarm_qwen4_moe_wide_experts(&mut self, w5: bool, w6: bool) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1201() || (!w5 && !w6) {
+            return Ok(());
+        }
+        self.bind_thread()?;
+        if w6 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_w6_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w6 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f_rot)?;
+                let f_gu = ep_a8_w6_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w6 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_w6_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w6 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_w6g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_w6g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_w6g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_w6g128_moe_ninepath_d4_gfx1201",
+                "gemv_w6g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_w6g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_w6_moe_k8_gfx12",
+                    kernels::GEMV_W6_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if w5 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_w5_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_rot)?;
+                let f_gu = ep_a8_w5_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_w5_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt w5 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_w5g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_w5g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_w5g128_moe_ninepath_d4_gfx1201",
+                "gemv_w5g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_w5_moe_k8_gfx12",
+                    kernels::GEMV_W5_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Gate/up A8 producer of the EP chain: [`Gpu::qwen4_moe_rotate256_i4`]'s FWHT256 with the
@@ -665,11 +864,285 @@ impl Gpu {
         x_row_div: usize,
     ) -> bool {
         self.arch == "gfx1201"
-            && self.mq4_experts_planar
+            && self.mq4_experts_planar()
             && !self.graphs.capture_mode
             && !self.replay.is_recording()
             && ep_a8_gate_up_rot_shape_ok(m, k, down_k, grouped_rows, x_row_div)
             && ep_a8_down_shape_ok(down_m, down_k, grouped_rows, 1)
+    }
+
+    /// Whether the optimized fused gate/up + rotate128 + vectorized b128 down route applies:
+    /// exact gfx1201, both non-planar QT44/QT53 and drop-zero planar, not under HIP graph capture,
+    /// shapes admitted, and the dedicated down int8 sidecar already pre-reserved for `total_slots`
+    /// (so Redline recording and eager runs take the identical route with zero buffer reallocation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_moe_opt_rot_fold_applies(
+        &self,
+        m: usize,
+        k: usize,
+        down_m: usize,
+        down_k: usize,
+        grouped_rows: usize,
+        x_row_div: usize,
+        total_slots: usize,
+    ) -> bool {
+        *EP_A8_OPT_ROT_ENABLED
+            && self.arch_caps.is_gfx1201()
+            && !self.graphs.capture_mode
+            && self.qwen4_moe_a8_down_scratch_ready(total_slots, down_k)
+            && ep_a8_gate_up_rot_shape_ok(m, k, down_k, grouped_rows, x_row_div)
+            && ep_a8_down_shape_ok(down_m, down_k, grouped_rows, 1)
+    }
+
+    /// Optimized fused gate/up + SwiGLU + FWHT128 + A8 down-producer (`qwen4_moe_ep_a8_opt_gfx12`):
+    /// serves both non-planar QT44 (`MQ4G256V2`) and drop-zero planar (`MQ4G256V2P`) with vectorized
+    /// `global_load_b128` loads, leaving the flat-slot down sidecar pending for
+    /// [`Gpu::gemm_qwen4_moe_down_a8_opt_rot_sym`]. Redline-recordable when `int8_mmq_down` is
+    /// pre-reserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qwen4_moe_gate_up_silu_a8_opt_rot_sym(
+        &mut self,
+        ptrs: &GpuTensor,
+        tiles: &GpuTensor,
+        sorted: &GpuTensor,
+        xq: &Int8MmqPrepared,
+        m: usize,
+        k: usize,
+        x_row_div: usize,
+        grouped_rows: usize,
+        x_src_rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "gemm_qwen4_moe_gate_up_silu_a8_opt_rot_sym";
+        self.qwen4_moe_ep_a8_require(WHAT)?;
+        if !ep_a8_gate_up_rot_shape_ok(m, k, m / 2, grouped_rows, x_row_div) {
+            return Err(err(&format!(
+                "{WHAT}: need m % 256 == 0, k % 256 == 0, grouped_rows % 16 == 0"
+            )));
+        }
+        let total_slots = x_src_rows
+            .checked_mul(x_row_div)
+            .ok_or_else(|| err(&format!("{WHAT}: slot count overflows")))?;
+        if grouped_rows.max(total_slots).max(m).max(k) > (i32::MAX as usize) / 2 {
+            return Err(err(&format!("{WHAT}: extent exceeds 32-bit slot indices")));
+        }
+        self.bind_thread()?;
+        crate::moe::require_span(sorted, &[grouped_rows, 4], WHAT)?;
+        crate::moe::require_span(tiles, &[grouped_rows / 16, 4], WHAT)?;
+        let (generation, live) = self.scratch.int8_mmq_live();
+        let xp = xq.checked_ptr(generation, live, k, x_src_rows)?;
+        self.ensure_mq_signs_128()?;
+        let layout = self.expert_layout;
+        let planar = layout == crate::Qwen4ExpertLayout::Mq4Planar;
+        let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(false, grouped_rows));
+        let (module, src, func) = match layout {
+            crate::Qwen4ExpertLayout::W6 => {
+                let f = ep_a8_w6_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::W5 => {
+                let f = ep_a8_w5_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
+                let f = ep_a8_opt_gate_up_rot_symbol(planar, nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
+            }
+        };
+        self.ensure_kernel(module, src, func)?;
+        self.scratch.int8_mmq_down_pending = None;
+        let reservation = self.reserve_int8_mmq_down(m / 2, total_slots)?;
+        let ep = ptrs.buf.as_ptr();
+        let tp = tiles.buf.as_ptr();
+        let sp = sorted.buf.as_ptr();
+        let dp = reservation.ptr();
+        let s1 = self.scratch.mq_signs1_128.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.scratch.mq_signs2_128.as_ref().unwrap().buf.as_ptr();
+        let (mv, kv, dv, mt, xs, lv) = (
+            m as i32,
+            k as i32,
+            x_row_div as i32,
+            grouped_rows as i32,
+            x_src_rows as i32,
+            total_slots as i32,
+        );
+        let nev = moe_expert_table_len(ptrs);
+        let mut params: Vec<*mut c_void> = vec![
+            &ep as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &dp as *const _ as *mut c_void,
+            &s1 as *const _ as *mut c_void,
+            &s2 as *const _ as *mut c_void,
+            &mv as *const _ as *mut c_void,
+            &kv as *const _ as *mut c_void,
+            &dv as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &xs as *const _ as *mut c_void,
+            &nev as *const _ as *mut c_void,
+            &lv as *const _ as *mut c_void,
+        ];
+        let grid = [
+            (m / 2 / ROT_COLS_PER_CTA) as u32,
+            (grouped_rows / 16) as u32,
+            1,
+        ];
+        first_launch_receipt(3, || {
+            format!(
+                "stage=gate_up+rotate128(opt) entry={func} planar={planar} m={m} k={k} grouped_rows={grouped_rows} x_src_rows={x_src_rows}"
+            )
+        });
+        crate::moe_entry_log::moe_entry_receipt("gate_up", func, x_src_rows);
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemm",
+            func,
+            grouped_rows * (k / 2 + m)
+                + grouped_rows * k / 128 * BLOCK_I8_128_BYTES
+                + (m / 2 / 128) * total_slots * BLOCK_I8_128_BYTES,
+        );
+        let result = self.launch_maybe_blob(func, grid, [256, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(ep);
+            b.push_ptr(tp);
+            b.push_ptr(sp);
+            b.push_ptr(xp);
+            b.push_ptr(dp);
+            b.push_ptr(s1);
+            b.push_ptr(s2);
+            b.push_i32(mv);
+            b.push_i32(kv);
+            b.push_i32(dv);
+            b.push_i32(mt);
+            b.push_i32(xs);
+            b.push_i32(nev);
+            b.push_i32(lv);
+            b
+        });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result?;
+        self.scratch.int8_mmq_down_pending = Some(Int8MmqPrepared::from_reservation(reservation));
+        Ok(())
+    }
+
+    /// Vectorized `global_load_b128` down GEMM (`qwen4_moe_ep_a8_opt_gfx12`) consuming the pending
+    /// sidecar from [`Gpu::gemm_qwen4_moe_gate_up_silu_a8_opt_rot_sym`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_qwen4_moe_down_a8_opt_rot_sym(
+        &mut self,
+        ptrs: &GpuTensor,
+        tiles: &GpuTensor,
+        sorted: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        grouped_rows: usize,
+        x_src_rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "gemm_qwen4_moe_down_a8_opt_rot_sym";
+        let Some(pending) = self.scratch.int8_mmq_down_pending.take() else {
+            return Err(err(
+                "gemm_qwen4_moe_down_a8_opt_rot_sym: no fused gate/up sidecar is pending",
+            ));
+        };
+        self.qwen4_moe_ep_a8_require(WHAT)?;
+        if !ep_a8_down_shape_ok(m, k, grouped_rows, 1) {
+            return Err(err(&format!(
+                "{WHAT}: need m % 64 == 0, k % 128 == 0, grouped_rows % 16 == 0"
+            )));
+        }
+        crate::moe::require_span(y, &[grouped_rows, m, 2], WHAT)?;
+        crate::moe::require_span(sorted, &[grouped_rows, 4], WHAT)?;
+        crate::moe::require_span(tiles, &[grouped_rows / 16, 4], WHAT)?;
+        if grouped_rows.max(x_src_rows).max(m).max(k) > (i32::MAX as usize) / 2 {
+            return Err(err(&format!("{WHAT}: extent exceeds 32-bit slot indices")));
+        }
+        self.bind_thread()?;
+        let (generation, live) = self.scratch.int8_mmq_down_live();
+        let xp = pending.checked_ptr(generation, live, k, x_src_rows)?;
+        let layout = self.expert_layout;
+        let planar = layout == crate::Qwen4ExpertLayout::Mq4Planar;
+        let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(true, grouped_rows));
+        let (module, src, func) = match layout {
+            crate::Qwen4ExpertLayout::W6 => {
+                let f = ep_a8_w6_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::W5 => {
+                let f = ep_a8_w5_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
+                let f = ep_a8_opt_down_symbol(planar, nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
+            }
+        };
+        self.ensure_kernel(module, src, func)?;
+        let ep = ptrs.buf.as_ptr();
+        let tp = tiles.buf.as_ptr();
+        let sp = sorted.buf.as_ptr();
+        let yp = y.buf.as_ptr();
+        let (mv, kv, dv, mt, xs) = (
+            m as i32,
+            k as i32,
+            1i32,
+            grouped_rows as i32,
+            x_src_rows as i32,
+        );
+        let nev = moe_expert_table_len(ptrs);
+        let mut params: Vec<*mut c_void> = vec![
+            &ep as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &yp as *const _ as *mut c_void,
+            &mv as *const _ as *mut c_void,
+            &kv as *const _ as *mut c_void,
+            &dv as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &xs as *const _ as *mut c_void,
+            &nev as *const _ as *mut c_void,
+        ];
+        let grid = [(m / ROWS_PER_CTA) as u32, (grouped_rows / 16) as u32, 1];
+        first_launch_receipt(4, || {
+            format!(
+                "stage=down(opt) entry={func} planar={planar} m={m} k={k} grouped_rows={grouped_rows} x_src_rows={x_src_rows}"
+            )
+        });
+        crate::moe_entry_log::moe_entry_receipt("down", func, x_src_rows / 8);
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemm",
+            func,
+            grouped_rows * (k / 2 + m) + grouped_rows * k / 128 * BLOCK_I8_128_BYTES,
+        );
+        let result = self.launch_maybe_blob(func, grid, [128, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(ep);
+            b.push_ptr(tp);
+            b.push_ptr(sp);
+            b.push_ptr(xp);
+            b.push_ptr(yp);
+            b.push_i32(mv);
+            b.push_i32(kv);
+            b.push_i32(dv);
+            b.push_i32(mt);
+            b.push_i32(xs);
+            b.push_i32(nev);
+            b
+        });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
     }
 
     /// [`Gpu::gemm_qwen4_moe_gate_up_silu_a8_sym`] with the down producer ([`Gpu::qwen4_moe_rotate128_i8`])
@@ -692,7 +1165,7 @@ impl Gpu {
     ) -> HipResult<()> {
         const WHAT: &str = "gemm_qwen4_moe_gate_up_silu_a8_rot_sym";
         self.qwen4_moe_ep_a8_require(WHAT)?;
-        if !self.mq4_experts_planar {
+        if !self.mq4_experts_planar() {
             return Err(err(&format!("{WHAT}: planar experts only")));
         }
         if !ep_a8_gate_up_rot_shape_ok(m, k, m / 2, grouped_rows, x_row_div) {
@@ -863,15 +1336,39 @@ impl Gpu {
         if grouped_rows.max(x_src_rows).max(m).max(k) > (i32::MAX as usize) / 2 {
             return Err(err(&format!("{what}: extent exceeds 32-bit slot indices")));
         }
-        let planar = self.mq4_experts_planar;
+        let layout = self.expert_layout;
+        let planar = layout == crate::Qwen4ExpertLayout::Mq4Planar;
         let nt = (*EP_A8_NT).unwrap_or_else(|| ep_a8_select_nt(down, grouped_rows));
-        let func = if down {
-            ep_a8_down_symbol(planar, nt)
-        } else {
-            ep_a8_gate_up_symbol(planar, nt)
-        }
-        .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
-        self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+        let (module, src, func) = match layout {
+            crate::Qwen4ExpertLayout::W6 => {
+                let f = if down {
+                    ep_a8_w6_down_symbol(nt)
+                } else {
+                    ep_a8_w6_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_W6_MODULE, kernels::QWEN4_MOE_EP_A8_W6_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::W5 => {
+                let f = if down {
+                    ep_a8_w5_down_symbol(nt)
+                } else {
+                    ep_a8_w5_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_W5_MODULE, kernels::QWEN4_MOE_EP_A8_W5_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
+                let f = if down {
+                    ep_a8_down_symbol(planar, nt)
+                } else {
+                    ep_a8_gate_up_symbol(planar, nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, f)
+            }
+        };
+        self.ensure_kernel(module, src, func)?;
         let ep = ptrs.buf.as_ptr();
         let tp = tiles.buf.as_ptr();
         let sp = sorted.buf.as_ptr();

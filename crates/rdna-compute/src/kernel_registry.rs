@@ -3217,6 +3217,134 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 kernels::QWEN4_MOE_ROTATE128_I8_SRC,
                 ["qwen4_moe_rotate128_i8"]
             );
+            add!(
+                "qwen4_moe_ep_a8_opt_gfx12",
+                kernels::QWEN4_MOE_EP_A8_OPT_SRC,
+                [
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt1",
+                    "qwen4_moe_ep_a8_opt_gate_up_rot_planar_nt2",
+                    "qwen4_moe_ep_a8_opt_down_nt1",
+                    "qwen4_moe_ep_a8_opt_down_nt2",
+                    "qwen4_moe_ep_a8_opt_down_planar_nt1",
+                    "qwen4_moe_ep_a8_opt_down_planar_nt2",
+                ]
+            );
+            add!(
+                "qwen4_moe_ep_a8_w5_gfx12",
+                kernels::QWEN4_MOE_EP_A8_W5_SRC,
+                [
+                    "qwen4_moe_ep_a8_w5_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_w5_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_w5_gate_up_nt1",
+                    "qwen4_moe_ep_a8_w5_gate_up_nt2",
+                    "qwen4_moe_ep_a8_w5_down_nt1",
+                    "qwen4_moe_ep_a8_w5_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_w5_moe_k8_gfx12",
+                kernels::GEMV_W5_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_w5g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_w5g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_w5g128_moe_ninepath_d4_gfx1201",
+                    "gemv_w5g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
+                "qwen4_moe_ep_a8_w6_gfx12",
+                kernels::QWEN4_MOE_EP_A8_W6_SRC,
+                [
+                    "qwen4_moe_ep_a8_w6_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_w6_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_w6_gate_up_nt1",
+                    "qwen4_moe_ep_a8_w6_gate_up_nt2",
+                    "qwen4_moe_ep_a8_w6_down_nt1",
+                    "qwen4_moe_ep_a8_w6_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_w6_moe_k8_gfx12",
+                kernels::GEMV_W6_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_w6g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_w6g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_w6g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_w6g128_moe_ninepath_d4_gfx1201",
+                    "gemv_w6g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_w6g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
+                "gemv_mq4p_moe_k8_gfx12",
+                kernels::GEMV_MQ4P_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+                    "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201",
+                    "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201",
+                ]
+            );
+            add!(
+                "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
+                kernels::GEMV_MQ4G256V2P_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC,
+                [
+                    "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
+                    "gemv_mq4g256v2p_moe_gate_up_k2560_rows8_indexed_batched",
+                ]
+            );
+            // Symmetric-MQ6 x A8 trunk route (`gemm_mq6sym_i8.rs`, exact gfx1201): register both
+            // modules in the pack so sym-MQ6 trunk loads do not pay a ~3 s JIT stall on first request.
+            add!(
+                "gemv_mq6sym_i8_gfx1201",
+                kernels::GEMV_MQ6SYM_I8_GFX1201_SRC,
+                [
+                    "gemv_mq6sym_i8_rows_r1_gfx1201",
+                    "gemv_mq6sym_i8_rows_r1_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r2_gfx1201",
+                    "gemv_mq6sym_i8_rows_r2_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r3_gfx1201",
+                    "gemv_mq6sym_i8_rows_r3_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r4_gfx1201",
+                    "gemv_mq6sym_i8_rows_r4_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r5_gfx1201",
+                    "gemv_mq6sym_i8_rows_r5_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r6_gfx1201",
+                    "gemv_mq6sym_i8_rows_r6_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r7_gfx1201",
+                    "gemv_mq6sym_i8_rows_r7_bf16_gfx1201",
+                    "gemv_mq6sym_i8_rows_r8_gfx1201",
+                    "gemv_mq6sym_i8_rows_r8_bf16_gfx1201",
+                ]
+            );
+            add!(
+                "gemm_mq6sym_i8_gfx1201",
+                kernels::GEMM_MQ6SYM_I8_GFX1201_SRC,
+                [
+                    "gemm_mq6sym_i8_set_m32n16_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m32n16_gfx1201",
+                    "gemm_mq6sym_i8_set_m32n32_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m32n32_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n16_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m64n16_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n32_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m64n32_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n48_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m64n48_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n16y_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_m64n16y_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n16_x4_gfx1201",
+                    "gemm_mq6sym_i8_set_m32n32_x4_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n48_x4_gfx1201",
+                    "gemm_mq6sym_i8_set_m64n16y_x4_gfx1201",
+                    "gemm_mq6sym_i8_set_gfx1201",
+                    "gemm_mq6sym_i8_set_bf16_gfx1201",
+                ]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",
@@ -14030,12 +14158,25 @@ mod tests {
         // before ready like the split-K attention.
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
+        // Fused A8 MoE opt, W5/W6 planar codecs, drop-zero planar GEMV, and sym-MQ6 A8 trunk.
+        const QWEN4_W5_W6_OPT_ADDED_MODULES: [&str; 9] = [
+            "qwen4_moe_ep_a8_opt_gfx12",
+            "qwen4_moe_ep_a8_w5_gfx12",
+            "gemv_w5_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_w6_gfx12",
+            "gemv_w6_moe_k8_gfx12",
+            "gemv_mq4p_moe_k8_gfx12",
+            "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
+            "gemv_mq6sym_i8_gfx1201",
+            "gemm_mq6sym_i8_gfx1201",
+        ];
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
             .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
+            .chain(&QWEN4_W5_W6_OPT_ADDED_MODULES)
         {
             assert!(
                 by_name.contains_key(module),
@@ -14117,7 +14258,8 @@ mod tests {
                 + TOPK8_K2048_ADDED_MODULES.len()
                 + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
-                + EP_A8_CHAIN_ADDED_MODULES.len(),
+                + EP_A8_CHAIN_ADDED_MODULES.len()
+                + QWEN4_W5_W6_OPT_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
@@ -15383,7 +15525,7 @@ mod tests {
                     toks.push(T::Op(o));
                     i += 2;
                 } else {
-                    let o = ["(", ")", "!", "<", ">", "+", "-", "*", "/", "%"]
+                    let o = ["(", ")", "!", "<", ">", "+", "-", "*", "/", "%", "&", "|"]
                         .into_iter()
                         .find(|o| o.as_bytes()[0] == c)
                         .unwrap_or_else(|| panic!("unsupported #if token {c:?} in {expr:?}"));
@@ -15544,10 +15686,24 @@ mod tests {
                     }
                 }
             }
-            fn and(&mut self) -> i64 {
+            fn bit_and(&mut self) -> i64 {
                 let mut v = self.eq();
+                while self.eat("&") {
+                    v &= self.eq();
+                }
+                v
+            }
+            fn bit_or(&mut self) -> i64 {
+                let mut v = self.bit_and();
+                while self.eat("|") {
+                    v |= self.bit_and();
+                }
+                v
+            }
+            fn and(&mut self) -> i64 {
+                let mut v = self.bit_or();
                 while self.eat("&&") {
-                    let r = self.eq();
+                    let r = self.bit_or();
                     v = i64::from(v != 0 && r != 0);
                 }
                 v

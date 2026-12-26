@@ -2775,6 +2775,43 @@ fn qwen4_mtp_kept(spec: SpecLoadCfg, arch: &str, native_mtp: bool, routed_expert
         )
 }
 
+/// Whether a single-card discrete arch takes the residency-first prefill chunk search:
+/// `narrow_link_prefill_chunk_rows` (exact `gfx1100`), or exact `gfx1201` running an unsealed
+/// geometry (35B-A3B). Other discrete arches (`gfx906`, `gfx1030`, `gfx1200`) and sealed
+/// `gfx1201` loads (Flash-Next / decode-share) keep their requested chunk.
+fn qwen4_residency_first_arch_eligible(
+    arch: &str,
+    is_gfx1201: bool,
+    has_sealed_route: bool,
+) -> bool {
+    rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(arch).is_some()
+        || (is_gfx1201 && !has_sealed_route)
+}
+
+/// If any host-mapped native MTP routed expert uses a non-MQ4 planar codec (W6 qt=62/63 or W5
+/// qt=64/65), return its codec label so the loader can decline native MTP with a log line
+/// instead of failing the whole model load in `attach_mtp`.
+fn qwen4_mtp_host_mapped_non_mq4(
+    entries: &[hipfire_runtime::weight_manifest::WeightEntry],
+    quant_type_of: impl Fn(&str) -> Option<u8>,
+) -> Option<&'static str> {
+    for entry in entries {
+        if entry.residency != hipfire_runtime::weight_manifest::WeightResidency::HostMapped
+            || !entry.name.starts_with("mtp.")
+            || !(entry.name.ends_with(".mlp.experts.gate_up_proj")
+                || entry.name.ends_with(".mlp.experts.down_proj"))
+        {
+            continue;
+        }
+        match quant_type_of(&entry.name) {
+            Some(62 | 63) => return Some("W6"),
+            Some(64 | 65) => return Some("W5"),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The device bytes the applied `.hc8` sidecar frees on one EP rank
 /// ([`hipfire_arch_qwen4::expert_residency::ep_hc8_plan_saving`] over `hc8`, the sidecar's
 /// `(name, BF16 bytes, E4M3 bytes)` per tensor, empty for no sidecar or a pipeline band),
@@ -7590,7 +7627,25 @@ fn load_qwen4_rank_unscoped(
             }
             qwen4_apply_ep_embed_host(&mut manifest.weights, placement.ranks, &ctx.gpu.arch)
         }
-        None => false,
+        None => {
+            if hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()) {
+                let (declared, drop_zero) = hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
+                    manifest,
+                    &hfq,
+                    &ctx.gpu.arch,
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
+                manifest = declared;
+                if let hipfire_arch_qwen4::artifact::ExpertDropZero::Applied { entries } = drop_zero
+                {
+                    eprintln!(
+                        "  qwen4 expert drop-zero (single-card): {entries} routed expert stacks repack planar"
+                    );
+                }
+            }
+            false
+        }
     };
     let metadata = receipt.ple;
     // A dense FFN has no routed experts: its gate/up/down are ordinary
@@ -8328,17 +8383,20 @@ fn load_qwen4_rank_unscoped(
     // free sample is taken after the initialization.
     let slowlink_pre_init_free = std::cell::Cell::new(None::<u64>);
     // Residency-first prefill chunk. An exact gfx1100 on a measured narrow host link requests an
-    // 8192-row chunk, and the forward census sized for it (6195 MiB on the 35B) can push expert
-    // layers into host RAM that fit once the chunk is smaller. When the request does not place
-    // every trunk expert layer but a smaller rung of the admission ladder does, the load takes the
-    // largest such rung: the census, the S1 verdict, the lane store and the forward all read it
-    // (the forward's rung search starts from it and can only go lower), so the reservation is
-    // honoured. Only the unset-layer whole-layer `auto` placement on one discrete card takes part;
-    // an explicit chunk or layer count, a hot set, `whole-first`, a forced S1, expert parallelism,
-    // pipeline bands, unified memory and every arch without the narrow-link chunk default (which
-    // also keeps decode-share, admitted on exact gfx1201 only, out) keep their request.
-    // When no rung places every layer the request, its placement and the S1 selection are
-    // untouched.
+    // 8192-row chunk, and an exact gfx1201 running an unsealed geometry (35B-A3B, which has no
+    // sealed S1 route) requests a large chunk whose forward census can push expert layers into
+    // host RAM that fit once the chunk is smaller. When the request does not place every trunk
+    // expert layer but a smaller rung of the admission ladder does, the load takes the largest
+    // such rung: the census, the S1 verdict, the lane store and the forward all read it (the
+    // forward's rung search starts from it and can only go lower), so the reservation is honoured.
+    // Only the unset-layer whole-layer `auto` placement on one discrete card takes part; an
+    // explicit chunk or layer count, a hot set, `whole-first`, a forced S1, expert parallelism,
+    // pipeline bands, unified memory, sealed geometries on exact gfx1201 (keeping decode-share
+    // out), and every other arch (gfx906, gfx1030, gfx1200, gfx1151) keep their request. When no
+    // rung places every layer (or more layers under LAYERS_FIRST), the request and its placement
+    // are untouched.
+    let has_sealed_route =
+        hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(&manifest.weights, &config);
     let residency_first = if band.is_none()
         && ep.is_none()
         && ep_reserve.is_none()
@@ -8350,8 +8408,11 @@ fn load_qwen4_rank_unscoped(
         && hotset_path.is_none()
         && whole_first != hotsets::WholeFirstDecision::Active
         && slowlink_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Force
-        && rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
-            .is_some()
+        && qwen4_residency_first_arch_eligible(
+            &ctx.gpu.arch,
+            ctx.gpu.arch_caps.is_gfx1201(),
+            has_sealed_route,
+        )
         && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
     {
         let (free, _) = ctx
@@ -9555,27 +9616,51 @@ fn load_qwen4_rank_unscoped(
                 .map_err(|error| format!("qwen4: {error}"))?;
             eprintln!("{}{}", hotsets::LOG_PREFIX, plan.describe(resident));
         }
-        if native_mtp
-            && !crate::admission::qwen4_mtp_with_host_mapped_experts(ctx.spec, &ctx.gpu.arch, moved)
-        {
-            native_mtp = false;
-            eprintln!(
-                "{}",
-                hipfire_config::mtp_host_spill_decline_line(
-                    "qwen4 native",
-                    moved,
-                    expert_host_bytes,
-                    &format!("on {}", ctx.gpu.arch),
-                )
-            );
-            hipfire_config::load_summary::note(
-                hipfire_config::load_summary::Facet::SpecOff,
-                format!(
-                    "MTP off: {moved} expert tensors host-mapped on {} ({})",
-                    ctx.gpu.arch,
-                    hipfire_config::mtp_host_spill_reason()
-                ),
-            );
+        if native_mtp {
+            let mtp_non_mq4 = qwen4_mtp_host_mapped_non_mq4(&manifest.weights, |name| {
+                hipfire_arch_qwen4::stock_mtp_sidecar::Qwen4StockSources {
+                    base: &hfq,
+                    mtp: stock_mtp.as_ref().map(|bound| &bound.hfq),
+                }
+                .find_tensor_info(name)
+                .map(|info| info.quant_type)
+            });
+            if let Some(codec) = mtp_non_mq4 {
+                native_mtp = false;
+                eprintln!(
+                    "  qwen4: native MTP off (host-mapped MTP head experts use {codec}, which \
+                     requires VRAM residency); loading trunk without MTP"
+                );
+                hipfire_config::load_summary::note(
+                    hipfire_config::load_summary::Facet::SpecOff,
+                    format!(
+                        "MTP off: host-mapped MTP head experts use {codec} (requires VRAM residency)"
+                    ),
+                );
+            } else if !crate::admission::qwen4_mtp_with_host_mapped_experts(
+                ctx.spec,
+                &ctx.gpu.arch,
+                moved,
+            ) {
+                native_mtp = false;
+                eprintln!(
+                    "{}",
+                    hipfire_config::mtp_host_spill_decline_line(
+                        "qwen4 native",
+                        moved,
+                        expert_host_bytes,
+                        &format!("on {}", ctx.gpu.arch),
+                    )
+                );
+                hipfire_config::load_summary::note(
+                    hipfire_config::load_summary::Facet::SpecOff,
+                    format!(
+                        "MTP off: {moved} expert tensors host-mapped on {} ({})",
+                        ctx.gpu.arch,
+                        hipfire_config::mtp_host_spill_reason()
+                    ),
+                );
+            }
         }
     } else if embed_host {
         // A fully resident load pins only the embedding table (one copy per
@@ -9648,31 +9733,51 @@ fn load_qwen4_rank_unscoped(
         let host_bytes = hotset_host_bytes;
         let host_experts = 48 * 512 - plan.device_experts();
         let host_projections = host_experts * 2 + mtp_tensors;
-        if native_mtp
-            && !crate::admission::qwen4_mtp_with_host_mapped_experts(
+        if native_mtp {
+            let mtp_non_mq4 = qwen4_mtp_host_mapped_non_mq4(&manifest.weights, |name| {
+                hipfire_arch_qwen4::stock_mtp_sidecar::Qwen4StockSources {
+                    base: &hfq,
+                    mtp: stock_mtp.as_ref().map(|bound| &bound.hfq),
+                }
+                .find_tensor_info(name)
+                .map(|info| info.quant_type)
+            });
+            if let Some(codec) = mtp_non_mq4 {
+                native_mtp = false;
+                eprintln!(
+                    "  qwen4: native MTP off (host-mapped MTP head experts use {codec}, which \
+                     requires VRAM residency); loading trunk without MTP"
+                );
+                hipfire_config::load_summary::note(
+                    hipfire_config::load_summary::Facet::SpecOff,
+                    format!(
+                        "MTP off: host-mapped MTP head experts use {codec} (requires VRAM residency)"
+                    ),
+                );
+            } else if !crate::admission::qwen4_mtp_with_host_mapped_experts(
                 ctx.spec,
                 &ctx.gpu.arch,
                 host_projections,
-            )
-        {
-            native_mtp = false;
-            eprintln!(
-                "{}",
-                hipfire_config::mtp_host_spill_decline_line(
-                    "qwen4 native",
-                    host_projections,
-                    host_bytes,
-                    &format!("on {}", ctx.gpu.arch),
-                )
-            );
-            hipfire_config::load_summary::note(
-                hipfire_config::load_summary::Facet::SpecOff,
-                format!(
-                    "MTP off: {host_projections} expert tensors host-mapped on {} ({})",
-                    ctx.gpu.arch,
-                    hipfire_config::mtp_host_spill_reason()
-                ),
-            );
+            ) {
+                native_mtp = false;
+                eprintln!(
+                    "{}",
+                    hipfire_config::mtp_host_spill_decline_line(
+                        "qwen4 native",
+                        host_projections,
+                        host_bytes,
+                        &format!("on {}", ctx.gpu.arch),
+                    )
+                );
+                hipfire_config::load_summary::note(
+                    hipfire_config::load_summary::Facet::SpecOff,
+                    format!(
+                        "MTP off: {host_projections} expert tensors host-mapped on {} ({})",
+                        ctx.gpu.arch,
+                        hipfire_config::mtp_host_spill_reason()
+                    ),
+                );
+            }
         }
     }
     // Expert parallelism: this rank's fit line, at the split it applied.
@@ -21797,5 +21902,95 @@ mod qwen4_residency_first_tests {
         assert_eq!(observed.2, LAYER_EXPERTS);
         assert_eq!(observed.3.census.forward, census.2.census.forward);
         assert!(qwen4_auto_inputs(FREE, None).is_err());
+    }
+
+    #[test]
+    fn residency_first_arch_gate_admits_narrow_link_and_exact_gfx1201_unsealed_only() {
+        // Exact gfx1100 keeps its narrow-link chunk search for both sealed and unsealed geometries.
+        assert!(qwen4_residency_first_arch_eligible("gfx1100", false, true));
+        assert!(qwen4_residency_first_arch_eligible("gfx1100", false, false));
+        // Exact gfx1201 takes residency-first only for unsealed geometries (35B-A3B), keeping
+        // sealed Flash-Next (decode-share) on its requested chunk.
+        assert!(qwen4_residency_first_arch_eligible("gfx1201", true, false));
+        assert!(!qwen4_residency_first_arch_eligible("gfx1201", true, true));
+        // Other discrete and unified arches never enter the unsealed clause.
+        for arch in ["gfx906", "gfx1030", "gfx1200", "gfx1151"] {
+            assert!(
+                !qwen4_residency_first_arch_eligible(arch, false, false),
+                "{arch} must stay out of residency-first"
+            );
+            assert!(
+                !qwen4_residency_first_arch_eligible(arch, false, true),
+                "{arch} sealed must stay out of residency-first"
+            );
+        }
+    }
+
+    #[test]
+    fn mtp_host_mapped_non_mq4_detects_only_host_mapped_wide_mtp_experts() {
+        use hipfire_runtime::weight_manifest::{ShardPolicy, WeightEntry, WeightResidency};
+        let mk = |name: &str, residency: WeightResidency| {
+            let mut entry = WeightEntry::model(
+                name,
+                vec![256, 1024, 2048],
+                rdna_compute::DType::BF16,
+                ShardPolicy::Replicate,
+            );
+            entry.residency = residency;
+            entry
+        };
+        let host_mtp = vec![
+            mk(
+                "mtp.layers.0.mlp.experts.gate_up_proj",
+                WeightResidency::HostMapped,
+            ),
+            mk(
+                "mtp.layers.0.mlp.experts.down_proj",
+                WeightResidency::HostMapped,
+            ),
+        ];
+        // W6 (62/63) and W5 (64/65) host-mapped MTP experts trigger MTP auto-decline.
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&host_mtp, |_| Some(62)),
+            Some("W6")
+        );
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&host_mtp, |_| Some(63)),
+            Some("W6")
+        );
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&host_mtp, |_| Some(64)),
+            Some("W5")
+        );
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&host_mtp, |_| Some(65)),
+            Some("W5")
+        );
+        // Shipped MQ4 (44/53) host-mapped MTP experts stay eligible.
+        assert_eq!(qwen4_mtp_host_mapped_non_mq4(&host_mtp, |_| Some(44)), None);
+        // Resident W6 MTP experts keep MTP on.
+        let resident_mtp = vec![
+            mk(
+                "mtp.layers.0.mlp.experts.gate_up_proj",
+                WeightResidency::Resident,
+            ),
+            mk(
+                "mtp.layers.0.mlp.experts.down_proj",
+                WeightResidency::Resident,
+            ),
+        ];
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&resident_mtp, |_| Some(62)),
+            None
+        );
+        // Host-mapped trunk W6 experts are NOT MTP experts (they are refused by attach_forward).
+        let host_trunk = vec![mk(
+            "model.language_model.layers.39.mlp.experts.gate_up_proj",
+            WeightResidency::HostMapped,
+        )];
+        assert_eq!(
+            qwen4_mtp_host_mapped_non_mq4(&host_trunk, |_| Some(62)),
+            None
+        );
     }
 }

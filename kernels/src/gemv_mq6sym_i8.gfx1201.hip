@@ -628,10 +628,20 @@ extern "C" __global__ __launch_bounds__(128) void gemv_mq6sym_i8_rows_r##R##_dbg
 }
 #else
 // Test-only hook: -DS6_SUF=_name appends a suffix to every entry symbol (A/B variants in one
-// process); empty in production.
+// process); unset in production (direct token paste so the registry source parser expands it).
 #ifndef S6_SUF
-#define S6_SUF
-#endif
+#define S6_ENTRY(R)                                                                              \
+extern "C" __global__ __launch_bounds__(128) void gemv_mq6sym_i8_rows_r##R##_gfx1201(            \
+    const unsigned char* __restrict__ W, const block_i8_128* __restrict__ Xq,                   \
+    float* __restrict__ Y, int M, int K, int N) {                                               \
+    s6_body<R, false>(W, Xq, Y, M, K, N);                                                       \
+}                                                                                               \
+extern "C" __global__ __launch_bounds__(128) void gemv_mq6sym_i8_rows_r##R##_bf16_gfx1201(       \
+    const unsigned char* __restrict__ W, const block_i8_128* __restrict__ Xq,                   \
+    float* __restrict__ Y, int M, int K, int N) {                                               \
+    s6_body<R, true>(W, Xq, Y, M, K, N);                                                        \
+}
+#else
 #define S6_CAT4_(a, b, c, d) a##b##c##d
 #define S6_CAT4(a, b, c, d) S6_CAT4_(a, b, c, d)
 #define S6_ENTRY(R)                                                                              \
@@ -645,6 +655,7 @@ extern "C" __global__ __launch_bounds__(128) void S6_CAT4(gemv_mq6sym_i8_rows_r,
     float* __restrict__ Y, int M, int K, int N) {                                               \
     s6_body<R, true>(W, Xq, Y, M, K, N);                                                        \
 }
+#endif
 #endif
 
 S6_ENTRY(1)

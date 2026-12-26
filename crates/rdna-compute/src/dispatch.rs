@@ -1039,6 +1039,18 @@ pub enum DType {
     /// blocks. Same values and bytes as `Q8_0` (34 B per 32), records 16-byte aligned. `K % 256
     /// == 0`. Read only by the `qwen4_gemv_q8g` routes: every other consumer must refuse it.
     Q8G256,
+    /// W6-G256 (qt=62): FWHT-256 rotated 6.125 bpw symmetric planar W6 routed gate/up
+    /// (`[lo4: M*K/2][hi2: M*K/4][scales: M*(K/128)*2]`, `w = sc * (q - 32)`, 98 B/128 weights).
+    W6G256,
+    /// W6-G128 (qt=63): FWHT-128 rotated 6.125 bpw symmetric planar W6 routed down
+    /// (`[lo4: M*K/2][hi2: M*K/4][scales: M*(K/128)*2]`, `w = sc * (q - 32)`, 98 B/128 weights).
+    W6G128,
+    /// W5-G256 (qt=64): FWHT-256 rotated 5.125 bpw symmetric planar W5 routed gate/up
+    /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
+    W5G256,
+    /// W5-G128 (qt=65): FWHT-128 rotated 5.125 bpw symmetric planar W5 routed down
+    /// (`[lo4: M*K/2][hi1: M*K/8][scales: M*(K/128)*2]`, `w = sc * (q - 16)`, 82 B/128 weights).
+    W5G128,
 }
 
 impl DType {
@@ -1108,7 +1120,11 @@ impl DType {
             | DType::GgmlQ8_0
             | DType::GgmlIQ4XS
             | DType::HC8E4M3Row
-            | DType::Q8G256 => 1, // byte-level
+            | DType::Q8G256
+            | DType::W6G256
+            | DType::W6G128
+            | DType::W5G256
+            | DType::W5G128 => 1, // byte-level
         }
     }
 
@@ -1130,6 +1146,8 @@ impl DType {
             DType::Q8_0 => grouped(32, 34),
             DType::HFQ4G256 | DType::MQ4G256 | DType::MQ4G256V2 => grouped(256, 136),
             DType::MQ4G128V2 => grouped(128, 68),
+            DType::W6G256 | DType::W6G128 => grouped(128, 98),
+            DType::W5G256 | DType::W5G128 => grouped(128, 82),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1200,14 +1218,26 @@ impl DType {
         matches!(self, DType::MQ4G256V2P | DType::MQ4G128V2P)
     }
 
+    /// Whether this is one of the 6.125 bpw symmetric planar W6 routed-expert formats
+    /// (`W6G256` qt=62 gate/up, `W6G128` qt=63 down; 98 B per 128 weights effective).
+    pub fn is_w6(self) -> bool {
+        matches!(self, DType::W6G256 | DType::W6G128)
+    }
+
+    /// Whether this is one of the 5.125 bpw symmetric planar W5 routed-expert formats
+    /// (`W5G256` qt=64 gate/up, `W5G128` qt=65 down; 82 B per 128 weights effective).
+    pub fn is_w5(self) -> bool {
+        matches!(self, DType::W5G256 | DType::W5G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P => DType::MQ4G256V2,
-            DType::MQ4G128V2P => DType::MQ4G128V2,
+            DType::MQ4G256V2P | DType::W6G256 | DType::W5G256 => DType::MQ4G256V2,
+            DType::MQ4G128V2P | DType::W6G128 | DType::W5G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1734,6 +1764,37 @@ impl LabKernelFaultCountdown {
 /// helper that appends to `capture_blobs` without also recording into
 /// `self.replay` will silently truncate a retained tape — use
 /// `debug_assert_tape_parity` or compare the two counts in a test.
+/// Routed-expert quantization layout bound on the device for Qwen4 MoE kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Qwen4ExpertLayout {
+    /// Shipped `MQ4G256V2` / `MQ4G128V2` (qt44/qt53).
+    #[default]
+    Mq4,
+    /// DESIGN F1 drop-zero planar `MQ4G256V2P` / `MQ4G128V2P` (qt137/qt138).
+    Mq4Planar,
+    /// Symmetric planar 6-bit `W6G256` / `W6G128` (qt62/qt63).
+    W6,
+    /// Symmetric planar 5-bit `W5G256` / `W5G128` (qt64/qt65).
+    W5,
+}
+
+impl Qwen4ExpertLayout {
+    /// Map a routed-expert tensor [`DType`] to its device launcher layout.
+    pub const fn from_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::MQ4G256V2P | DType::MQ4G128V2P => Self::Mq4Planar,
+            DType::W6G256 | DType::W6G128 => Self::W6,
+            DType::W5G256 | DType::W5G128 => Self::W5,
+            _ => Self::Mq4,
+        }
+    }
+
+    /// Whether this layout uses a non-MQ4 wide codec (`W5` or `W6`).
+    pub const fn is_wide(self) -> bool {
+        matches!(self, Self::W5 | Self::W6)
+    }
+}
+
 pub struct Gpu {
     /// Reusable pinned landing buffer for [`Self::dtoh_stream_ordered`] (allocated at first
     /// use, grown only for a larger read, never shrunk). `None` until first use.
@@ -1768,11 +1829,9 @@ pub struct Gpu {
     /// allocated and zeroed on first use; the launch's last workgroup resets it, so it stays zero
     /// between launches. Eager launches only.
     pub(crate) moe_route_sync: Option<GpuTensor>,
-    /// The routed-expert weights this device reads through the Qwen4 MQ4 MoE
-    /// launchers are in the drop-zero planar layout (`DType::MQ4G256V2P` /
-    /// `MQ4G128V2P`, DESIGN F1) instead of the shipped qt44/qt53 layout. Set
-    /// once by the loader before any forward; every layer of the load shares one layout.
-    pub(crate) mq4_experts_planar: bool,
+    /// Routed-expert quantization layout bound on this device for Qwen4 MoE launchers
+    /// (`Mq4`, drop-zero planar `Mq4Planar`, or symmetric planar `W5`/`W6`).
+    pub(crate) expert_layout: Qwen4ExpertLayout,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3477,7 +3536,7 @@ impl Gpu {
             load_upload_stream: None,
             hc_pair_sync: None,
             moe_route_sync: None,
-            mq4_experts_planar: false,
+            expert_layout: Qwen4ExpertLayout::Mq4,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

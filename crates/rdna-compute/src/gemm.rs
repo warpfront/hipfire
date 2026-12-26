@@ -15037,7 +15037,7 @@ impl Gpu {
                 "gemm_mq4g256v2_moe_grouped_wmma_k2: wave32 WMMA required",
             ));
         }
-        let (kernel_name, kernel_src) = if self.mq4_experts_planar {
+        let (kernel_name, kernel_src) = if self.mq4_experts_planar() {
             // DESIGN F1: the drop-zero planar twin exists for the gfx12 source only.
             if !is_gfx12 {
                 return Err(hip_bridge::HipError::new(
@@ -50831,13 +50831,13 @@ impl Gpu {
                 1,
                 &format!(
                     "qwen4_moe_gu_few_pm_gfx1201: {} planar={} few={few} M={m} K={k} x_row_div={x_row_div} outside the module",
-                    self.arch, self.mq4_experts_planar
+                    self.arch, self.mq4_experts_planar()
                 ),
             ));
         }
         self.bind_thread()?;
         // DESIGN F1: the drop-zero planar twin module (same ABI, grid and arithmetic).
-        let planar = self.mq4_experts_planar;
+        let planar = self.mq4_experts_planar();
         let (module, src): (&'static str, &'static str) = if planar {
             (
                 "gemm_mq4g256v2p_moe_grouped_top10_o4_r8_x4",
@@ -50950,7 +50950,7 @@ impl Gpu {
     /// (M 1280, K 2560) and sealed top-10 grouping.
     pub fn moe_gu_few_pm_covers(&self, m: usize, k: usize, x_row_div: usize) -> bool {
         self.arch == "gfx1201"
-            && self.mq4_experts_planar
+            && self.mq4_experts_planar()
             && m == 1280
             && k == 2560
             && x_row_div == 10
@@ -51136,7 +51136,7 @@ impl Gpu {
         grouped_rows: usize,
     ) -> bool {
         self.arch == "gfx1201"
-            && self.mq4_experts_planar
+            && self.mq4_experts_planar()
             && m == 1280
             && k == 2560
             && x_row_div == 10
@@ -51210,12 +51210,12 @@ impl Gpu {
                 1,
                 &format!(
                     "qwen4_moe_gu_c8_pm_gfx1201: {} planar={} nodz={nodz} rows={x_src_rows} M={m} K={k} x_row_div={x_row_div} grouped_rows={grouped_rows} outside the module",
-                    self.arch, self.mq4_experts_planar
+                    self.arch, self.mq4_experts_planar()
                 ),
             ));
         }
         self.bind_thread()?;
-        let planar = self.mq4_experts_planar;
+        let planar = self.mq4_experts_planar();
         let (module, src, func) = if pm {
             (
                 "qwen4_moe_gu_c8_pm_gfx1201",
@@ -53149,7 +53149,7 @@ impl Gpu {
     /// ([`moe_sym_iu4_kernel`]).
     pub fn qwen4_moe_sym_kernel(&self) -> Option<&'static MoeSymIu4Kernel> {
         let kernel = moe_sym_iu4_kernel(&self.arch_caps, crate::expert_capabilities::QT_MQ4_XTS)?;
-        if self.mq4_experts_planar {
+        if self.mq4_experts_planar() {
             // DESIGN F1: drop-zero planar experts run the planar PM bundle (gfx1201 only).
             return (kernel.arch == "gfx1201").then_some(&MOE_SYM_IU4_GFX1201_MQ4_PLANAR);
         }
@@ -53198,19 +53198,32 @@ impl Gpu {
             .memset_d32_async(&y.buf, word as i32, n, self.active_stream.as_ref())
     }
 
+    /// Bind the routed-expert quantization layout (`Mq4`, `Mq4Planar`, `W5`, `W6`) read by
+    /// this device's Qwen4 MoE launchers.
+    pub fn set_expert_layout(&mut self, layout: crate::Qwen4ExpertLayout) {
+        self.expert_layout = layout;
+    }
+
+    /// Routed-expert quantization layout currently bound on this device.
+    pub fn expert_layout(&self) -> crate::Qwen4ExpertLayout {
+        self.expert_layout
+    }
+
     /// Declare that the routed-expert tensors this device's Qwen4 MQ4 MoE launchers read
     /// are in the drop-zero planar layout (`MQ4G256V2P` / `MQ4G128V2P`, DESIGN F1): the
-    /// decode, grouped F16/F32 and IU4 launchers then bind their planar kernels. Called
-    /// once by the loader before any forward; one layout for every layer of the load.
+    /// decode, grouped F16/F32 and IU4 launchers then bind their planar kernels.
     pub fn set_mq4_experts_planar(&mut self, planar: bool) {
-        self.mq4_experts_planar = planar;
+        if planar {
+            self.expert_layout = crate::Qwen4ExpertLayout::Mq4Planar;
+        } else if self.expert_layout == crate::Qwen4ExpertLayout::Mq4Planar {
+            self.expert_layout = crate::Qwen4ExpertLayout::Mq4;
+        }
     }
 
     /// Whether [`Gpu::set_mq4_experts_planar`] is in force.
     pub fn mq4_experts_planar(&self) -> bool {
-        self.mq4_experts_planar
+        self.expert_layout == crate::Qwen4ExpertLayout::Mq4Planar
     }
-
     /// Override `HIPFIRE_QWEN4_MOE32_GU` for this device (the byte oracle toggles it in one process).
     /// `0` off, `1` the byte-equal `g32` family, `2` the `_nodz` entries (no dead-slot zero stores;
     /// live rows byte-equal, which is all the unscatter reads).
@@ -53233,20 +53246,29 @@ impl Gpu {
         self.moe_down_dni
     }
 
-    /// Refuse a launcher that has no drop-zero planar twin while the device is bound to the
-    /// planar expert layout (it would decode the planar bytes as the shipped layout).
+    /// Refuse a launcher that has no drop-zero planar or W5/W6 twin while the device is bound to
+    /// a non-shipped expert layout (it would decode those bytes as the shipped MQ4 layout).
     pub(crate) fn require_shipped_mq4_experts(&self, what: &str) -> HipResult<()> {
-        if self.mq4_experts_planar {
-            return Err(hip_bridge::HipError::new(
+        match self.expert_layout {
+            crate::Qwen4ExpertLayout::Mq4 => Ok(()),
+            crate::Qwen4ExpertLayout::Mq4Planar => Err(hip_bridge::HipError::new(
                 1,
                 &format!(
                     "{what}: no drop-zero planar (MQ4G256V2P/MQ4G128V2P) twin; the device is \
                      bound to the planar expert layout (HIPFIRE_QWEN4_EXPERT_DROP_ZERO=0 keeps \
                      the shipped layout)"
                 ),
-            ));
+            )),
+            crate::Qwen4ExpertLayout::W5 | crate::Qwen4ExpertLayout::W6 => {
+                Err(hip_bridge::HipError::new(
+                    1,
+                    &format!(
+                        "{what}: no W5/W6 twin; the device is bound to wide planar routed experts \
+                         (W5/W6 requires exact gfx1201 and the A8 MoE route)"
+                    ),
+                ))
+            }
         }
-        Ok(())
     }
 
     fn qwen4_moe_sym_require(&self, what: &str) -> HipResult<&'static MoeSymIu4Kernel> {
@@ -55034,7 +55056,7 @@ impl Gpu {
         let grid = [(dims[0] / (64 * rr)) as u32, tiles_y, 1];
         self.bind_thread()?;
         let operands = crate::kernel_abi::moe_sym_bindings(
-            if self.mq4_experts_planar {
+            if self.mq4_experts_planar() {
                 crate::kernel_abi::MoeSymCodec::Mq4Planar
             } else {
                 crate::kernel_abi::MoeSymCodec::Mq4

@@ -198,6 +198,10 @@ dtype_table! {
     HC8E4M3Row = 67,
     // Qwen4 gfx1201 HC decode copy (Q8G256; never in a shared qwen35 weight file; additive tag).
     Q8G256 = 68,
+    // Qwen4 6.125 bpw symmetric planar W6 routed experts (qt 62/63; additive tags).
+    W6G256 = 73, W6G128 = 74,
+    // Qwen4 5.125 bpw symmetric planar W5 routed experts (qt 64/65; additive tags).
+    W5G256 = 75, W5G128 = 76,
 }
 
 fn embd_tag(f: EmbeddingFormat) -> SwResult<u8> {
