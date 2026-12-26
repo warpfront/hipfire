@@ -2598,12 +2598,16 @@ fn main() {
                                  default is withheld for this load (save-free verify keeps HIP)"
                             );
                         }
+                        // Staging can reduce the prior batch size to one. Restore its
+                        // actual loop on rollback, not a new decision from that size.
+                        let prior_loop = model.is_some() && hipfire_runtime::config::engine_loop();
                         hipfire_generate::engine::configure_load_replay_and_lanes(
                             &mut m,
                             &mut gpu,
                             arch,
                             attached.label(),
                             redline_default,
+                            parsed_continuous_batch_size,
                         );
                         // NOP pacing is certified for the gfx1201 Qwen3.5-dense
                         // retained tape only; MQ4R and every other retained
@@ -2730,10 +2734,7 @@ fn main() {
                                     Err(e) => Some(e),
                                 };
                                 // A deferred tp>1 prior keeps its own loop.
-                                hipfire_generate::engine::select_auto_loop(
-                                    model.as_ref(),
-                                    &gpu.arch,
-                                );
+                                hipfire_runtime::config::set_engine_loop_auto(prior_loop);
                                 let mut msg = format!(
                                     "load failed: continuous batch staging failed: {stage_err}. GPU: {}{}",
                                     gpu_memory_text(&gpu, free_mb, total_mb),
@@ -2789,7 +2790,7 @@ fn main() {
                             )
                         {
                             let rollback_err = hipfire_loader::unload_model(m, &mut gpu).err();
-                            hipfire_generate::engine::select_auto_loop(model.as_ref(), &gpu.arch);
+                            hipfire_runtime::config::set_engine_loop_auto(prior_loop);
                             let mut msg = format!(
                                 "load failed: {floor_err}{}",
                                 no_model_loaded_suffix(model.is_some())
@@ -2815,10 +2816,7 @@ fn main() {
                                 Err(prep_err) => {
                                     let rollback_err =
                                         hipfire_loader::unload_model(m, &mut gpu).err();
-                                    hipfire_generate::engine::select_auto_loop(
-                                        model.as_ref(),
-                                        &gpu.arch,
-                                    );
+                                    hipfire_runtime::config::set_engine_loop_auto(prior_loop);
                                     let mut msg = format!(
                                         "load failed: {prep_err}{}",
                                         no_model_loaded_suffix(model.is_some())
