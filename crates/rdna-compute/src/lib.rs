@@ -85,6 +85,7 @@ pub mod hc8;
 pub mod hc8_weight;
 pub mod hc_row_fold;
 pub mod head_lanes;
+pub mod index;
 pub mod inkling2_attention;
 pub mod inkling2_attention_prefill;
 pub mod inkling2_attention_window;

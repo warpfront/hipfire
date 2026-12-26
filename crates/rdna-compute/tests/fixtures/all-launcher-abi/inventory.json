@@ -164,7 +164,10 @@
     "kernels/src/qwen4_slab_union_plan.hip",
     "kernels/src/slowlink_prefill.hip",
     "kernels/src/rope.hip",
-    "kernels/src/rope_batched.hip"
+    "kernels/src/rope_batched.hip",
+    "kernels/src/nemochonk_moe_down.hip",
+    "kernels/src/nemochonk_moe_up.hip",
+    "kernels/src/nemochonk_router_top10.hip"
   ],
   "pm_emitters": [
     "crates/peacemaker-isa/src/kernels/cdna/fp8_moe_gate_up.rs",
@@ -506,6 +509,9 @@
     "crates/rdna-compute/src/gemma4_ext.rs::gemv_q8_0_moe_down_residual_scaled_k8_indexed": "`#[cfg(any())]` duplicate of the live gemma4 launcher in gemm.rs; never compiled"
   },
   "non_launching": {
+    "crates/rdna-compute/src/gemv.rs::nemochonk_moe_up_check": "pure host validator of Gpu::nemochonk_moe_up: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_up is checked",
+    "crates/rdna-compute/src/gemv.rs::nemochonk_moe_down_check": "pure host validator of Gpu::nemochonk_moe_down: names the kernel as the prefix of its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_moe_down is checked",
+    "crates/rdna-compute/src/moe.rs::nemochonk_router_top10_check": "pure host validator of Gpu::nemochonk_router_top10: names the kernel in its refusal texts, never loads or launches it; the live launch site in Gpu::nemochonk_router_top10 is checked",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_ensure": "GDN lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_f32 method contains the required independently checked live blob site.",
     "crates/rdna-compute/src/cdna/gfx942.rs::g942_gdn_lanes_capture_ensure": "GDN capture lanes module loader (ensure_kernel or ensure_embedded_kernel) only; never launches. The owner qwen4_gdn_lanes_step_capture_f32 method retains its independently checked live blob site; no symbol is exempted from live launch coverage.",
     "crates/rdna-compute/src/cdna/gfx942.rs::ensure_gdn_verify_kernel": "Selects the exact gfx942 verify entry and loads its module (or the original tensor_ops module off-target); never launches. Every capture/rollback/conv/gate caller retains its independently checked live launch site; no symbol is exempt from coverage.",

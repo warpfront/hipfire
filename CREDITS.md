@@ -21,6 +21,8 @@ The shape of this file is lifted from
 | [candle](https://github.com/huggingface/candle) | Hugging Face | Rust ML reference for tensor layout, safetensors import, and quantization-format plumbing. We do not depend on candle at runtime; it is the closest existing Rust-native reference for "what a clean inference engine looks like" and informs the engine crate's API shape. |
 | [Lucebox DFlash on ggml](https://www.lucebox.com/blog/dflash27b) | Lucebox | Standalone C++/ggml/CUDA DFlash for Qwen 3.5-27B on a single RTX 3090. Concrete published numbers to target, n_gen-aware bench methodology, and the shape of Path C (DDTree wire-up). |
 | [ds4](https://github.com/antirez/ds4) | antirez | Standalone C99 reference inference for DeepSeek V4 Flash. Source of truth for `crates/hipfire-arch-deepseek4`: MTP head wiring, Hyper-Connections head-reduction algebra, raw-SWA + compressed-KV cache layout, and the tail-only YaRN RoPE convention. Our forward pass matches its numeric outputs at temp=0 within FMA-order noise. |
+| [Radiance](https://codeberg.org/StillDeadcode/radiance) | StillDeadcode | Config validation checks for NemoChonk `params.json` follow Radiance 2.11.0 `mistrallarge5.cpp` (commit 127f1647) from the fork [m-max/radiance-halo-egpu](https://github.com/m-max/radiance-halo-egpu). |
+| [Crucible](https://github.com/jaedync/crucible-strix-halo) | jaedync | Architecture conventions for NemoChonk's GDP, wide residual, DSA and shortcut-MoE/MTP flags follow Crucible v0.50.0 `docs/NEMOCHONK_DESIGN.md`. |
 
 ## Rust Crates and Runtimes
 

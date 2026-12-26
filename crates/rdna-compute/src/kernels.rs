@@ -8369,6 +8369,64 @@ pub const GEMV_Q6K_SRC: &str = include_str!("../../../kernels/src/gemv_q6k.hip")
 /// RMSNorm: y[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)
 pub const RMSNORM_SRC: &str = include_str!("../../../kernels/src/rmsnorm.hip");
 
+/// NemoChonk three-stream wide residual read with RMSNorm.
+pub const NEMOCHONK_WIDE_READ_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_wide_read.hip");
+
+/// NemoChonk three-stream wide residual write with retention and gain.
+pub const NEMOCHONK_WIDE_WRITE_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_wide_write.hip");
+
+/// NemoChonk sequence convolution with a persistent newest-at-0 ring.
+pub const NEMOCHONK_CONV_SEQ_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_conv_seq.hip");
+
+/// NemoChonk per-token, per-head 64-wide GDP output norm.
+pub const NEMOCHONK_GDP_NORM_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_gdp_norm.hip");
+
+/// NemoChonk rank-3 GDP scan with persistent head-major state.
+pub const NEMOCHONK_GDP_SCAN_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_gdp_scan.hip");
+
+/// NemoChonk batched GDP decay and beta preparation.
+pub const NEMOCHONK_GDP_DECAY_BETA_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_gdp_decay_beta.hip");
+
+/// In-place squared ReLU-tanh activation.
+pub const RELU_CLAMP_SQ_SRC: &str = include_str!("../../../kernels/src/relu_clamp_sq.hip");
+
+/// NemoChonk score-biased top-10 router with sigmoid weights.
+pub const NEMOCHONK_ROUTER_TOP10_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_router_top10.hip");
+
+/// NemoChonk route-order combine, routed scale, and latent RMSNorm.
+pub const NEMOCHONK_COMB_NORM_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_comb_norm.hip");
+
+/// NemoChonk per-row layer normalization with weight and bias.
+pub const NEMOCHONK_LAYER_NORM_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_layer_norm.hip");
+
+/// NemoChonk causal sparse-index scoring over row-major keys.
+pub const NEMOCHONK_INDEX_SCORE_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_index_score.hip");
+
+/// NemoChonk exact top-k selection with ascending position output.
+pub const NEMOCHONK_INDEX_SELECT_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_index_select.hip");
+
+/// NemoChonk device-id row gather with bounds-checked zero fill.
+pub const NEMOCHONK_GATHER_ROWS_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_gather_rows.hip");
+
+/// NemoChonk indexed HFP4G32 up projection and squared activation.
+pub const NEMOCHONK_MOE_UP_SRC: &str = include_str!("../../../kernels/src/nemochonk_moe_up.hip");
+
+/// NemoChonk indexed HFP4G32 down projection in route order.
+pub const NEMOCHONK_MOE_DOWN_SRC: &str =
+    include_str!("../../../kernels/src/nemochonk_moe_down.hip");
+
 /// Decode twin of `rmsnorm_f32` (exact gfx1201 and gfx1151): grid n/256
 /// per row, every workgroup recomputes the row's rms bit-identically and
 /// writes its own 256 outputs. Not in-place.
