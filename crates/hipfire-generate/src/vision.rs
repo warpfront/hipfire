@@ -2467,10 +2467,12 @@ pub fn generate_vl_dots_ocr(
                 stamp: crate::qwen::qwen_spec_engine_done,
             }
         });
-        let protocol = crate::engine::plain::PlainWire {
-            eos: &eos,
-            include_total_ms: false,
-            cache_turn: false,
+        let protocol = |_primed_think| -> Box<dyn crate::engine::chatml::WireProtocol + '_> {
+            Box::new(crate::engine::plain::PlainWire {
+                eos: &eos,
+                include_total_ms: false,
+                cache_turn: false,
+            })
         };
         let request = crate::engine::run::Request {
             sampler,
@@ -3719,6 +3721,95 @@ fn expand_image_placeholders(
     Ok(out)
 }
 
+#[cfg(test)]
+mod lfm2_vl_expand_tests {
+    use super::{expand_image_placeholders, lfm2vl};
+    use hipfire_runtime::tokenizer::Tokenizer;
+    use hipfire_runtime::vision::{expand_placeholders_with_tokenizer, ImageFingerprint};
+
+    fn tokenizer() -> Tokenizer {
+        let mut specials: Vec<String> = [
+            "<image>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<|img_thumbnail|>",
+        ]
+        .map(String::from)
+        .to_vec();
+        for r in 1..=3 {
+            for c in 1..=3 {
+                specials.push(format!("<|img_row_{r}_col_{c}|>"));
+            }
+        }
+        let mut vocab: Vec<String> = specials
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!(r#""{s}": {i}"#))
+            .collect();
+        vocab.extend([r#""a": 100"#.to_string(), r#""b": 101"#.to_string()]);
+        let added: Vec<String> = specials
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!(r#"{{"id": {i}, "content": "{s}", "special": true}}"#))
+            .collect();
+        let json = format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{ {} }}, "merges": []}}, "added_tokens": [{}]}}"#,
+            vocab.join(", "),
+            added.join(", ")
+        );
+        Tokenizer::from_hf_json(&json).expect("test tokenizer")
+    }
+
+    /// The engine expands an image from its header probe and the load-time
+    /// spec; the tokens must equal the legacy route's (tile markers count from
+    /// 1, the thumbnail run comes last), for a tile grid and a single image.
+    #[test]
+    fn engine_expansion_matches_legacy() {
+        let tok = tokenizer();
+        let cfg = lfm2vl::VisionConfig::default();
+        let spec = lfm2vl::placeholder_spec(&tok).expect("VL markers");
+        let image = tok.special_token_id("<image>").unwrap();
+        let thumb = tok.special_token_id("<|img_thumbnail|>").unwrap();
+        for (h, w, tiled) in [(1000usize, 1500usize, true), (300, 400, false)] {
+            let plan = lfm2vl::image::plan_tiles(h, w, &cfg).unwrap();
+            let sub = |h, w| lfm2vl::image::SubImage {
+                pixels: Vec::new(),
+                h,
+                w,
+            };
+            let mut sub_images = Vec::new();
+            if plan.split {
+                for _ in 0..plan.grid_cols * plan.grid_rows {
+                    sub_images.push(sub(cfg.tile_size, cfg.tile_size));
+                }
+            }
+            if !plan.split || plan.thumbnail {
+                sub_images.push(sub(plan.new_h, plan.new_w));
+            }
+            let prepared = lfm2vl::Prepared {
+                sub_images,
+                grid_cols: plan.grid_cols,
+                grid_rows: plan.grid_rows,
+            };
+            let legacy =
+                expand_image_placeholders(&tok, &[100, image, 101], image, &prepared, &cfg)
+                    .unwrap();
+            assert_eq!(legacy.contains(&thumb), tiled, "{h}x{w}");
+            let geom = lfm2vl::probe_geometry(h, w, &cfg).unwrap();
+            let engine = expand_placeholders_with_tokenizer(
+                &tok,
+                &[100, u32::MAX, 101],
+                u32::MAX,
+                &spec,
+                &[geom],
+                &[ImageFingerprint::from_bytes(b"img")],
+            )
+            .unwrap();
+            assert_eq!(engine.tokens, legacy, "{h}x{w}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_lfm2_vl(
     m: &mut LoadedModel,
@@ -3742,6 +3833,14 @@ pub fn generate_lfm2_vl(
         seed,
         ..
     } = *params;
+    // Engine loop (HIPF-1289): the shared vision driver with the LFM2 text wire
+    // protocol. As for dots-ocr (HIPF-1047), image requests run on it only
+    // under explicit `generation.engine_loop = engine`, not under `auto`.
+    if crate::engine::runs_on_engine_explicit(route)
+        && crate::engine::lfm2::run_lfm2_vision(m, gpu, stdout, params)
+    {
+        return;
+    }
     if m.tokenizer.is_none() {
         emit_active_attempt_error(
             stdout,

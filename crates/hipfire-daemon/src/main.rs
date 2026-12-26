@@ -3831,15 +3831,26 @@ fn main() {
                     // otherwise. dots-OCR, Qwen4 and LFM2-VL render one
                     // self-contained turn per request, so a live conversation is
                     // always dropped first (the Qwen4 image handler also performs
-                    // its canonical cold reset). Must mirror the "reset" command
-                    // handler.
+                    // its canonical cold reset). On the engine loop, dots-OCR and
+                    // LFM2-VL plan media-aware reuse themselves. Must mirror the
+                    // "reset" command handler.
+                    let engine_vision = match vision_route {
+                        hipfire_loader::VisionRoute::DotsOcr => {
+                            hipfire_generate::engine::runs_on_engine_explicit(
+                                hipfire_generate::ar::GenerationRoute::DotsOcr,
+                            )
+                        }
+                        hipfire_loader::VisionRoute::Lfm2Vl => {
+                            hipfire_generate::engine::runs_on_engine_explicit(
+                                hipfire_generate::ar::GenerationRoute::LfmAr,
+                            )
+                        }
+                        _ => false,
+                    };
                     if !matches!(
                         vision_route,
                         hipfire_loader::VisionRoute::QwenVl | hipfire_loader::VisionRoute::None
-                    ) && !(vision_route == hipfire_loader::VisionRoute::DotsOcr
-                        && hipfire_generate::engine::runs_on_engine_explicit(
-                            hipfire_generate::ar::GenerationRoute::DotsOcr,
-                        ))
+                    ) && !engine_vision
                         && m.seq_pos > 0
                     {
                         eprintln!("[daemon/vl] non-zero seq_pos ({}) at VL dispatch — resetting conversation", m.seq_pos);

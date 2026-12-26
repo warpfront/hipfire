@@ -611,6 +611,71 @@ pub fn try_run_lfm2_engine(
     }
 }
 
+/// Run an LFM2-VL image request (arch_id 11) through the shared engine vision
+/// driver with the LFM2 wire protocol: the stream contract of the text route
+/// (think opener, multi-EOS, tool spans). `false`: the engine declined and the
+/// legacy route serves it. The caller already opened the stream.
+pub fn run_lfm2_vision(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut Stdout,
+    params: &crate::vision::GenerateVLParams<'_>,
+) -> bool {
+    let Some(state) = m.state.as_deref() else {
+        return false;
+    };
+    let eos = state.eos_ids();
+    let (tool_open_tok, tool_close_tok) = m.tokenizer.as_ref().map_or((None, None), |tok| {
+        (
+            tok.special_token_id(TOOL_CALL_START),
+            tok.special_token_id(TOOL_CALL_END),
+        )
+    });
+    let protocol = |started_in_think| -> Box<dyn WireProtocol + '_> {
+        Box::new(Lfm2Wire {
+            eos: &eos,
+            stop: &[],
+            started_in_think,
+            tool_open_tok,
+            tool_close_tok,
+        })
+    };
+    let request = super::run::Request {
+        sampler: SamplerConfig {
+            temperature: params.temp,
+            top_p: params.top_p,
+            repeat_penalty: params.repeat_penalty,
+            repeat_window: params.repeat_window,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: None,
+            min_p: None,
+        },
+        max_tokens: params.max_tokens,
+        seed: params.seed,
+        opened: true,
+        context_fit: false,
+        spec: None,
+        generated_only_penalties: false,
+    };
+    match super::vision::run_vision(
+        m,
+        gpu,
+        stdout,
+        GenerationRoute::LfmAr,
+        params,
+        &protocol,
+        request,
+    ) {
+        super::run::Outcome::Served => true,
+        super::run::Outcome::Declined(reason) => {
+            super::fell_back(params.id, Fallback::EngineToLegacy, &reason);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

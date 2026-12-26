@@ -94,6 +94,7 @@ pub fn load_lfm2moe_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Lfm2Mo
                 stop_tokens,
                 vision_config: None,
                 vision_weights: None,
+                vision_spec: None,
                 engine,
             })
         }
@@ -124,6 +125,7 @@ pub fn load_lfm2moe_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Lfm2Mo
                 // makes the same choice; VL artifacts are HFQ-only here.
                 vision_config: None,
                 vision_weights: None,
+                vision_spec: None,
                 engine,
             })
         }

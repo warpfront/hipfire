@@ -92,6 +92,9 @@ pub struct Lfm2MoeBundle {
     /// daemon gate via `LoadedModel::has_vision_encoder()`.
     pub vision_config: Option<hipfire_arch_lfm2_vl::VisionConfig>,
     pub vision_weights: Option<hipfire_arch_lfm2_vl::VisionWeights>,
+    /// The tokenizer's image markers (`hipfire_arch_lfm2_vl::placeholder_spec`),
+    /// resolved at load beside the tower. `None` declares no vision encoder.
+    pub vision_spec: Option<hipfire_runtime::vision::VisionPlaceholderSpec>,
     /// Shared G12 engine-loop state (session cache, lane store, lane slabs).
     pub engine: Lfm2EngineState,
 }
@@ -167,6 +170,7 @@ impl SpecTarget for Lfm2MoeBundle {
         self.save_resident_turn_mark(gpu, reused)?;
         self.engine.spec_prompt.clear();
         self.engine.spec_prompt.extend_from_slice(prompt);
+        self.engine.prompt_media = hipfire_runtime::vision::MediaIdentity::empty();
         Ok(true)
     }
 

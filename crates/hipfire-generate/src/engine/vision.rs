@@ -140,12 +140,14 @@ pub fn decode_image_payloads(
 }
 
 /// Probe visual geometry and render + expand prompt placeholders on CPU.
+/// The flag is true when the rendered template primed a think block
+/// (`render_tail_opens_think`), for protocols that echo the opener.
 pub fn render_vision_prompt(
     m: &LoadedModel,
     encoder: &dyn VisionEncoder,
     params: &GenerateVLParams<'_>,
     payloads: &[ImagePayload],
-) -> Result<ExpandedPrompt, String> {
+) -> Result<(ExpandedPrompt, bool), String> {
     let tokenizer = m
         .tokenizer
         .as_ref()
@@ -159,7 +161,7 @@ pub fn render_vision_prompt(
     if let Some(expanded) =
         encoder.render_image_prompt(tokenizer, params.prompt, &geometries, &fingerprints)?
     {
-        return Ok(expanded);
+        return Ok((expanded, false));
     }
 
     // Standard Jinja / ChatFrame prompt rendering with IMAGE_SLOT expansion.
@@ -210,14 +212,24 @@ pub fn render_vision_prompt(
         rendered.push_str(params.prompt);
         rendered
     };
+    let primed_think =
+        m.chat_template.is_some() && hipfire_engine::emit::render_tail_opens_think(&rendered);
 
+    // A tokenizer with `add_bos` prepends BOS to each `encode`; only the text
+    // before the first slot may carry it (LFM2-VL), as a single encode would.
+    let bos = tokenizer.encode("");
     let mut template_tokens = Vec::new();
     for (i, chunk) in rendered.split(IMAGE_SLOT).enumerate() {
         if i > 0 {
             template_tokens.push(IMAGE_SLOT_SENTINEL);
         }
         if !chunk.is_empty() {
-            template_tokens.extend(tokenizer.encode(chunk));
+            let ids = tokenizer.encode(chunk);
+            let ids = match ids.strip_prefix(&bos[..]) {
+                Some(rest) if i > 0 => rest,
+                _ => &ids[..],
+            };
+            template_tokens.extend_from_slice(ids);
         }
     }
     expand_placeholders_with_tokenizer(
@@ -228,6 +240,7 @@ pub fn render_vision_prompt(
         &geometries,
         &fingerprints,
     )
+    .map(|expanded| (expanded, primed_think))
 }
 
 /// Build the splice-span list for only the `unencoded` images, remapping
@@ -386,14 +399,16 @@ pub(super) fn prepare_prefill_media(
 /// Decodes payloads, probes geometry, renders the prompt, checks KV budget,
 /// plans media-aware prefix reuse, encodes only unencoded images outside the
 /// token loop with abort polling, and dispatches via `engine::run::run_multimodal`.
+/// `protocol` builds the family's wire protocol once the prompt is rendered;
+/// its argument says whether the template primed a think block.
 #[allow(clippy::too_many_arguments)]
-pub fn run_vision(
+pub fn run_vision<'p>(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
     stdout: &mut Stdout,
     route: GenerationRoute,
     params: &GenerateVLParams<'_>,
-    protocol: &dyn WireProtocol,
+    protocol: &dyn Fn(bool) -> Box<dyn WireProtocol + 'p>,
     request: Request,
 ) -> Outcome {
     let Some(max_images) = m
@@ -413,12 +428,12 @@ pub fn run_vision(
         }
     };
 
-    let expanded = {
+    let (expanded, primed_think) = {
         let Some(encoder) = m.state.as_deref().and_then(|s| s.vision_encoder()) else {
             return Outcome::Declined("the model declares no vision encoder".into());
         };
         match render_vision_prompt(m, encoder, params, &payloads) {
-            Ok(exp) => exp,
+            Ok(rendered) => rendered,
             Err(e) => {
                 emit_active_attempt_error(stdout, Some(params.id), &e, "validation", false, false);
                 return Outcome::Served;
@@ -451,7 +466,7 @@ pub fn run_vision(
         params.id,
         route,
         &expanded.tokens,
-        protocol,
+        &*protocol(primed_think),
         request,
         MultimodalInput {
             expanded: &expanded,
