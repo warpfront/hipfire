@@ -2974,6 +2974,7 @@ fn rm_with_sidecar_pins(
 /// `message.content` (`--json`, `--no-stream`).
 struct RunStdout<W: Write> {
     out: W,
+    legacy_started_in_think: Option<bool>,
     stream: bool,
     content: String,
     /// The streamed line ended at `commit_ready`, before the commit is sent,
@@ -2987,6 +2988,7 @@ impl<W: Write> RunStdout<W> {
             out,
             stream,
             content: String::new(),
+            legacy_started_in_think: None,
             line_ended: false,
         }
     }
@@ -2994,6 +2996,9 @@ impl<W: Write> RunStdout<W> {
     fn on_event(&mut self, event: &serde_json::Value) -> std::io::Result<()> {
         let text = event.get("text").and_then(serde_json::Value::as_str);
         match (event.get("type").and_then(serde_json::Value::as_str), text) {
+            (Some("gen_start"), _) if event.get("contract_version").is_none() => {
+                self.legacy_started_in_think = event["started_in_think"].as_bool();
+            }
             (Some("token"), Some(text)) => {
                 self.content.push_str(text);
                 self.print(text)?;
@@ -3007,6 +3012,20 @@ impl<W: Write> RunStdout<W> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn answer(&self, lfm3_text: bool) -> &str {
+        if let (true, Some(started)) = (lfm3_text, self.legacy_started_in_think) {
+            // LFM3 can emit a thought and its close even after a closed prompt.
+            // Split the buffered turn so token boundaries cannot split the marker.
+            if let Some((_, answer)) = self.content.split_once("</think>") {
+                return answer.trim_start_matches(['\r', '\n']);
+            }
+            if started || self.content.starts_with("<think>") {
+                return "";
+            }
+        }
+        &self.content
     }
 
     fn print(&mut self, text: &str) -> std::io::Result<()> {
@@ -3283,6 +3302,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(system) = system_prompt {
         request["system"] = serde_json::Value::String(system);
     }
+    let lfm3_text = loaded["arch"] == "lfm3" && args.image.is_none();
     if let Some(image) = args.image {
         request["image"] = serde_json::Value::String(image.display().to_string());
     }
@@ -3333,6 +3353,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
                     }
                 }
             }
+            Some("gen_start") => stdout.on_event(event)?,
             Some("token" | "reasoning" | "commit_ready") => {
                 if let Some(erase) = prefill.clear() {
                     eprint!("{erase}");
@@ -3355,14 +3376,14 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "content": stdout.content,
+                "content": stdout.answer(lfm3_text),
                 "tokens": done.get("tokens").and_then(serde_json::Value::as_u64),
                 "tok_s": done.get("tok_s").and_then(serde_json::Value::as_f64),
                 "finish_reason": done.get("finish_reason"),
             }))?
         );
     } else if args.no_stream {
-        println!("{}", stdout.content);
+        println!("{}", stdout.answer(lfm3_text));
     } else if !stdout.line_ended {
         println!();
     }
@@ -11624,7 +11645,34 @@ mod tests {
         for event in events {
             stdout.on_event(event).unwrap();
         }
-        (String::from_utf8(stdout.out).unwrap(), stdout.content)
+        let content = stdout.answer(true).to_owned();
+        (String::from_utf8(stdout.out).unwrap(), content)
+    }
+
+    #[test]
+    fn run_keeps_only_the_legacy_answer() {
+        let token = |text: &str| serde_json::json!({"type": "token", "text": text});
+        for started in [true, false] {
+            let events = [
+                serde_json::json!({"type": "gen_start", "started_in_think": started}),
+                token("private"),
+                token("</thi"),
+                token("nk>Paris"),
+                serde_json::json!({"type": "commit_ready"}),
+            ];
+            assert_eq!(run_stdout_of(&events, false).1, "Paris");
+        }
+        let mut start = serde_json::json!({"type": "gen_start", "started_in_think": true});
+        let cut = [start.clone(), token("private")];
+        assert_eq!(run_stdout_of(&cut, false).1, "");
+        start["started_in_think"] = false.into();
+        assert_eq!(
+            run_stdout_of(&[start.clone(), token("Paris")], false).1,
+            "Paris"
+        );
+        start["contract_version"] = 2.into();
+        let literal = [start, token("literal </think>")];
+        assert_eq!(run_stdout_of(&literal, false).1, "literal </think>");
     }
 
     #[test]

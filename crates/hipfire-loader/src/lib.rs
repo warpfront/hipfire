@@ -535,6 +535,7 @@ pub fn arch_label(arch_id: u32) -> &'static str {
         18 => "embedding_gemma2",
         19 => "raon1_mini",
         24 => "inkling2",
+        26 => "lfm3",
         40 => "flux_mmdit",
         45 => "flux2_mmdit",
         _ => "qwen3",
@@ -7540,6 +7541,7 @@ mod registry_tests {
         assert_eq!(arch_label(8), "dots-ocr");
         assert_eq!(arch_label(5), "qwen3_5");
         assert_eq!(arch_label(6), "qwen3_5_moe");
+        assert_eq!(arch_label(26), "lfm3");
         assert_eq!(arch_label(0), "qwen3");
     }
 
@@ -7970,10 +7972,8 @@ mod registry_tests {
             // `<think></think>` in its place. Forwarding `reasoning_content`
             // would therefore change nothing the model sees — the same
             // situation the doc comment above allows for DeepSeek4 and Gemma4.
-            // Serve reporting the fallback `qwen3` label (which does not
-            // replay) matches the template. If LFM3 ever opts into
-            // `preserve_thinking`, give it its own `arch_label` AND a replay
-            // rule, and delete this exemption.
+            // If LFM3 opts into `preserve_thinking`, add a replay rule
+            // for `lfm3` and delete this exemption.
             if id == 26 {
                 continue;
             }
