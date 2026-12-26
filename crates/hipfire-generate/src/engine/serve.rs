@@ -1827,8 +1827,11 @@ fn speculative(
         ) {
             return Err(Some(reason.to_string()));
         }
+        let mut config = crate::dense::gemma4_spec_config(sampler, seed, false);
+        config.cactus_delta = cactus_delta;
+        super::spec::admit_cactus(&mut config, drafter).map_err(Some)?;
         return Ok(SpecRequest {
-            config: crate::dense::gemma4_spec_config(sampler, seed, false),
+            config,
             stamp: crate::dense::gemma4_spec_engine_done,
         });
     }
@@ -1871,7 +1874,7 @@ fn speculative(
                 return Err(Some(reason));
             }
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
-            let config = crate::qwen::qwen_spec_config(
+            let mut config = crate::qwen::qwen_spec_config(
                 m.arch_id,
                 false,
                 route == GenerationRoute::RaonSpec,
@@ -1880,14 +1883,9 @@ fn speculative(
                 sampler,
                 u64::from(seed),
                 stops,
-                // The Qwen3.5 DFlash request's CACTUS delta, as legacy
-                // `generate_spec` passes it (the selector refuses a nonzero one).
-                if route == GenerationRoute::QwenDflash {
-                    cactus_delta
-                } else {
-                    0.0
-                },
+                cactus_delta,
             );
+            super::spec::admit_cactus(&mut config, drafter).map_err(Some)?;
             if !crate::common::spec_ctx_request_fits(
                 prompt_len,
                 budget,
@@ -2401,6 +2399,8 @@ struct LaneFit {
     spec: bool,
     sampled: bool,
     seeded: bool,
+    /// The request keeps a CACTUS delta ([`super::spec::admit_cactus`]).
+    cactus: bool,
     penalties: bool,
     stops: WindowStops,
 }
@@ -2419,6 +2419,7 @@ impl LaneFit {
             spec: spec.is_some(),
             sampled: sampler.temperature > 0.0,
             seeded,
+            cactus: spec.is_some_and(|config| config.cactus_delta > 0.0),
             penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
             stops,
             ..LaneFit::default()
@@ -2444,6 +2445,9 @@ impl LaneFit {
             Some("the lanes do not continue a sampled window stream")
         } else if self.sampled && self.seeded && !self.seeded_sampled_windows {
             Some("the lanes do not continue a seeded sampled window stream")
+        } else if self.cactus {
+            // Lane windows run the greedy or the naive sampled accept: no draft law.
+            Some("lane windows apply no CACTUS acceptance")
         } else if self.penalties {
             Some("lane windows apply no penalties")
         } else if self.stops == WindowStops::Resident {
@@ -4985,8 +4989,8 @@ mod tests {
     }
 
     /// HIPF-1597: each rule alone keeps a speculative request resident; an
-    /// n-gram or CACTUS request the lane drafter declines never reaches its
-    /// park (where it would fail the request).
+    /// n-gram request the lane drafter declines or a CACTUS request (HIPF-1724)
+    /// never reaches its park (where it would fail the request).
     #[test]
     fn a_speculative_request_parks_only_when_every_rule_holds() {
         let parks = LaneFit {
@@ -5033,6 +5037,14 @@ mod tests {
                     sampled_windows: true,
                     seeded_sampled_windows: false,
                     seeded: true,
+                    ..sampled
+                },
+            ),
+            (
+                "cactus on sampled windows",
+                LaneFit {
+                    sampled_windows: true,
+                    cactus: true,
                     ..sampled
                 },
             ),

@@ -3459,6 +3459,16 @@ impl Speculator for DflashSpeculator {
         }
     }
 
+    /// The chain rejection sampler of `spec_step_dflash` applies the shared
+    /// CACTUS rule; the DFlash2 candidate selector refuses a delta.
+    fn supports_cactus(&self) -> bool {
+        match (&self.df, &self.vacant) {
+            (Some(df), _) => !df.draft_weights.has_candidate_selector(),
+            (None, Some(assets)) => !assets.weights.has_candidate_selector(),
+            (None, None) => false,
+        }
+    }
+
     /// One chain window on the shared window policy
     /// ([`DflashWindowPolicy`], [`EmitCap::Verify`]): the verify width
     /// follows the adaptive block and the remaining budget (at least 2
