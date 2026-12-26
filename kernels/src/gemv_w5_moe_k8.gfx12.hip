@@ -478,15 +478,15 @@ extern "C" __global__ void gemv_w5g128_moe_down_top10_indexed_batched_expanded_g
     const int* __restrict__ topk_indices,
     const float* __restrict__ x_expanded,
     float* __restrict__ y_expanded,
-    int M, int K, int K_TOP, int n_experts
+    int M, int K, int N, int n_experts, int k_top
 ) {
     const int row = blockIdx.x;
-    if (row >= M) return;
     const int krank = blockIdx.y;
-    const int bid = blockIdx.z;
+    const int batch = blockIdx.z;
+    if (row >= M || krank >= k_top || batch >= N) return;
     const int lane = threadIdx.x;
 
-    const int slot = bid * K_TOP + krank;
+    const int slot = batch * k_top + krank;
     const int expert_id = __builtin_amdgcn_readfirstlane(topk_indices[slot]);
     if ((unsigned)expert_id >= (unsigned)n_experts) {
         if (lane == 0) y_expanded[(long long)slot * M + row] = 0.0f;

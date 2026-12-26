@@ -3838,6 +3838,26 @@ fn plan_entries(
 ) -> Result<EntryPlan, Qwen4Error> {
     let inventory = ManifestIndex::build(manifest, &geometry.ple)?;
     validate_manifest_inventory_names(&tensors, &inventory)?;
+    if let Some(w6_set) = hybrid_w6_layers {
+        if w6_set.is_empty() {
+            return Err(Qwen4Error::Invalid(
+                "--qwen4-w6-layers must select at least one trunk MoE layer".to_string(),
+            ));
+        }
+        let valid_trunk_layers: BTreeSet<usize> = inventory
+            .required
+            .keys()
+            .filter_map(|name| trunk_expert_layer(name).map(|(layer, _)| layer))
+            .collect();
+        if let Some(&bad) = w6_set.iter().find(|l| !valid_trunk_layers.contains(l)) {
+            return Err(Qwen4Error::Invalid(format!(
+                "--qwen4-w6-layers includes layer {bad}, which is not a trunk MoE layer in this \
+                 checkpoint (valid trunk MoE layers: {}..={})",
+                valid_trunk_layers.first().copied().unwrap_or(0),
+                valid_trunk_layers.last().copied().unwrap_or(0)
+            )));
+        }
+    }
     let mut metadata_sources: BTreeMap<I64Role, SourceTensor> = BTreeMap::new();
     let mut ple_sources: BTreeMap<usize, SourceTensor> = BTreeMap::new();
     let mut metadata_entries = Vec::new();
@@ -4248,49 +4268,81 @@ fn build_metadata(
     tokenizer: Option<&TokenizerMetadata>,
 ) -> Result<String, Qwen4Error> {
     let moe = &plan.geometry.moe;
-    let is_w6 = plan
-        .entries
-        .iter()
-        .any(|e| matches!(e.kind, EntryKind::Quant(DType::W6G256 | DType::W6G128)));
-    let is_w5 = plan
-        .entries
-        .iter()
-        .any(|e| matches!(e.kind, EntryKind::Quant(DType::W5G256 | DType::W5G128)));
-    let (gu_qt, gu_fmt, gu_gs, dn_qt, dn_fmt, dn_gs) = if is_w6 {
-        (
-            W6G256_QUANT_TYPE,
-            "W6G256",
-            W6G256_GROUP_SIZE,
-            W6G128_QUANT_TYPE,
-            "W6G128",
-            W6G128_GROUP_SIZE,
-        )
-    } else if is_w5 {
-        (
-            W5G256_QUANT_TYPE,
-            "W5G256",
-            W5G256_GROUP_SIZE,
-            W5G128_QUANT_TYPE,
-            "W5G128",
-            W5G128_GROUP_SIZE,
-        )
-    } else {
-        (
-            MQ4G256V2_QUANT_TYPE,
-            "MQ4G256V2",
-            MQ4G256V2_GROUP_SIZE,
-            MQ4G128V2_QUANT_TYPE,
-            "MQ4G128V2",
-            MQ4G128V2_GROUP_SIZE,
-        )
+    let stage_desc = |qt: u8| -> (&'static str, u64) {
+        match qt {
+            W6G256_QUANT_TYPE => ("W6G256", W6G256_GROUP_SIZE),
+            W6G128_QUANT_TYPE => ("W6G128", W6G128_GROUP_SIZE),
+            W5G256_QUANT_TYPE => ("W5G256", W5G256_GROUP_SIZE),
+            W5G128_QUANT_TYPE => ("W5G128", W5G128_GROUP_SIZE),
+            MQ4G256V2_QUANT_TYPE => ("MQ4G256V2", MQ4G256V2_GROUP_SIZE),
+            MQ4G128V2_QUANT_TYPE => ("MQ4G128V2", MQ4G128V2_GROUP_SIZE),
+            _ => ("unknown", 0),
+        }
     };
-    let recipe = json!({
+    let mut trunk_gu_qts = BTreeSet::new();
+    let mut trunk_dn_qts = BTreeSet::new();
+    let mut mtp_qts = BTreeSet::new();
+    let mut w6_trunk_layers = BTreeSet::new();
+    for e in &plan.entries {
+        if !matches!(e.kind, EntryKind::Quant(_)) {
+            continue;
+        }
+        if let Some((layer, matrix)) = trunk_expert_layer(&e.name) {
+            match matrix {
+                ExpertMatrix::GateUp => {
+                    trunk_gu_qts.insert(e.quant_type);
+                    if e.quant_type == W6G256_QUANT_TYPE {
+                        w6_trunk_layers.insert(layer);
+                    }
+                }
+                ExpertMatrix::Down => {
+                    trunk_dn_qts.insert(e.quant_type);
+                }
+            }
+        } else if e.name.starts_with("mtp.")
+            && (e.name.ends_with(".experts.gate_up_proj") || e.name.ends_with(".experts.down_proj"))
+        {
+            mtp_qts.insert(e.quant_type);
+        }
+    }
+    let stage_json = |qts: &BTreeSet<u8>, default_qt: u8, k: u64| -> Value {
+        if qts.len() <= 1 {
+            let qt = qts.iter().next().copied().unwrap_or(default_qt);
+            let (fmt, gs) = stage_desc(qt);
+            json!({"quant_type": qt, "format": fmt, "group_size": gs, "k": k})
+        } else {
+            let formats: Vec<Value> = qts
+                .iter()
+                .map(|&qt| {
+                    let (fmt, gs) = stage_desc(qt);
+                    json!({"quant_type": qt, "format": fmt, "group_size": gs})
+                })
+                .collect();
+            json!({"format": "hybrid", "formats": formats, "k": k})
+        }
+    };
+    let gate_up_meta = stage_json(&trunk_gu_qts, MQ4G256V2_QUANT_TYPE, moe.hidden);
+    let down_meta = stage_json(&trunk_dn_qts, MQ4G128V2_QUANT_TYPE, moe.down_k);
+    let mtp_matches_trunk = trunk_gu_qts.len() == 1
+        && trunk_dn_qts.len() == 1
+        && mtp_qts
+            .iter()
+            .all(|qt| trunk_gu_qts.contains(qt) || trunk_dn_qts.contains(qt));
+    let mtp_experts_meta: Value = if mtp_matches_trunk {
+        json!("same_as_trunk")
+    } else {
+        json!(mtp_qts
+            .iter()
+            .map(|&qt| stage_desc(qt).0)
+            .collect::<Vec<_>>())
+    };
+    let mut recipe = json!({
         "version": 2,
         "stacked_experts": true,
         "routing": {"num_experts": moe.experts, "top_k": moe.top_k},
         "matrix": plan_matrix_recipe(plan),
-        "gate_up": {"quant_type": gu_qt, "format": gu_fmt, "group_size": gu_gs, "k": moe.hidden},
-        "down": {"quant_type": dn_qt, "format": dn_fmt, "group_size": dn_gs, "k": moe.down_k},
+        "gate_up": gate_up_meta,
+        "down": down_meta,
         // The eight-bit classes: the token embedding and the language head,
         // which every MoE recipe in this tree holds at Q8F16 rather than at
         // a four-bit matrix tier.
@@ -4302,8 +4354,11 @@ fn build_metadata(
             "mtp.fc_embedding.weight",
             "mtp.fc_hidden.weight"
         ],
-        "mtp_experts": "same_as_trunk"
+        "mtp_experts": mtp_experts_meta
     });
+    if trunk_gu_qts.len() > 1 && !w6_trunk_layers.is_empty() {
+        recipe["hybrid_w6_layers"] = json!(w6_trunk_layers.into_iter().collect::<Vec<_>>());
+    }
     let streaming = json!({
         "version": 1,
         "row_chunk": plan.row_chunk,
@@ -4738,6 +4793,7 @@ fn open_expert_codes(path: Option<&Path>) -> Result<Option<ExpertCodeSet>, Qwen4
 
 /// The state of one `--qwen4-expert-codes` write: the record index, the counts
 /// the plan promised (and put in the metadata), and the counts streamed so far.
+#[derive(Debug)]
 struct ExpertCalibration<'a> {
     /// `None`: `--qwen4-expert-grid symmetric` without records.
     set: Option<&'a ExpertCodeSet>,
@@ -4776,6 +4832,13 @@ fn plan_expert_calibration<'a>(
     }
     let mut expected = ExpertCodesSummary::default();
     let mut planned_layers = BTreeSet::new();
+    let has_mq4_trunk = entries.iter().any(|e| {
+        trunk_expert_layer(&e.name).is_some()
+            && matches!(
+                e.kind,
+                EntryKind::Quant(DType::MQ4G256V2 | DType::MQ4G128V2)
+            )
+    });
     for entry in entries {
         let EntryKind::Quant(dtype) = entry.kind else {
             continue;
@@ -4807,29 +4870,37 @@ fn plan_expert_calibration<'a>(
                 entry.name
             )));
         }
-        let is_w6 = matches!(dtype, DType::W6G256 | DType::W6G128);
-        let is_w5 = matches!(dtype, DType::W5G256 | DType::W5G128);
-        let layer =
-            trunk_expert_layer(&entry.name).and_then(|(layer, _)| {
-                set.and_then(|s| {
-                    if is_w6
-                        && !s.load(layer, 0).ok().flatten().is_some_and(|r| {
-                            r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 4
-                        })
-                    {
-                        return None;
+        let expected_bits: u8 = match dtype {
+            DType::MQ4G256V2 | DType::MQ4G128V2 => 4,
+            DType::W5G256 | DType::W5G128 => 5,
+            DType::W6G256 | DType::W6G128 => 6,
+            _ => unreachable!("validated above"),
+        };
+        let layer = match (trunk_expert_layer(&entry.name), set) {
+            (Some((layer, _)), Some(s)) => {
+                if let Some(codes) = s.layer(layer) {
+                    let rec_bits = s.layer_bits(layer).map_err(Qwen4Error::Invalid)?;
+                    match rec_bits {
+                        Some(b) if b == expected_bits => Some((layer, codes)),
+                        Some(4) if expected_bits > 4 && has_mq4_trunk => {
+                            // Hybrid W6+MQ4 pack with an MQ4 code directory: W6 layers use W6 RTN.
+                            None
+                        }
+                        Some(b) => {
+                            return Err(Qwen4Error::Invalid(format!(
+                                "{} expects {expected_bits}-bit expert records ({dtype:?}), \
+                                 but layer {layer} records in --qwen4-expert-codes are {b}-bit",
+                                entry.name
+                            )));
+                        }
+                        None => Some((layer, codes)),
                     }
-                    if is_w5
-                        && !s.load(layer, 0).ok().flatten().is_some_and(|r| {
-                            r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 8
-                        })
-                    {
-                        return None;
-                    }
-                    s.layer(layer)
-                })
-                .map(|codes| (layer, codes))
-            });
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         match layer {
             Some((layer, codes)) => {
                 let dims = match matrix {
@@ -4957,21 +5028,38 @@ fn stream_calibrated_experts(
     let mut raw = Vec::new();
     let mut values = Vec::new();
     let active_set = calibration.set;
-    let layer_has_w6_records = is_w6
-        && layer
-            .and_then(|l| active_set.and_then(|s| s.load(l, 0).ok().flatten()))
-            .is_some_and(|r| r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 4);
-    let layer_has_w5_records = is_w5
-        && layer
-            .and_then(|l| active_set.and_then(|s| s.load(l, 0).ok().flatten()))
-            .is_some_and(|r| r.gate_up.hi2.len() == (r.gate_up.rows * r.gate_up.k) / 8);
-    if (is_w6 && !layer_has_w6_records) || (is_w5 && !layer_has_w5_records) {
-        // Parallel clipped symmetric planar W5/W6 RTN encoding across experts in chunks of 32.
+    let expected_bits: u8 = if is_w6 {
+        6
+    } else if is_w5 {
+        5
+    } else {
+        4
+    };
+    let layer_bits = match (layer, active_set) {
+        (Some(l), Some(s)) => s.layer_bits(l).map_err(Qwen4Error::Invalid)?,
+        _ => None,
+    };
+    let layer_has_matching_records = layer_bits == Some(expected_bits);
+    if (is_w6 || is_w5) && !layer_has_matching_records {
+        // Parallel clipped symmetric planar W5/W6 RTN encoding bounded by `MAX_CHUNK_BYTES`
+        // (96 MiB) and observed through `ScratchTracker`.
         use rayon::prelude::*;
-        let chunk_experts = 32u64;
+        let per_expert_values_bytes = expert_values
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| invalid("expert f32 byte count overflows".to_string()))?;
+        let per_expert_scratch = expert_bytes
+            .checked_add(per_expert_values_bytes)
+            .and_then(|v| v.checked_add(packed_len))
+            .ok_or_else(|| invalid("expert scratch byte count overflows".to_string()))?;
+        let chunk_experts = (MAX_CHUNK_BYTES / per_expert_scratch.max(1)).clamp(1, 32);
         let mut e0 = 0u64;
         while e0 < experts {
             let cnt = (experts - e0).min(chunk_experts);
+            scratch.observe(
+                (cnt * expert_bytes) as usize,
+                (cnt * per_expert_values_bytes) as usize,
+                (cnt * packed_len) as usize,
+            )?;
             let mut batch_raw = vec![0u8; (cnt * expert_bytes) as usize];
             entry.source.read_range(e0 * expert_bytes, &mut batch_raw)?;
             let encoded: Vec<Vec<u8>> = (0..cnt as usize)
@@ -5063,14 +5151,34 @@ fn stream_calibrated_experts(
                 entry.source.read_range(expert * expert_bytes, &mut raw)?;
                 decode_bf16(&raw, &mut values)?;
                 calibration.counted.no_record_matrices += 1;
-                match matrix {
-                    ExpertMatrix::GateUp => quantize_mq4g256v2_symmetric(
-                        &values, rows_usize, k_usize, signs1_256, signs2_256,
-                    ),
-                    ExpertMatrix::Down => quantize_mq4g128v2_symmetric(
-                        &values, rows_usize, k_usize, signs1_128, signs2_128,
-                    )
-                    .map_err(|error| invalid(format!("expert {expert}: {error}")))?,
+                if is_w5 || is_w6 {
+                    match matrix {
+                        ExpertMatrix::GateUp => {
+                            for block in values.chunks_exact_mut(256) {
+                                crate::quant_fwht::cpu_fwht_256(block, signs1_256, signs2_256);
+                            }
+                        }
+                        ExpertMatrix::Down => {
+                            for block in values.chunks_exact_mut(128) {
+                                crate::quant_fwht::cpu_fwht_128(block, signs1_128, signs2_128);
+                            }
+                        }
+                    }
+                    if is_w5 {
+                        quantize_w5_planar_rotated(&values, rows_usize, k_usize)
+                    } else {
+                        quantize_w6_planar_rotated(&values, rows_usize, k_usize)
+                    }
+                } else {
+                    match matrix {
+                        ExpertMatrix::GateUp => quantize_mq4g256v2_symmetric(
+                            &values, rows_usize, k_usize, signs1_256, signs2_256,
+                        ),
+                        ExpertMatrix::Down => quantize_mq4g128v2_symmetric(
+                            &values, rows_usize, k_usize, signs1_128, signs2_128,
+                        )
+                        .map_err(|error| invalid(format!("expert {expert}: {error}")))?,
+                    }
                 }
             }
         };
@@ -8410,5 +8518,196 @@ mod tests {
             batch_wiring_error < 5e-4,
             "batched E8 projection disagrees with the encoded weight's own dequant"
         );
+    }
+
+    #[test]
+    fn calibrated_pack_rejects_corrupt_sha_and_wrong_width_and_supports_sparse_w5_w6() {
+        use crate::qwen4_expert_codes::{
+            receipt_file_name, record_dir_name, record_file_name, sha256_hex, ExpertRecord,
+            MatrixCodes, RecordStatus, CALIBRATION, RECEIPT_SCHEMA,
+        };
+        use hipfire_quantize::float16::f32_to_f16;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-qwen4-wide-cal-tests-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let experts = 2usize;
+        let rows = 2usize;
+        let k = 256usize;
+        let count = rows * k;
+        let scales = vec![f32_to_f16(0.05); count / 128];
+
+        let make_set =
+            |subdir: &str, bits: u8, sparse_only_e1: bool, corrupt_e0: bool| -> ExpertCodeSet {
+                let root = dir.join(subdir);
+                let ldir = root.join(record_dir_name(0));
+                std::fs::create_dir_all(&ldir).unwrap();
+                let mk_mat = |b: u8| match b {
+                    4 => {
+                        MatrixCodes::from_codes(rows, k, scales.clone(), &vec![8u8; count]).unwrap()
+                    }
+                    5 => MatrixCodes::from_codes_w5(rows, k, scales.clone(), &vec![16u8; count])
+                        .unwrap(),
+                    6 => MatrixCodes::from_codes_w6(rows, k, scales.clone(), &vec![32u8; count])
+                        .unwrap(),
+                    _ => unreachable!(),
+                };
+                let list: &[usize] = if sparse_only_e1 { &[1] } else { &[0, 1] };
+                let mut recs = Vec::new();
+                for &e in list {
+                    let rec = ExpertRecord {
+                        layer: 0,
+                        expert: e as u32,
+                        status: RecordStatus::Measured,
+                        alpha: 0.25,
+                        gate_up: mk_mat(bits),
+                        down: mk_mat(bits),
+                    };
+                    let mut bytes = rec.encode();
+                    let sha = sha256_hex(&bytes);
+                    if corrupt_e0 && e == 0 {
+                        *bytes.last_mut().unwrap() ^= 0xff;
+                    }
+                    let fname = record_file_name(e);
+                    std::fs::write(ldir.join(&fname), &bytes).unwrap();
+                    recs.push(json!({
+                        "expert": e,
+                        "status": "measured",
+                        "file": fname,
+                        "sha256": sha,
+                    }));
+                }
+                let receipt = json!({
+                    "schema": RECEIPT_SCHEMA,
+                    "calibration": CALIBRATION,
+                    "layer": 0,
+                    "experts": experts,
+                    "gate_up": {"rows": rows, "k": k},
+                    "down": {"rows": rows, "k": k},
+                    "records": recs,
+                });
+                std::fs::write(
+                    root.join(receipt_file_name(0)),
+                    serde_json::to_vec_pretty(&receipt).unwrap(),
+                )
+                .unwrap();
+                ExpertCodeSet::open(&root).unwrap()
+            };
+
+        let src_path = dir.join("dummy_bf16.bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_len = (experts * count * 2) as u64;
+        std::fs::write(&src_path, vec![0u8; src_len as usize]).unwrap();
+        let shard = Arc::new(SourceShard {
+            path: src_path.clone(),
+            kind: SourceKind::Local {
+                file: Arc::new(File::open(&src_path).unwrap()),
+            },
+            file_len: src_len,
+            local_identity: None,
+        });
+        let make_entry = |name: &str, dtype: DType| PlannedEntry {
+            name: name.to_string(),
+            source: SourceTensor {
+                name: name.to_string(),
+                dtype: "BF16".to_string(),
+                shape: vec![experts as u64, rows as u64, k as u64],
+                data_start: 0,
+                data_end: src_len,
+                shard: Arc::clone(&shard),
+            },
+            quant_type: matrix_quant_type(dtype).unwrap().0,
+            shape: vec![experts as u32, rows as u32, k as u32],
+            group_size: matrix_quant_type(dtype).unwrap().1,
+            data_len: quantized_data_len_for_dtype(dtype, rows as u64, k as u64).unwrap()
+                * experts as u64,
+            kind: EntryKind::Quant(dtype),
+        };
+
+        // 1. Corrupt E000 SHA must propagate an error (not turn into silent RTN fallback).
+        let corrupt = make_set("corrupt_w6", 6, false, true);
+        let w6_entries = vec![
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                DType::W6G256,
+            ),
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.down_proj",
+                DType::W6G128,
+            ),
+        ];
+        let err = plan_expert_calibration(Some(&corrupt), true, &w6_entries, "{}".to_string())
+            .expect_err("corrupt E000 SHA must error");
+        assert!(err.to_string().contains("SHA-256"), "unexpected err: {err}");
+
+        // 2. W5 and W6 records must be refused when packing MQ4 layers.
+        let mq4_entries = vec![
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                DType::MQ4G256V2,
+            ),
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.down_proj",
+                DType::MQ4G128V2,
+            ),
+        ];
+        for (tag, bits) in [("w5_to_mq4", 5u8), ("w6_to_mq4", 6u8)] {
+            let wide_set = make_set(tag, bits, false, false);
+            let err =
+                plan_expert_calibration(Some(&wide_set), true, &mq4_entries, "{}".to_string())
+                    .expect_err("wide records against MQ4 must be refused");
+            assert!(
+                err.to_string().contains("expects 4-bit"),
+                "unexpected err for {tag}: {err}"
+            );
+        }
+
+        // 3. Sparse/partial W5 and W6 receipts (expert 0 absent, expert 1 present) must pack
+        // cleanly using W5/W6 RTN for expert 0 and record bytes for expert 1, staying within
+        // ScratchTracker bounds.
+        let signs1_256 = vec![1.0f32; 256];
+        let signs2_256 = vec![1.0f32; 256];
+        let signs1_128 = vec![1.0f32; 128];
+        let signs2_128 = vec![1.0f32; 128];
+        for (tag, bits, gu_dt, dn_dt) in [
+            ("sparse_w5", 5u8, DType::W5G256, DType::W5G128),
+            ("sparse_w6", 6u8, DType::W6G256, DType::W6G128),
+        ] {
+            let sparse = make_set(tag, bits, true, false);
+            let entries = vec![
+                make_entry(
+                    "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                    gu_dt,
+                ),
+                make_entry("model.language_model.layers.0.mlp.experts.down_proj", dn_dt),
+            ];
+            let (_, mut cal) =
+                plan_expert_calibration(Some(&sparse), true, &entries, "{}".to_string()).unwrap();
+            let cal = cal.as_mut().unwrap();
+            let mut scratch = ScratchTracker::default();
+            for (entry, dt) in entries.iter().zip([gu_dt, dn_dt]) {
+                let mut out = Vec::new();
+                stream_calibrated_experts(
+                    entry,
+                    dt,
+                    cal,
+                    &signs1_256,
+                    &signs2_256,
+                    &signs1_128,
+                    &signs2_128,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out.len() as u64, entry.data_len);
+            }
+            assert_eq!(cal.counted.measured_matrices, 2);
+            assert_eq!(cal.counted.no_record_matrices, 2);
+            assert!(scratch.high_water > 0 && scratch.high_water <= MAX_CHUNK_BYTES);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

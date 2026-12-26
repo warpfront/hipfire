@@ -1635,14 +1635,16 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         weights,
         out_dir: &args.out,
     };
-    let pending: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&e| {
-            !(layer_dir.join(record_file_name(e)).is_file()
-                && layer_dir.join(format!("E{e:03}.json")).is_file())
-        })
-        .collect();
+    let mut pending = Vec::new();
+    for &e in &selected {
+        let rec_path = layer_dir.join(record_file_name(e));
+        let json_path = layer_dir.join(format!("E{e:03}.json"));
+        if rec_path.is_file() && json_path.is_file() {
+            check_existing_record_bits(&rec_path, args.bits)?;
+        } else {
+            pending.push(e);
+        }
+    }
     eprintln!(
         "qwen4-gptq3: layer {layer}: {} of {} selected experts to solve with {} workers",
         pending.len(),
@@ -1686,10 +1688,13 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     for expert in 0..experts {
         let path = layer_dir.join(format!("E{expert:03}.json"));
         match fs::read(&path) {
-            Ok(bytes) => records.push(
-                serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| format!("parse {}: {e}", path.display()))?,
-            ),
+            Ok(bytes) => {
+                check_existing_record_bits(&layer_dir.join(record_file_name(expert)), args.bits)?;
+                records.push(
+                    serde_json::from_slice::<Value>(&bytes)
+                        .map_err(|e| format!("parse {}: {e}", path.display()))?,
+                );
+            }
             Err(_) => {
                 return Ok(format!(
                     "layer {layer}: {} of {experts} experts have records; receipt not written",
@@ -1740,15 +1745,18 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         })
     };
     let train_run = &ctx.train;
+    let (gu_format, down_format, grid_desc) = receipt_format_and_grid(args.bits)?;
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
         "calibration": CALIBRATION,
         "layer": layer,
         "experts": experts,
-        "gate_up": {"rows": 2 * inter, "k": hidden, "format": "MQ4G256V2", "rotation": GATE_UP_ROTATION},
-        "down": {"rows": hidden, "k": inter, "format": "MQ4G128V2", "rotation": DOWN_ROTATION},
-        "grid": "symmetric, z = f16(-8 s)",
+        "bits": args.bits,
+        "gate_up": {"rows": 2 * inter, "k": hidden, "format": gu_format, "rotation": GATE_UP_ROTATION},
+        "down": {"rows": hidden, "k": inter, "format": down_format, "rotation": DOWN_ROTATION},
+        "grid": grid_desc,
         "method": {
+            "bits": args.bits,
             "awq": "fold into up rows and down columns, alpha searched on the train down quadratic form",
             "gptq": {"damping": DAMP_FRACTION, "order": "descending diagonal", "block": GPTQ_BLOCK},
             "scale_refit_rounds_max": MAX_REFIT_ROUNDS,
@@ -1782,6 +1790,31 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         "layer {layer}: {measured} measured, {fallback} rtn_fallback; receipt {}",
         receipt_path.display()
     ))
+}
+
+fn receipt_format_and_grid(bits: u8) -> Result<(&'static str, &'static str, &'static str), String> {
+    match bits {
+        4 => Ok(("MQ4G256V2", "MQ4G128V2", "symmetric, z = f16(-8 s)")),
+        5 => Ok(("W5G256", "W5G128", "symmetric, z = f16(-16 s)")),
+        6 => Ok(("W6G256", "W6G128", "symmetric, z = f16(-32 s)")),
+        other => Err(format!("unsupported --bits {other}")),
+    }
+}
+
+/// Refuse resuming a layer solve when an already-written `.qxc` record in the output directory
+/// was solved at a different bit width (legacy `QXC1` v1 is treated as 4-bit).
+fn check_existing_record_bits(path: &Path, expected_bits: u8) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let found =
+        ExpertRecord::peek_bits(&bytes).map_err(|e| format!("inspect {}: {e}", path.display()))?;
+    if found != expected_bits {
+        return Err(format!(
+            "{} is a {found}-bit QXC1 record, cannot resume with --bits {expected_bits} \
+             (use a fresh --out or pass --force)",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
