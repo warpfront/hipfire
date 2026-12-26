@@ -2514,6 +2514,10 @@ impl HipRuntime {
         // SAFETY: hipHostMalloc succeeded with a non-zero extent. Initialize
         // once so as_bytes_mut can expose ordinary initialized Rust bytes.
         unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, size) };
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.pinned.insert(ptr as usize);
+        });
         Ok(PinnedHostBuffer {
             ptr,
             size,
@@ -3569,6 +3573,10 @@ impl HipRuntime {
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_stream_create)(&mut stream) };
         self.check(code, "hipStreamCreate")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.streams.insert(stream as usize);
+        });
         Ok(Stream(stream))
     }
 
@@ -3582,6 +3590,10 @@ impl HipRuntime {
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_stream_create_with_flags)(&mut stream, 0x1) };
         self.check(code, "hipStreamCreateWithFlags")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.streams.insert(stream as usize);
+        });
         Ok(Stream(stream))
     }
 
@@ -3617,7 +3629,12 @@ impl HipRuntime {
         // wrappers; out-params are stack locals. Destroy/sync require the caller
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_stream_destroy)(stream.0) };
-        self.check(code, "hipStreamDestroy")
+        self.check(code, "hipStreamDestroy")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.streams.remove(&(stream.0 as usize));
+        });
+        Ok(())
     }
 
     // ── Modules & Kernels ───────────────────────────────────────
@@ -3907,6 +3924,10 @@ impl HipRuntime {
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_event_create)(&mut event) };
         self.check(code, "hipEventCreate")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.events.insert(event as usize);
+        });
         Ok(Event(event))
     }
 
@@ -3923,6 +3944,10 @@ impl HipRuntime {
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_event_create_with_flags)(&mut event, flags) };
         self.check(code, "hipEventCreateWithFlags")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.events.insert(event as usize);
+        });
         Ok(Event(event))
     }
 
@@ -3990,7 +4015,12 @@ impl HipRuntime {
         // wrappers; out-params are stack locals. Destroy/sync require the caller
         // to have drained dependent work first where HIP demands it.
         let code = unsafe { (self.fn_event_destroy)(event.0) };
-        self.check(code, "hipEventDestroy")
+        self.check(code, "hipEventDestroy")?;
+        #[cfg(feature = "test-resource-tracking")]
+        crate::registry::test_resources::update(|l| {
+            l.events.remove(&(event.0 as usize));
+        });
+        Ok(())
     }
 
     pub fn stream_wait_event(&self, stream: &Stream, event: &Event) -> HipResult<()> {
@@ -4747,20 +4777,21 @@ impl PinnedHostBuffer {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        let Some(token) = self.token.take() else {
-            let span = sites::begin();
-            // SAFETY: unique hipHostMalloc owner; its library is still live. The
-            // caller must have drained async copies before dropping the owner.
-            let code = unsafe { (self.free)(self.ptr) };
-            sites::end(span, SiteApi::HostFree, SiteDir::None, 0);
-            crate::error::observe_raw_code(code);
-            return;
-        };
         let span = sites::begin();
-        // SAFETY: as above.
+        // SAFETY: unique hipHostMalloc owner; its library is still live. The
+        // caller must have drained async copies before dropping the owner.
         let code = unsafe { (self.free)(self.ptr) };
         sites::end(span, SiteApi::HostFree, SiteDir::None, 0);
         crate::error::observe_raw_code(code);
+        #[cfg(feature = "test-resource-tracking")]
+        if code == HIP_SUCCESS {
+            crate::registry::test_resources::update(|l| {
+                l.pinned.remove(&(self.ptr as usize));
+            });
+        }
+        let Some(token) = self.token.take() else {
+            return;
+        };
         let _ = crate::emu_budget::charged_free::<crate::emu_budget::Process>(Some(token), || {
             if code == HIP_SUCCESS {
                 Ok(())

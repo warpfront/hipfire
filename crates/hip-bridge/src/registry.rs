@@ -193,6 +193,34 @@ pub fn live_allocations_with_role(role: AllocationRole) -> Vec<LiveAllocation> {
     v
 }
 
+/// Successful HIP creates and releases on the calling thread. Kept separate
+/// from device allocation ranges: neither handles nor pinned host pointers
+/// belong in the device-address registry.
+#[cfg(feature = "test-resource-tracking")]
+pub mod test_resources {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Live {
+        pub pinned: BTreeSet<usize>,
+        pub streams: BTreeSet<usize>,
+        pub events: BTreeSet<usize>,
+    }
+
+    thread_local! {
+        static LIVE: RefCell<Live> = RefCell::default();
+    }
+
+    pub fn snapshot() -> Live {
+        LIVE.with_borrow(Clone::clone)
+    }
+
+    pub(crate) fn update(f: impl FnOnce(&mut Live)) {
+        LIVE.with_borrow_mut(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
