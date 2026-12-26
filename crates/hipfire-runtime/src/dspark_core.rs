@@ -2536,6 +2536,18 @@ impl MtpDrafter for DsparkDrafter {
     fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
         self.retire
     }
+
+    fn mtp_retires_on_default_line(&self) -> bool {
+        // The committed binding (the Inkling routes) retires only on a measured
+        // line or `HIPFIRE_SPEC_RETIRE` (see `with_retire_break_even`).
+        !matches!(self.binding, DsparkBinding::Committed(_))
+    }
+
+    fn mtp_commits_accepted_eos_row(&self) -> bool {
+        // `committed_step` ingests the seed and every accepted draft, an
+        // accepted EOS included.
+        matches!(self.binding, DsparkBinding::Committed(_))
+    }
 }
 
 /// Build the generic DSpark speculator wrapping any [`DsparkBody`]. The
@@ -3004,16 +3016,25 @@ mod retire_tests {
         );
     }
 
+    /// The Inkling speculator (the committed binding behind
+    /// [`build_dspark_committed_speculator`]) retires only on a stated line:
+    /// it declines the shared default line, and it reports that its windows
+    /// keep an accepted EOS row, so the engine trims that row as the legacy
+    /// Inkling loop does.
     #[test]
-    fn the_retire_line_is_the_shared_default_until_a_measured_line_is_stated() {
-        let drafter = new_dspark_committed_drafter(Body::new(true), 4096);
-        assert_eq!(drafter.mtp_retire_break_even(), None);
+    fn the_inkling_speculator_retires_only_on_a_stated_line_and_keeps_its_eos_row() {
+        let spec = build_dspark_committed_speculator(Body::new(true), 4096, None, None).unwrap();
+        assert_eq!(spec.retire_break_even(), None);
+        assert!(!spec.retires_on_default_line());
+        assert!(spec.commits_accepted_eos_row());
         let line = BreakEven {
             base: 3.0,
             per_1k_ctx: 0.2,
             per_row: 0.1,
         };
-        let drafter = drafter.with_retire_break_even(Some(line));
-        assert_eq!(drafter.mtp_retire_break_even(), Some(line));
+        let spec =
+            build_dspark_committed_speculator(Body::new(true), 4096, None, Some(line)).unwrap();
+        assert_eq!(spec.retire_break_even(), Some(line));
+        assert!(!spec.retires_on_default_line());
     }
 }

@@ -255,7 +255,10 @@ impl Plan {
     ) -> Result<Self, String> {
         let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
         let retire_armed = (temperature <= 1e-6 || drafter.supports_sampled_ar_step())
-            && drafter.supports_ar_step();
+            && drafter.supports_ar_step()
+            && (retire_raw.is_some()
+                || drafter.retire_break_even().is_some()
+                || drafter.retires_on_default_line());
         let retire_line = retire_armed
             .then(|| {
                 crate::qwen::spec_retire_break_even(
@@ -783,6 +786,10 @@ pub(super) mod tests {
         /// which the wire then reports.
         abort: std::rc::Rc<std::cell::Cell<bool>>,
         abort_in_forward: bool,
+        /// A window ends on an accepted EOS draft: it runs every emitted token
+        /// and has no bonus (`accepted == emit.len()`), as the committed DSpark
+        /// binding does.
+        eos_row: bool,
     }
 
     impl Forwards for Model {
@@ -841,12 +848,13 @@ pub(super) mod tests {
             for i in 0..n {
                 let t = truth(&self.ran);
                 emit.push(t);
-                if i + 1 < n {
+                if i + 1 < n || (self.eos_row && !ar) {
                     self.ran.push(t);
                 }
             }
             let last = *emit.last().unwrap();
-            Ok(SpecStep::new(emit, last, n - 1, n - 1))
+            let accepted = if self.eos_row && !ar { n } else { n - 1 };
+            Ok(SpecStep::new(emit, last, accepted, accepted))
         }
         fn advance(
             &mut self,
@@ -908,6 +916,8 @@ pub(super) mod tests {
         close_at: Option<usize>,
         cap: Option<usize>,
         abort: std::rc::Rc<std::cell::Cell<bool>>,
+        /// The EOS id stays out of the history (the Inkling-2 wire).
+        eos_uncommitted: bool,
     }
 
     impl Emit for Wire {
@@ -919,6 +929,9 @@ pub(super) mod tests {
             if self.eos_at == Some(n) {
                 // The fake model never picks the EOS id: substitute it.
                 *self.emitted.last_mut().unwrap() = EOS;
+                if self.eos_uncommitted {
+                    self.history.pop();
+                }
                 return Ok((Verdict::Eos, Vec::new()));
             }
             let close = if self.close_at == Some(n) {
@@ -964,6 +977,7 @@ pub(super) mod tests {
             ar_steps: 0,
             abort: Default::default(),
             abort_in_forward: false,
+            eos_row: false,
         }
     }
 
@@ -1058,6 +1072,82 @@ pub(super) mod tests {
         assert_eq!(exit, Exit::Finished(Finish::Stop));
         assert!(m.ran.is_empty(), "no flush onto the reset state");
         assert!(run.drafting().unwrap().invalidated);
+    }
+
+    /// A drafter whose windows leave an accepted EOS row on the target
+    /// ([`Speculator::commits_accepted_eos_row`]); the fake forwards model it.
+    struct EosRowDrafter;
+
+    impl Speculator for EosRowDrafter {
+        fn prefill(
+            &mut self,
+            _: &mut rdna_compute::Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: Option<usize>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<PrefillOutcome, String> {
+            unreachable!()
+        }
+        fn step(
+            &mut self,
+            _: &mut rdna_compute::Gpu,
+            _: &mut dyn SpecTarget,
+            _: usize,
+            _: u32,
+            _: &[u32],
+            _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+            _: f32,
+            _: usize,
+        ) -> Result<SpecStep, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+            unreachable!()
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn ctx_capacity(&self) -> usize {
+            1 << 20
+        }
+        fn commits_accepted_eos_row(&self) -> bool {
+            true
+        }
+        fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+    }
+
+    /// A window that ends on an accepted EOS (no bonus) ran the EOS row; the
+    /// history excludes the EOS, so the engine trims that row away and the
+    /// target holds exactly the prompt and the emitted tokens (the legacy
+    /// Inkling terminal). A bonus EOS ran no row and needs no trim.
+    #[test]
+    fn an_accepted_eos_row_is_trimmed_off_the_target() {
+        for (eos_row, want_trims) in [(true, 1), (false, 0)] {
+            let mut m = model(4, true);
+            m.eos_row = eos_row;
+            // Emission 5 is the last token of the first window (1 + 4).
+            let mut wire = Wire {
+                eos_at: Some(5),
+                eos_uncommitted: true,
+                ..Wire::default()
+            };
+            let mut run = RequestRun::new(m.prompt.len(), 0, 10, greedy(), 1)
+                .with_drafting(Drafting::new(Box::new(EosRowDrafter), None));
+            let exit = drive(&mut run, &mut m, &mut wire);
+            assert_eq!(exit, Exit::Finished(Finish::Stop), "eos_row={eos_row}");
+            assert_eq!(m.trims.len(), want_trims, "eos_row={eos_row}");
+            assert_eq!(wire.history.len(), 4, "the EOS stays out of the history");
+            assert_eq!(
+                m.ran,
+                [&m.prompt[..], &wire.history[..]].concat(),
+                "eos_row={eos_row}"
+            );
+            assert!(!run.drafting().unwrap().invalidated);
+        }
     }
 
     #[test]
@@ -1338,5 +1428,86 @@ pub(super) mod tests {
         let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: true };
         let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None).unwrap();
         assert_eq!(plan.route, Some(SessionRoute::Ar));
+    }
+
+    /// A drafter with an AR step and no measured line retires on the shared
+    /// default line unless it declines it (the Inkling-2 routes, whose legacy
+    /// loop retires only on a measured line or `HIPFIRE_SPEC_RETIRE`); a
+    /// measured line arms it either way.
+    #[test]
+    fn a_drafter_without_a_default_line_never_retires() {
+        struct LineDrafter {
+            default_line: bool,
+            line: Option<hipfire_runtime::spec_retire::BreakEven>,
+        }
+        impl Speculator for LineDrafter {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<SpecStep, String> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                unreachable!()
+            }
+            fn block_size(&self) -> usize {
+                4
+            }
+            fn ctx_capacity(&self) -> usize {
+                1 << 20
+            }
+            fn supports_ar_step(&self) -> bool {
+                true
+            }
+            fn retires_on_default_line(&self) -> bool {
+                self.default_line
+            }
+            fn retire_break_even(&self) -> Option<hipfire_runtime::spec_retire::BreakEven> {
+                self.line
+            }
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let cfg = SpecRequestConfig::default();
+        let target = crate::qwen::plan_spec_session_tests::Model { spec_reuse: false };
+        let default = hipfire_runtime::spec_retire::DEFAULT_BREAK_EVEN;
+        let measured = hipfire_runtime::spec_retire::BreakEven {
+            base: 3.0,
+            per_1k_ctx: 0.2,
+            per_row: 0.1,
+        };
+        for (default_line, line, want) in [
+            (true, None, Some(default)),
+            (false, None, None),
+            (true, Some(measured), Some(measured)),
+            (false, Some(measured), Some(measured)),
+        ] {
+            let mut drafter = LineDrafter { default_line, line };
+            let plan = Plan::new(&mut drafter, &target, (0, None), &cfg, 0.0, None, None).unwrap();
+            assert_eq!(
+                plan.retire, want,
+                "default_line={default_line} line={line:?}"
+            );
+        }
     }
 }

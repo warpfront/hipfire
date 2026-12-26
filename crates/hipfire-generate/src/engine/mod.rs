@@ -1391,7 +1391,16 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                     break;
                 }
             }
-            let trim = if kept < window.emit.len() {
+            // A window that ended on an accepted EOS draft ran `accepted + 1`
+            // rows, one past what its kept tokens need. A drafter that leaves
+            // that row on the target trims it like a stop inside the window.
+            let eos_row = !ar
+                && window.accepted + 1 > kept
+                && run
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.drafter.commits_accepted_eos_row());
+            let trim = if kept < window.emit.len() || eos_row {
                 let finishing = run.finish.is_some();
                 let d = run.draft.as_mut().expect("a speculative request");
                 // A continuing request re-prefills every committed token

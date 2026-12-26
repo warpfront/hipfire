@@ -131,6 +131,22 @@ impl ArchModel for Inkling2Bundle {
         Some(self)
     }
 
+    /// The verifier of the explicit speculative routes (DFlash 2, DSpark, the
+    /// copy lane) over this bundle in place: the same target the legacy loop
+    /// borrows through [`crate::spec_target::InklingSlotGuard`], resolved the
+    /// same way when `f` returns (a published window is finalized, an
+    /// unresolved one is closed so a rollback can reset the state).
+    fn with_spec_target(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn hipfire_runtime::spec::SpecTarget),
+    ) -> bool {
+        use crate::spec_target::{BundleTapForward, InklingSpecTarget};
+        let mut target = InklingSpecTarget::new(BundleTapForward::new(self));
+        f(&mut target);
+        target.into_inner().into_bundle();
+        true
+    }
+
     fn free_gpu(mut self: Box<Self>, gpu: &mut Gpu) {
         // The active decode graph names the weights, KV, conv, arena and
         // scratch below: quiesce and destroy it before any of them is freed.
