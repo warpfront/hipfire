@@ -216,6 +216,16 @@ those take the singleton route. Lane logits are close to the singleton's but
 not bitwise (a lone lane runs the 1-row path), so greedy text can flip at
 near-ties.
 
+Engine loop (`serve.vmm_batch`, HIPF-1395): the lanes are a runtime
+`lane_store` (`LaneStateFamily` in `engine.rs`). The store owns the lane table,
+the positions and the sliding and full Q8 KV arenas (`CompactArenaCopy`: a
+tile holds only the live rows, with a row-to-lane map in
+`KvRoute::Lanes::row_lanes`). The family binds a shared epoch to
+`lanes::forward_lane_rows` and the batched LM head, and runs exact-class rows,
+a lone row and (on a head without batched logits) logits rows as the
+singleton decode on the lane's KV views. A park and an unpark copy the
+resident KV rows into and out of the lane.
+
 ## Single-only refusal
 
 `admission::muse_glimmer_topology_refusal` refuses arch 14 with `pp > 1`,
