@@ -36,6 +36,7 @@
 #   MIRROR_SOURCE_REV, MIRROR_FILTER_REPO  as for scripts/mirror-split.sh
 # Requires: everything scripts/mirror-split.sh requires, plus cargo.
 set -euo pipefail
+unset $(git rev-parse --local-env-vars)  # never act on a caller-exported repo (HIPF-1792)
 
 ssh_remote="git@github.com:warpfront/peacemaker.git"
 https_remote="https://github.com/warpfront/peacemaker.git"

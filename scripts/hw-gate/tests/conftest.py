@@ -22,3 +22,10 @@ def run_select(stdin_text: str, *extra_args: str) -> subprocess.CompletedProcess
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
+# Drop a caller-exported git repo (HIPF-1792).
+import os as _os
+import subprocess as _sp
+
+for _var in _sp.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    _os.environ.pop(_var, None)

@@ -9,11 +9,18 @@ use std::{
 };
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args(args)
+    // The stamp must describe this source tree, not a caller-exported repo (HIPF-1792).
+    let local_env = Command::new("git")
+        .args(["rev-parse", "--local-env-vars"])
         .output()
-        .ok()?;
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let mut cmd = Command::new("git");
+    for var in local_env.split_whitespace() {
+        cmd.env_remove(var);
+    }
+    let output = cmd.current_dir(repo).args(args).output().ok()?;
     output
         .status
         .success()

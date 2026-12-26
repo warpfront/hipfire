@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 # Tests git init scratch repos; an exported GIT_DIR/GIT_WORK_TREE would point
 # them at the real repo and rewrite its config (HIPF-1746).
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset $(git rev-parse --local-env-vars)
 
 # Never touch a GPU or the caller's hipfire state, whoever calls this: hide
 # every device, drop the caller's HIPFIRE_* overrides, and give the run a
