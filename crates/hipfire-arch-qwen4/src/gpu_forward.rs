@@ -6535,7 +6535,7 @@ impl Qwen4MoeLayerRuntime {
             || down_dtype.shipped_layout() != DType::MQ4G128V2)
         {
             return Err(invalid(format!(
-                "layer {layer_label} EP dummy expert is QT44/QT53 but the experts are {gate_up_dtype:?}/{down_dtype:?}"
+                "layer {layer_label} EP dummy expert is QT44/QT53 but the experts are {gate_up_resource_dtype:?}/{down_resource_dtype:?}"
             )));
         }
 
