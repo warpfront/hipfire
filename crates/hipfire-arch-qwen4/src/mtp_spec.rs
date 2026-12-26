@@ -55,8 +55,10 @@ use hipfire_runtime::spec_economics::{
 };
 #[cfg(test)]
 use hipfire_runtime::spec_economics::{fresh_agreement, Agreement, MAX_DEPTH};
+#[cfg(test)]
+use hipfire_runtime::spec_sampling::verify_sampled_draft;
 use hipfire_runtime::spec_sampling::{
-    accept_naive_prefix, accept_sampled_prefix, naive_target_sampler, verify_sampled_draft,
+    accept_naive_prefix, accept_sampled_prefix, naive_target_sampler, verify_cactus_draft,
     DraftVerdict, PenaltyHistory, SampleSpec, SparseDist, SpecRng,
 };
 use rdna_compute::profile::{unix_micros, Span, SpanProfiler};
@@ -2498,6 +2500,8 @@ struct SampledVerify {
     /// [`SampledMode::Naive`]: one AR-sampler draw per verify row, argmax
     /// drafts. `false`: Leviathan.
     naive: bool,
+    /// The request's CACTUS delta (`0` = lossless) for the host verdicts.
+    cactus: f32,
     /// The AR producer's sampler ([`naive_target_sampler`]): the target
     /// policy of both modes, penalties included.
     policy: SamplerConfig,
@@ -2567,6 +2571,7 @@ impl SampledVerify {
         let device_eligible = mtp_device_accept_enabled()
             && device_accept_eligible(
                 naive,
+                cfg.cactus_delta > 0.0,
                 cfg.penalty_window(),
                 gpu_rows,
                 policy.blocked_tokens.is_empty(),
@@ -2582,6 +2587,7 @@ impl SampledVerify {
             },
             points: Vec::new(),
             naive,
+            cactus: cfg.cactus_delta,
             gpu_rows,
             row_policy: policy.without_penalties(),
             policy,
@@ -2775,6 +2781,7 @@ impl SampledVerify {
         let SampledVerify {
             spec,
             rng,
+            cactus,
             policy,
             row_policy,
             gpu_rows,
@@ -2794,21 +2801,23 @@ impl SampledVerify {
         let gpu_rows = *gpu_rows;
         let gpu = &*gpu;
         let bundle = &*bundle;
-        let acceptance = accept_sampled_prefix(drafts, qs, Some(eos), rng, target, |row, out| {
-            let (policy, row_history) = if gpu_rows {
-                (&*row_policy, &[][..])
-            } else {
-                (&*policy, history.row(row))
-            };
-            bundle
-                .spec_row_dist(gpu, row, spec, row_history, policy, host, scratch, out)
-                .map_err(|error| error.to_string())?;
-            #[cfg(feature = "lab")]
-            if let Some(lab) = lab.as_mut() {
-                lab.note_row(row, out.entries(), false);
-            }
-            Ok(())
-        })?;
+        let cactus = *cactus;
+        let acceptance =
+            accept_sampled_prefix(drafts, qs, Some(eos), cactus, rng, target, |row, out| {
+                let (policy, row_history) = if gpu_rows {
+                    (&*row_policy, &[][..])
+                } else {
+                    (&*policy, history.row(row))
+                };
+                bundle
+                    .spec_row_dist(gpu, row, spec, row_history, policy, host, scratch, out)
+                    .map_err(|error| error.to_string())?;
+                #[cfg(feature = "lab")]
+                if let Some(lab) = lab.as_mut() {
+                    lab.note_row(row, out.entries(), false);
+                }
+                Ok(())
+            })?;
         #[cfg(feature = "lab")]
         if let Some(lab) = lab.as_mut() {
             lab.note_batched(
@@ -2872,7 +2881,7 @@ impl SampledVerify {
         };
         #[cfg(feature = "lab")]
         let lab_before = self.rng;
-        let verdict = verify_sampled_draft(&self.target, q, draft, &mut self.rng);
+        let verdict = verify_cactus_draft(&mut self.target, q, draft, self.cactus, &mut self.rng);
         #[cfg(feature = "lab")]
         if let Some(lab) = self.lab.as_mut() {
             lab.note_step(draft, q.entries(), point_mass, verdict, &lab_before);
@@ -2918,16 +2927,19 @@ fn mtp_device_sampler_supported(gpu: &Gpu) -> bool {
 }
 
 /// Device-accept eligibility that needs no `Gpu`: Leviathan (not naive), no
-/// penalty history window, no GPU penalty prepass, no blocked tokens, a
-/// positive finite temperature and a pool/cap the 64-entry device rows hold.
+/// CACTUS delta (the device kernel runs the lossless rule only), no penalty
+/// history window, no GPU penalty prepass, no blocked tokens, a positive
+/// finite temperature and a pool/cap the 64-entry device rows hold.
 fn device_accept_eligible(
     naive: bool,
+    cactus: bool,
     history_window: usize,
     gpu_rows: bool,
     no_blocked_tokens: bool,
     spec: &SampleSpec,
 ) -> bool {
     !naive
+        && !cactus
         && history_window == 0
         && !gpu_rows
         && no_blocked_tokens
@@ -11806,6 +11818,12 @@ impl MtpDrafter for Qwen4MtpDrafter {
         self.sampled_enabled
     }
 
+    /// Leviathan verdicts run the shared CACTUS rule on the host (the device
+    /// accept is not eligible for a delta); naive draws have no draft law.
+    fn supports_cactus(&self) -> bool {
+        self.sampled_enabled && matches!(self.sampled_mode, Ok(SampledMode::Leviathan))
+    }
+
     fn request_stats(&self) -> MtpRequestStats {
         let mut stats = self.stats;
         stats.ngram_mod_accept_rate = if stats.ngram_mod_drafts > 0 {
@@ -13600,6 +13618,37 @@ mod tests {
                 "temp={temp}"
             );
         }
+    }
+
+    /// HIPF-1724: only a sampled Leviathan drafter applies CACTUS (host
+    /// verdicts); its request state holds the delta and the device accept is
+    /// not eligible for it.
+    #[test]
+    fn cactus_runs_only_on_sampled_leviathan_and_stays_on_the_host() {
+        for (enabled, mode, supports) in [
+            (true, Ok(SampledMode::Leviathan), true),
+            (true, Ok(SampledMode::Naive), false),
+            (false, Ok(SampledMode::Leviathan), false),
+            (true, Err("bad mode".to_string()), false),
+        ] {
+            let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+            drafter.sampled_enabled = enabled;
+            drafter.sampled_mode = mode;
+            assert_eq!(drafter.supports_cactus(), supports, "{enabled}");
+        }
+        let cactus = SpecRequestConfig {
+            temp: 0.7,
+            cactus_delta: 0.25,
+            ..SpecRequestConfig::default()
+        };
+        let s = SampledVerify::new(cactus, 4, SampledMode::Leviathan);
+        assert_eq!(s.cactus, 0.25);
+        assert!(!s.device_eligible);
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+        drafter.sampled_enabled = true;
+        drafter.sampled_mode = Ok(SampledMode::Leviathan);
+        drafter.configure_request(cactus);
+        assert_eq!(drafter.sampled.as_ref().map(|s| s.cactus), Some(0.25));
     }
 
     #[test]
@@ -15493,6 +15542,7 @@ mod tests {
             drafts,
             qs,
             Some(eos),
+            0.0,
             &mut host_rng,
             &mut scratch,
             |row, out| {
@@ -15839,21 +15889,25 @@ mod tests {
     #[test]
     fn device_accept_eligibility_is_neutral_leviathan_only() {
         let spec = SampleSpec::cpu_ar(0.7, 0.9, None, 0.0);
-        assert!(device_accept_eligible(false, 0, false, true, &spec));
+        assert!(device_accept_eligible(false, false, 0, false, true, &spec));
         assert!(
-            !device_accept_eligible(true, 0, false, true, &spec),
+            !device_accept_eligible(false, true, 0, false, true, &spec),
+            "cactus"
+        );
+        assert!(
+            !device_accept_eligible(true, false, 0, false, true, &spec),
             "naive"
         );
         assert!(
-            !device_accept_eligible(false, 64, false, true, &spec),
+            !device_accept_eligible(false, false, 64, false, true, &spec),
             "history window"
         );
         assert!(
-            !device_accept_eligible(false, 0, true, true, &spec),
+            !device_accept_eligible(false, false, 0, true, true, &spec),
             "gpu penalty rows"
         );
         assert!(
-            !device_accept_eligible(false, 0, false, false, &spec),
+            !device_accept_eligible(false, false, 0, false, false, &spec),
             "blocked tokens"
         );
         for temperature in [0.0, -1.0, f32::NAN, f32::INFINITY] {
@@ -15862,13 +15916,14 @@ mod tests {
                 ..spec
             };
             assert!(
-                !device_accept_eligible(false, 0, false, true, &bad),
+                !device_accept_eligible(false, false, 0, false, true, &bad),
                 "{temperature}"
             );
         }
         let wide = SampleSpec::cpu_ar(0.7, 0.9, Some(0), 0.0);
-        assert!(device_accept_eligible(false, 0, false, true, &wide));
+        assert!(device_accept_eligible(false, false, 0, false, true, &wide));
         assert!(!device_accept_eligible(
+            false,
             false,
             0,
             false,
@@ -15881,12 +15936,14 @@ mod tests {
         ));
         assert!(!device_accept_eligible(
             false,
+            false,
             0,
             false,
             true,
             &SampleSpec { cap: 0, ..spec }
         ));
         assert!(!device_accept_eligible(
+            false,
             false,
             0,
             false,

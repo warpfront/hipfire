@@ -40,9 +40,10 @@ impl DflashWindowDrafter {
 }
 
 impl LaneDrafter for DflashWindowDrafter {
-    /// The singleton's greedy test (`DflashSpeculator::window_lane_is_greedy`).
+    /// The singleton's greedy test (`DflashSpeculator::window_lane_is_greedy`);
+    /// the engine clears the CACTUS delta of a greedy request (`admit_cactus`).
     fn takes(&self, config: &SpecRequestConfig) -> bool {
-        config.temp <= 1e-6 && config.cactus_delta == 0.0
+        config.temp <= 1e-6
     }
 
     fn park(

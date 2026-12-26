@@ -477,16 +477,100 @@ pub fn verify_sampled_draft(
     }
 }
 
+// ─── CACTUS (arXiv:2604.04987) ───────────────────────────────────────────
+//
+// The only host form of the CACTUS acceptance rule. Under the KL budget
+// `delta`, the target probability `p` of the draft token is raised to
+// `gamma = min(1, p + sqrt(2 delta p (1 - p)))` and every other token is
+// scaled by `(1 - gamma) / (1 - p)`; the verify then runs the lossless rule
+// against that target `p'`. `delta <= 0` leaves `p` unchanged, so the
+// lossless verdicts and draws stay byte-equal. The device twins
+// (`chain_accept_spec_f32`, `dspark_sample_accept_lazy_f32`) implement the
+// same rule in their kernels.
+
+/// The CACTUS acceptance probability of a draft whose target probability is
+/// `p`: `min(1, p + sqrt(2 delta p (1 - p)))`.
+pub fn cactus_gamma(p: f32, delta: f32) -> f32 {
+    let bump = (2.0 * delta * p * (1.0 - p)).max(0.0).sqrt();
+    (p + bump).min(1.0)
+}
+
+/// The scale of the non-draft tokens for a draft of target probability `p`
+/// raised to `gamma`; `None` when `p` is (almost) one and `p'` is the point
+/// mass on the draft.
+fn cactus_scale(p: f32, gamma: f32) -> Option<f32> {
+    let p = p.clamp(0.0, 1.0);
+    (p < 1.0 - 1e-6).then(|| (1.0 - gamma) / (1.0 - p))
+}
+
+/// Rewrite the dense target row `row` (index = token id) into the CACTUS
+/// target of draft `token`, whose acceptance probability is `gamma`
+/// ([`cactus_gamma`] of `row[token]`).
+pub fn cactus_rewrite_dense(row: &mut [f32], token: usize, gamma: f32) {
+    match cactus_scale(row[token], gamma) {
+        None => {
+            row.fill(0.0);
+            row[token] = 1.0;
+        }
+        Some(scale) => {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = if j == token { gamma } else { scale * *v };
+            }
+        }
+    }
+}
+
+/// Rewrite `p` into the CACTUS target of `draft` under `delta`. A draft
+/// outside the support (`p(draft) = 0`) or `delta <= 0` leaves `p` unchanged.
+/// The entries keep their positions, so they are no longer in descending
+/// order; `prob`, `sample` and [`sample_residual`] do not need the order.
+fn cactus_rewrite_sparse(p: &mut SparseDist, draft: u32, delta: f32) {
+    if !(delta > 0.0) {
+        return;
+    }
+    let Some(at) = p.entries.iter().position(|&(t, _)| t == draft) else {
+        return;
+    };
+    let px = p.entries[at].1;
+    let gamma = cactus_gamma(px, delta);
+    match cactus_scale(px, gamma) {
+        None => p.set_point_mass(draft),
+        Some(scale) => {
+            for (i, entry) in p.entries.iter_mut().enumerate() {
+                entry.1 = if i == at { gamma } else { scale * entry.1 };
+            }
+        }
+    }
+}
+
+/// [`verify_sampled_draft`] against the CACTUS target of `draft` under
+/// `delta`: accept with probability `min(1, p'(x) / q(x))`, else draw from
+/// `(p' - q)+`. `p` is rewritten in place. `delta <= 0` is exactly
+/// [`verify_sampled_draft`].
+pub fn verify_cactus_draft(
+    p: &mut SparseDist,
+    q: &SparseDist,
+    draft: u32,
+    delta: f32,
+    rng: &mut SpecRng,
+) -> DraftVerdict {
+    cactus_rewrite_sparse(p, draft, delta);
+    verify_sampled_draft(p, q, draft, rng)
+}
+
 /// The sampled counterpart of [`crate::spec::accept_greedy_prefix`], with the
 /// same result shape and EOS rule: accepted drafts in order, stopping (no
 /// bonus) at an accepted EOS draft, then either the residual replacement of
 /// the first rejected draft or the bonus drawn from `p` at row
 /// `drafts.len()`. `target(row, out)` fills the target distribution of a
-/// verify row; it is called only for rows the verdict reads, in order.
+/// verify row; it is called only for rows the verdict reads, in order. Each
+/// draft row verifies with [`verify_cactus_draft`] under `cactus_delta`
+/// (`0` = lossless); the bonus row is never rewritten.
 pub fn accept_sampled_prefix<F>(
     drafts: &[u32],
     draft_dists: &[SparseDist],
     eos: Option<u32>,
+    cactus_delta: f32,
     rng: &mut SpecRng,
     target: &mut SparseDist,
     mut fill_target: F,
@@ -505,7 +589,7 @@ where
     let mut accepted = 0usize;
     for (row, (&draft, q)) in drafts.iter().zip(draft_dists).enumerate() {
         fill_target(row, target)?;
-        match verify_sampled_draft(target, q, draft, rng) {
+        match verify_cactus_draft(target, q, draft, cactus_delta, rng) {
             DraftVerdict::Accept => {
                 committed.push(draft);
                 accepted += 1;
@@ -1136,6 +1220,233 @@ mod tests {
         }
     }
 
+    /// The law of one CACTUS position, in f64 from the dense `p` and `q`:
+    /// draft `x ~ q`; `p'_x` raises `p(x)` to `min(1, p + sqrt(2 delta p
+    /// (1 - p)))` and scales the rest; accept with `min(1, p'_x(x) / q(x))`,
+    /// else draw from `(p'_x - q)+` (from `p'_x` when that is empty).
+    /// Returns the emitted distribution and the acceptance rate.
+    fn cactus_law(p: &[f64], q: &[f64], delta: f64) -> (Vec<f64>, f64) {
+        let mut law = vec![0.0; p.len()];
+        let mut rate = 0.0;
+        for x in (0..p.len()).filter(|&x| q[x] > 0.0) {
+            let mut boosted = p.to_vec();
+            let px = p[x];
+            if px >= 1.0 - 1e-6 {
+                boosted.fill(0.0);
+                boosted[x] = 1.0;
+            } else if px > 0.0 {
+                let gamma = (px + (2.0 * delta * px * (1.0 - px)).sqrt()).min(1.0);
+                let scale = (1.0 - gamma) / (1.0 - px);
+                for (j, v) in boosted.iter_mut().enumerate() {
+                    *v = if j == x { gamma } else { scale * *v };
+                }
+            }
+            let accept = (boosted[x] / q[x]).min(1.0);
+            rate += q[x] * accept;
+            law[x] += q[x] * accept;
+            let residual: Vec<f64> = boosted
+                .iter()
+                .zip(q)
+                .map(|(b, q)| (b - q).max(0.0))
+                .collect();
+            let mass: f64 = residual.iter().sum();
+            let from = if mass > 0.0 { &residual } else { &boosted };
+            let total = if mass > 0.0 { mass } else { 1.0 };
+            for (j, r) in from.iter().enumerate() {
+                law[j] += q[x] * (1.0 - accept) * r / total;
+            }
+        }
+        (law, rate)
+    }
+
+    /// CACTUS exactness: the emitted token follows [`cactus_law`] and the
+    /// acceptance rate is its expectation; the boost raises the rate above
+    /// the lossless overlap, and a verdict that ignores the delta fails the
+    /// same chi-square (negative control).
+    #[test]
+    fn cactus_emits_the_boosted_law() {
+        for (n, case) in cases().iter().enumerate().step_by(3) {
+            let p = case.target();
+            let q = rescored_draft(&case.row, 100 + n as u64, case.spec());
+            let vocab = case.row.len();
+            let overlap: f64 = q
+                .entries()
+                .iter()
+                .map(|&(t, qt)| (qt as f64).min(p.prob(t) as f64))
+                .sum();
+            for delta in [0.05f32, 0.5] {
+                let (law, want) = cactus_law(&dense(&p, vocab), &dense(&q, vocab), delta as f64);
+                let draw = |cactus: bool| {
+                    let mut rng = SpecRng::new(7 + n as u64);
+                    let mut counts = vec![0u64; vocab];
+                    let mut accepted = 0u64;
+                    let mut target = SparseDist::default();
+                    for _ in 0..TRIALS {
+                        let x = q.sample(rng.next_f32());
+                        target.clone_from(&p);
+                        let verdict = if cactus {
+                            verify_cactus_draft(&mut target, &q, x, delta, &mut rng)
+                        } else {
+                            verify_sampled_draft(&p, &q, x, &mut rng)
+                        };
+                        let token = match verdict {
+                            DraftVerdict::Accept => {
+                                accepted += 1;
+                                x
+                            }
+                            DraftVerdict::Reject(t) => t,
+                        };
+                        counts[token as usize] += 1;
+                    }
+                    (counts, accepted as f64 / TRIALS as f64)
+                };
+                let (counts, rate) = draw(true);
+                let (stat, df) = chi_square(&counts, &law, TRIALS);
+                let crit = chi_square_critical(df, 4.75);
+                eprintln!(
+                    "cactus {} d={delta}: chi2={stat:.1} df={df} crit={crit:.1} accept={rate:.4} want={want:.4} overlap={overlap:.4}",
+                    case.name
+                );
+                assert!(
+                    stat < crit,
+                    "{} d={delta}: chi2 {stat} >= {crit}",
+                    case.name
+                );
+                assert!(
+                    (rate - want).abs() < 0.01,
+                    "{} d={delta}: accept {rate} vs {want}",
+                    case.name
+                );
+                // The boost never lowers the acceptance below the lossless overlap.
+                assert!(
+                    want + 1e-9 >= overlap,
+                    "{} d={delta}: want {want} < overlap {overlap}",
+                    case.name
+                );
+                // The lossless law is `p`; where it is far from the CACTUS
+                // law, the lossless draws must land far from it too.
+                let gap: f64 = dense(&p, vocab)
+                    .iter()
+                    .zip(&law)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f64>()
+                    / 2.0;
+                if gap > 0.05 {
+                    let (lossless, _) = draw(false);
+                    let tv = total_variation(&lossless, &law, TRIALS);
+                    assert!(
+                        tv > gap / 2.0,
+                        "{} d={delta}: a verdict without the boost went undetected (tv {tv}, gap {gap})",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// `delta <= 0` (and NaN) leaves the target untouched and gives the
+    /// lossless verdict with the same uniforms: the byte-equality of every
+    /// caller that passes `0`.
+    #[test]
+    fn cactus_without_a_positive_delta_is_the_lossless_verdict() {
+        for (n, case) in cases().iter().enumerate().step_by(2) {
+            let p = case.target();
+            let q = rescored_draft(&case.row, 100 + n as u64, case.spec());
+            for delta in [0.0, -0.3, f32::NAN] {
+                let (mut a, mut b) = (SpecRng::new(n as u64), SpecRng::new(n as u64));
+                for _ in 0..2000 {
+                    let x = q.sample(a.next_f32());
+                    assert_eq!(x, q.sample(b.next_f32()));
+                    let mut target = p.clone();
+                    assert_eq!(
+                        verify_cactus_draft(&mut target, &q, x, delta, &mut a),
+                        verify_sampled_draft(&p, &q, x, &mut b),
+                        "{} d={delta}",
+                        case.name
+                    );
+                    assert_eq!(target.entries(), p.entries());
+                }
+                assert_eq!(a.next_u64(), b.next_u64());
+            }
+        }
+    }
+
+    /// `accept_sampled_prefix` verifies each draft row under its delta: a
+    /// one-draft window commits what [`verify_cactus_draft`] decides with the
+    /// same uniforms.
+    #[test]
+    fn accept_sampled_prefix_applies_the_cactus_delta() {
+        let case = &cases()[0];
+        let p = case.target();
+        let q = rescored_draft(&case.row, 100, case.spec());
+        let (mut a, mut b) = (SpecRng::new(3), SpecRng::new(3));
+        let mut boosted = 0;
+        for _ in 0..2000 {
+            let x = q.sample(a.next_f32());
+            assert_eq!(x, q.sample(b.next_f32()));
+            let mut target = SparseDist::default();
+            let window = accept_sampled_prefix(
+                &[x],
+                std::slice::from_ref(&q),
+                None,
+                0.5,
+                &mut a,
+                &mut target,
+                |_, out| {
+                    out.clone_from(&p);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut row = p.clone();
+            match verify_cactus_draft(&mut row, &q, x, 0.5, &mut b) {
+                DraftVerdict::Accept => {
+                    assert_eq!((window.accepted, window.committed[0]), (1, x));
+                    // The bonus row is drawn from the untouched `p`.
+                    assert_eq!(window.committed[1], p.sample(b.next_f32()));
+                    boosted += usize::from(p.prob(x) < q.prob(x));
+                }
+                DraftVerdict::Reject(t) => assert_eq!(window.committed, [t]),
+            }
+        }
+        assert!(boosted > 0, "no accept needed the boost");
+    }
+
+    /// The dense rewrite (Qwen3.5 DFlash host rows) and the sparse rewrite
+    /// give the same bits for every token: a draft in the support, one
+    /// outside it, and a draft with (almost) all the mass.
+    #[test]
+    fn cactus_dense_and_sparse_rewrites_agree() {
+        let case = &cases()[0];
+        let mut sure = SparseDist::default();
+        sure.set_entries([(3, 1.0 - 1e-7), (9, 1e-7)]);
+        let p = case.target();
+        let outside = (0..case.row.len() as u32)
+            .find(|&t| p.prob(t) == 0.0)
+            .expect("the case truncates its row");
+        for (p, draft) in [(p.clone(), p.entries()[1].0), (p, outside), (sure, 3)] {
+            for delta in [0.05f32, 0.5] {
+                let mut row: Vec<f32> = (0..case.row.len() as u32).map(|t| p.prob(t)).collect();
+                let gamma = cactus_gamma(row[draft as usize], delta);
+                cactus_rewrite_dense(&mut row, draft as usize, gamma);
+                let mut sparse = p.clone();
+                cactus_rewrite_sparse(&mut sparse, draft, delta);
+                for (t, &v) in row.iter().enumerate() {
+                    assert_eq!(
+                        v.to_bits(),
+                        sparse.prob(t as u32).to_bits(),
+                        "token {t} draft {draft} d={delta}"
+                    );
+                }
+                let mass: f32 = sparse.entries().iter().map(|e| e.1).sum();
+                assert!(
+                    (mass - 1.0).abs() < 1e-5,
+                    "draft {draft} d={delta}: mass {mass}"
+                );
+            }
+        }
+    }
+
     /// Two chained positions through `accept_sampled_prefix`, with the
     /// second target row conditioned on the first token and an EOS token in
     /// the vocabulary: the emitted (t1, t2) pairs must follow
@@ -1191,6 +1502,7 @@ mod tests {
                 &drafts,
                 &qs,
                 Some(eos),
+                0.0,
                 &mut rng,
                 &mut target,
                 |row, out| {
@@ -1974,6 +2286,7 @@ mod tests {
                 &drafts,
                 &qs,
                 Some(WIN_EOS),
+                0.0,
                 &mut rng,
                 &mut target,
                 |row, out| {
