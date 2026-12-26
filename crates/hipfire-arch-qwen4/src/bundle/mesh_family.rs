@@ -484,7 +484,58 @@ impl Qwen4Bundle {
     }
 }
 
+impl hipfire_runtime::mesh_family::SlicedPrompt for Qwen4Bundle {
+    fn slice_layout(&self, rows: usize) -> Option<(usize, usize)> {
+        if !self.lane_prefill_slice_admits(self.position(), rows) {
+            return None;
+        }
+        Some((
+            self.prefill_slice_min_cut(),
+            self.lane_prefill_stash_bytes()?,
+        ))
+    }
+
+    fn resident_prefill_slice(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        stash: &GpuTensor,
+        logits: Option<&GpuTensor>,
+    ) -> Result<()> {
+        let last = layers.end == self.config.num_hidden_layers;
+        if logits.is_some() && !last {
+            return Err("Qwen4 resident prefill logits require the terminal layer slice".into());
+        }
+        if layers.start > 0 {
+            self.lane_prefill_streams(gpu, stash, tokens.len(), true)?;
+        }
+        self.with_prefill_slice(Some(layers), |bundle| match logits {
+            Some(logits) => bundle.forward_chunk_final_incumbent(gpu, tokens, logits, None),
+            None => bundle.forward_chunk_silent_incumbent(gpu, tokens),
+        })
+        .map_err(text)?;
+        if !last {
+            self.lane_prefill_streams(gpu, stash, tokens.len(), false)?;
+        }
+        Ok(())
+    }
+}
+
 impl MeshFamily for Qwen4Bundle {
+    fn sliced_prompt(
+        &mut self,
+        gpu: &Gpu,
+    ) -> Option<&mut dyn hipfire_runtime::mesh_family::SlicedPrompt> {
+        if crate::lane_slice::serve_slicing_cell(&self.config.profile, &gpu.arch_caps)
+            && !self.npu_trunk_planned()
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
         qwen4_step_graph_with_output(&self.config, MeshRoute::Prefill, head, top1)
     }
