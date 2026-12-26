@@ -2332,6 +2332,12 @@ impl DflashScratch {
         self.fc_preprojected_rows = 0;
     }
 
+    /// Whether `target_hidden_proj` can accept pre-projected rows up to `end_pos`
+    /// (always true in windowed ring mode; bounded by `max_ctx_len` in legacy linear mode).
+    pub fn can_preproject_end(&self, end_pos: usize) -> bool {
+        !matches!(self.ctx_mode, DraftCtxMode::Legacy) || end_pos <= self.max_ctx_len
+    }
+
     /// Ensure `self.iota_positions` holds `[0i32, 1, ..., need - 1]` on the GPU.
     pub fn ensure_iota_positions(&mut self, gpu: &mut Gpu, need: usize) -> HipResult<()> {
         if self.iota_positions.is_some() && self.iota_positions_cap >= need {
@@ -3854,6 +3860,16 @@ pub fn draft_project_device_rows(
         DraftCtxMode::Windowed { w, .. } => w,
     };
     let end_pos = start_pos + count;
+    if !scratch.can_preproject_end(end_pos) {
+        return Err(hip_bridge::HipError::new(
+            0,
+            &format!(
+                "draft_project_device_rows: legacy projection range [{start_pos}..{end_pos}) \
+                 exceeds target_hidden_proj capacity {}",
+                scratch.max_ctx_len
+            ),
+        ));
+    }
     let chunk_cap = scratch.feature_stage_rows.unwrap_or(count).max(1);
     for (row0, slot0, len) in ring_segments(start_pos, end_pos, swa_w) {
         let mut done = 0usize;

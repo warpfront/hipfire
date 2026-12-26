@@ -122,8 +122,14 @@ fn can_project_capture_on_device(
     draft_graph_enabled: bool,
     fc_ready_rows: usize,
     position: usize,
+    within_proj_capacity: bool,
 ) -> bool {
-    !sampled && !penalized && gpu_resident && !draft_graph_enabled && fc_ready_rows == position
+    !sampled
+        && !penalized
+        && gpu_resident
+        && !draft_graph_enabled
+        && fc_ready_rows == position
+        && within_proj_capacity
 }
 
 /// Developer oracle hook: force the graph-captured draft window on (`Some(true)`),
@@ -1143,7 +1149,8 @@ impl Speculator for Dflash2Speculator {
             drafter_reset: self.target_hidden_host.is_empty()
                 && th.uploaded_rows() == 0
                 && th.proj_cached_rows() == 0
-                && th.full_cached_rows() == 0,
+                && th.full_cached_rows() == 0
+                && self.scratch.fc_preprojected_rows == 0,
             checkpoint_empty: true,
         })
     }
@@ -1248,6 +1255,7 @@ impl Dflash2Speculator {
             self.scratch.draft_graph.enabled,
             fc_ready_rows,
             position,
+            self.scratch.can_preproject_end(position + block.len()),
         ) {
             let mut vs = self.verify_scratch.take().ok_or("verify scratch freed")?;
             let maybe_picks =
@@ -3097,27 +3105,31 @@ mod tests {
     #[test]
     fn can_project_capture_on_device_guards_lookup_gap_graph_and_sampling() {
         assert!(can_project_capture_on_device(
-            false, false, true, false, 64, 64
+            false, false, true, false, 64, 64, true
+        ));
+        // Legacy target_hidden_proj capacity exceeded on final speculative window must fall back.
+        assert!(!can_project_capture_on_device(
+            false, false, true, false, 64, 64, false
         ));
         // Projection gap (e.g. lookup copy window before first draft forward) must fall back.
         assert!(!can_project_capture_on_device(
-            false, false, true, false, 0, 64
+            false, false, true, false, 0, 64, true
         ));
         assert!(!can_project_capture_on_device(
-            false, false, true, false, 60, 64
+            false, false, true, false, 60, 64, true
         ));
         // Sampled, penalized, kill-switch off, or draft graph enabled all fall back.
         assert!(!can_project_capture_on_device(
-            true, false, true, false, 64, 64
+            true, false, true, false, 64, 64, true
         ));
         assert!(!can_project_capture_on_device(
-            false, true, true, false, 64, 64
+            false, true, true, false, 64, 64, true
         ));
         assert!(!can_project_capture_on_device(
-            false, false, false, false, 64, 64
+            false, false, false, false, 64, 64, true
         ));
         assert!(!can_project_capture_on_device(
-            false, false, true, true, 64, 64
+            false, false, true, true, 64, 64, true
         ));
     }
 }
