@@ -4718,6 +4718,18 @@ fn validate_prefill(
     )?;
     match params.prelude.q8_router_policy {
         MoeQ8RouterPolicy::DispatcherEntry => {}
+        MoeQ8RouterPolicy::RowsExact => {
+            if params.prelude.router.dtype != DType::Q8_0 {
+                return Err(invalid(
+                    "row-exact router projection is only valid for Q8 router weights",
+                ));
+            }
+            if params.recipe != MoeRecipe::SigmoidRoutedNoShared {
+                return Err(invalid(
+                    "row-exact router projection is only valid for the sigmoid routed-no-shared recipe",
+                ));
+            }
+        }
         MoeQ8RouterPolicy::FreshFp16Wmma { scratch, .. } => {
             if params.prelude.router.dtype != DType::Q8_0 {
                 return Err(invalid(
