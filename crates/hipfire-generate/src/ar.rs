@@ -3151,6 +3151,7 @@ pub fn generate(
             // temp=1.0/top_p=1.0). reset_cpu_sampler_rng(request_seed) was already
             // called above, so the host-side draw in ep_serve_* is deterministic.
             let ep_sampling = crate::qwen::EpSampling {
+                request_seed,
                 temp,
                 top_p,
                 top_k,
@@ -3182,6 +3183,7 @@ pub fn generate(
             // Dense Qwen TP is a QwenAr semantic producer; unknown EP
             // architectures retain the historical tool-free EP fallback.
             let ep_sampling = crate::qwen::EpSampling {
+                request_seed,
                 temp,
                 top_p,
                 top_k,

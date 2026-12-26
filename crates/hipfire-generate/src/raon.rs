@@ -43,6 +43,8 @@ use std::io::Write;
 
 use crate::ar::{generate_ar_with_forward, GenerationRoute};
 use hipfire_engine::emit::{render_assistant_prefix, render_tail_opens_think};
+#[path = "engine/raon.rs"]
+mod engine_raon;
 
 /// Request sampling knobs exactly as `generate` received them.
 #[derive(Debug, Clone, Copy)]
@@ -376,9 +378,12 @@ pub fn generate_raon(
          pool_mib={pool_mib} resident_mib={resident_mib} budget_mib={budget_mib}",
         prompt_tokens.len(),
     );
-    // G12: on the engine loop when the flag is set and the load admits it; a
-    // decline (nothing emitted) keeps the loop below.
-    if crate::engine::runs_on_engine(GenerationRoute::RaonAr) {
+    // PP has no engine MeshFamily, so its route-specific adapter drives the
+    // carrier's drained epochs through the shared request state machine.
+    let pipeline = m.raon_mesh().is_some();
+    if crate::engine::runs_on_engine(GenerationRoute::RaonAr)
+        && (!pipeline || crate::engine::runs_on_engine_explicit(GenerationRoute::RaonAr))
+    {
         let protocol = crate::engine::chatml::ChatMl {
             started_in_think,
             tools: tools.is_some_and(|t| !t.is_empty()),
@@ -407,16 +412,29 @@ pub fn generate_raon(
             spec: None,
             generated_only_penalties: true,
         };
-        match crate::engine::run::run(
-            m,
-            gpu,
-            stdout,
-            id,
-            GenerationRoute::RaonAr,
-            &prompt_tokens,
-            &protocol,
-            request,
-        ) {
+        let outcome = if pipeline {
+            engine_raon::run_pp(
+                m,
+                stdout,
+                id,
+                GenerationRoute::RaonAr,
+                &prompt_tokens,
+                &protocol,
+                request,
+            )
+        } else {
+            crate::engine::run::run(
+                m,
+                gpu,
+                stdout,
+                id,
+                GenerationRoute::RaonAr,
+                &prompt_tokens,
+                &protocol,
+                request,
+            )
+        };
+        match outcome {
             crate::engine::run::Outcome::Served => return,
             crate::engine::run::Outcome::Declined(reason) => {
                 crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);

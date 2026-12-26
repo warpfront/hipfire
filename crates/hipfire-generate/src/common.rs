@@ -495,6 +495,17 @@ fn qwen4_pp_owns_reset(pp: usize, active_qwen4_mesh: bool) -> bool {
     pp > 1 && active_qwen4_mesh
 }
 
+// Split borrows: the request needs the bundle and its GPU owners together.
+pub(crate) fn qwen4_owner(
+    state: &mut dyn Any,
+) -> Option<&mut hipfire_arch_qwen4::bundle::Qwen4Bundle> {
+    state.downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
+}
+
+pub(crate) fn qwen35_owner(state: &mut dyn Any) -> Option<&mut hipfire_arch_qwen35::Qwen35Bundle> {
+    state.downcast_mut::<hipfire_arch_qwen35::Qwen35Bundle>()
+}
+
 /// Only the admitted Qwen4 native drafter may participate in a mesh reset.
 /// A speculator's display name is not an ownership proof.
 fn qwen4_pp_reset_drafter(
@@ -507,7 +518,7 @@ fn qwen4_pp_reset_drafter(
         })
 }
 
-fn qwen4_pp_reset_owners(
+pub(crate) fn qwen4_pp_reset_owners(
     bundle: &mut hipfire_arch_qwen4::bundle::Qwen4Bundle,
     gpus: &mut hipfire_runtime::multi_gpu::Gpus,
     spec: Option<&mut dyn Speculator>,
@@ -544,10 +555,7 @@ pub fn production_fail_closed_rollback_live_pp(
     *seq_pos = 0;
     conversation_tokens.clear();
     asst_turn_cache.clear();
-    let result = match slot
-        .as_any_mut()
-        .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
-    {
+    let result = match qwen4_owner(slot.as_any_mut()) {
         Some(bundle) if bundle.pp_mesh_active() => qwen4_pp_reset_owners(
             bundle,
             gpus,
@@ -577,9 +585,7 @@ fn qwen4_pp_rollback(m: &mut LoadedModel) -> Option<RollbackEpilogue> {
     m.asst_turn_cache.clear();
     let has_checkpoints = !m.prefill_checkpoints.is_empty() || !m.dflash_checkpoints.is_empty();
     let result = match (
-        m.state.as_deref_mut().and_then(|state| {
-            (state as &mut dyn Any).downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
-        }),
+        m.state.as_deref_mut().and_then(|state| qwen4_owner(state)),
         m.pp_gpus.as_mut(),
     ) {
         (Some(bundle), Some(gpus)) => qwen4_pp_reset_owners(
@@ -1284,9 +1290,7 @@ pub fn reset_qwen35_recurrent(
     let mut first_err: Option<String> = None;
     if m.pp > 1 {
         if let (Some(b), Some(gpus), Some(la)) = (
-            m.state.as_mut().and_then(|s| {
-                (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_qwen35::Qwen35Bundle>()
-            }),
+            m.state.as_deref_mut().and_then(|state| qwen35_owner(state)),
             m.pp_gpus.as_mut(),
             m.pp_dn_la_to_device.as_ref(),
         ) {

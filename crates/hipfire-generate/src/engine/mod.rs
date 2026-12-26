@@ -24,6 +24,7 @@
 
 pub mod chatml;
 mod deepseek4;
+pub(crate) mod ep;
 pub mod gemma;
 pub mod glimmer;
 pub mod glimmer_spec;
@@ -32,6 +33,7 @@ pub mod lfm2;
 pub mod maple;
 pub mod mesh;
 pub mod plain;
+pub(crate) mod pp;
 pub mod run;
 pub mod sched;
 pub mod serve;
@@ -67,6 +69,9 @@ fn runs_on_engine_explicit_for(
 }
 
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
+    crate::ar::GenerationRoute::MiniMaxEp,
+    crate::ar::GenerationRoute::Deepseek4Ep,
+    crate::ar::GenerationRoute::PipelineParallel,
     crate::ar::GenerationRoute::QwenAr,
     crate::ar::GenerationRoute::QwenDflash,
     crate::ar::GenerationRoute::Qwen4Ar,
@@ -181,6 +186,36 @@ fn load_admits_for_route(
     route: crate::ar::GenerationRoute,
     spec: bool,
 ) -> Result<(), String> {
+    if m.ep.is_some() {
+        return ep::admits(m, route, spec)
+            .then_some(())
+            .ok_or_else(|| "this mesh route keeps the legacy loop".into());
+    }
+    if route == crate::ar::GenerationRoute::RaonAr && m.raon_mesh().is_some() {
+        return (!spec
+            && runs_on_engine_explicit(route)
+            && m.pp_gpus.is_some()
+            && m.tokenizer.is_some()
+            && m.speculator.is_none())
+        .then_some(())
+        .ok_or_else(|| {
+            "Raon PP requires an explicit engine AR request and a loaded pipeline".into()
+        });
+    }
+    if route == crate::ar::GenerationRoute::PipelineParallel {
+        return (!spec
+            && runs_on_engine_explicit(route)
+            && m.pp > 1
+            && m.pp_gpus.is_some()
+            && m.tokenizer.is_some()
+            && m.speculator.is_none()
+            && m.qwen35()
+                .is_some_and(|bundle| bundle.pp_scratch_set.is_some()))
+        .then_some(())
+        .ok_or_else(|| {
+            "Qwen3.5 PP requires an explicit engine request and a loaded pipeline".into()
+        });
+    }
     if route == crate::ar::GenerationRoute::Deepseek4Ar {
         if spec {
             return Err("DeepSeek4 verification keeps the legacy loop".into());
@@ -196,7 +231,7 @@ fn load_admits_for_route(
 /// `MeshFamily`.
 pub(crate) fn deepseek4_admits(m: &hipfire_loader::LoadedModel) -> Result<(), String> {
     if m.ep.is_some() {
-        return Err("DeepSeek4 EP keeps the legacy loop".into());
+        return Err("DeepSeek4 EP has its own request route".into());
     }
     if m.pp > 1 || m.pp_gpus.is_some() {
         return Err("DeepSeek4 pipeline parallel keeps the legacy loop".into());
@@ -643,6 +678,7 @@ pub struct RequestRun {
     deepseek4_rng: Option<(hipfire_arch_deepseek4::sampling::Xorshift, usize)>,
     /// Penalties see the generated tokens only, not the prompt (Raon).
     generated_only_penalties: bool,
+    full_distribution: bool,
     rng: u32,
     /// Prompt rows resident when this prefill (re)started: progress counts
     /// from here.
@@ -675,6 +711,7 @@ impl RequestRun {
             interrupted: false,
             sampler,
             generated_only_penalties: false,
+            full_distribution: false,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
             deepseek4_rng: None,
@@ -996,7 +1033,12 @@ impl RequestRun {
             history
         };
         apply_logit_policy_cpu(row, history, &self.sampler);
-        hipfire_runtime::llama::sample_top_k_p_with_state(
+        let sample = if self.full_distribution {
+            hipfire_runtime::llama::sample_full_dist_with_state
+        } else {
+            hipfire_runtime::llama::sample_top_k_p_with_state
+        };
+        sample(
             row,
             self.sampler.temperature,
             self.sampler.top_p,
@@ -1177,7 +1219,7 @@ pub fn drive(
     )
 }
 
-fn drive_steps<T: ?Sized>(
+pub(crate) fn drive_steps<T: ?Sized>(
     run: &mut RequestRun,
     io: &mut T,
     aborted: impl Fn(&T) -> bool,

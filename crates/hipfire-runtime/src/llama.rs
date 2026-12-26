@@ -7584,6 +7584,31 @@ pub fn sample_full_dist(
     top_k: Option<u32>,
     min_p: Option<f32>,
 ) -> u32 {
+    sample_full_dist_draw(logits, temperature, top_p, top_k, min_p, simple_rand)
+}
+
+/// EP uses the full distribution, even when no top-k cap was specified.
+pub fn sample_full_dist_with_state(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    state: &mut u32,
+) -> u32 {
+    sample_full_dist_draw(logits, temperature, top_p, top_k, min_p, || {
+        xorshift32_unit(state)
+    })
+}
+
+fn sample_full_dist_draw(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    draw: impl FnOnce() -> f32,
+) -> u32 {
     if temperature <= 1e-6 {
         return argmax(logits);
     }
@@ -7711,7 +7736,7 @@ pub fn sample_full_dist(
     if kept_total <= 0.0 || !kept_total.is_finite() {
         return cand[0].0;
     }
-    let r = simple_rand() * kept_total;
+    let r = draw() * kept_total;
     let mut acc = 0.0f32;
     for c in &cand {
         acc += c.1;
@@ -8618,6 +8643,20 @@ mod tests {
         let logits = [0.2f32, 1.5, 0.7, 3.0, 0.9];
         let idx = sample_full_dist(&logits, 0.8, 0.95, Some(40), None);
         assert!((idx as usize) < logits.len());
+    }
+
+    #[test]
+    fn ep_request_draws_match_the_full_distribution_across_greedy_steps() {
+        let _guard = sampler_rng_test_guard();
+        let logits = vec![0.0; 4096];
+        let mut state = 918273;
+        reset_cpu_sampler_rng(state);
+        for temp in [0.8, 0.0, 1e-7, 1.0, 0.7] {
+            assert_eq!(
+                sample_full_dist_with_state(&logits, temp, 1.0, None, None, &mut state),
+                sample_full_dist(&logits, temp, 1.0, None, None),
+            );
+        }
     }
 
     #[test]

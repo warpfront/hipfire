@@ -82,6 +82,7 @@ fn publish_after_forward<E>(forward: Result<(), E>, publish: impl FnOnce()) -> R
 /// every other EP arch (`request_guards::ep_refusal`).
 #[derive(Clone, Copy)]
 pub struct EpSampling {
+    pub request_seed: u32,
     pub temp: f32,
     pub top_p: f32,
     pub top_k: Option<u32>,
@@ -98,7 +99,7 @@ impl EpSampling {
     /// ([`sampler::apply_logit_policy_cpu`], the penalty stage of
     /// `sampler::sample_cpu`). The window is the single-GPU one: the request's
     /// `repeat_window` (at least 1) bounded by the 2048-token repeat buffer.
-    fn policy(&self) -> SamplerConfig {
+    pub(crate) fn policy(&self) -> SamplerConfig {
         SamplerConfig {
             temperature: self.temp,
             top_p: self.top_p,
@@ -515,7 +516,7 @@ fn dense_tp_mesh_epoch(
 /// The single prefill→decode seal of a TP/EP prompt: every rank's DeltaNet
 /// stream transitions to Sealed at `position`. Mesh-TP ranks own their state
 /// behind the mesh program and are not reached here.
-fn seal_ep_dn_states(m: &mut LoadedModel, position: usize) -> Result<(), String> {
+pub(crate) fn seal_ep_dn_states(m: &mut LoadedModel, position: usize) -> Result<(), String> {
     let Some(EpState { gpus, inner }) = m.ep.as_mut() else {
         return Ok(());
     };
@@ -1246,6 +1247,21 @@ pub fn ep_serve_qwen35_moe(
         primed_think,
     );
 
+    if max_tokens > 0 && crate::engine::ep::admits(m, crate::ar::GenerationRoute::QwenAr, false) {
+        return crate::engine::ep::run(
+            m,
+            stdout,
+            id,
+            prompt_ids,
+            0,
+            eos_tok,
+            max_tokens,
+            sampling,
+            primed_think,
+            Some((max_think_tokens, stop, tools_enabled)),
+        );
+    }
+
     let t_prefill = Instant::now();
     let mut aborted_in_prefill = false;
     // Batched EP prefill: windows of <= common prefill scratch max_batch.
@@ -1929,6 +1945,26 @@ pub fn ep_serve_ds4(
         .map(|v| v.as_slice())
         .unwrap_or(&empty_vocab);
     let mut grammar_mask: Vec<bool> = vec![true; decoded_vocab.len()];
+    if max_tokens > 0
+        && crate::engine::ep::admits(m, crate::ar::GenerationRoute::Deepseek4Ep, false)
+    {
+        return ep_serve_ds4_engine(
+            m,
+            stdout,
+            id,
+            prompt_ids,
+            eos_tok,
+            max_tokens,
+            think_mode,
+            parser,
+            matcher,
+            grammar_active,
+            decoded_vocab,
+            grammar_mask,
+            sampling,
+        );
+    }
+
     let mut emit_text_buf = String::new();
     let mut emit_tool_calls_buf: Vec<hipfire_runtime::prompt_frame::ToolCall> = Vec::new();
     let mut dsml_malformed: Option<String> = None;
@@ -2160,7 +2196,248 @@ pub fn ep_serve_ds4(
     let _ = stdout.flush();
     drop(absorb_event);
 
-    // Pure turn-wide terminal: malformed discards every buffered call.
+    ds4_ep_finish(
+        m,
+        stdout,
+        id,
+        prompt_n,
+        generated,
+        max_tokens,
+        prefill_ms,
+        t_decode.elapsed().as_secs_f64() * 1000.0,
+        emit_text_buf,
+        emit_tool_calls_buf,
+        dsml_malformed,
+        local_emitted_ids,
+    );
+}
+
+/// DeepSeek4 EP engine loop. Keep the legacy body as the fallback for auto and
+/// legacy selection, and share its grammar, DSML terminal, and cache rules.
+#[allow(clippy::too_many_arguments)]
+fn ep_serve_ds4_engine(
+    m: &mut LoadedModel,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    prompt_ids: &[u32],
+    eos_tok: u32,
+    max_tokens: usize,
+    think_mode: ThinkMode,
+    mut parser: deepseek4::dsml::StreamParser,
+    mut matcher: deepseek4::grammar::Matcher,
+    grammar_active: bool,
+    decoded_vocab: &[String],
+    mut grammar_mask: Vec<bool>,
+    sampling: EpSampling,
+) {
+    use crate::engine::{Next, RequestRun, Verdict, Work};
+    use std::time::Instant;
+
+    let prompt_n = prompt_ids.len();
+    let route = crate::ar::GenerationRoute::Deepseek4Ep;
+    crate::ar::emit_generation_start(
+        route,
+        stdout,
+        id,
+        !matches!(think_mode, ThinkMode::NonThink),
+    );
+    let mut request = RequestRun::new_ep(prompt_n, 0, max_tokens, &sampling);
+    let fail = |out: &mut std::io::Stdout, model: &mut LoadedModel, message: &str| {
+        let rollback = ep_reset_after_abort(model);
+        crate::common::emit_fail_closed_error(
+            out,
+            Some(id),
+            message,
+            "validation",
+            false,
+            &rollback,
+        );
+        let _ = out.flush();
+    };
+
+    if prompt_n == 0 || !matches!(request.next_work(), Work::Prefill { .. }) {
+        fail(stdout, m, "EP logits unset after prefill");
+        return;
+    }
+    let t_prefill = Instant::now();
+    let aborted_in_prefill = match ds4_ep_prefill(m, prompt_ids, || check_abort(id)) {
+        Ok(aborted) => aborted,
+        Err(message) => {
+            fail(stdout, m, &message);
+            return;
+        }
+    };
+    if aborted_in_prefill || check_abort(id) {
+        ep_emit_abort(route, stdout, id, m, 0);
+        return;
+    }
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+    let mut logits = match ds4_ep_engine_logits(m, "EP first-logits download failed") {
+        Ok(logits) => logits,
+        Err(message) => {
+            fail(stdout, m, &message);
+            return;
+        }
+    };
+    if grammar_active && !matcher.is_free() {
+        matcher.token_mask(decoded_vocab, &mut grammar_mask);
+        deepseek4::grammar::Matcher::apply_mask_to_logits(&grammar_mask, &mut logits);
+    }
+    let t_decode = Instant::now();
+    if let Err(message) = request.apply_prefill(prompt_n, Some(logits), &[]) {
+        fail(stdout, m, &message);
+        return;
+    }
+
+    let mut pos = prompt_n;
+    let mut text_stream = TokenTextStream::new();
+    let mut local_emitted_ids = Vec::new();
+    let mut emit_text_buf = String::new();
+    let mut emit_tool_calls_buf = Vec::new();
+    let mut dsml_malformed = None;
+    let exit = crate::engine::drive_steps(
+        &mut request,
+        m,
+        |_| check_abort(id),
+        |request, m| {
+            let Work::Decode { token: Some(token) } = request.next_work() else {
+                return Err("DeepSeek4 EP engine request has no sampled token".into());
+            };
+            if token == eos_tok {
+                request.apply_decode(Next::Device, Verdict::Eos, &[], &[]);
+                return Ok(());
+            }
+
+            let piece = text_stream.push(m.tokenizer.as_ref().unwrap(), token);
+            for event in parser.feed(&piece) {
+                ds4_absorb_stream_event(
+                    &event,
+                    &mut emit_text_buf,
+                    &mut emit_tool_calls_buf,
+                    &mut dsml_malformed,
+                );
+                emit_stream_event(stdout, id, event);
+            }
+            emit_committed_event(
+                stdout,
+                id,
+                token,
+                request.generated(),
+                t_decode.elapsed().as_millis() as u64,
+            );
+            let _ = stdout.flush();
+            if grammar_active {
+                matcher.advance(&m.tokenizer.as_ref().unwrap().decode(&[token]));
+            }
+            local_emitted_ids.push(token);
+            ds4_ep_engine_forward(m, token, pos)?;
+            pos += 1;
+
+            let next = if request.remaining() > 1 {
+                let mut row = ds4_ep_engine_logits(m, "EP decode logits download failed")?;
+                if grammar_active && !matcher.is_free() {
+                    matcher.token_mask(decoded_vocab, &mut grammar_mask);
+                    deepseek4::grammar::Matcher::apply_mask_to_logits(&grammar_mask, &mut row);
+                }
+                Next::Logits(row)
+            } else {
+                Next::Device
+            };
+            request.apply_decode(next, Verdict::Continue, &[], &[]);
+            Ok(())
+        },
+    );
+    match exit {
+        crate::engine::Exit::Aborted => {
+            return ep_emit_abort(route, stdout, id, m, request.generated())
+        }
+        crate::engine::Exit::Failed(message) => return fail(stdout, m, &message),
+        crate::engine::Exit::Finished(_) => {}
+    }
+
+    for event in parser
+        .feed(&text_stream.flush())
+        .into_iter()
+        .chain(parser.finish())
+    {
+        ds4_absorb_stream_event(
+            &event,
+            &mut emit_text_buf,
+            &mut emit_tool_calls_buf,
+            &mut dsml_malformed,
+        );
+        emit_stream_event(stdout, id, event);
+    }
+    let _ = stdout.flush();
+
+    ds4_ep_finish(
+        m,
+        stdout,
+        id,
+        prompt_n,
+        request.generated(),
+        max_tokens,
+        prefill_ms,
+        t_decode.elapsed().as_secs_f64() * 1000.0,
+        emit_text_buf,
+        emit_tool_calls_buf,
+        dsml_malformed,
+        local_emitted_ids,
+    );
+}
+
+fn ds4_ep_engine_logits(m: &mut LoadedModel, phase: &str) -> Result<Vec<f32>, String> {
+    let Some(EpState { gpus, inner }) = m.ep.as_mut() else {
+        return Err("EP arch mismatch (expected ds4)".into());
+    };
+    let EpArch::Ds4 { state, .. } = inner else {
+        return Err("EP arch mismatch (expected ds4)".into());
+    };
+    let Some(gpu) = gpus.devices.first_mut() else {
+        return Err("EP rank 0 device missing".into());
+    };
+    gpu.bind_thread()
+        .map_err(|e| format!("EP rank 0 bind_thread: {e:?}"))?;
+    let Some(row) = state.first().and_then(|state| state.logits.as_ref()) else {
+        return Err("EP logits unset after forward".into());
+    };
+    gpu.download_f32(row)
+        .map_err(|e| format!("{phase}: {}", format!("{e:?}").replace('"', "'")))
+}
+
+fn ds4_ep_engine_forward(m: &mut LoadedModel, token: u32, pos: usize) -> Result<(), String> {
+    let Some(EpState { gpus, inner }) = m.ep.as_mut() else {
+        return Err("EP arch mismatch (expected ds4)".into());
+    };
+    let EpArch::Ds4 {
+        config,
+        weights,
+        state,
+        partials,
+        ..
+    } = inner
+    else {
+        return Err("EP arch mismatch (expected ds4)".into());
+    };
+    deepseek4::forward::forward_ep(gpus, weights, config, state, partials, token, pos as u32)
+        .map_err(|e| format!("forward_ep decode: {}", format!("{e}").replace('"', "'")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ds4_ep_finish(
+    m: &mut LoadedModel,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    prompt_n: usize,
+    generated: usize,
+    max_tokens: usize,
+    prefill_ms: f64,
+    decode_ms: f64,
+    emit_text_buf: String,
+    emit_tool_calls_buf: Vec<hipfire_runtime::prompt_frame::ToolCall>,
+    dsml_malformed: Option<String>,
+    local_emitted_ids: Vec<u32>,
+) {
     let terminal =
         ds4_ar_ep_finish_route(dsml_malformed, emit_tool_calls_buf, generated >= max_tokens);
     let (finish_reason, wire_tool_calls, store_cache) = match &terminal {
@@ -2174,9 +2451,6 @@ pub fn ep_serve_ds4(
             store_cache,
         } => (*finish_reason, wire_tool_calls.clone(), *store_cache),
     };
-    // Timing fields are fixed before handshake so commit_ready carries the
-    // exact eventual done payload.
-    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     let decode_tok_s = if decode_ms > 0.0 {
         generated as f64 / (decode_ms / 1000.0)
     } else {
@@ -2202,27 +2476,18 @@ pub fn ep_serve_ds4(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
-    // Stage canonical calls before handshake so pure-tool HTTP terminals are
-    // complete at commit_ready. Final done is payload-identical.
     stage_terminal_tool_calls(&mut pending_done, finish_reason, &wire_tool_calls);
-    // Two-phase commit before cache / done. No post-commit tool_calls event.
+    let route = crate::ar::GenerationRoute::Deepseek4Ep;
     let decision = await_client_terminal_commit(stdout, id, &pending_done);
     let effects = decision.commit_effects(finish_reason == "tool_calls", store_cache);
     if !effects.emit_done {
-        ep_emit_abort(
-            crate::ar::GenerationRoute::Deepseek4Ep,
-            stdout,
-            id,
-            m,
-            generated,
-        );
+        ep_emit_abort(route, stdout, id, m, generated);
         return;
     }
     let mut action = ds4_ar_ep_cache_action(&terminal, &emit_text_buf);
     if !effects.store_cache {
         action.store = false;
     }
-    // Mirror prior gate: require generated > 0 so empty turns never store.
     if action.store && generated > 0 {
         if hipfire_config::developer_var("HIPFIRE_DEEPSEEK4_CACHE_TRACE")
             .ok()
@@ -2243,7 +2508,7 @@ pub fn ep_serve_ds4(
                     .as_deref()
                     == Some("1")
                 {
-                    eprintln!("[asst-cache store] fp={:#018x} tokens={}", fp, seq.len());
+                    eprintln!("[asst-cache store] fp={fp:#018x} tokens={}", seq.len());
                 }
                 m.asst_turn_cache.insert(
                     fp,
@@ -2261,12 +2526,7 @@ pub fn ep_serve_ds4(
             local_emitted_ids,
         );
     }
-
-    crate::ar::emit_generation_done_value(
-        crate::ar::GenerationRoute::Deepseek4Ep,
-        stdout,
-        &pending_done,
-    );
+    crate::ar::emit_generation_done_value(route, stdout, &pending_done);
     let _ = stdout.flush();
 }
 
@@ -2365,6 +2625,22 @@ pub fn ep_serve_minimax(
                 s.n_tokens = prefill_from;
             }
         }
+    }
+
+    if max_tokens > 0 && crate::engine::ep::admits(m, crate::ar::GenerationRoute::MiniMaxEp, false)
+    {
+        return crate::engine::ep::run(
+            m,
+            stdout,
+            id,
+            prompt_ids,
+            prefill_from,
+            eos_tok,
+            max_tokens,
+            sampling,
+            primed_think,
+            None,
+        );
     }
 
     // ── Prefill the suffix [prefill_from, prompt_n) across ranks. ──
@@ -2528,6 +2804,13 @@ pub fn ep_serve_minimax(
         let piece = text_stream.push(m.tokenizer.as_ref().unwrap(), next);
         generated += 1;
         m.conversation_tokens.push(next);
+        emit_committed_event(
+            stdout,
+            id,
+            next,
+            generated - 1,
+            t_decode.elapsed().as_millis() as u64,
+        );
         ep_emit_token(stdout, id, &piece);
         let EpState { gpus, inner } = m.ep.as_mut().unwrap();
         let EpArch::Minimax {
@@ -7818,6 +8101,35 @@ pub fn generate_multi(
 
     let prefill_tokens = new_tokens.len();
     let t0 = Instant::now();
+    if crate::engine::pp::run(
+        m,
+        gpu,
+        stdout,
+        crate::engine::pp::Request {
+            id,
+            prompt: &new_tokens,
+            im_end: im_end_token,
+            newline: &nl,
+            started_in_think,
+            temperature: temp,
+            top_p,
+            top_k,
+            min_p,
+            max_tokens,
+            repeat_penalty,
+            repeat_window: _repeat_window,
+            presence_penalty,
+            frequency_penalty,
+            budget_alert_at_tok,
+            budget_alert_text,
+            max_think_tokens,
+            tools,
+            seed: request_seed as u32,
+        },
+    ) {
+        return;
+    }
+    let tokenizer = m.tokenizer.as_ref().unwrap();
 
     let Some(b) = m.state.as_mut().and_then(|s| {
         (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_arch_qwen35::Qwen35Bundle>()
@@ -12869,7 +13181,7 @@ pub(crate) fn spec_prefill(
 /// is `min(proposal_capacity, max_emit - 1)`, the target's EOS bounds the
 /// window and the window lowers through the same `window_to_spec_step`.
 #[allow(clippy::too_many_arguments)]
-fn spec_step(
+pub(crate) fn spec_step(
     pp: Option<&mut hipfire_runtime::multi_gpu::Gpus>,
     gpu: &mut rdna_compute::Gpu,
     spec: &mut dyn Speculator,
@@ -13170,6 +13482,7 @@ mod qwen_ep_sample_tests {
 
     fn greedy(repeat_penalty: f32, presence_penalty: f32, frequency_penalty: f32) -> EpSampling {
         EpSampling {
+            request_seed: 1,
             temp: 0.0,
             top_p: 1.0,
             top_k: None,

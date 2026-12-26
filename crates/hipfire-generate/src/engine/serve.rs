@@ -3406,6 +3406,7 @@ impl Batch for Ctx<'_> {
             .spec_target()
             .ok_or("the model is no speculative target")?;
         Ok(DraftForwards {
+            pp: None,
             gpu: &mut self.gpus.devices[0],
             target,
             id: &live.key.id,

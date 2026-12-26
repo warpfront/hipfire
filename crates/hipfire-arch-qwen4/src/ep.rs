@@ -1457,6 +1457,12 @@ impl Qwen4EpMesh {
         self.pool.poisoned()
     }
 
+    /// Drain all ranks after request rollback, even if a forward poisoned the mesh.
+    pub fn drain_after_reset(&self, gpu: &mut Gpu) -> Result<(), String> {
+        self.run_forced(|| sync_device(gpu), &|_, peer, _| sync_device(peer))
+            .map(|_| ())
+    }
+
     /// Poison the mesh after the ranks diverged on a result that must agree.
     pub(crate) fn poison(&self, message: &str) {
         self.pool.poison_mesh(message);

@@ -11,7 +11,7 @@ use super::chatml::{Host, ProtocolEmit, WireProtocol};
 use super::mesh::MeshForwards;
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::vision::{prepare_prefill_media, MediaPrep};
-use super::{admit_budget, drive, DoneMetrics, Exit, Finish, RequestRun};
+use super::{admit_budget, drive, DoneMetrics, Exit, Finish, Forwards, Next, RequestRun};
 use crate::ar::{
     emit_active_route_done_value, emit_engine_cancel, emit_generation_start, GenerationRoute,
 };
@@ -266,6 +266,142 @@ pub(super) fn run_multimodal(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Qwen4ArTopology {
+    Ep,
+    Pp,
+}
+
+fn qwen4_ar_topology_for(
+    topology: &str,
+    has_pp_gpus: bool,
+) -> Result<Option<Qwen4ArTopology>, String> {
+    match (topology, has_pp_gpus) {
+        ("single", false) => Ok(None),
+        ("ep", false) => Ok(Some(Qwen4ArTopology::Ep)),
+        ("pp", true) => Ok(Some(Qwen4ArTopology::Pp)),
+        ("single", true) => Err("Qwen4 Single has an unexpected PP Gpus owner".into()),
+        ("ep", true) => Err("Qwen4 EP must not use a PP Gpus owner".into()),
+        ("pp", false) => Err("Qwen4 PP has no Gpus owner".into()),
+        (other, _) => Err(format!("unsupported Qwen4 topology `{other}`")),
+    }
+}
+
+pub(super) fn qwen4_ar_topology(
+    bundle: &hipfire_arch_qwen4::bundle::Qwen4Bundle,
+    has_pp_gpus: bool,
+) -> Result<Option<Qwen4ArTopology>, String> {
+    qwen4_ar_topology_for(bundle.lane_topology(), has_pp_gpus)
+}
+fn qwen4_ar_explicit_for(configured: Option<bool>) -> bool {
+    super::runs_on_engine_explicit_for(configured, GenerationRoute::Qwen4Ar)
+}
+
+fn qwen4_ar_topology_admits(
+    bundle: &hipfire_arch_qwen4::bundle::Qwen4Bundle,
+    topology: Qwen4ArTopology,
+    device_count: usize,
+    has_tokenizer: bool,
+    has_speculator: bool,
+    has_checkpoints: bool,
+) -> Result<(), String> {
+    if !qwen4_ar_explicit_for(hipfire_runtime::config::get().engine_loop) {
+        return Err("Qwen4 EP/PP AR needs an explicit engine request".into());
+    }
+    if has_speculator {
+        return Err("a speculator is attached".into());
+    }
+    if !has_tokenizer {
+        return Err("the model has no tokenizer".into());
+    }
+    if has_checkpoints {
+        return Err("Qwen4 mesh AR cannot restore speculative checkpoints".into());
+    }
+    if !bundle.config.profile.is_flash_next() && !bundle.config.profile.is_moe_35b() {
+        return Err(format!(
+            "the Qwen4 engine does not run the {} profile on the AR route",
+            bundle.config.profile.id()
+        ));
+    }
+    let device_count_admitted = match topology {
+        Qwen4ArTopology::Ep => device_count == 1,
+        Qwen4ArTopology::Pp => (2..=8).contains(&device_count),
+    };
+    if !device_count_admitted {
+        return Err(format!(
+            "Qwen4 {topology:?} AR needs an admitted owner set, got {device_count} devices"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod qwen4_ar_topology_tests {
+    use super::{qwen4_ar_explicit_for, qwen4_ar_topology_for, Qwen4ArTopology};
+
+    #[test]
+    fn qwen4_ar_topology_requires_the_matching_owner() {
+        assert_eq!(qwen4_ar_topology_for("single", false), Ok(None));
+        assert_eq!(
+            qwen4_ar_topology_for("ep", false),
+            Ok(Some(Qwen4ArTopology::Ep))
+        );
+        assert_eq!(
+            qwen4_ar_topology_for("pp", true),
+            Ok(Some(Qwen4ArTopology::Pp))
+        );
+        for (topology, has_pp_gpus) in [
+            ("single", true),
+            ("ep", true),
+            ("pp", false),
+            ("synthetic", false),
+        ] {
+            assert!(
+                qwen4_ar_topology_for(topology, has_pp_gpus).is_err(),
+                "{topology} with pp_gpus={has_pp_gpus}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_mesh_ar_is_explicit_only() {
+        assert!(qwen4_ar_explicit_for(Some(true)));
+        assert!(!qwen4_ar_explicit_for(None));
+        assert!(!qwen4_ar_explicit_for(Some(false)));
+    }
+}
+
+fn qwen4_mesh_spec(m: &mut LoadedModel) -> Result<Option<usize>, String> {
+    let Some(bundle) = m.qwen4() else {
+        return Ok(None);
+    };
+    if qwen4_ar_topology(bundle, m.pp_gpus.is_some())?.is_none() {
+        return Ok(None);
+    }
+    let layers = bundle.config.num_hidden_layers;
+    if !super::runs_on_engine_explicit(GenerationRoute::Qwen4Spec) {
+        return Err("Qwen4 mesh verification needs an explicit engine request".into());
+    }
+    if !m.prefill_checkpoints.is_empty() || !m.dflash_checkpoints.is_empty() {
+        return Err("Qwen4 mesh verification cannot restore single-device checkpoints".into());
+    }
+    let native = m
+        .speculator
+        .as_deref_mut()
+        .and_then(|d| d.drafter_any_mut())
+        .is_some_and(|d| d.is::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>());
+    if !native
+        || m.tokenizer.is_none()
+        || m.state
+            .as_deref_mut()
+            .and_then(|s| s.spec_target())
+            .is_none()
+    {
+        return Err("Qwen4 mesh verification requires a native MTP target and drafter".into());
+    }
+    Ok(Some(layers))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inner(
     m: &mut LoadedModel,
@@ -278,11 +414,26 @@ fn run_inner(
     request: Request,
     multimodal: Option<MultimodalInput<'_>>,
 ) -> Outcome {
+    let mesh_layers = if request.spec.is_some() {
+        match qwen4_mesh_spec(m) {
+            Ok(layers) => layers,
+            Err(reason) => return Outcome::Declined(reason),
+        }
+    } else if let Some(bundle) = m.qwen4() {
+        match qwen4_ar_topology(bundle, m.pp_gpus.is_some()) {
+            Ok(Some(_)) => Some(bundle.config.num_hidden_layers),
+            Ok(None) => None,
+            Err(reason) => return Outcome::Declined(reason),
+        }
+    } else {
+        None
+    };
     let Some(n_layers) = m
         .state
         .as_deref_mut()
         .and_then(|state| state.mesh_family())
         .map(|family| family.n_layers())
+        .or(mesh_layers)
     else {
         return Outcome::Declined("the model declares no engine family".into());
     };
@@ -297,6 +448,9 @@ fn run_inner(
     };
     if let Some(mut gpus) = m.pp_gpus.take() {
         let outcome = with_runner(m, &gpus.mesh.clone(), |m, runner| {
+            if mesh_layers.is_some() && job.request.spec.is_some() {
+                return job.serve_spec(m, runner, &mut gpus, Some(gpu));
+            }
             job.serve(m, runner, &mut gpus)
         });
         m.pp_gpus = Some(gpus);
@@ -316,6 +470,28 @@ pub(super) fn load_admits(
     gpu: &mut rdna_compute::Gpu,
     spec: bool,
 ) -> Result<(), String> {
+    if spec && qwen4_mesh_spec(m)?.is_some() {
+        return Ok(());
+    }
+    if !spec {
+        let has_pp_gpus = m.pp_gpus.is_some();
+        let device_count = m.pp_gpus.as_ref().map_or(1, |gpus| gpus.devices.len());
+        let has_tokenizer = m.tokenizer.is_some();
+        let has_speculator = m.speculator.is_some();
+        let has_checkpoints = !m.prefill_checkpoints.is_empty() || !m.dflash_checkpoints.is_empty();
+        if let Some(bundle) = m.qwen4() {
+            if let Some(topology) = qwen4_ar_topology(bundle, has_pp_gpus)? {
+                return qwen4_ar_topology_admits(
+                    bundle,
+                    topology,
+                    device_count,
+                    has_tokenizer,
+                    has_speculator,
+                    has_checkpoints,
+                );
+            }
+        }
+    }
     let n_layers = m
         .state
         .as_deref_mut()
@@ -412,7 +588,36 @@ struct Job<'a> {
 impl Job<'_> {
     fn serve(self, m: &mut LoadedModel, runner: &mut MeshRunner, gpus: &mut Gpus) -> Outcome {
         if self.request.spec.is_some() {
-            return self.serve_spec(m, runner, gpus);
+            return self.serve_spec(m, runner, gpus, None);
+        }
+        if self.route == GenerationRoute::Qwen4Ar {
+            let has_tokenizer = m.tokenizer.is_some();
+            let has_speculator = m.speculator.is_some();
+            let has_checkpoints =
+                !m.prefill_checkpoints.is_empty() || !m.dflash_checkpoints.is_empty();
+            let device_count = gpus.devices.len();
+            let topology = if let Some(bundle) = m.qwen4() {
+                match qwen4_ar_topology(bundle, device_count > 1) {
+                    Ok(Some(topology)) => qwen4_ar_topology_admits(
+                        bundle,
+                        topology,
+                        device_count,
+                        has_tokenizer,
+                        has_speculator,
+                        has_checkpoints,
+                    )
+                    .map(|()| Some(topology)),
+                    Ok(None) => Ok(None),
+                    Err(reason) => Err(reason),
+                }
+            } else {
+                Ok(None)
+            };
+            match topology {
+                Ok(Some(topology)) => return self.serve_qwen4_topology(m, runner, gpus, topology),
+                Ok(None) => {}
+                Err(reason) => return Outcome::Declined(reason),
+            }
         }
         if let Err(reason) = load_declines(m, gpus, false) {
             return Outcome::Declined(reason);
@@ -686,11 +891,20 @@ impl Job<'_> {
 
     /// [`Self::serve`] of a speculative route: the load's drafter moves into
     /// the request's [`RequestRun`] and drives the target through the shared
-    /// `Speculator` / `SpecTarget` seam on the one device; the session plan
+    /// `Speculator` / `SpecTarget` seam on the target's devices; the session plan
     /// is the speculative one; a rollback also resets the drafter.
-    fn serve_spec(self, m: &mut LoadedModel, runner: &mut MeshRunner, gpus: &mut Gpus) -> Outcome {
-        if let Err(reason) = load_declines(m, gpus, true) {
-            return Outcome::Declined(reason);
+    fn serve_spec(
+        self,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        control: Option<&mut rdna_compute::Gpu>,
+    ) -> Outcome {
+        // Mesh MTP was admitted before run_inner lent out the PP owner.
+        if control.is_none() && !m.qwen4().is_some_and(|b| b.ep_mesh().is_some()) {
+            if let Err(reason) = load_declines(m, gpus, true) {
+                return Outcome::Declined(reason);
+            }
         }
         let Job {
             stdout,
@@ -873,10 +1087,15 @@ impl Job<'_> {
             Err(err) => Exit::Failed(err),
             Ok(None) => {
                 let target = model.spec_target().expect("admitted above");
+                let (gpu, pp) = match control {
+                    Some(gpu) => (gpu, Some(&mut *gpus)),
+                    None => (&mut gpus.devices[0], None),
+                };
                 drive(
                     &mut run,
                     &mut DraftForwards {
-                        gpu: &mut gpus.devices[0],
+                        gpu,
+                        pp,
                         target,
                         id,
                         prompt,
@@ -913,6 +1132,332 @@ impl Job<'_> {
         );
         *speculator = run.into_drafting().map(|d| d.drafter);
         outcome
+    }
+}
+
+impl Job<'_> {
+    fn serve_qwen4_topology(
+        self,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        topology: Qwen4ArTopology,
+    ) -> Outcome {
+        if let Some(message) = runner.quarantined() {
+            emit_active_attempt_error(self.stdout, Some(self.id), message, "gpu", false, false);
+            return Outcome::Served;
+        }
+        let Job {
+            stdout,
+            id,
+            route,
+            prompt,
+            protocol,
+            request,
+            multimodal,
+        } = self;
+        if multimodal.is_some() {
+            return Outcome::Declined("Qwen4 EP/PP engine AR does not accept media".into());
+        }
+        let LoadedModel {
+            state,
+            tokenizer,
+            seq_pos,
+            max_seq,
+            conversation_tokens,
+            asst_turn_cache,
+            spec_deferred_seed,
+            ..
+        } = m;
+        let (Some(state), Some(tokenizer)) = (state.as_deref_mut(), tokenizer.as_ref()) else {
+            return Outcome::Declined("the model has no state or tokenizer".into());
+        };
+        let budget = match admit_budget(
+            prompt.len(),
+            request.max_tokens,
+            *max_seq,
+            |n, used, cap| {
+                if request.context_fit {
+                    n.min(cap.saturating_sub(used))
+                } else {
+                    crate::common::fit_max_tokens(n, used, cap)
+                }
+            },
+        ) {
+            Ok(budget) => budget,
+            Err(message) => {
+                let class = if request.max_tokens == 0 {
+                    "validation"
+                } else {
+                    "context_length"
+                };
+                emit_active_attempt_error(stdout, Some(id), &message, class, false, false);
+                return Outcome::Served;
+            }
+        };
+        state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
+        let Some(bundle) = crate::common::qwen4_owner(state) else {
+            return Outcome::Declined("the model has no Qwen4 bundle".into());
+        };
+        let logits = match qwen4_topology_output_gpu(gpus, topology).and_then(|gpu| {
+            gpu.alloc_tensor(&[bundle.config.vocab_size], rdna_compute::DType::F32)
+                .map_err(|error| format!("Qwen4 logits allocation: {error:?}"))
+        }) {
+            Ok(logits) => logits,
+            Err(reason) => return Outcome::Declined(reason),
+        };
+        let reused = match topology {
+            Qwen4ArTopology::Ep => hipfire_runtime::arch_model::ArchModel::session_plan(
+                &*bundle,
+                prompt,
+                hipfire_runtime::session_cache::SessionRoute::Ar,
+            ),
+            Qwen4ArTopology::Pp => bundle.pp_session_plan(
+                gpus,
+                prompt,
+                hipfire_runtime::session_cache::SessionRoute::Ar,
+            ),
+        };
+        let t0 = Instant::now();
+        let mut emitter = protocol.open(Host {
+            id,
+            out: stdout,
+            conversation: conversation_tokens,
+            seq_pos,
+            tokenizer,
+            prompt,
+            t0,
+        });
+        emitter.clear_history();
+        if !request.opened {
+            emit_generation_start(route, emitter.out(), id, protocol.started_in_think());
+        }
+        let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
+            .with_generated_only_penalties(request.generated_only_penalties);
+        let (mut exit, prompt_done) = {
+            let mut forwards = Qwen4TopologyForwards {
+                bundle,
+                gpus,
+                topology,
+                prompt,
+                reused,
+                logits: &logits,
+                prompt_done: None,
+            };
+            let exit = drive(&mut run, &mut forwards, &mut *emitter);
+            (exit, forwards.prompt_done)
+        };
+        if let Err(error) = qwen4_topology_output_gpu(gpus, topology)
+            .and_then(|gpu| gpu.free_tensor(logits).map_err(|error| error.to_string()))
+        {
+            exit = Exit::Failed(format!("Qwen4 logits cleanup: {error}"));
+        }
+        let mut rollback = |emitter: &mut dyn ProtocolEmit,
+                            state: &mut dyn hipfire_runtime::arch_model::ArchModel,
+                            gpus: &mut Gpus,
+                            error: Option<String>,
+                            generated: usize| {
+            *spec_deferred_seed = None;
+            emitter.clear_history();
+            asst_turn_cache.clear();
+            if error.is_none() {
+                state.session_commit_live_mesh(gpus, &[]);
+            }
+            let reset = qwen4_topology_reset(state, gpus, topology);
+            let epilogue = match reset {
+                Ok(()) => RollbackEpilogue {
+                    rolled_back: true,
+                    context: None,
+                },
+                Err(error) => RollbackEpilogue {
+                    rolled_back: false,
+                    context: Some(error),
+                },
+            };
+            match error {
+                None if epilogue.rolled_back => {
+                    emit_engine_cancel(route, emitter.out(), id, generated);
+                }
+                None => emit_spec_cancel_after_rollback(emitter.out(), id, generated, &epilogue),
+                Some(message) => emit_fail_closed_error(
+                    emitter.out(),
+                    Some(id),
+                    &format!("{} engine: {message}", route.name()),
+                    "gpu",
+                    false,
+                    &epilogue,
+                ),
+            }
+        };
+        let finish = match exit {
+            Exit::Finished(finish) => finish,
+            Exit::Aborted => {
+                rollback(&mut *emitter, &mut *state, gpus, None, run.generated());
+                return Outcome::Served;
+            }
+            Exit::Failed(error) => {
+                rollback(
+                    &mut *emitter,
+                    &mut *state,
+                    gpus,
+                    Some(error),
+                    run.generated(),
+                );
+                return Outcome::Served;
+            }
+        };
+        let (finish_reason, tool_calls) = match emitter.finish(finish == Finish::Length) {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                rollback(
+                    &mut *emitter,
+                    &mut *state,
+                    gpus,
+                    Some(error),
+                    run.generated(),
+                );
+                return Outcome::Served;
+            }
+        };
+        let end = Instant::now();
+        let prompt_done = prompt_done.unwrap_or(end);
+        let millis = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let metrics = DoneMetrics {
+            prompt_tokens: prompt.len(),
+            cached_tokens: reused,
+            generated: run.generated(),
+            prefill_ms: millis(prompt_done - t0),
+            ttft_ms: millis(run.first_commit.unwrap_or(prompt_done) - t0),
+            decode_ms: millis(end - prompt_done),
+            total_ms: millis(end - t0),
+        };
+        let mut done = metrics.done_value(id, finish_reason);
+        protocol.stamp_done(&mut done, &metrics);
+        stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
+        if await_client_terminal_commit(emitter.out(), id, &done) != ClientTerminalDecision::Commit
+        {
+            rollback(&mut *emitter, &mut *state, gpus, None, run.generated());
+            return Outcome::Served;
+        }
+        state.session_commit_live_mesh(gpus, emitter.history());
+        emitter.commit_turn(asst_turn_cache);
+        emit_active_route_done_value(emitter.out(), &done);
+        Outcome::Served
+    }
+}
+
+struct Qwen4TopologyForwards<'a> {
+    bundle: &'a mut hipfire_arch_qwen4::bundle::Qwen4Bundle,
+    gpus: &'a mut Gpus,
+    topology: Qwen4ArTopology,
+    prompt: &'a [u32],
+    reused: usize,
+    logits: &'a rdna_compute::GpuTensor,
+    prompt_done: Option<Instant>,
+}
+
+impl Forwards for Qwen4TopologyForwards<'_> {
+    fn prefill(
+        &mut self,
+        rows: std::ops::Range<usize>,
+    ) -> Result<(usize, Option<Vec<f32>>), String> {
+        if rows.start != self.reused || rows.end != self.prompt.len() {
+            return Err(format!(
+                "Qwen4 topology prefill expected {}..{}, got {}..{}",
+                self.reused,
+                self.prompt.len(),
+                rows.start,
+                rows.end
+            ));
+        }
+        match self.topology {
+            Qwen4ArTopology::Ep => self
+                .bundle
+                .prefill_final(
+                    &mut self.gpus.devices[0],
+                    self.prompt,
+                    self.reused,
+                    self.logits,
+                )
+                .map_err(|error| error.to_string())?,
+            Qwen4ArTopology::Pp => self
+                .bundle
+                .pp_prefill_final(self.gpus, self.prompt, self.reused, self.logits)
+                .map_err(|error| error.to_string())?,
+        }
+        let row = qwen4_topology_output_gpu(self.gpus, self.topology)?
+            .download_f32(self.logits)
+            .map_err(|error| format!("Qwen4 prefill logits: {error:?}"))?;
+        self.prompt_done = Some(Instant::now());
+        Ok((rows.end, Some(row)))
+    }
+
+    fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
+        let ran = match self.topology {
+            Qwen4ArTopology::Ep => self
+                .bundle
+                .forward_token_or_argmax(&mut self.gpus.devices[0], token, self.logits)
+                .map_err(|error| error.to_string())?,
+            Qwen4ArTopology::Pp => self
+                .bundle
+                .pp_forward_token_or_argmax(self.gpus, token, self.logits)
+                .map_err(|error| error.to_string())?,
+        };
+        let next = if top1 {
+            Next::Device
+        } else {
+            Next::Logits(
+                qwen4_topology_output_gpu(self.gpus, self.topology)?
+                    .download_f32(self.logits)
+                    .map_err(|error| format!("Qwen4 decode logits: {error:?}"))?,
+            )
+        };
+        Ok((ran, next))
+    }
+}
+
+fn qwen4_topology_output_gpu(
+    gpus: &mut Gpus,
+    topology: Qwen4ArTopology,
+) -> Result<&mut rdna_compute::Gpu, String> {
+    let owner = match topology {
+        Qwen4ArTopology::Ep => 0,
+        Qwen4ArTopology::Pp => gpus
+            .mesh_output_owner()
+            .ok_or("Qwen4 PP mesh has no output owner")?,
+    };
+    let gpu = gpus
+        .devices
+        .get_mut(owner)
+        .ok_or("Qwen4 topology output device is unavailable")?;
+    gpu.bind_thread()
+        .map_err(|error| format!("Qwen4 output device bind: {error:?}"))?;
+    Ok(gpu)
+}
+
+fn qwen4_topology_reset(
+    state: &mut dyn hipfire_runtime::arch_model::ArchModel,
+    gpus: &mut Gpus,
+    topology: Qwen4ArTopology,
+) -> Result<(), String> {
+    let bundle =
+        crate::common::qwen4_owner(state).ok_or("Qwen4 topology reset found a non-Qwen4 state")?;
+    if topology == Qwen4ArTopology::Pp {
+        return crate::common::qwen4_pp_reset_owners(bundle, gpus, None, false);
+    }
+    let gpu = gpus
+        .devices
+        .first_mut()
+        .ok_or("Qwen4 EP reset has no root GPU")?;
+    let reset = bundle.reset(gpu).map_err(|error| error.to_string());
+    let drain = bundle
+        .ep_mesh()
+        .ok_or("Qwen4 EP reset lost its mesh")?
+        .drain_after_reset(gpu);
+    match (reset, drain) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(reset), Err(drain)) => Err(format!("{reset}; EP drain after reset: {drain}")),
     }
 }
 
@@ -986,7 +1531,8 @@ impl SpecEnd<'_> {
                             error: Option<String>| {
             // A client cancel past the prompt keeps what the target ran live
             // where it keeps sessions, as the legacy cancel does.
-            if error.is_none()
+            if !state.pipeline_mesh()
+                && error.is_none()
                 && super::spec::keep_fed(state, gpus, emitter.history(), run.position, prompt.len())
             {
                 emit_engine_cancel(route, emitter.out(), id, generated);
@@ -994,7 +1540,7 @@ impl SpecEnd<'_> {
             }
             *spec_deferred_seed = None;
             emitter.clear_history();
-            if error.is_none() && keep_turn_start(state, gpus) {
+            if !state.pipeline_mesh() && error.is_none() && keep_turn_start(state, gpus) {
                 emit_engine_cancel(route, emitter.out(), id, generated);
                 return;
             }
@@ -1004,16 +1550,27 @@ impl SpecEnd<'_> {
             if error.is_none() {
                 state.session_commit_live_mesh(gpus, &[]);
             }
-            let gpu = &mut gpus.devices[0];
-            let mut reset = state.reset_session_state(gpu);
-            if let Some(d) = run.draft.as_mut() {
-                reset = reset.and(d.drafter.reset(gpu));
-            }
-            // The runner's reset drains and attests the device.
-            let reset = match (reset, state.mesh_family()) {
-                (Ok(()), Some(family)) => runner.reset(family, gpus),
-                (Ok(()), None) => Err("the model declares no engine family".into()),
-                (Err(error), _) => Err(error),
+            let reset = if state.pipeline_mesh() {
+                let bundle =
+                    crate::common::qwen4_owner(state).expect("admitted Qwen4 pipeline target");
+                let draft = run.draft.as_mut().expect("a speculative request");
+                crate::common::qwen4_pp_reset_owners(bundle, gpus, Some(&mut *draft.drafter), false)
+            } else {
+                let gpu = &mut gpus.devices[0];
+                let mut reset = state.reset_session_state(gpu);
+                if let Some(d) = run.draft.as_mut() {
+                    reset = reset.and(d.drafter.reset(gpu));
+                }
+                if let Some(mesh) = crate::common::qwen4_owner(state).and_then(|b| b.ep_mesh()) {
+                    reset.and(mesh.drain_after_reset(gpu))
+                } else {
+                    // The runner's reset drains and attests the device.
+                    match (reset, state.mesh_family()) {
+                        (Ok(()), Some(family)) => runner.reset(family, gpus),
+                        (Ok(()), None) => Err("the model declares no engine family".into()),
+                        (Err(error), _) => Err(error),
+                    }
+                }
             };
             let epilogue = match reset {
                 Ok(()) => RollbackEpilogue {
