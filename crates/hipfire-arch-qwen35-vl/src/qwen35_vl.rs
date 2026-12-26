@@ -1699,8 +1699,8 @@ impl TowerStream {
 // ─── CPU-side per-image precomputes (pos_embed interp + 2D rotary) ───────────
 
 /// Bilinearly interpolate the learned `(K×K, hidden)` position-embedding table
-/// down to the actual `(grid_h, grid_w)`, then reorder into the 2×2 spatial-
-/// merge-grouped layout that `extract_patches` emits. Output: `[n*hidden]`.
+/// to the actual `(grid_h, grid_w)`. Return `[n*hidden]` in the spatial
+/// merge-group order used by patch extraction.
 ///
 /// HF reference: `Qwen3_5VisionModel.fast_pos_embed_interpolate`. For each
 /// output position `(py, px)` the table is sampled at the four corners
@@ -1709,10 +1709,9 @@ impl TowerStream {
 /// — i.e. `linspace(0, K-1, grid_h)` — and the four embeddings are blended by
 /// the standard bilinear weights `((1-dh)(1-dw), (1-dh)dw, dh(1-dw), dh dw)`.
 ///
-/// The output is permuted from `(grid_h, grid_w, hidden)` row-major into the
-/// same 2x2-grouped order as `extract_patches`: for each merged-block (gy, gx)
-/// in row-major, the four intra-block patches `(sy, sx) ∈ {0,1}²` are
-/// consecutive — matching `view(mh, ms, mw, ms, h).permute(0, 2, 1, 3, 4)`.
+/// The output visits merge blocks in row-major order `(gy, gx)` and writes
+/// their `merge_size²` patches consecutively in row-major order `(sy, sx)`.
+/// This matches `view(mh, ms, mw, ms, h).permute(0, 2, 1, 3, 4)`.
 pub fn fast_pos_embed_interpolate(
     pos_embed: &[f32],
     hidden: usize,
@@ -1792,8 +1791,8 @@ pub fn fast_pos_embed_interpolate(
         }
     }
 
-    // Permute to 2x2 spatial-merge-grouped order:
-    //   (gy, gx, sy, sx) ↦ patch row-major (py = gy*ms+sy, px = gx*ms+sx).
+    // Write each merge block contiguously, reading (gy*ms+sy, gx*ms+sx)
+    // from the row-major interpolation grid.
     let mh = grid_h / merge_size;
     let mw = grid_w / merge_size;
     let mut out = vec![0.0f32; n * hidden];
@@ -1816,7 +1815,7 @@ pub fn fast_pos_embed_interpolate(
 }
 
 /// Compute per-patch cos/sin tables for the vision tower's 2D rotary, in the
-/// same 2x2-grouped patch order as `extract_patches`.
+/// same spatial merge-group order as patch extraction.
 ///
 /// HF reference: `Qwen3_5VisionModel.rot_pos_emb`. The inner rotary dim is
 /// `head_dim/2`; frequencies are
@@ -3106,33 +3105,33 @@ impl VisionTowerJob {
         let merged_w = grid_w / sms;
         let n_merged = merged_h * merged_w;
         let merge_dim = h * sms * sms;
-        let normed = gpu.alloc_tensor(&[n * h], DType::F32)?;
+        let merged_elems = n_merged * merge_dim;
+        if merged_elems != n * h {
+            return Err(HipError::new(
+                1,
+                "vision tower: patch grid does not tile the spatial merger",
+            ));
+        }
+        let merged_gpu = gpu.alloc_tensor(&[merged_elems], DType::F32)?;
         gpu.layernorm_batched(
             &x,
             &weights.merger_norm_w,
             &weights.merger_norm_b,
-            &normed,
+            &merged_gpu,
             n,
             h,
             config.norm_eps,
         )?;
         gpu.free_tensor(x)?;
-        let normed_data = gpu.download_f32(&normed)?;
-        gpu.free_tensor(normed)?;
 
-        // Patches are already grouped by spatial merge block.
-        let mut merged = vec![0.0f32; n_merged * merge_dim];
-        for my in 0..merged_h {
-            for mx in 0..merged_w {
-                let out_idx = my * merged_w + mx;
-                for sub in 0..(sms * sms) {
-                    let src = out_idx * (sms * sms) + sub;
-                    merged[out_idx * merge_dim + sub * h..out_idx * merge_dim + sub * h + h]
-                        .copy_from_slice(&normed_data[src * h..src * h + h]);
-                }
-            }
-        }
-        let merged_gpu = gpu.upload_f32(&merged, &[n_merged * merge_dim])?;
+        // LayerNorm preserves row order. The merger views each consecutive
+        // group of merge_size² rows as one GEMM input row. The former host
+        // copy read and wrote every group at the same offset.
+        let merged_dump = if dump_dir.is_some() {
+            Some(gpu.download_f32(&merged_gpu)?)
+        } else {
+            None
+        };
         let m1 = weights.with_merger_w(&mut gpu, MergerFc::Fc1, |gpu, w| {
             let mut scratch = Scratch::new(gpu);
             let output = linear_f16(
@@ -3166,14 +3165,14 @@ impl VisionTowerJob {
         gpu.free_tensor(m1)?;
         let result = gpu.download_f32(&m2)?;
         gpu.free_tensor(m2)?;
-        if let Some(d) = dump_dir.as_deref() {
+        if let (Some(d), Some(merged)) = (dump_dir.as_deref(), merged_dump.as_deref()) {
             vl_dump_slice(
                 d,
                 "post_merger",
                 &result,
                 &[n_merged, config.out_hidden_size],
             );
-            vl_dump_slice(d, "merged_pre_mlp", &merged, &[n_merged, merge_dim]);
+            vl_dump_slice(d, "merged_pre_mlp", merged, &[n_merged, merge_dim]);
         }
         eprintln!(
             "  vision done: {} tokens × {} dims ({:.2}s)",
@@ -3304,8 +3303,9 @@ pub fn tower_activation_peak_bytes(config: &VisionConfig, n_patches: usize) -> u
         0
     };
     [
-        // Prologue: patch upload + patch-embed linear; pos-embed upload
-        // (also the merger's layernorm: x + normed).
+        // Prologue: patch upload, patch-embed linear, and pos-embed upload.
+        // The two activation buffers also cover merger LayerNorm's input
+        // and its GPU output, which feeds the first merger linear directly.
         n * patch_dim * F32 + linear(n, patch_dim, h),
         act + act,
         // Block: layernorm1 / layernorm2 output; qkv linear; attention; output
@@ -3316,8 +3316,8 @@ pub fn tower_activation_peak_bytes(config: &VisionConfig, n_patches: usize) -> u
         block + act + linear(n, h, h),
         block + act + linear(n, h, config.mlp_dim),
         block + fc1 + linear(n, config.mlp_dim, h),
-        // Merger epilogue: fc1 linear (merged upload live); fc2 linear (m1
-        // live).
+        // The first merger linear keeps the LayerNorm output live.
+        // The second keeps the first linear's output live.
         n_merged * merge_dim * F32 + linear(n_merged, merge_dim, merge_dim),
         n_merged * merge_dim * F32 + linear(n_merged, merge_dim, config.out_hidden_size),
     ]
