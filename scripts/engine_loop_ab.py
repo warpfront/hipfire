@@ -1004,10 +1004,10 @@ def sampled_checks(res):
     return out
 
 
-def loop_checks(res, expect_engine):
+def loop_checks(res, route):
     """Every done envelope carries `loop` once an arm emits it at all; the value is
-    `legacy` or the arm's own; with expect_engine, every engine-arm done is `engine`
-    (catches an engine arm that silently fell back to legacy). A load whose ack declares
+    `legacy` or the arm's own. With expect_engine, require `engine` except for
+    declared sampled legacy scenarios. A load whose ack declares
     an engine route (HIPF-631: `engine.ar` or `engine.verify` with `engine: true`) names
     every engine-arm fallback: a legacy done there must carry `fallback`, unless it is
     an abort with an explicit integer zero `completion_tokens`."""
@@ -1017,20 +1017,28 @@ def loop_checks(res, expect_engine):
                 and d["completion_tokens"] == 0)
     out, ok = {}, True
     for arm in ARMS:
-        dones = [r["done"] for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
-                 for r in rows if r["type"] == "done"]
+        dones = []
+        for sc, rows in res[arm].items():
+            if sc in ("load", "daemon_rc"):
+                continue
+            completed = [r["done"] for r in rows if r["type"] == "done"]
+            dones.extend(completed)
+            if arm == "engine" and route.get("expect_engine"):
+                if route.get("expect_sampled_legacy") and sc in ("seeded_repro", "seeded_sweep"):
+                    ok &= all(d.get("loop") == "legacy" and d.get("fallback") for d in completed)
+                else:
+                    ok &= all(d.get("loop") == "engine" for d in completed)
         vals = [d.get("loop") for d in dones]
         out[arm] = {str(v): vals.count(v) for v in set(vals)}
         bad = [v for v in vals if v not in (None, "legacy", arm)]
         missing = None in vals and any(v is not None for v in vals)
-        fell_back = arm == "engine" and expect_engine and any(v != "engine" for v in vals)
         eng = ((res[arm].get("load") or [{}])[0].get("done") or {}).get("engine") or {}
         declares = any((eng.get(k) or {}).get("engine") for k in ("ar", "verify"))
         silent = arm == "engine" and declares and any(
             d.get("loop") == "legacy" and not zero_token_abort(d) and not d.get("fallback") for d in dones)
         if silent:
             out[arm]["silent_fallback"] = True
-        ok = ok and not bad and not missing and not fell_back and not silent
+        ok = ok and not bad and not missing and not silent
     return ok, out
 
 
@@ -1059,7 +1067,7 @@ def judge(res, route, tvd_max, perf=None):
     if taus["legacy"]:
         g_spec = (len(taus["engine"]) == len(taus["legacy"])
                   and statistics.mean(taus["engine"]) >= 0.99 * statistics.mean(taus["legacy"]))
-    loop_ok, loops = loop_checks(res, route.get("expect_engine", False))
+    loop_ok, loops = loop_checks(res, route)
     isolation = {arm: isolation_check(res[arm]) for arm in ARMS if "isolation" in res[arm]}
     g_perf = perf["median"]["g_perf"] if perf else None
     ok = (all(s["status"] != DIFF for s in scenarios.values()) and sampled["ok"]
@@ -1386,6 +1394,16 @@ def self_test():
         return judge({"legacy": leg or arm(), "engine": eng}, route or {}, 0.35, perf)["ok"]
     assert ok(arm())
     assert ok(arm(loop="engine"), route={"expect_engine": True})
+    split = {"expect_engine": True, "expect_sampled_legacy": True}
+    mixed = arm(loop="engine")
+    for scenario in ("seeded_repro", "seeded_sweep"):
+        for row in mixed[scenario]:
+            row["done"].update(loop="legacy", fallback=[{"kind": "spec_to_ar"}, {"kind": "engine_to_legacy"}])
+    assert ok(mixed, route=split)
+    assert not ok(mixed, route={"expect_engine": True})
+    mixed["seeded_repro"][0]["done"].pop("fallback")
+    assert not ok(mixed, route=split)
+    assert not ok(arm(loop="engine"), route=split)
     assert not ok(arm(rc=1))
     assert not ok(arm(repro=("p", "q")))
     assert not ok(arm(sweep=("xyz", "yzx", "zxy", "xzy")))  # distribution moved

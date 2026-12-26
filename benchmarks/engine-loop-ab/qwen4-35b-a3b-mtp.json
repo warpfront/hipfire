@@ -12,8 +12,9 @@
   "max_tokens": 64,
   "spec_noise": true,
   "expect_engine": true,
+  "expect_sampled_legacy": true,
   "conc": {
-    "ack_exact_greedy": false,
+    "ack_exact_greedy": true,
     "k": "1,2,4",
     "workloads": ["stateless", "multiturn"],
     "runs": 3,

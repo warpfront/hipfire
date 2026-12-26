@@ -263,7 +263,11 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
     })
 }
 
-fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) -> bool {
+fn auto_loop_for_model(
+    model: Option<&hipfire_loader::LoadedModel>,
+    gpu_arch: &str,
+    continuous_batch_size: usize,
+) -> bool {
     auto_loop_for_load(
         model.map(|m| AutoLoopLoad {
             arch_id: m.arch_id,
@@ -280,7 +284,18 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
                     m.ep.is_some(),
                 )
             }),
-            qwen4_profile: m.qwen4().map(|b| &b.config.profile),
+            qwen4_profile: m
+                .qwen4()
+                .filter(|b| {
+                    !b.config.profile.is_moe_35b()
+                        || qwen4_35b_auto_route(
+                            m.pp,
+                            b.ep_mesh().is_some(),
+                            continuous_batch_size,
+                            m.speculator.as_ref().map(|s| s.name()),
+                        )
+                })
+                .map(|b| &b.config.profile),
             deepseek4: m
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
@@ -297,8 +312,16 @@ fn auto_loop_for_model(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &s
 
 /// Decide `generation.engine_loop = auto` for `model` (the loaded model, or
 /// `None`) on a device of `gpu_arch` by [`auto_runs_engine`].
-pub fn select_auto_loop(model: Option<&hipfire_loader::LoadedModel>, gpu_arch: &str) {
-    hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(model, gpu_arch));
+fn select_auto_loop(
+    model: Option<&hipfire_loader::LoadedModel>,
+    gpu_arch: &str,
+    continuous_batch_size: usize,
+) {
+    hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(
+        model,
+        gpu_arch,
+        continuous_batch_size,
+    ));
 }
 
 /// Whether `auto` runs a single-device DeepSeek V4 load on the engine: only
@@ -362,8 +385,8 @@ fn qwen35_auto_text(
 /// approved the Gemma 4 and Flash-Next flip by family (HIPF-1016 D1).
 /// Maple-Preview and LFM2.5 have no receipt on another arch, so they keep their
 /// own loop there. DeepSeek V4 admits only the gated single-device Flash MQ2R AR
-/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Every other family
-/// (Qwen4-35B-A3B included) keeps its own loop until its lane gate passes. Qwen2 AR (carrier opt-in, no
+/// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Qwen4-35B-A3B joins only
+/// on gfx1151 after the single-device route check. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
 /// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
 /// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
@@ -385,7 +408,18 @@ fn auto_runs_engine(
         || qwen2_ar
         || dots_ocr_text_ar
         || ((maple || lfm2_text || qwen35_text) && gfx1151)
-        || qwen4.is_some_and(|p| p.is_flash_next())
+        || qwen4.is_some_and(|p| p.is_flash_next() || (gfx1151 && p.is_moe_35b()))
+}
+
+fn qwen4_35b_auto_route(
+    pp: usize,
+    ep: bool,
+    continuous_batch_size: usize,
+    drafter: Option<&str>,
+) -> bool {
+    // Shared long prefills can stall decoding peers until the engine slices them.
+    // Native MTP still needs its own lane qualification (HIPF-1858).
+    pp == 1 && !ep && continuous_batch_size == 1 && matches!(drafter, None | Some("dflash2"))
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -400,10 +434,11 @@ pub fn configure_load_replay_and_lanes(
     arch: &str,
     drafter_label: &str,
     redline_default: bool,
+    continuous_batch_size: usize,
 ) {
     // A Glimmer drafter lives on its bundle; the engine drives it as a speculator.
     glimmer_spec::attach(m, gpu);
-    select_auto_loop(Some(m), &gpu.arch);
+    select_auto_loop(Some(m), &gpu.arch, continuous_batch_size);
     if gpu.replay.configure_model_default(redline_default) && redline_default {
         eprintln!(
             "[redline] enabling fail-closed retained default on {} \
@@ -1559,6 +1594,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen4_35b_auto_only_admits_single_device_singleton_ar_and_dflash2() {
+        for drafter in [None, Some("dflash2")] {
+            assert!(qwen4_35b_auto_route(1, false, 1, drafter));
+            for size in [0, 2, 4] {
+                assert!(!qwen4_35b_auto_route(1, false, size, drafter));
+            }
+            assert!(!qwen4_35b_auto_route(2, false, 1, drafter));
+            assert!(!qwen4_35b_auto_route(1, true, 1, drafter));
+        }
+        assert!(!qwen4_35b_auto_route(1, false, 1, Some("dflash")));
+        assert!(!qwen4_35b_auto_route(1, false, 1, Some("mtp")));
+    }
+
+    #[test]
     fn auto_runs_engine_only_for_gated_routes() {
         use hipfire_arch_qwen4::config::{
             Qwen4EquationSource, Qwen4Profile as P, Qwen4SyntheticProfile,
@@ -1585,8 +1634,8 @@ mod tests {
                 equation_source: Qwen4EquationSource::PinnedUpstream,
             });
             for p in [P::Moe35bA3b, synthetic] {
-                assert!(
-                    !auto_runs_engine(
+                assert_eq!(
+                    auto_runs_engine(
                         false,
                         false,
                         Some(&p),
@@ -1597,6 +1646,7 @@ mod tests {
                         false,
                         false
                     ),
+                    matches!(p, P::Moe35bA3b) && arch == "gfx1151",
                     "{p:?} {arch}"
                 );
             }
@@ -1780,13 +1830,16 @@ mod tests {
                 }),
                 gpu_arch
             ));
-            assert!(!auto_loop_for_load(
-                Some(AutoLoopLoad {
-                    qwen4_profile: Some(&P::Moe35bA3b),
-                    ..plain(16)
-                }),
-                gpu_arch
-            ));
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        qwen4_profile: Some(&P::Moe35bA3b),
+                        ..plain(16)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151"
+            );
             assert!(auto_loop_for_load(
                 Some(AutoLoopLoad {
                     deepseek4: Some((true, true)),
@@ -1865,37 +1918,37 @@ mod tests {
         let mistral_or_llama = make_model(0, false);
         let dense_qwen3 = make_model(1, false);
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 4);
         assert!(
             auto_cfg.effective_engine_loop(),
             "Qwen2 AR must set engine_loop auto to true"
         );
 
-        select_auto_loop(Some(&qwen2_spec), "gfx1151");
+        select_auto_loop(Some(&qwen2_spec), "gfx1151", 4);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Qwen2 with speculator must set engine_loop auto to false"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&mistral_or_llama), "gfx1151");
+        select_auto_loop(Some(&mistral_or_llama), "gfx1151", 1);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Mistral/LLaMA (arch 0) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&dense_qwen3), "gfx1151");
+        select_auto_loop(Some(&dense_qwen3), "gfx1151", 1);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "dense Qwen3 (arch 1) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151");
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(None, "gfx1151");
+        select_auto_loop(None, "gfx1151", 1);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "None model must clear engine_loop auto to false"
