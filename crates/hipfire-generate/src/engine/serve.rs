@@ -1485,8 +1485,7 @@ fn speculative(
         ) {
             return Err(Some(reason.to_string()));
         }
-        let mut config = crate::dense::gemma4_spec_config(sampler, seed, false);
-        config.cactus_delta = cactus_delta;
+        let mut config = crate::dense::gemma4_spec_config(sampler, seed, false, cactus_delta);
         super::spec::admit_cactus(&mut config, drafter).map_err(Some)?;
         return Ok(SpecRequest {
             config,

@@ -2308,6 +2308,8 @@ pub fn generate_gemma4(
     // `Some(k)` emits OpenAI logprobs with k candidates per token. `None` is the
     // default and produces exactly the envelope this path emitted before.
     logprobs_top_k: Option<usize>,
+    // The request's CACTUS delta; the engine's `admit_cactus` refuses it for EAGLE.
+    cactus_delta: f32,
 ) {
     // Gemma4 thinking is explicit boolean (default off); max_think_tokens is orthogonal cap.
 
@@ -2433,7 +2435,7 @@ pub fn generate_gemma4(
             // A speculative request fits one window past its budget already.
             context_fit: !spec,
             spec: spec.then(|| crate::engine::spec::SpecRequest {
-                config: gemma4_spec_config(&sampler_cfg, request_seed, false),
+                config: gemma4_spec_config(&sampler_cfg, request_seed, false, cactus_delta),
                 stamp: gemma4_spec_engine_done,
             }),
             generated_only_penalties: false,
@@ -3022,6 +3024,8 @@ fn generate_gemma4_spec(
             sampler_cfg,
             request_seed,
             logprobs_top_k.is_some(),
+            // The legacy EAGLE loop applies no CACTUS.
+            0.0,
         ));
     }
     // Host mirrors match the reused prefix; the bundle owns device state.
@@ -3098,11 +3102,12 @@ fn generate_gemma4_spec(
 }
 
 /// The EAGLE drafter's request configuration: the request's sampler
-/// (temperature, top-p/k, min-p, penalties, seed) and logprobs.
+/// (temperature, top-p/k, min-p, penalties, seed), logprobs and CACTUS delta.
 pub(crate) fn gemma4_spec_config(
     sampler_cfg: &hipfire_runtime::sampler::SamplerConfig,
     request_seed: u32,
     logprobs: bool,
+    cactus_delta: f32,
 ) -> SpecRequestConfig {
     SpecRequestConfig {
         temp: sampler_cfg.temperature,
@@ -3117,6 +3122,7 @@ pub(crate) fn gemma4_spec_config(
         logprobs,
         ..SpecRequestConfig::default()
     }
+    .with_cactus_delta(cactus_delta)
 }
 
 /// The speculative `done` fields for an engine-loop request, as
@@ -4457,6 +4463,9 @@ pub fn generate_muse_glimmer(
     tools: Option<&[serde_json::Value]>,
     messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
     request_seed: u32,
+    // The request's CACTUS delta; the engine's `admit_cactus` keeps it for the
+    // DFlash2 drafter and refuses it for the chain drafter.
+    cactus_delta: f32,
 ) {
     let _ = think_mode;
     // max_think_tokens semantics: 1=no-think (ignored for Glimmer; strength from effort), 0=uncapped, N=cap N reasoning tokens then force-close.
@@ -4595,13 +4604,7 @@ pub fn generate_muse_glimmer(
             Some(top_k as u32),
         );
         let spec = (spec_mode != GlimmerSpecMode::Off).then(|| crate::engine::spec::SpecRequest {
-            config: hipfire_runtime::spec::SpecRequestConfig {
-                temp: sampler.temperature,
-                top_p,
-                top_k: sampler.top_k,
-                rng_seed: request_seed as u64,
-                ..Default::default()
-            },
+            config: crate::engine::glimmer::spec_config(&sampler, request_seed, cactus_delta),
             stamp: match (has_dflash2, greedy) {
                 (true, true) => crate::engine::glimmer_spec::stamp_dflash2_greedy,
                 (true, false) => crate::engine::glimmer_spec::stamp_dflash2_sampled,

@@ -12902,6 +12902,107 @@ mod sparse_target_tests {
         assert!(bad.plan_dense_rows(vocab).is_err());
     }
 
+    /// HIPF-1724 S3: the dense host verify applies the shared CACTUS rule at
+    /// its call site. One draft `x ~ q` against target row `p`: the first
+    /// emitted token must follow the CACTUS law (accept with `min(1, p'(x) /
+    /// q(x))`, else draw from `(p'_x - q)+`, `p'_x` = `p` with `p(x)` raised
+    /// to `gamma` and the rest scaled), computed here in f64, and not the law
+    /// without the rewrite of the rejected row (boosted accept, residual of `p`).
+    #[test]
+    fn dense_sampled_accept_follows_the_cactus_law() {
+        const N: usize = 200_000;
+        let vocab = 6;
+        // A searched case where the two laws differ by about 0.055 in total
+        // variation (most rows give the same residual with and without it).
+        let logits: Vec<f32> = [0.4, -0.7, -1.8, 1.9, 1.1, 1.0].repeat(2);
+        let q_row = vec![0.63f32, 0.0, 0.0, 0.34, 0.01, 0.02];
+        let cfg = DflashSampleCfg {
+            temp: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            cactus_delta: 0.2,
+        };
+        let mut p32 = Vec::new();
+        sampled_target_row_into(&mut p32, 0, vocab, None, &logits, 1.0, 0, 1.0);
+        let p: Vec<f64> = p32.iter().map(|&v| v as f64).collect();
+        let q: Vec<f64> = q_row.iter().map(|&v| v as f64).collect();
+        let law = |rewrite: bool| {
+            let mut law = vec![0.0; vocab];
+            for x in 0..vocab {
+                let gamma = (p[x] + (2.0 * 0.2 * p[x] * (1.0 - p[x])).sqrt()).min(1.0);
+                let scale = (1.0 - gamma) / (1.0 - p[x]);
+                let target: Vec<f64> = (0..vocab)
+                    .map(|j| match (rewrite, j == x) {
+                        (false, _) => p[j],
+                        (true, true) => gamma,
+                        (true, false) => scale * p[j],
+                    })
+                    .collect();
+                let accept = (gamma / q[x]).min(1.0);
+                law[x] += q[x] * accept;
+                let residual: Vec<f64> = target
+                    .iter()
+                    .zip(&q)
+                    .map(|(t, q)| (t - q).max(0.0))
+                    .collect();
+                let mass: f64 = residual.iter().sum();
+                for j in (0..vocab).filter(|_| accept < 1.0) {
+                    law[j] += q[x] * (1.0 - accept) * residual[j] / mass;
+                }
+            }
+            law
+        };
+        let (want, without) = (law(true), law(false));
+        let mut rng = Lcg(0x1724);
+        let mut counts = vec![0usize; vocab];
+        let mut scratch = Vec::new();
+        for _ in 0..N {
+            let u = rng.unit();
+            let mut acc = 0.0;
+            let x = (0..vocab).find(|&t| {
+                acc += q_row[t];
+                u < acc
+            });
+            let x = x.unwrap_or(vocab - 1);
+            let d = dflash_sampled_accept_q_rows_with(
+                &[0, x as u32],
+                &[q_row[x]],
+                QRows::Dense(std::slice::from_ref(&q_row)),
+                None,
+                &logits,
+                vocab,
+                cfg,
+                usize::MAX,
+                &mut || rng.unit(),
+                &mut scratch,
+            );
+            counts[if d.accepted_drafts == 1 {
+                x
+            } else {
+                d.bonus_token as usize
+            }] += 1;
+        }
+        let tv = |law: &[f64]| {
+            counts
+                .iter()
+                .zip(law)
+                .map(|(&c, &l)| (c as f64 / N as f64 - l).abs())
+                .sum::<f64>()
+                / 2.0
+        };
+        let gap = tv(&without) - tv(&want);
+        eprintln!(
+            "cactus dense: tv(law)={:.4} tv(no rewrite)={:.4}",
+            tv(&want),
+            tv(&without)
+        );
+        assert!(tv(&want) < 0.006, "tv {} against the CACTUS law", tv(&want));
+        assert!(
+            gap > 0.02,
+            "the law without the rewrite is not distinguished (gap {gap})"
+        );
+    }
+
     #[test]
     fn cactus_disables_the_sparse_representation() {
         let cfg = DflashSampleCfg {

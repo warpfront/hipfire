@@ -13620,6 +13620,37 @@ mod tests {
         }
     }
 
+    /// HIPF-1724: only a sampled Leviathan drafter applies CACTUS (host
+    /// verdicts); its request state holds the delta and the device accept is
+    /// not eligible for it.
+    #[test]
+    fn cactus_runs_only_on_sampled_leviathan_and_stays_on_the_host() {
+        for (enabled, mode, supports) in [
+            (true, Ok(SampledMode::Leviathan), true),
+            (true, Ok(SampledMode::Naive), false),
+            (false, Ok(SampledMode::Leviathan), false),
+            (true, Err("bad mode".to_string()), false),
+        ] {
+            let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+            drafter.sampled_enabled = enabled;
+            drafter.sampled_mode = mode;
+            assert_eq!(drafter.supports_cactus(), supports, "{enabled}");
+        }
+        let cactus = SpecRequestConfig {
+            temp: 0.7,
+            cactus_delta: 0.25,
+            ..SpecRequestConfig::default()
+        };
+        let s = SampledVerify::new(cactus, 4, SampledMode::Leviathan);
+        assert_eq!(s.cactus, 0.25);
+        assert!(!s.device_eligible);
+        let mut drafter = Qwen4MtpDrafter::new(7, 4096, None);
+        drafter.sampled_enabled = true;
+        drafter.sampled_mode = Ok(SampledMode::Leviathan);
+        drafter.configure_request(cactus);
+        assert_eq!(drafter.sampled.as_ref().map(|s| s.cactus), Some(0.25));
+    }
+
     #[test]
     fn rearm_retired_thinking_recalibrates_then_probes_with_original_thresholds() {
         for temp in [0.0, 0.8] {

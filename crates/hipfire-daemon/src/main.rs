@@ -3452,9 +3452,11 @@ fn main() {
                 };
                 // CACTUS acceptance-boost δ — OPT-IN (request `cactus_delta`), 0.0
                 // default = lossless/distribution-preserving. >0 is deliberately lossy
-                // (higher acceptance τ, KL-bounded distortion) and applies only to a
-                // CACTUS-capable sampled verify (deepseek4 DSpark / qwen35 DFlash);
-                // other drafters ignore it. Never a default.
+                // (higher acceptance τ, KL-bounded distortion) and acts only on a sampled
+                // request whose drafter reports `Speculator::supports_cactus`. On the
+                // engine loop `admit_cactus` refuses it for any other drafter
+                // (`spec_to_ar` on the scheduler, `engine_to_legacy` on the singleton);
+                // legacy loops without the rule still ignore it. Never a default.
                 // OpenAI logprobs. None leaves every token envelope
                 // byte-identical to before.
                 let logprobs_top_k = hipfire_generate::common::logprobs_top_k(&msg);
