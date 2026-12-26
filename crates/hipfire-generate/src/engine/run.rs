@@ -169,10 +169,10 @@ fn prepare_reuse(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_reuse_with<M: ?Sized>(
+fn prepare_reuse_with<M: ?Sized, G: super::serve::ReuseGpus>(
     model: &mut M,
     runner: &mut MeshRunner,
-    gpus: &mut Gpus,
+    gpus: &mut G,
     drafter: Option<&mut (dyn Speculator + 'static)>,
     prompt: &[u32],
     multimodal: Option<MultimodalInput<'_>>,
@@ -194,12 +194,12 @@ fn prepare_reuse_with<M: ?Sized>(
     plan: impl FnOnce(
         &mut M,
         &mut Vec<LaneRecord>,
-        &mut Gpus,
+        &mut G,
         &[u32],
         Option<&MediaIdentity>,
         Option<&mut (dyn Speculator + 'static)>,
     ) -> Result<(usize, Option<usize>), LaneTransferError>,
-    on_error: impl FnOnce(&mut Stdout, &mut MeshRunner, &Gpus, LaneTransferError) -> Outcome,
+    on_error: impl FnOnce(&mut Stdout, &mut MeshRunner, &G, LaneTransferError) -> Outcome,
 ) -> Result<(ReuseMedia, usize, Option<usize>), Outcome> {
     let media_id = multimodal.map(|mm| &mm.expanded.media);
     let mut media = ReuseMedia::default();
@@ -207,9 +207,7 @@ fn prepare_reuse_with<M: ?Sized>(
         (model, &mut runner.records, &mut *gpus, drafter),
         multimodal,
         |(model, records, _, drafter)| peek(model, records, prompt, media_id, drafter.as_deref()),
-        |(model, _, gpus, _), mm, estimate| {
-            prepare(model, &mut gpus.devices[0], mm, estimate, stdout)
-        },
+        |(model, _, gpus, _), mm, estimate| prepare(model, gpus.lead(), mm, estimate, stdout),
         |(model, records, gpus, drafter)| plan(model, records, gpus, prompt, media_id, drafter),
     );
     match plan {
@@ -217,7 +215,7 @@ fn prepare_reuse_with<M: ?Sized>(
         Ok(None) => Err(Outcome::Served),
         Err(error) => {
             if let Some(pm) = media.prefill_media {
-                pm.free_gpu(&mut gpus.devices[0]);
+                pm.free_gpu(gpus.lead());
             }
             Err(on_error(stdout, runner, gpus, error))
         }
@@ -1173,6 +1171,62 @@ mod tests {
         assert!(matches!(result, Err(LaneTransferError::Transferred(msg)) if msg == "unpark"));
         assert!(media.prefill_media.is_some());
         assert!(media.pre_media_err.is_none());
+    }
+
+    /// Counts `resume_eager`; a text prompt needs no device and no lane.
+    #[derive(Default)]
+    struct TextReuseGpus {
+        eager: usize,
+    }
+
+    impl super::super::serve::ReuseGpus for TextReuseGpus {
+        fn lead(&mut self) -> &mut rdna_compute::Gpu {
+            unreachable!("a text prompt prepares no media")
+        }
+        fn resume_eager(&mut self) -> Result<(), LaneTransferError> {
+            self.eager += 1;
+            Ok(())
+        }
+        fn unpark(
+            &mut self,
+            _: &mut dyn hipfire_runtime::mesh_family::MeshLanes,
+            _: u64,
+            _: &[u32],
+            _: Option<&mut dyn Speculator>,
+        ) -> Result<(), LaneTransferError> {
+            unreachable!("ReuseModel stages no engine lanes")
+        }
+    }
+
+    // The live planner wiring (HIPF-1838 S1): the drafter reaches the planner,
+    // its checkpoint reaches the caller, and the device leaves eager mode first.
+    #[test]
+    fn text_reuse_plans_with_the_drafter_and_keeps_its_checkpoint() {
+        use crate::engine::spec::tests::ReuseModel;
+        let mut model = ReuseModel::new(Some((4, Some(2))), 7);
+        let mut runner = MeshRunner::new(DeviceMesh::single().unwrap()).unwrap();
+        let mut gpus = TextReuseGpus::default();
+        let result = prepare_reuse_with(
+            &mut model as &mut dyn hipfire_runtime::arch_model::ArchModel,
+            &mut runner,
+            &mut gpus,
+            Some(&mut super::super::spec::NoDrafter),
+            &[1, 2, 3, 4, 5],
+            None,
+            &mut std::io::stdout(),
+            |_, _, _, _, _| unreachable!("a text prompt skips the media preview"),
+            |_, _, _, _, _| unreachable!("a text prompt prepares no media"),
+            super::super::serve::plan_reuse_media_with_resume,
+            |_, _, _, error| panic!("reuse planning failed: {error}"),
+        );
+        let Ok((media, reused, resume_from)) = result else {
+            panic!("reuse planning ended the request");
+        };
+        assert_eq!((reused, resume_from), (4, Some(2)));
+        assert_eq!(gpus.eager, 1);
+        assert_eq!(model.spec_plan_calls.get(), 1);
+        assert_eq!(model.media_plan_calls.get(), 0);
+        assert!(media.prefill_media.is_none());
     }
 
     #[test]

@@ -896,8 +896,13 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(DIFF, f"[{i}] finish_reason {dx.get('finish_reason')} vs {dy.get('finish_reason')} "
                            f"after the EOS-row drift of [{drift_at}]")
                 continue
-            if not dy.get("cached_tokens"):
-                note(UNEXERCISED, f"[{i}] the engine reused no prefix")
+            # the engine still reuses at least the whole prompt of its previous turn
+            p = b[i - 1]["done"]
+            need = (p.get("cached_tokens") or 0) + (p.get("prefill_tokens") or 0)
+            if (dy.get("cached_tokens") or 0) < need:
+                note(DIFF, f"[{i}] the engine reused {dy.get('cached_tokens')!r} cached tokens, "
+                           f"below the {need}-token prompt of [{i - 1}]")
+                continue
             note(INTENDED, f"[{i}] follows the EOS-row drift of [{drift_at}]: not compared")
             continue
         eos_row_turn = False
@@ -1357,7 +1362,11 @@ def self_test():
     drift = {"eos_row": True, "eos_drift": True}
     assert st("multi_turn", m3, d3, eos_row=True) == "diff"
     assert st("multi_turn", m3, d3, **drift) == "intended"
-    assert st("multi_turn", m3, [*d3[:2], t("z", cached_tokens=0, prefill_tokens=16)], **drift) == "unexercised"
+    # after the drift the engine reuses at least the whole prompt of its previous turn (9 rows, HIPF-1675 S2)
+    assert st("multi_turn", m3, [*d3[:2], t("z", cached_tokens=9, prefill_tokens=7)], **drift) == "intended"
+    for cached in (0, 1, 8):
+        assert st("multi_turn", m3, [*d3[:2], t("z", cached_tokens=cached, prefill_tokens=16 - cached)],
+                  **drift) == "diff"
     assert st("multi_turn", m3, [e0, t("xy", cached_tokens=6, prefill_tokens=3), d3[2]], **drift) == "diff"  # not the EOS row
     assert st("multi_turn", m3, [e0, t("bc", cached_tokens=7, prefill_tokens=2), d3[2]], **drift) == "diff"  # equal turn, then a diff
     m3l = [t("a", cached_tokens=0, prefill_tokens=5), *m3[1:]]
@@ -1365,11 +1374,22 @@ def self_test():
     # an abort on the drift turn or on a later turn is a diff (HIPF-1665 B1)
     assert st("multi_turn", m3, [e0, t("xy", "aborted", cached_tokens=7, prefill_tokens=2), d3[2]], **drift) == "diff"
     assert st("multi_turn", m3, [*d3[:2], t("z", "aborted", cached_tokens=10, prefill_tokens=6)], **drift) == "diff"
+    # ... also an abort on the legacy arm (HIPF-1675 S1)
+    assert st("multi_turn", [e0, t("bc", "aborted", cached_tokens=8, prefill_tokens=1), m3[2]], d3, **drift) == "diff"
+    assert st("multi_turn", [*m3[:2], t("d", "aborted", cached_tokens=12, prefill_tokens=3)], d3, **drift) == "diff"
     # equal text and ids in other event boundaries resend the same history: turn 2 is compared (HIPF-1665 B2)
     merged = t("bc", cached_tokens=7, prefill_tokens=2)
     merged["events"] = [["t", "bc"]]
     notes = compare("multi_turn", m3, [e0, merged, d3[2]], **drift)[1]
     assert [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
+    # the drift needs both a changed text and changed ids: either one alone keeps turn 2 compared (HIPF-1675 S1)
+    same_text = t("bc", cached_tokens=7, prefill_tokens=2)
+    same_text["ids"] = [[1, 0], [2, 1]]
+    same_ids = t("xy", cached_tokens=7, prefill_tokens=2)
+    same_ids["ids"] = m3[1]["ids"]
+    for turn in (same_text, same_ids):
+        notes = compare("multi_turn", m3, [e0, turn, d3[2]], **drift)[1]
+        assert [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 
