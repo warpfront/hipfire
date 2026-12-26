@@ -2975,7 +2975,8 @@ fn rm_with_sidecar_pins(
 struct RunStdout<W: Write> {
     out: W,
     legacy_started_in_think: Option<bool>,
-    stream: bool,
+    json: bool,
+    no_stream: bool,
     content: String,
     /// The streamed line ended at `commit_ready`, before the commit is sent,
     /// so later daemon stderr never lands on it.
@@ -2996,14 +2997,19 @@ fn lfm3_reply(content: &str, started: bool) -> (&str, &str) {
 }
 
 impl<W: Write> RunStdout<W> {
-    fn new(out: W, stream: bool) -> Self {
+    fn new(out: W, json: bool, no_stream: bool) -> Self {
         Self {
             out,
-            stream,
+            json,
+            no_stream,
             content: String::new(),
             legacy_started_in_think: None,
             line_ended: false,
         }
+    }
+
+    fn streaming(&self) -> bool {
+        !self.json && !self.no_stream
     }
 
     fn on_event(&mut self, event: &serde_json::Value) -> std::io::Result<()> {
@@ -3017,7 +3023,7 @@ impl<W: Write> RunStdout<W> {
                 self.print(text)?;
             }
             (Some("reasoning"), Some(text)) => self.print(text)?,
-            (Some("commit_ready"), _) if self.stream && !self.line_ended => {
+            (Some("commit_ready"), _) if self.streaming() && !self.line_ended => {
                 writeln!(self.out)?;
                 self.out.flush()?;
                 self.line_ended = true;
@@ -3027,17 +3033,31 @@ impl<W: Write> RunStdout<W> {
         Ok(())
     }
 
-    fn reply(&self, lfm3_text: bool) -> (&str, &str) {
-        if let (true, Some(started)) = (lfm3_text, self.legacy_started_in_think) {
-            return lfm3_reply(&self.content, started);
-        }
-        ("", &self.content)
-    }
-
     fn print(&mut self, text: &str) -> std::io::Result<()> {
-        if self.stream {
+        if self.streaming() {
             self.out.write_all(text.as_bytes())?;
             self.out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn write_output(
+        &mut self,
+        arch: &str,
+        has_image: bool,
+        done: &serde_json::Value,
+    ) -> Result<()> {
+        if self.streaming() {
+            if !self.line_ended {
+                writeln!(self.out)?;
+            }
+        } else {
+            let lfm3_text = arch == "lfm3" && !has_image;
+            let content = match (lfm3_text, self.legacy_started_in_think) {
+                (true, Some(started)) => lfm3_reply(&self.content, started).1,
+                _ => &self.content,
+            };
+            write_run_output(&mut self.out, content, self.json, done)?;
         }
         Ok(())
     }
@@ -3331,7 +3351,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(system) = system_prompt {
         request["system"] = serde_json::Value::String(system);
     }
-    let lfm3_text = loaded["arch"] == "lfm3" && args.image.is_none();
+    let has_image = args.image.is_some();
     if let Some(image) = args.image {
         request["image"] = serde_json::Value::String(image.display().to_string());
     }
@@ -3363,7 +3383,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         &supported_efforts,
     )?;
 
-    let mut stdout = RunStdout::new(std::io::stdout(), !args.no_stream && !args.json);
+    let mut stdout = RunStdout::new(std::io::stdout(), args.json, args.no_stream);
     // Prefill progress redraws one stderr line, only on a terminal and never
     // under `--json`; it is erased before the first text is written.
     let mut prefill = prefill_progress::PrefillLine::new(
@@ -3401,12 +3421,11 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(message) = spill.as_mut().and_then(spill::SpillMonitor::check) {
         spill::emit(&message);
     }
-    if args.json || args.no_stream {
-        let content = stdout.reply(lfm3_text).1;
-        write_run_output(&mut std::io::stdout().lock(), content, args.json, &done)?;
-    } else if !stdout.line_ended {
-        println!();
-    }
+    stdout.write_output(
+        loaded["arch"].as_str().unwrap_or_default(),
+        has_image,
+        &done,
+    )?;
     if args.stats && !args.json {
         eprintln!(
             "{}",
@@ -11658,31 +11677,28 @@ mod tests {
         assert!(err.to_string().contains("--format mq4 only"), "{err:#}");
         assert!(Cli::try_parse_from(["hipfire", "quantize", "m", "--tier", "bogus"]).is_err());
     }
-    /// Daemon events of one turn, `hipfire run` stdout fed through
-    /// [`RunStdout`] (streamed or not): (stdout, content).
-    fn run_stdout_of(
+    /// Daemon events of one turn fed through the same stdout setup and finish
+    /// path as `hipfire run`.
+    fn run_output_of(
         events: &[serde_json::Value],
-        stream: bool,
-        lfm3_text: bool,
-    ) -> (String, String) {
-        let mut stdout = RunStdout::new(Vec::new(), stream);
+        json: bool,
+        no_stream: bool,
+        arch: &str,
+        has_image: bool,
+        done: &serde_json::Value,
+    ) -> String {
+        let mut stdout = RunStdout::new(Vec::new(), json, no_stream);
         for event in events {
             stdout.on_event(event).unwrap();
         }
-        let content = stdout.reply(lfm3_text).1.to_owned();
-        (String::from_utf8(stdout.out).unwrap(), content)
-    }
-
-    fn run_output_of(events: &[serde_json::Value], json: bool, done: &serde_json::Value) -> String {
-        let (_, content) = run_stdout_of(events, false, true);
-        let mut output = Vec::new();
-        write_run_output(&mut output, &content, json, done).unwrap();
-        String::from_utf8(output).unwrap()
+        stdout.write_output(arch, has_image, done).unwrap();
+        String::from_utf8(stdout.out).unwrap()
     }
 
     #[test]
     fn run_keeps_only_the_legacy_answer() {
         let token = |text: &str| serde_json::json!({"type": "token", "text": text});
+        let done = serde_json::json!({});
         for started in [true, false] {
             let events = [
                 serde_json::json!({"type": "gen_start", "started_in_think": started}),
@@ -11691,25 +11707,50 @@ mod tests {
                 token("nk>Paris"),
                 serde_json::json!({"type": "commit_ready"}),
             ];
-            assert_eq!(run_stdout_of(&events, false, true).1, "Paris");
+            assert_eq!(
+                run_output_of(&events, false, true, "lfm3", false, &done),
+                "Paris\n"
+            );
         }
         let mut start = serde_json::json!({"type": "gen_start", "started_in_think": true});
         let cut = [start.clone(), token("private")];
-        assert_eq!(run_stdout_of(&cut, false, true).1, "");
+        assert_eq!(run_output_of(&cut, false, true, "lfm3", false, &done), "\n");
         start["started_in_think"] = false.into();
         assert_eq!(
-            run_stdout_of(&[start.clone(), token("Paris")], false, true).1,
-            "Paris"
+            run_output_of(
+                &[start.clone(), token("Paris")],
+                false,
+                true,
+                "lfm3",
+                false,
+                &done
+            ),
+            "Paris\n"
+        );
+        let incomplete = [start.clone(), token("<think>private")];
+        assert_eq!(
+            run_output_of(&incomplete, false, true, "lfm3", false, &done),
+            "\n"
         );
         start["contract_version"] = 2.into();
         let literal = [start, token("literal </think>")];
-        assert_eq!(run_stdout_of(&literal, false, true).1, "literal </think>");
+        assert_eq!(
+            run_output_of(&literal, false, true, "lfm3", false, &done),
+            "literal </think>\n"
+        );
 
         let non_lfm3 = [
             serde_json::json!({"type": "gen_start", "started_in_think": true}),
             token("literal </think>"),
         ];
-        assert_eq!(run_stdout_of(&non_lfm3, false, false).1, "literal </think>");
+        assert_eq!(
+            run_output_of(&non_lfm3, false, true, "qwen3", false, &done),
+            "literal </think>\n"
+        );
+        assert_eq!(
+            run_output_of(&non_lfm3, false, true, "lfm3", true, &done),
+            "literal </think>\n"
+        );
     }
 
     #[test]
@@ -11741,8 +11782,11 @@ mod tests {
                 serde_json::json!({"type": "token", "text": text}),
             ];
             let done = serde_json::json!({"finish_reason": finish});
-            assert_eq!(run_output_of(&events, false, &done), format!("{answer}\n"));
-            let output = run_output_of(&events, true, &done);
+            assert_eq!(
+                run_output_of(&events, false, true, "lfm3", false, &done),
+                format!("{answer}\n")
+            );
+            let output = run_output_of(&events, true, false, "lfm3", false, &done);
             let json: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(json["content"], answer);
             assert_eq!(json["finish_reason"], finish);
@@ -11766,8 +11810,15 @@ mod tests {
             commit_ready.clone(),
         ];
         assert_eq!(
-            run_stdout_of(&thinking, true, true),
-            ("The user wants a short poem.\n".to_owned(), String::new())
+            run_output_of(
+                &thinking,
+                false,
+                false,
+                "qwen3",
+                false,
+                &serde_json::json!({})
+            ),
+            "The user wants a short poem.\n"
         );
         // Thinking then an answer: the stream prints both, in order, as
         // `run_via_http` prints both SSE kinds; content is the answer alone.
@@ -11779,16 +11830,27 @@ mod tests {
             commit_ready,
         ];
         assert_eq!(
-            run_stdout_of(&answered, true, true),
-            (
-                "Rain.Rain falls softly.\n".to_owned(),
-                "Rain falls softly.".to_owned()
-            )
+            run_output_of(
+                &answered,
+                false,
+                false,
+                "qwen3",
+                false,
+                &serde_json::json!({})
+            ),
+            "Rain.Rain falls softly.\n"
         );
-        // `--no-stream` / `--json` write nothing here and keep the answer.
+        // `--no-stream` writes the assembled answer after generation.
         assert_eq!(
-            run_stdout_of(&answered, false, true),
-            (String::new(), "Rain falls softly.".to_owned())
+            run_output_of(
+                &answered,
+                false,
+                true,
+                "lfm3",
+                false,
+                &serde_json::json!({})
+            ),
+            "Rain falls softly.\n"
         );
     }
 
@@ -18525,6 +18587,79 @@ effort = "high"
 
         let stream = capture_stream(h.port(), h.base_body("lfm3-orphan", true)).unwrap();
         assert_eq!(stream.content, "ParisParis");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfm3_orphan_close_streams_use_started_in_think_for_all_apis() {
+        for (label, started) in [("lfm3-orphan", false), ("lfm3-orphan-think", true)] {
+            let h = Task11HttpHarness::spawn(label);
+            let chat = capture_stream(h.port(), h.base_body(label, true)).unwrap();
+            assert_eq!(chat.reasoning, if started { "Paris" } else { "" });
+            assert_eq!(chat.content, if started { "Paris" } else { "ParisParis" });
+
+            let messages = serde_json::json!({
+                "model": h.model(),
+                "max_tokens": 64,
+                "stream": true,
+                "messages": [{ "role": "user", "content": format!("{label} please") }],
+            });
+            let (status, bytes) = raw_post(h.port(), "/v1/messages", &messages);
+            assert_eq!(status, 200);
+            let events = named_sse_events(&bytes);
+            let deltas: Vec<_> = events
+                .iter()
+                .filter(|(name, _)| name == "content_block_delta")
+                .map(|(_, data)| &data["delta"])
+                .collect();
+            let text = serde_json::json!({"type": "text_delta", "text": "Paris"});
+            let thought = serde_json::json!({"type": "thinking_delta", "thinking": "Paris"});
+            assert_eq!(deltas, [if started { &thought } else { &text }, &text]);
+
+            let responses = serde_json::json!({
+                "model": h.model(),
+                "input": format!("{label} please"),
+                "max_output_tokens": 64,
+                "stream": true,
+            });
+            let (status, bytes) = raw_post(h.port(), "/v1/responses", &responses);
+            assert_eq!(status, 200);
+            let events = named_sse_events(&bytes);
+            let deltas: Vec<_> = events
+                .iter()
+                .filter(|(name, _)| name.ends_with(".delta"))
+                .map(|(name, data)| (name.as_str(), data["delta"].as_str().unwrap()))
+                .collect();
+            let text = ("response.output_text.delta", "Paris");
+            let thought = ("response.reasoning_text.delta", "Paris");
+            assert_eq!(deltas, [if started { thought } else { text }, text]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfm3_unstaged_done_keeps_first_token_and_reclassifies_close() {
+        let h = Task11HttpHarness::spawn("lfm3-orphan-unstaged");
+        let mut first_token = None;
+        let completion = crate::serve::complete::complete_request_cancellable(
+            &h.shared,
+            &h.base_body("lfm3-unstaged", false),
+            false,
+            h.shared.admission.acquire().unwrap(),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+            |event| {
+                if first_token.is_none() && event["type"] == "token" {
+                    first_token = event["text"].as_str().map(str::to_owned);
+                }
+                Ok(())
+            },
+            |_| panic!("unexpected staged terminal"),
+        )
+        .unwrap();
+        assert_eq!(first_token.as_deref(), Some("Paris"));
+        assert_eq!(completion.content, "Paris");
+        assert_eq!(completion.reasoning_content, "Paris");
     }
 
     /// Gemma 4 (legacy contract, two-phase terminal) must reach an HTTP

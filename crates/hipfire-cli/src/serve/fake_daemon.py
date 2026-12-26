@@ -76,6 +76,7 @@ def scenario_from(req):
         "t22-gemma4-stop",
         "t22-gemma4-length",
         "t22-gemma4-tool",
+        "lfm3-unstaged",
         "lfm3-orphan",
         "t20-gpu-poison",
         "t20-engine-quarantine",
@@ -166,6 +167,19 @@ def handle_generate(req):
     scenario = scenario_from(req)
     LAST_SCENARIO = scenario
 
+    if scenario == "lfm3-unstaged":
+        emit_correlated({"type": "gen_start", "started_in_think": False}, rid, aid)
+        for text in ("Paris", "</think>", "Paris"):
+            emit_correlated({"type": "token", "text": text}, rid, aid)
+        emit_correlated({
+            "type": "done",
+            "finish_reason": "stop",
+            "prompt_tokens": 31,
+            "tokens": 3,
+            "tok_s": 41.5,
+        }, rid, aid)
+        return
+
     if scenario == "t11-capability-denial":
         out({
             "type": "error",
@@ -196,7 +210,7 @@ def handle_generate(req):
         # then the two-phase commit_ready/commit handshake, then a done that
         # is byte-identical to commit_ready apart from `type`. Tool-call text
         # never reaches the wire as tokens; calls ride the terminal only.
-        emit_correlated({"type": "gen_start", "started_in_think": False}, rid, aid)
+        emit_correlated({"type": "gen_start", "started_in_think": "lfm3-orphan-think" in MODEL_PATH}, rid, aid)
         terminal = {
             "tokens": 5,
             "tok_s": 41.5,
