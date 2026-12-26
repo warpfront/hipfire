@@ -86,7 +86,9 @@
 //!   capture (the product verify). Exit 0 iff every `keep` in 2..=7 is
 //!   byte-equal; keep 1 is printed but not judged, because the replay arm's
 //!   1-row forward takes the single-row decode route (different rounding from
-//!   the batched verify rows the recurrence arm reproduces).
+//!   the batched verify rows the recurrence arm reproduces). On an arch with
+//!   no wave32 RDA lane path, `recurrence` resolves to `replay` (HIPF-1643),
+//!   so the gate prints `REFUSED` and exits 0 before the prefill.
 //!
 //! * `verifygraph` (verify-graph gate): for K = 1..=16 at three positions, one verify
 //!   window (`verify_block_logits` + feature capture, `verify_block` argmax, partial and
@@ -2645,6 +2647,16 @@ fn run_rollback(
     out: Option<&Path>,
 ) -> Result<bool, String> {
     const BLOCK: usize = 8;
+    // Off wave32 the recurrence mode resolves to replay (HIPF-1643), so arm A
+    // would replay too and the gate would compare replay against replay.
+    bundle.set_dflash_rollback_mode(RollbackMode::Recurrence);
+    if bundle.dflash_rollback_mode(gpu)? != RollbackMode::Recurrence {
+        println!(
+            "REFUSED rollback: no wave32 recurrence rollback path on {}",
+            gpu.arch
+        );
+        return Ok(true);
+    }
     let features = match opts.get("draft") {
         Some(p) => {
             let (_hfq, cfg) = draft_config(p)?;
