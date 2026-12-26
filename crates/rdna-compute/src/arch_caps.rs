@@ -107,6 +107,14 @@ pub fn qwen4_q8g_trunk_enabled(arch: &str) -> bool {
         || (arch == "gfx1100" && hipfire_config::developer_bool("HIPFIRE_QWEN4_GFX1100_Q8G", true))
 }
 
+/// Exact-gfx1151 identity for config-time defaults that run before an
+/// `ArchCaps` exists: `FeatureFlags` is an input to `ArchCaps::new`, so
+/// `feature_flags.rs` cannot ask an instance. The string match lives here,
+/// the arch-capability owner, once; callers ask by name.
+pub fn is_exact_gfx1151(arch: &str) -> bool {
+    arch == "gfx1151"
+}
+
 impl ArchCaps {
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms

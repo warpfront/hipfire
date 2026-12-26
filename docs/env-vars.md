@@ -538,6 +538,7 @@ EmbeddingGemma 2 (arch 18) reads the same two knobs through the shared encoder s
 | `HIPFIRE_GRAPH` | hipGraph capture opt-in (quality caveats; AR-oriented). Raon-1-mini (arch 19) decode defaults to a captured graph (one per admitted context bucket, replayed per token; re-recorded when the latent mapping or K/V mirror grows); `HIPFIRE_GRAPH=0` is the per-launch eager control. A failed capture is an error, never a silent eager fallback. |
 | `HIPFIRE_AR_GRAPH` | Typed `experimental.graph.ar` (default `true`): autoregressive-forward hipGraph capture when otherwise eligible. **Windows exact gfx1100 defaults off** (AR graph replay silently produced wrong output there, #655); Linux gfx1100 and every other arch keep it on. An explicit `1`/`0` from config or env always wins. |
 | `HIPFIRE_MQ3V25_A4` | Symmetric MQ3 (qt49, `mq3v2.symmetric`) W3A4 integer-WMMA prefill. Default on for exact gfx1100 and gfx1201 with a symmetric qt49 artifact; `=0` is the kill switch and restores the F16 route (as does `kernel.iu4_prefill=false`). gfx1151 and other arches stay F16. |
+| `HIPFIRE_HFQ4G256_RM2_CHUNK` | Exact gfx1151 only, default **on** there, off elsewhere; `=0` is the kill switch and restores the previous full-tile RM2 gate (`batch % 96 == 0` and a >= 256-block grid, whole batch on RM2). Admits the Muse RM2/BV6 residual WMMA kernel (`gemm_hfq4g256_residual_wmma_gfx1100_muse_rm2_bv6`, byte-identical to the k2 route) at arbitrary batch sizes in `gemm_hfq4g256_batched_lmhead`: full 96-row chunks take RM2/BV6 at >= 128 grid blocks (each A fragment reused across 6 batch tiles, each B fragment across 2 row tiles), the tail rows keep the auto route. Scope: every gfx1151 HFQ4G256 lm_head caller of `batched_lmhead` (Glimmer prefill, Qwen3.5 batch logits, the DFlash sandwich, MTP heads), not only Glimmer prefill; output stays byte-identical, very large grids can hit the HIPF-1788 LDS-cap loss. Claim discipline: only the probe's r2-auto arm measures this PR (beta already ran RM2 at `batch % 96 == 0` with >= 256 blocks); the PR-caused gain at the newly admitted shapes is 1.15–2.00x per dispatch (round-2 r2-auto, M 2048–19968, K 6656, B 96–251), and every arm's output is byte-identical to k2's. |
 | `HIPFIRE_VERIFY_GRAPH` / `_TIMING` / `_TREE` | verify-side graph diag |
 | `HIPFIRE_MMQ` / `HIPFIRE_WO_MMQ` | MMQ activation |
 | `HIPFIRE_MMQ_SCREEN` / `HIPFIRE_MMQ_SCREEN_THRESHOLD` / `HIPFIRE_MMQ_MIN_BATCH` | screening |
@@ -1253,7 +1254,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1748
+**Count:** 1749
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -1974,6 +1975,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_HFQ4G256_K2048` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_HFQ4G256_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_HFQ4G256_LDSSTAGE` | crates/hipfire-arch-qwen35/examples/cb_vmm_state_oracle.rs, crates/hipfire-arch-qwen35/src/qwen35/prefill_multi.rs | developer |
+| `HIPFIRE_HFQ4G256_RM2_CHUNK` | crates/rdna-compute/src/feature_flags.rs | developer |
 | `HIPFIRE_HFQ4G256_XBATCH` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_HFQ4G256_XBATCH_KERNEL` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_HFQ4G256_XBATCH_MAX` | crates/rdna-compute/src/gemv.rs, crates/rdna-compute/src/kernels.rs | developer |

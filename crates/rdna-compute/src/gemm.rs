@@ -24425,6 +24425,15 @@ impl Gpu {
         result
     }
 
+    /// Minimum RM2/BV6 grid blocks for the exact-gfx1151 chunked admission
+    /// in [`Self::gemm_hfq4g256_batched_lmhead`] (HIPF-1708). The probe
+    /// measured RM2/BV6 ahead of the auto route at 128 blocks (M=4096, one
+    /// 96-row chunk: 405 us against 592 us, 1.46x) and 208 blocks (M=6656,
+    /// one chunk: 499 us against 783 us of k2, 1.6x), and BEHIND it at 64
+    /// blocks (M=2048, one chunk: 341 us against 220 us, 1.5x slower), so
+    /// smaller grids stay on the auto route. Logs: kit logs2/r2-*.log.
+    const GFX1151_RM2_CHUNK_MIN_BLOCKS: usize = 128;
+
     /// WMMA lm_head fast path for DFlash. Computes y = A @ x at batch>1 via
     /// the residual-WMMA kernel on pre-zeroed y — 8-10× faster than the
     /// scalar `gemm_hfq4g256` on 9B lm_head (batch=16, vocab=248K, k=2560).
@@ -24476,26 +24485,63 @@ impl Gpu {
             return if arch.starts_with("gfx12") {
                 self.gemm_hfq4g256_residual_wmma_gfx12(a_raw, x, y, m, k, batch_size)
             } else {
-                // Muse RM2/BV6 residual (bitwise equal to k2): exact gfx1100
-                // gate/up (M=19968, K=6656, B=192), and gfx1151 full 96-column
-                // tiles, where it reuses each B fragment across 2 row tiles and
-                // each A fragment across 6 batch tiles (3.6-6x over k2 at the
-                // Glimmer B=192 shapes). Narrow outputs (k/v, M=256) keep k2:
-                // their RM2 grid is too small to fill the GPU. Y is already
-                // zeroed once above; residual does Y+=. Ok(false) must not be
-                // treated as success — fall through.
-                let rm2 = if self.arch_caps.is_gfx1100() {
-                    m == 19_968 && k == 6_656 && batch_size == 192
-                } else {
-                    self.arch_caps.is_gfx1151()
-                        && batch_size % 96 == 0
-                        && (m / 32) * (batch_size / 96) >= 256
-                };
-                if rm2
-                    && self
-                        .gemm_hfq4g256_residual_muse_gfx1100_rm(a_raw, x, y, m, k, batch_size, 2)?
-                {
-                    return Ok(());
+                // Muse RM2/BV6 residual (byte-identical to the k2 route): the
+                // kernel reuses each B fragment across 2 row tiles and each A
+                // fragment across 6 batch tiles. gfx1100 keeps its exact
+                // gate/up shape gate (M=19968, K=6656, B=192). Exact gfx1151
+                // admits the kernel at arbitrary batch sizes (HIPF-1708):
+                // full 96-row chunks take RM2/BV6, the tail rows keep the
+                // auto route below (gfx1151_rm2_chunk_plan). Scope: this gate
+                // sits in batched_lmhead, so it covers every gfx1151 HFQ4G256
+                // lm_head caller (Glimmer prefill, Qwen3.5 batch logits, the
+                // DFlash sandwich, MTP heads), not only Glimmer prefill;
+                // output stays byte-identical, and very large grids can hit
+                // the HIPF-1788 LDS-cap loss. Claim discipline: only the
+                // probe's r2-auto arm measures this PR — beta already ran RM2
+                // at batch%96==0 with >=256 blocks, so (19968,96),
+                // (19968,192) and (6656,192) are not new admissions. The
+                // PR-caused gain at the newly admitted shapes is 1.15-2.00x
+                // per dispatch (round-2 r2-auto; the head-bound rerun receipt
+                // lives in the HIPF-1708 issue evidence). Narrow outputs
+                // (k/v, M=256) keep the auto route: their RM2 grid is too
+                // small to fill the GPU (the block floor in
+                // gfx1151_rm2_chunk_plan). Y is already zeroed once above;
+                // residual does Y+=.
+                if self.arch_caps.is_gfx1100() {
+                    let rm2 = m == 19_968 && k == 6_656 && batch_size == 192;
+                    if rm2
+                        && self.gemm_hfq4g256_residual_muse_gfx1100_rm(
+                            a_raw, x, y, m, k, batch_size, 2,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    return self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size);
+                }
+                if self.arch_caps.is_gfx1151() {
+                    if let Some((full, tail)) =
+                        gfx1151_rm2_chunk_plan(m, k, batch_size, self.flags.hfq4g256_rm2_chunk)
+                    {
+                        let x_chunk = x.sub_offset(0, full * k);
+                        let y_chunk = y.sub_offset(0, full * m);
+                        if self.gemm_hfq4g256_residual_muse_gfx1100_rm(
+                            a_raw, &x_chunk, &y_chunk, m, k, full, 2,
+                        )? {
+                            if tail > 0 {
+                                // Invariant: every tail route must call
+                                // ensure_fp16_x on the tail view. The fp16 X
+                                // cache keys on the source pointer only, and
+                                // the chunk launch above already cached the
+                                // base pointer of x.
+                                let x_tail = x.sub_offset(full * k, tail * k);
+                                let y_tail = y.sub_offset(full * m, tail * m);
+                                self.gemm_hfq4g256_residual_wmma(
+                                    a_raw, &x_tail, &y_tail, m, k, tail,
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                    }
                 }
                 self.gemm_hfq4g256_residual_wmma(a_raw, x, y, m, k, batch_size)
             };
@@ -60123,5 +60169,90 @@ mod iu4_gdn_contract_tests {
             .to_string()
             .contains("domain rule"));
         assert!(validate(false, a, DIMS, 5120, 104_857, qs, eps).is_ok());
+    }
+}
+
+/// Pure chunk plan for the exact-gfx1151 RM2/BV6 admission in
+/// [`Gpu::gemm_hfq4g256_batched_lmhead`] (HIPF-1708). Returns `(full, tail)`:
+/// the row count that takes the Muse RM2/BV6 kernel and the row count that
+/// keeps the auto route, or `None` when the auto route takes the whole
+/// batch. The arch check stays at the call site; this function is pure so
+/// the gate body has CPU table coverage. `flag` is
+/// `FeatureFlags::hfq4g256_rm2_chunk`: on admits full 96-row chunks at >=
+/// [`Gpu::GFX1151_RM2_CHUNK_MIN_BLOCKS`] RM2 grid blocks; off restores the
+/// previous full-tile gate (`batch % 96 == 0` and >= 256 blocks, whole batch
+/// on RM2, tail 0).
+fn gfx1151_rm2_chunk_plan(m: usize, k: usize, batch: usize, flag: bool) -> Option<(usize, usize)> {
+    if m % 32 != 0 || k % 256 != 0 {
+        return None;
+    }
+    let full = batch / 96 * 96;
+    let blocks = (m / 32) * (full / 96);
+    if flag {
+        if full > 0 && blocks >= Gpu::GFX1151_RM2_CHUNK_MIN_BLOCKS {
+            Some((full, batch - full))
+        } else {
+            None
+        }
+    } else if batch % 96 == 0 && blocks >= 256 {
+        Some((batch, 0))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod gfx1151_rm2_chunk_plan_tests {
+    use super::*;
+
+    /// CPU table test for the exact-gfx1151 RM2 chunk plan (HIPF-1708,
+    /// review HIPF-1831 S3). Pins every clause boundary of
+    /// [`gfx1151_rm2_chunk_plan`]: the m%32/k%256 guard, the 96-row chunking,
+    /// the 128-block floor (127/128 edge), and the kill switch's previous
+    /// 256-block full-tile gate. The flag-off rows kill the F4 mutant (kill
+    /// switch ignored): off must not admit what on admits.
+    #[test]
+    fn chunk_plan_table() {
+        let cases: &[((usize, usize, usize, bool), Option<(usize, usize)>)] = &[
+            // m % 32 != 0: no plan, either flag.
+            ((4097, 6656, 176, true), None),
+            ((4097, 6656, 176, false), None),
+            // k % 256 != 0: no plan, either flag.
+            ((4096, 6655, 176, true), None),
+            ((4096, 6655, 176, false), None),
+            // B < 96: no full chunk; flag on admits nothing, flag off needs
+            // batch % 96 == 0 anyway.
+            ((4096, 6656, 95, true), None),
+            ((8192, 6656, 95, false), None),
+            // B = 96 at the 128-block floor (m=4096 -> 128 blocks): admitted
+            // with flag on, whole chunk, tail 0.
+            ((4096, 6656, 96, true), Some((96, 0))),
+            // 127-block edge (m=4064 -> 127 blocks): below the floor.
+            ((4064, 6656, 96, true), None),
+            // B = 97: one 96-row chunk plus a 1-row tail.
+            ((4096, 6656, 97, true), Some((96, 1))),
+            // B = 176: one chunk plus an 80-row tail.
+            ((4096, 6656, 176, true), Some((96, 80))),
+            // Tail 0 at two chunks (B=192, m=4096 -> 256 blocks).
+            ((4096, 6656, 192, true), Some((192, 0))),
+            // B = 251: two chunks (192 rows) plus a 59-row tail.
+            ((4096, 6656, 251, true), Some((192, 59))),
+            // Kill switch off: the previous full-tile gate needs
+            // batch % 96 == 0 AND >= 256 blocks, whole batch on RM2.
+            ((4096, 6656, 96, false), None), // 128 blocks < 256
+            ((8192, 6656, 96, false), Some((96, 0))), // 256 blocks
+            ((8192, 6656, 97, false), None), // 97 % 96 != 0
+            ((8192, 6656, 176, false), None), // 176 % 96 != 0
+            ((8192, 6656, 192, false), Some((192, 0))),
+            // Flag off never admits a partial chunk, however large the grid.
+            ((19968, 6656, 251, false), None),
+        ];
+        for ((m, k, batch, flag), want) in cases {
+            assert_eq!(
+                gfx1151_rm2_chunk_plan(*m, *k, *batch, *flag),
+                *want,
+                "m={m} k={k} batch={batch} flag={flag}"
+            );
+        }
     }
 }
