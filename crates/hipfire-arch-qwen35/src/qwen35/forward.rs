@@ -4548,7 +4548,11 @@ fn forward_prefill_dense_tp_batched(
                                 q8_flags[rank],
                                 q8_flags[rank],
                                 BatchEpilogue::Partial(partials[rank]),
-                                DflashFusionCtx::Off,
+                                if captures.is_some() {
+                                    DflashFusionCtx::TpVerify
+                                } else {
+                                    DflashFusionCtx::Off
+                                },
                                 hipfire_dispatch::pipeline::batched_deltanet::GdnPrefillRoute::Legacy, // TP ranks keep the per-call recurrence
                             ) {
                                 process_res = Err(e);

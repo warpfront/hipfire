@@ -2085,13 +2085,13 @@ for n in 2 4; do HIPFIRE_EMULATE_GPUS=$n HIPFIRE_QWEN4_DEV_ARTIFACT=<tiny-dense-
 ```
 
 The second use is Qwen3.5/3.6/3.8 dense prefill and decode (`qwen35::mesh_tp`,
-#927 item 4), with the hand dense-TP route's work split. Each rank holds an
-even contiguous block of the query, KV, DeltaNet key and value heads and of
-the FFN intermediate (`tp_rank_layouts`, loaded through
-`load_weights_dense_tp_rank`; uneven TP3/TP5 layouts are refused). Each
-layer's mixer (`SplitRule::HeadMixer`: whole input, head-split input
-projections and state, `RowShard { axis: 1 }` output projection) and its
-`GatedMlp` each write the rank's partial, and the residual `Accumulate` after
+#927 item 4), with the hand dense-TP route's work split. Each rank holds a
+contiguous slice of the query, KV, DeltaNet key and value heads and of
+the FFN intermediate. The loader uses the hand route's rank layouts and
+weight slices. On uneven layouts, the manifest records the exact intervals.
+If ranks share a query group, each rank keeps a copy of that group's KV head.
+Each layer's mixer (`SplitRule::HeadMixer`) and `GatedMlp` read the full
+residual and write a partial result. The residual `Accumulate` after
 each becomes one rank-ordered `AllReduceAdd` into `x`: two reductions per
 layer, as in the hand route. A decode epoch is one token; a prefill epoch is
 up to the rank's batch-scratch rows (the provisioned `max_bytes` must hold
@@ -2111,15 +2111,21 @@ teacher-forced to the plain card's greedy tokens, the first and the ninth as
 1-row Prefill epochs; byte identity against the hand dense-TP route over the
 same shards and epochs, reported against the plain card). The 1-row rows are
 `ROWS=1025 CHUNK=64` and `ROWS=577 CHUNK=96`, which end the prompt in a
-1-row epoch:
+1-row epoch. With `CHUNK >= 4`, the oracle also compares four verify rows
+with and without tape capture. It checks the GDN tape and state after
+repair from reset. This does not test rollback from a live prefix.
 
 ```sh
 cargo test --release -p hipfire-arch-qwen35 --lib --no-run
-for n in 2 4; do HIPFIRE_EMULATE_GPUS=$n HIPFIRE_QWEN35_TP_MODEL=<dense .mq4> \
-  <binary> qwen35::mesh_tp::hw_tests --ignored --nocapture --test-threads=1; done
+# Set BINARY to the test executable and MODEL to the dense .mq4 file.
+unset HIPFIRE_QWEN35_TP_PARTS
+for n in 2 3 4 5; do
+  HIPFIRE_EMULATE_GPUS=$n HIPFIRE_QWEN35_TP_MODEL="$MODEL" \
+    "$BINARY" qwen35::mesh_tp::hw_tests --ignored --nocapture --test-threads=1
+done
 ```
 
-Physical TP2 runbook (gfx1201, e.g. hiptrx; not runnable on a one-card box).
+Physical TP2/TP3/TP4 runbook (gfx1201, e.g. hiptrx):
 Fixtures: `qwen3.5-9b.mq4` (sha256 `ba83acf5…28ad`, 5313750016 B) and
 `qwen3.8-27b.mq4-xt` (`9f91556f…eeb7`, 14980361216 B). Without
 `HIPFIRE_EMULATE_GPUS`, the rank count comes from `HIPFIRE_QWEN35_TP_PARTS`
@@ -2127,25 +2133,36 @@ and rank `i` runs on visible device `i` for both the hand route and the
 generic route; the plain card runs on device 0.
 
 ```sh
+# Set BINARY to the test executable and MODELS to the fixture directory.
+unset HIPFIRE_EMULATE_GPUS
 for model in qwen3.5-9b.mq4 qwen3.8-27b.mq4-xt; do
-  HIP_VISIBLE_DEVICES=0,1 HIPFIRE_QWEN35_TP_PARTS=2 HIPFIRE_QWEN35_TP_MODEL=<models>/$model \
-    <binary> qwen35::mesh_tp::hw_tests --ignored --nocapture --test-threads=1
+  for n in 2 3 4; do
+    devices=$(seq -s, 0 $((n-1)))
+    for exchange in auto f32; do
+      HIP_VISIBLE_DEVICES=$devices HIPFIRE_QWEN35_TP_PARTS=$n \
+        HIPFIRE_TP_EXCHANGE=$exchange HIPFIRE_QWEN35_TP_MODEL="$MODELS/$model" \
+        "$BINARY" qwen35::mesh_tp::hw_tests --ignored --nocapture --test-threads=1
+    done
+  done
 done
 ```
 
-Pass: each `TP2 <model>` line shows the hand and TP FNV-64 equal (the test
+Pass: each `TP<n> <model>` line shows equal hand and TP FNV-64 values (the test
 asserts it) on the transport `provision_mesh_edges` chose (Peer on
 peer-qualified cards, else Host). The hand route reduces through its own
 peer-rooted or host-staged route; a mismatch here that the emulated arm does
-not show localizes to the two transports. Record per model the two `TP2` lines, the
-binary MD5, `HIP_VISIBLE_DEVICES`, the ROCm version and, from the gfx1201
-emulated arm (`HIPFIRE_EMULATE_GPUS=2`, one card), the same lines for a
-same-box reference. Repeat with `0,1,2,3` and `HIPFIRE_QWEN35_TP_PARTS=4`.
+not show needs a transport check. Compare the default exchange with the F32
+control. Record both output lines, the binary MD5, the visible devices, the
+exchange and the ROCm version for each model and rank count. Repeat the
+emulated test on the same box with `HIPFIRE_EMULATE_GPUS` set to that count.
+Record per-row KL against a single card with BF16 KV and FP32 state.
+The plain card's maximum logit difference does not replace this check.
+Physical TP5 needs five cards. Emulation does not qualify its transport.
 On a TP2 pair the runtime admits for the whole-token graph (both arms prepare
 it as the loaders do) the test also prints `whole-token graph admitted: true`
 and each rank's `whole-token graph epochs` counts, and asserts at least one
 capture and two replays among the 14 decode epochs; where the graph is not
-admitted (TP4) it asserts that decode ran no graphs.
+admitted (including TP3 and TP4), it asserts that decode ran no graphs.
 
 **Dense Qwen TP admission.** For `hipfire run`, `serve` and `bench`, `--tp N`
 requires at least N visible physical GPUs. The loader checks the device count
@@ -2160,10 +2177,10 @@ default; also unset or empty) loads the generic mesh route whenever it admits
 the load, else the hand route (`load_model_tp_qwen35_dense`,
 `EpArch::Qwen35DenseTp`) with the log line
 `[loader] dense qwen TP route=auto -> hand: <reason>`; the reasons are
-`speculation.mtp = on` (the mesh route has no MTP verify) and an uneven
-head/FFN split (TP3/TP5). `mesh` forces the mesh route and refuses MTP and
-uneven splits; `hand` is the rollback to the hand route. Any other value is a
-load error naming the accepted values (`parse_dense_tp_route` /
+`speculation.mtp = on` (the mesh route does not serve MTP) and an uneven
+head/FFN split (TP3/TP5). `mesh` forces the mesh route, including uneven
+layouts, but still refuses MTP. Use `hand` to select the reference route.
+Any other value is a load error (`parse_dense_tp_route` /
 `resolve_dense_tp_route`, `crates/hipfire-loader/src/lib.rs`). The mesh load
 builds one `Qwen35TpRank` per device (`EpArch::Qwen35MeshTp`),
 prepares the TP2 whole-token graph exactly as the hand loader does (signal
