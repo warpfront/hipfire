@@ -753,59 +753,77 @@ mod tests {
         assert_eq!(store.lanes[1].seed, 200);
     }
 
+    /// A `LaneDrafter` for `$name` whose window hooks never run; `$extra`
+    /// holds its overrides.
+    macro_rules! stub_drafter {
+        ($name:ident { $($extra:tt)* }) => {
+            impl LaneDrafter for $name {
+                $($extra)*
+                fn park(
+                    &mut self,
+                    _: &mut Gpu,
+                    _: &mut dyn Speculator,
+                    _: &[u32],
+                    _: usize,
+                ) -> Result<()> {
+                    unreachable!()
+                }
+                fn unpark(&mut self, _: &mut Gpu, _: &mut dyn Speculator) -> Result<()> {
+                    unreachable!()
+                }
+                fn capture(&self) -> WindowCapture {
+                    WindowCapture::Picks
+                }
+                fn max_drafts(&self) -> usize {
+                    4
+                }
+                fn draft(
+                    &mut self,
+                    _: &mut Gpu,
+                    _: &mut dyn SpecTarget,
+                    _: usize,
+                    _: u32,
+                    _: usize,
+                ) -> Result<Vec<u32>> {
+                    unreachable!()
+                }
+                fn singleton(
+                    &mut self,
+                    _: &mut Gpu,
+                    _: &mut dyn SpecTarget,
+                    _: usize,
+                    _: u32,
+                    _: usize,
+                ) -> Result<LaneWindow> {
+                    unreachable!()
+                }
+                fn commit(
+                    &mut self,
+                    _: &mut Gpu,
+                    _: &[u32],
+                    _: usize,
+                    _: Option<&GpuTensor>,
+                ) -> Result<()> {
+                    Ok(())
+                }
+            }
+        };
+    }
+
+    /// Keeps the default [`LaneDrafter::takes`].
+    struct StubDrafter;
+    stub_drafter!(StubDrafter {});
+
+    /// Takes a request iff its field is true.
+    struct TakesDrafter(bool);
+    stub_drafter!(TakesDrafter {
+        fn takes(&self, _: &crate::spec::SpecRequestConfig) -> bool {
+            self.0
+        }
+    });
+
     #[test]
     fn window_epoch_recording_feeds_exact_singleton_and_shared_trims() {
-        struct StubDrafter;
-        impl LaneDrafter for StubDrafter {
-            fn park(
-                &mut self,
-                _: &mut Gpu,
-                _: &mut dyn Speculator,
-                _: &[u32],
-                _: usize,
-            ) -> Result<()> {
-                unreachable!()
-            }
-            fn unpark(&mut self, _: &mut Gpu, _: &mut dyn Speculator) -> Result<()> {
-                unreachable!()
-            }
-            fn capture(&self) -> WindowCapture {
-                WindowCapture::Picks
-            }
-            fn max_drafts(&self) -> usize {
-                4
-            }
-            fn draft(
-                &mut self,
-                _: &mut Gpu,
-                _: &mut dyn SpecTarget,
-                _: usize,
-                _: u32,
-                _: usize,
-            ) -> Result<Vec<u32>> {
-                unreachable!()
-            }
-            fn singleton(
-                &mut self,
-                _: &mut Gpu,
-                _: &mut dyn SpecTarget,
-                _: usize,
-                _: u32,
-                _: usize,
-            ) -> Result<LaneWindow> {
-                unreachable!()
-            }
-            fn commit(
-                &mut self,
-                _: &mut Gpu,
-                _: &[u32],
-                _: usize,
-                _: Option<&GpuTensor>,
-            ) -> Result<()> {
-                Ok(())
-            }
-        }
-
         // 1. Singleton recording: ran_block must start with pre-window seed and pre-window start_pos.
         let mut store = LaneStore {
             lanes: vec![
@@ -1089,6 +1107,34 @@ mod tests {
         family.free_lane(11);
         assert_eq!(family.free_lanes(), 1);
         assert!(family.windows(), "the shared window pool remains staged");
+    }
+
+    /// `MeshLanes::windows_take` asks the pool's first fork; a fork without
+    /// a `takes` takes every request, and no pool takes none.
+    #[test]
+    fn windows_take_asks_the_first_fork() {
+        use crate::mesh_family::MeshLanes;
+        let config = crate::spec::SpecRequestConfig::default();
+        let staged = |drafters: Vec<Box<dyn LaneDrafter>>| {
+            let mut store = window_store(&[None, None], true);
+            store.windows.as_mut().unwrap().drafters = drafters;
+            family::StoreFamily {
+                store: Some(store),
+                resident: 0,
+            }
+        };
+        for takes in [false, true] {
+            let forks = staged(vec![
+                Box::new(TakesDrafter(takes)),
+                Box::new(TakesDrafter(takes)),
+            ]);
+            assert_eq!(forks.windows_take(&config), takes);
+        }
+        assert!(staged(vec![Box::new(StubDrafter)]).windows_take(&config));
+        assert!(!staged(Vec::new()).windows_take(&config));
+        let mut unstaged = staged(vec![Box::new(StubDrafter)]);
+        unstaged.store.as_mut().unwrap().windows = None;
+        assert!(!unstaged.windows_take(&config));
     }
 
     /// Gemma 4 EAGLE, MiniMax and n-gram windows keep the default
