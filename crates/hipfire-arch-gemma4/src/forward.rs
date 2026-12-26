@@ -71,6 +71,20 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 /// expert, and the grouped kernel pads each expert to a 16-slot tile.
 pub(crate) const LANE_ROW_MOE_MAX: usize = 4;
 
+/// Whether the batched rows take the grouped routed-expert batch. A pure
+/// lane forward of at most [`LANE_ROW_MOE_MAX`] rows runs the one-row
+/// indexed experts instead (HIPF-545); a mixed prefill + lanes forward keeps
+/// the grouped route for its prompt rows and splits the lane rows off in the
+/// layer program ([`crate::program::lane_row_split`], HIPF-1666).
+pub(crate) fn grouped_expert_route(
+    batched: bool,
+    lanes: bool,
+    prefill_rows: usize,
+    rows: usize,
+) -> bool {
+    batched && !(lanes && prefill_rows == 0 && rows <= LANE_ROW_MOE_MAX)
+}
+
 /// Decode one token (eager); returns the full logits vector. Used for prefill,
 /// the warm pass, and wherever a captured decode is not exact.
 pub fn decode_step(
@@ -1202,7 +1216,7 @@ fn forward_rows_impl(
     // share an expert, and the grouped kernel pads each expert to a 16-slot
     // tile. halo 26B-A4B lane forward: 2 rows 39.7 -> 36.6 ms, 3 rows 48.1
     // -> 45.5, 4 rows 55.7 -> 54.6, 8 rows 80.7 -> 90.0 (HIPF-545).
-    let grouped = batched && !(lanes.is_some() && prefill_rows == 0 && b <= LANE_ROW_MOE_MAX);
+    let grouped = grouped_expert_route(batched, lanes.is_some(), prefill_rows, b);
     let routed_batch = match state.moe.as_ref() {
         Some(_) if grouped => {
             let (k, ne, mi) = (
@@ -1634,7 +1648,10 @@ fn supports_gemma4_batched_prefill_arch(arch: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_batch_seq_len, supports_gemma4_batched_prefill_arch};
+    use super::{
+        checked_batch_seq_len, grouped_expert_route, supports_gemma4_batched_prefill_arch,
+    };
+    use crate::program::lane_row_split;
 
     #[test]
     fn batch_window_must_fit_allocated_kv_capacity() {
@@ -1649,5 +1666,44 @@ mod tests {
         assert!(supports_gemma4_batched_prefill_arch("gfx1201"));
         assert!(supports_gemma4_batched_prefill_arch("gfx1151"));
         assert!(!supports_gemma4_batched_prefill_arch("gfx1200"));
+    }
+
+    #[test]
+    fn mixed_lane_split_sits_at_the_prompt_boundary() {
+        // 128 prompt rows with 0/1/3/4/5 lane rows (HIPF-1725): the split is
+        // the prompt boundary, admitted up to LANE_ROW_MOE_MAX lane rows.
+        assert_eq!(lane_row_split(128, None), None);
+        assert_eq!(lane_row_split(128, Some(128)), None);
+        assert_eq!(lane_row_split(129, Some(128)), Some(128));
+        assert_eq!(lane_row_split(131, Some(128)), Some(128));
+        assert_eq!(lane_row_split(132, Some(128)), Some(128));
+        assert_eq!(lane_row_split(133, Some(128)), None);
+        // The positive 128+4 layout: the split is inside the stream, so the
+        // block's layout check admits it, and it is the prompt boundary, not
+        // the lane count.
+        let from = lane_row_split(132, Some(128)).unwrap();
+        assert_eq!(from, 128);
+        assert!(from > 0 && from < 132);
+        // A pure lane forward never splits in the program: its rows take the
+        // standalone route below.
+        assert_eq!(lane_row_split(4, None), None);
+    }
+
+    #[test]
+    fn standalone_lane_route_cutoff_is_four_rows() {
+        // A pure lane forward of up to LANE_ROW_MOE_MAX rows runs the one-row
+        // indexed experts; past it the grouped batch (HIPF-545).
+        assert!(!grouped_expert_route(true, true, 0, 1));
+        assert!(!grouped_expert_route(true, true, 0, 4));
+        assert!(grouped_expert_route(true, true, 0, 5));
+        assert!(!grouped_expert_route(false, true, 0, 2));
+        // A mixed forward keeps the grouped route for its prompt rows at any
+        // lane count; the lane rows split off in the program instead.
+        assert!(grouped_expert_route(true, true, 128, 129));
+        assert!(grouped_expert_route(true, true, 128, 132));
+        assert!(grouped_expert_route(true, true, 128, 133));
+        // No lanes: the plain batched route.
+        assert!(grouped_expert_route(true, false, 128, 128));
+        assert!(!grouped_expert_route(false, false, 1, 1));
     }
 }

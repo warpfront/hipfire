@@ -2966,8 +2966,11 @@ pub struct ParallelMoeMlpOp<'a> {
     pub experts: RoutedExperts<'a>,
     pub scratch: RoutedScratch<'a>,
     /// First row that runs the one-row indexed experts instead of the
-    /// grouped batch (the lane rows of a mixed prefill + lanes forward).
-    /// `None`: every row takes the route the batch admits.
+    /// grouped batch (the lane rows of a mixed prefill + lanes forward), and
+    /// whose dense half is re-run as its own `lanes`-row batch on the same
+    /// ladder: the projection routes key on the row count, so the lane rows
+    /// would otherwise take different kernels than a standalone lane forward
+    /// of that width. `None`: every row takes the route the batch admits.
     pub per_row_from: Option<usize>,
 }
 
@@ -3023,6 +3026,37 @@ impl ParallelMoeMlpOp<'_> {
     }
 }
 
+/// The lane rows' window of one row-major plane of the dense half: the view
+/// over rows `[from, from + lanes)` at the plane's logical row `width`.
+///
+/// `width` is the stride the MLP kernels pack rows at, not the buffer's
+/// capacity row count: `require_tensor` admits oversized planes, and the
+/// Gemma caller allocates the gate/up/act scratch at the widest layer's
+/// intermediate width while a narrower layer packs its rows at its own
+/// `intermediate`. Deriving the stride from `numel / rows` would slice the
+/// window at the wrong offset on both, writing lane rows over foreign data
+/// with no error.
+fn lane_window(
+    t: &GpuTensor,
+    rows: usize,
+    from: usize,
+    lanes: usize,
+    width: usize,
+    label: &str,
+) -> Result<GpuTensor, DispatchError> {
+    let need = rows.checked_mul(width).ok_or_else(|| {
+        DispatchError::Hip(format!("parallel MoE MLP: {label} window extent overflows"))
+    })?;
+    if t.numel() < need {
+        return Err(DispatchError::Hip(format!(
+            "parallel MoE MLP: {label} window needs {need} elements ({rows} rows of {width}), got {}",
+            t.numel()
+        )));
+    }
+    t.try_sub_offset(from * width, lanes * width)
+        .map_err(DispatchError::Hip)
+}
+
 pub fn execute_parallel_moe_mlp(
     gpu: &mut Gpu,
     ctx: &DispatchCtx,
@@ -3058,29 +3092,31 @@ pub fn execute_parallel_moe_mlp(
         if let (Some(_), Some(from)) = (grouped, op.per_row_from) {
             let lanes = s.rows - from;
             let sc = &op.mlp.scratch;
-            // Each plane is row-major over the stream's rows; the window is
-            // the lane rows' own slice of every plane, so the re-run sees the
-            // same row stride and the same `lanes`-row batch a standalone
-            // lane forward sees.
-            let win = |t: &GpuTensor| -> Result<GpuTensor, DispatchError> {
-                if t.numel() % s.rows != 0 {
-                    return Err(DispatchError::Hip(format!(
-                        "parallel MoE MLP: lane window needs whole rows, got {} elements over {} rows",
-                        t.numel(),
-                        s.rows
-                    )));
-                }
-                let stride = t.numel() / s.rows;
-                t.try_sub_offset(from * stride, lanes * stride)
-                    .map_err(DispatchError::Hip)
-            };
-            let x_w = win(op.mlp.x)?;
-            let gate_w = win(sc.gate)?;
-            let up_w = win(sc.up)?;
-            let act_w = win(sc.act)?;
-            let rot_w = win(sc.x_rot)?;
-            let out_w = win(dense_out)?;
-            let normed_w = op.mlp.pre_norm.map(|n| win(n.normed)).transpose()?;
+            // Each plane is row-major over the stream's rows at its logical
+            // row width — `hidden` for the stream planes, `intermediate` for
+            // the gate/up/act scratch, the wider of the two for the rotation
+            // scratch — so the window is the lane rows' own slice of every
+            // plane and the re-run sees the same row stride and the same
+            // `lanes`-row batch a standalone lane forward sees.
+            let (hidden, inner) = (s.hidden, op.mlp.intermediate);
+            let x_w = lane_window(op.mlp.x, s.rows, from, lanes, hidden, "input")?;
+            let gate_w = lane_window(sc.gate, s.rows, from, lanes, inner, "gate scratch")?;
+            let up_w = lane_window(sc.up, s.rows, from, lanes, inner, "up scratch")?;
+            let act_w = lane_window(sc.act, s.rows, from, lanes, inner, "act scratch")?;
+            let rot_w = lane_window(
+                sc.x_rot,
+                s.rows,
+                from,
+                lanes,
+                hidden.max(inner),
+                "rotation scratch",
+            )?;
+            let out_w = lane_window(dense_out, s.rows, from, lanes, hidden, "dense output")?;
+            let normed_w = op
+                .mlp
+                .pre_norm
+                .map(|n| lane_window(n.normed, s.rows, from, lanes, hidden, "normed"))
+                .transpose()?;
             let pre_norm_w = op.mlp.pre_norm.map(|n| RmsNorm {
                 weight: n.weight,
                 eps: n.eps,
@@ -3785,6 +3821,42 @@ mod tests {
                 "per_row_from={bad}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn parallel_moe_lane_window_uses_the_logical_row_width() {
+        // A 128+4 mixed forward split at the prompt boundary (HIPF-1725).
+        let (rows, from, lanes) = (132usize, 128usize, 4usize);
+        let offset = |t: &GpuTensor| t.buf.as_ptr() as usize;
+
+        // An exact-size plane: the window is the lane rows' own slice.
+        let exact = tensor(rows * 16, 0x1000);
+        let w = lane_window(&exact, rows, from, lanes, 16, "plane").unwrap();
+        assert_eq!(w.numel(), lanes * 16);
+        assert_eq!(offset(&w), 0x1000 + from * 16 * 4);
+
+        // An oversized plane (more capacity rows than the forward runs):
+        // the stride stays the logical width, not `numel / rows`.
+        let oversized = tensor(256 * 16, 0x2000);
+        let w = lane_window(&oversized, rows, from, lanes, 16, "plane").unwrap();
+        assert_eq!(w.numel(), lanes * 16);
+        assert_eq!(offset(&w), 0x2000 + from * 16 * 4);
+
+        // A plane allocated at a wider layer's width (the Gemma caller sizes
+        // the gate/up/act scratch at `max_ffn_hidden_dim`): a narrower layer
+        // packs its rows at its own `intermediate`, and the window follows it.
+        let wide = tensor(rows * 32, 0x3000);
+        let w = lane_window(&wide, rows, from, lanes, 16, "plane").unwrap();
+        assert_eq!(w.numel(), lanes * 16);
+        assert_eq!(offset(&w), 0x3000 + from * 16 * 4);
+
+        // A plane too small for the forward's rows is refused before launch.
+        let short = tensor(rows * 16 - 1, 0x4000);
+        let message = match lane_window(&short, rows, from, lanes, 16, "plane") {
+            Ok(_) => panic!("undersized plane admitted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(message.contains("plane"), "{message}");
     }
 
     #[test]

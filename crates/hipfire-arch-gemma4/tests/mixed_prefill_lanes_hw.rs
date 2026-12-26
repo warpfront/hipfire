@@ -641,6 +641,10 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
                 "{name} limit={limit}: expected mixed steps on every multi-row chunk, got {steps} of {}",
                 mixed.chunks.len()
             );
+            assert!(
+                lane_matches.iter().all(|&m| m == steps + 1),
+                "{name} limit={limit}: mixed lane tokens diverge from the standalone decode (match prefix {lane_matches:?}, {steps} steps)"
+            );
         }
     }
 
@@ -689,6 +693,10 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
         "E1_MIX_DYN expected mixed steps on every multi-row chunk, got {steps} of {}",
         mix_dyn.chunks.len()
     );
+    assert!(
+        lane_matches.iter().all(|&m| m == steps + 1),
+        "E1_MIX_DYN: mixed lane tokens diverge from the standalone decode (match prefix {lane_matches:?}, {steps} steps)"
+    );
 
     // Part 4 (N5): Off-grid resume (pos=100 -> 2330) mixed with 4 active AR lanes.
     let offgrid_prompt = tokens(4100, 2330);
@@ -733,8 +741,9 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
         "E1_MIX_OFFGRID expected mixed steps on multi-row chunks, got {offgrid_steps}"
     );
 
-    // Part 5 (S3): Assert per-lane logit KLD and top-1 agreement of mixed P+4
-    // decode rows against standalone 4-lane decode on 4 real English prompts.
+    // Part 5 (S3): Assert the mixed P+4 decode rows' logits are bit-identical
+    // to the standalone 4-lane decode on 4 real English prompts (HIPF-1725:
+    // the bit-exact claim is gated, not only printed).
     let real_lane_texts = [
         "Explain the difference between a mutex and a semaphore in one short paragraph.",
         "Write a concise Rust function that computes the greatest common divisor of two u64 integers.",
@@ -769,12 +778,8 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
                 "E1_MIX_LANE_LOGITS|limit={limit}|lane={i}|max_abs={max_abs:.3e}|kld={lane_kld:.3e}|top1_eq={lane_top1}"
             );
             assert!(
-                lane_top1,
-                "E1_MIX_LANE_LOGITS limit={limit} lane={i}: top1 mismatch (max_abs={max_abs:.3e}, kld={lane_kld:.3e})"
-            );
-            assert!(
-                lane_kld <= 1e-2,
-                "E1_MIX_LANE_LOGITS limit={limit} lane={i}: KLD {lane_kld:.3e} exceeds 1e-2"
+                exact,
+                "E1_MIX_LANE_LOGITS limit={limit} lane={i}: lane logits not bit-identical to the standalone route (max_abs={max_abs:.3e}, kld={lane_kld:.3e}, top1_eq={lane_top1})"
             );
             // HIPF-1611 / HIPF-1837 S2: on gfx1151 the mixed lane logits must
             // be bit-identical to the standalone lane decode. HIPF-1666 made

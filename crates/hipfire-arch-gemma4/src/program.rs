@@ -559,6 +559,19 @@ pub(crate) struct ProgramBinding<'a> {
     pub scratch: LayerScratch<'a>,
 }
 
+/// The row the one-row indexed expert route starts at in a mixed prefill +
+/// lanes forward (HIPF-1666): the prompt boundary, when the forward carries
+/// lane rows and they fit the one-row indexed route (at most
+/// [`LANE_ROW_MOE_MAX`](crate::forward::LANE_ROW_MOE_MAX) of them), which is
+/// also where the lane rows' dense-half window starts. `None`: every row
+/// takes the route the batch admits.
+pub(crate) fn lane_row_split(rows: usize, prefill_rows: Option<usize>) -> Option<usize> {
+    match prefill_rows {
+        Some(p) if rows > p && rows - p <= crate::forward::LANE_ROW_MOE_MAX => Some(p),
+        _ => None,
+    }
+}
+
 impl<'a> ProgramBinding<'a> {
     fn stream(&self) -> SandwichStream<'a> {
         SandwichStream {
@@ -731,16 +744,10 @@ impl<'a> ProgramBinding<'a> {
                     // forward of the same width does, so the mixed lane rows
                     // stay bit-identical to the standalone lane decode
                     // (HIPF-1666). The prompt rows keep the grouped route.
-                    per_row_from: match &r.mixed {
-                        Some(m)
-                            if self.rows > m.prefill_rows
-                                && self.rows - m.prefill_rows
-                                    <= crate::forward::LANE_ROW_MOE_MAX =>
-                        {
-                            Some(m.prefill_rows)
-                        }
-                        _ => None,
-                    },
+                    per_row_from: lane_row_split(
+                        self.rows,
+                        r.mixed.as_ref().map(|m| m.prefill_rows),
+                    ),
                 }));
             }
         }
