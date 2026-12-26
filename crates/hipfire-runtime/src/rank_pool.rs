@@ -561,6 +561,60 @@ mod tests {
         assert_eq!(rank_worker_stack_bytes(Some("67108864")), 64 << 20);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rank_worker_stack_size() {
+        const CHILD: &str = "HF_RANK_POOL_STACK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let init = |_| {
+                let mut attr = std::mem::MaybeUninit::uninit();
+                let mut bytes = 0;
+                // SAFETY: Query this live thread and destroy the attributes only after success.
+                unsafe {
+                    let rc = libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr());
+                    assert_eq!(rc, 0);
+                    let rc = libc::pthread_attr_getstacksize(attr.as_ptr(), &mut bytes);
+                    assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
+                    assert_eq!(rc, 0);
+                }
+                eprintln!("rank stack: {bytes}");
+                Ok(())
+            };
+            RankPool::spawn("test", vec![Box::new(init)], |_| Ok(())).unwrap();
+            return;
+        }
+
+        // Rust caches RUST_MIN_STACK. Give each case a fresh process.
+        let module = module_path!().split_once("::").unwrap().1;
+        for requested in [None, Some("67108864")] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                &format!("{module}::rank_worker_stack_size"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK");
+            if let Some(value) = requested {
+                cmd.env("RUST_MIN_STACK", value);
+            }
+            let out = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let bytes: usize = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("rank stack: "))
+                .expect("child did not report the worker stack")
+                .parse()
+                .unwrap();
+            if requested.is_some() {
+                assert!(bytes >= 64 << 20, "{bytes}");
+            } else {
+                assert!((8 << 20..9 << 20).contains(&bytes), "{bytes}");
+            }
+        }
+    }
+
     struct Fake {
         rank: usize,
         value: i64,
