@@ -139,6 +139,21 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   (the template's row after the EOS) than the engine. The engine then reuses
   exactly one token fewer of the same prompt, which is `intended`. Set it on
   the LLaMA, Qwen2 and Qwen3.5 AR routes (HIPF-986, HIPF-1286).
+- `multi_turn_eos_row_drift` (default false, needs `multi_turn_eos_row`): on
+  the turn that reuses one row fewer, the engine prefills the row after the EOS
+  in its prompt batch. The legacy loop decoded that row through its one-row
+  path. The different numerics can change the tokens of that turn. A token
+  diff on that turn is then `intended` when both arms end it on a normal
+  finish and both the text and the token ids differ (other event boundaries
+  with the same text resend the same history, so the later turns stay
+  compared). The later turns answer another history: the harness does not
+  compare them, it fails one that does not end on a normal finish on both
+  arms, and it reports one as unexercised when the engine reuses no prefix.
+  Set it on the
+  `qwen38-27b-ar` route (HIPF-1600). On MQ4G256V2 its `mt1` reused 47 rows
+  against 48 and gave other text. The legacy loop on the engine `mt0` state
+  gave the engine text, and a cold engine prefill gave the legacy text
+  (HIPF-1598).
 - `legacy_spec_eos` (default false): the legacy speculative window of the
   route commits and counts the terminal EOS that it ends on (intended diff 8).
   Applied in both the A/B judge and the `--conc` judge. Set it on the Muse
@@ -568,6 +583,16 @@ still hold it after its bench returned.
   set `lane_drift_max_frac` 0.30. Their off-mode lanes drift 41 and 40 of 144
   k>1 requests (28.5 % and 27.8 %), and the smollm2 drifted set is the same
   41 requests on two builds (`1be75211b` and `b5892e11a`).
+  Route decision (HIPF-1600): the `qwen38-27b-ar` route sets
+  `lane_drift_max_frac` 0.30 and `lane_drift_after_length`. Its off-mode lanes
+  drift 25 and 26 of 96 k>1 requests (26.0 % and 27.1 %), all on Turn 1. The
+  `legacy-noslots` reference drifts 24 of 96 on the same receipt.
+  `lane_drift_after_length` (default false) exempts a drifted follow-up from
+  the first-id and ending check when the k=1 twin of its earlier turn ended
+  on `length`. The follow-up then asks about a cut-off answer, and its first
+  id can tie ("The previous response was cut off…" against "I apologize…").
+  The request still counts in the bound. All 48 Turn-0 answers of that route
+  end at the 64-token cap.
   When an `engine-batch` arm uses an `engine-noslots` `ref`, `engine-batch` is
   the lane arm. Lane-drift allowances, lane-count, shared-gain and C1-cache
   checks apply only to that arm; the reference keeps the ordinary C1/ref checks.

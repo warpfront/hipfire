@@ -3485,6 +3485,118 @@ fn prompt_row_budget_for_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::spec::tests::ReuseModel;
+    use crate::engine::spec::NoDrafter;
+
+    fn plan_no_lanes(
+        model: &mut ReuseModel,
+        records: &mut Vec<LaneRecord>,
+        prompt: &[u32],
+        media: Option<&hipfire_runtime::vision::MediaIdentity>,
+        drafter: &mut NoDrafter,
+    ) -> (usize, Option<usize>) {
+        plan_resident_reuse(
+            model,
+            records,
+            prompt,
+            media,
+            Some(drafter),
+            |_, _, _, _| unreachable!("ReuseModel stages no engine lanes"),
+        )
+        .unwrap()
+    }
+
+    fn media_identity(bytes: &[u8]) -> hipfire_runtime::vision::MediaIdentity {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaIdentity, MediaSlot};
+        MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint::from_bytes(bytes),
+            slot_start: 1,
+            len: 1,
+        }])
+    }
+
+    #[test]
+    fn reuse_planning_preserves_resident_resume_and_filters_parked_media() {
+        let prompt = [1, 2, 3, 4, 5];
+        let mut drafter = NoDrafter;
+
+        let mut model = ReuseModel::new(Some((5, Some(2))), 8);
+        assert_eq!(
+            plan_no_lanes(&mut model, &mut Vec::new(), &prompt, None, &mut drafter),
+            (5, Some(2))
+        );
+
+        let mut model = ReuseModel::new(Some((5, Some(2))), 8);
+        let mut records = vec![LaneRecord {
+            tag: 1,
+            tokens: prompt[..3].to_vec(),
+            required: 3,
+            prompt_len: 3,
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
+        }];
+        assert_eq!(
+            plan_no_lanes(&mut model, &mut records, &prompt, None, &mut drafter),
+            (5, Some(2))
+        );
+        assert_eq!(records.len(), 1, "shorter record stays parked");
+
+        let request_media = media_identity(b"request");
+        let parked_media = media_identity(b"parked");
+        let mut model = ReuseModel::new(None, 2);
+        let mut records = vec![LaneRecord {
+            tag: 2,
+            tokens: prompt[..3].to_vec(),
+            required: 3,
+            prompt_len: 3,
+            media: parked_media,
+        }];
+        assert_eq!(
+            plan_no_lanes(
+                &mut model,
+                &mut records,
+                &prompt,
+                Some(&request_media),
+                &mut drafter
+            ),
+            (2, None)
+        );
+        assert_eq!(records.len(), 1, "swapped media record stays parked");
+        let mut model = ReuseModel::new(None, 2);
+        let mut records = vec![LaneRecord {
+            tag: 3,
+            tokens: prompt[..3].to_vec(),
+            required: 3,
+            prompt_len: 3,
+            media: request_media.clone(),
+        }];
+        assert_eq!(
+            plan_no_lanes(
+                &mut model,
+                &mut records,
+                &prompt,
+                Some(&request_media),
+                &mut drafter
+            ),
+            (2, None)
+        );
+        assert!(records.is_empty(), "matching media record should continue");
+    }
+
+    #[test]
+    fn reuse_preview_passes_media_to_the_speculative_session_plan() {
+        let prompt = [1, 2, 3, 4, 5];
+        let media = media_identity(b"preview");
+        let model = ReuseModel::new(Some((2, Some(1))), 7);
+        let drafter = NoDrafter;
+
+        assert_eq!(
+            peek_reuse_media(&model, &[], &prompt, Some(&media), Some(&drafter)),
+            7
+        );
+        assert_eq!(model.spec_plan_calls.get(), 0);
+        assert_eq!(model.media_plan_calls.get(), 1);
+        assert_eq!(*model.planned_media.borrow(), Some(media));
+    }
 
     #[test]
     fn only_a_lone_joinable_ar_prompt_takes_the_peer() {

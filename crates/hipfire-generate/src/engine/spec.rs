@@ -626,10 +626,131 @@ mod test_drafter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::{drive, Emit, Exit, Finish, RequestRun, Verdict};
     use hipfire_runtime::sampler::SamplerConfig;
+    use std::cell::{Cell, RefCell};
+
+    pub(in crate::engine) struct ReuseModel {
+        pub(in crate::engine) spec_plan_calls: Cell<usize>,
+        pub(in crate::engine) spec_session_reuse_calls: Cell<usize>,
+        pub(in crate::engine) session_plan_calls: Cell<usize>,
+        pub(in crate::engine) media_plan_calls: Cell<usize>,
+        pub(in crate::engine) planned_media:
+            RefCell<Option<hipfire_runtime::vision::MediaIdentity>>,
+        spec_plan: Option<(usize, Option<usize>)>,
+        media_reuse: usize,
+    }
+
+    impl ReuseModel {
+        pub(in crate::engine) fn new(
+            spec_plan: Option<(usize, Option<usize>)>,
+            media_reuse: usize,
+        ) -> Self {
+            Self {
+                spec_plan_calls: Cell::new(0),
+                spec_session_reuse_calls: Cell::new(0),
+                session_plan_calls: Cell::new(0),
+                media_plan_calls: Cell::new(0),
+                planned_media: RefCell::new(None),
+                spec_plan,
+                media_reuse,
+            }
+        }
+    }
+
+    impl hipfire_runtime::arch_model::ArchModel for ReuseModel {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn n_layers(&self) -> usize {
+            1
+        }
+        fn vocab_size(&self) -> usize {
+            VOCAB as usize
+        }
+        fn arch_key(&self) -> &'static str {
+            "reuse-test"
+        }
+        fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+            None
+        }
+        fn spec_reuse_plan(&self, _: &[u32], _: &dyn Speculator) -> Option<(usize, Option<usize>)> {
+            self.spec_plan_calls.set(self.spec_plan_calls.get() + 1);
+            self.spec_plan
+        }
+        fn spec_session_reuse(&self) -> bool {
+            self.spec_session_reuse_calls
+                .set(self.spec_session_reuse_calls.get() + 1);
+            true
+        }
+        fn session_plan_capped(
+            &self,
+            _: &[u32],
+            _: hipfire_runtime::session_cache::SessionRoute,
+            _: usize,
+        ) -> usize {
+            self.session_plan_calls
+                .set(self.session_plan_calls.get() + 1);
+            2
+        }
+        fn session_plan_media(
+            &self,
+            _: &[u32],
+            _: hipfire_runtime::session_cache::SessionRoute,
+            media: Option<&hipfire_runtime::vision::MediaIdentity>,
+        ) -> usize {
+            self.media_plan_calls.set(self.media_plan_calls.get() + 1);
+            *self.planned_media.borrow_mut() = media.cloned();
+            self.media_reuse
+        }
+        fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+    }
+
+    struct SessionReuseDrafter;
+
+    impl Speculator for SessionReuseDrafter {
+        fn prefill(
+            &mut self,
+            _: &mut rdna_compute::Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: Option<usize>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<PrefillOutcome, String> {
+            unreachable!()
+        }
+        fn step(
+            &mut self,
+            _: &mut rdna_compute::Gpu,
+            _: &mut dyn SpecTarget,
+            _: usize,
+            _: u32,
+            _: &[u32],
+            _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+            _: f32,
+            _: usize,
+        ) -> Result<SpecStep, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+            unreachable!()
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn ctx_capacity(&self) -> usize {
+            1 << 20
+        }
+        fn session_route(&self) -> Option<hipfire_runtime::session_cache::SessionRoute> {
+            Some(hipfire_runtime::session_cache::SessionRoute::Mtp)
+        }
+        fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+    }
 
     const VOCAB: u64 = 50;
     const EOS: u32 = 49;
@@ -665,6 +786,14 @@ mod tests {
     }
 
     impl Forwards for Model {
+        fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
+            Some(rdna_compute::FirstUseMarker {
+                kernels: 0,
+                recorded_launches: 0,
+                graph_blobs: 0,
+                replay_state: rdna_compute::replay::ReplayState::Hip,
+            })
+        }
         fn prefill(&mut self, _: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
             unreachable!()
         }
@@ -1071,6 +1200,37 @@ mod tests {
     }
 
     #[test]
+    fn speculative_reuse_keeps_text_checkpoint_but_uses_media_aware_planning() {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaIdentity, MediaSlot};
+
+        let prompt = [1, 2, 3, 4, 5];
+        let drafter = SessionReuseDrafter;
+        let text_model = ReuseModel::new(Some((3, Some(2))), 7);
+        assert_eq!(
+            Plan::reuse_with_resume_media(&text_model, &drafter, &prompt, None),
+            (3, Some(2))
+        );
+        assert_eq!(text_model.spec_plan_calls.get(), 1);
+        assert_eq!(text_model.spec_session_reuse_calls.get(), 0);
+
+        let media = MediaIdentity::new(vec![MediaSlot {
+            fingerprint: ImageFingerprint::from_bytes(b"resume-media"),
+            slot_start: 2,
+            len: 2,
+        }]);
+        let media_model = ReuseModel::new(Some((1, Some(0))), 7);
+        assert_eq!(
+            Plan::reuse_with_resume_media(&media_model, &drafter, &prompt, Some(&media)),
+            (7, None)
+        );
+        assert_eq!(media_model.spec_plan_calls.get(), 0);
+        assert_eq!(media_model.spec_session_reuse_calls.get(), 1);
+        assert_eq!(media_model.session_plan_calls.get(), 0);
+        assert_eq!(media_model.media_plan_calls.get(), 1);
+        assert_eq!(*media_model.planned_media.borrow(), Some(media));
+    }
+
+    #[test]
     fn driver_owned_floor_admits_retires_and_stamps_floor_report() {
         use hipfire_runtime::spec::{DriverFloor, FloorControl, FloorSnapshotSource};
         use hipfire_runtime::spec_prices::{PinnedPrices, LOAD_PRICE_WINDOW_ROWS};
@@ -1127,6 +1287,7 @@ mod tests {
             floor: DriverFloor::new(4, false),
         };
         let mut window_us = [0.0f32; LOAD_PRICE_WINDOW_ROWS + 1];
+        window_us[3] = 1000.0;
         window_us[4] = 1000.0;
         drafter.floor.freeze_snapshot(
             PinnedPrices {
@@ -1150,11 +1311,16 @@ mod tests {
             Exit::Finished(Finish::Length)
         );
         let done = SpecDone::finish(run.draft.as_mut().unwrap());
+        assert!(m.ar_steps > 0, "floor retirement must run AR steps");
+        assert!(done.tally.retired_at.is_some());
         assert!(done.floor.is_some(), "driver floor must emit floor report");
         let mut wire_done = serde_json::json!({});
         crate::qwen::qwen_spec_engine_done(&mut wire_done, &done);
         assert_eq!(wire_done["floor"]["policy"], "counts-pinned");
         assert_eq!(wire_done["floor"]["source"], "load-calibrated");
+        assert_eq!(wire_done["floor"]["retires"], 1);
+        assert!(wire_done["floor"]["observed_windows"].as_u64().unwrap() > 0);
+        assert!(wire_done["floor"]["break_even"].is_number());
     }
 
     #[test]
