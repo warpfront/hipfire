@@ -5784,7 +5784,43 @@ impl Qwen4MoeLayerRuntime {
             .map(|slab| slab.cold_codec)
             .filter(|codec| *codec != crate::expert_arena::CODEC_MQ4)
     }
+}
 
+/// Pure load-time arch gate for W5/W6 routed experts: qt62-65 kernels exist only on exact
+/// `gfx1201`; off `gfx1201`, `.shipped_layout()` would otherwise alias them onto MQ4 kernels.
+fn qwen4_wide_experts_arch_ok(is_gfx1201: bool, is_wide: bool) -> Result<(), &'static str> {
+    if is_wide && !is_gfx1201 {
+        return Err("W5/W6 routed experts are supported on exact gfx1201 only");
+    }
+    Ok(())
+}
+
+/// Pure load-time A8 and residency gate for W5/W6 routed experts: they have no host-mapped or
+/// non-A8 grouped fallback, so every W5/W6 layer must stay VRAM-resident with A8 admitted.
+fn qwen4_wide_experts_a8_ok(
+    is_wide: bool,
+    a8_admitted: bool,
+    host_mapped: bool,
+) -> Result<(), &'static str> {
+    if !is_wide {
+        return Ok(());
+    }
+    if host_mapped {
+        return Err(
+            "routed experts are host-mapped, which is unsupported because W5/W6 codecs have no \
+             host-mapped A4/grouped fallback; keep W5/W6 layers device-resident",
+        );
+    }
+    if !a8_admitted {
+        return Err(
+            "W5/W6 routed experts require the exact-gfx1201 symmetric A8 MoE route (unset or \
+             enable kernel.qwen4_moe_ep_a8 and do not disable symmetric IU4/A8)",
+        );
+    }
+    Ok(())
+}
+
+impl Qwen4MoeLayerRuntime {
     /// The BorrowPrefill runtime of a decode-share load for prefill capacity
     /// class `class`: the same layer built from the lease's class view (the
     /// donors that class can overwrite at their pinned host mirror, the rest
@@ -6312,6 +6348,13 @@ impl Qwen4MoeLayerRuntime {
             || down_dtype.is_w5()
             || gate_up_dtype.is_w6()
             || down_dtype.is_w6();
+        if let Err(reason) = qwen4_wide_experts_arch_ok(gpu.arch_caps.is_gfx1201(), is_non_mq4) {
+            return Err(invalid(format!(
+                "layer {layer_label} routed experts ({gate_up_dtype:?}/{down_dtype:?}): \
+                 {reason} (device is {})",
+                gpu.arch
+            )));
+        }
         if planar {
             if gate_up_dtype != DType::MQ4G256V2P || down_dtype != DType::MQ4G128V2P {
                 return Err(invalid(format!(
@@ -14330,6 +14373,8 @@ impl Qwen4GpuForward {
                 Iu4KillVerdict::Warn => eprintln!("{SYM_IU4_KILL_WARNING}"),
                 Iu4KillVerdict::RefuseEp => return Err(invalid(SYM_IU4_KILL_EP_REFUSAL)),
             }
+            let mut has_w5_layers = false;
+            let mut has_w6_layers = false;
             if let Some(placement) = bundle.weights.ep_placement() {
                 let seal = bundle.ep_seal().cloned().ok_or_else(|| {
                     invalid("an EP placement needs the load's seal (bind_ep_seal)")
@@ -14452,6 +14497,8 @@ impl Qwen4GpuForward {
                         }
                     }
                 }
+                has_w5_layers = w5_layers > 0;
+                has_w6_layers = w6_layers > 0;
                 gpu.set_w5_experts(w5_layers > 0 && w6_layers == 0 && other_layers == 0);
                 gpu.set_w6_experts(w6_layers > 0 && w5_layers == 0 && other_layers == 0);
                 let planar = if other_layers == 0 {
@@ -14861,14 +14908,17 @@ impl Qwen4GpuForward {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
                     let layer_is_a8_only = layer.resource_gate_up_dtype.is_w5()
                         || layer.resource_gate_up_dtype.is_w6();
-                    if layer_is_a8_only && layer.host_mapped() {
+                    layer.generic_a8 = a8_wanted && layer.symmetric;
+                    if let Err(reason) = qwen4_wide_experts_a8_ok(
+                        layer_is_a8_only,
+                        layer.generic_a8,
+                        layer.host_mapped(),
+                    ) {
                         return Err(invalid(format!(
-                            "layer {} routed experts ({:?}) are host-mapped, which is unsupported \
-                             because W5/W6 codecs have no host-mapped A4/grouped fallback",
+                            "layer {} routed experts ({:?}): {reason}",
                             layer.label, layer.resource_gate_up_dtype
                         )));
                     }
-                    layer.generic_a8 = a8_wanted && layer.symmetric;
                     let spill_a4 = !layer_is_a8_only
                         && layer.symmetric
                         && auto_host_mapped_a4(
@@ -14963,11 +15013,35 @@ impl Qwen4GpuForward {
                             bundle.config.hidden_size,
                             bundle.config.moe_intermediate_size,
                         )?;
+                        // Prewarm W5/W6 kernel modules from the layer dtypes actually present so
+                        // hybrid W5/W6/MQ4 loads never compile or load lazily inside a recording
+                        // window (where uniform `w5_experts`/`w6_experts` flags are false).
+                        gpu.prewarm_qwen4_moe_wide_experts(has_w5_layers, has_w6_layers)?;
                         eprintln!(
                             "  qwen4 generic MoE A8 expert prefill (kernel.qwen4_moe_ep_a8): \
                              {a8_layers}/{moe_count} layers bound"
                         );
                     }
+                }
+            } else if has_w5_layers || has_w6_layers {
+                return Err(invalid(
+                    "W5/W6 routed experts require exact gfx1201 with single-device symmetric A8 \
+                     MoE enabled (cannot run with EP, stock FP8, S1 F16 aggregate, or \
+                     HIPFIRE_MOE_SYM_IU4=0 / HIPFIRE_IU4_PREFILL=0)",
+                ));
+            }
+            // Final defense-in-depth check: never leave any W5/W6 routed layer without A8
+            // admitted (e.g., if `verified == 0` or A8 was disabled via `HIPFIRE_QWEN4_MOE_EP_A8=0`).
+            for layer in moe.iter().flatten() {
+                let is_wide =
+                    layer.resource_gate_up_dtype.is_w5() || layer.resource_gate_up_dtype.is_w6();
+                if let Err(reason) =
+                    qwen4_wide_experts_a8_ok(is_wide, layer.generic_a8, layer.host_mapped())
+                {
+                    return Err(invalid(format!(
+                        "layer {} routed experts ({:?}): {reason}",
+                        layer.label, layer.resource_gate_up_dtype
+                    )));
                 }
             }
             // Symmetric-MQ6 x int8-activation trunk route (`HIPFIRE_QWEN4_TRUNK_A8`, gfx1201):
@@ -28433,5 +28507,23 @@ mod moe_35b_forward_tests {
             flash_next_profile: config.profile.is_packed_flash_next(),
         };
         assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
+    }
+
+    #[test]
+    fn wide_experts_require_exact_gfx1201_resident_and_a8_admitted() {
+        // MQ4 layers are untouched on every arch and A8 setting.
+        assert!(qwen4_wide_experts_arch_ok(false, false).is_ok());
+        assert!(qwen4_wide_experts_arch_ok(true, false).is_ok());
+        assert!(qwen4_wide_experts_a8_ok(false, false, true).is_ok());
+
+        // W5/W6 layers are refused off exact gfx1201.
+        assert!(qwen4_wide_experts_arch_ok(false, true).is_err());
+        assert!(qwen4_wide_experts_arch_ok(true, true).is_ok());
+
+        // W5/W6 layers are refused when host-mapped or when A8 is not admitted.
+        assert!(qwen4_wide_experts_a8_ok(true, true, false).is_ok());
+        assert!(qwen4_wide_experts_a8_ok(true, false, false).is_err());
+        assert!(qwen4_wide_experts_a8_ok(true, true, true).is_err());
+        assert!(qwen4_wide_experts_a8_ok(true, false, true).is_err());
     }
 }

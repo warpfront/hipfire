@@ -581,7 +581,19 @@ impl Gpu {
                 self.ensure_kernel(EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, func)?;
             }
         }
-        if self.w6_experts {
+        self.prewarm_qwen4_moe_wide_experts(self.w5_experts, self.w6_experts)?;
+        self.prewarm_moe_down_combine()
+    }
+
+    /// Prewarm W5 (`W5G256`/`W5G128`) and/or W6 (`W6G256`/`W6G128`) A8 WMMA and K8 GEMV modules
+    /// from the layer dtypes actually present in the model (including hybrid W5/W6/MQ4 loads,
+    /// where the uniform `w5_experts`/`w6_experts` device flags are false). Exact gfx1201 only.
+    pub fn prewarm_qwen4_moe_wide_experts(&mut self, w5: bool, w6: bool) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1201() || (!w5 && !w6) {
+            return Ok(());
+        }
+        self.bind_thread()?;
+        if w6 {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_w6_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt w6 gate/up rot tile-run width"))?;
@@ -610,7 +622,7 @@ impl Gpu {
                 )?;
             }
         }
-        if self.w5_experts {
+        if w5 {
             for nt in EP_A8_GATE_UP_NTS {
                 let f_rot = ep_a8_w5_gate_up_rot_symbol(nt)
                     .ok_or_else(|| err("prewarm: unbuilt w5 gate/up rot tile-run width"))?;
@@ -639,7 +651,7 @@ impl Gpu {
                 )?;
             }
         }
-        self.prewarm_moe_down_combine()
+        Ok(())
     }
 
     /// Gate/up A8 producer of the EP chain: [`Gpu::qwen4_moe_rotate256_i4`]'s FWHT256 with the

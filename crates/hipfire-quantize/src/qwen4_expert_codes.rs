@@ -281,9 +281,36 @@ impl MatrixCodes {
         self.scales.len() * 2 + self.nibbles.len() + self.hi2.len()
     }
 
+    /// Bit width encoded in this matrix record (`4`, `5`, or `6`), or an error if `hi2` length
+    /// does not match any supported width.
+    pub(crate) fn bit_width(&self) -> Result<u8, String> {
+        let count = Self::checked_count(self.rows, self.k)?;
+        if self.hi2.is_empty() {
+            Ok(4)
+        } else if self.hi2.len() == count / 8 {
+            Ok(5)
+        } else if self.hi2.len() == count / 4 {
+            Ok(6)
+        } else {
+            Err(format!(
+                "unexpected high-bit plane length {} for {}x{} matrix",
+                self.hi2.len(),
+                self.rows,
+                self.k
+            ))
+        }
+    }
+
     /// Production `MQ4G256V2` (qt44) bytes: per 256 weights
     /// `[s0 z0 s1 z1][128 B nibbles]`, 136 B.
     pub(crate) fn pack_mq4g256v2(&self) -> Result<Vec<u8>, String> {
+        if !self.hi2.is_empty() {
+            return Err(format!(
+                "cannot pack wide ({}-bit, {} high-bit bytes) expert record into 4-bit MQ4G256V2",
+                self.bit_width().unwrap_or(0),
+                self.hi2.len()
+            ));
+        }
         if self.k % 256 != 0 {
             return Err(format!("MQ4G256V2 needs K % 256 == 0, got K={}", self.k));
         }
@@ -308,6 +335,13 @@ impl MatrixCodes {
     /// Production `MQ4G128V2` (qt53) bytes: row-local groups of 128,
     /// `[s z][64 B nibbles]`, 68 B.
     pub(crate) fn pack_mq4g128v2(&self) -> Result<Vec<u8>, String> {
+        if !self.hi2.is_empty() {
+            return Err(format!(
+                "cannot pack wide ({}-bit, {} high-bit bytes) expert record into 4-bit MQ4G128V2",
+                self.bit_width().unwrap_or(0),
+                self.hi2.len()
+            ));
+        }
         let groups = self.rows * self.k / GROUP;
         let mut out = vec![0u8; groups * MQ4G128V2_GROUP_BYTES];
         for group in 0..groups {
@@ -535,6 +569,21 @@ impl ExpertRecord {
             down,
         })
     }
+
+    /// Decode only the bit width from an existing `.qxc` file header on disk (used when
+    /// resuming a solve to prevent mixing widths). Legacy `QXC1` v1 is 4-bit.
+    pub(crate) fn peek_bits(bytes: &[u8]) -> Result<u8, String> {
+        if bytes.len() < 8 || bytes[..4] != RECORD_MAGIC {
+            return Err("not a QXC1 expert record".to_string());
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        match version {
+            RECORD_VERSION => Ok(4),
+            RECORD_VERSION_W5 => Ok(5),
+            RECORD_VERSION_W6 => Ok(6),
+            other => Err(format!("unsupported QXC1 version {other}")),
+        }
+    }
 }
 
 pub(crate) fn record_dir_name(layer: usize) -> String {
@@ -609,6 +658,10 @@ impl LayerCodes {
             .filter(|record| record.status == RecordStatus::Measured)
             .count();
         (measured, self.records.len() - measured)
+    }
+
+    pub(crate) fn first_expert(&self) -> Option<usize> {
+        self.records.keys().next().copied()
     }
 }
 
@@ -734,6 +787,26 @@ impl ExpertCodeSet {
 
     pub(crate) fn rtn_fallback_records(&self) -> usize {
         self.rtn_fallback
+    }
+
+    /// Bit width of the first listed record in `layer` (checked with full SHA-256 and decode
+    /// verification), or `Ok(None)` if `layer` has no receipt or no listed records. Propagates
+    /// any read, SHA-256 mismatch, or decode error rather than treating a corrupt record as absent.
+    pub(crate) fn layer_bits(&self, layer: usize) -> Result<Option<u8>, String> {
+        let Some(first_expert) = self.layers.get(&layer).and_then(LayerCodes::first_expert) else {
+            return Ok(None);
+        };
+        let Some(record) = self.load(layer, first_expert)? else {
+            return Ok(None);
+        };
+        let gu_bits = record.gate_up.bit_width()?;
+        let dn_bits = record.down.bit_width()?;
+        if gu_bits != dn_bits {
+            return Err(format!(
+                "layer {layer} expert {first_expert} mixes {gu_bits}-bit gate_up and {dn_bits}-bit down"
+            ));
+        }
+        Ok(Some(gu_bits))
     }
 
     /// The record of `(layer, expert)`, or `None` when the layer has no
@@ -892,5 +965,27 @@ mod tests {
             trunk_expert_layer("model.language_model.layers.3.mlp.shared_expert.up_proj.weight"),
             None
         );
+    }
+
+    #[test]
+    fn mq4_packers_reject_w5_and_w6_records() {
+        let rows = 2;
+        let k = 256;
+        let count = rows * k;
+        let scales = vec![f32_to_f16(0.05); count / GROUP];
+        let w5_codes: Vec<u8> = (0..count).map(|i| (i % 32) as u8).collect();
+        let w6_codes: Vec<u8> = (0..count).map(|i| (i % 64) as u8).collect();
+        let w5 = MatrixCodes::from_codes_w5(rows, k, scales.clone(), &w5_codes).unwrap();
+        let w6 = MatrixCodes::from_codes_w6(rows, k, scales, &w6_codes).unwrap();
+        assert_eq!(w5.bit_width().unwrap(), 5);
+        assert_eq!(w6.bit_width().unwrap(), 6);
+        assert!(w5.pack_mq4g256v2().is_err());
+        assert!(w5.pack_mq4g128v2().is_err());
+        assert!(w6.pack_mq4g256v2().is_err());
+        assert!(w6.pack_mq4g128v2().is_err());
+        assert!(w5.pack_w6().is_err());
+        assert!(w6.pack_w5().is_err());
+        assert!(w5.pack_w5().is_ok());
+        assert!(w6.pack_w6().is_ok());
     }
 }

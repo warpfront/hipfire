@@ -599,3 +599,48 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
         assert_eq!(packed_dn.len(), HIDDEN * (INTER / 128) * group_bytes);
     }
 }
+
+#[test]
+fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
+    assert_eq!(
+        receipt_format_and_grid(4).unwrap(),
+        ("MQ4G256V2", "MQ4G128V2", "symmetric, z = f16(-8 s)")
+    );
+    assert_eq!(
+        receipt_format_and_grid(5).unwrap(),
+        ("W5G256", "W5G128", "symmetric, z = f16(-16 s)")
+    );
+    assert_eq!(
+        receipt_format_and_grid(6).unwrap(),
+        ("W6G256", "W6G128", "symmetric, z = f16(-32 s)")
+    );
+    assert!(receipt_format_and_grid(3).is_err());
+
+    let mut rng = Rng(77);
+    let (gate, down) = weights(&mut rng);
+    let w = ExpertWeights {
+        gate_up: &gate,
+        down: &down,
+        hidden: HIDDEN,
+        inter: INTER,
+    };
+    let dir =
+        std::env::temp_dir().join(format!("hipfire-gptq3-resume-bits-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for bits in [4u8, 5, 6] {
+        let rec = rtn_record_with_bits(0, 0, &w, bits).unwrap();
+        let path = dir.join(format!("E000_b{bits}.qxc"));
+        fs::write(&path, rec.encode()).unwrap();
+        assert!(check_existing_record_bits(&path, bits).is_ok());
+        for other in [4u8, 5, 6] {
+            if other != bits {
+                assert!(
+                    check_existing_record_bits(&path, other).is_err(),
+                    "resuming {bits}-bit record with --bits {other} must fail"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

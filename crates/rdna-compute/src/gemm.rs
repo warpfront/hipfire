@@ -53254,9 +53254,18 @@ impl Gpu {
         self.moe_down_dni
     }
 
-    /// Refuse a launcher that has no drop-zero planar twin while the device is bound to the
-    /// planar expert layout (it would decode the planar bytes as the shipped layout).
+    /// Refuse a launcher that has no drop-zero planar or W5/W6 twin while the device is bound to
+    /// a non-shipped expert layout (it would decode those bytes as the shipped MQ4 layout).
     pub(crate) fn require_shipped_mq4_experts(&self, what: &str) -> HipResult<()> {
+        if self.w5_experts || self.w6_experts {
+            return Err(hip_bridge::HipError::new(
+                1,
+                &format!(
+                    "{what}: no W5/W6 twin; the device is bound to wide planar routed experts \
+                     (W5/W6 requires exact gfx1201 and the A8 MoE route)"
+                ),
+            ));
+        }
         if self.mq4_experts_planar {
             return Err(hip_bridge::HipError::new(
                 1,

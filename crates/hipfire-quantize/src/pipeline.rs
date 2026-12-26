@@ -1192,6 +1192,7 @@ pub(crate) fn run() {
         let w6_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W6);
         let w5_experts = args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::W5);
         let parse_layer_list = |spec: &str, flag: &str| -> std::collections::BTreeSet<usize> {
+            const MAX_LAYER_INDEX: usize = 1024;
             let mut set = std::collections::BTreeSet::new();
             for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some((a, b)) = tok.split_once('-') {
@@ -1203,6 +1204,12 @@ pub(crate) fn run() {
                         eprintln!("error: invalid layer range `{tok}` in {flag}");
                         std::process::exit(2);
                     });
+                    if hi < lo || hi > MAX_LAYER_INDEX {
+                        eprintln!(
+                            "error: invalid layer range `{tok}` in {flag} (need lo <= hi <= {MAX_LAYER_INDEX})"
+                        );
+                        std::process::exit(2);
+                    }
                     for l in lo..=hi {
                         set.insert(l);
                     }
@@ -1211,8 +1218,18 @@ pub(crate) fn run() {
                         eprintln!("error: invalid layer `{tok}` in {flag}");
                         std::process::exit(2);
                     });
+                    if l > MAX_LAYER_INDEX {
+                        eprintln!(
+                            "error: layer `{tok}` in {flag} exceeds maximum {MAX_LAYER_INDEX}"
+                        );
+                        std::process::exit(2);
+                    }
                     set.insert(l);
                 }
+            }
+            if set.is_empty() {
+                eprintln!("error: {flag} selected no layers");
+                std::process::exit(2);
             }
             set
         };
