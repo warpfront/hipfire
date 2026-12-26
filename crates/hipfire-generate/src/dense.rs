@@ -6723,6 +6723,50 @@ mod inkling_context_refusal_tests {
     }
 }
 
+/// Whether the engine can serve a speculative Inkling request with the budget
+/// the legacy admission fitted: the engine keeps one trailer row past it
+/// ([`crate::engine::admit_budget`]). Else the request declines to legacy,
+/// which serves the whole budget.
+fn inkling_spec_engine_fits(prompt: usize, max_tokens: usize, capacity: usize) -> bool {
+    prompt.saturating_add(max_tokens).saturating_add(1) <= capacity
+}
+
+#[cfg(test)]
+mod inkling_spec_engine_fits_tests {
+    use super::{inkling_context_refusal, inkling_spec_engine_fits};
+    use crate::common::fit_max_tokens_if;
+    use crate::engine::admit_budget;
+
+    /// The legacy budget at the context edge, in both `max_tokens_fit` modes:
+    /// the engine serves exactly that budget (the speculative route passes the
+    /// fitted value through) or declines; it never refuses or shortens it.
+    #[test]
+    fn the_engine_serves_the_legacy_budget_or_declines() {
+        let (prompt, cap) = (4000, 4096);
+        for fit in [false, true] {
+            for requested in [1, 31, 32, 95, 96, 97, 500] {
+                let budget = fit_max_tokens_if(fit, requested, prompt, cap);
+                if inkling_context_refusal(prompt, budget, cap).is_some() {
+                    continue; // legacy refuses first, on both loops
+                }
+                if inkling_spec_engine_fits(prompt, budget, cap) {
+                    assert_eq!(
+                        admit_budget(prompt, budget, cap, |n, _, _| n),
+                        Ok(budget),
+                        "fit={fit} requested={requested}"
+                    );
+                } else {
+                    assert_eq!(prompt + budget, cap, "fit={fit} requested={requested}");
+                }
+            }
+        }
+        // The last row: legacy serves it, the engine declines.
+        assert!(inkling_spec_engine_fits(4000, 95, 4096));
+        assert!(!inkling_spec_engine_fits(4000, 96, 4096));
+        assert!(!inkling_spec_engine_fits(1, usize::MAX, 4096));
+    }
+}
+
 /// History for the Inkling-2-Mini template: [`openai_template_messages`],
 /// refusing a tool result that names no tool. The template would render it
 /// as a bare `<|message_tool|>` header, so the model could not tell which
@@ -7049,7 +7093,19 @@ pub fn generate_inkling(
     // so engine-side pre-execution refusals (`max_tokens == 0`,
     // `prompt_len == max_seq - 1`, quarantine) emit only `error`, matching the
     // batch route.
-    if crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr) {
+    let on_engine = crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr);
+    if on_engine
+        && spec
+        && !inkling_spec_engine_fits(prompt_ids.len(), max_tokens, cap.min(m.max_seq))
+    {
+        // The engine keeps a trailer row past the fitted budget; legacy serves
+        // the whole budget the admission above granted.
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::EngineToLegacy,
+            "the speculative request may reach the last context row",
+        );
+    } else if on_engine {
         let protocol = crate::engine::inkling::InklingWire {
             markers: frame_markers.clone(),
             tools,
@@ -7605,7 +7661,8 @@ impl InklingSpecReport {
         let tau = if self.windows > 0 {
             (self.accepted + self.windows) as f64 / self.windows as f64
         } else {
-            1.0
+            // The legacy turn log's convention (`tau=0.000` with no window).
+            0.0
         };
         done["cycles"] = self.windows.into();
         done["accepted"] = self.accepted.into();

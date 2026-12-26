@@ -1133,9 +1133,17 @@ pub trait Speculator {
     /// Whether a request with no `HIPFIRE_SPEC_RETIRE` and no measured line
     /// ([`Self::retire_break_even`] `None`) retires on the shared
     /// [`crate::spec_retire::DEFAULT_BREAK_EVEN`]. `false`: it never retires
-    /// (the Inkling-2 DSpark route, which has no measured line).
+    /// (the Inkling-2 routes, DFlash 2 and DSpark, which have no default line).
     fn retires_on_default_line(&self) -> bool {
         true
+    }
+
+    /// Whether a window that ends on an accepted EOS draft (no bonus) leaves
+    /// that EOS row on the target: the window then ran `accepted + 1` rows, one
+    /// more than its emitted tokens need. The engine trims that row away, as
+    /// the legacy loop of the route does. Default `false`.
+    fn commits_accepted_eos_row(&self) -> bool {
+        false
     }
 
     /// Who decides speculate-vs-AR for this speculator's requests
@@ -1984,6 +1992,11 @@ pub trait MtpDrafter {
         true
     }
 
+    /// [`Speculator::commits_accepted_eos_row`] of this drafter. Default `false`.
+    fn mtp_commits_accepted_eos_row(&self) -> bool {
+        false
+    }
+
     /// [`Speculator::fork_lane`] of this drafter. Default `None`.
     fn mtp_fork_lane(
         &mut self,
@@ -2273,6 +2286,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     fn retires_on_default_line(&self) -> bool {
         self.arch.mtp_retires_on_default_line()
+    }
+
+    fn commits_accepted_eos_row(&self) -> bool {
+        self.arch.mtp_commits_accepted_eos_row()
     }
 }
 

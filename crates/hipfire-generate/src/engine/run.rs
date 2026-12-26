@@ -739,8 +739,11 @@ impl Job<'_> {
                         | GenerationRoute::Qwen2Spec
                         | GenerationRoute::MiniMaxSpec
                         | GenerationRoute::LfmSpec
+                        // `generate_inkling` fitted the budget and declines a
+                        // request without room for the trailer row.
+                        | GenerationRoute::InklingAr
                 ) {
-                    // The DFlash handler already fitted the final prompt.
+                    // The handler already fitted the final prompt.
                     n
                 } else {
                     crate::common::fit_max_tokens(n, used, cap)
