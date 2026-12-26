@@ -693,29 +693,20 @@ impl Gpus {
     /// returning `false` use explicit host staging in [`Self::boundary_copy`].
     #[inline]
     pub fn pair_peer_capable(&self, src_dev: usize, dst_dev: usize) -> bool {
-        let n = self.devices.len();
-        if src_dev >= n || dst_dev >= n || src_dev == dst_dev {
-            return false;
-        }
-        let src_id = self.devices[src_dev].device_id;
-        let dst_id = self.devices[dst_dev].device_id;
-        src_id != dst_id && self.peer_capable_pairs.contains(&(src_id, dst_id))
+        pair_peer_capable_for_devices(
+            &self.devices,
+            &self.peer_capable_pairs,
+            src_dev,
+            dst_dev,
+            |device| device.device_id,
+        )
     }
 
     #[inline]
     fn all_pairs_peer_capable(&self) -> bool {
-        let n = self.devices.len();
-        if n <= 1 {
-            return true;
-        }
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if !self.pair_peer_capable(i, j) {
-                    return false;
-                }
-            }
-        }
-        true
+        all_pairs_peer_capable_for_devices(&self.devices, &self.peer_capable_pairs, |device| {
+            device.device_id
+        })
     }
 
     /// Bidirectional `hipDeviceEnablePeerAccess` between every pair of
@@ -3964,37 +3955,36 @@ fn preflight_vram_with_opts(devices: &[Gpu], check_vram_delta: bool) -> HipResul
     Ok(())
 }
 
-/// Lookup helper for `Gpus::pair_peer_capable` over a slice of physical HIP
-/// device IDs so unit tests can exercise reorder and boundary cases without
-/// constructing live `Gpu` handles.
-#[cfg(test)]
-fn pair_peer_capable_for_ids(
-    device_ids: &[i32],
+#[inline]
+fn pair_peer_capable_for_devices<T>(
+    devices: &[T],
     peer_capable_pairs: &BTreeSet<(i32, i32)>,
     src_dev: usize,
     dst_dev: usize,
+    device_id: impl Fn(&T) -> i32,
 ) -> bool {
-    let n = device_ids.len();
+    let n = devices.len();
     if src_dev >= n || dst_dev >= n || src_dev == dst_dev {
         return false;
     }
-    let src_id = device_ids[src_dev];
-    let dst_id = device_ids[dst_dev];
+    let src_id = device_id(&devices[src_dev]);
+    let dst_id = device_id(&devices[dst_dev]);
     src_id != dst_id && peer_capable_pairs.contains(&(src_id, dst_id))
 }
 
-#[cfg(test)]
-fn all_pairs_peer_capable_for_ids(
-    device_ids: &[i32],
+#[inline]
+fn all_pairs_peer_capable_for_devices<T>(
+    devices: &[T],
     peer_capable_pairs: &BTreeSet<(i32, i32)>,
+    device_id: impl Fn(&T) -> i32,
 ) -> bool {
-    let n = device_ids.len();
+    let n = devices.len();
     if n <= 1 {
         return true;
     }
     for i in 0..n {
         for j in (i + 1)..n {
-            if !pair_peer_capable_for_ids(device_ids, peer_capable_pairs, i, j) {
+            if !pair_peer_capable_for_devices(devices, peer_capable_pairs, i, j, &device_id) {
                 return false;
             }
         }
@@ -5367,39 +5357,36 @@ mod tests {
 
     #[test]
     fn pair_and_all_peer_capable_helpers_survive_device_reorder() {
-        // 3-GPU partial mesh probed in order [10, 20, 30] where only physical
-        // pair (10, 20) is bidirectional.
-        let pairs = BTreeSet::from([(10, 20), (20, 10)]);
+        // Physical IDs initially match positions. Only devices 0 and 1 are peers.
+        let pairs = BTreeSet::from([(0, 1), (1, 0)]);
+        let pair =
+            |ids: &[i32], src, dst| pair_peer_capable_for_devices(ids, &pairs, src, dst, |&id| id);
+        let all = |ids: &[i32]| all_pairs_peer_capable_for_devices(ids, &pairs, |&id| id);
 
-        // Degenerate / single-device cases.
-        assert!(all_pairs_peer_capable_for_ids(&[], &pairs));
-        assert!(all_pairs_peer_capable_for_ids(&[10], &pairs));
-        assert!(!pair_peer_capable_for_ids(&[10], &pairs, 0, 0));
-        assert!(!pair_peer_capable_for_ids(&[10, 20], &pairs, 0, 2));
-        assert!(!pair_peer_capable_for_ids(&[10, 20], &pairs, 2, 0));
+        assert!(all(&[]));
+        assert!(all(&[0]));
+        assert!(!pair(&[0], 0, 0));
+        assert!(!pair(&[0, 1], 0, 2));
+        assert!(!pair(&[0, 1], 2, 0));
 
-        // Original order [10, 20, 30]: (0, 1) true, (0, 2) and (1, 2) false.
-        let orig = [10, 20, 30];
-        assert!(pair_peer_capable_for_ids(&orig, &pairs, 0, 1));
-        assert!(pair_peer_capable_for_ids(&orig, &pairs, 1, 0));
-        assert!(!pair_peer_capable_for_ids(&orig, &pairs, 0, 2));
-        assert!(!pair_peer_capable_for_ids(&orig, &pairs, 1, 2));
-        assert!(!all_pairs_peer_capable_for_ids(&orig, &pairs));
+        let orig = [0, 1, 2];
+        assert!(pair(&orig, 0, 1));
+        assert!(pair(&orig, 1, 0));
+        assert!(!pair(&orig, 0, 2));
+        assert!(!pair(&orig, 1, 2));
+        assert!(!all(&orig));
 
-        // Reordered devices [30, 10, 20] (mirrors carriers.rs / raon reorder):
-        // physical pair (10, 20) is now at indices (1, 2), while (0, 1) is (30, 10) -> false.
-        let reordered = [30, 10, 20];
-        assert!(!pair_peer_capable_for_ids(&reordered, &pairs, 0, 1));
-        assert!(!pair_peer_capable_for_ids(&reordered, &pairs, 0, 2));
-        assert!(pair_peer_capable_for_ids(&reordered, &pairs, 1, 2));
-        assert!(pair_peer_capable_for_ids(&reordered, &pairs, 2, 1));
-        assert!(!all_pairs_peer_capable_for_ids(&reordered, &pairs));
+        let reordered = [2, 0, 1];
+        assert!(!pair(&reordered, 0, 1));
+        assert!(!pair(&reordered, 0, 2));
+        assert!(pair(&reordered, 1, 2));
+        assert!(pair(&reordered, 2, 1));
+        assert!(!all(&reordered));
 
-        // 2-GPU subset [20, 10] has all pairs peer-capable.
-        assert!(all_pairs_peer_capable_for_ids(&[20, 10], &pairs));
-        // Emulated duplicate physical IDs [10, 10] are never peer-capable.
-        assert!(!pair_peer_capable_for_ids(&[10, 10], &pairs, 0, 1));
-        assert!(!all_pairs_peer_capable_for_ids(&[10, 10], &pairs));
+        assert!(all(&[1, 0]));
+        assert!(!all(&reordered[..2]));
+        assert!(!pair(&[0, 0], 0, 1));
+        assert!(!all(&[0, 0]));
     }
 
     #[test]
