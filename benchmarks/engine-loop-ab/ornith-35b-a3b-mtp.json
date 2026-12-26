@@ -1,0 +1,47 @@
+{
+  "name": "ornith-35b-a3b-mtp",
+  "eos_ids": [
+    248046,
+    248044
+  ],
+  "model": "~/.hipfire/models/ornith-1.5-35b-a3b.mq4r",
+  "load": {
+    "max_seq": 8192,
+    "mtp": "~/.hipfire/models/ornith-1.5-35b-a3b.mtp",
+    "mtp_mode": "on"
+  },
+  "max_tokens": 64,
+  "perf_decode_tokens": 128,
+  "expect_engine": true,
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless"
+    ],
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "noslots"
+      ]
+    ],
+    "args": [
+      "--num-prompts",
+      "16",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "8192",
+      "--spec",
+      "mtp"
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ]
+  }
+}
