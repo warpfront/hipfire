@@ -536,9 +536,9 @@ pub fn arch_label(arch_id: u32) -> &'static str {
         18 => "embedding_gemma2",
         19 => "raon1_mini",
         24 => "inkling2",
-        27 => "nemochonk",
         40 => "flux_mmdit",
         45 => "flux2_mmdit",
+        27 => "nemochonk",
         _ => "qwen3",
     }
 }
