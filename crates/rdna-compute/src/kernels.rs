@@ -3671,6 +3671,43 @@ pub const GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_down_k8_indexed_batched_expanded.hip")
 );
 
+/// MQ4G256V2-Lloyd (qt=52) sister of
+/// [`GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC`]. Same tiling,
+/// expanded [N×K_TOP×M] contract and grid; nibbles decode through the
+/// per-tensor centered f16 codebook (8 LUT dwords in kernargs, staged to LDS).
+/// Headers must be centered at upload; uncentered bytes mis-decode.
+pub const GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat!(
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded.hip")
+);
+
+/// MQ4G256V2-Lloyd (qt=52) N-batched sister of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC`]. Same grid/ABI/output
+/// split plus 8 LUT dwords; LUT decode only.
+pub const GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched.hip");
+
+/// MQ4G256V2-Lloyd (qt=52) grouped sister of the indexed Lloyd launchers
+/// (weight Lever 2): the gather/tiling/output contract of
+/// `gemm_mq4g256v2_moe_grouped_wmma_k2` over an F32 datapath (F32 X rows, F32
+/// SIMT accumulation over an LDS-staged dequantized weight tile), one
+/// per-launch centered codebook in kernargs. No int8/f16 matrix form can
+/// carry an arbitrary per-tensor LUT exactly, so there is no WMMA twin.
+pub const GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq4g256v2l_moe_grouped_f32.hip");
+
+/// MQ4G256V2-Lloyd (qt=52) grouped MMQ-i8 core (weight Lever 3 / option A):
+/// the gather/tiling/output contract and tile-run scheme of
+/// `moe_grouped_qt44_a8_sym.gfx11.hip` (same ABI plus one per-launch 4-word
+/// codebook, same `block_i8_128` activation sidecar, same F32 output) with
+/// the residual Lloyd twin's codebook decode (K-loop v_perm expansion, signed
+/// B operand, plain I8_MAGIC chain seed) and integer-exact fold
+/// (`acc = fma(sc' * d, C, acc) + zp' * d * s`, sc' = sc/16, zp' as stored).
+/// One codebook per launch (the scalar loop's `experts[0]`-LUT convention).
+pub const GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq4g256v2l_moe_grouped_mmq_i8.hip");
+
 /// MQ6G256V2 (qt=47) sister of
 /// [`GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC`]. Same tiling,
 /// expanded [N×K_TOP×M] contract, and optional LAST_COMBINE tail; differs in
@@ -12505,6 +12542,59 @@ mod mqv2_moe {
                     "HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_pf_bf16rt"
                 )
         );
+    }
+
+    #[test]
+    fn mq4v2l_moe_sources_expose_expected_symbols() {
+        assert!(GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC
+            .contains("void gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched("));
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
+            .contains("void gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded("));
+        // LUT decode present, uniform affine decode absent.
+        assert!(GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC.contains("MQ4V2_LUT("));
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC.contains("MQ4V2_LUT("));
+        // No shared V2 source gained LUT lines (new files only).
+        assert!(!GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC.contains("MQ4V2_LUT("));
+        assert!(!GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC.contains("MQ4V2_LUT("));
+        // Lloyd down keeps the gfx12 weight-cache preamble contract.
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
+            .starts_with("#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n"));
+    }
+
+    #[test]
+    fn mq4v2l_grouped_f32_source_exposes_expected_symbol() {
+        // Grouped Lloyd core: the uniform kernel's entry renamed, LUT decode
+        // present, no matrix-core intrinsic (F32 SIMT datapath).
+        assert!(
+            GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("void gemm_mq4g256v2l_moe_grouped_f32(")
+        );
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("MQ4V2L_LUT(q)"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("LUT_SMEM"));
+        assert!(!GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("amdgcn_wmma"));
+        assert!(!GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("amdgcn_mfma"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("expert_weight_ptrs"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("sorted_slot_index"));
+        // The uniform grouped kernel it was transcribed from keeps its own
+        // decode (no LUT lines leak back into the shared sources).
+        assert!(!GEMM_MQ4G256V2_MOE_GROUPED_WMMA_K2_SRC.contains("MQ4V2L_LUT("));
+    }
+
+    #[test]
+    fn mq4v2l_grouped_mmq_i8_source_exposes_expected_symbols() {
+        // Grouped Lloyd MMQ-i8 core: both emitted entries (via the entry
+        // macro), matrix-core WMMA present (no SIMT fallback), the A8 gather
+        // contract, and the per-launch codebook kernargs.
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC
+            .contains("void gemm_mq4g256v2l_moe_grouped_mmq_i8_##NAME("));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("L8L_ENTRY(nt2r1, 2, 1, 2, false)"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("L8L_ENTRY(nt2r2, 2, 2, 1, true)"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("amdgcn_wmma"));
+        assert!(!GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("amdgcn_mfma"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("expert_weight_ptrs"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("sorted_slot_index"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_MMQ_I8_SRC.contains("Q0, Q1, Q2, Q3"));
+        // No shared A8 source gained Lloyd lines (new file only).
+        assert!(!crate::moe_grouped_qt44_iu4::A8_GFX11_SRC.contains("l8l_expand_vperm"));
     }
 
     #[test]

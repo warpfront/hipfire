@@ -410,6 +410,7 @@ developer_callsite	*	HIPFIRE_MOE_SYM_IU4#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_MOE_TIER_MAP#developer_var=-
 developer_callsite	*	HIPFIRE_MQ2_DOWN_ROWS#developer_var=as_deref
 developer_callsite	*	HIPFIRE_MQ3_DOWN_ROWS#developer_var=as_deref
+developer_callsite	*	HIPFIRE_MQ4V2L_DOWN_TIGHT_GRID#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_MQ4V2_DOWN_TIGHT_GRID#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_MQ4V2_RESIDUAL_R1#developer_var=map.unwrap_or(true)
 developer_callsite	*	HIPFIRE_MQ6V2_DOWN_TIGHT_GRID#developer_var=as_deref.==Ok("1")

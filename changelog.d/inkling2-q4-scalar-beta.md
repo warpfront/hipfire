@@ -1,0 +1,3 @@
+### Fixes: Inkling-2-Mini gfx1100 Q4 scalar KV
+
+- **Added crate-internal Q4 HFQ4-G128 scalar KV plumbing for Inkling-2-Mini on gfx1100.** The bring-up path allocates packed 72-byte head-major records, writes K/V in one batched launch per token, and reads the same bytes in the scalar decode-attention fallback. Out-of-range physical slots are absent keys and never read. The gfx1100 allocation, codec, scalar-attention, and bad-slot oracle passes with max diff `1.192e-7`. F16 remains the default and correctness reference; Q4 has no public selector and other architectures, FA2, HIP graph, retained PM4, frozen decode, and blocked prefill fail closed.

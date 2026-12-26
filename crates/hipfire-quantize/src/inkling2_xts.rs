@@ -799,6 +799,15 @@ pub(crate) struct Recipe {
     pub(crate) xts: bool,
     /// Routers kept F16 from the source (implied by `xts`, or `--inkling2-f16-router`).
     pub(crate) f16_router: bool,
+    /// `--format mq4l-experts` (alias `mq4v2-lloyd-experts`), arch 24 only:
+    /// dense stays qt44, routed experts go qt52 with a per-tensor F32[16]
+    /// `lloyd_levels` sidecar (Inkling-2 weight Lever 1).
+    pub(crate) mq4l_experts: bool,
+}
+
+/// Whether `--format` selects the MQ4L-experts recipe (Inkling-2 Lever 1).
+pub(crate) fn is_mq4l_experts(format: &str) -> bool {
+    format == "mq4l-experts" || format == "mq4v2-lloyd-experts"
 }
 
 /// Resolve and validate the arch-24 recipe. Other architectures and arch 24
@@ -810,6 +819,11 @@ pub(crate) fn resolve_recipe(
     tier_is_xt: bool,
 ) -> Result<Recipe, String> {
     if arch_id != ARCH_ID {
+        if is_mq4l_experts(&args.format) {
+            return Err(
+                "--format mq4l-experts only applies to Inkling-2-Mini (--arch-id 24)".into(),
+            );
+        }
         if args.inkling2_f16_router {
             return Err(
                 "--inkling2-f16-router only applies to Inkling-2-Mini (--arch-id 24)".into(),
@@ -818,6 +832,7 @@ pub(crate) fn resolve_recipe(
         return Ok(Recipe {
             xts: false,
             f16_router: false,
+            mq4l_experts: false,
         });
     }
     let xts = tier_is_xt && args.mq4v2_symmetric;
@@ -860,9 +875,54 @@ pub(crate) fn resolve_recipe(
             ));
         }
     }
+    // MQ4L-experts (Lever 1): arch-24 only, and every modifier the recipe
+    // would silently ignore on the expert path (or apply to dense behind the
+    // recipe's back) is refused, the way the XTS arm refuses its own list.
+    // `--inkling2-f16-router` stays allowed: unlike XTS it is not implied
+    // here, and it only keeps the already-F16 routers out of generic dispatch.
+    let mq4l_experts = is_mq4l_experts(&args.format);
+    if mq4l_experts {
+        // `--tier xt --mq4v2-symmetric` together already errored in the XTS
+        // arm (wrong format); either flag alone is equally incompatible.
+        if tier_is_xt || args.mq4v2_symmetric {
+            return Err(format!(
+                "--tier xt / --mq4v2-symmetric selects the Inkling-2 XTS layout, \
+                 incompatible with --format {}, got tier-xt={tier_is_xt} mq4v2-symmetric={}",
+                args.format, args.mq4v2_symmetric
+            ));
+        }
+        let refused: [(&str, bool); 14] = [
+            ("--awq", args.awq),
+            ("--awq-alpha", args.awq_alpha.is_some()),
+            ("--imatrix", args.imatrix.is_some()),
+            ("--hessian-dir", args.hessian_dir.is_some()),
+            ("--awq-a4-aware", args.awq_a4_aware),
+            ("--awq-a4-route-c2", args.awq_a4_route_c2),
+            (
+                "--awq-a4-signed-capture",
+                args.awq_a4_signed_capture.is_some(),
+            ),
+            ("--fixed-tier", args.fixed_tier.is_some()),
+            (
+                "--reap-overlay/--reap-bake",
+                args.reap_overlay.is_some() || args.reap_bake.is_some(),
+            ),
+            ("--include-vision", args.include_vision),
+            ("--vision-only", args.vision_only),
+            ("--include-prefix", args.include_prefix.is_some()),
+            ("--mq3v2-symmetric", args.mq3v2_symmetric),
+            ("--moe-expert-down", args.moe_expert_down.is_some()),
+        ];
+        if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "{flag} cannot be combined with the Inkling-2 MQ4L-experts recipe (dense qt44, experts qt52)"
+            ));
+        }
+    }
     Ok(Recipe {
         xts,
         f16_router: xts || args.inkling2_f16_router,
+        mq4l_experts,
     })
 }
 
@@ -1176,7 +1236,8 @@ mod tests {
             recipe(&xts).unwrap(),
             Recipe {
                 xts: true,
-                f16_router: true
+                f16_router: true,
+                mq4l_experts: false
             }
         );
         // Legacy arch-24 invocations: nothing changes.
@@ -1189,7 +1250,8 @@ mod tests {
                 recipe(&legacy).unwrap(),
                 Recipe {
                     xts: false,
-                    f16_router: false
+                    f16_router: false,
+                    mq4l_experts: false
                 },
                 "{legacy:?}"
             );
@@ -1206,7 +1268,8 @@ mod tests {
             .unwrap(),
             Recipe {
                 xts: false,
-                f16_router: true
+                f16_router: true,
+                mq4l_experts: false
             }
         );
         // Other architectures never see the recipe, and refuse the flag.
@@ -1223,7 +1286,8 @@ mod tests {
             .unwrap(),
             Recipe {
                 xts: false,
-                f16_router: false
+                f16_router: false,
+                mq4l_experts: false
             }
         );
         assert!(recipe(&["--arch-id", "6", "--inkling2-f16-router"]).is_err());
@@ -1241,6 +1305,69 @@ mod tests {
         let mut v = xts.to_vec();
         v[3] = "mq4";
         assert!(recipe(&v).unwrap_err().contains("--format mq4v2"));
+    }
+
+    #[test]
+    fn inkling2_mq4l_experts_recipe_selection_and_refusals() {
+        // Both spellings select the experts-only Lloyd recipe on arch 24.
+        // `--inkling2-f16-router` stays allowed (not implied here); every
+        // other XTS-ignored modifier is refused.
+        for format in ["mq4l-experts", "mq4v2-lloyd-experts"] {
+            let base = vec!["--arch-id", "24", "--format", format];
+            assert_eq!(
+                recipe(&base).unwrap(),
+                Recipe {
+                    xts: false,
+                    f16_router: false,
+                    mq4l_experts: true
+                },
+                "{format}"
+            );
+            let routed = vec![
+                "--arch-id",
+                "24",
+                "--format",
+                format,
+                "--inkling2-f16-router",
+            ];
+            assert_eq!(
+                recipe(&routed).unwrap(),
+                Recipe {
+                    xts: false,
+                    f16_router: true,
+                    mq4l_experts: true
+                },
+                "{format}"
+            );
+            for extra in [
+                ["--awq"].as_slice(),
+                &["--imatrix", "x"],
+                &["--hessian-dir", "d"],
+                &["--tier", "xt"],
+                &["--mq4v2-symmetric"],
+                &["--include-vision"],
+                &["--fixed-tier", "embed:q8"],
+                &["--moe-expert-down", "mq4g128v2-symmetric"],
+            ] {
+                let mut v = base.clone();
+                v.extend_from_slice(extra);
+                assert!(recipe(&v).is_err(), "{format} {extra:?}");
+            }
+        }
+        // Wrong architecture is refused, and the XTS layout keeps refusing
+        // this format (it requires --format mq4v2).
+        assert!(recipe(&["--arch-id", "6", "--format", "mq4l-experts"]).is_err());
+        assert!(recipe(&[
+            "--arch-id",
+            "24",
+            "--format",
+            "mq4l-experts",
+            "--tier",
+            "xt",
+            "--mq4v2-symmetric"
+        ])
+        .unwrap_err()
+        .contains("--format mq4v2"));
     }
 
     // ── census ──────────────────────────────────────────────────────────────

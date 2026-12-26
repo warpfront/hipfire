@@ -521,6 +521,7 @@ pub fn weight_inventory(
         summary: _,
         xts_routes: _,
         mq4v2_symmetric_prev: _,
+        mq4l_experts: _,
     } = weights;
     for layer in layers {
         let Inkling2GpuLayer {
