@@ -93,10 +93,13 @@ def check_range(repo, rng, require):
     return bad
 
 
-def self_test(scratch_parent):
-    # The scratch repo must not see the caller's repo (HIPF-1792).
+def scrub_git_env():
+    # A caller-exported repo must not leak into discovery or scratch repos (HIPF-1792).
     for var in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
         os.environ.pop(var, None)
+
+
+def self_test(scratch_parent):
     parent = scratch_parent
     os.makedirs(parent, exist_ok=True)
     root = tempfile.mkdtemp(prefix="check-attribution-", dir=parent)
@@ -140,6 +143,7 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--scratch")
     a = ap.parse_args()
+    scrub_git_env()
     try:
         if a.self_test:
             top = git(a.repo, "rev-parse", "--show-toplevel").strip()

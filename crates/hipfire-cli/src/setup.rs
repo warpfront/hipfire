@@ -1660,7 +1660,7 @@ mod tests {
     #[test]
     fn requested_tag_must_match_the_source_tree() {
         fn git(dir: &Path, args: &[&str]) {
-            let ok = Command::new("git")
+            let ok = crate::git_cmd()
                 .args(args)
                 .current_dir(dir)
                 .env("GIT_AUTHOR_NAME", "t")
