@@ -3298,15 +3298,15 @@ pub(super) fn produce_prefill_route<'a>(
 /// Execute a validated sealed call. The compute boundary lowers it into the
 /// typed ordered program in `pipeline::moe_program`; this chokepoint preserves
 /// the bound-call checks and prevents callers from bypassing them.
-/// Bind the device's per-layer routed expert layout flags (`w5`, `w6`, `mq4_planar`) from the
-/// call's own validated expert table so hybrid models (mixing MQ4/MQ4P, W5, and W6 layers) dispatch
-/// the exact kernel family for each layer, then restore the previous device state on return.
+/// Bind the device's per-layer routed expert layout (`Qwen4ExpertLayout`) from the call's own
+/// validated expert table so hybrid models (mixing MQ4/MQ4P, W5, and W6 layers) dispatch the
+/// exact kernel family for each layer, then restore the previous device state on return.
 fn with_layer_expert_layout<T>(
     gpu: &mut Gpu,
     call: &SealedMoeCall<'_>,
     f: impl FnOnce(&mut Gpu) -> T,
 ) -> T {
-    let prev = (gpu.w5_experts(), gpu.w6_experts(), gpu.mq4_experts_planar());
+    let prev = gpu.expert_layout();
     if let Some(dtype) = call
         .experts
         .table
@@ -3315,14 +3315,10 @@ fn with_layer_expert_layout<T>(
         .and_then(|e| e.resources().gate_up())
         .map(|r| r.dtype())
     {
-        gpu.set_w5_experts(dtype.is_w5());
-        gpu.set_w6_experts(dtype.is_w6());
-        gpu.set_mq4_experts_planar(dtype.is_mq4_planar());
+        gpu.set_expert_layout(rdna_compute::Qwen4ExpertLayout::from_dtype(dtype));
     }
     let out = f(gpu);
-    gpu.set_w5_experts(prev.0);
-    gpu.set_w6_experts(prev.1);
-    gpu.set_mq4_experts_planar(prev.2);
+    gpu.set_expert_layout(prev);
     out
 }
 

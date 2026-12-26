@@ -1764,6 +1764,37 @@ impl LabKernelFaultCountdown {
 /// helper that appends to `capture_blobs` without also recording into
 /// `self.replay` will silently truncate a retained tape — use
 /// `debug_assert_tape_parity` or compare the two counts in a test.
+/// Routed-expert quantization layout bound on the device for Qwen4 MoE kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Qwen4ExpertLayout {
+    /// Shipped `MQ4G256V2` / `MQ4G128V2` (qt44/qt53).
+    #[default]
+    Mq4,
+    /// DESIGN F1 drop-zero planar `MQ4G256V2P` / `MQ4G128V2P` (qt137/qt138).
+    Mq4Planar,
+    /// Symmetric planar 6-bit `W6G256` / `W6G128` (qt62/qt63).
+    W6,
+    /// Symmetric planar 5-bit `W5G256` / `W5G128` (qt64/qt65).
+    W5,
+}
+
+impl Qwen4ExpertLayout {
+    /// Map a routed-expert tensor [`DType`] to its device launcher layout.
+    pub const fn from_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::MQ4G256V2P | DType::MQ4G128V2P => Self::Mq4Planar,
+            DType::W6G256 | DType::W6G128 => Self::W6,
+            DType::W5G256 | DType::W5G128 => Self::W5,
+            _ => Self::Mq4,
+        }
+    }
+
+    /// Whether this layout uses a non-MQ4 wide codec (`W5` or `W6`).
+    pub const fn is_wide(self) -> bool {
+        matches!(self, Self::W5 | Self::W6)
+    }
+}
+
 pub struct Gpu {
     /// Reusable pinned landing buffer for [`Self::dtoh_stream_ordered`] (allocated at first
     /// use, grown only for a larger read, never shrunk). `None` until first use.
@@ -1798,13 +1829,9 @@ pub struct Gpu {
     /// allocated and zeroed on first use; the launch's last workgroup resets it, so it stays zero
     /// between launches. Eager launches only.
     pub(crate) moe_route_sync: Option<GpuTensor>,
-    /// The routed-expert weights this device reads through the Qwen4 MQ4 MoE
-    /// launchers are in the drop-zero planar layout (`DType::MQ4G256V2P` /
-    /// `MQ4G128V2P`, DESIGN F1) instead of the shipped qt44/qt53 layout. Set
-    /// once by the loader before any forward; every layer of the load shares one layout.
-    pub(crate) mq4_experts_planar: bool,
-    pub(crate) w6_experts: bool,
-    pub(crate) w5_experts: bool,
+    /// Routed-expert quantization layout bound on this device for Qwen4 MoE launchers
+    /// (`Mq4`, drop-zero planar `Mq4Planar`, or symmetric planar `W5`/`W6`).
+    pub(crate) expert_layout: Qwen4ExpertLayout,
     /// `HIPFIRE_QWEN4_MOE32_GU` (unset/1 on = default, 0 off, 2 on without dead-slot zero stores;
     /// [`Gpu::set_moe32_gu`] overrides): the wide-pass gate/up `g32` kernel family replaces `o4_r8_x4`
     /// for more than 8 source rows on exact gfx1201 (shipped and planar layouts).
@@ -3509,9 +3536,7 @@ impl Gpu {
             load_upload_stream: None,
             hc_pair_sync: None,
             moe_route_sync: None,
-            mq4_experts_planar: false,
-            w6_experts: false,
-            w5_experts: false,
+            expert_layout: Qwen4ExpertLayout::Mq4,
             moe32_gu: match hipfire_config::developer_var("HIPFIRE_QWEN4_MOE32_GU").as_deref() {
                 Ok("0") => 0,
                 Ok("2") => 2,

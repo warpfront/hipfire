@@ -6364,6 +6364,14 @@ impl Qwen4MoeLayerRuntime {
                 gpu.arch
             )));
         }
+        if (gate_up_dtype.is_w5() != down_dtype.is_w5())
+            || (gate_up_dtype.is_w6() != down_dtype.is_w6())
+        {
+            return Err(invalid(format!(
+                "layer {layer_label} routed experts have mismatched gate_up/down dtypes \
+                 ({gate_up_dtype:?}/{down_dtype:?}); W5/W6 layers must match gate_up and down"
+            )));
+        }
         if planar {
             if gate_up_dtype != DType::MQ4G256V2P || down_dtype != DType::MQ4G128V2P {
                 return Err(invalid(format!(
@@ -14395,9 +14403,11 @@ impl Qwen4GpuForward {
                     .weights
                     .expert_layout_planar()
                     .map_err(|error| invalid(error.to_string()))?;
-                gpu.set_w5_experts(false);
-                gpu.set_w6_experts(false);
-                gpu.set_mq4_experts_planar(planar);
+                gpu.set_expert_layout(if planar {
+                    rdna_compute::Qwen4ExpertLayout::Mq4Planar
+                } else {
+                    rdna_compute::Qwen4ExpertLayout::Mq4
+                });
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
                 let state = ep.insert(Qwen4ForwardEp::new(gpu, &bundle.config, placement, seal)?);
                 populate_moe_runtimes(&mut moe, &bundle.weights.layer_refs, |layer, weights| {
@@ -14508,8 +14518,6 @@ impl Qwen4GpuForward {
                 }
                 has_w5_layers = w5_layers > 0;
                 has_w6_layers = w6_layers > 0;
-                gpu.set_w5_experts(w5_layers > 0 && w6_layers == 0 && other_layers == 0);
-                gpu.set_w6_experts(w6_layers > 0 && w5_layers == 0 && other_layers == 0);
                 let planar = if other_layers == 0 {
                     false
                 } else {
@@ -14526,7 +14534,16 @@ impl Qwen4GpuForward {
                         if planar { "planar" } else { "shipped" }
                     );
                 }
-                gpu.set_mq4_experts_planar(planar);
+                let device_layout = if w5_layers > 0 && w6_layers == 0 && other_layers == 0 {
+                    rdna_compute::Qwen4ExpertLayout::W5
+                } else if w6_layers > 0 && w5_layers == 0 && other_layers == 0 {
+                    rdna_compute::Qwen4ExpertLayout::W6
+                } else if planar {
+                    rdna_compute::Qwen4ExpertLayout::Mq4Planar
+                } else {
+                    rdna_compute::Qwen4ExpertLayout::Mq4
+                };
+                gpu.set_expert_layout(device_layout);
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
                 // Initial ctor keeps the default 4 until the real need is known;
                 // the loader's post-admission prewarm (`reserve_d2_wide_rows`)
