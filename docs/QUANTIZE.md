@@ -198,6 +198,26 @@ hipfire-quantize --input ./qwen3.8-27b --output qwen3.8-27b.mq4v2.base.hfq \
 #   --format mq3v2 --tier pro --fixed-tier lm_head:mq6v2,ssm_out:mq6v2
 ```
 
+### NemoChonk source-exact MXFP4
+
+`hipfire-quantize --format nemochonk --input <checkpoint-dir> --output <out.hfq>`
+converts the NemoChonk text checkpoint (architecture id 27). Its U8 expert
+code/scale pairs use 32-logical-column MXFP4 blocks and are repacked exactly as
+`HFP4G32` (qt 21), with the logical shape doubled along the column axis. The
+dense trunk uses `--trunk-quant q8f16` (the default) or `--trunk-quant bf16`;
+other BF16 text tensors and `router_biases` are copied byte for byte. The
+training-only `*.qscale_weight` and vision/adapter tensors are omitted and
+recorded in the conversion provenance. Unknown tensor policies, malformed
+expert pairs, and other unsupported inputs are refused rather than silently
+re-quantized. An incomplete checkpoint (missing expected text tensor or expert
+pair, or an index/shard mismatch) is refused. The checkpoint's `params.json` and
+`tekken.json` are carried into the HFQ metadata.
+
+```bash
+hipfire-quantize --format nemochonk --trunk-quant q8f16 \
+  --input ./nemochonk --output ./nemochonk.hfq
+```
+
 ### Multi-slot (`serve.multi_slot`) recipe admissibility
 
 The experimental multi-slot engine admits projections PER SITE, not per

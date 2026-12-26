@@ -1054,7 +1054,8 @@ mod mqn_final_code_tests {
 pub(crate) fn is_early_special_format(format: &str) -> bool {
     matches!(
         format,
-        "maple"
+        "nemochonk"
+            | "maple"
             | "maple-preview"
             | "maple-ternary"
             | "deepseek4-dense-mfp4e8soa-overlay"
@@ -5064,6 +5065,25 @@ fn handle_early_special_formats(args: &QuantizeArgs) -> bool {
         .expect("--input is required unless --flux-pipe is given");
     let output_path = args.output.as_str();
     let format = args.format.as_str();
+    if format == "nemochonk" {
+        let trunk: crate::pipeline_nemochonk::NemochonkTrunk =
+            args.trunk_quant.parse().unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
+        match crate::pipeline_nemochonk::convert_nemochonk_safetensors(
+            Path::new(input_dir),
+            Path::new(output_path),
+            trunk,
+        ) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+        return true;
+    }
     // ── maple: Maple-Preview native-ternary onboarding ──────────────────────
     // Packs the already-ternary linears EXACTLY into qt=51 MQ2G256LloydU and
     // carries the router / embeddings / lm_head / norms as BF16. Refuses any

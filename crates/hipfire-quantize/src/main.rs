@@ -31,6 +31,7 @@ mod pipeline;
 mod pipeline_deepseek;
 mod pipeline_flux;
 mod pipeline_maple;
+mod pipeline_nemochonk;
 mod ple_hot_pack;
 mod ple_hot_rank;
 mod quant_e8;

@@ -96,6 +96,9 @@ BOOTSTRAP_ENV = {
     "HIPFIRE_WEIGHT_HOST",
     "HIPFIRE_WEIGHT_HOST_SOCKET",
     "HIPFIRE_FABRIC_ADMISSION",
+    # Test-only model path of the #[ignore]d Nano load check in
+    # hipfire-arch-nemochonk bundle.rs #[cfg(test)]; never read by runtime code.
+    "HIPFIRE_NEMOCHONK_HFQ",
 }
 CENTRAL_CONFIG_READERS = {
     "crates/hipfire-config/src/lib.rs",
