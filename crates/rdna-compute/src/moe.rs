@@ -4196,8 +4196,7 @@ impl Gpu {
         )?;
         // Exact gfx1201 symmetric experts, 1..=48 tokens: the int8 A8 routed down (one fold for
         // every row count, bytewise equal to the grouped A8 entry); see qwen4_moe_down_a8.rs.
-        if !self.w6_experts
-            && !self.w5_experts
+        if !self.expert_layout.is_wide()
             && self.qwen4_moe_down_a8_applies_indexed(m, k, batch_size, k_top)
         {
             require_span(
@@ -4225,7 +4224,7 @@ impl Gpu {
             && !self.graphs.capture_mode;
         // DESIGN F1: drop-zero planar experts bind the planar twin module (same ABI, grid and
         // arithmetic); the physical row-tile PM twin reads the shipped layout only.
-        let planar = self.mq4_experts_planar;
+        let planar = self.mq4_experts_planar();
         let (module, src, planar_func): (&'static str, &'static str, bool) = if planar {
             (
                 "gemv_mq4g128v2p_moe_down_top10_indexed_batched_expanded",
@@ -4273,27 +4272,26 @@ impl Gpu {
         };
         // Only the frozen eager admission selects the physical eight-row PM
         // tile. Narrow, capture and generic prefill keep their original ABI.
-        let (module, src, func, rows_per_block, block_threads) = if self.w6_experts {
-            (
+        let (module, src, func, rows_per_block, block_threads) = match self.expert_layout {
+            crate::Qwen4ExpertLayout::W6 => (
                 "gemv_w6_moe_k8_gfx12",
                 kernels::GEMV_W6_MOE_K8_GFX12_SRC,
                 "gemv_w6g128_moe_down_top10_indexed_batched_expanded_gfx1201",
                 1usize,
                 32u32,
-            )
-        } else if self.w5_experts {
-            (
+            ),
+            crate::Qwen4ExpertLayout::W5 => (
                 "gemv_w5_moe_k8_gfx12",
                 kernels::GEMV_W5_MOE_K8_GFX12_SRC,
                 "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201",
                 1usize,
                 32u32,
-            )
-        } else {
-            (module, src, func, rows_per_block, block_threads)
+            ),
+            crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
+                (module, src, func, rows_per_block, block_threads)
+            }
         };
-        if !self.w6_experts
-            && !self.w5_experts
+        if !self.expert_layout.is_wide()
             && batch_size > 8
             && !planar
             && self.row_tile_twin_enabled(crate::gemv::WideTwinFamily::Mq4, batch_size)
@@ -4540,7 +4538,7 @@ impl Gpu {
             && (self.qwen4_moe_down_wmma_applies(m, k, x_src_rows)
                 || crate::gemm::qwen4_moe_down_wmma_35b_applies(
                     self.arch_caps.has_wmma_w32(),
-                    self.mq4_experts_planar,
+                    self.mq4_experts_planar(),
                     m,
                     k,
                     x_row_div,
@@ -4595,7 +4593,7 @@ impl Gpu {
     pub fn qwen4_moe_down_wmma_applies(&self, m: usize, k: usize, x_src_rows: usize) -> bool {
         self.arch_caps.has_wmma_w32()
             // The WMMA down kernel reads the shipped layout only (DESIGN F1).
-            && !self.mq4_experts_planar
+            && !self.mq4_experts_planar()
             && m == 2560
             && k == 640
             && self.route_rows(x_src_rows) >= 10 * crate::gemm::QWEN4_F16_WMMA_MIN_TOKENS
@@ -4616,7 +4614,7 @@ impl Gpu {
         crate::gemm::qwen4_moe_wmma_chain_35b_shape(
             crate::gemm::qwen4_moe_wmma_chain_arch(&self.arch_caps),
             self.arch_caps.has_wmma_w32(),
-            self.mq4_experts_planar,
+            self.mq4_experts_planar(),
             gate_up,
             down,
             k_top,
@@ -4796,7 +4794,7 @@ impl Gpu {
         // DESIGN F1: drop-zero planar experts bind the planar O8R16 twin; the other down arms
         // (X-in-LDS twin, generic multirow) read the shipped layout only and refuse.
         let kernel =
-            if self.mq4_experts_planar {
+            if self.mq4_experts_planar() {
                 match kernel {
                     MoeDownKernel::O8R16 => MoeDownKernel::PlanarO8R16,
                     _ => return Err(hip_bridge::HipError::new(
