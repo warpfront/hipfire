@@ -345,9 +345,21 @@ def batch_req(messages, max_tokens):
             "thinking_enabled": False, "assistant_prefix": "closed_think", "serve_continuous_batch": True}
 
 
+def batch_turn_one(hist, mt, pair_decode):
+    aborts = [("P1", batch_req(hist["P"], mt), "start"), ("P~1", batch_req(hist["P~"], mt), None),
+              ("D1", batch_req(hist["D"], 4 * mt), 8)]
+    control = ("D~1", batch_req(hist["D~"], mt), None)
+    p = ("P1r", batch_req(hist["P"], mt), None)
+    d = ("D1r", batch_req(hist["D"], mt), None)
+    # A long P prompt can stagger the twins by one decode epoch even in the same submission.
+    if pair_decode:
+        return aborts, [p], [d, control]
+    return [*aborts, control], [p, d]
+
+
 def run_batch(args, route, arm, out):
     """One fresh daemon on the continuous-batch route: turn 0 of P, P~, D, D~ at once;
-    then their turn 1 at once, P's aborted on `gen_start` (in the prompt), D's after
+    then turn 1 (see batch_turn_one), P's aborted on `gen_start` (in the prompt), D's after
     8 tokens; then P's and D's turn 1 again; then D's turn 2 alone (resident), aborted
     after 8 tokens with P's turn 2 sent right behind the abort; then D's and D~'s turn 2;
     D's turn 3 rejected at its terminal with P's turn 3 behind it, then D's and D~'s turn 3;
@@ -375,9 +387,8 @@ def run_batch(args, route, arm, out):
         for c in hist:
             hist[c] += [{"role": "assistant", "content": res[c + "0"]["text"]},
                         {"role": "user", "content": BATCH_TURNS[c[0]][1]}]
-        res.update(d.generate_many([("P1", batch_req(hist["P"], mt), "start"), ("P~1", batch_req(hist["P~"], mt), None),
-                                    ("D1", batch_req(hist["D"], 4 * mt), 8), ("D~1", batch_req(hist["D~"], mt), None)]))
-        res.update(d.generate_many([("P1r", batch_req(hist["P"], mt), None), ("D1r", batch_req(hist["D"], mt), None)]))
+        for group in batch_turn_one(hist, mt, route.get("batch_pair_decode_twins", False)):
+            res.update(d.generate_many(group))
         for c, turn in (("P", "P1r"), ("D", "D1r"), ("D~", "D~1")):
             hist[c] += [{"role": "assistant", "content": res[turn]["text"]},
                         {"role": "user", "content": BATCH_TURNS[c[0]][2]}]
@@ -2493,6 +2504,14 @@ def batch_occupancy_self_test():
 
 
 def batch_self_test():
+    hist = {c: [{"content": c}] for c in ("P", "P~", "D", "D~")}
+    for paired, expected in ((False, [["P1", "P~1", "D1", "D~1"], ["P1r", "D1r"]]),
+                             (True, [["P1", "P~1", "D1"], ["P1r"], ["D1r", "D~1"]])):
+        groups = batch_turn_one(hist, 64, paired)
+        assert [[rid for rid, _, _ in group] for group in groups] == expected
+        assert [(rid, req["max_tokens"], abort) for group in groups for rid, req, abort in group if abort] == [
+            ("P1", 64, "start"), ("D1", 256, 8)]
+
     def row(text="ab", typ="done", cached=0, prefill=5, finish="stop", batched=True, loop="engine", mt=64):
         done = {"cached_tokens": cached, "prefill_tokens": prefill, "finish_reason": finish, "loop": loop,
                 "continuous_batch": {"executed": batched}}
