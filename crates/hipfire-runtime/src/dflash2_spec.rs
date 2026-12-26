@@ -40,6 +40,7 @@ use crate::dflash::{
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
 use crate::llama::argmax;
+use crate::mesh_family::LaneWindow;
 use crate::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use crate::spec::{
     accept_greedy_prefix, terminal_prefix_replay, PrefillOutcome, RowPick, SpecAdvance,
@@ -1618,6 +1619,162 @@ impl Dflash2Lane {
     }
 }
 
+/// Each verify row needs one bit in the lane kernel's active mask.
+pub const DFLASH2_VERIFY_MAX_ROWS: usize = u64::BITS as usize;
+
+/// Verify DFlash2 windows in one target forward, with a fair shared row cap.
+///
+/// `max_emit` includes the target's tail pick. A zero budget returns an empty
+/// window without drafting or verifying it.
+pub fn verify_lane_windows<T: SpecTarget>(
+    gpu: &mut Gpu,
+    target: &mut T,
+    windows: &mut [(&mut Dflash2Lane, usize, u32, usize)],
+    verify: impl FnOnce(
+        &mut Gpu,
+        &mut T,
+        &[u32],
+        &[usize],
+        &[usize],
+    ) -> Result<(Vec<u32>, Vec<f32>), String>,
+) -> Result<Vec<LaneWindow>, String> {
+    let mut ends = fair_draft_budgets(windows.len(), |index| windows[index].3)?;
+    let row_elems = windows.first().map_or(0, |w| w.0.row_elems());
+    if windows
+        .iter()
+        .any(|w| w.0.row_elems() != row_elems || row_elems == 0)
+    {
+        return Err("DFlash2 lane verify: inconsistent feature widths".into());
+    }
+
+    let mut tokens = Vec::with_capacity(DFLASH2_VERIFY_MAX_ROWS);
+    let mut positions = Vec::with_capacity(DFLASH2_VERIFY_MAX_ROWS);
+    let mut lanes = Vec::with_capacity(DFLASH2_VERIFY_MAX_ROWS);
+    // Replace each draft budget with its exclusive end in the flat batch.
+    for ((drafter, lane, seed, max_emit), end) in windows.iter_mut().zip(&mut ends) {
+        if *max_emit != 0 {
+            let position = drafter.position();
+            let drafts = drafter.draft(gpu, target, position, *seed, *end)?;
+            tokens.push(*seed);
+            tokens.extend_from_slice(&drafts);
+            positions.extend((0..=drafts.len()).map(|offset| position + offset));
+            lanes.resize(tokens.len(), *lane);
+        }
+        *end = tokens.len();
+    }
+    if tokens.is_empty() {
+        return Ok(windows
+            .iter()
+            .map(|_| LaneWindow {
+                committed: Vec::new(),
+                ar: false,
+                accepted: 0,
+            })
+            .collect());
+    }
+
+    let (picks, features) = verify(gpu, target, &tokens, &positions, &lanes)?;
+    if picks.len() != tokens.len() {
+        return Err(format!(
+            "DFlash2 lane verify: target returned {} picks for {} rows",
+            picks.len(),
+            tokens.len()
+        ));
+    }
+    let expected_features = tokens
+        .len()
+        .checked_mul(row_elems)
+        .ok_or("DFlash2 lane verify: feature size overflow")?;
+    if features.len() != expected_features {
+        return Err(format!(
+            "DFlash2 lane verify: target returned {} feature floats, expected {expected_features}",
+            features.len()
+        ));
+    }
+
+    commit_lane_windows(
+        &ends,
+        row_elems,
+        &tokens,
+        &picks,
+        &features,
+        |index, rows, tokens| windows[index].0.commit(rows, tokens),
+    )
+}
+
+fn commit_lane_windows(
+    ends: &[usize],
+    row_elems: usize,
+    tokens: &[u32],
+    picks: &[u32],
+    features: &[f32],
+    mut commit: impl FnMut(usize, &[f32], &[u32]) -> Result<(), String>,
+) -> Result<Vec<LaneWindow>, String> {
+    let mut result = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for (index, &end) in ends.iter().enumerate() {
+        if start == end {
+            result.push(LaneWindow {
+                committed: Vec::new(),
+                ar: false,
+                accepted: 0,
+            });
+            continue;
+        }
+        let block = &tokens[start..end];
+        let lane_picks = &picks[start..end];
+        let accepted = accept_greedy_prefix(&block[1..], lane_picks, None).accepted;
+        // KV and features include the seed. The last pick is the next unrun seed.
+        let committed_len = accepted + 1;
+        commit(
+            index,
+            &features[start * row_elems..(start + committed_len) * row_elems],
+            &block[..committed_len],
+        )?;
+        result.push(LaneWindow {
+            committed: lane_picks[..committed_len].to_vec(),
+            ar: false,
+            accepted,
+        });
+        start = end;
+    }
+    Ok(result)
+}
+
+fn fair_draft_budgets(
+    window_count: usize,
+    max_emit: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, String> {
+    let active = (0..window_count)
+        .filter(|&index| max_emit(index) != 0)
+        .count();
+    if active > DFLASH2_VERIFY_MAX_ROWS {
+        return Err(format!(
+            "DFlash2 lane verify: {active} seeds exceed the 64-row cap"
+        ));
+    }
+
+    let mut budgets = vec![0; window_count];
+    let mut remaining = DFLASH2_VERIFY_MAX_ROWS - active;
+    while remaining > 0 {
+        let mut allocated = false;
+        for (index, budget) in budgets.iter_mut().enumerate() {
+            if *budget < max_emit(index).saturating_sub(1) {
+                *budget += 1;
+                remaining -= 1;
+                allocated = true;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if !allocated {
+            break;
+        }
+    }
+    Ok(budgets)
+}
+
 impl Dflash2Speculator {
     /// Move the greedy request's draft context (its feature rows through
     /// `position` and its draft scratch) into a lane; the speculator keeps a
@@ -1920,6 +2077,62 @@ fn append_lane_features(
 mod tests {
     use super::*;
     use crate::dflash::DflashCandidateProposal;
+
+    #[test]
+    fn shared_dflash_verify_budget_is_fair_and_counts_the_tail() {
+        let even = fair_draft_budgets(5, |_| usize::MAX).unwrap();
+        assert_eq!(even, vec![12, 12, 12, 12, 11]);
+        assert_eq!(5 + even.iter().sum::<usize>(), DFLASH2_VERIFY_MAX_ROWS);
+
+        let max_emits = [1, 4, 2, 0];
+        assert_eq!(
+            fair_draft_budgets(max_emits.len(), |index| max_emits[index]).unwrap(),
+            vec![0, 3, 1, 0]
+        );
+        assert!(fair_draft_budgets(65, |_| 1).is_err());
+    }
+
+    #[test]
+    fn lane_window_commit_splits_features_and_keeps_bonus_pick() {
+        let tokens = [10, 20, 21, 30, 31, 32, 33];
+        let picks = [99, 20, 21, 31, 32, 33, 34];
+        let features = (0..tokens.len())
+            .flat_map(|row| [row as f32, (100 + row) as f32])
+            .collect::<Vec<_>>();
+        let mut commits = Vec::new();
+
+        let result = commit_lane_windows(
+            &[3, 7],
+            2,
+            &tokens,
+            &picks,
+            &features,
+            |index, rows, ids| {
+                commits.push((index, rows.to_vec(), ids.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            commits,
+            vec![
+                (0, vec![0.0, 100.0], vec![10]),
+                (
+                    1,
+                    vec![3.0, 103.0, 4.0, 104.0, 5.0, 105.0, 6.0, 106.0],
+                    vec![30, 31, 32, 33],
+                ),
+            ]
+        );
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].committed, vec![99]);
+        assert!(!result[0].ar);
+        assert_eq!(result[0].accepted, 0);
+        assert_eq!(result[1].committed, vec![31, 32, 33, 34]);
+        assert!(!result[1].ar);
+        assert_eq!(result[1].accepted, 3);
+    }
 
     /// The reference `_rejection_sample` with `draft_indices` (z-lab
     /// `dflash/model.py`): a draft `x ~ q` is accepted iff `u * q(x) < p(x)`,

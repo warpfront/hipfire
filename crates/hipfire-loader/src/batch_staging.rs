@@ -310,6 +310,9 @@ pub fn stage_continuous_batch(
                 // fixed-lane qwen4 batch state.
                 eprintln!("[daemon] qwen4 lanes need serve.vmm_batch — fallback to sequential");
             }
+            Some(crate::ContinuousBatchRoute::MuseGlimmer) if m.speculator.is_some() => {
+                eprintln!("[daemon] Glimmer speculative lanes need engine VMM batching — fallback to sequential");
+            }
             Some(crate::ContinuousBatchRoute::MuseGlimmer) => match m.muse_glimmer_mut() {
                 // The lanes share the singleton's verify scratch, so a DFlash
                 // drafter (which owns that path) keeps the sequential route.

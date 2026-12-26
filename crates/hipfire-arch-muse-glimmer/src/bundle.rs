@@ -51,6 +51,9 @@ pub struct MuseGlimmerBundle {
     pub(crate) dflash_extract_layers: Vec<usize>,
     /// Optional sliding feature window configured by an external DFlash-2 speculator.
     pub(crate) dflash_feature_window: Option<usize>,
+    /// DFlash-2 lane contexts and reusable draft scratch.
+    pub(crate) dflash_lanes: Vec<(u64, hipfire_runtime::dflash2_spec::Dflash2Lane)>,
+    pub(crate) dflash_spare: Vec<hipfire_runtime::dflash2_spec::Dflash2Lane>,
 }
 
 impl MuseGlimmerBundle {
@@ -77,6 +80,8 @@ impl MuseGlimmerBundle {
             prompt_start: 0,
             dflash_extract_layers: Vec::new(),
             dflash_feature_window: None,
+            dflash_lanes: Vec::new(),
+            dflash_spare: Vec::new(),
         }
     }
 
@@ -301,7 +306,19 @@ impl ArchModel for MuseGlimmerBundle {
         drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
     ) -> Option<Result<(), String>> {
         Some(match drafter {
-            Some(d) => Err(format!("a speculator ({}) is attached", d.name())),
+            Some(d) => {
+                let name = d.name();
+                if d.drafter_any_mut()
+                    .and_then(|any| {
+                        any.downcast_mut::<hipfire_runtime::dflash2_spec::Dflash2Speculator>()
+                    })
+                    .is_some()
+                {
+                    MuseGlimmerBundle::stage_dflash2_lanes(self, gpu, n)
+                } else {
+                    Err(format!("a speculator ({name}) is attached"))
+                }
+            }
             None => MuseGlimmerBundle::stage_engine_lanes(self, gpu, n, sampled),
         })
     }
@@ -320,6 +337,12 @@ impl ArchModel for MuseGlimmerBundle {
         if let Some(drafter) = b.drafter {
             drafter.scratch.free_gpu(gpu);
             drafter.weights.free_gpu(gpu);
+        }
+        for (_, lane) in b.dflash_lanes {
+            lane.free(gpu);
+        }
+        for lane in b.dflash_spare {
+            lane.free(gpu);
         }
         if let Some(lanes) = b.lanes {
             lanes.free_gpu(gpu);

@@ -1269,6 +1269,39 @@ fn qwen4_dflash2_takes_the_spec_route_single_card_without_penalties() {
     );
 }
 
+/// DFlash2 follows Glimmer's greedy threshold and sampled min_p admission.
+#[test]
+fn glimmer_dflash2_route_matches_admission_matrix() {
+    let dflash2 = GenerationRouteInputs {
+        arch_id: 14,
+        has_speculator: true,
+        speculator_is_dflash2: true,
+        ngram_can_sample: true,
+        ..base()
+    };
+    let rows = [
+        (
+            0.005,
+            Some(0.05),
+            false,
+            false,
+            GenerationRoute::GlimmerSpec,
+        ),
+        (0.7, None, true, true, GenerationRoute::GlimmerSpec),
+        (0.7, Some(0.05), true, true, GenerationRoute::GlimmerAr),
+    ];
+    for (temp, min_p, supports_temp, supports_chain, expected) in rows {
+        let request = GenerationRouteInputs {
+            temp,
+            min_p,
+            supports_temp_verify: supports_temp,
+            supports_chain_nucleus_verify: supports_chain,
+            ..dflash2
+        };
+        assert_eq!(select_generation_route(&request), expected, "{request:?}");
+    }
+}
+
 /// Native MTP stays the native Qwen4 route whether or not an n-gram-style
 /// sampling capability flag is present, and AR routes remain independent of it.
 #[test]
