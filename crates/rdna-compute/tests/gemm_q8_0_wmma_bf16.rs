@@ -408,7 +408,9 @@ fn batched_chunked_accepts_f16_x_only_on_the_wmma_route() {
 /// for bit at every N, including a partial last 64-row tile, and `gemm_q8_0_batched_chunked`
 /// takes it for the Qwen4-35B prefill projections at a 1147-row prompt (GDN qkv / z, QSA q+gate,
 /// mixer out-projections M = 2048). Lane epochs and verify blocks keep the single-warp kernel,
-/// which is 2-4.7x faster at 1..16 rows; M < 32768 keeps it up to 48 rows (HIPF-1569).
+/// which is 2-4.7x faster at 1..16 rows (HIPF-1569). The routing thresholds live only in
+/// `q8_0_wmma_4w_ok_for`, pinned boundary-by-boundary by the CPU test
+/// `q8_0_wmma_4w_ok_thresholds`; this test keeps no second copy of them (HIPF-1748).
 #[test]
 #[ignore = "needs a gfx1151 GPU"]
 fn wmma_4w_equals_single_warp_at_ragged_n() {
@@ -423,22 +425,9 @@ fn wmma_4w_equals_single_warp_at_ragged_n() {
             "({m},1147) must take the 4-warp tile"
         );
     }
-    for m in [4096usize, 6656, 16384, 202048] {
-        assert!(
-            !gpu.q8_0_wmma_4w_ok(m, 2) && !gpu.q8_0_wmma_4w_ok(m, 16),
-            "({m},2..16) must stay single-warp"
-        );
-        assert!(
-            gpu.q8_0_wmma_4w_ok(m, 49),
-            "({m},49) must take the 4-warp tile"
-        );
-        assert_eq!(
-            gpu.q8_0_wmma_4w_ok(m, 17),
-            m >= 32768,
-            "({m},17): only an lm_head-wide M takes the 4-warp tile"
-        );
-        assert_eq!(gpu.q8_0_wmma_4w_ok(m, 48), m >= 32768, "({m},48)");
-    }
+    // The clause boundaries (which n opens the tile at each M) are pinned by the CPU
+    // test q8_0_wmma_4w_ok_thresholds, which CI runs on every host; this ignored GPU
+    // test keeps no second copy of the threshold numbers (HIPF-1748).
     let ns = [1usize, 17, 63, 64, 65, 255, 256, 1147];
     for (i, &(m, k)) in [
         (8192usize, 2048usize),
