@@ -5,12 +5,11 @@
 //! The Gemma 4 wire protocol of the engine loop: the legacy route's stop set,
 //! thought router and tool splitter ([`Gemma4TurnText`]) unchanged.
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Verdict};
 use crate::dense::{gemma4_finish_reason, Gemma4TurnText};
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::AsstTurnCache;
-use hipfire_runtime::prompt_frame::ToolCall;
 use hipfire_runtime::tokenizer::TokenTextStream;
 use std::io::Stdout;
 
@@ -133,15 +132,15 @@ impl Gemma4Stream {
     }
 
     /// Flush the held text; a cut turn drops a half-written tool call.
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         self.turn
             .finish(out, id, &self.text.flush(), !length)
-            .map_err(|error| format!("malformed Gemma 4 tool call: {error}"))?;
+            .map_err(|error| {
+                (
+                    format!("malformed Gemma 4 tool call: {error}"),
+                    "validation",
+                )
+            })?;
         let calls = self.turn.calls();
         Ok((gemma4_finish_reason(!length, calls.len()), calls.to_vec()))
     }
@@ -173,7 +172,7 @@ impl Emit for Gemma4Emit<'_> {
 }
 
 impl ProtocolEmit for Gemma4Emit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, self.host.id, length)
     }
 

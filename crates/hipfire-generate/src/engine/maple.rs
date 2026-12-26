@@ -6,12 +6,11 @@
 //! incremental UTF-8 token text, think-cap router, EOS stop and tool-call
 //! terminal on the legacy contract.
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Verdict};
 use crate::dense::MapleTokenText;
 use hipfire_engine::terminal::check_abort;
 use hipfire_loader::AsstTurnCache;
-use hipfire_runtime::prompt_frame::ToolCall;
 use std::io::{Stdout, Write};
 
 /// Maple-Preview as `generate_maple` speaks it, for one request.
@@ -106,12 +105,7 @@ impl MapleStream {
 
     /// Flush a held partial code point; a turn that stopped on EOS releases
     /// the `<tool_call>` calls of its text, a length cut releases none.
-    pub fn finish(
-        &mut self,
-        out: &mut impl Write,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut impl Write, id: &str, length: bool) -> Finished {
         self.text.flush(out, id);
         let calls = if length {
             Vec::new()
@@ -161,7 +155,7 @@ impl Emit for MapleEmit<'_> {
 }
 
 impl ProtocolEmit for MapleEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, self.host.id, length)
     }
 
