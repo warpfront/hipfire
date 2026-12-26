@@ -144,7 +144,7 @@ impl PrefillSlicer {
 
 /// The slice budget of a step whose decode part took `decode_ms`: the rest of `step_ms`, never
 /// below half of it (a decode part longer than the step still lets the prompt advance).
-pub(crate) fn slice_budget_ms(step_ms: f64, decode_ms: f64) -> f64 {
+pub fn slice_budget_ms(step_ms: f64, decode_ms: f64) -> f64 {
     (step_ms - decode_ms).max(step_ms / 2.0)
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn slice_end(next: usize, layers: usize, min_cut: usize, count: usize
 /// The tile's last slice also runs its tail (`tail_ms`, the heads), so it carries only the
 /// layers that fit beside the tail: a slice that would reach the last layer with more stops
 /// where that last slice starts. Every slice runs at least one layer.
-pub(crate) fn fitted_slice_end(
+pub fn fitted_slice_end(
     next: usize,
     layers: usize,
     min_cut: usize,
