@@ -33,9 +33,11 @@
 //      a fixed 32 lanes x 8 dims per head), proven there before the launch.
 //      The non-slot fp8 entry points (`kv_cache_write_fp8_e4m3`,
 //      `attention_flash_fp8_e4m3_tile_batched`,
-//      `attention_flash_fp8_e4m3_tile`) pin the same fixed geometry and must
-//      refuse any head_dim but 256 with the named error on ANY arch, proven
-//      here before the arch branch (HIPF-1613).
+//      `attention_flash_fp8_e4m3_tile`, the `Fp8E4M3` arm of
+//      `kv_cache_write_batched_vmm`, `kv_cache_write_fp8_e4m3_lanes`) pin the
+//      same fixed geometry and must refuse any head_dim but 256 with the
+//      named error on ANY arch, proven here before the arch branch
+//      (HIPF-1613, S1 follow-up of the HIPF-1833 review).
 //   4. fp8 slots parity (exact gfx1201 only, replaces check 3 there) — the
 //      same descriptor contract as 1a-1c and 2 for the fp8 tier: zero-base,
 //      non-zero-base over a NaN-poisoned slot 0, two-slot mix, and write
@@ -48,7 +50,9 @@
 // Run (GPU required):
 //   cargo run --release -p rdna-compute --example test_bf16_slots_parity
 
+use rdna_compute::attention::{VmmKvFormat, VmmKvSide};
 use rdna_compute::kv_slots::KvSlotDesc;
+use rdna_compute::lane_fa::LaneFaWrite;
 use rdna_compute::{Gpu, GpuTensor};
 
 const N_KV_HEADS: usize = 2;
@@ -787,13 +791,15 @@ fn main() {
     // any head_dim but 256 must be refused before the launch.
     //
     // head_dim gate for the non-slot fp8 entry points (arch-independent):
-    // `kv_cache_write_fp8_e4m3`, `attention_flash_fp8_e4m3_tile_batched` and
-    // `attention_flash_fp8_e4m3_tile` pin the same fixed 32 lanes x 8 dims
-    // per head, so they must refuse any head_dim but 256 with the named
-    // error before bind_thread/any launch — on ANY arch, not just the
-    // gfx1201 admission host (proof host for HIPF-1613: gfx1151). The
-    // buffers are the hd256 ones; the refusal fires before any buffer is
-    // read, so the mismatched head_dim argument is what proves the gate.
+    // `kv_cache_write_fp8_e4m3`, `attention_flash_fp8_e4m3_tile_batched`,
+    // `attention_flash_fp8_e4m3_tile`, the `Fp8E4M3` arm of
+    // `kv_cache_write_batched_vmm` and `kv_cache_write_fp8_e4m3_lanes` pin
+    // the same fixed 32 lanes x 8 dims per head, so they must refuse any
+    // head_dim but 256 with the named error before bind_thread/any launch —
+    // on ANY arch, not just the gfx1201 admission host (proof host for
+    // HIPF-1613: gfx1151). The buffers are the hd256 ones; the refusal fires
+    // before any buffer is read, so the mismatched head_dim argument is what
+    // proves the gate.
     for hd in [128usize, 512] {
         let err = gpu
             .kv_cache_write_fp8_e4m3(&q, &q, &pos.buf, N_KV_HEADS, hd)
@@ -855,6 +861,44 @@ fn main() {
             "check 3: fp8 single attend refused hd={hd} with the wrong error: {err}"
         );
         eprintln!("check 3 fp8 single attend refused hd={hd}: {err}");
+        // HIPF-1613 S1: the two remaining pinned-geometry fp8 writers. The
+        // VMM call passes the Fp8E4M3 arm (the Q8 arm is head_dim-general
+        // and stays ungated); the descriptor tensors are dummies — the
+        // refusal fires before any buffer is read.
+        let err = gpu
+            .kv_cache_write_batched_vmm(
+                VmmKvFormat::Fp8E4M3,
+                VmmKvSide::K,
+                &q,
+                &pos,
+                N_KV_HEADS,
+                hd,
+                BATCH,
+                &fp8_out,
+                &fp8_partials,
+            )
+            .err()
+            .expect("check 3: fp8 VMM write must refuse head_dim != 256");
+        assert!(
+            err.message.contains("head_dim must be 256"),
+            "check 3: fp8 VMM write refused hd={hd} with the wrong error: {err}"
+        );
+        eprintln!("check 3 fp8 VMM write refused hd={hd}: {err}");
+        let lane = LaneFaWrite {
+            cache: &q,
+            src: &q,
+            positions: &pos,
+            rows: 1,
+        };
+        let err = gpu
+            .kv_cache_write_fp8_e4m3_lanes(&[lane], N_KV_HEADS, hd)
+            .err()
+            .expect("check 3: fp8 lanes write must refuse head_dim != 256");
+        assert!(
+            err.message.contains("head_dim must be 256"),
+            "check 3: fp8 lanes write refused hd={hd} with the wrong error: {err}"
+        );
+        eprintln!("check 3 fp8 lanes write refused hd={hd}: {err}");
         gpu.free_tensor(fp8_out).expect("free fp8 out");
         gpu.free_tensor(fp8_partials).expect("free fp8 partials");
     }
