@@ -2763,7 +2763,7 @@ impl DflashSpeculator {
     }
 
     pub(crate) fn window_lane_is_greedy(&self) -> bool {
-        self.sample_temp <= 1e-6 && self.sample_cactus == 0.0
+        crate::lane_windows::greedy_window(self.sample_temp, self.sample_cactus)
     }
 
     /// Drop an armed lookup once Qwen3.5 DFlash window lanes are staged,

@@ -3414,6 +3414,69 @@ pub(crate) fn alloc_f32_all<const N: usize>(
         .unwrap_or_else(|_| unreachable!("one tensor per size")))
 }
 
+#[cfg(test)]
+mod alloc_f32_all_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Allocations [`failing`] grants before its injected failure.
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// `Gpu::zeros` (`ZEROS`) or `Gpu::alloc_tensor` until `LEFT` runs out.
+    fn failing<const ZEROS: bool>(
+        gpu: &mut Gpu,
+        shape: &[usize],
+        dtype: rdna_compute::DType,
+    ) -> HipResult<GpuTensor> {
+        if LEFT.with(|left| left.replace(left.get().saturating_sub(1))) == 0 {
+            return Err(HipError::new(2, "injected allocation failure"));
+        }
+        if ZEROS {
+            gpu.zeros(shape, dtype)
+        } else {
+            gpu.alloc_tensor(shape, dtype)
+        }
+    }
+
+    /// After a failure at each later allocation, a full retry reuses the warm
+    /// pool: the failed call freed every tensor it allocated before.
+    fn rolls_back<const N: usize, const ZEROS: bool>(gpu: &mut Gpu, sizes: [usize; N]) {
+        let full = |gpu: &mut Gpu| {
+            LEFT.set(usize::MAX);
+            for tensor in alloc_f32_all(gpu, sizes, failing::<ZEROS>).expect("full allocation") {
+                gpu.free_tensor(tensor).expect("free");
+            }
+        };
+        full(gpu);
+        let fresh = gpu.pool_stats().0;
+        for fail_at in 1..N {
+            LEFT.set(fail_at);
+            match alloc_f32_all(gpu, sizes, failing::<ZEROS>) {
+                Err(error) => assert_eq!(error.code, 2),
+                Ok(_) => panic!("allocation {fail_at} of {N} did not fail"),
+            }
+            full(gpu);
+            assert_eq!(
+                gpu.pool_stats().0,
+                fresh,
+                "a failure at allocation {fail_at} of {N} kept an earlier tensor"
+            );
+        }
+        gpu.drain_pool();
+    }
+
+    /// The four-buffer `VerifyScratch` and six-buffer `MtpCbScratch` shapes.
+    #[test]
+    #[ignore = "requires an AMD GPU; exercises alloc_f32_all rollback on a partial failure"]
+    fn a_partial_failure_frees_every_earlier_tensor() {
+        let mut gpu = Gpu::init().expect("GPU required for allocation rollback");
+        rolls_back::<4, false>(&mut gpu, [64, 128, 192, 256]);
+        rolls_back::<6, true>(&mut gpu, [64, 128, 192, 256, 320, 384]);
+    }
+}
+
 impl VerifyScratch {
     pub fn new(
         gpu: &mut Gpu,

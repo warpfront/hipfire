@@ -39,10 +39,25 @@ impl DflashWindowDrafter {
     }
 }
 
+/// Whether a request of sampling temperature `temp` and CACTUS delta
+/// `cactus` runs greedy windows, the only ones Qwen3.5 DFlash window lanes
+/// take.
+pub(crate) fn greedy_window(temp: f32, cactus: f32) -> bool {
+    temp <= 1e-6 && cactus == 0.0
+}
+
+/// A request that may arm the n-gram modifier (`configure_request`) stays
+/// resident: the MTP lane drafter has no n-gram pool.
+fn mtp_window_takes(config: &SpecRequestConfig) -> bool {
+    !config.allow_ngram_modifier
+}
+
 impl LaneDrafter for DflashWindowDrafter {
-    /// The singleton's greedy test (`DflashSpeculator::window_lane_is_greedy`).
+    /// The singleton's greedy test ([`greedy_window`], as
+    /// `DflashSpeculator::window_lane_is_greedy`): the decline and the park
+    /// refusal cannot disagree.
     fn takes(&self, config: &SpecRequestConfig) -> bool {
-        config.temp <= 1e-6 && config.cactus_delta == 0.0
+        greedy_window(config.temp, config.cactus_delta)
     }
 
     fn park(
@@ -67,12 +82,9 @@ impl LaneDrafter for DflashWindowDrafter {
             .position
             .checked_add(2)
             .is_some_and(|end| end <= snapshot.df.ctx_capacity);
-        if snapshot.sample_temp > 1e-6
-            || snapshot.sample_cactus != 0.0
-            || snapshot.df.block_size != self.block_size
-            || !can_fit_window
-        {
-            let why = if snapshot.sample_temp > 1e-6 || snapshot.sample_cactus != 0.0 {
+        let greedy = greedy_window(snapshot.sample_temp, snapshot.sample_cactus);
+        if !greedy || snapshot.df.block_size != self.block_size || !can_fit_window {
+            let why = if !greedy {
                 "Qwen3.5 DFlash window lanes require a greedy request"
             } else if snapshot.df.block_size != self.block_size {
                 "DFlash lane block size changed after lane staging"
@@ -281,10 +293,8 @@ impl MtpWindowDrafter {
 }
 
 impl LaneDrafter for MtpWindowDrafter {
-    /// A request that may arm the n-gram modifier (`configure_request`)
-    /// stays resident: the lane drafter has no n-gram pool.
     fn takes(&self, config: &SpecRequestConfig) -> bool {
-        !config.allow_ngram_modifier
+        mtp_window_takes(config)
     }
 
     fn park(
@@ -495,7 +505,46 @@ pub(crate) fn mtp_result_to_greedy(result: MtpSpecResult) -> Result<GreedyAccept
 
 #[cfg(test)]
 mod tests {
-    use super::{mtp_result_to_greedy, split_lane_blocks};
+    use super::{mtp_result_to_greedy, mtp_window_takes, split_lane_blocks, DflashWindowDrafter};
+    use hipfire_runtime::lane_store::LaneDrafter;
+    use hipfire_runtime::spec::SpecRequestConfig;
+
+    #[test]
+    fn dflash_lanes_take_greedy_requests_only() {
+        let drafter = DflashWindowDrafter::new(16);
+        let greedy = SpecRequestConfig::default();
+        for (case, config, takes) in [
+            ("greedy", greedy, true),
+            (
+                "temp 0.7",
+                SpecRequestConfig {
+                    temp: 0.7,
+                    ..greedy
+                },
+                false,
+            ),
+            (
+                "cactus 0.1",
+                SpecRequestConfig {
+                    cactus_delta: 0.1,
+                    ..greedy
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(drafter.takes(&config), takes, "{case}");
+        }
+    }
+
+    #[test]
+    fn mtp_lanes_decline_ngram_modifier_requests() {
+        let config = SpecRequestConfig::default();
+        assert!(mtp_window_takes(&config));
+        assert!(!mtp_window_takes(&SpecRequestConfig {
+            allow_ngram_modifier: true,
+            ..config
+        }));
+    }
 
     #[test]
     fn splits_contiguous_row_slot_runs() {
