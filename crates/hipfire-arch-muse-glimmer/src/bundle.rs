@@ -32,11 +32,13 @@ pub struct MuseGlimmerBundle {
     /// is retained solely as an exact host fallback (session rewind must not
     /// mutate it in device mode).
     pub target_hidden_host: Vec<f32>,
-    /// Continuous-batch lanes, staged at load under `continuous_batch_size > 1`
-    /// (the legacy lane driver, or the engine's lanes with `engine_lanes`).
+    /// Continuous-batch lanes of the legacy lane driver, staged at load under
+    /// `continuous_batch_size > 1`.
     pub lanes: Option<glimmer::lanes::GlimmerLanes>,
-    /// The engine's book of `lanes` (engine loop with `serve.vmm_batch`).
+    /// The family half of the engine lanes (engine loop with `serve.vmm_batch`).
     pub(crate) engine_lanes: Option<crate::engine::EngineLanes>,
+    /// The runtime half of the engine lanes: lane table and KV arenas.
+    pub(crate) lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
     /// The engine state manifest: one Q8 KV per layer.
     pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
     /// The committed conversation the live state holds (engine loop): a
@@ -71,6 +73,7 @@ impl MuseGlimmerBundle {
             target_hidden_host: Vec::new(),
             lanes: None,
             engine_lanes: None,
+            lane_store: None,
             mesh_state,
             live_tokens: Vec::new(),
             turn_start: Vec::new(),
@@ -323,6 +326,12 @@ impl ArchModel for MuseGlimmerBundle {
         }
         if let Some(lanes) = b.lanes {
             lanes.free_gpu(gpu);
+        }
+        if let Some(staged) = b.engine_lanes {
+            staged.free_gpu(gpu);
+        }
+        if let Some(store) = b.lane_store {
+            store.free_gpu(gpu);
         }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);

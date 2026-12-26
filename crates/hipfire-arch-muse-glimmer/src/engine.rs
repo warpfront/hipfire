@@ -17,18 +17,21 @@ use crate::bundle::MuseGlimmerBundle;
 use crate::config::GlimmerConfig;
 use crate::forward::{
     decode_step_device, decode_step_with_capture, embed_raw, glimmer_batched_logits_available,
-    glimmer_lm_head_logits_device, glimmer_prefill_chunk_size, prefill_chunk, prefill_with_capture,
-    rollback_to, verify_block_with_capture,
+    glimmer_lm_head_logits_device, glimmer_lm_head_picks, glimmer_prefill_chunk_size, htod_i32,
+    prefill_chunk, prefill_with_capture, rollback_to, verify_block_with_capture, RowsScratch,
 };
-use crate::glimmer::GLIMMER_MAX_SPEC_BLOCK;
-use crate::lanes::GlimmerLanes;
+use crate::glimmer::{GlimmerState, GlimmerWeights, GLIMMER_MAX_SPEC_BLOCK};
+use crate::lanes;
+use crate::program::LaneKv;
 use hipfire_config::LaneRowExact;
+use hipfire_dispatch::pipeline::sandwich::RowLanes;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
-use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
+use hipfire_runtime::batch_exact::ExactAck;
+use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::{argmax, KvCache};
 use hipfire_runtime::mesh_family::{
-    adaptive_prompt_limit, dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick,
-    LaneTransferError, MeshFamily, MeshLanes,
+    adaptive_prompt_limit, dense_kv_step_graph, EpochHead, EpochInput, EpochRecipe, LaneCapture,
+    LanePick, LaneRows, LaneSlots, LaneTransferError, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -39,7 +42,7 @@ use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{RowPick, SpecAdvance, SpecScratch, SpecTarget, Speculator};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
-use rdna_compute::{Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// The engine state manifest: one Q8 KV per layer.
 pub(crate) fn state_manifest(cfg: &GlimmerConfig) -> Vec<StateEntry> {
@@ -195,246 +198,167 @@ impl MeshFamily for MuseGlimmerBundle {
             bundle: self,
             tokens: input.tokens,
             head: input.head,
+            lanes: input.lanes,
             prepared: None,
             ran: false,
         })
     }
 
     fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
-        self.engine_lanes
+        self.lane_store
             .is_some()
             .then_some(self as &mut dyn MeshLanes)
     }
 }
 
-/// The engine's lanes over the staged [`GlimmerLanes`]: who holds each lane,
-/// the rows it ran, and a view of each lane in the resident KV's shape for
-/// the one-row decode.
+/// The family half of the engine lanes: the runtime's [`LaneStore`] holds
+/// the lane table and the lane-major arenas (sliding, then full), which a
+/// compact tile addresses by its row map
+/// ([`LaneBackingPolicy::CompactArenaCopy`]).
 pub struct EngineLanes {
-    slots: Vec<LaneSlot>,
+    /// Each lane as KV caches of the resident state's shape (views of the
+    /// store's arenas) for the one-row decode.
     views: Vec<(KvCache, KvCache)>,
-    sampled: bool,
-    /// `serve.batch_exact`: which rows keep the one-row decode.
-    exact: LaneRowExact,
+    scratch: RowsScratch,
+    /// `[lanes]` i32 lane of each row of a tile.
+    row_lanes: GpuTensor,
 }
 
-#[derive(Default)]
-struct LaneSlot {
-    tag: Option<u64>,
-    /// The tokens the lane's rows ran, in order.
-    ran: Vec<u32>,
+impl EngineLanes {
+    /// The views own nothing: the store frees the arenas.
+    pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
+        self.scratch.free(gpu);
+        let _ = gpu.free_tensor(self.row_lanes);
+    }
 }
 
 impl MuseGlimmerBundle {
-    /// Stage `n` engine lanes of the resident context. AR rows only: a DFlash
-    /// load keeps its legacy loop.
+    /// Stage `n` engine lanes on the runtime lane store. AR rows only: a
+    /// DFlash load keeps its legacy loop.
     pub fn stage_engine_lanes(&mut self, gpu: &mut Gpu, n: usize, sampled: bool) -> Result<()> {
         if self.drafter.is_some() || !self.dflash_extract_layers.is_empty() {
             return Err("a Glimmer DFlash load stages no engine lanes".into());
         }
-        if self.lanes.is_some() {
-            return Err("glimmer lanes are already staged".into());
-        }
-        // A lane holds what the resident state holds, so a lane swaps into
-        // it for the one-row decode.
-        let lanes = GlimmerLanes::new(gpu, &self.config, n, self.state.max_seq)?;
-        let views = (0..n)
-            .map(|lane| lanes.lane_views(gpu, &self.config, lane))
-            .collect::<Result<Vec<_>>>();
-        let views = match views {
-            Ok(views) => views,
-            Err(e) => {
-                lanes.free_gpu(gpu);
-                return Err(e);
-            }
-        };
-        self.lanes = Some(lanes);
-        self.engine_lanes = Some(EngineLanes {
-            slots: (0..n).map(|_| LaneSlot::default()).collect(),
-            views,
-            sampled,
-            exact: hipfire_config::qwen4_lane_row_exact(),
-        });
-        Ok(())
+        hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, None)
     }
 
     pub fn engine_lanes_sampled(&self) -> Option<bool> {
-        self.engine_lanes.as_ref().map(|l| l.sampled)
+        self.lane_store.as_ref().map(LaneStore::sampled)
     }
 
     /// The `serve.batch_exact` ack: rows of the row-exact class and lone rows
     /// run the singleton decode on their lane.
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        let l = self.engine_lanes.as_ref()?;
-        Some(ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
-            decode_lane_row_exact(true, l.exact, phase, rows, class)
-        }))
-    }
-
-    fn lane_of(&self, tag: u64) -> Result<usize> {
-        self.engine_lanes
+        self.lane_store
             .as_ref()
-            .and_then(|l| l.slots.iter().position(|s| s.tag == Some(tag)))
-            .ok_or_else(|| format!("no glimmer lane holds request {tag}"))
-    }
-
-    /// The singleton decode of `token` on lane `lane`: its KV views swap into
-    /// the resident state for one decode step (the resident cursor is kept).
-    fn decode_lane_row(
-        &mut self,
-        gpu: &mut Gpu,
-        lane: usize,
-        token: u32,
-        pick: LanePick,
-    ) -> Result<DecodeOut> {
-        let MuseGlimmerBundle {
-            config,
-            weights,
-            state,
-            engine_lanes,
-            ..
-        } = self;
-        let book = engine_lanes.as_mut().ok_or("no glimmer engine lanes")?;
-        let position = book.slots[lane].ran.len() as u32;
-        let resident = state.n_tokens;
-        let (sliding, full) = &mut book.views[lane];
-        std::mem::swap(&mut state.kv_sliding, sliding);
-        std::mem::swap(&mut state.kv_full, full);
-        let out = decode_step_device(config, weights, state, gpu, token, position).and_then(|()| {
-            match pick {
-                LanePick::Top1 => gpu
-                    .argmax_f32(&state.logits, config.vocab_size)
-                    .map(DecodeOut::Top1),
-                _ => gpu.download_f32(&state.logits).map(DecodeOut::Logits),
-            }
-            .map_err(|e| format!("glimmer lane head: {e:?}"))
-        });
-        std::mem::swap(&mut state.kv_sliding, sliding);
-        std::mem::swap(&mut state.kv_full, full);
-        state.n_tokens = resident;
-        out
-    }
-
-    /// One shared forward over the `shared` rows' lanes ([`GlimmerLanes::decode`]).
-    fn decode_shared_rows(
-        &mut self,
-        gpu: &mut Gpu,
-        rows: &[(u64, u32, LanePick)],
-        lane_of: &[usize],
-        shared: &[usize],
-        outs: &mut [Option<DecodeOut>],
-    ) -> Result<()> {
-        let MuseGlimmerBundle {
-            config,
-            weights,
-            state,
-            lanes,
-            engine_lanes,
-            ..
-        } = self;
-        let (lanes, book) = lanes
-            .as_ref()
-            .zip(engine_lanes.as_ref())
-            .ok_or("no glimmer engine lanes")?;
-        // Row `r` is lane `r`: run every lane up to the last shared one, the
-        // others masked off.
-        let b = 1 + shared.iter().map(|&i| lane_of[i]).max().unwrap_or(0);
-        let (mut tokens, mut positions, mut mask) = (vec![0u32; b], vec![0usize; b], 0u64);
-        for &i in shared {
-            let lane = lane_of[i];
-            tokens[lane] = rows[i].1;
-            positions[lane] = book.slots[lane].ran.len();
-            mask |= 1 << lane;
-        }
-        let mut logits = Vec::new();
-        let need_logits = shared.iter().any(|&i| rows[i].2 != LanePick::Top1);
-        let picks = lanes.decode(
-            gpu,
-            config,
-            weights,
-            state,
-            &tokens,
-            &positions,
-            mask,
-            need_logits.then_some(&mut logits),
-        )?;
-        let vocab = config.vocab_size;
-        for &i in shared {
-            let lane = lane_of[i];
-            outs[i] = Some(match rows[i].2 {
-                LanePick::Top1 => DecodeOut::Top1(picks[lane]),
-                _ => DecodeOut::Logits(logits[lane * vocab..(lane + 1) * vocab].to_vec()),
-            });
-        }
-        Ok(())
+            .map(|store| store.rows_exact(row_budget))
     }
 }
 
-impl MeshLanes for MuseGlimmerBundle {
-    fn lane_capacity(&self) -> usize {
-        self.engine_lanes.as_ref().map_or(0, |l| l.slots.len())
+impl LaneStateFamily for MuseGlimmerBundle {
+    /// A lane holds what the resident state holds, so a lane swaps into it
+    /// for the one-row decode.
+    fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots> {
+        let cap = self.state.max_seq;
+        let (sliding, full) = lanes::alloc_arenas(gpu, &self.config, n, cap)?;
+        Ok(LaneSlots {
+            arenas: vec![sliding, full],
+            lane_capacity: cap,
+        })
     }
 
-    fn free_lanes(&self) -> usize {
-        self.engine_lanes
-            .as_ref()
-            .map_or(0, |l| l.slots.iter().filter(|s| s.tag.is_none()).count())
+    fn alloc_lane_state(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        slots: &LaneSlots,
+        _exact: LaneRowExact,
+    ) -> Result<LaneAlloc> {
+        let [sliding, full] = slots.arenas.as_slice() else {
+            return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
+        };
+        let views = (0..n)
+            .map(|lane| {
+                lanes::lane_views(
+                    gpu,
+                    &self.config,
+                    (sliding, full),
+                    slots.lane_capacity,
+                    lane,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let scratch = RowsScratch::alloc(gpu, &self.config, n)?;
+        let row_lanes = match gpu.alloc_tensor(&[n], DType::F32) {
+            Ok(t) => t,
+            Err(e) => {
+                scratch.free(gpu);
+                return Err(format!("glimmer lane row map: {e:?}"));
+            }
+        };
+        self.engine_lanes = Some(EngineLanes {
+            views,
+            scratch,
+            row_lanes,
+        });
+        Ok(LaneAlloc {
+            policy: LaneBackingPolicy::CompactArenaCopy,
+            shared: true,
+        })
     }
 
-    fn lane_rows(&self) -> usize {
-        self.lane_capacity()
+    fn free_lane_state(&mut self, gpu: &mut Gpu) {
+        if let Some(staged) = self.engine_lanes.take() {
+            staged.free_gpu(gpu);
+        }
     }
 
-    fn park(
+    fn lane_store(&self) -> Option<&LaneStore> {
+        self.lane_store.as_ref()
+    }
+
+    fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+        &mut self.lane_store
+    }
+
+    fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
-        tag: u64,
-        prompt: &[u32],
-        ran: &[u32],
-        _seed: u32,
-        remaining: usize,
+        lane: usize,
+        rows: usize,
+        _prompt: &[u32],
+        _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
-        let rows = prompt.len() + ran.len();
-        if self.state.n_tokens != rows {
-            return Err(format!(
-                "glimmer park: the resident state holds {} rows, not {rows}",
-                self.state.n_tokens
-            )
-            .into());
-        }
-        let (lanes, book) = self
-            .lanes
-            .as_ref()
-            .zip(self.engine_lanes.as_mut())
-            .ok_or("no glimmer engine lanes")?;
-        if rows + remaining > lanes.lane_capacity {
-            return Err(format!(
-                "glimmer park: {rows} rows and {remaining} more exceed a lane of {}",
-                lanes.lane_capacity
-            )
-            .into());
-        }
-        let lane = book
-            .slots
-            .iter()
-            .position(|s| s.tag.is_none())
-            .ok_or("no free glimmer lane")?;
+        let store = self.lane_store.as_ref().ok_or("no glimmer engine lanes")?;
+        let [sliding, full] = store.slots().arenas.as_slice() else {
+            return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
+        };
+        let cap = store.slots().lane_capacity;
         // The lane is not taken until the copy succeeded.
-        lanes.import(gpu, &self.config, &self.state, lane, rows)?;
-        let slot = &mut book.slots[lane];
-        slot.tag = Some(tag);
-        slot.ran.clear();
-        slot.ran.extend_from_slice(prompt);
-        slot.ran.extend_from_slice(ran);
+        lanes::copy_rows(
+            gpu,
+            &self.config,
+            &self.state,
+            (sliding, full),
+            cap,
+            lane,
+            rows,
+            true,
+        )?;
         self.reset_session_state();
         Ok(())
     }
 
-    fn unpark(
+    fn keeps_records(&self) -> bool {
+        true
+    }
+
+    /// The lane's committed rows become the live conversation.
+    fn transfer_to_resident(
         &mut self,
         gpus: &mut Gpus,
-        tag: u64,
+        lane: usize,
         tokens: &[u32],
         drafter: Option<&mut dyn Speculator>,
     ) -> std::result::Result<(), LaneTransferError> {
@@ -442,79 +366,236 @@ impl MeshLanes for MuseGlimmerBundle {
             return Err("glimmer lanes hold no draft state".into());
         }
         let gpu = device(gpus)?;
-        let lane = self.lane_of(tag)?;
-        let book = self
-            .engine_lanes
-            .as_ref()
-            .ok_or("no glimmer engine lanes")?;
-        let ran = &book.slots[lane].ran;
-        let keep = ran.len().min(tokens.len());
-        if ran[..keep] != tokens[..keep] {
-            return Err(format!("glimmer lane {lane} does not hold this conversation").into());
-        }
         self.reset_session_state();
-        let lanes = self.lanes.as_ref().ok_or("no glimmer engine lanes")?;
-        lanes
-            .export(gpu, &self.config, &mut self.state, lane, keep)
-            .map_err(LaneTransferError::Transferred)?;
-        self.state.n_tokens = keep;
-        self.live_tokens.extend_from_slice(&tokens[..keep]);
-        self.free_lane(tag);
+        let MuseGlimmerBundle {
+            config,
+            state,
+            lane_store,
+            live_tokens,
+            ..
+        } = self;
+        let store = lane_store.as_ref().ok_or("no glimmer engine lanes")?;
+        let [sliding, full] = store.slots().arenas.as_slice() else {
+            return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
+        };
+        let keep = tokens.len().min(store.position(lane));
+        // A failed copy can already have overwritten part of the resident KV.
+        // The map is a no-op on the contiguous backend.
+        for kv in [&mut state.kv_sliding, &mut state.kv_full] {
+            kv.ensure_mapped_capacity(gpu, keep)
+                .map_err(|e| LaneTransferError::Transferred(format!("glimmer lane map: {e:?}")))?;
+        }
+        lanes::copy_rows(
+            gpu,
+            config,
+            state,
+            (sliding, full),
+            store.slots().lane_capacity,
+            lane,
+            keep,
+            false,
+        )
+        .map_err(LaneTransferError::Transferred)?;
+        state.n_tokens = keep;
+        live_tokens.extend_from_slice(&tokens[..keep]);
         Ok(())
     }
 
-    fn step_lanes(
-        &mut self,
-        gpus: &mut Gpus,
-        rows: &[(u64, u32, LanePick)],
-    ) -> Result<Vec<DecodeOut>> {
-        let gpu = device(gpus)?;
-        let lane_of = rows
-            .iter()
-            .map(|&(tag, ..)| self.lane_of(tag))
-            .collect::<Result<Vec<_>>>()?;
-        let exact = self
-            .engine_lanes
-            .as_ref()
-            .ok_or("no glimmer engine lanes")?
-            .exact;
-        // The shared head returns logit rows only from a Q8/F32/BF16 LM head.
-        let batched_logits = glimmer_batched_logits_available(&self.config, &self.weights);
-        let shared: Vec<usize> = (0..rows.len())
-            .filter(|&i| !class_row_exact(exact, rows[i].2.class()))
-            .filter(|&i| batched_logits || rows[i].2 == LanePick::Top1)
-            .collect();
-        let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
-        if shared.len() >= 2 {
-            self.decode_shared_rows(gpu, rows, &lane_of, &shared, &mut outs)?;
-        }
-        for (i, &(_, token, pick)) in rows.iter().enumerate() {
-            if outs[i].is_none() {
-                outs[i] = Some(self.decode_lane_row(gpu, lane_of[i], token, pick)?);
-            }
-        }
-        let book = self
-            .engine_lanes
-            .as_mut()
-            .ok_or("no glimmer engine lanes")?;
-        for (&(_, token, _), &lane) in rows.iter().zip(&lane_of) {
-            book.slots[lane].ran.push(token);
-        }
-        Ok(outs
-            .into_iter()
-            .map(|o| o.expect("every row ran"))
-            .collect())
+    fn runs_windows(&self) -> bool {
+        false
     }
 
-    fn free_lane(&mut self, tag: u64) {
-        if let Some(slot) = self
-            .engine_lanes
-            .as_mut()
-            .and_then(|l| l.slots.iter_mut().find(|s| s.tag == Some(tag)))
-        {
-            *slot = LaneSlot::default();
-        }
+    /// The lanes run no windows (`runs_windows`), so the store never calls this.
+    fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+        unreachable!("glimmer lanes run no speculative windows")
     }
+
+    fn verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _rows: &LaneRows<'_>,
+        _picks: &mut Vec<u32>,
+    ) -> Result<()> {
+        Err("glimmer lanes run no speculative windows".into())
+    }
+}
+
+/// One lane epoch; the resident state keeps its position. A
+/// [`EpochRecipe::LaneRows`] epoch runs one shared forward
+/// ([`lanes::forward_lane_rows`]) over its rows; a row that the shared head
+/// cannot serve (logits from a head without batched logits), a lone row and
+/// every [`EpochRecipe::ExactLaneRows`] row run the one-row decode on their
+/// lane.
+fn run_lane_epoch(
+    bundle: &mut MuseGlimmerBundle,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    rows: &LaneRows<'_>,
+) -> Result<()> {
+    let [sliding, full] = rows.slots.arenas.as_slice() else {
+        return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
+    };
+    let LaneCapture::Head { output, picks } = rows.capture else {
+        return Err("glimmer lanes capture the one-row head".into());
+    };
+    let n = tokens.len();
+    if picks.len() < n || rows.positions.len() != n {
+        return Err("glimmer lane epoch needs one pick and position per row".into());
+    }
+    // The one-row decode writes the lane's view unchecked: a row past the
+    // lane would write the next lane.
+    if let Some(&p) = rows
+        .positions
+        .iter()
+        .find(|&&p| p >= rows.slots.lane_capacity)
+    {
+        return Err(format!(
+            "glimmer lane row at {p} past capacity {}",
+            rows.slots.lane_capacity
+        ));
+    }
+    let MuseGlimmerBundle {
+        config,
+        weights,
+        state,
+        engine_lanes,
+        ..
+    } = bundle;
+    let staged = engine_lanes.as_mut().ok_or("no glimmer engine lanes")?;
+    let lane = |r: usize| rows.row_slot.map_or(r, |slots| slots[r]);
+    let (solo, mask) = split_lane_rows(
+        rows.recipe == EpochRecipe::LaneRows,
+        glimmer_batched_logits_available(config, weights),
+        rows.active_mask,
+        &picks[..n],
+    );
+    if mask != 0 {
+        let row_lanes = match rows.row_slot {
+            Some(slots) => {
+                let map = staged.row_lanes.try_sub_offset(0, n)?;
+                htod_i32(gpu, &map, slots.iter().map(|&l| l as i32))?;
+                Some(map)
+            }
+            None => None,
+        };
+        let lanes = LaneKv {
+            sliding,
+            full,
+            lane_capacity: rows.slots.lane_capacity,
+            active_mask: mask,
+            row_lanes: row_lanes.as_ref().map(|map| RowLanes {
+                map,
+                lanes: staged.views.len(),
+            }),
+        };
+        let s = lanes::forward_lane_rows(
+            gpu,
+            config,
+            weights,
+            state,
+            &staged.scratch,
+            staged.views.len(),
+            lanes,
+            tokens,
+            rows.positions,
+        )?;
+        glimmer_lm_head_picks(
+            gpu,
+            config,
+            weights,
+            &s.x,
+            n,
+            &state.logits,
+            output.logits,
+            output.top1.unwrap_or(&state.argmax_batch),
+            None,
+        )?;
+    }
+    for r in solo {
+        let kv = staged
+            .views
+            .get_mut(lane(r))
+            .ok_or_else(|| format!("glimmer lane {} is not staged", lane(r)))?;
+        decode_lane_row(
+            config,
+            weights,
+            state,
+            gpu,
+            kv,
+            tokens[r],
+            rows.positions[r],
+            &output,
+            r,
+            picks[r],
+        )?;
+    }
+    Ok(())
+}
+
+/// The live rows of a lane epoch that run the one-row decode, and the mask of
+/// the shared forward over the others (0: no shared forward). A `shared`
+/// epoch shares every row except a logits row when the LM head has no
+/// batched logits; fewer than 2 shared rows run alone.
+fn split_lane_rows(
+    shared: bool,
+    batched_logits: bool,
+    active_mask: u64,
+    picks: &[LanePick],
+) -> (Vec<usize>, u64) {
+    let live = |r: usize| active_mask >> r & 1 == 1;
+    let solo: Vec<usize> = (0..picks.len())
+        .filter(|&r| live(r) && (!shared || (!batched_logits && picks[r] != LanePick::Top1)))
+        .collect();
+    let mask = solo.iter().fold(active_mask, |m, &r| m & !(1 << r));
+    if mask.count_ones() >= 2 {
+        (solo, mask)
+    } else {
+        ((0..picks.len()).filter(|&r| live(r)).collect(), 0)
+    }
+}
+
+/// `token` at `position` of a lane as the singleton decode, with the lane's
+/// KV views swapped into the resident state for the step (the resident
+/// cursor is kept). The requested output goes to row `row` of `head`.
+#[allow(clippy::too_many_arguments)]
+fn decode_lane_row(
+    config: &GlimmerConfig,
+    weights: &GlimmerWeights,
+    state: &mut GlimmerState,
+    gpu: &mut Gpu,
+    (sliding, full): &mut (KvCache, KvCache),
+    token: u32,
+    position: usize,
+    head: &EpochHead<'_>,
+    row: usize,
+    pick: LanePick,
+) -> Result<()> {
+    let resident = state.n_tokens;
+    let vocab = config.vocab_size;
+    std::mem::swap(&mut state.kv_sliding, sliding);
+    std::mem::swap(&mut state.kv_full, full);
+    let out =
+        decode_step_device(config, weights, state, gpu, token, position as u32).and_then(|()| {
+            if pick == LanePick::Top1 {
+                let top1 = head.top1.ok_or("glimmer lane row has no argmax buffer")?;
+                // The singleton's greedy kernel: argmax kernels break ties
+                // differently.
+                let pick = gpu
+                    .argmax_f32(&state.logits, vocab)
+                    .map_err(|e| format!("glimmer lane argmax: {e:?}"))?;
+                gpu.memcpy_htod_auto(&top1.try_sub_offset(row, 1)?.buf, &pick.to_le_bytes())
+                    .map_err(|e| format!("glimmer lane argmax upload: {e:?}"))
+            } else {
+                let logits = head.logits.try_sub_offset(row * vocab, vocab)?;
+                gpu.memcpy_dtod_auto(&logits.buf, &state.logits.buf, vocab * 4)
+                    .map_err(|e| format!("glimmer lane logits: {e:?}"))
+            }
+        });
+    std::mem::swap(&mut state.kv_sliding, sliding);
+    std::mem::swap(&mut state.kv_full, full);
+    state.n_tokens = resident;
+    out
 }
 
 /// Speculative verify scratch for [`MuseGlimmerBundle`]. Glimmer is pure
@@ -962,6 +1043,8 @@ struct GlimmerEngineBindings<'a> {
     bundle: &'a mut MuseGlimmerBundle,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
+    /// A lane epoch of the staged lanes; the resident state is not touched.
+    lanes: Option<LaneRows<'a>>,
     prepared: Option<ForwardEpoch>,
     ran: bool,
 }
@@ -981,17 +1064,33 @@ impl MeshStepBindings for GlimmerEngineBindings<'_> {
         let rows = epoch.actual_rows;
         let at = self.bundle.state.n_tokens;
         let cap = self.bundle.state.max_seq;
-        if rows == 0
-            || epoch.route_rows != rows
-            || self.tokens.len() != rows
-            || epoch.route == MeshRoute::Verify
-            || (epoch.route == MeshRoute::Decode && rows != 1)
-            || epoch.start_position != at
-            || at + rows > cap
-        {
+        let valid = match &self.lanes {
+            Some(lanes) => {
+                rows > 0
+                    && epoch.route == MeshRoute::Decode
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && lanes.positions.len() == rows
+                    && lanes.row_slot.is_none_or(|slots| slots.len() == rows)
+                    && self.head.is_none()
+                    && self.bundle.engine_lanes.is_some()
+            }
+            None => {
+                rows > 0
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && epoch.route != MeshRoute::Verify
+                    && (epoch.route != MeshRoute::Decode || rows == 1)
+                    && epoch.start_position == at
+                    && at + rows <= cap
+            }
+        };
+        if !valid {
             return Err(format!(
-                "invalid Glimmer mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {cap})",
-                epoch.route, epoch.start_position
+                "invalid Glimmer mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {cap}, lanes {})",
+                epoch.route,
+                epoch.start_position,
+                self.lanes.is_some()
             ));
         }
         let vocab = self.bundle.config.vocab_size;
@@ -1015,6 +1114,9 @@ impl MeshStepBindings for GlimmerEngineBindings<'_> {
             return Err("the Glimmer trunk runs once, on owner 0".into());
         }
         self.ran = true;
+        if let Some(rows) = self.lanes {
+            return run_lane_epoch(self.bundle, gpu, self.tokens, &rows);
+        }
         let MuseGlimmerBundle {
             config,
             weights,
@@ -1205,5 +1307,36 @@ mod spec_target_tests {
         let mut foreign = ForeignScratch;
         let err = glimmer_spec_scratch(&mut foreign, "verify_block").unwrap_err();
         assert!(err.contains("not a GlimmerSpecScratch"), "{err}");
+    }
+
+    #[test]
+    fn lane_rows_share_unless_exact_or_unservable_logits() {
+        use LanePick::{SampledLogits as S, Top1 as T};
+        // Exact epochs and lone rows never share.
+        assert_eq!(
+            split_lane_rows(false, true, 0b111, &[T, T, T]),
+            (vec![0, 1, 2], 0)
+        );
+        assert_eq!(split_lane_rows(true, true, 0b100, &[T, T, T]), (vec![2], 0));
+        // A batched head serves logits rows in the shared forward.
+        assert_eq!(
+            split_lane_rows(true, true, 0b111, &[T, S, T]),
+            (vec![], 0b111)
+        );
+        // Without batched logits a logits row runs alone, the rest share.
+        assert_eq!(
+            split_lane_rows(true, false, 0b111, &[T, S, T]),
+            (vec![1], 0b101)
+        );
+        // ... unless fewer than 2 rows remain to share.
+        assert_eq!(
+            split_lane_rows(true, false, 0b111, &[S, S, T]),
+            (vec![0, 1, 2], 0)
+        );
+        // Masked rows of a padded tile neither share nor run alone.
+        assert_eq!(
+            split_lane_rows(true, false, 0b1101, &[T, S, T, T]),
+            (vec![], 0b1101)
+        );
     }
 }
