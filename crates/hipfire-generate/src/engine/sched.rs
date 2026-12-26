@@ -78,6 +78,17 @@ pub enum Place {
     Lane,
 }
 
+/// An AR prompt slice's disposition on the resident state.
+#[derive(Debug, PartialEq)]
+pub enum PromptSlice {
+    /// Leave the whole prompt epoch to the standard request step.
+    Whole,
+    /// The prompt is still in flight; keep the resident request in place.
+    Pending,
+    /// A completed prompt forward, applied like a normal prefill result.
+    Complete(usize, Option<Vec<f32>>),
+}
+
 /// The model and wire side of the scheduled requests, addressed by the
 /// caller's request index.
 pub trait Batch {
@@ -97,6 +108,17 @@ pub trait Batch {
     fn prompt_grid_step(&mut self) -> usize {
         1
     }
+    /// Optionally run an AR resident prompt slice. `peers` reports whether
+    /// lanes were active at the start of this resident epoch.
+    fn prefill_slice(
+        &mut self,
+        _idx: usize,
+        _rows: Range<usize>,
+        _peers: bool,
+    ) -> Result<PromptSlice, String> {
+        Ok(PromptSlice::Whole)
+    }
+
     /// Whether [`Self::prefill_with_lanes`] may run on this backend.
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
         false
@@ -609,7 +631,7 @@ impl Scheduler {
                 && has_lanes
                 && !self.lanes_ran_this_tick
                 && b.supports_mixed_prefill_lanes(),
-            prompt_range,
+            prompt_range.as_ref(),
         ) {
             let live_lanes: Vec<usize> = self.lanes().collect();
             let all_ready_ar = !live_lanes.is_empty()
@@ -681,6 +703,35 @@ impl Scheduler {
                 }
             }
         }
+        let mut ran_slice = false;
+        if !ran_mixed && is_ar_prefill {
+            let rows = prompt_range
+                .as_ref()
+                .expect("an AR prefill has prompt rows");
+            let rows = rows.start..rows.end.min(rows.start.saturating_add(cap));
+            let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+            match b.prefill_slice(idx, rows, has_lanes) {
+                Ok(PromptSlice::Whole) => {}
+                Ok(PromptSlice::Pending) => return false,
+                Ok(PromptSlice::Complete(end, logits)) => {
+                    if logits.is_some() {
+                        b.commit_prompt(idx);
+                    }
+                    if let Err(error) = self.run_mut(idx).apply_prefill(end, logits, b.history(idx))
+                    {
+                        ended.push(self.end(idx, Exit::Failed(error)));
+                        return false;
+                    }
+                    ran_slice = true;
+                }
+                Err(error) => {
+                    // A partial tile changed device state. Only rollback may discard it.
+                    ended.push(self.end(idx, Exit::Failed(error)));
+                    return false;
+                }
+            }
+        }
+
         let lanes = self.lanes().count();
         let others = lanes > 0 || !self.queue.is_empty();
         let parks = others && lanes < b.lane_capacity() && b.lane_takes(idx);
@@ -695,7 +746,7 @@ impl Scheduler {
         let run = self.run_mut(idx);
         // A parking request at its boundary moves without an epoch; every
         // other resident request runs one.
-        if !ran_mixed && !(parks && boundary(&run.next_work())) {
+        if !ran_mixed && !ran_slice && !(parks && boundary(&run.next_work())) {
             let mut one = One {
                 b,
                 idx,
@@ -1236,6 +1287,11 @@ mod tests {
         abort_during_joint: Option<usize>,
         /// Each resident prompt epoch's `(idx, rows asked)`.
         asks: Vec<(usize, usize)>,
+        /// Target request and number of pending results for the slice test.
+        slice_pending: Option<(usize, usize)>,
+        /// `(idx, rows, peers)` passed to `prefill_slice`.
+        slice_calls: Vec<(usize, Range<usize>, bool)>,
+
         /// [`Batch::joins`] calls.
         joins_asked: usize,
         calls: Vec<Call>,
@@ -1430,6 +1486,27 @@ mod tests {
                 one_hot(pick(state))
             };
             Ok((end, (end == self.prompts[&idx].len()).then_some(row)))
+        }
+
+        fn prefill_slice(
+            &mut self,
+            idx: usize,
+            rows: Range<usize>,
+            peers: bool,
+        ) -> Result<PromptSlice, String> {
+            self.slice_calls.push((idx, rows.clone(), peers));
+            let Some((waiting, left)) = self.slice_pending.as_mut() else {
+                return Ok(PromptSlice::Whole);
+            };
+            if *waiting != idx {
+                return Ok(PromptSlice::Whole);
+            }
+            if *left > 0 {
+                *left -= 1;
+                return Ok(PromptSlice::Pending);
+            }
+            self.prefill(idx, rows)
+                .map(|(end, logits)| PromptSlice::Complete(end, logits))
         }
 
         fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
@@ -1759,6 +1836,69 @@ mod tests {
             }
         }
         panic!("the scheduler did not drain");
+    }
+
+    fn pending_slice_setup(prompts: &[Vec<u32>]) -> (Scheduler, Fake) {
+        let mut b = fake(prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.slice_pending = Some((1, 1));
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        (s, b)
+    }
+
+    #[test]
+    fn pending_prompt_slice_yields_then_finishes_after_its_peer_leaves() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut reference = fake(&prompts, 2, 1);
+        reference.eos = u32::MAX;
+        let mut alone = Scheduler::default();
+        alone.admit(1);
+        run_all(&mut alone, &mut reference);
+        let expected = reference.emitted[&1].clone();
+
+        let (mut s, mut b) = pending_slice_setup(&prompts);
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+        assert!(!b.history.contains_key(&1), "Pending does not commit");
+        assert!(
+            b.calls.iter().any(|call| matches!(call, Call::Lanes(_))),
+            "Pending yields to the peer lane epoch"
+        );
+
+        b.aborted.insert(0, true);
+        let ended = s.tick(&mut b);
+        assert!(ended.iter().any(|e| e.idx == 0 && e.exit == Exit::Aborted));
+        let slice_calls: Vec<_> = b
+            .slice_calls
+            .iter()
+            .filter(|(idx, _, _)| *idx == 1)
+            .take(2)
+            .map(|(_, rows, peers)| (rows.clone(), *peers))
+            .collect();
+        assert_eq!(slice_calls, vec![(0..5, true), (0..5, false)]);
+
+        run_all(&mut s, &mut b);
+        assert_eq!(b.emitted[&1], expected);
+    }
+
+    #[test]
+    fn pending_prompt_slice_can_be_aborted_without_committing() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let (mut s, mut b) = pending_slice_setup(&prompts);
+        b.aborted.insert(1, true);
+
+        let ended = s.tick(&mut b);
+        assert!(ended
+            .iter()
+            .any(|e| { e.idx == 1 && e.place == Place::Resident && e.exit == Exit::Aborted }));
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+        assert!(!b.history.contains_key(&1));
+        assert_eq!(
+            b.slice_calls.iter().filter(|(idx, _, _)| *idx == 1).count(),
+            1
+        );
     }
 
     /// Each request's tokens served alone.
