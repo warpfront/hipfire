@@ -1,0 +1,29 @@
+{
+  "name": "glimmer-15-dflash2",
+  "model": "~/mesh-validation/HIPF-1623/artifacts/muse-glimmer-1.5-30b.mq4r",
+  "load": {
+    "max_seq": 4096,
+    "draft": "~/mesh-validation/HIPF-1623/artifacts/muse-glimmer-1.5-30b-dflash2.mq4"
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
+    "HIPFIRE_DFLASH_DRAFT": "~/mesh-validation/HIPF-1623/artifacts/muse-glimmer-1.5-30b-dflash2.mq4"
+  },
+  "expect_engine": true,
+  "conc": {
+    "ack_exact_greedy": false,
+    "k": "1,2,3,4",
+    "workloads": ["stateless", "multiturn"],
+    "runs": 3,
+    "arms": [["engine", "noslots"], ["engine", "batch"]],
+    "ref": ["engine", "noslots"],
+    "target": ["engine", "noslots"],
+    "lane_drift": true,
+    "require_overlap": true,
+    "load": {
+      "draft": "~/mesh-validation/HIPF-1623/artifacts/muse-glimmer-1.5-30b-dflash2.mq4",
+      "dflash_mode": "on"
+    },
+    "args": ["--num-prompts", "4", "--max-tokens", "48", "--max-seq", "4096", "--spec", "dflash"]
+  }
+}

@@ -27,8 +27,8 @@
 //! - **One tick** = resident epochs, then one lane epoch: a prompt and other
 //!   requests' decode rows advance in the same step. The resident state runs
 //!   one epoch per tick (a prompt chunk, a decode, or the move into a lane);
-//!   once its request moved into a lane the next queued request takes it in
-//!   the same tick, so a burst of short prompts all prefill before the lane
+//!   by default the next queued request takes it in the same tick after a
+//!   park, so a burst of short prompts all prefill before the lane
 //!   epoch that runs their first tokens; requests that arrive while the
 //!   resident state is free join the burst ([`Scheduler::takes_arrivals`]).
 //!   The requests that moved this tick stream their first lane token
@@ -96,6 +96,10 @@ pub trait Batch {
     /// Minimum prompt-row grid step for adaptive leftovers after earlier rows ran.
     fn prompt_grid_step(&mut self) -> usize {
         1
+    }
+    /// May another resident prefill delay the first lane epoch?
+    fn burst_prompts(&mut self) -> bool {
+        true
     }
     /// Whether [`Self::prefill_with_lanes`] may run on this backend.
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
@@ -359,8 +363,8 @@ impl Scheduler {
     }
 
     /// The prompt epochs of a tick: [`Self::joint`], then the resident
-    /// epochs. A request that left the resident state for a lane hands it to
-    /// the next in line within the tick: queued prompts that each finish in
+    /// epochs. With [`Batch::burst_prompts`], a request that leaves for a
+    /// lane hands the resident state to the next in line: prompts that take
     /// one epoch all reach this tick's lane epoch (their first tokens share
     /// it), a longer prompt takes one epoch per tick. Aborts are polled again
     /// before every epoch inside the tick, as `drive` does. While
@@ -377,7 +381,11 @@ impl Scheduler {
             }
         }
         self.joint(b, &mut ended);
-        while self.start(b, &mut ended) && self.resident_epoch(b, &mut ended) {}
+        while self.start(b, &mut ended) && self.resident_epoch(b, &mut ended) {
+            if !b.burst_prompts() {
+                break;
+            }
+        }
         ended
     }
 
@@ -747,6 +755,10 @@ impl Scheduler {
         // its prompt held it (nothing emitted yet).
         req.fresh = !window || held;
         req.window = window;
+        if window && !b.burst_prompts() && lanes >= b.lane_rows().max(1) {
+            // A short epoch must include the new lane before the next prefill.
+            self.cursor = self.lanes().take_while(|&lane| lane < idx).count();
+        }
         // A ready pair need not wait for the remaining serial prefills.
         if self.stream_seed_pairs
             && window
@@ -1218,6 +1230,7 @@ mod tests {
         spec: Vec<usize>,
         /// The lanes run speculative windows (only speculative requests park).
         windows: bool,
+        interleave: bool,
         /// A window lane's pending seed.
         seeds: HashMap<usize, u32>,
         /// A window lane's last committed window.
@@ -1444,6 +1457,10 @@ mod tests {
         }
         fn prompt_grid_step(&mut self) -> usize {
             self.grid_step.max(1)
+        }
+
+        fn burst_prompts(&mut self) -> bool {
+            !self.interleave
         }
 
         fn supports_mixed_prefill_lanes(&mut self) -> bool {
@@ -2544,6 +2561,53 @@ mod tests {
                 Call::Emit(2),
             ]
         );
+    }
+
+    #[test]
+    fn interleaved_prefills_verify_each_new_lane_with_its_peers_before_the_next_prompt() {
+        let mut b = fake(&prompts(), 4, 4);
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        b.spec = vec![0, 1, 2, 3];
+        b.windows = true;
+        b.interleave = true;
+        let mut s = Scheduler::default();
+        for idx in 0..4 {
+            s.admit(idx);
+        }
+        for idx in 0..4 {
+            b.calls.clear();
+            s.tick(&mut b);
+            b.calls
+                .retain(|c| matches!(c, Call::Prefill(_) | Call::Windows(_)));
+            assert_eq!(
+                b.calls,
+                [Call::Prefill(idx), Call::Windows((0..=idx).collect())]
+            );
+            assert!(b.emitted[&idx].len() > 1);
+        }
+    }
+
+    #[test]
+    fn one_row_verifies_each_new_window_before_the_next_prefill() {
+        let mut b = fake(&[vec![1], vec![2], vec![3]], 3, 1);
+        b.row_budget = 1;
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        b.spec = vec![0, 1, 2];
+        b.windows = true;
+        b.interleave = true;
+        let mut s = Scheduler::default();
+        for idx in 0..3 {
+            s.admit(idx);
+        }
+        for idx in 0..3 {
+            b.calls.clear();
+            s.tick(&mut b);
+            b.calls
+                .retain(|c| matches!(c, Call::Prefill(_) | Call::Windows(_)));
+            assert_eq!(b.calls, [Call::Prefill(idx), Call::Windows(vec![idx])]);
+        }
     }
 
     #[test]

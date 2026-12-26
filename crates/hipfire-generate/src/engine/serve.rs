@@ -640,7 +640,10 @@ impl Driver {
                 self.poisoned = true;
                 return Err(error);
             }
-            if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
+            if !self.core.takes_arrivals()
+                || !ctx.burst_prompts()
+                || !self.arrivals(sched, m, stdout, inbox, None)?
+            {
                 break;
             }
         }
@@ -1451,9 +1454,9 @@ fn ngram_only_spec_gate(
 }
 
 /// The speculative route a batched request takes on this load, as its
-/// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
-/// `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window past the budget
-/// fits). `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
+/// singleton would: Glimmer DFlash2, native Qwen4 MTP or DFlash2 (the Qwen
+/// route selector picks `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window
+/// past the budget fits). `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
 #[allow(clippy::too_many_arguments)]
 fn speculative(
     m: &LoadedModel,
@@ -1471,6 +1474,27 @@ fn speculative(
 ) -> Result<SpecRequest, Option<String>> {
     // `Err(None)`: no drafter; `Err(Some(reason))`: the request decodes AR.
     let drafter = drafter.ok_or(None)?;
+    if route == GenerationRoute::GlimmerAr && drafter.name() == "dflash2" {
+        // The DFlash-2 store advertises greedy lanes only. Sampled requests
+        // keep the singleton's sampler and speculative admission.
+        if crate::dense::glimmer_spec_admission(true, budget, sampler.temperature, None, false)
+            != crate::dense::GlimmerSpecMode::Greedy
+        {
+            return Err(Some(
+                "Glimmer lanes need a greedy window of at least two tokens".into(),
+            ));
+        }
+        return Ok(SpecRequest {
+            config: hipfire_runtime::spec::SpecRequestConfig {
+                temp: 0.0,
+                top_p: sampler.top_p,
+                top_k: sampler.top_k,
+                rng_seed: u64::from(seed),
+                ..Default::default()
+            },
+            stamp: super::glimmer_spec::stamp_dflash2_greedy,
+        });
+    }
     if route == GenerationRoute::Gemma4Ar {
         // The Gemma 4 load sizes its state to `max_seq` (`load_gemma4_bundle`).
         let cache_cap = m.max_seq;
@@ -2537,6 +2561,11 @@ impl<'a> Ctx<'a> {
 impl Batch for Ctx<'_> {
     fn first_use_marker(&self) -> Option<rdna_compute::FirstUseMarker> {
         self.gpus.devices.first().map(|gpu| gpu.first_use_marker())
+    }
+
+    fn burst_prompts(&mut self) -> bool {
+        // Glimmer needs a verified window before it can stream the first text.
+        self.route != GenerationRoute::GlimmerAr || !self.lanes().is_ok_and(|l| l.windows())
     }
 
     /// The lanes minus those finished requests hold until their terminal

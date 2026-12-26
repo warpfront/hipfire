@@ -31,8 +31,8 @@ use crate::config::{GlimmerConfig, GlimmerLayerType};
 use crate::glimmer::{GlimmerLayerWeights, GlimmerState, GlimmerWeights};
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::pipeline::sandwich::{
-    Activation, AttnGate, KvProjection, KvRoute, Rope, RopeKind, SandwichAttentionOp, SandwichKv,
-    SandwichMlpOp, SandwichRoute, SandwichStream, ScaleOp, SoftcapOp, StepsRoute,
+    Activation, AttnGate, KvProjection, KvRoute, Rope, RopeKind, RowLanes, SandwichAttentionOp,
+    SandwichKv, SandwichMlpOp, SandwichRoute, SandwichStream, ScaleOp, SoftcapOp, StepsRoute,
     WindowedQ8RowsFlash, WindowedQ8Tiled,
 };
 use hipfire_dispatch::pipeline::{GemvInput, RowsRoute, Step};
@@ -72,8 +72,8 @@ pub(crate) struct LayerIo<'a> {
     pub bf16: Option<&'a GpuTensor>,
     pub tiled: Option<WindowedQ8Tiled<'a>>,
     pub rows_flash: Option<WindowedQ8RowsFlash<'a>>,
-    /// Continuous-batch lanes: row `r` is lane `r` of these caches at
-    /// `positions[r]`, instead of rows of `state`'s one sequence.
+    /// Continuous-batch lanes: each row maps to its own lane, or to the
+    /// physical lane in `row_lanes`, at `positions[r]`.
     pub lanes: Option<LaneKv<'a>>,
 }
 
@@ -83,7 +83,9 @@ pub(crate) struct LaneKv<'a> {
     pub sliding: &'a KvCache,
     pub full: &'a KvCache,
     pub lane_capacity: usize,
+    /// One active bit per row, not per physical lane.
     pub active_mask: u64,
+    pub row_lanes: Option<RowLanes<'a>>,
 }
 
 impl<'a> LayerIo<'a> {
@@ -180,7 +182,7 @@ pub(crate) fn layer_steps<'a>(
         Some(l) => KvRoute::Lanes {
             lane_capacity: l.lane_capacity,
             active_mask: l.active_mask,
-            row_lanes: None,
+            row_lanes: l.row_lanes,
             flash_partials: None,
             through: None,
         },

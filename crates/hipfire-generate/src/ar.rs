@@ -2071,12 +2071,16 @@ pub fn select_generation_route(i: &GenerationRouteInputs) -> GenerationRoute {
             };
         }
         14 => {
-            let dflash2_ok = i.speculator_is_dflash2
-                && (i.temp <= 1e-6
-                    || (i.supports_temp_verify
-                        && i.supports_chain_nucleus_verify
-                        && i.min_p.unwrap_or(0.0) <= 0.0));
-            let spec_ok = i.has_speculator && (dflash2_ok || i.temp <= 1e-6 || i.ngram_can_sample);
+            let spec_ok = i.has_speculator
+                && if i.speculator_is_dflash2 {
+                    i.temp <= 0.01
+                        || (i.temp > 0.01
+                            && i.supports_temp_verify
+                            && i.supports_chain_nucleus_verify
+                            && i.min_p.unwrap_or(0.0) <= 0.0)
+                } else {
+                    i.temp <= 1e-6 || i.ngram_can_sample
+                };
             return if spec_ok {
                 GenerationRoute::GlimmerSpec
             } else {

@@ -24,11 +24,15 @@ use crate::glimmer::GLIMMER_MAX_SPEC_BLOCK;
 use crate::lanes::GlimmerLanes;
 use hipfire_config::LaneRowExact;
 use hipfire_dispatch::pipeline::step_graph::{OpId, OpKind, StepGraph};
-use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
+use hipfire_runtime::batch_exact::{
+    class_row_exact, decode_lane_row_exact, ExactAck, RequestClass,
+};
+use hipfire_runtime::dflash2_spec::{verify_lane_windows, Dflash2Speculator};
+use hipfire_runtime::lane_store::lane_rows_exact;
 use hipfire_runtime::llama::{argmax, KvCache};
 use hipfire_runtime::mesh_family::{
     adaptive_prompt_limit, dense_kv_step_graph, DecodeOut, EpochHead, EpochInput, LanePick,
-    LaneTransferError, MeshFamily, MeshLanes,
+    LaneTransferError, LaneWindow, MeshFamily, MeshLanes,
 };
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
@@ -214,6 +218,7 @@ pub struct EngineLanes {
     slots: Vec<LaneSlot>,
     views: Vec<(KvCache, KvCache)>,
     sampled: bool,
+    windowed: bool,
     /// `serve.batch_exact`: which rows keep the one-row decode.
     exact: LaneRowExact,
 }
@@ -223,6 +228,16 @@ struct LaneSlot {
     tag: Option<u64>,
     /// The tokens the lane's rows ran, in order.
     ran: Vec<u32>,
+    pending_seed: Option<u32>,
+    window_start: Option<usize>,
+}
+
+impl LaneSlot {
+    fn trim_window(&mut self, end: usize) {
+        self.pending_seed = Some(self.ran[end]);
+        self.ran.truncate(end);
+        self.window_start = None;
+    }
 }
 
 impl MuseGlimmerBundle {
@@ -232,12 +247,34 @@ impl MuseGlimmerBundle {
         if self.drafter.is_some() || !self.dflash_extract_layers.is_empty() {
             return Err("a Glimmer DFlash load stages no engine lanes".into());
         }
+        self.stage_lanes(gpu, n, sampled, false)
+    }
+
+    pub(crate) fn stage_dflash2_lanes(&mut self, gpu: &mut Gpu, n: usize) -> Result<()> {
+        if self.drafter.is_some() || self.dflash_extract_layers.is_empty() {
+            return Err("a Glimmer DFlash-2 load needs target feature layers".into());
+        }
+        if hipfire_config::qwen4_lane_row_exact() != LaneRowExact::Off {
+            return Err("Glimmer DFlash-2 lanes do not run in an exact mode".into());
+        }
+        self.stage_lanes(gpu, n, false, true)
+    }
+
+    fn stage_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        windowed: bool,
+    ) -> Result<()> {
         if self.lanes.is_some() {
             return Err("glimmer lanes are already staged".into());
         }
-        // A lane holds what the resident state holds, so a lane swaps into
-        // it for the one-row decode.
-        let lanes = GlimmerLanes::new(gpu, &self.config, n, self.state.max_seq)?;
+        let lanes = if windowed {
+            GlimmerLanes::new_verify(gpu, &self.config, n, self.state.max_seq)?
+        } else {
+            GlimmerLanes::new(gpu, &self.config, n, self.state.max_seq)?
+        };
         let views = (0..n)
             .map(|lane| lanes.lane_views(gpu, &self.config, lane))
             .collect::<Result<Vec<_>>>();
@@ -253,6 +290,7 @@ impl MuseGlimmerBundle {
             slots: (0..n).map(|_| LaneSlot::default()).collect(),
             views,
             sampled,
+            windowed,
             exact: hipfire_config::qwen4_lane_row_exact(),
         });
         Ok(())
@@ -266,9 +304,13 @@ impl MuseGlimmerBundle {
     /// run the singleton decode on their lane.
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         let l = self.engine_lanes.as_ref()?;
-        Some(ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
-            decode_lane_row_exact(true, l.exact, phase, rows, class)
-        }))
+        Some(if l.windowed {
+            lane_rows_exact(true, true, false, l.sampled, l.exact, row_budget)
+        } else {
+            ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
+                decode_lane_row_exact(true, l.exact, phase, rows, class)
+            })
+        })
     }
 
     fn lane_of(&self, tag: u64) -> Result<usize> {
@@ -276,6 +318,260 @@ impl MuseGlimmerBundle {
             .as_ref()
             .and_then(|l| l.slots.iter().position(|s| s.tag == Some(tag)))
             .ok_or_else(|| format!("no glimmer lane holds request {tag}"))
+    }
+    fn verify_dflash_rows(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        positions: &[usize],
+        lane_ids: &[usize],
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        if tokens.len() != positions.len() || tokens.len() != lane_ids.len() {
+            return Err("glimmer DFlash-2 verify rows have different lengths".into());
+        }
+        if tokens.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let layers = self.dflash_extract_layers.as_slice();
+        let lane = lane_ids[0];
+        if lane_ids.iter().all(|&row_lane| row_lane == lane)
+            && tokens.len() <= GLIMMER_MAX_SPEC_BLOCK
+        {
+            let start = positions[0];
+            if positions
+                .iter()
+                .enumerate()
+                .any(|(i, &position)| position != start + i)
+            {
+                return Err(
+                    "glimmer DFlash-2 singleton verify positions are not contiguous".into(),
+                );
+            }
+            let MuseGlimmerBundle {
+                config,
+                weights,
+                state,
+                engine_lanes,
+                ..
+            } = self;
+            let book = engine_lanes.as_mut().ok_or("no glimmer DFlash-2 lanes")?;
+            let (sliding, full) = book
+                .views
+                .get_mut(lane)
+                .ok_or_else(|| format!("glimmer DFlash-2 lane {lane} is out of range"))?;
+            let resident = state.n_tokens;
+            std::mem::swap(&mut state.kv_sliding, sliding);
+            std::mem::swap(&mut state.kv_full, full);
+            state.n_tokens = start;
+            let mut features = Vec::new();
+            let picks = verify_block_with_capture(
+                config,
+                weights,
+                state,
+                gpu,
+                tokens,
+                start as u32,
+                layers,
+                &mut features,
+                None,
+            );
+            std::mem::swap(&mut state.kv_sliding, sliding);
+            std::mem::swap(&mut state.kv_full, full);
+            state.n_tokens = resident;
+            return picks.map(|picks| (picks, features));
+        }
+        self.lanes
+            .as_ref()
+            .ok_or("no glimmer DFlash-2 lanes")?
+            .verify(
+                gpu,
+                &self.config,
+                &self.weights,
+                &self.state,
+                tokens,
+                positions,
+                lane_ids,
+                layers,
+            )
+    }
+
+    fn step_dflash_windows(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: &[(u64, usize)],
+    ) -> Result<Vec<LaneWindow>> {
+        let book = self
+            .engine_lanes
+            .as_ref()
+            .filter(|book| book.windowed)
+            .ok_or("no glimmer DFlash-2 lanes")?;
+        let capacity = self
+            .lanes
+            .as_ref()
+            .ok_or("no glimmer DFlash-2 lanes")?
+            .lane_capacity;
+        let mut plans = Vec::with_capacity(rows.len());
+        for &(tag, drafts) in rows {
+            if plans
+                .iter()
+                .any(|plan: &(u64, usize, u32, usize, usize)| plan.0 == tag)
+            {
+                return Err(format!("glimmer DFlash-2 lane {tag} appears twice"));
+            }
+            let lane = book
+                .slots
+                .iter()
+                .position(|slot| slot.tag == Some(tag))
+                .ok_or_else(|| format!("no glimmer lane holds request {tag}"))?;
+            let slot = &book.slots[lane];
+            let seed = slot
+                .pending_seed
+                .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} has no pending seed"))?;
+            let start = slot.ran.len();
+            if start >= capacity {
+                return Err(format!(
+                    "glimmer DFlash-2 lane {tag} reached capacity {capacity}"
+                ));
+            }
+            let draft_lane = self
+                .dflash_lanes
+                .iter()
+                .find(|(held, _)| *held == tag)
+                .map(|(_, lane)| lane)
+                .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} has no draft context"))?;
+            if draft_lane.position() != start {
+                return Err(format!(
+                    "glimmer DFlash-2 lane {tag} draft position {} != {start}",
+                    draft_lane.position()
+                ));
+            }
+            plans.push((
+                tag,
+                lane,
+                seed,
+                drafts.saturating_add(1).min(capacity - start),
+                start,
+            ));
+        }
+
+        let mut picked = Vec::with_capacity(plans.len());
+        for &(tag, ..) in &plans {
+            let at = self
+                .dflash_lanes
+                .iter()
+                .position(|(held, _)| *held == tag)
+                .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} has no draft context"))?;
+            picked.push(self.dflash_lanes.swap_remove(at));
+        }
+        let mut requests = Vec::with_capacity(plans.len());
+        for ((_, lane), plan) in picked.iter_mut().zip(&plans) {
+            requests.push((&mut *lane, plan.1, plan.2, plan.3));
+        }
+        let result = verify_lane_windows(
+            gpu,
+            self,
+            &mut requests,
+            |gpu, target, tokens, positions, lane_ids| {
+                target.verify_dflash_rows(gpu, tokens, positions, lane_ids)
+            },
+        );
+        drop(requests);
+        let windows = match result {
+            Ok(windows) => windows,
+            Err(error) => {
+                self.dflash_lanes.extend(picked);
+                return Err(error);
+            }
+        };
+        let update = (|| {
+            if windows.len() != plans.len() {
+                return Err(format!(
+                    "glimmer DFlash-2 returned {} windows for {} lanes",
+                    windows.len(),
+                    plans.len()
+                ));
+            }
+            let book = self
+                .engine_lanes
+                .as_mut()
+                .ok_or("no glimmer DFlash-2 lanes")?;
+            for (i, (plan, window)) in plans.iter().zip(&windows).enumerate() {
+                let (tag, lane, seed, _, start) = *plan;
+                let processed = picked[i]
+                    .1
+                    .position()
+                    .checked_sub(start)
+                    .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} moved backwards"))?;
+                if processed == 0 || processed != window.committed.len() {
+                    return Err(format!(
+                        "glimmer DFlash-2 lane {tag} committed {} output tokens for {processed} rows",
+                        window.committed.len()
+                    ));
+                }
+                let slot = &mut book.slots[lane];
+                if slot.tag != Some(tag) || slot.ran.len() != start {
+                    return Err(format!("glimmer DFlash-2 lane {tag} changed during verify"));
+                }
+                slot.ran.push(seed);
+                slot.ran
+                    .extend_from_slice(&window.committed[..processed - 1]);
+                slot.pending_seed = window.committed.last().copied();
+                slot.window_start = Some(start);
+            }
+            Ok(())
+        })();
+        self.dflash_lanes.extend(picked);
+        update?;
+        Ok(windows)
+    }
+
+    fn unpark_dflash_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        tag: u64,
+        tokens: &[u32],
+        drafter: &mut dyn Speculator,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let speculator = drafter
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+            .ok_or("a Glimmer DFlash-2 lane needs its DFlash-2 speculator")?;
+        let lane = self.lane_of(tag)?;
+        let draft_at = self
+            .dflash_lanes
+            .iter()
+            .position(|(held, _)| *held == tag)
+            .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} has no draft context"))?;
+        let ran = &self
+            .engine_lanes
+            .as_ref()
+            .ok_or("no glimmer DFlash-2 lanes")?
+            .slots[lane]
+            .ran;
+        let keep = ran.len().min(tokens.len());
+        if ran[..keep] != tokens[..keep] || !self.dflash_lanes[draft_at].1.holds(keep) {
+            return Err(
+                format!("glimmer DFlash-2 lane {tag} does not hold this conversation").into(),
+            );
+        }
+        if self.dflash_lanes[draft_at].1.position() != ran.len() {
+            return Err(format!("glimmer DFlash-2 lane {tag} draft rows are out of sync").into());
+        }
+        self.reset_session_state();
+        self.lanes
+            .as_ref()
+            .ok_or("no glimmer DFlash-2 lanes")?
+            .export(gpu, &self.config, &mut self.state, lane, keep)
+            .map_err(LaneTransferError::Transferred)?;
+        if !self.dflash_lanes[draft_at].1.truncate(keep) {
+            return Err(format!("glimmer DFlash-2 lane {tag} cannot rewind to {keep}").into());
+        }
+        self.state.n_tokens = keep;
+        self.live_tokens.extend_from_slice(&tokens[..keep]);
+        let (_, lane) = self.dflash_lanes.swap_remove(draft_at);
+        self.dflash_spare.push(speculator.adopt_lane(lane));
+        self.free_lane(tag);
+        Ok(())
     }
 
     /// The singleton decode of `token` on lane `lane`: its KV views swap into
@@ -385,6 +681,32 @@ impl MeshLanes for MuseGlimmerBundle {
         self.lane_capacity()
     }
 
+    fn windows(&self) -> bool {
+        self.engine_lanes
+            .as_ref()
+            .is_some_and(|lanes| lanes.windowed)
+    }
+
+    fn sampled_windows(&self) -> bool {
+        false
+    }
+
+    fn can_park_record(
+        &self,
+        position: usize,
+        keep: usize,
+        drafter: Option<&mut (dyn Speculator + 'static)>,
+    ) -> bool {
+        if !self.windows() {
+            return drafter.is_none();
+        }
+        self.state.n_tokens == position
+            && drafter
+                .and_then(|d| d.drafter_any_mut())
+                .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+                .is_some_and(|d| d.can_park_lane(position, keep))
+    }
+
     fn park(
         &mut self,
         gpus: &mut Gpus,
@@ -394,6 +716,9 @@ impl MeshLanes for MuseGlimmerBundle {
         _seed: u32,
         remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
+        if self.windows() {
+            return Err("Glimmer DFlash-2 lanes take speculative requests".into());
+        }
         let gpu = device(gpus)?;
         let rows = prompt.len() + ran.len();
         if self.state.n_tokens != rows {
@@ -431,6 +756,86 @@ impl MeshLanes for MuseGlimmerBundle {
         Ok(())
     }
 
+    fn park_window(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        prompt: &[u32],
+        emitted: &[u32],
+        drafter: &mut dyn Speculator,
+        remaining: usize,
+        request_class: RequestClass,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let gpu = device(gpus)?;
+        let Some((&seed, ran)) = emitted.split_last() else {
+            return Err("a Glimmer DFlash-2 lane parks with its pending seed".into());
+        };
+        let position = prompt
+            .len()
+            .checked_add(ran.len())
+            .ok_or("glimmer DFlash-2 park position overflow")?;
+        let dflash = drafter
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+            .ok_or("a Glimmer DFlash-2 lane needs its DFlash-2 speculator")?;
+        if request_class != RequestClass::Greedy || !dflash.can_park_lane(position, position) {
+            return Err("Glimmer DFlash-2 lanes take only greedy neutral requests".into());
+        }
+        if self.state.n_tokens != position {
+            return Err(format!(
+                "glimmer DFlash-2 park: the resident state holds {} rows, not {position}",
+                self.state.n_tokens
+            )
+            .into());
+        }
+        let (lanes, book) = self
+            .lanes
+            .as_ref()
+            .zip(self.engine_lanes.as_ref())
+            .filter(|(_, book)| book.windowed)
+            .ok_or("no glimmer DFlash-2 lanes")?;
+        if position
+            .checked_add(remaining)
+            .map_or(true, |end| end > lanes.lane_capacity)
+        {
+            return Err(format!(
+                "glimmer DFlash-2 park: {position} rows and {remaining} more exceed a lane of {}",
+                lanes.lane_capacity
+            )
+            .into());
+        }
+        if book.slots.iter().any(|slot| slot.tag == Some(tag)) {
+            return Err(format!("glimmer lane {tag} is already occupied").into());
+        }
+        let lane = book
+            .slots
+            .iter()
+            .position(|slot| slot.tag.is_none())
+            .ok_or("no free glimmer lane")?;
+        let spare = self.dflash_spare.pop();
+        let draft_lane = dflash
+            .take_lane(gpu, position, spare)
+            .map_err(LaneTransferError::Refused)?;
+        if let Err(error) = lanes.import(gpu, &self.config, &self.state, lane, position) {
+            self.dflash_spare.push(dflash.adopt_lane(draft_lane));
+            return Err(LaneTransferError::Refused(error));
+        }
+        self.dflash_lanes.push((tag, draft_lane));
+        let slot = &mut self
+            .engine_lanes
+            .as_mut()
+            .ok_or("no glimmer DFlash-2 lanes")?
+            .slots[lane];
+        slot.tag = Some(tag);
+        slot.ran.clear();
+        slot.ran.extend_from_slice(prompt);
+        slot.ran.extend_from_slice(ran);
+        slot.pending_seed = Some(seed);
+        slot.window_start = None;
+        self.reset_session_state();
+        Ok(())
+    }
+
     fn unpark(
         &mut self,
         gpus: &mut Gpus,
@@ -438,6 +843,15 @@ impl MeshLanes for MuseGlimmerBundle {
         tokens: &[u32],
         drafter: Option<&mut dyn Speculator>,
     ) -> std::result::Result<(), LaneTransferError> {
+        if self.windows() {
+            let gpu = device(gpus)?;
+            return self.unpark_dflash_lane(
+                gpu,
+                tag,
+                tokens,
+                drafter.ok_or("a Glimmer DFlash-2 lane needs its DFlash-2 speculator")?,
+            );
+        }
         if drafter.is_some() {
             return Err("glimmer lanes hold no draft state".into());
         }
@@ -468,6 +882,9 @@ impl MeshLanes for MuseGlimmerBundle {
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
+        if self.windows() {
+            return Err("Glimmer DFlash-2 lanes run window steps".into());
+        }
         let gpu = device(gpus)?;
         let lane_of = rows
             .iter()
@@ -506,7 +923,52 @@ impl MeshLanes for MuseGlimmerBundle {
             .collect())
     }
 
+    fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
+        self.step_dflash_windows(device(gpus)?, rows)
+    }
+
+    fn trim_window(&mut self, _gpus: &mut Gpus, tag: u64, kept: usize) -> Result<()> {
+        if !self.windows() {
+            return Ok(());
+        }
+        let lane = self.lane_of(tag)?;
+        let draft_at = self
+            .dflash_lanes
+            .iter()
+            .position(|(held, _)| *held == tag)
+            .ok_or_else(|| format!("glimmer DFlash-2 lane {tag} has no draft context"))?;
+        let book = self
+            .engine_lanes
+            .as_mut()
+            .ok_or("no glimmer DFlash-2 lanes")?;
+        let slot = &mut book.slots[lane];
+        let start = slot
+            .window_start
+            .ok_or("glimmer DFlash-2 lane has no window to trim")?;
+        let processed = slot
+            .ran
+            .len()
+            .checked_sub(start)
+            .ok_or("glimmer DFlash-2 lane moved backwards")?;
+        if kept == 0 || kept >= processed {
+            return Err(format!(
+                "glimmer DFlash-2 trim keeps {kept} of {processed} window rows"
+            ));
+        }
+        let end = start + kept;
+        if !self.dflash_lanes[draft_at].1.truncate(end) {
+            return Err(format!("glimmer DFlash-2 lane {tag} cannot trim to {end}"));
+        }
+        // The first discarded input is the terminal pick, not a consumed row.
+        slot.trim_window(end);
+        Ok(())
+    }
+
     fn free_lane(&mut self, tag: u64) {
+        if let Some(at) = self.dflash_lanes.iter().position(|(held, _)| *held == tag) {
+            let (_, lane) = self.dflash_lanes.swap_remove(at);
+            self.dflash_spare.push(lane);
+        }
         if let Some(slot) = self
             .engine_lanes
             .as_mut()
@@ -1205,5 +1667,21 @@ mod spec_target_tests {
         let mut foreign = ForeignScratch;
         let err = glimmer_spec_scratch(&mut foreign, "verify_block").unwrap_err();
         assert!(err.contains("not a GlimmerSpecScratch"), "{err}");
+    }
+
+    #[test]
+    fn partial_window_trim_keeps_first_discarded_input_as_pending_seed() {
+        let mut slot = LaneSlot {
+            ran: vec![10, 11, 12, 13, 14],
+            pending_seed: Some(99),
+            window_start: Some(2),
+            ..LaneSlot::default()
+        };
+
+        slot.trim_window(4);
+
+        assert_eq!(slot.pending_seed, Some(14));
+        assert_eq!(slot.ran, vec![10, 11, 12, 13]);
+        assert_eq!(slot.window_start, None);
     }
 }

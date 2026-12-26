@@ -1435,9 +1435,15 @@ pub(crate) fn htod_i32(
         .map_err(|e| format!("glimmer rows htod: {e:?}"))
 }
 
+fn stage_rows_needs_flash(position: usize, rows: usize, window: usize, route: RowsRoute) -> bool {
+    matches!(route, RowsRoute::Prefill | RowsRoute::Verify)
+        && (windowed_q8_rows_flash(position, rows, window)
+            || windowed_q8_rows_flash(position, rows, 0))
+}
+
 /// Stage a batched forward of `tokens` at `position`: row positions and token
-/// ids; past the window, the shifted positions and the flash partials of the
-/// prefill attention; the KV pages the rows write.
+/// ids; prefill and verify routes also stage flash metadata when needed, then
+/// map the KV pages the rows write.
 pub(crate) fn stage_rows(
     gpu: &mut Gpu,
     cfg: &GlimmerConfig,
@@ -1450,8 +1456,8 @@ pub(crate) fn stage_rows(
     let b = tokens.len();
     htod_i32(gpu, &s.positions, (0..b).map(|i| (position + i) as i32))?;
     htod_i32(gpu, &s.token_ids, tokens.iter().map(|&t| t as i32))?;
-    if matches!(route, RowsRoute::Prefill | RowsRoute::Verify) {
-        let window = cfg.sliding_window;
+    let window = cfg.sliding_window;
+    if stage_rows_needs_flash(position, b, window, route) {
         let origin = windowed_q8_rows_origin(position, b, window);
         if origin > 0 {
             htod_i32(
@@ -1460,9 +1466,7 @@ pub(crate) fn stage_rows(
                 (0..b).map(|i| (position + i - origin) as i32),
             )?;
         }
-        let flash =
-            windowed_q8_rows_flash(position, b, window) || windowed_q8_rows_flash(position, b, 0);
-        if flash && state.prefill_flash_partials.is_none() {
+        if state.prefill_flash_partials.is_none() {
             let need = windowed_q8_partials_elems(cfg.n_heads, cfg.head_dim, state.max_seq);
             let buf = gpu
                 .alloc_tensor(&[need], DType::F32)
@@ -1849,4 +1853,17 @@ fn prefill_capture_impl(
     }
 
     last_logits.ok_or_else(|| "glimmer prefill: no logits produced".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_rows_needs_flash;
+    use hipfire_dispatch::pipeline::RowsRoute;
+
+    #[test]
+    fn verify_rows_stage_flash_scratch_past_window() {
+        assert!(stage_rows_needs_flash(2048, 16, 2048, RowsRoute::Verify));
+        assert!(!stage_rows_needs_flash(0, 16, 2048, RowsRoute::Verify));
+        assert!(!stage_rows_needs_flash(2048, 16, 2048, RowsRoute::Decode));
+    }
 }
