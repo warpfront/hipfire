@@ -11188,6 +11188,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_cmd_removes_every_git_local_env_var() {
+        let out = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap();
+        let cmd = git_cmd();
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for var in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+            assert!(removed.iter().any(|r| r == var), "git_cmd keeps {var}");
+        }
+    }
+
+    #[test]
     fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
         let mut output = Vec::new();
         parse_wire_lines(

@@ -146,8 +146,7 @@ def main():
     scrub_git_env()
     try:
         if a.self_test:
-            top = git(a.repo, "rev-parse", "--show-toplevel").strip()
-            self_test(a.scratch or os.path.dirname(top))
+            self_test(a.scratch or os.path.dirname(git(a.repo, "rev-parse", "--show-toplevel").strip()))
             return 0
         if not a.rng:
             ap.error("--range or --self-test required")

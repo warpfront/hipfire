@@ -63,3 +63,10 @@ def pr_gate_toml():
     """Absolute path to the stable Tier-3 gate-config fixture. Decouples the gate
     CLI --plan tests from the shipped pr_gate.toml (whose canonical SKUs change)."""
     return os.path.join(_FIXTURES, "pr_gate_test.toml")
+
+# Drop a caller-exported git repo (HIPF-1792).
+import os as _os
+import subprocess as _sp
+
+for _var in _sp.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    _os.environ.pop(_var, None)
