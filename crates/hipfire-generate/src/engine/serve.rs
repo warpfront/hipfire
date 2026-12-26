@@ -529,7 +529,7 @@ static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 struct PeerWait<'a> {
     records: &'a [LaneRecord],
-    gpus: &'a Gpus,
+    joint_rows: &'a dyn Fn(&dyn MeshLanes) -> usize,
     received: Option<DaemonMsg>,
 }
 
@@ -570,7 +570,7 @@ impl Driver {
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
             let mut peer = PeerWait {
                 records: &runner.records,
-                gpus,
+                joint_rows: &|lanes| lanes.joint_prompt_rows(gpus),
                 received: None,
             };
             self.arrivals(sched, m, stdout, inbox, Some(&mut peer))?;
@@ -669,7 +669,7 @@ impl Driver {
         &mut self,
         sched: &mut ContinuousBatchScheduler,
         m: &mut LoadedModel,
-        stdout: &mut Stdout,
+        stdout: &mut impl Write,
         inbox: &mut DaemonInbox,
         mut peer: Option<&mut PeerWait<'_>>,
     ) -> Result<bool, String> {
@@ -699,7 +699,8 @@ impl Driver {
         }
         let mut admitted = false;
         while let Some((key, ticket)) = sched.try_assign_one() {
-            let wait = peer.take().filter(|_| {
+            // A refusal can leave the next request alone and eligible to wait.
+            let wait = peer.as_deref_mut().filter(|_| {
                 sched.inbox.is_empty() && sched.max_batch > 1 && inbox.backlog.is_empty()
             });
             self.admit(
@@ -1089,7 +1090,7 @@ impl Driver {
                 if let Some(lanes) = state.engine_lanes() {
                     let prefers = lanes.prefers_lane_prefill() && lanes.lane_capacity() >= 2;
                     let ar = lanes.ar_lanes();
-                    let limit = lanes.joint_prompt_rows(peer.gpus);
+                    let limit = (peer.joint_rows)(lanes);
                     peer.received = wait_for_peer(
                         inbox,
                         sched.active_count(),
@@ -4656,8 +4657,8 @@ mod tests {
         assert_eq!(tick, Some((128, start)));
     }
 
-    #[test]
-    fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
+    mod lane_admission {
+        use super::*;
         use hipfire_dispatch::pipeline::step_graph::StepGraph;
         use hipfire_runtime::arch_model::ArchModel;
         use hipfire_runtime::llama::KvCache;
@@ -4666,11 +4667,11 @@ mod tests {
         use hipfire_runtime::spec::Speculator;
         use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
-        struct StubModel {
-            has_mesh: bool,
-            bounds: Option<(usize, usize)>,
-            supports_mixed: bool,
-            admits_mixed: bool,
+        pub(super) struct StubModel {
+            pub(super) has_mesh: bool,
+            pub(super) bounds: Option<(usize, usize)>,
+            pub(super) supports_mixed: bool,
+            pub(super) admits_mixed: bool,
         }
 
         impl MeshLanes for StubModel {
@@ -4682,6 +4683,9 @@ mod tests {
             }
             fn lane_rows(&self) -> usize {
                 4
+            }
+            fn prefers_lane_prefill(&self) -> bool {
+                true
             }
             fn admits_mixed(&self) -> bool {
                 self.admits_mixed
@@ -4799,8 +4803,169 @@ mod tests {
             fn mesh_family(&mut self) -> Option<&mut dyn MeshFamily> {
                 self.has_mesh.then_some(self)
             }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
             fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
         }
+
+        #[test]
+        fn peer_wait_after_budget_refusal_precedes_start_only_for_a_lone_cold_prompt() {
+            use std::sync::mpsc::{sync_channel, SyncSender};
+
+            struct RecordStart {
+                wire: Vec<u8>,
+                tx: SyncSender<DaemonMsg>,
+                arrival: Option<DaemonMsg>,
+                received_at_start: Option<bool>,
+            }
+
+            impl Write for RecordStart {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.wire.extend_from_slice(bytes);
+                    if self.wire.ends_with(b"\n") {
+                        let events = lines(&self.wire);
+                        match events.last().unwrap()["type"].as_str() {
+                            Some("error") => {
+                                self.tx.try_send(self.arrival.take().unwrap()).unwrap()
+                            }
+                            Some("gen_start") if self.received_at_start.is_none() => {
+                                // The one-slot channel has room only after the peer wait.
+                                let probe = DaemonMsg::ParseError("probe".into());
+                                self.received_at_start = Some(self.tx.try_send(probe).is_ok());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let _guard = crate::ar::generation_test_lock();
+            for (attempt, warm, queued, waits) in [
+                (1, false, false, true),
+                (2, true, false, false),
+                (3, false, true, false),
+            ] {
+                let tokenizer = Tokenizer::from_hf_json(
+                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+                )
+                .unwrap();
+                let mut model = LoadedModel::skeleton(
+                    0,
+                    tokenizer,
+                    128,
+                    128,
+                    String::new(),
+                    Some("xx".into()),
+                    None,
+                );
+                model.state = Some(Box::new(StubModel {
+                    has_mesh: true,
+                    bounds: None,
+                    supports_mixed: false,
+                    admits_mixed: false,
+                }));
+                let mut driver = qwen_driver();
+                driver.lives.push(None);
+                let mut sched = ContinuousBatchScheduler::new(2, 128);
+                let (tx, rx) = sync_channel(1);
+                let mut inbox = DaemonInbox::new(rx);
+                let request = |id: &str, max_tokens: usize| {
+                    let admission = batch_announce_terminal(id, attempt).unwrap();
+                    DaemonMsg::RegularWithAdmission(
+                        serde_json::json!({
+                            "type": "generate", "id": id, "attempt_id": attempt, "prompt": "xx",
+                            "serve_continuous_batch": true, "temperature": 0.0, "max_tokens": max_tokens,
+                        }),
+                        admission,
+                    )
+                };
+                if queued {
+                    inbox.push_front(request("queued", 1));
+                }
+                inbox.push_front(request("second", 1));
+                inbox.push_front(request("refused", 128));
+                let mut out = RecordStart {
+                    wire: Vec::new(),
+                    tx,
+                    arrival: Some(request("third", 1)),
+                    received_at_start: None,
+                };
+                let records = [LaneRecord {
+                    tag: 7,
+                    tokens: vec![0],
+                    required: 1,
+                    prompt_len: 0,
+                    media: hipfire_runtime::vision::MediaIdentity::empty(),
+                }];
+                let mut peer = PeerWait {
+                    records: if warm { &records } else { &[] },
+                    joint_rows: &|_| 128,
+                    received: None,
+                };
+                driver
+                    .arrivals(
+                        &mut sched,
+                        &mut model,
+                        &mut out,
+                        &mut inbox,
+                        Some(&mut peer),
+                    )
+                    .unwrap();
+                let events = lines(&out.wire);
+                assert_eq!(events[0]["class"], "context_length", "{events:?}");
+                assert_eq!(events[0]["id"], "refused");
+                assert_eq!(
+                    events.len(),
+                    2 + usize::from(queued),
+                    "attempt {attempt}: {events:?}, active={} queued={:?}",
+                    sched.active_count(),
+                    sched.inbox
+                );
+                assert_eq!(events[1]["id"], "second");
+                assert_eq!(
+                    out.received_at_start,
+                    Some(waits),
+                    "warm={warm} queued={queued}"
+                );
+                assert_eq!(peer.received.is_some(), waits);
+                if waits {
+                    assert!(matches!(inbox.try_recv(), Ok(DaemonMsg::ParseError(_))));
+                    inbox.push_front(peer.received.unwrap());
+                    driver
+                        .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
+                        .unwrap();
+                    assert_eq!(driver.lives[1].as_ref().unwrap().key.id, "third");
+                } else {
+                    let DaemonMsg::RegularWithAdmission(_, admission) = inbox.try_recv().unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert!(batch_clear_terminal_at_generation(
+                        "third", attempt, admission
+                    ));
+                }
+                assert_eq!(sched.active_count(), if warm { 1 } else { 2 });
+                for (idx, live) in driver.lives.iter().enumerate() {
+                    if let Some(live) = live {
+                        assert!(sched.abort_lane(idx, &live.key, live.admission));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
+        use lane_admission::StubModel;
 
         let mut sched = ContinuousBatchScheduler::new(4, 4096);
         let mut opted = StubModel {
