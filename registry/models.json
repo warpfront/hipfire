@@ -1742,12 +1742,12 @@
       "quant_recipe": "v3-awq-f1"
     },
     "lfm3:1.7b": {
-      "repo": "",
-      "file": "lfm3-1.7b.q8.hfq",
-      "size_gb": 1.9,
+      "repo": "hipfire-models/LFM3-1.7B",
+      "file": "lfm3-1.7b.mq4p",
+      "size_gb": 1.08,
       "min_vram_gb": 5.0,
-      "desc": "LiquidAI LFM3-1.7B hybrid conv/full-attn/sliding-attn text model (arch_id=26). Q8 HFQ; local-only until the quant is published. Routing-ready — product admission is owned by admissions.yml, not the registry.",
-      "quant_recipe": "q8"
+      "desc": "LiquidAI LFM3-1.7B text model for wave32 GPUs. Symmetric MQ4P with Q8 depthwise filters and tied embedding.",
+      "quant_recipe": "lfm3-1.7b-mq4p-rtn-symmetric/v1"
     },
     "raon-1-mini-preview": {
       "repo": "hipfire-models/raon-1-mini-preview",

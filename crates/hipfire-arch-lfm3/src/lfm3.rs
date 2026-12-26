@@ -57,6 +57,43 @@ fn read_tensor(hfq: &HfqFile, name: &str) -> Result<(u8, Vec<u8>), String> {
     Err(format!("lfm3: tensor not found in HFQ: {name}"))
 }
 
+fn validate_qt44_extent(data_len: usize, m: usize, k: usize) -> Result<(), String> {
+    if m == 0 || k == 0 || k % 256 != 0 {
+        return Err(format!(
+            "qt44 needs a non-empty weight and K divisible by 256, got [{m}, {k}]"
+        ));
+    }
+    let expected = m
+        .checked_mul(k / 256)
+        .and_then(|groups| groups.checked_mul(136))
+        .ok_or_else(|| format!("qt44 byte size overflows for [{m}, {k}]"))?;
+    if data_len != expected {
+        return Err(format!(
+            "qt44 weight has {data_len} bytes, expected {expected} for [{m}, {k}]"
+        ));
+    }
+    Ok(())
+}
+
+fn weight_dtype(qt: u8, wave32: bool) -> Result<DType, String> {
+    Ok(match qt {
+        3 => DType::Q8_0,
+        6 => DType::HFQ4G256,
+        8 => DType::HFQ6G256,
+        13 => DType::MQ4G256,
+        15 => DType::MQ6G256,
+        17 => DType::MQ3G256,
+        18 => DType::MQ2G256,
+        19 => DType::MQ2G256Lloyd,
+        20 => DType::MQ3G256Lloyd,
+        30 => DType::MQ4G256Lloyd,
+        44 if wave32 => DType::MQ4G256V2,
+        44 => return Err("lfm3: qt44 (MQ4G256V2) requires a wave32 GPU".to_string()),
+        1 => DType::F16,
+        other => return Err(format!("unsupported quant_type {other}")),
+    })
+}
+
 /// Load a 1D/raw F16/F32/Q8 vector → F32 GpuTensor with the given shape.
 /// LFM3 uses STANDARD RMSNorm (`weight * x̂`, no +1 offset — verified against
 /// `Lfm3RMSNorm`), so no offset is baked in. Also used for the depthwise conv
@@ -107,7 +144,6 @@ fn dequant_q8_0(data: &[u8]) -> Vec<f32> {
     out
 }
 
-/// quant_type → DType mapping (mirrors lfm2moe::wt_from_raw).
 fn wt_from_raw(
     gpu: &mut Gpu,
     qt: u8,
@@ -115,20 +151,10 @@ fn wt_from_raw(
     m: usize,
     k: usize,
 ) -> Result<WeightTensor, String> {
-    let dtype = match qt {
-        3 => DType::Q8_0,
-        6 => DType::HFQ4G256,
-        8 => DType::HFQ6G256,
-        13 => DType::MQ4G256,
-        15 => DType::MQ6G256,
-        17 => DType::MQ3G256,
-        18 => DType::MQ2G256,
-        19 => DType::MQ2G256Lloyd,
-        20 => DType::MQ3G256Lloyd,
-        30 => DType::MQ4G256Lloyd,
-        1 => DType::F16,
-        other => return Err(format!("unsupported quant_type {other}")),
-    };
+    if qt == 44 {
+        validate_qt44_extent(data.len(), m, k)?;
+    }
+    let dtype = weight_dtype(qt, gpu.arch_caps.is_wave32())?;
     let buf = gpu
         .upload_raw(data, &[data.len()])
         .map_err(|e| format!("upload_raw: {e:?}"))?;
@@ -611,20 +637,6 @@ fn wt_from_source_raw(
     m: usize,
     k: usize,
 ) -> Result<WeightTensor, String> {
-    let dtype = match qt {
-        3 => DType::Q8_0,
-        6 => DType::HFQ4G256,
-        8 => DType::HFQ6G256,
-        13 => DType::MQ4G256,
-        15 => DType::MQ6G256,
-        17 => DType::MQ3G256,
-        18 => DType::MQ2G256,
-        19 => DType::MQ2G256Lloyd,
-        20 => DType::MQ3G256Lloyd,
-        30 => DType::MQ4G256Lloyd,
-        1 => DType::F16,
-        other => return Err(format!("unsupported quant_type {other}")),
-    };
     let converted: Vec<u8>;
     let data: &[u8] = if qt == 1 && src_dtype == "BF16" {
         converted = bf16_bytes_to_f16(data);
@@ -632,20 +644,7 @@ fn wt_from_source_raw(
     } else {
         data
     };
-    let buf = gpu
-        .upload_raw(data, &[data.len()])
-        .map_err(|e| format!("upload_raw: {e:?}"))?;
-    Ok(WeightTensor {
-        buf,
-        gpu_dtype: dtype,
-        m,
-        k,
-        row_stride: 0,
-        awq_scale: None,
-        lloyd_lut_e4m3: None,
-        lloyd_lut_f16: None,
-        lloyd_lut_c16: None,
-    })
+    wt_from_raw(gpu, qt, data, m, k)
 }
 
 /// Load full LFM3 weights from a `&dyn ModelSource` (safetensors or HFQ).
@@ -1064,5 +1063,26 @@ impl Lfm3State {
         // LEAK-1: the 4-byte position scalar buffer was allocated in the
         // constructor but never freed (inherited from the lfm2moe template).
         let _ = gpu.hip.free(self.pos_buf);
+    }
+}
+
+#[cfg(test)]
+mod qt44_tests {
+    use super::*;
+
+    #[test]
+    fn qt44_maps_to_rotated_mq4v2_only_on_wave32() {
+        let dtype = weight_dtype(44, true).unwrap();
+        assert_eq!(dtype, DType::MQ4G256V2);
+        assert!(hipfire_dispatch::types::dtype_needs_rotation(dtype));
+        assert!(weight_dtype(44, false).is_err());
+        assert_eq!(weight_dtype(3, false).unwrap(), DType::Q8_0);
+    }
+
+    #[test]
+    fn qt44_checks_dual_half_group_extent() {
+        assert!(validate_qt44_extent(8_355_840, 7680, 2048).is_ok());
+        assert!(validate_qt44_extent(8_355_839, 7680, 2048).is_err());
+        assert!(validate_qt44_extent(136, 1, 257).is_err());
     }
 }

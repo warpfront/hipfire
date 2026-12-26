@@ -198,6 +198,25 @@ hipfire-quantize --input ./qwen3.8-27b --output qwen3.8-27b.mq4v2.base.hfq \
 #   --format mq3v2 --tier pro --fixed-tier lm_head:mq6v2,ssm_out:mq6v2
 ```
 
+### LFM3-1.7B text (arch 26)
+
+Use the direct quantizer on `LiquidAI/LFM3-1.7B`:
+
+```bash
+hipfire-quantize --input ./LFM3-1.7B --output lfm3-1.7b.mq4p \
+  --format mq4v2 --uniform --mq4v2-symmetric
+```
+
+`lfm3-1.7b-mq4p-rtn-symmetric/v1` uses round-to-nearest on the symmetric
+qt44 grid. It needs no calibration data. This dense recipe does not use
+the graded MoE recipe or `--tier pro`.
+
+- The 153 matrices use qt44. These include the input and output projections
+  for short convolution and the gates for both types of attention.
+- The tied embedding and the 13 depthwise filters use Q8. The runtime
+  reads each filter as coefficients, not as a rotated matrix.
+- The 119 norms use F16.
+
 ### Multi-slot (`serve.multi_slot`) recipe admissibility
 
 The experimental multi-slot engine admits projections PER SITE, not per
