@@ -2982,6 +2982,19 @@ struct RunStdout<W: Write> {
     line_ended: bool,
 }
 
+fn lfm3_reply(content: &str, started: bool) -> (&str, &str) {
+    if let Some((thought, answer)) = content.split_once("</think>") {
+        return (
+            thought.strip_prefix("<think>").unwrap_or(thought),
+            answer.trim_start_matches(['\r', '\n']),
+        );
+    }
+    if started || content.starts_with("<think>") {
+        return (content.strip_prefix("<think>").unwrap_or(content), "");
+    }
+    ("", content)
+}
+
 impl<W: Write> RunStdout<W> {
     fn new(out: W, stream: bool) -> Self {
         Self {
@@ -3014,18 +3027,11 @@ impl<W: Write> RunStdout<W> {
         Ok(())
     }
 
-    fn answer(&self, lfm3_text: bool) -> &str {
+    fn reply(&self, lfm3_text: bool) -> (&str, &str) {
         if let (true, Some(started)) = (lfm3_text, self.legacy_started_in_think) {
-            // LFM3 can emit a thought and its close even after a closed prompt.
-            // Split the buffered turn so token boundaries cannot split the marker.
-            if let Some((_, answer)) = self.content.split_once("</think>") {
-                return answer.trim_start_matches(['\r', '\n']);
-            }
-            if started || self.content.starts_with("<think>") {
-                return "";
-            }
+            return lfm3_reply(&self.content, started);
         }
-        &self.content
+        ("", &self.content)
     }
 
     fn print(&mut self, text: &str) -> std::io::Result<()> {
@@ -3035,6 +3041,29 @@ impl<W: Write> RunStdout<W> {
         }
         Ok(())
     }
+}
+
+fn write_run_output<W: Write>(
+    out: &mut W,
+    content: &str,
+    json: bool,
+    done: &serde_json::Value,
+) -> Result<()> {
+    if json {
+        serde_json::to_writer(
+            &mut *out,
+            &serde_json::json!({
+                "content": content,
+                "tokens": done.get("tokens").and_then(serde_json::Value::as_u64),
+                "tok_s": done.get("tok_s").and_then(serde_json::Value::as_f64),
+                "finish_reason": done.get("finish_reason"),
+            }),
+        )?;
+    } else {
+        out.write_all(content.as_bytes())?;
+    }
+    out.write_all(b"\n")?;
+    Ok(())
 }
 
 fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
@@ -3372,18 +3401,9 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(message) = spill.as_mut().and_then(spill::SpillMonitor::check) {
         spill::emit(&message);
     }
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "content": stdout.answer(lfm3_text),
-                "tokens": done.get("tokens").and_then(serde_json::Value::as_u64),
-                "tok_s": done.get("tok_s").and_then(serde_json::Value::as_f64),
-                "finish_reason": done.get("finish_reason"),
-            }))?
-        );
-    } else if args.no_stream {
-        println!("{}", stdout.answer(lfm3_text));
+    if args.json || args.no_stream {
+        let content = stdout.reply(lfm3_text).1;
+        write_run_output(&mut std::io::stdout().lock(), content, args.json, &done)?;
     } else if !stdout.line_ended {
         println!();
     }
@@ -11640,13 +11660,24 @@ mod tests {
     }
     /// Daemon events of one turn, `hipfire run` stdout fed through
     /// [`RunStdout`] (streamed or not): (stdout, content).
-    fn run_stdout_of(events: &[serde_json::Value], stream: bool) -> (String, String) {
+    fn run_stdout_of(
+        events: &[serde_json::Value],
+        stream: bool,
+        lfm3_text: bool,
+    ) -> (String, String) {
         let mut stdout = RunStdout::new(Vec::new(), stream);
         for event in events {
             stdout.on_event(event).unwrap();
         }
-        let content = stdout.answer(true).to_owned();
+        let content = stdout.reply(lfm3_text).1.to_owned();
         (String::from_utf8(stdout.out).unwrap(), content)
+    }
+
+    fn run_output_of(events: &[serde_json::Value], json: bool, done: &serde_json::Value) -> String {
+        let (_, content) = run_stdout_of(events, false, true);
+        let mut output = Vec::new();
+        write_run_output(&mut output, &content, json, done).unwrap();
+        String::from_utf8(output).unwrap()
     }
 
     #[test]
@@ -11660,19 +11691,62 @@ mod tests {
                 token("nk>Paris"),
                 serde_json::json!({"type": "commit_ready"}),
             ];
-            assert_eq!(run_stdout_of(&events, false).1, "Paris");
+            assert_eq!(run_stdout_of(&events, false, true).1, "Paris");
         }
         let mut start = serde_json::json!({"type": "gen_start", "started_in_think": true});
         let cut = [start.clone(), token("private")];
-        assert_eq!(run_stdout_of(&cut, false).1, "");
+        assert_eq!(run_stdout_of(&cut, false, true).1, "");
         start["started_in_think"] = false.into();
         assert_eq!(
-            run_stdout_of(&[start.clone(), token("Paris")], false).1,
+            run_stdout_of(&[start.clone(), token("Paris")], false, true).1,
             "Paris"
         );
         start["contract_version"] = 2.into();
         let literal = [start, token("literal </think>")];
-        assert_eq!(run_stdout_of(&literal, false).1, "literal </think>");
+        assert_eq!(run_stdout_of(&literal, false, true).1, "literal </think>");
+
+        let non_lfm3 = [
+            serde_json::json!({"type": "gen_start", "started_in_think": true}),
+            token("literal </think>"),
+        ];
+        assert_eq!(run_stdout_of(&non_lfm3, false, false).1, "literal </think>");
+    }
+
+    #[test]
+    fn lfm3_reply_keeps_reasoning_and_answer_separate() {
+        assert_eq!(
+            lfm3_reply("<think>private</think>\r\nParis", false),
+            ("private", "Paris")
+        );
+        assert_eq!(
+            lfm3_reply("private</think>Paris", false),
+            ("private", "Paris")
+        );
+        assert_eq!(lfm3_reply("private", true), ("private", ""));
+        assert_eq!(lfm3_reply("plain answer", false), ("", "plain answer"));
+    }
+
+    #[test]
+    fn lfm3_q8_reasoning_off_cutoff_and_complete_in_both_modes() {
+        // HIPF-1853: the 12-token prefix has no phase signal. At 512 the close identifies it.
+        let cutoff = "We need to compute 15 times 27.\n\nStep ";
+        let complete = "Thus, 15 × 27 = 405.</think>We need to compute \\(15 \\times 27\\).";
+        for (text, finish, answer) in [
+            (cutoff, "length", cutoff),
+            ("Paris", "length", "Paris"),
+            (complete, "stop", "We need to compute \\(15 \\times 27\\)."),
+        ] {
+            let events = [
+                serde_json::json!({"type": "gen_start", "started_in_think": false}),
+                serde_json::json!({"type": "token", "text": text}),
+            ];
+            let done = serde_json::json!({"finish_reason": finish});
+            assert_eq!(run_output_of(&events, false, &done), format!("{answer}\n"));
+            let output = run_output_of(&events, true, &done);
+            let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(json["content"], answer);
+            assert_eq!(json["finish_reason"], finish);
+        }
     }
 
     #[test]
@@ -11692,7 +11766,7 @@ mod tests {
             commit_ready.clone(),
         ];
         assert_eq!(
-            run_stdout_of(&thinking, true),
+            run_stdout_of(&thinking, true, true),
             ("The user wants a short poem.\n".to_owned(), String::new())
         );
         // Thinking then an answer: the stream prints both, in order, as
@@ -11705,7 +11779,7 @@ mod tests {
             commit_ready,
         ];
         assert_eq!(
-            run_stdout_of(&answered, true),
+            run_stdout_of(&answered, true, true),
             (
                 "Rain.Rain falls softly.\n".to_owned(),
                 "Rain falls softly.".to_owned()
@@ -11713,7 +11787,7 @@ mod tests {
         );
         // `--no-stream` / `--json` write nothing here and keep the answer.
         assert_eq!(
-            run_stdout_of(&answered, false),
+            run_stdout_of(&answered, false, true),
             (String::new(), "Rain falls softly.".to_owned())
         );
     }
@@ -18437,6 +18511,20 @@ effort = "high"
             }
         }]);
         body
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfm3_orphan_close_only_reclassifies_buffered_text() {
+        let h = Task11HttpHarness::spawn("lfm3-orphan");
+        let (status, json, text) = post_status(h.port(), &h.base_body("lfm3-orphan", false));
+        assert_eq!(status, 200, "{text}");
+        let message = &json["choices"][0]["message"];
+        assert_eq!(message["content"], "Paris", "{text}");
+        assert_eq!(message["reasoning_content"], "Paris", "{text}");
+
+        let stream = capture_stream(h.port(), h.base_body("lfm3-orphan", true)).unwrap();
+        assert_eq!(stream.content, "ParisParis");
     }
 
     /// Gemma 4 (legacy contract, two-phase terminal) must reach an HTTP

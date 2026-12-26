@@ -61,6 +61,14 @@ pub(crate) struct ThinkChannelRouter {
     semantic_reasoning: Option<bool>,
 }
 
+// A closed LFM3 prompt can still produce a thought without an opening marker.
+// Only a buffered response can use the later close to classify that prefix.
+fn finish_lfm3_reply(content: &mut String, reasoning: &mut String, started: bool) {
+    let (thought, answer) = crate::lfm3_reply(content, started);
+    reasoning.push_str(thought);
+    content.drain(..content.len() - answer.len());
+}
+
 impl ThinkChannelRouter {
     pub(crate) fn set_started_in_think(&mut self, started: bool) {
         self.in_think = started;
@@ -2286,7 +2294,7 @@ pub(crate) fn complete_request_attempt(
     // Acquire runtime, ensure model, and build the generate request while
     // holding the lock. Clone the engine handle before dropping the lock so
     // concurrent eligible requests can share the multiplexed transport.
-    let (generate, resolved, engine_clone, reasoning, tool_choice_policy) = {
+    let (generate, resolved, engine_clone, reasoning, tool_choice_policy, buffer_lfm3) = {
         let mut runtime = shared
             .runtime
             .lock()
@@ -2336,6 +2344,10 @@ pub(crate) fn complete_request_attempt(
                 .current_arch
                 .as_deref()
                 .is_some_and(|arch| arch.to_ascii_lowercase().contains("qwen"));
+        let buffer_lfm3 = runtime.current_arch.as_deref() == Some("lfm3")
+            && images_base64.is_empty()
+            && audio_base64.is_none()
+            && body.get("stream").and_then(serde_json::Value::as_bool) != Some(true);
         let normalized_messages = contract.messages;
         let conversation_messages = contract.conversation_messages;
         let tool_choice_policy = contract.tool_choice_policy;
@@ -2512,6 +2524,7 @@ pub(crate) fn complete_request_attempt(
             engine_clone,
             reasoning,
             tool_choice_policy,
+            buffer_lfm3,
         )
     };
     let (id, created) = identity.clone();
@@ -2524,6 +2537,7 @@ pub(crate) fn complete_request_attempt(
     fold.begin_attempt(&id, attempt_id);
     let mut contract_gate = StreamContractGate::new(id.clone(), attempt_id);
     let mut legacy_router = ThinkChannelRouter::default();
+    let mut lfm3_started = None;
     let mut legacy_content = String::new();
     let mut legacy_reasoning = String::new();
     let mut legacy_tool_calls: Vec<ToolCall> = Vec::new();
@@ -2622,6 +2636,9 @@ pub(crate) fn complete_request_attempt(
                         &mut legacy_reasoning,
                         &mut event_callback,
                     )?;
+                    if let Some(started) = lfm3_started {
+                        finish_lfm3_reply(&mut legacy_content, &mut legacy_reasoning, started);
+                    }
                     legacy_done = Some(staged.clone());
                     // The HTTP terminal is delivered here, not on the
                     // post-commit `done`, so calls staged on the payload must
@@ -2709,7 +2726,11 @@ pub(crate) fn complete_request_attempt(
                             .get("started_in_think")
                             .and_then(serde_json::Value::as_bool)
                         {
-                            legacy_router.set_started_in_think(started);
+                            if buffer_lfm3 && event.get("contract_version").is_none() {
+                                lfm3_started = Some(started);
+                            } else {
+                                legacy_router.set_started_in_think(started);
+                            }
                         }
                     }
                     Some("token") => {
@@ -2726,6 +2747,10 @@ pub(crate) fn complete_request_attempt(
                                     == Some(true)
                                 {
                                     legacy_router.push_semantic(text, true)
+                                } else if lfm3_started.is_some() {
+                                    legacy_content.push_str(text);
+                                    // Keep the first-token time and retry latch on the raw event.
+                                    return event_callback(event);
                                 } else {
                                     legacy_router.push(text)
                                 };
@@ -2857,6 +2882,9 @@ pub(crate) fn complete_request_attempt(
         });
     }
 
+    if let Some(started) = lfm3_started {
+        finish_lfm3_reply(&mut legacy_content, &mut legacy_reasoning, started);
+    }
     let mut done = legacy_done.unwrap_or(done);
     // Idempotent after a staged commit_ready; the live absorb for a legacy
     // stream that skipped staging and ended on a plain `done`.

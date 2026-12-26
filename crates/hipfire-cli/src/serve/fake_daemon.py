@@ -76,6 +76,7 @@ def scenario_from(req):
         "t22-gemma4-stop",
         "t22-gemma4-length",
         "t22-gemma4-tool",
+        "lfm3-orphan",
         "t20-gpu-poison",
         "t20-engine-quarantine",
         "t20-batch-poison",
@@ -190,8 +191,8 @@ def handle_generate(req):
         emit_correlated(dict(terminal, type="done"), rid, aid)
         return
 
-    if scenario in ("t22-gemma4-stop", "t22-gemma4-length", "t22-gemma4-tool"):
-        # Gemma 4 legacy contract (no contract_version in gen_start): tokens,
+    if scenario in ("t22-gemma4-stop", "t22-gemma4-length", "t22-gemma4-tool", "lfm3-orphan"):
+        # Legacy contract (no contract_version in gen_start): tokens,
         # then the two-phase commit_ready/commit handshake, then a done that
         # is byte-identical to commit_ready apart from `type`. Tool-call text
         # never reaches the wire as tokens; calls ride the terminal only.
@@ -219,6 +220,10 @@ def handle_generate(req):
                 "finish_reason": "tool_calls",
                 "calls": [{"name": "get_temperature", "arguments": {"city": "Oslo"}}],
             })
+        elif scenario == "lfm3-orphan":
+            terminal["tokens"] = 3
+            for text in ("Paris", "</think>", "Paris"):
+                emit_correlated({"type": "token", "text": text}, rid, aid)
         else:
             for text in ("391", "\n\nExplanation."):
                 emit_correlated({"type": "token", "text": text}, rid, aid)
@@ -640,7 +645,7 @@ for line in sys.stdin:
             continue
         out({
             "type": "loaded",
-            "arch": "fake",
+            "arch": "lfm3" if "lfm3-orphan" in MODEL_PATH else "fake",
             "dim": 1,
             "layers": 1,
             "vocab": 1,
