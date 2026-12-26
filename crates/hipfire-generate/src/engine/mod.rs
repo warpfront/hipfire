@@ -24,6 +24,7 @@
 
 pub mod chatml;
 mod deepseek4;
+mod deepseek_ep;
 pub mod gemma;
 pub mod glimmer;
 pub mod glimmer_spec;
@@ -31,7 +32,9 @@ pub mod inkling;
 pub mod lfm2;
 pub mod maple;
 pub mod mesh;
+mod minimax_ep;
 pub mod plain;
+mod qwen_ep;
 pub mod run;
 pub mod sched;
 pub mod serve;
@@ -132,6 +135,64 @@ pub fn fell_back(id: &str, step: Fallback, reason: &str) {
     );
 }
 
+/// Keep the singleton weights in EpState until a batch owns all rank devices.
+pub fn stage_ep_lanes(
+    m: &mut hipfire_loader::LoadedModel,
+    mut staging: hipfire_loader::batch_staging::BatchStaging,
+    requested: usize,
+    vmm: Option<hipfire_engine::scheduler::VmmBatchParams>,
+) -> hipfire_loader::batch_staging::BatchStaging {
+    use hipfire_loader::{EpArch, EpLanePool};
+    if requested <= 1
+        || m.ep.is_none()
+        || m.speculator.is_some()
+        || hipfire_runtime::config::get().engine_loop != Some(true)
+        || hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off
+    {
+        return staging;
+    }
+    let rows = vmm.map_or(0, |p| p.max_batch_tokens);
+    let mut ep = m.ep.take().expect("checked EP");
+    let pool: Result<Box<dyn EpLanePool>, _> = match ep.inner {
+        EpArch::Qwen35 { batch: Some(_), .. } if staging.ep => {
+            Ok(Box::new(qwen_ep::QwenEpLanes::new(ep.inner)))
+        }
+        EpArch::Minimax { .. } if rows >= requested => {
+            minimax_ep::MiniMaxEpLanes::stage(ep.inner, &mut ep.gpus, requested, m.max_seq)
+                .map(|p| Box::new(p) as Box<dyn EpLanePool>)
+        }
+        EpArch::Ds4 { .. } if rows >= requested => {
+            deepseek_ep::DeepseekEpLanes::stage(ep.inner, &mut ep.gpus, requested, m.max_seq)
+                .map(|p| Box::new(p) as Box<dyn EpLanePool>)
+        }
+        _ => {
+            m.ep = Some(ep);
+            return staging;
+        }
+    };
+    ep.inner = match pool {
+        Ok(mut pool) => {
+            let inner = pool.detach();
+            m.ep_lanes = Some(pool);
+            m.engine_lanes_declined = false;
+            if !staging.ep {
+                staging.capable = true;
+                staging.slots = requested;
+                staging.lane_capacity = m.max_seq;
+                staging.vmm = true;
+                staging.row_budget = rows;
+            }
+            inner
+        }
+        Err((inner, error)) => {
+            eprintln!("[engine] EP lanes declined: {error}; keeping sequential EP");
+            inner
+        }
+    };
+    m.ep = Some(ep);
+    staging
+}
+
 /// The load ack with `engine`: what this load runs on the engine loop, by
 /// the same admission a request meets, for a greedy request without
 /// constraints. `ar` and `verify` (`null` without a drafter) each say whether
@@ -149,6 +210,20 @@ pub fn loaded_ack(
         return ack;
     };
     v["engine"] = capabilities(m, gpu);
+    if m.ep_lanes.is_some() {
+        v["continuous_batch_route"] = "engine-lanes".into();
+        v["continuous_batch_history_capable"] = true.into();
+        v["continuous_batch_row_budget"] = v["engine"]["lanes"]["step_rows"].clone();
+        v["continuous_batch_spec"] = false.into();
+        v["continuous_batch_spec_mode"] = "off".into();
+        crate::batch::put_exact_ack(
+            &mut v,
+            hipfire_runtime::batch_exact::ExactAck {
+                exact: false,
+                exact_greedy: false,
+            },
+        );
+    }
     v.to_string()
 }
 
@@ -413,6 +488,17 @@ pub fn configure_load_replay_and_lanes(
         );
     }
     if hipfire_runtime::config::engine_loop() {
+        // A rank-local store can take a prompt directly even when the singleton
+        // has no MeshFamily. Check the actual store after batch staging.
+        if (runs_on_engine_explicit(crate::ar::GenerationRoute::Qwen4Ar)
+            && m.qwen4().is_some_and(|b| b.lane_topology() != "single"))
+            || (runs_on_engine_explicit(crate::ar::GenerationRoute::QwenAr)
+                && m.pp > 1
+                && m.qwen35().is_some()
+                && m.speculator.is_none())
+        {
+            return;
+        }
         if let Err(reason) = load_admits_default_route(m, gpu) {
             m.engine_lanes_declined = true;
             if matches!(arch, "qwen4" | "gemma4" | "inkling2" | "qwen35" | "lfm2moe") {
@@ -507,7 +593,10 @@ fn capabilities(
             .as_deref()
             .is_some_and(|state| state.session_cache_attached());
     let lanes = crate::batch::engine_lanes_route(m)
-        .and_then(|_| m.state.as_deref_mut()?.engine_lanes())
+        .and_then(|_| match m.ep_lanes.as_deref_mut() {
+            Some(pool) => pool.engine_lanes(),
+            None => m.state.as_deref_mut()?.engine_lanes(),
+        })
         .map_or(serde_json::Value::Null, |lanes| {
             serde_json::json!({
                 "capacity": lanes.lane_capacity(),

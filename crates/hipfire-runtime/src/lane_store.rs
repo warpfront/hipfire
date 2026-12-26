@@ -94,6 +94,30 @@ pub trait LaneEpoch {
 /// Lane-state hooks for [`MeshLanes`]: the family allocates and moves state;
 /// [`LaneEpoch`] supplies each step.
 pub trait LaneStateFamily: LaneEpoch {
+    /// Multi-rank backing that cannot park a one-owner resident state.
+    fn direct_slots(&self) -> Option<&DirectSlots> {
+        None
+    }
+    fn direct_prefill(
+        &mut self,
+        _gpus: &mut Gpus,
+        _prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        Err(LaneTransferError::Refused(
+            "no direct prompt backing".into(),
+        ))
+    }
+    fn direct_step(
+        &mut self,
+        _gpus: &mut Gpus,
+        _rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>> {
+        Err("no direct decode backing".into())
+    }
+    fn direct_reset(&mut self, _gpus: &mut Gpus, _tag: u64) -> Result<()> {
+        Err("no direct reset backing".into())
+    }
+
     /// Allocate the slot-owned bases. The store frees them after the
     /// family's non-owning views, including on a failed stage.
     fn lane_slots(&self, gpu: &mut Gpu, n: usize) -> Result<LaneSlots>;
@@ -380,6 +404,98 @@ pub fn lane_rows_exact(
         LanePhase::Decode if windows => true,
         _ => decode_lane_row_exact(shared, exact, phase, rows, class),
     })
+}
+
+/// Direct mesh lanes have one tag map across all ranks. Unlike a resident
+/// transfer, a prompt wave must claim every slot before any rank starts.
+pub struct DirectSlots {
+    tags: Vec<Option<u64>>,
+    max_seq: usize,
+}
+
+impl DirectSlots {
+    pub fn new(count: usize, max_seq: usize) -> Self {
+        Self {
+            tags: vec![None; count],
+            max_seq,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.tags.len()
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.tags.iter().filter(|tag| tag.is_none()).count()
+    }
+
+    pub fn lane(&self, tag: u64) -> Option<usize> {
+        self.tags.iter().position(|&held| held == Some(tag))
+    }
+
+    pub fn reserve(
+        &mut self,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<usize>, LaneTransferError> {
+        if prompts.len() > self.free_count() {
+            return Err(LaneTransferError::Refused(
+                "not enough free mesh lanes".into(),
+            ));
+        }
+        for (i, &(tag, prompt, remaining)) in prompts.iter().enumerate() {
+            if self.lane(tag).is_some() || prompts[..i].iter().any(|p| p.0 == tag) {
+                return Err(LaneTransferError::Refused(format!(
+                    "duplicate mesh request {tag}"
+                )));
+            }
+            if prompt.is_empty()
+                || remaining == 0
+                || prompt
+                    .len()
+                    .checked_add(remaining)
+                    .is_none_or(|n| n > self.max_seq)
+            {
+                return Err(LaneTransferError::Refused(format!(
+                    "request {tag} does not fit its lane"
+                )));
+            }
+        }
+        let free = self
+            .tags
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, t)| t.is_none());
+        let mut lanes = Vec::with_capacity(prompts.len());
+        for ((lane, slot), &(tag, ..)) in free.zip(prompts) {
+            *slot = Some(tag);
+            lanes.push(lane);
+        }
+        Ok(lanes)
+    }
+
+    pub fn resolve(&self, rows: &[(u64, u32, LanePick)]) -> Result<Vec<usize>> {
+        let mut lanes = Vec::with_capacity(rows.len());
+        for &(tag, _, pick) in rows {
+            if pick != LanePick::Top1 {
+                return Err("direct mesh lanes require greedy picks".into());
+            }
+            let lane = self
+                .lane(tag)
+                .ok_or_else(|| format!("no mesh lane holds request {tag}"))?;
+            if lanes.contains(&lane) {
+                return Err(format!("mesh lane {lane} appears twice"));
+            }
+            lanes.push(lane);
+        }
+        Ok(lanes)
+    }
+
+    /// Call only after every rank has reset the slot.
+    pub fn release(&mut self, tag: u64) -> Option<usize> {
+        let lane = self.lane(tag)?;
+        self.tags[lane] = None;
+        Some(lane)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1122,11 +1238,29 @@ fn refuse_park(error: LaneTransferError, unpark: impl FnOnce() -> Result<()>) ->
 }
 
 impl<F: LaneStateFamily> MeshLanes for F {
+    fn direct_lanes(&self) -> bool {
+        self.direct_slots().is_some()
+    }
+
+    fn release_direct(&mut self, gpus: &mut Gpus, tag: u64) -> Result<()> {
+        if self.direct_lanes() {
+            return self.direct_reset(gpus, tag);
+        }
+        self.free_lane(tag);
+        Ok(())
+    }
+
     fn lane_capacity(&self) -> usize {
+        if let Some(slots) = self.direct_slots() {
+            return slots.capacity();
+        }
         self.lane_store().map_or(0, LaneStore::capacity)
     }
 
     fn free_lanes(&self) -> usize {
+        if let Some(slots) = self.direct_slots() {
+            return slots.free_count();
+        }
         self.lane_store().map_or(0, LaneStore::free_count)
     }
 
@@ -1173,6 +1307,9 @@ impl<F: LaneStateFamily> MeshLanes for F {
     ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
         if prompts.is_empty() {
             return Err(LaneTransferError::Refused("no prompts to prefill".into()));
+        }
+        if self.direct_lanes() {
+            return self.direct_prefill(gpus, prompts);
         }
         let max_rows = MeshLanes::joint_prompt_rows(self, gpus);
         if max_rows == 0 {
@@ -1305,6 +1442,9 @@ impl<F: LaneStateFamily> MeshLanes for F {
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
+        if self.direct_lanes() {
+            return self.direct_step(gpus, rows);
+        }
         // The family's bindings borrow it whole: the store steps outside it.
         let mut store = self
             .lane_store_mut()
@@ -1345,7 +1485,7 @@ impl<F: LaneStateFamily> MeshLanes for F {
     }
 
     fn keeps_records(&self) -> bool {
-        LaneStateFamily::keeps_records(self)
+        !self.direct_lanes() && LaneStateFamily::keeps_records(self)
     }
 
     fn rewind_point(&self, tag: u64) -> Option<usize> {
@@ -1432,6 +1572,28 @@ mod tests {
     use crate::mesh_family::LanePick::{GreedyLogits, SampledLogits, SeededLogits, Top1};
     use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
     use LaneBackingPolicy::{ArenaCopy, DescriptorSwap};
+
+    #[test]
+    fn direct_slots_reserve_atomically_and_resolve_sparse_epochs_in_request_order() {
+        let mut slots = super::DirectSlots::new(3, 5);
+        let prompt = &[1, 2][..];
+        assert!(slots.reserve(&[(1, prompt, 3), (2, prompt, 4)]).is_err());
+        assert!(slots.reserve(&[(1, prompt, 3), (1, prompt, 2)]).is_err());
+        assert_eq!(
+            slots
+                .reserve(&[(1, prompt, 3), (2, prompt, 1), (3, prompt, 2)])
+                .unwrap(),
+            [0, 1, 2]
+        );
+        assert_eq!(slots.release(2), Some(1));
+        assert!(slots.resolve(&[(2, 1, Top1)]).is_err());
+        assert!(slots.resolve(&[(1, 1, Top1), (1, 2, Top1)]).is_err());
+        assert_eq!(
+            slots.resolve(&[(3, 1, Top1), (1, 2, Top1)]).unwrap(),
+            [2, 0]
+        );
+        assert_eq!(slots.reserve(&[(4, prompt, 2)]).unwrap(), [1]);
+    }
 
     fn store_with_tags(tags: &[Option<u64>]) -> LaneStore {
         LaneStore {

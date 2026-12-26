@@ -14,6 +14,13 @@ use hipfire_runtime::prompt_frame::{CachedAssistantTurn, ThinkMode, ToolCall};
 use hipfire_runtime::tokenizer::TokenTextStream;
 use std::io::{Stdout, Write};
 
+pub(super) fn eos(model: &LoadedModel) -> Option<u32> {
+    model
+        .deepseek4()
+        .map(|bundle| bundle.eos_tok)
+        .or_else(|| model.ep_lanes.as_ref().map(|_| model.deepseek4_eos_tok))
+}
+
 /// Render the singleton DSML prompt from the assigned request and its cache.
 pub fn render_request(
     model: &mut LoadedModel,
@@ -26,15 +33,12 @@ pub fn render_request(
         .tokenizer
         .as_ref()
         .ok_or_else(|| ("tokenizer missing".to_string(), "internal"))?;
-    let eos_tok = model
-        .deepseek4()
-        .map(|bundle| bundle.eos_tok)
-        .ok_or_else(|| {
-            (
-                "DeepSeek4 bundle missing on engine route".to_string(),
-                "internal",
-            )
-        })?;
+    let eos_tok = eos(model).ok_or_else(|| {
+        (
+            "DeepSeek4 bundle missing on engine route".to_string(),
+            "internal",
+        )
+    })?;
     let messages = hipfire_engine::prompt::parse_generate_messages(&req.original_msg)
         .map_err(|error| (format!("invalid messages field: {error}"), "validation"))?;
     let think_mode = req

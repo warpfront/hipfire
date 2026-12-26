@@ -7899,6 +7899,259 @@ pub fn forward_lane_rows(
     }
     Ok(logits)
 }
+/// One EP lane epoch: each rank runs the same row window over its own routed
+/// experts, then only the routed FFN partial is reduced before the shared
+/// expert output enters the HC mix.
+pub fn forward_lane_rows_ep(
+    gpus: &mut hipfire_runtime::multi_gpu::Gpus,
+    weights_per_rank: &[DeepseekV4Weights],
+    cfg: &DeepseekV4Config,
+    states_per_rank: &mut [Vec<&mut DeepseekV4State>],
+    pbs_per_rank: &mut [PrefillBatchScratch],
+    routed_partials: &[GpuTensor],
+    tokens: &[u32],
+) -> Result<Vec<u32>, String> {
+    let rows = tokens.len();
+    let ranks = gpus.devices.len();
+    if rows == 0
+        || weights_per_rank.len() != ranks
+        || states_per_rank.len() != ranks
+        || pbs_per_rank.len() != ranks
+        || routed_partials.len() != ranks
+        || states_per_rank.iter().any(|states| states.len() != rows)
+        || pbs_per_rank.iter().any(|pbs| rows > pbs.max_batch)
+    {
+        return Err(format!(
+            "invalid DeepSeek V4 EP lane shape: rows={rows}, ranks={ranks}, weights={}, state-ranks={}, PBS-ranks={}, partial-ranks={}",
+            weights_per_rank.len(),
+            states_per_rank.len(),
+            pbs_per_rank.len(),
+            routed_partials.len(),
+        ));
+    }
+    if gpus
+        .devices
+        .iter()
+        .any(|gpu| !gpu.arch_caps.is_gfx1151() || gpu.graphs.capture_mode)
+    {
+        return Err("DeepSeek V4 EP lanes require uncaptured gfx1151 ranks".into());
+    }
+    if weights_per_rank
+        .iter()
+        .any(|weights| weights.layers.len() != cfg.num_hidden_layers)
+    {
+        return Err("DeepSeek V4 EP lane weight layer count mismatch".into());
+    }
+    for (rank, weights) in weights_per_rank.iter().enumerate() {
+        for layer_idx in 0..cfg.num_hidden_layers {
+            let layer = weights.resolve_layer(layer_idx);
+            if layer.attn_tp_size != 1 || layer.shared_tp_size != 1 {
+                return Err(format!(
+                    "DeepSeek V4 EP lanes exclude attention/shared TP splits (rank {rank}, layer {layer_idx})"
+                ));
+            }
+        }
+    }
+    let partial_size = rows
+        .checked_mul(cfg.hidden_size)
+        .ok_or_else(|| "DeepSeek V4 EP lane partial size overflow".to_string())?;
+    for row in 0..rows {
+        let position = states_per_rank[0][row].n_tokens;
+        if tokens[row] as usize >= cfg.vocab_size
+            || position >= i32::MAX as u64
+            || position as usize >= cfg.max_position_embeddings
+            || states_per_rank
+                .iter()
+                .any(|rank_states| rank_states[row].n_tokens != position)
+        {
+            return Err(format!(
+                "invalid DeepSeek V4 EP lane token/position at row {row}: token={}, position={position}",
+                tokens[row],
+            ));
+        }
+    }
+    for (rank, states) in states_per_rank.iter().enumerate() {
+        if states.iter().any(|state| {
+            state.compressor_cache_placement != CompressorCachePlacement::Replicated
+                || state.compressor_cache_dtype != DType::F32
+                || state.dspark_capture_active
+        }) {
+            return Err(format!(
+                "DeepSeek V4 EP lanes require replicated F32 caches without DSpark capture (rank {rank})"
+            ));
+        }
+        if routed_partials[rank].numel() < partial_size {
+            return Err(format!(
+                "DeepSeek V4 EP lane routed partial on rank {rank} has {} elements, needs {partial_size}",
+                routed_partials[rank].numel(),
+            ));
+        }
+    }
+
+    for rank in 0..ranks {
+        gpus.devices[rank]
+            .bind_thread()
+            .map_err(|error| format!("DeepSeek V4 EP lane bind rank {rank}: {error:?}"))?;
+        let gpu = &mut gpus.devices[rank];
+        let pbs = &mut pbs_per_rank[rank];
+        for state in states_per_rank[rank].iter_mut() {
+            let required_tokens = (**state).n_tokens as usize + 1;
+            ensure_request_capacity(cfg, &mut **state, gpu, pbs, required_tokens)?;
+            for layer in 0..cfg.num_hidden_layers {
+                rows_program::ensure_rows_layer(
+                    cfg,
+                    &weights_per_rank[rank],
+                    &mut **state,
+                    gpu,
+                    layer,
+                )?;
+            }
+        }
+        lane_inputs::upload(cfg, gpu, pbs, tokens, states_per_rank[rank].as_slice())?;
+        let lanes: Vec<_> = states_per_rank[rank]
+            .iter()
+            .enumerate()
+            .map(|(row, state)| rows_program::Lane::new(cfg, pbs, &**state, row))
+            .collect();
+        let mut window = RowsWindow::new(pbs, 0, rows, tokens, true);
+        window.lanes = &lanes;
+        let embed = rows_program::embed_rows_program(cfg, &weights_per_rank[rank], window)?;
+        rows_program::run_rows(&embed, cfg, gpu, window, Observed::Embed)?;
+    }
+
+    let slots: Vec<_> = (0..ranks)
+        .map(|rank| RowSlots::new(cfg, &pbs_per_rank[rank], rows))
+        .collect();
+    for layer_idx in 0..cfg.num_hidden_layers {
+        for rank in 0..ranks {
+            gpus.devices[rank]
+                .bind_thread()
+                .map_err(|error| format!("DeepSeek V4 EP lane bind rank {rank}: {error:?}"))?;
+            let gpu = &mut gpus.devices[rank];
+            let weights = &weights_per_rank[rank];
+            let pbs = &pbs_per_rank[rank];
+            let lanes: Vec<_> = states_per_rank[rank]
+                .iter()
+                .enumerate()
+                .map(|(row, state)| rows_program::Lane::new(cfg, pbs, &**state, row))
+                .collect();
+            let mut window = RowsWindow::new(pbs, 0, rows, tokens, true);
+            window.lanes = &lanes;
+            let projection = rows_program::rows_projection(gpu, weights.mq2r_backend);
+            let mut attention = rows_program::RowsProgram::new();
+            rows_program::push_attention(
+                &mut attention,
+                cfg,
+                weights,
+                &*states_per_rank[rank][0],
+                gpu,
+                layer_idx,
+                window,
+                &slots[rank],
+                projection,
+            )?;
+            rows_program::push_mix(&mut attention, cfg, pbs, gpu, false, rows);
+            rows_program::run_rows(
+                &attention,
+                cfg,
+                gpu,
+                window,
+                Observed::Layer(layer_idx, weights.resolve_layer(layer_idx)),
+            )?;
+
+            gpu.zero_f32(&routed_partials[rank])
+                .map_err(|error| format!("zero DeepSeek V4 EP lane partial: {error:?}"))?;
+            let active_partial = routed_partials[rank].sub_offset(0, partial_size);
+            let mut ffn = rows_program::RowsProgram::new();
+            rows_program::push_ffn(
+                &mut ffn,
+                cfg,
+                weights.resolve_layer(layer_idx),
+                pbs,
+                gpu,
+                layer_idx,
+                window,
+                layer_idx < cfg.num_hash_layers,
+                projection,
+                weights.mq2r_backend,
+                Some(weights),
+                Some(&active_partial),
+            )?;
+            rows_program::run_rows(
+                &ffn,
+                cfg,
+                gpu,
+                window,
+                Observed::Layer(layer_idx, weights.resolve_layer(layer_idx)),
+            )?;
+        }
+
+        let partials: Vec<_> = routed_partials.iter().map(|partial| &partial.buf).collect();
+        gpus.all_reduce_sum_f32_peer_rooted(&partials, partial_size)
+            .map_err(|error| {
+                format!("DeepSeek V4 EP lane routed reduce L{layer_idx}: {error:?}")
+            })?;
+        for rank in 0..ranks {
+            gpus.devices[rank]
+                .bind_thread()
+                .map_err(|error| format!("DeepSeek V4 EP lane bind rank {rank}: {error:?}"))?;
+            let gpu = &mut gpus.devices[rank];
+            let active_partial = routed_partials[rank].sub_offset(0, partial_size);
+            let ffn_out = pbs_per_rank[rank].ffn_out_batch.sub_offset(0, partial_size);
+            gpu.add_inplace_f32(&ffn_out, &active_partial)
+                .map_err(|error| {
+                    format!("add DeepSeek V4 EP lane shared FFN L{layer_idx}: {error:?}")
+                })?;
+            let mut mix = rows_program::RowsProgram::new();
+            rows_program::push_mix(&mut mix, cfg, &pbs_per_rank[rank], gpu, true, rows);
+            let lanes: Vec<_> = states_per_rank[rank]
+                .iter()
+                .enumerate()
+                .map(|(row, state)| {
+                    rows_program::Lane::new(cfg, &pbs_per_rank[rank], &**state, row)
+                })
+                .collect();
+            let mut window = RowsWindow::new(&pbs_per_rank[rank], 0, rows, tokens, true);
+            window.lanes = &lanes;
+            rows_program::run_rows(
+                &mix,
+                cfg,
+                gpu,
+                window,
+                Observed::Layer(layer_idx, weights_per_rank[rank].resolve_layer(layer_idx)),
+            )?;
+        }
+    }
+
+    gpus.devices[0]
+        .bind_thread()
+        .map_err(|error| format!("DeepSeek V4 EP lane final bind rank 0: {error:?}"))?;
+    let picks = final_norm_and_argmax_all_batched(
+        cfg,
+        &weights_per_rank[0],
+        &mut *states_per_rank[0][0],
+        &pbs_per_rank[0],
+        &mut gpus.devices[0],
+        rows,
+    )?;
+    for rank in 0..ranks {
+        gpus.devices[rank]
+            .bind_thread()
+            .map_err(|error| format!("DeepSeek V4 EP lane sync bind rank {rank}: {error:?}"))?;
+        gpus.devices[rank]
+            .hip
+            .device_synchronize()
+            .map_err(|error| format!("DeepSeek V4 EP lane sync rank {rank}: {error:?}"))?;
+    }
+    gpus.take_device_wait_errors()
+        .map_err(|error| format!("DeepSeek V4 EP lane device wait: {error}"))?;
+    for states in states_per_rank {
+        for state in states {
+            state.n_tokens += 1;
+        }
+    }
+    Ok(picks)
+}
 
 /// Assemble the captured per-target-layer hidden states for batch position
 /// `batch_pos` into a contiguous `[n_target_layers * hidden]` tensor — the
@@ -8233,10 +8486,9 @@ pub fn forward_ep_prefill_batch_chunked(
                             rows_program::rows_projection(gpu, weights.mq2r_backend),
                             weights.mq2r_backend,
                             Some(weights),
+                            None,
                         )?;
                     }
-                    let observed = Observed::Layer(layer_idx, layer);
-                    rows_program::run_rows(&program, cfg, gpu, window(rank), observed)?;
                 }
             }
         }

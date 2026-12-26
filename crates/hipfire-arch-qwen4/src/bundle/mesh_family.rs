@@ -20,7 +20,7 @@ use hipfire_runtime::mesh_family::{
 use hipfire_runtime::multi_gpu::executor::{MeshStepBindings, Result};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::slot_batch::{
-    BatchStepPlan, RequestEpoch, RequestRows, RequestStepKind, RowRange,
+    BatchStepPlan, RequestAdvance, RequestEpoch, RequestRows, RequestStepKind, RowRange,
 };
 use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
@@ -119,6 +119,399 @@ impl Qwen4Bundle {
         let result = body(self, &mut forward);
         self.execution = Some(forward);
         result
+    }
+    /// Direct lane admission is replicated on EP and every PP band. It never
+    /// promotes or runs the resident request.
+    fn admit_direct_lane(
+        &mut self,
+        gpus: &mut Gpus,
+        epoch: RequestEpoch,
+        prompt: Vec<u32>,
+    ) -> Result<()> {
+        match self.lane_topology() {
+            "pp" => self
+                .pp_admit_lane(gpus, epoch, prompt)
+                .map(|_| ())
+                .map_err(text),
+            "ep" => {
+                let gpu = gpus
+                    .devices
+                    .first_mut()
+                    .ok_or("Qwen4 EP lanes need rank 0's device")?;
+                self.ep_admit_lane(gpu, epoch, prompt, None)
+                    .map(|_| ())
+                    .map_err(text)
+            }
+            _ => Err("direct lane admission needs a staged EP or PP mesh".into()),
+        }
+    }
+
+    fn release_direct_lane(&mut self, epoch: &RequestEpoch) -> Result<()> {
+        match self.lane_topology() {
+            "pp" => self.pp_free_lane_host(epoch).map_err(text),
+            "ep" => self.ep_free_lane(epoch).map_err(text),
+            _ => Err("direct lane release needs a staged EP or PP mesh".into()),
+        }
+    }
+
+    fn release_direct_lanes(&mut self, epochs: &[RequestEpoch]) -> Option<String> {
+        let mut first = None;
+        for epoch in epochs {
+            if let Err(error) = self.release_direct_lane(epoch) {
+                first.get_or_insert(error);
+            }
+        }
+        first
+    }
+
+    /// A prefill-only plan follows each lane's singleton tile boundaries. The
+    /// lane executor then runs those exact tiles on every EP rank or PP band.
+    fn direct_prefill_plan(
+        &mut self,
+        gpus: &mut Gpus,
+        epochs: &[RequestEpoch],
+    ) -> Result<BatchStepPlan> {
+        let lengths = if self.lane_topology() == "pp" {
+            let mut executor = self.pp_lane_executor(gpus).map_err(text)?;
+            epochs
+                .iter()
+                .map(|epoch| executor.exact_prefill_chunk_len(epoch))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+            epochs
+                .iter()
+                .map(|epoch| {
+                    let lane = store
+                        .lane(epoch)
+                        .ok_or_else(|| format!("joint prefill: lane {epoch:?} disappeared"))?;
+                    Ok(self.lane_prefill_tile_len(&lane.host.prompt, lane.host.prefilled))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+        let mut tiles = Vec::with_capacity(epochs.len());
+        for (&epoch, len) in epochs.iter().zip(lengths) {
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("joint prefill: lane {epoch:?} disappeared"))?;
+            if len == 0 {
+                return Err(format!("joint prefill: lane {epoch:?} has no tile left"));
+            }
+            tiles.push((lane.host.slot, epoch, lane.host.prefilled, len));
+        }
+        tiles.sort_unstable_by_key(|&(slot, ..)| slot);
+
+        let mut plan = BatchStepPlan::default();
+        plan.batch.m_per_slot = vec![0; store.max_lanes()];
+        for (slot, epoch, position, len) in tiles {
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("joint prefill: lane {epoch:?} disappeared"))?;
+            let end = position
+                .checked_add(len)
+                .ok_or("joint prefill: tile position overflow")?;
+            let tokens = lane
+                .host
+                .prompt
+                .get(position..end)
+                .ok_or("joint prefill: tile exceeds prompt")?;
+            let begin = plan.batch.tokens.len();
+            plan.batch.tokens.extend_from_slice(tokens);
+            for offset in 0..len {
+                let row_position = position
+                    .checked_add(offset)
+                    .ok_or("joint prefill: tile position overflow")?;
+                plan.batch
+                    .positions
+                    .push(i32::try_from(row_position).map_err(text)?);
+                plan.batch.row_slot.push(i32::try_from(slot).map_err(text)?);
+            }
+            plan.batch.m_per_slot[slot] = len;
+            plan.requests.push(RequestRows {
+                epoch,
+                rows: RowRange { begin, len },
+                kind: RequestStepKind::Prefill,
+            });
+            plan.prefill_rows += len;
+        }
+        Ok(plan)
+    }
+
+    fn direct_step(
+        &mut self,
+        gpus: &mut Gpus,
+        plan: &BatchStepPlan,
+    ) -> Result<Vec<RequestAdvance>> {
+        if self.lane_topology() == "pp" {
+            let mut executor = self.pp_lane_executor(gpus).map_err(text)?;
+            let output = match executor
+                .provision_step(plan)
+                .and_then(|()| executor.forward_step(plan))
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    executor.abort_step(plan);
+                    return Err(error);
+                }
+            };
+            return match executor.commit_step(plan, output) {
+                Ok(advances) => Ok(advances),
+                Err(error) => {
+                    executor.abort_step(plan);
+                    Err(error)
+                }
+            };
+        }
+        if self.lane_topology() == "ep" {
+            let gpu = gpus
+                .devices
+                .first_mut()
+                .ok_or("Qwen4 EP lanes need rank 0's device")?;
+            let output = match self
+                .ep_lane_provision_step(gpu, plan)
+                .and_then(|()| self.ep_lane_forward_step(gpu, plan))
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    self.ep_lane_abort_step(plan);
+                    return Err(error);
+                }
+            };
+            return match self.ep_lane_commit_step(gpu, plan, output) {
+                Ok(advances) => Ok(advances),
+                Err(error) => {
+                    self.ep_lane_abort_step(plan);
+                    Err(error)
+                }
+            };
+        }
+        Err("direct lane step needs a staged EP or PP mesh".into())
+    }
+
+    fn prefill_direct(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_seq = self.state.max_seq_len;
+        if prompts.iter().any(|(tag, prompt, remaining)| {
+            prompt.is_empty()
+                || prompt.len() > max_seq
+                || *remaining > max_seq.saturating_sub(prompt.len())
+                || prompts.iter().filter(|(other, _, _)| other == tag).count() > 1
+                || self
+                    .lanes()
+                    .is_some_and(|store| store.lane(&lane_epoch(*tag)).is_some())
+        }) {
+            return Err(LaneTransferError::Refused(
+                "direct joint prompts must be unique, cold, and fit their lane context".into(),
+            ));
+        }
+        if self.free_lanes() < prompts.len() {
+            return Err(LaneTransferError::Refused(
+                "no free lane for every direct joint prompt".into(),
+            ));
+        }
+
+        let mut admitted = Vec::with_capacity(prompts.len());
+        for &(tag, prompt, _) in prompts {
+            let epoch = lane_epoch(tag);
+            if let Err(error) = self.admit_direct_lane(gpus, epoch, prompt.to_vec()) {
+                let mut cleanup = admitted.clone();
+                cleanup.push(epoch);
+                return match self.release_direct_lanes(&cleanup) {
+                    None => Err(LaneTransferError::Refused(format!(
+                        "direct joint prompt admission: {error}"
+                    ))),
+                    Some(cleanup) => Err(LaneTransferError::Transferred(format!(
+                        "direct joint prompt admission: {error}; release: {cleanup}"
+                    ))),
+                };
+            }
+            admitted.push(epoch);
+        }
+
+        let result = (|| -> Result<Vec<DecodeOut>> {
+            let mut picks = vec![None; prompts.len()];
+            loop {
+                let pending: Vec<_> = admitted
+                    .iter()
+                    .copied()
+                    .filter(|epoch| {
+                        self.lanes()
+                            .and_then(|store| store.lane(epoch))
+                            .is_some_and(|lane| {
+                                lane.host.status == crate::lane::LaneStatus::Prefilling
+                            })
+                    })
+                    .collect();
+                if pending.is_empty() {
+                    break;
+                }
+                let plan = self.direct_prefill_plan(gpus, &pending)?;
+                let advances = self.direct_step(gpus, &plan)?;
+                for advance in advances {
+                    if let Some(pick) = advance.committed_ids.last().copied() {
+                        let index = prompts
+                            .iter()
+                            .position(|(tag, _, _)| *tag == advance.epoch.request_tag)
+                            .ok_or("direct joint prefill returned an unknown lane")?;
+                        picks[index] = Some(pick);
+                    }
+                }
+            }
+
+            for &(tag, _, remaining) in prompts {
+                if remaining == 0 {
+                    continue;
+                }
+                let epoch = lane_epoch(tag);
+                if self.lane_topology() == "pp" {
+                    match self.pp_lane_executor(gpus) {
+                        Ok(mut executor) => executor.map_ahead_decode(&epoch, remaining),
+                        Err(error) => eprintln!("  qwen4 PP lane map-ahead: {}", text(error)),
+                    }
+                } else if let Some(gpu) = gpus.devices.first_mut() {
+                    self.ep_lane_map_ahead_decode(gpu, &epoch, remaining);
+                }
+            }
+            picks
+                .into_iter()
+                .map(|pick| {
+                    pick.map(DecodeOut::Top1)
+                        .ok_or_else(|| "direct joint prefill did not complete every prompt".into())
+                })
+                .collect()
+        })();
+        match result {
+            Ok(outputs) => Ok(outputs),
+            Err(error) => match self.release_direct_lanes(&admitted) {
+                None => Err(LaneTransferError::Transferred(format!(
+                    "direct joint prefill: {error}"
+                ))),
+                Some(cleanup) => Err(LaneTransferError::Transferred(format!(
+                    "direct joint prefill: {error}; release: {cleanup}"
+                ))),
+            },
+        }
+    }
+
+    fn direct_step_lanes(
+        &mut self,
+        gpus: &mut Gpus,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+        if self.direct_mtp_lane_capacity() > 0 {
+            return Err("Qwen4 native-MTP lanes step in windows".into());
+        }
+        let mut slotted = Vec::with_capacity(rows.len());
+        for &(tag, token, pick) in rows {
+            if pick != LanePick::Top1 {
+                return Err("direct Qwen4 lanes support greedy top-1 picks only".into());
+            }
+            let epoch = lane_epoch(tag);
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("direct lane {tag} is not admitted"))?;
+            if lane.host.pending_seed != Some(token) {
+                return Err(format!(
+                    "direct lane {tag} token {token} is not its pending seed"
+                ));
+            }
+            slotted.push((lane.host.slot, epoch, token, lane.state.position));
+        }
+        slotted.sort_unstable_by_key(|&(slot, ..)| slot);
+        let mut plan = BatchStepPlan::default();
+        plan.batch.m_per_slot = vec![0; store.max_lanes()];
+        for (begin, (slot, epoch, token, position)) in slotted.iter().copied().enumerate() {
+            plan.batch.tokens.push(token);
+            plan.batch
+                .positions
+                .push(i32::try_from(position).map_err(text)?);
+            plan.batch.row_slot.push(i32::try_from(slot).map_err(text)?);
+            plan.batch.m_per_slot[slot] = 1;
+            plan.requests.push(RequestRows {
+                epoch,
+                rows: RowRange { begin, len: 1 },
+                kind: RequestStepKind::Ar,
+            });
+        }
+        plan.decode_rows = rows.len();
+        let advances = self.direct_step(gpus, &plan)?;
+        rows.iter()
+            .map(|&(tag, _, _)| {
+                advances
+                    .iter()
+                    .find(|advance| advance.epoch == lane_epoch(tag))
+                    .and_then(|advance| advance.committed_ids.last().copied())
+                    .map(DecodeOut::Top1)
+                    .ok_or_else(|| format!("direct lane {tag} committed no token"))
+            })
+            .collect()
+    }
+
+    fn direct_windows(
+        &mut self,
+        gpus: &mut Gpus,
+        rows: &[(u64, usize)],
+    ) -> Result<Vec<LaneWindow>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.lane_topology() != "ep" || self.direct_mtp_lane_capacity() == 0 {
+            return Err("direct speculative windows require EP native-MTP lanes".into());
+        }
+        let gpu = gpus
+            .devices
+            .first_mut()
+            .ok_or("Qwen4 EP lanes need rank 0's device")?;
+        if !self.ep_mesh_lanes_armed() {
+            self.ep_mesh_lanes_arm(gpu, 1)?;
+        }
+        let requests: Vec<_> = rows
+            .iter()
+            .map(|&(tag, drafts)| crate::ep_mesh_serve::MeshDecodeRequest {
+                epoch: lane_epoch(tag),
+                tokens_left: drafts.saturating_add(1),
+            })
+            .collect();
+        let (decoded, _) = self.ep_mesh_decode_step(gpu, &requests)?;
+        if decoded.len() != rows.len() {
+            return Err(format!(
+                "EP mesh windows returned {} lanes for {} requests",
+                decoded.len(),
+                rows.len()
+            ));
+        }
+        Ok(decoded
+            .into_iter()
+            .map(|window| LaneWindow {
+                ar: window.advance.verified_rows <= 1,
+                accepted: window.advance.accepted_drafts,
+                committed: window.advance.committed_ids,
+            })
+            .collect())
+    }
+    fn direct_mtp_lane_capacity(&self) -> usize {
+        if self.lane_topology() != "ep" {
+            return 0;
+        }
+        let Some(store) = self.lanes() else {
+            return 0;
+        };
+        store.spec().map_or(0, |spec| {
+            spec.spec_lanes
+                .unwrap_or(store.max_lanes())
+                .min(store.max_lanes())
+        })
     }
 
     /// Move the resident request into lane `tag` ([`Self::prepare_promotion`]
@@ -644,13 +1037,18 @@ fn lane_epoch(tag: u64) -> RequestEpoch {
     }
 }
 
-/// Qwen4's multi-request decode epoch: the fn-lanes executor's mixed-row step,
-/// AR rows on an AR store, native-MTP windows on an MTP store. A request
-/// enters through promotion (the resident state, and on an MTP store the
-/// drafter's state, swaps into the lane), the legacy promotion path.
+/// Qwen4's multi-request decode epoch. Single requests enter through
+/// promotion; direct EP/PP requests enter through `prefill_joint` and keep
+/// state in their rank/band lanes.
 impl MeshLanes for Qwen4Bundle {
     fn lane_capacity(&self) -> usize {
-        self.lanes().map_or(0, |store| store.max_lanes())
+        let Some(store) = self.lanes() else {
+            return 0;
+        };
+        match self.direct_mtp_lane_capacity() {
+            0 => store.max_lanes(),
+            native => native,
+        }
     }
 
     fn lane_rows(&self) -> usize {
@@ -658,8 +1056,19 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn free_lanes(&self) -> usize {
-        self.lanes()
-            .map_or(0, |store| store.max_lanes() - store.epochs().len())
+        self.lane_capacity()
+            .saturating_sub(self.lanes().map_or(0, |store| store.epochs().len()))
+    }
+    fn direct_lanes(&self) -> bool {
+        self.lane_topology() != "single"
+    }
+
+    fn release_direct(&mut self, _gpus: &mut Gpus, tag: u64) -> Result<()> {
+        if !self.direct_lanes() {
+            self.free_lane(tag);
+            return Ok(());
+        }
+        self.release_direct_lane(&lane_epoch(tag))
     }
 
     fn park(
@@ -671,6 +1080,12 @@ impl MeshLanes for Qwen4Bundle {
         seed: u32,
         remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
+        if self.direct_lanes() {
+            return Err(LaneTransferError::Refused(
+                "direct Qwen4 lanes take prompts through prefill_joint".into(),
+            ));
+        }
+
         // The lane's committed picks end with its pending seed.
         let mut generated = ran.to_vec();
         generated.push(seed);
@@ -692,6 +1107,10 @@ impl MeshLanes for Qwen4Bundle {
     /// mean time to first token alone. Such a prompt never runs an NPU trunk pair (the planner
     /// pairs only two chunks or more), so a loaded trunk does not change its singleton program.
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
+        if self.direct_lanes() {
+            return self.lanes().map_or(0, |_| self.state.max_seq_len);
+        }
+
         let gfx1151 = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151());
         joint_prompt_rows_for(
             gfx1151,
@@ -713,6 +1132,10 @@ impl MeshLanes for Qwen4Bundle {
         gpus: &mut Gpus,
         prompts: &[(u64, &[u32], usize)],
     ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        if self.direct_lanes() {
+            return self.prefill_direct(gpus, prompts);
+        }
+
         let most = self.joint_prompt_rows(gpus);
         if prompts
             .iter()
@@ -786,10 +1209,23 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn windows(&self) -> bool {
+        if self.direct_lanes() {
+            return self.direct_mtp_lane_capacity() > 0;
+        }
         self.lanes().is_some_and(|store| store.spec().is_some()) || self.dflash_windows()
     }
 
+    fn native_window(&self) -> Option<(&'static str, usize)> {
+        if !self.direct_lanes() || !self.windows() {
+            return None;
+        }
+        self.lanes()?.spec().map(|spec| ("mtp", spec.k))
+    }
+
     fn ar_lanes(&self) -> bool {
+        if self.direct_lanes() {
+            return !self.windows();
+        }
         self.lanes().is_some_and(|store| store.spec().is_none())
     }
 
@@ -804,6 +1240,10 @@ impl MeshLanes for Qwen4Bundle {
         keep: usize,
         drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
     ) -> bool {
+        if self.direct_lanes() {
+            return false;
+        }
+
         if self.state.position != position {
             return false;
         }
@@ -828,6 +1268,12 @@ impl MeshLanes for Qwen4Bundle {
         remaining: usize,
         request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
+        if self.direct_lanes() {
+            return Err(LaneTransferError::Refused(
+                "direct Qwen4 lanes do not park resident requests".into(),
+            ));
+        }
+
         let gpu = device(gpus)?;
         if self.dflash_windows() {
             // The request's draft context moves into the lane; its trunk
@@ -885,9 +1331,13 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn sampled_windows(&self) -> bool {
-        self.windows()
+        !self.direct_lanes()
+            && self.windows()
             && !self.dflash_windows()
             && self.lanes().is_some_and(|store| store.promotes_sampled())
+    }
+    fn keeps_records(&self) -> bool {
+        !self.direct_lanes()
     }
 
     /// The legacy fn-lanes window ([`crate::lane_exec::Qwen4LaneExecutor`]):
@@ -895,6 +1345,10 @@ impl MeshLanes for Qwen4Bundle {
     /// of them commits each lane's greedy accept. DFlash2 lanes draft on
     /// their own contexts first ([`Self::dflash_step`]).
     fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
+        if self.direct_lanes() {
+            return self.direct_windows(gpus, rows);
+        }
+
         if self.dflash_windows() {
             return self.dflash_step(device(gpus)?, rows);
         }
@@ -932,6 +1386,12 @@ impl MeshLanes for Qwen4Bundle {
         tokens: &[u32],
         mut drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
     ) -> std::result::Result<(), LaneTransferError> {
+        if self.direct_lanes() {
+            return Err(LaneTransferError::Refused(
+                "direct Qwen4 lanes cannot unpark into resident state".into(),
+            ));
+        }
+
         let gpu = device(gpus)?;
         let epoch = lane_epoch(tag);
         let session = self
@@ -1159,6 +1619,10 @@ impl MeshLanes for Qwen4Bundle {
         gpus: &mut Gpus,
         rows: &[(u64, u32, LanePick)],
     ) -> Result<Vec<DecodeOut>> {
+        if self.direct_lanes() {
+            return self.direct_step_lanes(gpus, rows);
+        }
+
         let gpu = device(gpus)?;
         let mut slotted = self
             .with_lanes(|store, _| {
@@ -1285,6 +1749,13 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn free_lane(&mut self, tag: u64) {
+        if self.direct_lanes() {
+            if let Err(error) = self.release_direct_lane(&lane_epoch(tag)) {
+                eprintln!("[engine] direct lane {tag} release: {error}");
+            }
+            return;
+        }
+
         if let Some(session) = self.session.as_mut() {
             session.drop_lane_mark(tag);
         }
@@ -1300,6 +1771,10 @@ impl MeshLanes for Qwen4Bundle {
     /// A DFlash2 lane whose draft context no longer holds the mark (its
     /// feature window moved past it) cannot rewind: `unpark` would refuse it.
     fn rewind_point(&self, tag: u64) -> Option<usize> {
+        if self.direct_lanes() {
+            return None;
+        }
+
         let at = self.session.as_ref()?.lane_mark(tag)?;
         match self.dflash_lanes.iter().find(|(t, _)| *t == tag) {
             Some((_, context)) => context.holds(at).then_some(at),
@@ -1308,6 +1783,9 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        if self.direct_lanes() {
+            return None;
+        }
         self.session.as_ref()?.mark_len(ran)
     }
 }
