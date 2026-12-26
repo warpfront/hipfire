@@ -1,0 +1,45 @@
+Q8G256 trunk-projection tile sweep (Qwen4-35B-A3B decode copies of the Q8_0 GDN / QSA projections)
+card: AMD Radeon AI PRO R9700 (gfx1201), ROCm 7.2.2, 2026-12-10
+method: standalone hipModule harness; the shipped gemv_q8_0 / gemv_q8_0_fast_r<R> objects
+(~/.hipfire/bin/kernels/compiled/gfx1201, beta 3b5f26fd9) against this branch's qwen4_gemv_q8g
+(hipcc --genco --offload-arch=gfx1201 -O3); the same int8 codes and f16 scales in both layouts;
+weights rotate over >= 320 MiB of copies (Infinity Cache 64 MiB, so every launch reads DRAM);
+per-launch time = hipGraph replay of one launch per copy, events around 4000 replays / copies.
+Stream-read roofline of the card in the same harness: 635 GB/s.
+columns: R = activation rows | q8_0 path today (R=1 gemv_q8_0, R>=2 gemv_q8_0_fast_r<R>) |
+Q8G256 one weight row per wave (o1) | two per wave (o2) | fastest tile and speed-up, us per launch
+
+== M=8192 K=2048 (17.83 MB)   us/launch: q8_0-path | q8g o1 | q8g o2 | best q8g speed-up
+  R=1     74.70 |    34.21 |    34.80 |  o1 2.18x
+  R=2     47.20 |    35.04 |    36.74 |  o1 1.35x
+  R=3     54.22 |    35.57 |    73.34 |  o1 1.52x
+  R=4     61.83 |    50.43 |    49.95 |  o2 1.24x
+  R=5     71.92 |    58.96 |    50.21 |  o2 1.43x
+  R=6     78.15 |    79.95 |    52.64 |  o2 1.48x
+  R=7     86.72 |   100.40 |    59.41 |  o2 1.46x
+  R=8     94.29 |   106.28 |    55.26 |  o2 1.71x
+== M=4096 K=2048 (8.91 MB)   us/launch: q8_0-path | q8g o1 | q8g o2 | best q8g speed-up
+  R=1     60.45 |    58.64 |    20.22 |  o2 2.99x
+  R=2     25.41 |    20.33 |    22.22 |  o1 1.25x
+  R=3     28.93 |    20.67 |    42.10 |  o1 1.40x
+  R=4     32.96 |    68.31 |    26.75 |  o2 1.23x
+  R=5     38.72 |    70.86 |    26.85 |  o2 1.44x
+  R=6     41.15 |    71.97 |    30.23 |  o2 1.36x
+  R=7     45.35 |    74.68 |    33.46 |  o2 1.36x
+  R=8     49.29 |    74.87 |    33.80 |  o2 1.46x
+
+K = 4096 after the chunked-x change (G >= 16 takes the chunked path from two rows):
+== M=2048 K=4096 (8.91 MB)   us/launch: q8_0-path | q8g o1 | q8g o2 | best q8g speed-up
+  R=1     50.65 |    19.69 |    20.59 |  o1 2.57x
+  R=2     26.35 |    51.21 |    23.14 |  o2 1.14x
+  R=3     28.87 |    51.42 |    24.82 |  o2 1.16x
+  R=4     31.96 |    51.37 |    26.85 |  o2 1.19x
+  R=5     37.54 |    51.41 |    27.86 |  o2 1.35x
+  R=6     40.91 |    51.27 |    29.92 |  o2 1.37x
+  R=7     45.33 |    51.38 |    32.63 |  o2 1.39x
+  R=8     48.95 |    51.54 |    33.41 |  o2 1.47x
+
+selection (trunk_tile, m >= Q8G_TRUNK_MIN_M = 2048 at K = 2048, every m at K = 4096):
+  R >= 4: o2 | K = 4096: R = 1 o1, R >= 2 o2 | K = 2048: R = 2, 3 o1; R = 1 o1 on [8192, 2048],
+  o2 on [4096, 2048]. The shorter K = 2048 weights (router 256, selector 1, shared gate / up 512
+  rows) keep their one-row-per-wave tile (Q8G_MULTI_TILE; receipt q8g_max_rows.json).
