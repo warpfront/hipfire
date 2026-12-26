@@ -2868,6 +2868,12 @@ pub const SITES: &[Site] = &[
         decisions: &["dflash-hidden-staging-recorded-copy"],
     },
     Site {
+        file: "hipfire-arch-qwen35/src/tiered.rs",
+        function: "forward_tiered_chunk",
+        occurrences: 3,
+        decisions: &["eager-only-refusals"],
+    },
+    Site {
         file: "hipfire-arch-qwen4/src/bundle/image_context.rs",
         function: "prepare_image_context",
         occurrences: 2,

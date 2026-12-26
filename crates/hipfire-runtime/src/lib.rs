@@ -121,6 +121,24 @@ pub mod slot_batch;
 pub mod spec;
 /// EAGLE draft heads as declared programs on runtime draft rounds.
 pub mod spec_eagle;
+/// Experimental host-history / bounded-device KV primitives; not a serve route.
+#[cfg(any(test, feature = "lab"))]
+pub mod tiered_kv;
+
+// The default workspace --lib suite also checks the lab receipt consumers.
+// The sampled guard tests require Linux process groups and fake sysfs.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tiered_receipt_tools() {
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tiered_kv");
+    let status = std::process::Command::new("python3")
+        .current_dir(scripts)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args(["-m", "unittest", "discover", "-p", "test_*.py"])
+        .status()
+        .expect("run the tiered KV receipt tests with Python 3");
+    assert!(status.success(), "tiered KV receipt tests: {status}");
+}
 
 pub mod hc8_sidecar;
 pub mod ngram_mod;
