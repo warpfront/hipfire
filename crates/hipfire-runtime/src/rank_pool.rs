@@ -22,12 +22,16 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-/// Stack of every rank worker thread: 8 MiB, the Linux main-thread default
-/// that rank 0 runs on. Peer ranks run the same load and forward code as rank
-/// 0, so they must not get less. std's 2 MiB spawn default (`RUST_MIN_STACK`)
-/// overflowed the Flash-Next EP2 peer rank at load in the official v0.4.6
-/// binaries, whose compiler laid out larger frames than a local build.
+/// Peer ranks run the same code as rank 0. Keep the Linux main stack default
+/// as a floor: the 2 MiB Rust default overflowed on Flash-Next EP2 in v0.4.6.
 const RANK_WORKER_STACK_BYTES: usize = 8 << 20;
+
+fn rank_worker_stack_bytes(rust_min_stack: Option<&str>) -> usize {
+    rust_min_stack
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default()
+        .max(RANK_WORKER_STACK_BYTES)
+}
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -269,7 +273,7 @@ impl<P: 'static> RankPool<P> {
     /// peer by calling `init(rank)` on its own thread, one rank at a time in
     /// ascending order. Returns once every peer exists, or the first
     /// construction error (after stopping the rest). Worker threads are named
-    /// `{thread_name}-rank{rank}` and get an 8 MiB stack.
+    /// `{thread_name}-rank{rank}` and get at least 8 MiB, or more if `RUST_MIN_STACK` requests it.
     /// `teardown` consumes a peer on its thread at close/drop.
     pub fn spawn(
         thread_name: &str,
@@ -291,6 +295,7 @@ impl<P: 'static> RankPool<P> {
             shared: shared.clone(),
             call: Mutex::new(()),
         };
+        let stack_bytes = rank_worker_stack_bytes(std::env::var("RUST_MIN_STACK").ok().as_deref());
         for (index, init) in inits.into_iter().enumerate() {
             let rank = index + 1;
             let (tx, rx) = channel();
@@ -299,7 +304,7 @@ impl<P: 'static> RankPool<P> {
             let baton = baton.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("{thread_name}-rank{rank}"))
-                .stack_size(RANK_WORKER_STACK_BYTES)
+                .stack_size(stack_bytes)
                 .spawn(move || worker_main(rank, init, rx, ready, shared, baton, teardown))
                 .map_err(|error| format!("spawn rank {rank} worker: {error}"))?;
             pool.workers.push(Worker {
@@ -547,6 +552,14 @@ pub fn agree<T: PartialEq + std::fmt::Debug>(what: &str, results: Vec<T>) -> Res
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn rank_stack_respects_larger_requests_without_lowering_the_floor() {
+        for value in [None, Some("invalid"), Some("2097152")] {
+            assert_eq!(rank_worker_stack_bytes(value), 8 << 20);
+        }
+        assert_eq!(rank_worker_stack_bytes(Some("67108864")), 64 << 20);
+    }
 
     struct Fake {
         rank: usize,
