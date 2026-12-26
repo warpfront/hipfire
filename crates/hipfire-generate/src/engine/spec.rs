@@ -214,7 +214,7 @@ impl Plan {
                 return plan;
             }
         }
-        let reused = if model.spec_session_reuse() && !has_media {
+        let reused = if !has_media && model.spec_session_reuse() {
             crate::qwen::plan_spec_session(model, drafter, prompt).map_or(0, |(_, start)| start)
         } else {
             model.session_plan_media(
