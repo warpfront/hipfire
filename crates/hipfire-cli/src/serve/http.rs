@@ -2157,6 +2157,7 @@ async fn handle_streaming(
             complete_request_cancellable(
                 &worker_shared,
                 &body,
+                true,
                 guard,
                 Some((sink.id.clone(), sink.created)),
                 &cancelled,
@@ -2260,6 +2261,7 @@ async fn handle_nonstreaming(
             complete_request_cancellable(
                 &shared_clone,
                 &body_for_worker,
+                false,
                 guard,
                 None,
                 &cancelled,
