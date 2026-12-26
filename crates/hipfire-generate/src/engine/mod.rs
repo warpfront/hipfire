@@ -399,7 +399,8 @@ fn auto_runs_engine(
 }
 
 fn qwen4_35b_auto_route(pp: usize, ep: bool, drafter: Option<&str>) -> bool {
-    pp == 1 && !ep && matches!(drafter, None | Some("mtp" | "dflash2"))
+    // Native MTP serializes concurrent requests on this profile (HIPF-1858).
+    pp == 1 && !ep && matches!(drafter, None | Some("dflash2"))
 }
 
 /// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
@@ -1573,13 +1574,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4_35b_auto_only_admits_single_device_ar_mtp_and_dflash2() {
-        for drafter in [None, Some("mtp"), Some("dflash2")] {
+    fn qwen4_35b_auto_only_admits_single_device_ar_and_dflash2() {
+        for drafter in [None, Some("dflash2")] {
             assert!(qwen4_35b_auto_route(1, false, drafter));
             assert!(!qwen4_35b_auto_route(2, false, drafter));
             assert!(!qwen4_35b_auto_route(1, true, drafter));
         }
         assert!(!qwen4_35b_auto_route(1, false, Some("dflash")));
+        assert!(!qwen4_35b_auto_route(1, false, Some("mtp")));
     }
 
     #[test]
