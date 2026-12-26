@@ -56,6 +56,7 @@
 //! band that holds target rings alone): its verify windows snapshot and roll
 //! the lane state back. See [`Qwen4LaneStore::state_mirror`].
 
+use crate::bundle::image_context::ImageContext;
 use crate::bundle::Qwen4Bundle;
 use crate::config::{LayerType, Qwen4Config};
 use crate::expert_arena::{ExpertArenaLayer, ExpertArenaPlan};
@@ -1539,6 +1540,20 @@ fn reset_cell_into(
     slot: usize,
     batch: &mut MemsetBatch,
 ) -> Result<(), String> {
+    // A reused cell never carries its previous request's mRoPE state into the
+    // new one. Fence before the free, as `clear_image_context` does: a failed
+    // forward may still have in-flight readers, so a failed fence retains
+    // ownership and fails the admission.
+    if cell.image.is_some() {
+        gpu.hip
+            .device_synchronize()
+            .map_err(|e| format!("admit: reset lane {slot} image fence: {e:?}"))?;
+    }
+    if let Some(image) = cell.image.take() {
+        image
+            .free(gpu)
+            .map_err(|e| format!("admit: reset lane {slot} image free: {e:?}"))?;
+    }
     cell.state
         .reset_into(gpu, batch)
         .map_err(|e| format!("admit: reset lane {slot}: {e}"))?;
@@ -1608,6 +1623,12 @@ fn placeholder_host(slot: usize) -> LaneHost {
 pub struct Qwen4LaneState {
     pub host: LaneHost,
     pub state: Qwen4State,
+    /// The mRoPE state of an image turn parked into this lane (moved in at
+    /// the promotion commit, moved back at an unpark). `None` on every text
+    /// lane. It outlives the request with the rest of the payload: a released
+    /// cell keeps it for a record continuation, and the next admission into
+    /// the cell frees it ([`reset_cell_into`]).
+    pub(crate) image: Option<ImageContext>,
     /// `Some` on every lane of a store staged with spec, `None` on AR lanes.
     pub spec: Option<LaneSpec>,
     /// The routed window between `draft_step` and `commit_step`.
@@ -1634,6 +1655,7 @@ impl LaneCell for Qwen4LaneState {
         Self {
             host,
             state,
+            image: None,
             spec,
             window: None,
             retained: None,
@@ -3342,6 +3364,20 @@ impl Qwen4LaneStore {
                             ));
                         }
                     }
+                    // A reused cell never carries its previous request's mRoPE
+                    // state into the promoted one (the fence discipline of
+                    // `reset_cell_into`; the trunk state itself is swapped in
+                    // whole at the commit).
+                    if cell.image.is_some() {
+                        gpu.hip.device_synchronize().map_err(|e| {
+                            format!("admit_promoted: lane {slot} image fence: {e:?}")
+                        })?;
+                    }
+                    if let Some(image) = cell.image.take() {
+                        image.free(gpu).map_err(|e| {
+                            format!("admit_promoted: lane {slot} image free: {e:?}")
+                        })?;
+                    }
                     cell.state.row_capture_armed = false;
                     cell.window = None;
                     cell.retained = None;
@@ -4037,7 +4073,14 @@ impl Qwen4LaneStore {
             }
         }
         for lane in table.into_cells() {
-            let Qwen4LaneState { state, spec, .. } = lane;
+            let Qwen4LaneState {
+                state, image, spec, ..
+            } = lane;
+            if let Some(image) = image {
+                if let Err(error) = image.free(gpu) {
+                    first.get_or_insert(format!("lane image mRoPE state: {error:?}"));
+                }
+            }
             if let Err(error) = state.free_gpu(gpu) {
                 first.get_or_insert(format!("lane state: {error}"));
             }

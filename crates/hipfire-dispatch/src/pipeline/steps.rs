@@ -1135,8 +1135,15 @@ fn execute_window<'a>(
                     .iter()
                     .take(crate::pipeline::qsa::core_lanes_group_max(gpu))
                     .map_while(|s| match s {
+                        // An op that carries image mRoPE terminates the group
+                        // instead of poisoning it: the multi-lane kernels have
+                        // no three-axis form, so that op runs on its own
+                        // through the per-op executor (which dispatches its
+                        // norm/pool rotations on `op.mrope`) while the text
+                        // ops around it keep the grouped launch.
                         Step::IndexedAttention(op)
                             if op.phase == MixerPhase::Core
+                                && op.mrope.is_none()
                                 && op.q_norm.buf.as_ptr() == first.q_norm.buf.as_ptr() =>
                         {
                             Some(op)

@@ -136,13 +136,9 @@ impl Qwen4Bundle {
         sampling: Option<crate::lane::LaneSampling>,
         request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
-        // Lane rows rotate at their KV position: an image turn's decode rows
-        // need `position + rope_delta`, so they stay on the resident state.
-        if self.image_context.is_some() {
-            return Err(LaneTransferError::Refused(
-                "park: an image turn stays on the resident state".into(),
-            ));
-        }
+        // An image turn parks with its mRoPE state: the commit moves the
+        // image context into the lane cell, whose rows rotate at
+        // `kv_pos + rope_delta` under the lane route's per-lane mRoPE.
         let epoch = lane_epoch(tag);
         let seed = *generated.last().ok_or("park: no pending seed")?;
         let position = prompt.len() + generated.len() - 1;
@@ -1190,6 +1186,12 @@ impl MeshLanes for Qwen4Bundle {
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
+            // An image turn's mRoPE state moves back to the resident owner
+            // with its trunk state, so the continued turn rotates as before.
+            if let Some(image) = lane.image.take() {
+                debug_assert!(bundle.image_context.is_none());
+                bundle.image_context = Some(image);
+            }
             owners_may_be_mutated = true;
             if let (Some(spec), Some(mtp)) = (lane.spec.as_mut(), bundle.mtp.as_mut()) {
                 std::mem::swap(&mut mtp.state, &mut spec.head);

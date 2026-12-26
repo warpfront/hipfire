@@ -67,7 +67,7 @@ pub use pp::{Qwen4PpLaneExecutor, Qwen4PpWindow};
 #[path = "bundle/mesh_family.rs"]
 mod mesh_family;
 
-mod image_context;
+pub(crate) mod image_context;
 use image_context::ImageContext;
 pub use image_context::ImageSpan;
 
@@ -6614,6 +6614,14 @@ impl Qwen4Bundle {
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
+            // An image turn carries its mRoPE state into the lane: the
+            // resident reset that follows the swap must not free it, and the
+            // lane's rows rotate with the same positions and delta. The
+            // admission cleared any stale image of a reused cell.
+            if let Some(image) = bundle.image_context.take() {
+                debug_assert!(lane.image.is_none());
+                lane.image = Some(image);
+            }
             if let (Some(spec), Some(mtp)) = (lane.spec.as_mut(), bundle.mtp.as_mut()) {
                 std::mem::swap(&mut mtp.state, &mut spec.head);
                 spec.draft = mtp.draft.request_state();
