@@ -5434,7 +5434,7 @@ fn stream_calibrated_experts(
         return Ok(());
     }
     for expert in 0..experts {
-        let record = if layer_has_records {
+        let record = if layer_has_matching_records {
             match layer {
                 Some(layer) => match active_set {
                     Some(set) => set

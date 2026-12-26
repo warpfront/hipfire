@@ -648,7 +648,10 @@ impl ExpertRecord {
                 if bytes.len() < HEADER_BYTES + 2 {
                     return Err("QXC1 v5 record truncated before codec tags".to_string());
                 }
-                Ok((tag_bits(bytes[HEADER_BYTES])?, tag_bits(bytes[HEADER_BYTES + 1])?))
+                Ok((
+                    tag_bits(bytes[HEADER_BYTES])?,
+                    tag_bits(bytes[HEADER_BYTES + 1])?,
+                ))
             }
             other => Err(format!("unsupported QXC1 version {other}")),
         }
@@ -1102,7 +1105,10 @@ mod tests {
                 down: dn,
             };
             let bytes = rec.encode();
-            assert_eq!(ExpertRecord::peek_matrix_bits(&bytes).unwrap(), expected_bits);
+            assert_eq!(
+                ExpertRecord::peek_matrix_bits(&bytes).unwrap(),
+                expected_bits
+            );
             assert_eq!(ExpertRecord::decode(&bytes).unwrap(), rec);
 
             // Truncated before codec tags.

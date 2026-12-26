@@ -252,12 +252,13 @@ impl HessianGeometry {
 
     /// Exact bytes of one layer's `L{LL}.acts` (`Q4AC`) file and host-RAM accumulation buffer
     /// for `tokens` captured tokens: 28-byte header + per-token F16 hidden (`hidden * 2`),
-    /// `top_k` `i32` expert IDs (`top_k * 4`), and `top_k` `f32` router weights (`top_k * 4`).
-    /// For Qwen4-35B-A3B (hidden=2048, top_k=8) over 131,072 tokens, this is ~1.015 GiB/layer
-    /// (~40.6 GiB host RAM for all 40 layers in a single pass).
+    /// `top_k` `u16` expert IDs (`top_k * 2`), and `top_k` `f32` router weights (`top_k * 4`).
+    /// For Qwen4-35B-A3B (hidden=2048, top_k=8) over 131,072 tokens, this is ~0.506 GiB/layer
+    /// (plus per-window staging; ~20-40 GiB host RAM for all 40 layers in a single pass depending
+    /// on total captured tokens).
     pub fn layer_acts_bytes(&self, tokens: u64) -> u64 {
         let per_token =
-            (self.hidden as u64) * 2 + (self.top_k as u64) * 4 + (self.top_k as u64) * 4;
+            (self.hidden as u64) * 2 + (self.top_k as u64) * 2 + (self.top_k as u64) * 4;
         28u64.saturating_add(tokens.saturating_mul(per_token))
     }
 
@@ -1060,7 +1061,16 @@ impl HessianCapture {
         for (layer, acc) in pass {
             let result = if failure.is_none() {
                 if cfg.weights.acts() {
-                    write_layer_acts(out_dir, layer, &acc, &geo, &cfg, windows_seen, windows_skipped, run)
+                    write_layer_acts(
+                        out_dir,
+                        layer,
+                        &acc,
+                        &geo,
+                        &cfg,
+                        windows_seen,
+                        windows_skipped,
+                        run,
+                    )
                 } else {
                     write_layer(
                         gpu,
@@ -1170,8 +1180,8 @@ fn write_layer_acts(
         .map_err(|e| format!("rename {} to {}: {e}", tmp_path.display(), path.display()))?;
     let receipt = serde_json::json!({
         "layer": layer,
-        "weights": cfg.weights.as_str(),
-        "split": cfg.split.as_str(),
+        "weights": cfg.weights.name(),
+        "split": cfg.split.name(),
         "window_tokens": cfg.window_tokens,
         "windows_seen": windows_seen,
         "windows_skipped": windows_skipped,
@@ -1189,8 +1199,13 @@ fn write_layer_acts(
     let json_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
     std::fs::write(&json_tmp, json_bytes)
         .map_err(|e| format!("write {}: {e}", json_tmp.display()))?;
-    std::fs::rename(&json_tmp, &json_path)
-        .map_err(|e| format!("rename {} to {}: {e}", json_tmp.display(), json_path.display()))?;
+    std::fs::rename(&json_tmp, &json_path).map_err(|e| {
+        format!(
+            "rename {} to {}: {e}",
+            json_tmp.display(),
+            json_path.display()
+        )
+    })?;
     Ok(receipt)
 }
 
@@ -2018,10 +2033,8 @@ mod tests {
 
     #[test]
     fn write_layer_acts_is_atomic_writes_receipt_and_refuses_overwrite() {
-        let dir = std::env::temp_dir().join(format!(
-            "hipfire-acts-capture-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hipfire-acts-capture-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let geo = HessianGeometry {
@@ -2043,12 +2056,10 @@ mod tests {
             down_unit: None,
             down_p2: None,
             acts_x_f16: vec![0x3c00u16; 2 * 8],
-            acts_ids: vec![0i32, 1, 2, 3],
+            acts_ids: vec![0u16, 1, 2, 3],
             acts_weights: vec![0.5f32; 4],
             tokens_accumulated: 2,
-            count: vec![0; 4],
-            count_even: vec![0; 4],
-            count_odd: vec![0; 4],
+            stats: RouteStats::new(4),
             windows_accumulated: 1,
             rows_this_window: 0,
         };

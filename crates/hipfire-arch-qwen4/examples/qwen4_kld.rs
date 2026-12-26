@@ -2297,9 +2297,7 @@ fn hessian(
         .map_err(|e| e.to_string())?;
     let passes = plan_passes(&layers, args.layers_per_pass);
     let geometry = capture.geometry();
-    let captured_windows = (0..n_chunk)
-        .filter(|&w| args.split.accumulates(w))
-        .count() as u64;
+    let captured_windows = (0..n_chunk).filter(|&w| args.split.accumulates(w)).count() as u64;
     let captured_tokens = captured_windows.saturating_mul(args.n_ctx as u64);
     let (acc_label, acc_gib, disk_gib) = if args.weights.acts() {
         let acts_bytes = geometry.layer_acts_bytes(captured_tokens);
