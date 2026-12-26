@@ -1538,6 +1538,9 @@ pub fn ep_emit_done(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
+    if crate::engine::ep::admits(m, route, false) {
+        pending_done["loop"] = "engine".into();
+    }
     // Canonical calls ride the staged terminal, as on the single-GPU Qwen AR.
     hipfire_engine::emit::stage_terminal_tool_calls(&mut pending_done, finish_reason, tool_calls);
     match await_client_terminal_commit(stdout, id, &pending_done) {
@@ -1816,7 +1819,11 @@ pub fn ep_emit_abort(
     completion_tokens: usize,
 ) {
     let epilogue = ep_reset_after_abort(m);
-    emit_cancel_after_rollback_for_route(route, stdout, id, completion_tokens, &epilogue);
+    if crate::engine::ep::admits(m, route, false) {
+        crate::engine::emit_mesh_cancel(route, stdout, id, completion_tokens, &epilogue);
+    } else {
+        emit_cancel_after_rollback_for_route(route, stdout, id, completion_tokens, &epilogue);
+    }
 }
 
 /// ds4 EP prefill + greedy decode.
@@ -2478,6 +2485,9 @@ fn ds4_ep_finish(
     });
     stage_terminal_tool_calls(&mut pending_done, finish_reason, &wire_tool_calls);
     let route = crate::ar::GenerationRoute::Deepseek4Ep;
+    if max_tokens > 0 && crate::engine::ep::admits(m, route, false) {
+        pending_done["loop"] = "engine".into();
+    }
     let decision = await_client_terminal_commit(stdout, id, &pending_done);
     let effects = decision.commit_effects(finish_reason == "tool_calls", store_cache);
     if !effects.emit_done {
@@ -8100,6 +8110,7 @@ pub fn generate_multi(
     };
 
     let prefill_tokens = new_tokens.len();
+    let cached_tokens = m.seq_pos;
     let t0 = Instant::now();
     if crate::engine::pp::run(
         m,
@@ -8938,6 +8949,7 @@ pub fn generate_multi(
         "tokens": generated,
         "tok_s": (tok_s * 10.0).round() / 10.0,
         "prefill_tokens": prefill_tokens,
+        "cached_tokens": cached_tokens,
         "prefill_ms": (prefill_s * 1000.0 * 10.0).round() / 10.0,
         "prefill_tok_s": (prefill_tok_s * 10.0).round() / 10.0,
         "decode_tok_s": (decode_tok_s * 10.0).round() / 10.0,

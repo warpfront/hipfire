@@ -5,7 +5,7 @@
 //! Explicit Qwen3.5 pipeline-parallel engine route.
 
 use super::chatml::{ChatMl, ChatMlStream, Host};
-use super::{drive, Emit, Exit, Finish, Forwards, Next, RequestRun, Verdict};
+use super::{drive_steps, Exit, Finish, Next, RequestRun, Verdict, Work};
 use crate::ar::GenerationRoute;
 use hipfire_arch_qwen35::qwen35::{self, DeltaNetState, Qwen35ScratchSet, Qwen35Weights};
 use hipfire_engine::emit::stage_terminal_tool_calls;
@@ -18,7 +18,6 @@ use hipfire_runtime::emit_text::currently_in_think;
 use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::{self, SamplerConfig};
-use std::cell::{Cell, RefCell};
 use std::io::{Stdout, Write};
 use std::ops::Range;
 use std::time::Instant;
@@ -121,7 +120,7 @@ pub(crate) fn run(
             eos: &eos,
             skip_eos_commit: false,
         };
-        let backend = RefCell::new(PpBackend {
+        let mut backend = PpBackend {
             gpus,
             weights: &bundle.weights,
             config: &bundle.config,
@@ -131,11 +130,8 @@ pub(crate) fn run(
             prompt: request.prompt,
             prompt_base,
             position: prompt_base,
-            pending_token: None,
             prompt_done: None,
-        });
-        let streamed = RefCell::new(Vec::new());
-        let force_answer_latched = Cell::new(false);
+        };
         let tool_call_pair = match (
             tokenizer.special_token_id("<tool_call>"),
             tokenizer.special_token_id("</tool_call>"),
@@ -171,8 +167,7 @@ pub(crate) fn run(
             request.max_tokens,
             sampler,
             request.seed,
-        )
-        .with_generated_only_penalties(true);
+        );
         let stream = ChatMlStream::new(&protocol, request.id);
         let mut emitter = PpEmit {
             protocol,
@@ -186,9 +181,7 @@ pub(crate) fn run(
                 t0: started,
             },
             stream,
-            streamed: &streamed,
-            backend: &backend,
-            force_answer_latched: &force_answer_latched,
+            streamed: Vec::new(),
             force_close_queued: false,
             latch_gen_mark: None,
             post_latch_answer_budget: hipfire_config::developer_var(
@@ -199,24 +192,61 @@ pub(crate) fn run(
             .unwrap_or(768),
             loop_guard,
         };
-        let mut forwards = PpForwards {
-            backend: &backend,
-            streamed: &streamed,
-            force_answer_latched: &force_answer_latched,
-            attractor_pairs: &attractor_pairs,
-            think_open,
-            vocab_size: bundle.config.vocab_size,
-        };
         crate::ar::emit_generation_start(
             GenerationRoute::PipelineParallel,
             emitter.host.out,
             request.id,
             request.started_in_think,
         );
-        let exit = drive(&mut run, &mut forwards, &mut emitter);
+        let exit = drive_steps(
+            &mut run,
+            &mut backend,
+            |_| check_abort(request.id),
+            |run, backend| {
+                match run.next_work() {
+                    Work::Prefill { rows } => {
+                        backend.prefill(rows)?;
+                        *emitter.host.seq_pos = prompt_len;
+                        emitter.host.conversation.extend_from_slice(request.prompt);
+                        let first = backend.pick(run, &[])?;
+                        backend.prompt_done = Some(Instant::now());
+                        run.apply_prefill_pick(prompt_len, first)
+                    }
+                    Work::Decode { token: Some(token) } => {
+                        // PP must write KV before it publishes a token.
+                        backend.advance(token)?;
+                        let (verdict, close) = emitter.emit(token)?;
+                        let next = if verdict == Verdict::Continue
+                            && run.remaining() > 1
+                            && close.is_empty()
+                            && run.forced.is_empty()
+                        {
+                            let blocked = &mut run.sampler.blocked_tokens;
+                            blocked.clear();
+                            sampler::collect_unclosed_attractor_blocks(
+                                &emitter.streamed,
+                                &attractor_pairs,
+                                20,
+                                2,
+                                blocked,
+                            );
+                            if emitter.latch_gen_mark.is_some() {
+                                blocked.extend(think_open);
+                            }
+                            Next::Top1(backend.pick(run, &emitter.streamed)?)
+                        } else {
+                            Next::Device
+                        };
+                        run.apply_decode(next, verdict, &close, &[]);
+                        Ok(())
+                    }
+                    _ => unreachable!("PP samples each pending token on the output owner"),
+                }
+            },
+        );
         // Legacy PP counts the committed EOT, unlike the usual engine metric.
-        let generated = streamed.borrow().len();
-        let prompt_done = backend.borrow().prompt_done;
+        let generated = emitter.streamed.len();
+        let prompt_done = backend.prompt_done;
         match exit {
             Exit::Finished(finish) => match emitter
                 .stream
@@ -226,7 +256,7 @@ pub(crate) fn run(
                         && emitter.host.conversation.last().copied() == request.im_end
                     {
                         for &token in request.newline {
-                            backend.borrow_mut().advance(token)?;
+                            backend.advance(token)?;
                             emitter.host.conversation.push(token);
                             *emitter.host.seq_pos += 1;
                         }
@@ -257,7 +287,7 @@ pub(crate) fn run(
                         rate(generated, decode_ms),
                         decode_ms,
                         prefill_ms,
-                        0,
+                        prompt_base,
                     );
                     done["loop"] = "engine".into();
                     stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
@@ -284,7 +314,7 @@ pub(crate) fn run(
         LoopResult::Done => {}
         LoopResult::Cancelled(generated) => {
             let epilogue = crate::common::reset_mesh_request_state(model, Some(gpu));
-            crate::common::emit_cancel_after_rollback_for_route(
+            crate::engine::emit_mesh_cancel(
                 GenerationRoute::PipelineParallel,
                 stdout,
                 request.id,
@@ -335,12 +365,11 @@ struct PpBackend<'a> {
     prompt: &'a [u32],
     prompt_base: usize,
     position: usize,
-    pending_token: Option<u32>,
     prompt_done: Option<Instant>,
 }
 
 impl PpBackend<'_> {
-    fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Vec<f32>), String> {
+    fn prefill(&mut self, rows: Range<usize>) -> Result<(), String> {
         if rows.start != self.position || rows.start < self.prompt_base {
             return Err(format!(
                 "pipeline prompt epoch at {} but the model is at {}",
@@ -365,22 +394,24 @@ impl PpBackend<'_> {
         )
         .map_err(|error| error.to_string())?;
         self.position = rows.end;
-        self.prompt_done = Some(Instant::now());
-        let output = self.gpus.output_device;
-        let _ = self.gpus.devices[output].bind_thread();
-        let logits = self.gpus.devices[output]
-            .download_f32(&self.scratch.per_device[output].logits)
-            .map_err(|error| error.to_string())?;
-        Ok((rows.end, logits))
+        Ok(())
     }
 
-    fn forward_token(&mut self, token: u32) -> Result<(), String> {
-        if self.pending_token.is_some() {
-            return Err("pipeline decode output was not consumed".into());
-        }
-        self.advance(token)?;
-        self.pending_token = Some(token);
-        Ok(())
+    fn pick(&mut self, run: &mut RequestRun, history: &[u32]) -> Result<u32, String> {
+        let output = self.gpus.output_device;
+        let gpu = &mut self.gpus.devices[output];
+        gpu.bind_thread().map_err(|error| error.to_string())?;
+        let scratch = &self.scratch.per_device[output];
+        Ok(sampler::sample(
+            gpu,
+            &scratch.logits,
+            &scratch.sample_buf,
+            &scratch.repeat_buf,
+            self.config.vocab_size,
+            history,
+            &run.sampler,
+            &mut run.rng,
+        ))
     }
 
     fn advance(&mut self, token: u32) -> Result<(), String> {
@@ -398,141 +429,29 @@ impl PpBackend<'_> {
         self.position += 1;
         Ok(())
     }
-
-    fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
-        let ran = self
-            .pending_token
-            .take()
-            .ok_or_else(|| "pipeline decode has no preceding forward".to_string())?;
-        if token != Some(ran) {
-            return Err("pipeline decode token differs from its forward".into());
-        }
-        let output = self.gpus.output_device;
-        let _ = self.gpus.devices[output].bind_thread();
-        if top1 {
-            let next = self.gpus.devices[output]
-                .argmax_f32(
-                    &self.scratch.per_device[output].logits,
-                    self.config.vocab_size,
-                )
-                .map_err(|error| error.to_string())?;
-            return Ok((ran, Next::Top1(next)));
-        }
-        let logits = self.gpus.devices[output]
-            .download_f32(&self.scratch.per_device[output].logits)
-            .map_err(|error| error.to_string())?;
-        Ok((ran, Next::Logits(logits)))
-    }
-
-    fn decode_with_blocks(
-        &mut self,
-        token: Option<u32>,
-        top1: bool,
-        blocked: &[u32],
-    ) -> Result<(u32, Next), String> {
-        if blocked.is_empty() {
-            return self.decode(token, top1);
-        }
-        let ran = self
-            .pending_token
-            .take()
-            .ok_or_else(|| "pipeline decode has no preceding forward".to_string())?;
-        if token != Some(ran) {
-            return Err("pipeline decode token differs from its forward".into());
-        }
-        let output = self.gpus.output_device;
-        let _ = self.gpus.devices[output].bind_thread();
-        let mut logits = self.gpus.devices[output]
-            .download_f32(&self.scratch.per_device[output].logits)
-            .map_err(|error| error.to_string())?;
-        for &blocked in blocked {
-            if let Some(logit) = logits.get_mut(blocked as usize) {
-                *logit = f32::NEG_INFINITY;
-            }
-        }
-        Ok((ran, Next::Logits(logits)))
-    }
 }
 
-struct PpForwards<'a, 'b> {
-    backend: &'a RefCell<PpBackend<'b>>,
-    streamed: &'a RefCell<Vec<u32>>,
-    force_answer_latched: &'a Cell<bool>,
-    attractor_pairs: &'a [(u32, u32)],
-    think_open: Option<u32>,
-    vocab_size: usize,
-}
-
-impl Forwards for PpForwards<'_, '_> {
-    fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
-        self.backend
-            .borrow_mut()
-            .prefill(rows)
-            .map(|(end, logits)| (end, Some(logits)))
-    }
-
-    fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
-        let history = self.streamed.borrow();
-        let mut blocked = Vec::new();
-        sampler::collect_unclosed_attractor_blocks(
-            &history,
-            self.attractor_pairs,
-            20,
-            2,
-            &mut blocked,
-        );
-        if self.force_answer_latched.get() {
-            if let Some(token) = self.think_open {
-                blocked.push(token);
-            }
-        }
-        let result = self
-            .backend
-            .borrow_mut()
-            .decode_with_blocks(token, top1, &blocked);
-        if let Ok((_, Next::Logits(logits))) = &result {
-            debug_assert_eq!(logits.len(), self.vocab_size);
-        }
-        result
-    }
-}
-
-struct PpEmit<'a, 'b> {
+struct PpEmit<'a> {
     protocol: ChatMl<'a>,
     host: Host<'a>,
     stream: ChatMlStream,
-    streamed: &'b RefCell<Vec<u32>>,
-    backend: &'b RefCell<PpBackend<'a>>,
-    force_answer_latched: &'b Cell<bool>,
+    streamed: Vec<u32>,
     force_close_queued: bool,
     latch_gen_mark: Option<usize>,
     post_latch_answer_budget: usize,
     loop_guard: hipfire_runtime::loop_guard::LoopGuard,
 }
 
-impl Emit for PpEmit<'_, '_> {
-    fn commit_prompt(&mut self) {
-        *self.host.seq_pos = self.host.prompt.len() + self.backend.borrow().prompt_base;
-        self.host.conversation.extend_from_slice(self.host.prompt);
-    }
-
+impl PpEmit<'_> {
     fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String> {
-        // The PP route writes KV before it publishes a token. Keep that order
-        // while the shared driver owns token classification and accounting.
-        self.backend.borrow_mut().forward_token(token)?;
-        let mut streamed = self.streamed.borrow_mut();
-        let (verdict, mut close) = self.stream.emit_with_pos(
-            &self.protocol,
-            &mut self.host,
-            &mut streamed,
-            token,
-            true,
-        )?;
+        let streamed = &mut self.streamed;
+        let (verdict, mut close) =
+            self.stream
+                .emit_with_pos(&self.protocol, &mut self.host, streamed, token, true)?;
         if verdict != Verdict::Continue {
             return Ok((verdict, close));
         }
         if check_force_answer(self.host.id) {
-            self.force_answer_latched.set(true);
             self.latch_gen_mark = Some(streamed.len());
         }
         if let Some(mark) = self.latch_gen_mark {
@@ -540,7 +459,7 @@ impl Emit for PpEmit<'_, '_> {
                 return Ok((Verdict::Stop, Vec::new()));
             }
         }
-        if self.force_answer_latched.get() {
+        if self.latch_gen_mark.is_some() {
             let raw = self.host.tokenizer.decode_bytes(&streamed);
             let in_think = currently_in_think(
                 std::str::from_utf8(&raw).unwrap_or(""),
@@ -568,18 +487,6 @@ impl Emit for PpEmit<'_, '_> {
             }
         }
         Ok((verdict, close))
-    }
-
-    fn history(&self) -> &[u32] {
-        self.host.conversation
-    }
-
-    fn aborted(&self) -> bool {
-        check_abort(self.host.id)
-    }
-
-    fn window_cap(&self) -> Option<usize> {
-        self.stream.window_cap(self.protocol.started_in_think)
     }
 }
 

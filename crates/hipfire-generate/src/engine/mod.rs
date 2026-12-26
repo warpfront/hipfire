@@ -137,6 +137,20 @@ pub fn fell_back(id: &str, step: Fallback, reason: &str) {
     );
 }
 
+pub(crate) fn emit_mesh_cancel(
+    route: crate::ar::GenerationRoute,
+    out: &mut impl std::io::Write,
+    id: &str,
+    generated: usize,
+    reset: &crate::common::RollbackEpilogue,
+) {
+    if reset.rolled_back {
+        crate::ar::emit_engine_cancel(route, out, id, generated);
+    } else {
+        crate::common::emit_cancel_after_rollback_for_route(route, out, id, generated, reset);
+    }
+}
+
 /// The load ack with `engine`: what this load runs on the engine loop, by
 /// the same admission a request meets, for a greedy request without
 /// constraints. `ar` and `verify` (`null` without a drafter) each say whether
@@ -538,9 +552,10 @@ fn capabilities(
         }
     };
     let session_reuse = m.deepseek4().is_some_and(|bundle| bundle.pbs.is_some())
-        || m.state
-            .as_deref()
-            .is_some_and(|state| state.session_cache_attached());
+        || (ar_route != GenerationRoute::PipelineParallel
+            && m.state
+                .as_deref()
+                .is_some_and(|state| state.session_cache_attached()));
     let lanes = crate::batch::engine_lanes_route(m)
         .and_then(|_| m.state.as_deref_mut()?.engine_lanes())
         .map_or(serde_json::Value::Null, |lanes| {
