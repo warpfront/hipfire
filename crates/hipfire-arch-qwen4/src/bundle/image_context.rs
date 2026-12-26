@@ -84,13 +84,21 @@ fn positions_for_image(
 }
 
 /// The `(start, len)` visual rows of a cold engine image prompt: exactly one
-/// framed image, all of its `visual_rows` embedding rows spliced at its slots,
-/// and a whole-prompt three-axis position schedule.
+/// framed image in a prompt of at most `max_seq_len` tokens, all of its
+/// `visual_numel / hidden_size` embedding rows spliced at its slots, and a
+/// whole-prompt three-axis position schedule.
 fn image_rows_from_plan(
     prompt: &[u32],
     plan: &EmbedSplicePlan,
-    visual_rows: usize,
+    visual_numel: usize,
+    hidden_size: usize,
+    max_seq_len: usize,
 ) -> Result<(usize, usize), BundleError> {
+    if prompt.len() > max_seq_len || visual_numel % hidden_size != 0 {
+        return Err(invalid(
+            "visual embedding width or context length is invalid",
+        ));
+    }
     let [span] = plan.spans() else {
         return Err(invalid("expected exactly one image span"));
     };
@@ -98,7 +106,7 @@ fn image_rows_from_plan(
         .mrope()
         .ok_or_else(|| invalid("image prefill carries no three-axis positions"))?;
     if span.emb_row_start != 0
-        || span.len != visual_rows
+        || span.len != visual_numel / hidden_size
         || plan.prompt_start() != 0
         || plan.prompt_end() != prompt.len()
         || mrope.positions.len() != prompt.len()
@@ -291,18 +299,13 @@ impl Qwen4Bundle {
         let Some(visual) = visual_embeds else {
             return Err(invalid("image prefill carries no visual rows"));
         };
-        let checked = image_rows_from_plan(prompt, &plan, visual.numel() / self.config.hidden_size)
-            .and_then(|rows| {
-                if prompt.len() > self.state.max_seq_len
-                    || visual.numel() != rows.1 * self.config.hidden_size
-                {
-                    return Err(invalid(
-                        "visual embedding width or context length is invalid",
-                    ));
-                }
-                Ok(rows)
-            });
-        let rows = match checked {
+        let rows = match image_rows_from_plan(
+            prompt,
+            &plan,
+            visual.numel(),
+            self.config.hidden_size,
+            self.state.max_seq_len,
+        ) {
             Ok(rows) => rows,
             Err(error) => {
                 let _ = gpu.free_tensor(visual);
@@ -463,6 +466,18 @@ mod tests {
         }
     }
 
+    const HIDDEN: usize = 4;
+
+    /// [`image_rows_from_plan`] of `visual_rows` whole rows in a context the
+    /// prompt fills.
+    fn rows_of(
+        prompt: &[u32],
+        plan: &EmbedSplicePlan,
+        visual_rows: usize,
+    ) -> Result<(usize, usize), BundleError> {
+        image_rows_from_plan(prompt, plan, visual_rows * HIDDEN, HIDDEN, prompt.len())
+    }
+
     #[test]
     fn rectangular_image_positions_and_decode_cursor() {
         let (prompt, span) = fixture();
@@ -519,7 +534,7 @@ mod tests {
     fn engine_plan_matches_legacy_positions() {
         let (prompt, span) = fixture();
         let plan = plan_for(&prompt, vec![whole_span()], true);
-        assert_eq!(image_rows_from_plan(&prompt, &plan, 6).unwrap(), (2, 6));
+        assert_eq!(rows_of(&prompt, &plan, 6).unwrap(), (2, 6));
         let legacy = positions_for_image(&prompt, span, 2).unwrap();
         let mrope = plan.mrope().unwrap();
         assert_eq!(mrope.positions, legacy.positions);
@@ -531,14 +546,14 @@ mod tests {
         let (prompt, _) = fixture();
         // No three-axis schedule.
         let plan = plan_for(&prompt, vec![whole_span()], false);
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // Rows covered by a reused prefix (offset embedding rows).
         let shifted = SpliceSpan {
             emb_row_start: 1,
             ..whole_span()
         };
         let plan = plan_for(&prompt, vec![shifted], true);
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // Two runs for one image.
         let halves = vec![
             SpliceSpan {
@@ -552,15 +567,15 @@ mod tests {
             },
         ];
         let plan = plan_for(&prompt, halves, true);
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // Fewer encoded rows than slots.
         let plan = plan_for(&prompt, vec![whole_span()], true);
-        assert!(image_rows_from_plan(&prompt, &plan, 5).is_err());
+        assert!(rows_of(&prompt, &plan, 5).is_err());
         // A second image-pad token outside the frame.
         let mut doubled = prompt.clone();
         doubled[10] = IMAGE_TOKEN_ID;
         let plan = plan_for(&doubled, vec![whole_span()], true);
-        assert!(image_rows_from_plan(&doubled, &plan, 6).is_err());
+        assert!(rows_of(&doubled, &plan, 6).is_err());
     }
 
     /// Each plan check alone refuses a plan the other checks would accept.
@@ -586,7 +601,7 @@ mod tests {
             n,
             schedule(0, n, DEFAULT_MROPE_SECTION),
         );
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // A plan that starts after slot 0 (a reused prefix); it still ends at
         // the prompt end and its schedule still has a row per prompt token.
         let plan = build(
@@ -595,7 +610,7 @@ mod tests {
             n - 1,
             schedule(1, n, DEFAULT_MROPE_SECTION),
         );
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // A plan that ends before the prompt end.
         let plan = build(
             vec![whole_span()],
@@ -603,7 +618,7 @@ mod tests {
             n - 1,
             schedule(0, n, DEFAULT_MROPE_SECTION),
         );
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // A position schedule shorter than the prompt.
         let plan = build(
             vec![whole_span()],
@@ -611,10 +626,10 @@ mod tests {
             n,
             schedule(0, n - 1, DEFAULT_MROPE_SECTION),
         );
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // A section other than the one the QSA mRoPE kernels read.
         let plan = build(vec![whole_span()], 0, n, schedule(0, n, [16, 8, 8]));
-        assert!(image_rows_from_plan(&prompt, &plan, 6).is_err());
+        assert!(rows_of(&prompt, &plan, 6).is_err());
         // The same plan with every bound right is accepted.
         let plan = build(
             vec![whole_span()],
@@ -622,6 +637,23 @@ mod tests {
             n,
             schedule(0, n, DEFAULT_MROPE_SECTION),
         );
-        assert_eq!(image_rows_from_plan(&prompt, &plan, 6).unwrap(), (2, 6));
+        assert_eq!(rows_of(&prompt, &plan, 6).unwrap(), (2, 6));
+    }
+
+    /// The context and row-width bounds of `begin_image_prompt` each refuse
+    /// alone a plan that every other check accepts.
+    #[test]
+    fn engine_plan_checks_context_and_row_width() {
+        let (prompt, _) = fixture();
+        let plan = plan_for(&prompt, vec![whole_span()], true);
+        let n = prompt.len();
+        // A prompt one token longer than the context.
+        assert!(image_rows_from_plan(&prompt, &plan, 6 * HIDDEN, HIDDEN, n - 1).is_err());
+        // Six whole rows and a partial row: the whole-row count still matches.
+        assert!(image_rows_from_plan(&prompt, &plan, 6 * HIDDEN + 1, HIDDEN, n).is_err());
+        assert_eq!(
+            image_rows_from_plan(&prompt, &plan, 6 * HIDDEN, HIDDEN, n).unwrap(),
+            (2, 6)
+        );
     }
 }
