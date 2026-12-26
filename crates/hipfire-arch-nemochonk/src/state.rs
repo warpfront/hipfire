@@ -9,8 +9,8 @@
 use crate::config::{FfnKind, MixerKind, NemochonkConfig};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
-/// Rows the scratch buffers are sized for (the 64-token chunk budget).
-const SCRATCH_ROWS: usize = 64;
+/// Largest prompt chunk in rows; every scratch buffer is sized for this many.
+pub(crate) const PROMPT_CHUNK_ROWS: usize = 256;
 /// Query rows the sparse-attention index scores at once.
 pub(crate) const INDEX_ROWS: usize = 8;
 
@@ -30,8 +30,8 @@ pub struct GdpRingState {
 }
 
 /// Named F32 scratch views over one exact-length arena plus the raw token-id
-/// buffer. Each view is sized for `SCRATCH_ROWS` rows and can be borrowed as
-/// row-exact sub-views.
+/// buffer. Each view is sized for `PROMPT_CHUNK_ROWS` rows and can be borrowed
+/// as row-exact sub-views.
 pub(crate) struct Scratch {
     arena: GpuTensor,
     pub(crate) token_ids: GpuTensor,
@@ -146,10 +146,10 @@ fn scratch_add(a: usize, b: usize, what: &str) -> Result<usize, String> {
 }
 
 /// Pure ordered scratch layout: `(name, F32 element count)`. The raw token-id
-/// buffer (`SCRATCH_ROWS * 4` bytes) is sized alongside the arena; `pos` holds
-/// one i32 position per scratch row.
+/// buffer (`PROMPT_CHUNK_ROWS * 4` bytes) is sized alongside the arena; `pos`
+/// holds one i32 position per scratch row.
 pub(crate) fn scratch_plan(cfg: &NemochonkConfig) -> Result<Vec<(&'static str, usize)>, String> {
-    let rows = SCRATCH_ROWS;
+    let rows = PROMPT_CHUNK_ROWS;
     let n_dsa = cfg.n_dsa();
     let n_gdp = cfg.n_gdp();
     let dsa_q = if n_dsa > 0 {
@@ -267,7 +267,7 @@ pub(crate) fn scratch_plan(cfg: &NemochonkConfig) -> Result<Vec<(&'static str, u
         ("ffn_mid", rows_of(ffn_mid, "FFN middle")?),
         ("shared_out", rows_of(cfg.dim, "MoE shared output")?),
         ("logits", cfg.vocab_size.max(1)),
-        ("pos", SCRATCH_ROWS),
+        ("pos", PROMPT_CHUNK_ROWS),
     ])
 }
 
@@ -279,7 +279,7 @@ fn scratch_bytes(cfg: &NemochonkConfig) -> Result<u64, String> {
     })?;
     elems
         .checked_mul(4)
-        .and_then(|v| v.checked_add((SCRATCH_ROWS as u64).checked_mul(4)?))
+        .and_then(|v| v.checked_add((PROMPT_CHUNK_ROWS as u64).checked_mul(4)?))
         .ok_or_else(|| "nemochonk: scratch byte size overflows".to_string())
 }
 
@@ -289,7 +289,7 @@ pub(crate) fn index_scratch_plan(
     cfg: &NemochonkConfig,
     max_ctx: usize,
 ) -> Result<Vec<(&'static str, usize)>, String> {
-    let rows = SCRATCH_ROWS;
+    let rows = PROMPT_CHUNK_ROWS;
     let ih = cfg.dsa.n_heads;
     let id = cfg.dsa.head_dim;
     let selected = scratch_mul(
@@ -471,7 +471,7 @@ impl Scratch {
             .iter()
             .try_fold(0usize, |acc, &(_, len)| scratch_add(acc, len, "arena"))?;
         let arena = alloc_f32(gpu, &[total], "scratch arena")?;
-        let token_ids = match gpu.alloc_tensor(&[SCRATCH_ROWS * 4], DType::Raw) {
+        let token_ids = match gpu.alloc_tensor(&[PROMPT_CHUNK_ROWS * 4], DType::Raw) {
             Ok(token_ids) => token_ids,
             Err(e) => {
                 let _ = gpu.free_tensor(arena);
@@ -668,7 +668,7 @@ impl NemochonkState {
         let result: Result<(), String> = (|| {
             scratch = Some(Scratch::alloc(gpu, cfg)?);
             if cfg.blocks.iter().any(|b| b.ffn == Some(FfnKind::Moe)) {
-                gpu.reserve_qwen4_moe_group_scratch(SCRATCH_ROWS, 10, cfg.moe.num_experts)
+                gpu.reserve_qwen4_moe_group_scratch(PROMPT_CHUNK_ROWS, 10, cfg.moe.num_experts)
                     .map_err(|e| format!("nemochonk: reserve MoE grouping scratch: {e:?}"))?;
             }
             if indexed {
@@ -863,6 +863,11 @@ mod tests {
         assert_eq!(bytes.max_ctx, 2048);
         assert_eq!(bytes.index_key_bytes, 0);
         assert_eq!(bytes.index_scratch_bytes, 0);
-        assert_eq!(bytes.total_bytes, 96_737_828);
+        let scratch = scratch_bytes(&cfg).expect("scratch bytes");
+        assert_eq!(bytes.scratch_bytes, scratch);
+        assert_eq!(
+            bytes.total_bytes,
+            33_554_432 + 25_165_824 + 6_488_064 + scratch
+        );
     }
 }

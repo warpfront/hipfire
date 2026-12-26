@@ -12,6 +12,7 @@
 use crate::bundle::NemochonkBundle;
 use crate::config::{FfnKind, MixerKind, NemochonkConfig};
 use crate::forward::{decode_device, prefill_device, prompt_chunk_limit};
+use crate::state::PROMPT_CHUNK_ROWS;
 use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
@@ -284,9 +285,9 @@ fn check_epoch(check: EpochCheck<'_>) -> Result<(), String> {
     {
         return Err("nemochonk mesh epoch: token outside the vocabulary".into());
     }
-    if rows > 64 {
+    if rows > PROMPT_CHUNK_ROWS {
         return Err(format!(
-            "nemochonk mesh epoch: {rows} rows exceed the 64-row limit"
+            "nemochonk mesh epoch: {rows} rows exceed the {PROMPT_CHUNK_ROWS}-row limit"
         ));
     }
     if check.poisoned {
@@ -609,7 +610,7 @@ mod tests {
     use crate::config::{NemochonkConfig, NANO_PARAMS_JSON};
     use crate::forward::{decode_step, prefill_device};
     use crate::small_model::SmallModelFile;
-    use crate::state::NemochonkState;
+    use crate::state::{NemochonkState, PROMPT_CHUNK_ROWS};
     use crate::weights::NemochonkWeights;
     use hipfire_dispatch::pipeline::step_graph::{ResourceClass, StateClass};
     use hipfire_runtime::device_mesh::DeviceMesh;
@@ -755,7 +756,11 @@ mod tests {
             chunks.push(rows);
             position += rows;
         }
-        assert_eq!(chunks, [64, 64, 2]);
+        let mut expected = vec![PROMPT_CHUNK_ROWS; 130 / PROMPT_CHUNK_ROWS];
+        if !130usize.is_multiple_of(PROMPT_CHUNK_ROWS) {
+            expected.push(130 % PROMPT_CHUNK_ROWS);
+        }
+        assert_eq!(chunks, expected);
 
         position = 0;
         let mut last = 0;
@@ -766,7 +771,10 @@ mod tests {
             position += rows;
         }
         assert_eq!(position, 2048);
-        assert_eq!(last, 64, "a full context ends on a full chunk");
+        assert_eq!(
+            last, PROMPT_CHUNK_ROWS,
+            "a full context ends on a full chunk"
+        );
 
         for prompt_len in [0, 2049] {
             let error = check_prompt_start(prompt_len, max_ctx, &cfg, false, 0)
@@ -801,8 +809,13 @@ mod tests {
             chunks.push(rows);
             position += rows;
         }
-        let mut expected = vec![64usize; 32];
-        expected.extend([64, 64, 24]);
+        let mut expected = vec![PROMPT_CHUNK_ROWS; cfg.dsa.topk / PROMPT_CHUNK_ROWS];
+        let mut remaining = 2200 - cfg.dsa.topk;
+        while remaining > 0 {
+            let take = remaining.min(PROMPT_CHUNK_ROWS);
+            expected.push(take);
+            remaining -= take;
+        }
         assert_eq!(chunks, expected);
         assert_eq!(position, 2200);
 
@@ -822,7 +835,7 @@ mod tests {
         let tokens = [3, 17, 42];
         let one = [3];
         let outside = [128];
-        let many = [0; 65];
+        let many = vec![0u32; PROMPT_CHUNK_ROWS + 1];
         let valid = EpochCheck {
             route: MeshRoute::Prefill,
             rows: 3,
@@ -906,8 +919,8 @@ mod tests {
             (
                 "row limit",
                 EpochCheck {
-                    rows: 65,
-                    route_rows: 65,
+                    rows: PROMPT_CHUNK_ROWS + 1,
+                    route_rows: PROMPT_CHUNK_ROWS + 1,
                     tokens: &many,
                     ..valid
                 },
@@ -1022,12 +1035,25 @@ mod tests {
         let decode = [3, 17, 42, 5, 60];
         let mesh = DeviceMesh::single().expect("one-owner mesh");
         Gpus::lend_single(&mut gpu, &mesh, bundle.config.n_layers, |gpus| {
-            // The reference uses the same 64 + 6 prefill cuts and one-row
-            // decode calls, with downloads only for the rows being compared.
+            // The reference uses the same `prompt_rows_at` prefill cuts and
+            // one-row decode calls, with downloads only for the rows being compared.
             let (expected_prompt, expected_decode) = {
                 let gpu = &mut gpus.devices[0];
                 bundle.state.reset(gpu).expect("reset reference state");
-                let chunks: [&[u32]; 2] = [&prompt[..64], &prompt[64..]];
+                let mut chunks = Vec::new();
+                let mut cut = 0;
+                while cut < prompt.len() {
+                    let rows = prompt_rows_at(
+                        &bundle.config,
+                        cut,
+                        prompt.len(),
+                        128,
+                        bundle.state.has_index,
+                    )
+                    .expect("reference prompt chunk rows");
+                    chunks.push(&prompt[cut..cut + rows]);
+                    cut += rows;
+                }
                 let mut base = 0;
                 let mut final_logits = None;
                 for chunk in chunks {

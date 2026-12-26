@@ -7,7 +7,7 @@ use crate::engine::prompt_rows_at;
 use crate::forward::{decode_device, decode_step, prefill_chunk};
 use crate::oracle::{forward_step, OracleState};
 use crate::small_model::SmallModelFile;
-use crate::state::NemochonkState;
+use crate::state::{NemochonkState, PROMPT_CHUNK_ROWS};
 use crate::weights::NemochonkWeights;
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::kv_backend::KvBackend;
@@ -600,11 +600,12 @@ fn sparse_prefill_matches_oracle_gpu() {
 fn sparse_chunk_beyond_topk_matches_oracle_gpu() {
     let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
     let topk = 16;
+    let max_ctx = topk + PROMPT_CHUNK_ROWS;
     let (fixture, weights, mut state) =
-        load_indexed_small_topk(&mut gpu, "sparse-chunk", topk, 128);
+        load_indexed_small_topk(&mut gpu, "sparse-chunk", topk, max_ctx);
     let cfg = &fixture.config;
     let vocab = cfg.vocab_size;
-    let tokens = random_tokens(80, vocab, 0x51a7_e003);
+    let tokens = random_tokens(max_ctx, vocab, 0x51a7_e003);
     let oracle_weights = fixture.oracle_weights();
     let mut oracle = OracleState::new(cfg);
     let mut references = Vec::with_capacity(tokens.len());
@@ -626,14 +627,14 @@ fn sparse_chunk_beyond_topk_matches_oracle_gpu() {
     )
     .expect("dense prefix prefill");
     assert_eq!(state.position, topk);
-    let chunk = &tokens[topk..topk + 64];
+    let chunk = &tokens[topk..topk + PROMPT_CHUNK_ROWS];
     let got_logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, topk, true)
-        .expect("64-row sparse chunk");
-    assert_eq!(got_logits.len(), 64 * vocab);
+        .expect("sparse chunk");
+    assert_eq!(got_logits.len(), PROMPT_CHUNK_ROWS * vocab);
     let got_hidden = gpu
-        .download_f32(&state.scratch.x.sub_offset(0, 64 * cfg.dim))
-        .expect("download 64-row sparse hidden");
-    for row in 0..64 {
+        .download_f32(&state.scratch.x.sub_offset(0, PROMPT_CHUNK_ROWS * cfg.dim))
+        .expect("download sparse hidden");
+    for row in 0..PROMPT_CHUNK_ROWS {
         let pos = topk + row;
         assert_vector_close(
             pos,
@@ -647,7 +648,7 @@ fn sparse_chunk_beyond_topk_matches_oracle_gpu() {
             &references[pos].logits,
         );
     }
-    assert_eq!(state.position, topk + 64);
+    assert_eq!(state.position, topk + PROMPT_CHUNK_ROWS);
 
     weights.free_gpu(&mut gpu);
     state.free_gpu(&mut gpu);

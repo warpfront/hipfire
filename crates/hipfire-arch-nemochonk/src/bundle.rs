@@ -77,7 +77,10 @@ pub fn load_nemochonk_bundle(
 mod tests {
     use super::*;
     use crate::config::NANO_PARAMS_JSON;
-    use crate::state::{context_limit, state_bytes as plan_state_bytes, state_bytes_at};
+    use crate::state::{
+        context_limit, scratch_plan, state_bytes as plan_state_bytes, state_bytes_at,
+        PROMPT_CHUNK_ROWS,
+    };
     use crate::weights::{config_entries, plan_load, LoadPlan, PlanEntry, TensorRole};
     use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqFile, HfqMemTensor};
     use hipfire_runtime::kv_backend::KvBackend;
@@ -161,6 +164,12 @@ mod tests {
 
     fn nano_config() -> NemochonkConfig {
         NemochonkConfig::from_json(NANO_PARAMS_JSON).expect("Nano params parse")
+    }
+
+    fn expected_scratch_bytes(cfg: &NemochonkConfig) -> u64 {
+        let plan = scratch_plan(cfg).expect("scratch plan");
+        let elems: u64 = plan.iter().map(|&(_, len)| len as u64).sum();
+        elems * 4 + (PROMPT_CHUNK_ROWS as u64) * 4
     }
 
     fn toy_config() -> NemochonkConfig {
@@ -376,15 +385,19 @@ mod tests {
     #[test]
     fn state_bytes() {
         let cfg = nano_config();
+        let scratch = expected_scratch_bytes(&cfg);
         let at = plan_state_bytes(&cfg, 2048, false).expect("state plan");
         assert_eq!(at.max_ctx, 2048);
         assert_eq!(at.attention_bytes, 33_554_432);
         assert_eq!(at.index_key_bytes, 0);
         assert_eq!(at.gdp_state_bytes, 25_165_824);
         assert_eq!(at.ring_bytes, 6_488_064);
-        assert_eq!(at.scratch_bytes, 31_529_508);
+        assert_eq!(at.scratch_bytes, scratch);
         assert_eq!(at.index_scratch_bytes, 0);
-        assert_eq!(at.total_bytes, 96_737_828);
+        assert_eq!(
+            at.total_bytes,
+            33_554_432 + 25_165_824 + 6_488_064 + scratch
+        );
 
         let small = plan_state_bytes(&cfg, 512, false).expect("small state plan");
         assert_eq!(small.max_ctx, 512);
@@ -407,6 +420,8 @@ mod tests {
     #[test]
     fn long_context_state_bytes() {
         let cfg = nano_config();
+        let scratch = expected_scratch_bytes(&cfg);
+        let rows = PROMPT_CHUNK_ROWS as u64;
         assert_eq!(context_limit(&cfg, false), 2048);
         assert_eq!(context_limit(&cfg, true), 1_048_576);
         for positions in [32_768usize, 131_072usize] {
@@ -415,10 +430,10 @@ mod tests {
             let attention = 8u64 * 2 * positions as u64 * 256 * 4;
             let index_keys = 8u64 * positions as u64 * 128 * 4;
             let index_scratch = {
-                let elems = 64u64 * 3072
-                    + 64 * 4 * 128
-                    + 64 * 128
-                    + 64 * 4
+                let elems = rows * 3072
+                    + rows * 4 * 128
+                    + rows * 128
+                    + rows * 4
                     + 8 * positions as u64
                     + 8 * 2048
                     + 2 * 2048 * 256;
@@ -428,7 +443,7 @@ mod tests {
             assert_eq!(at.index_key_bytes, index_keys);
             assert_eq!(at.gdp_state_bytes, 25_165_824);
             assert_eq!(at.ring_bytes, 6_488_064);
-            assert_eq!(at.scratch_bytes, 31_529_508);
+            assert_eq!(at.scratch_bytes, scratch);
             assert_eq!(at.index_scratch_bytes, index_scratch);
             assert_eq!(
                 at.total_bytes,
@@ -448,17 +463,20 @@ mod tests {
         assert_eq!(capped.max_ctx, 2048);
         assert_eq!(capped.index_key_bytes, 0);
         assert_eq!(capped.index_scratch_bytes, 0);
-        assert_eq!(capped.total_bytes, 96_737_828);
+        assert_eq!(
+            capped.total_bytes,
+            33_554_432 + 25_165_824 + 6_488_064 + scratch
+        );
 
         let indexed = plan_state_bytes(&cfg, 131_072, true).expect("indexed public sizing");
         assert_eq!(indexed.max_ctx, 131_072);
         assert_eq!(indexed.attention_bytes, 8u64 * 2 * 131_072 * 256 * 4);
         assert_eq!(indexed.index_key_bytes, 8u64 * 131_072 * 128 * 4);
         assert_eq!(indexed.index_scratch_bytes, {
-            let elems = 64u64 * 3072
-                + 64 * 4 * 128
-                + 64 * 128
-                + 64 * 4
+            let elems = rows * 3072
+                + rows * 4 * 128
+                + rows * 128
+                + rows * 4
                 + 8 * 131_072
                 + 8 * 2048
                 + 2 * 2048 * 256;

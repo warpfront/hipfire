@@ -5,12 +5,15 @@
 //! GPU forward chain for NemoChonk Nano: decode on the existing kernels.
 
 use crate::config::{FfnKind, MixerKind, NemochonkConfig};
-use crate::state::{context_limit, DsaKvState, GdpRingState, NemochonkState, INDEX_ROWS};
+use crate::state::{
+    context_limit, DsaKvState, GdpRingState, NemochonkState, INDEX_ROWS, PROMPT_CHUNK_ROWS,
+};
 use crate::weights::{
     DenseFfnWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
     NemochonkWeights,
 };
 use hipfire_runtime::llama::WeightTensor;
+use rdna_compute::gemm::{Bf16SmallRowsProfile, BF16_SMALL_ROWS_K_MULTIPLE};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Refuse positions at or beyond the model's context limit when the model has
@@ -32,15 +35,15 @@ pub fn check_position(cfg: &NemochonkConfig, has_index: bool, pos: usize) -> Res
     Ok(())
 }
 
-/// Largest prompt chunk starting at `pos`: at most 64 rows, never crossing
-/// `dsa.topk` so each chunk is entirely dense or entirely sparse.
+/// Largest prompt chunk starting at `pos`: at most `PROMPT_CHUNK_ROWS` rows,
+/// never crossing `dsa.topk` so each chunk is entirely dense or entirely sparse.
 pub fn prompt_chunk_limit(
     cfg: &NemochonkConfig,
     has_index: bool,
     pos: usize,
 ) -> Result<usize, String> {
     if cfg.n_dsa() == 0 {
-        return Ok(64);
+        return Ok(PROMPT_CHUNK_ROWS);
     }
     let limit = context_limit(cfg, has_index);
     if pos >= limit {
@@ -55,9 +58,9 @@ pub fn prompt_chunk_limit(
     }
     let topk = cfg.dsa.topk;
     if pos < topk {
-        Ok(64.min(topk - pos))
+        Ok(PROMPT_CHUNK_ROWS.min(topk - pos))
     } else {
-        Ok(64.min(limit - pos))
+        Ok(PROMPT_CHUNK_ROWS.min(limit - pos))
     }
 }
 
@@ -72,11 +75,13 @@ fn check_chunk(
 ) -> Result<(), String> {
     let rows = tokens.len();
     if rows == 0 {
-        return Err("nemochonk: prompt chunk is empty; need 1 to 64 tokens".to_string());
-    }
-    if rows > 64 {
         return Err(format!(
-            "nemochonk: prompt chunk has {rows} tokens; at most 64 tokens are supported"
+            "nemochonk: prompt chunk is empty; need 1 to {PROMPT_CHUNK_ROWS} tokens"
+        ));
+    }
+    if rows > PROMPT_CHUNK_ROWS {
+        return Err(format!(
+            "nemochonk: prompt chunk has {rows} tokens; at most {PROMPT_CHUNK_ROWS} tokens are supported"
         ));
     }
     if base != position {
@@ -226,8 +231,10 @@ fn q8_projection(
     y: &GpuTensor,
     rows: usize,
 ) -> Result<(), String> {
-    if rows == 0 || rows > 64 {
-        return Err(format!("Q8_0 projection supports 1 to 64 rows, got {rows}"));
+    if rows == 0 || rows > PROMPT_CHUNK_ROWS {
+        return Err(format!(
+            "Q8_0 projection supports 1 to {PROMPT_CHUNK_ROWS} rows, got {rows}"
+        ));
     }
     if w.gpu_dtype != DType::Q8_0 {
         return Err(format!(
@@ -276,6 +283,19 @@ fn q8_projection(
     Ok(())
 }
 
+/// The small-rows BF16 kernel profile for `rows` activation rows, or `None`
+/// when the batched kernel should run instead. The kernels require `k` to be a
+/// multiple of `BF16_SMALL_ROWS_K_MULTIPLE`; the smallest tiled profile covers
+/// the remaining multi-row shapes, while a single row stays on `gemv_bf16_xf32`.
+fn bf16_small_rows_profile(rows: usize, k: usize) -> Option<Bf16SmallRowsProfile> {
+    if k == 0 || !k.is_multiple_of(BF16_SMALL_ROWS_K_MULTIPLE) {
+        return None;
+    }
+    [Bf16SmallRowsProfile::Rows8, Bf16SmallRowsProfile::Rows4]
+        .into_iter()
+        .find(|profile| rows >= profile.rows())
+}
+
 fn bf16_projection(
     gpu: &mut Gpu,
     w: &WeightTensor,
@@ -283,8 +303,10 @@ fn bf16_projection(
     y: &GpuTensor,
     rows: usize,
 ) -> Result<(), String> {
-    if rows == 0 || rows > 64 {
-        return Err(format!("BF16 projection supports 1 to 64 rows, got {rows}"));
+    if rows == 0 || rows > PROMPT_CHUNK_ROWS {
+        return Err(format!(
+            "BF16 projection supports 1 to {PROMPT_CHUNK_ROWS} rows, got {rows}"
+        ));
     }
     if w.gpu_dtype != DType::BF16 {
         return Err(format!(
@@ -311,6 +333,9 @@ fn bf16_projection(
     }
     if rows == 1 {
         gpu.gemv_bf16_xf32(&w.buf, x, y, w.m, w.k)
+            .map_err(|e| format!("{e:?}"))
+    } else if let Some(profile) = bf16_small_rows_profile(rows, w.k) {
+        gpu.gemm_bf16_small_rows(&w.buf, x, y, w.m, w.k, rows, profile)
             .map_err(|e| format!("{e:?}"))
     } else {
         gpu.gemm_bf16_xf32_batched(&w.buf, x, y, w.m, w.k, rows)
@@ -1298,6 +1323,29 @@ mod tests {
         (raw, w)
     }
 
+    fn bf16_test_weight(gpu: &Gpu, m: usize, k: usize) -> WeightTensor {
+        let mut raw = vec![0u8; m * k * 2];
+        for (i, pair) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let value = (((i * 73 + 17) % 2001) as f32 / 1000.0 - 1.0) * 0.5;
+            let bits = value.to_bits();
+            let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+            pair.copy_from_slice(&((rounded >> 16) as u16).to_le_bytes());
+        }
+        WeightTensor {
+            buf: gpu
+                .upload_raw(&raw, &[raw.len()])
+                .expect("upload BF16 weight"),
+            gpu_dtype: DType::BF16,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        }
+    }
+
     fn q8_test_activations(rows: usize, k: usize, pass: usize) -> Vec<f32> {
         (0..rows * k)
             .map(|i| {
@@ -1324,7 +1372,7 @@ mod tests {
 
     #[test]
     fn q8_matrix_route_cpu() {
-        for rows in [1usize, 8, 9, 64] {
+        for rows in [1usize, 8, 9, PROMPT_CHUNK_ROWS] {
             for k in [0usize, 31, 32, 768] {
                 let expected = rows >= Q8_MATRIX_MIN_ROWS && k != 0 && k.is_multiple_of(32);
                 assert_eq!(
@@ -1398,7 +1446,7 @@ mod tests {
         assert!(check_position(&dense_only, false, 100_000).is_ok());
         assert_eq!(
             super::prompt_chunk_limit(&dense_only, false, 100_000).expect("uncapped chunk"),
-            64
+            PROMPT_CHUNK_ROWS
         );
     }
 
@@ -1407,11 +1455,11 @@ mod tests {
         let cfg = nano_config();
         assert_eq!(
             super::prompt_chunk_limit(&cfg, false, 0).expect("chunk at 0"),
-            64
+            PROMPT_CHUNK_ROWS
         );
         assert_eq!(
             super::prompt_chunk_limit(&cfg, false, 2000).expect("chunk at 2000"),
-            48
+            PROMPT_CHUNK_ROWS.min(48)
         );
         let err = super::prompt_chunk_limit(&cfg, false, 2048).expect_err("chunk over cap");
         assert!(
@@ -1421,15 +1469,15 @@ mod tests {
 
         assert_eq!(
             super::prompt_chunk_limit(&cfg, true, 0).expect("indexed chunk at 0"),
-            64
+            PROMPT_CHUNK_ROWS
         );
         assert_eq!(
             super::prompt_chunk_limit(&cfg, true, 2000).expect("indexed chunk at 2000"),
-            48
+            PROMPT_CHUNK_ROWS.min(48)
         );
         assert_eq!(
             super::prompt_chunk_limit(&cfg, true, 2048).expect("indexed sparse chunk"),
-            64
+            PROMPT_CHUNK_ROWS
         );
         let err = super::prompt_chunk_limit(&cfg, true, 1_048_576)
             .expect_err("indexed chunk over max_position_embeddings");
@@ -1445,28 +1493,32 @@ mod tests {
         let err = check_chunk(&cfg, false, 0, 2048, &[], 0).expect_err("empty chunk");
         assert!(err.contains("empty"), "empty-chunk error: {err}");
 
-        let tokens65 = vec![1u32; 65];
-        let err = check_chunk(&cfg, false, 0, 2048, &tokens65, 0).expect_err("65 tokens");
+        let too_many = vec![1u32; PROMPT_CHUNK_ROWS + 1];
+        let err =
+            check_chunk(&cfg, false, 0, 2048, &too_many, 0).expect_err("tokens beyond row cap");
         assert!(
-            err.contains("64"),
-            "too-many-tokens error must name the 64-row cap: {err}"
+            err.contains(&PROMPT_CHUNK_ROWS.to_string()),
+            "too-many-tokens error must name the {PROMPT_CHUNK_ROWS}-row cap: {err}"
         );
 
-        let tokens64 = vec![1u32; 64];
-        let err = check_chunk(&cfg, false, 2000, 2048, &tokens64, 2000)
-            .expect_err("64 tokens at base 2000");
+        let crossing_rows = (cfg.dsa.topk - 2000 + 1).min(PROMPT_CHUNK_ROWS);
+        let tokens_crossing = vec![1u32; crossing_rows];
+        let err = check_chunk(&cfg, false, 2000, 2048, &tokens_crossing, 2000)
+            .expect_err("tokens at base 2000 exceed the remaining limit");
         assert!(
             err.contains("dsa.topk") && err.contains("limit"),
             "chunk-limit error must name the limit and dsa.topk: {err}"
         );
-        let err = check_chunk(&cfg, true, 2000, 4096, &tokens64, 2000)
+        let err = check_chunk(&cfg, true, 2000, 4096, &tokens_crossing, 2000)
             .expect_err("indexed chunk crossing dsa.topk");
         assert!(
             err.contains("dsa.topk") && err.contains("limit"),
             "indexed crossing-chunk error must name dsa.topk and the limit: {err}"
         );
+        let tokens_full = vec![1u32; PROMPT_CHUNK_ROWS];
+        let sparse_ctx = 2048 + PROMPT_CHUNK_ROWS;
         assert!(
-            check_chunk(&cfg, true, 2048, 4096, &tokens64, 2048).is_ok(),
+            check_chunk(&cfg, true, 2048, sparse_ctx, &tokens_full, 2048).is_ok(),
             "a full sparse chunk beyond dsa.topk must be accepted"
         );
 
@@ -1483,12 +1535,12 @@ mod tests {
             "vocab error must name vocab_size: {err}"
         );
 
-        let err = check_chunk(&cfg, false, 100, 128, &tokens64, 100)
+        let err = check_chunk(&cfg, false, 100, 128, &tokens_crossing, 100)
             .expect_err("chunk end beyond max_ctx");
         assert!(err.contains("max_ctx"), "max_ctx end error: {err}");
 
-        let err = check_chunk(&cfg, false, 2000, 4096, &tokens64, 2000)
-            .expect_err("64 tokens beyond the remaining prompt limit");
+        let err = check_chunk(&cfg, false, 2000, 4096, &tokens_crossing, 2000)
+            .expect_err("tokens beyond the remaining prompt limit");
         assert!(
             err.contains("dsa.topk") && err.contains("limit"),
             "remaining-limit error must name the limit and dsa.topk: {err}"
@@ -1536,20 +1588,58 @@ mod tests {
         let cfg = nano_config();
         let chunks = schedule(&cfg, true, 2200);
         let rows: Vec<usize> = chunks.iter().map(|&(_, rows)| rows).collect();
-        let mut expected = vec![64usize; 32];
-        expected.extend([64, 64, 24]);
+        let mut expected = vec![PROMPT_CHUNK_ROWS; cfg.dsa.topk / PROMPT_CHUNK_ROWS];
+        let mut remaining = 2200 - cfg.dsa.topk;
+        while remaining > 0 {
+            let take = remaining.min(PROMPT_CHUNK_ROWS);
+            expected.push(take);
+            remaining -= take;
+        }
         assert_eq!(rows, expected, "topk 2048 prompt 2200 schedule");
         assert_no_crossing(&cfg, &chunks);
 
         let short = edited_nano(|v| v["dsa"]["topk"] = json!(100));
         let chunks = schedule(&short, true, 300);
         let rows: Vec<usize> = chunks.iter().map(|&(_, rows)| rows).collect();
-        assert_eq!(
-            rows,
-            [64, 36, 64, 64, 64, 8],
-            "topk 100 prompt 300 schedule"
-        );
+        let mut expected = Vec::new();
+        for segment in [short.dsa.topk.min(300), 300 - short.dsa.topk.min(300)] {
+            let mut remaining = segment;
+            while remaining > 0 {
+                let take = remaining.min(PROMPT_CHUNK_ROWS);
+                expected.push(take);
+                remaining -= take;
+            }
+        }
+        assert_eq!(rows, expected, "topk 100 prompt 300 schedule");
         assert_no_crossing(&short, &chunks);
+    }
+
+    #[test]
+    fn bf16_small_rows_profile_by_shape() {
+        for k in [512usize, 768, 3072] {
+            for (rows, expected) in [
+                (0usize, None),
+                (1, None),
+                (3, None),
+                (4, Some(Bf16SmallRowsProfile::Rows4)),
+                (7, Some(Bf16SmallRowsProfile::Rows4)),
+                (8, Some(Bf16SmallRowsProfile::Rows8)),
+                (64, Some(Bf16SmallRowsProfile::Rows8)),
+                (PROMPT_CHUNK_ROWS, Some(Bf16SmallRowsProfile::Rows8)),
+            ] {
+                let expected = if k == 512 || k == 3072 {
+                    expected
+                } else {
+                    None
+                };
+                assert_eq!(
+                    bf16_small_rows_profile(rows, k),
+                    expected,
+                    "rows={rows}, k={k}"
+                );
+            }
+        }
+        assert_eq!(bf16_small_rows_profile(256, 0), None);
     }
 
     #[test]
@@ -1613,11 +1703,13 @@ mod tests {
     #[ignore = "requires a gfx1151 GPU"]
     fn prefill_matches_decode_gpu() {
         let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
-        let (fixture, weights, mut state) = load_small(&mut gpu, "prefill-matches", 128);
+        let (fixture, weights, mut state) =
+            load_small(&mut gpu, "prefill-matches", PROMPT_CHUNK_ROWS + 16);
         let cfg = &fixture.config;
         let vocab = cfg.vocab_size;
-        let tokens = random_tokens(70, vocab, 0x9e37_79b9_7f4a_7c15);
+        let tokens = random_tokens(PROMPT_CHUNK_ROWS + 6, vocab, 0x9e37_79b9_7f4a_7c15);
         let probe_token = random_tokens(1, vocab, 0x1234_5678_9abc_def1)[0];
+        let probe_pos = tokens.len();
         let oracle_weights = fixture.oracle_weights();
         let mut oracle = OracleState::new(cfg);
         let mut reference = Vec::with_capacity(tokens.len());
@@ -1637,16 +1729,36 @@ mod tests {
                 .expect("GPU decode step");
             assert_logits_close(&format!("decode row {pos}"), &got, &reference[pos], 5.0e-4);
         }
-        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+        let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, probe_pos)
             .expect("GPU decode probe step");
         assert_logits_close("decode probe", &got, &probe_reference, 5.0e-4);
 
         for (legacy, tolerance) in [(true, 5.0e-4), (false, PREFILL_MATRIX_TOLERANCE)] {
             std::sync::Arc::make_mut(&mut gpu.flags).q8_batched_legacy = legacy;
+            // The matrix route differs from the oracle by its F16 rounding, and on this
+            // random model that error grows with the position, whatever the chunk size.
+            // It is held to the tolerance on a 70-token prompt; longer matrix chunks are
+            // compared with 64-row chunks in largest_prompt_chunks_match_64_row_chunks_gpu.
+            let (rows, first, probe_token, probe_reference) = if legacy {
+                (
+                    tokens.len(),
+                    PROMPT_CHUNK_ROWS,
+                    probe_token,
+                    &probe_reference,
+                )
+            } else {
+                (70, 64, tokens[70], &reference[70])
+            };
+            let prompt = &tokens[..rows];
+            let probe_pos = rows;
             state.reset(&mut gpu).expect("reset GPU state");
             let mut base = 0usize;
-            for size in [4usize, 1, 7, 33, 25] {
-                let chunk = &tokens[base..base + size];
+            let mut sizes = vec![4usize, 1, 7, 33, 25];
+            if prompt.len() > 70 {
+                sizes.push(prompt.len() - 70);
+            }
+            for size in sizes {
+                let chunk = &prompt[base..base + size];
                 let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, true)
                     .expect("GPU all-rows prefill chunk");
                 assert_eq!(
@@ -1665,16 +1777,16 @@ mod tests {
                 base += size;
                 assert_eq!(state.position, base, "position after all-rows chunk");
             }
-            assert_eq!(base, tokens.len(), "all-rows chunks cover the prompt");
+            assert_eq!(base, prompt.len(), "all-rows chunks cover the prompt");
             // The only check of the state that a prefill leaves behind.
-            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, probe_pos)
                 .expect("GPU decode probe after all-rows prefill");
-            assert_logits_close("all-rows probe", &got, &probe_reference, tolerance);
+            assert_logits_close("all-rows probe", &got, probe_reference, tolerance);
 
             state.reset(&mut gpu).expect("reset GPU state");
             let mut base = 0usize;
-            for size in [64usize, 6] {
-                let chunk = &tokens[base..base + size];
+            for size in [first, prompt.len() - first] {
+                let chunk = &prompt[base..base + size];
                 let logits = prefill_chunk(cfg, &weights, &mut state, &mut gpu, chunk, base, false)
                     .expect("GPU last-row prefill chunk");
                 assert_eq!(
@@ -1691,14 +1803,137 @@ mod tests {
                 base += size;
                 assert_eq!(state.position, base, "position after last-row chunk");
             }
-            assert_eq!(base, tokens.len(), "last-row chunks cover the prompt");
-            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, 70)
+            assert_eq!(base, prompt.len(), "last-row chunks cover the prompt");
+            let got = decode_step(cfg, &weights, &mut state, &mut gpu, probe_token, probe_pos)
                 .expect("GPU decode probe after last-row prefill");
-            assert_logits_close("last-row probe", &got, &probe_reference, tolerance);
+            assert_logits_close("last-row probe", &got, probe_reference, tolerance);
         }
 
         weights.free_gpu(&mut gpu);
         state.free_gpu(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn largest_prompt_chunks_match_64_row_chunks_gpu() {
+        fn run_chunks(
+            cfg: &NemochonkConfig,
+            weights: &NemochonkWeights,
+            state: &mut NemochonkState,
+            gpu: &mut Gpu,
+            tokens: &[u32],
+            chunk_rows: usize,
+            probe: u32,
+        ) -> (Vec<f32>, Vec<f32>) {
+            state.reset(gpu).expect("reset GPU state");
+            let mut base = 0usize;
+            let mut last = Vec::new();
+            while base < tokens.len() {
+                let size = (tokens.len() - base).min(chunk_rows);
+                last = prefill_chunk(
+                    cfg,
+                    weights,
+                    state,
+                    gpu,
+                    &tokens[base..base + size],
+                    base,
+                    false,
+                )
+                .expect("GPU prefill chunk");
+                base += size;
+            }
+            assert_eq!(base, tokens.len(), "chunks cover the prompt");
+            assert_eq!(state.position, tokens.len(), "position after prefill");
+            let decoded = decode_step(cfg, weights, state, gpu, probe, tokens.len())
+                .expect("GPU decode after prefill");
+            (last, decoded)
+        }
+
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        // One position above the longest prompt is used by the decode step.
+        let ctx = 2 * PROMPT_CHUNK_ROWS + 8;
+        let (fixture, weights, mut state) = load_small(&mut gpu, "largest-chunk-parity", ctx);
+        let cfg = &fixture.config;
+        let probe = random_tokens(1, cfg.vocab_size, 0x0f1e_2d3c_4b5a_6978)[0];
+
+        for len in [1usize, 63, 64, 65, 255, 256, 257, 300, 513] {
+            let tokens = random_tokens(len, cfg.vocab_size, 0x6c68_9d1d_3a57_4b21);
+            let (reference_prefill, reference_decode) =
+                run_chunks(cfg, &weights, &mut state, &mut gpu, &tokens, 64, probe);
+            let (prefill, decode) = run_chunks(
+                cfg,
+                &weights,
+                &mut state,
+                &mut gpu,
+                &tokens,
+                PROMPT_CHUNK_ROWS,
+                probe,
+            );
+            assert_logits_close(
+                &format!("{len}-token prefill, largest chunks vs 64-row chunks"),
+                &prefill,
+                &reference_prefill,
+                PREFILL_MATRIX_TOLERANCE,
+            );
+            assert_logits_close(
+                &format!("decode after a {len}-token prefill"),
+                &decode,
+                &reference_decode,
+                PREFILL_MATRIX_TOLERANCE,
+            );
+        }
+
+        weights.free_gpu(&mut gpu);
+        state.free_gpu(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a gfx1151 GPU"]
+    fn bf16_projection_small_rows_bitwise_gpu() {
+        let mut gpu = Gpu::init_with_device(0).expect("open gfx1151 GPU 0");
+        for (m, k) in [
+            (512usize, 3072usize),
+            (72usize, 3072usize),
+            (24usize, 3072usize),
+        ] {
+            let w = bf16_test_weight(&gpu, m, k);
+            for rows in [4usize, 9, 64, PROMPT_CHUNK_ROWS] {
+                let inputs = q8_test_activations(rows, k, 0);
+                let x_host: Vec<u8> = inputs
+                    .iter()
+                    .flat_map(|value| value.to_ne_bytes())
+                    .collect();
+                let x = gpu.alloc_tensor(&[rows * k], DType::F32).expect("x");
+                gpu.upload_stream_ordered(&x.buf, &x_host)
+                    .expect("upload BF16 projection x");
+                let y_small = gpu.alloc_tensor(&[rows * m], DType::F32).expect("y small");
+                let y_batched = gpu
+                    .alloc_tensor(&[rows * m], DType::F32)
+                    .expect("y batched");
+
+                bf16_projection(&mut gpu, &w, &x, &y_small, rows)
+                    .expect("small-rows BF16 projection");
+                gpu.gemm_bf16_xf32_batched(&w.buf, &x, &y_batched, m, k, rows)
+                    .expect("batched BF16 projection");
+                let small = gpu.download_f32(&y_small).expect("download small rows");
+                let batched = gpu.download_f32(&y_batched).expect("download batched rows");
+                assert_eq!(small.len(), rows * m);
+                assert_eq!(batched.len(), rows * m);
+                assert!(small.iter().all(|value| value.is_finite()));
+                for (i, (&new, &old)) in small.iter().zip(&batched).enumerate() {
+                    assert_eq!(
+                        new.to_bits(),
+                        old.to_bits(),
+                        "m={m}, k={k}, rows={rows}, output {i}: small-rows {new} != batched {old}"
+                    );
+                }
+
+                gpu.free_tensor(y_batched).expect("free y batched");
+                gpu.free_tensor(y_small).expect("free y small");
+                gpu.free_tensor(x).expect("free x");
+            }
+            gpu.free_tensor(w.buf).expect("free BF16 weight");
+        }
     }
 
     #[test]
@@ -1752,7 +1987,7 @@ mod tests {
             let (raw, w) = q8_test_weight(&gpu, m, k);
             let weights = q8_test_dequantized(&raw, m, k);
             let mut largest_ratio = 0.0f64;
-            for rows in [9usize, 16, 17, 63, 64] {
+            for rows in [9usize, 16, 17, 63, PROMPT_CHUNK_ROWS] {
                 let initial = q8_test_activations(rows, k, 0);
                 let stale = q8_test_activations(rows, k, 1);
                 assert_ne!(initial, stale, "stale-input pass must change x");
@@ -1934,7 +2169,9 @@ mod tests {
         assert_eq!(bundle.config.vocab_size, 262_144);
 
         let vocab = bundle.config.vocab_size;
-        let tokens: Vec<u32> = (0..64).map(|i| ((i * 1237 + 1) % vocab) as u32).collect();
+        let tokens: Vec<u32> = (0..PROMPT_CHUNK_ROWS)
+            .map(|i| ((i * 1237 + 1) % vocab) as u32)
+            .collect();
         let prefill = prefill_chunk(
             &bundle.config,
             &bundle.weights,
@@ -1974,7 +2211,7 @@ mod tests {
         let decode_greedy = greedy(&decoded);
         assert_eq!(
             prefill_greedy, decode_greedy,
-            "64-token prefill and decode must pick the same greedy token"
+            "largest-chunk prefill and decode must pick the same greedy token"
         );
         let largest_difference = prefill
             .iter()
