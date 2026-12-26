@@ -60,6 +60,8 @@ pub(super) struct NpuForward {
     latch: coproc::containment::FaultLatch,
     /// PCI bus id the runtime opened on (host facts in the fault line); `None` when no runtime opened.
     gpu_pci: Option<String>,
+    /// Lanes are staged under `auto`: every request schedules GPU-only ([`Self::lanes_staged`]).
+    lanes_gpu: bool,
 }
 
 // SAFETY: this private owner exclusively owns the entire railgun HIP Rc graph;
@@ -1054,6 +1056,7 @@ impl NpuForward {
                 adaptive: Vec::new(),
                 latch: coproc::containment::FaultLatch::default(),
                 gpu_pci,
+                lanes_gpu: false,
             }))
         })();
         if result.is_err() {
@@ -1074,10 +1077,37 @@ impl NpuForward {
     pub(super) fn pipelined(&self) -> bool {
         self.bank_b.is_some()
     }
-    /// GPU-only scheduling: either the process fault latch is set or this request is diagnostic GPU-only.
+    /// GPU-only scheduling: the process fault latch is set, this request is diagnostic GPU-only,
+    /// or lanes are staged under `auto` ([`Self::lanes_staged`]).
     pub(super) fn route_off(&self) -> bool {
-        self.latch.tripped() || self.request_gpu
+        self.latch.tripped() || self.request_gpu || self.lanes_gpu
     }
+    /// Continuous-batching lanes were staged on this load. A lane prompt runs GPU-only chunk
+    /// tiles (a pair cannot be layer-sliced beside decoding lanes). Where the load's lanes are
+    /// pinned exact (`exact`: the format's lane stream, or `serve.batch_exact` greedy/seeded),
+    /// `auto` schedules every request GPU-only from now on, so a prompt alone runs the same
+    /// chunk program as in a lane ([`lanes_schedule_gpu_only`]). A forced mode (`on`,
+    /// `emulate`) keeps its pairs: long prompts alone may then differ from the same prompts in
+    /// lanes. Loads whose lanes are not pinned exact keep today's schedule.
+    pub(super) fn lanes_staged(&mut self, exact: bool) {
+        if lanes_schedule_gpu_only(self.mode, exact) {
+            if !self.lanes_gpu {
+                eprintln!("npu-trunk: lanes staged, prefill runs GPU-only chunks (mode=auto), so a prompt alone matches the same prompt in a lane");
+            }
+            self.lanes_gpu = true;
+        } else if exact && self.mode != Mode::Auto {
+            eprintln!("npu-trunk: lanes staged with mode={} forced: prompts that run NPU pairs alone (more than one chunk) can differ from the same prompts in lanes, which run GPU-only chunks", self.mode);
+        }
+    }
+}
+
+/// Whether staged lanes turn every request's NPU schedule GPU-only: only under `auto`, and only
+/// where the load's lanes are pinned exact (`exact`); a forced mode never.
+pub(super) fn lanes_schedule_gpu_only(mode: Mode, exact: bool) -> bool {
+    mode == Mode::Auto && exact
+}
+
+impl NpuForward {
     /// Whether the request in flight faulted; clears the per-request flag.
     pub(super) fn take_request_fault(&mut self) -> bool {
         self.latch.take_request_fault()
@@ -1139,7 +1169,7 @@ impl NpuForward {
             }
             return Ok(());
         }
-        if self.latch.tripped() {
+        if self.latch.tripped() || self.lanes_gpu {
             return Ok(());
         }
         self.poll(gpu)?;
@@ -3981,6 +4011,35 @@ mod tests {
             }
         }
         assert_eq!(cases, 24);
+    }
+    /// Staged lanes turn the NPU schedule GPU-only only under `auto` on a load whose lanes are
+    /// pinned exact: the 35B (lane stream) always, Flash-Next (no lane stream) only under
+    /// `serve.batch_exact` greedy or seeded; a forced mode never.
+    #[test]
+    fn staged_lanes_go_gpu_only_only_where_lanes_are_pinned_exact() {
+        use crate::gpu_forward::lanes_pinned_exact as exact;
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        let gpu_only = |mode, stream, row| lanes_schedule_gpu_only(mode, exact(stream, row));
+        assert!(gpu_only(Mode::Auto, true, Off), "35B, batch_exact off");
+        assert!(
+            !gpu_only(Mode::Auto, false, Off),
+            "Flash-Next, batch_exact off"
+        );
+        assert!(
+            gpu_only(Mode::Auto, false, Greedy),
+            "Flash-Next, batch_exact greedy"
+        );
+        assert!(
+            gpu_only(Mode::Auto, false, GreedySeeded),
+            "Flash-Next, batch_exact seeded"
+        );
+        for mode in [Mode::On, Mode::Emulate] {
+            for stream in [false, true] {
+                for row in [Off, Greedy, GreedySeeded] {
+                    assert!(!gpu_only(mode, stream, row), "forced {mode} never");
+                }
+            }
+        }
     }
     #[test]
     fn capture_capacity_only_doubles_for_actual_pipeline() {

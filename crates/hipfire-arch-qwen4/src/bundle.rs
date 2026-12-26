@@ -6155,8 +6155,13 @@ impl Qwen4Bundle {
         )
         .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
+        let exact = crate::gpu_forward::lanes_pinned_exact(
+            self.state_format().lane_stream,
+            hipfire_config::qwen4_lane_row_exact(),
+        );
         if let Some(forward) = self.execution.as_mut() {
             forward.set_verify_lane_count(max_lanes);
+            forward.npu_trunk_lanes_staged(exact);
         }
         Ok(())
     }

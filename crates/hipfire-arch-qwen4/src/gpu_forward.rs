@@ -15507,6 +15507,19 @@ impl Qwen4GpuForward {
         Ok(())
     }
 
+    /// Continuous-batching lanes were staged; `exact`: they are pinned exact
+    /// ([`lanes_pinned_exact`]). Under `auto` an exact load's NPU trunk then schedules every
+    /// request GPU-only, so a prompt alone runs the lanes' chunk program (see
+    /// `NpuForward::lanes_staged`). A no-op without the NPU trunk.
+    pub(crate) fn npu_trunk_lanes_staged(&mut self, exact: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(npu) = self.npu_trunk.as_mut() {
+            npu.lanes_staged(exact);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = exact;
+    }
+
     /// Advance the executor's pending completions; must precede every
     /// [`Self::npu_trunk_pair`] decision on a mutable path.
     pub(crate) fn poll_npu_trunk(&mut self, gpu: &Gpu) -> Result<(), Qwen4GpuForwardError> {
@@ -26780,6 +26793,16 @@ mod tests {
         assert_eq!(layout.dense_rows, 0);
         assert_eq!(layout.routed_rows, 4 * 10 * 640);
     }
+}
+
+/// Whether a load's lanes are pinned exact (shared greedy output equals the request alone): the
+/// state format carries the lane stream (`lanes_prompt_exact`: the 35B on gfx1151 / gfx1201),
+/// or `serve.batch_exact` is greedy or seeded.
+pub(crate) fn lanes_pinned_exact(
+    lane_stream: bool,
+    row_exact: hipfire_config::LaneRowExact,
+) -> bool {
+    lane_stream || row_exact != hipfire_config::LaneRowExact::Off
 }
 
 /// The session cache's next pending snapshot boundary and the one after it.
