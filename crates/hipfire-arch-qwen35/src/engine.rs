@@ -517,6 +517,14 @@ impl Qwen35EngineState {
     }
 }
 
+fn check_lane_drafter(config: &Qwen35Config, has_drafter: bool) -> Result<()> {
+    // Both MTP and DFlash window verification require dense layers.
+    if has_drafter && config.num_experts > 0 {
+        return Err("qwen35 engine window lanes require a dense target".into());
+    }
+    Ok(())
+}
+
 impl Qwen35Bundle {
     /// Stage `n` concurrent Qwen3.5 lanes on the runtime lane store.
     /// Attached DFlash/MTP drafters use own-state speculative windows; a
@@ -529,6 +537,7 @@ impl Qwen35Bundle {
         sampled: bool,
         mut drafter: Option<&mut dyn Speculator>,
     ) -> Result<()> {
+        check_lane_drafter(&self.config, drafter.is_some())?;
         let forked = drafter.as_mut().map(|d| &mut **d as &mut dyn Speculator);
         hipfire_runtime::lane_store::stage_lanes(self, gpu, n, sampled, forked)?;
         if let Some(dflash) = drafter
@@ -2279,6 +2288,14 @@ mod tests {
                 LayerType::FullAttention,
             ],
         }
+    }
+
+    #[test]
+    fn moe_lanes_admit_ar_but_not_drafter_windows() {
+        let moe = test_config(true);
+        assert!(check_lane_drafter(&moe, true).is_err());
+        assert!(check_lane_drafter(&moe, false).is_ok());
+        assert!(check_lane_drafter(&test_config(false), true).is_ok());
     }
 
     #[test]
