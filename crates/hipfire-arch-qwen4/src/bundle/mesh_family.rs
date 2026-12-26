@@ -921,6 +921,34 @@ impl MeshLanes for Qwen4Bundle {
         .map_err(text)
     }
 
+    fn ignore_window_eos(&mut self, tag: u64) -> Result<()> {
+        let dflash = self.dflash_windows();
+        let epoch = lane_epoch(tag);
+        self.with_lanes(|store, _| {
+            if dflash || store.spec().is_none() {
+                return Err("ignoring window EOS requires staged native MTP lanes".into());
+            }
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
+            if lane.host.sampling.is_some() || lane.host.request_class != RequestClass::Greedy {
+                return Err("ignoring window EOS requires a greedy lane".into());
+            }
+            store
+                .proto_mut()?
+                .root
+                .ignore_window_eos(epoch)
+                .map_err(text)?;
+            store
+                .lane_mut(&epoch)
+                .ok_or_else(|| format!("engine lane {tag} disappeared"))?
+                .host
+                .ignore_eos = true;
+            Ok(())
+        })
+        .map_err(text)
+    }
+
     /// The reverse of the promotion's swap: the lane's request states (on an
     /// MTP lane also its head, draft policy and pending hidden, into the
     /// drafter) move into the resident slot, and the session keeps them as

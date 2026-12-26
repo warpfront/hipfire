@@ -555,6 +555,13 @@ pub trait MeshLanes {
     fn trim_window(&mut self, _gpus: &mut Gpus, _tag: u64, _kept: usize) -> Result<()> {
         Ok(())
     }
+
+    /// Disable window EOS truncation for `tag` only. Called once after its
+    /// joint prefill or promotion and before its first lane step when the
+    /// request driver enforces `min_tokens`; unsupported families refuse.
+    fn ignore_window_eos(&mut self, _tag: u64) -> Result<()> {
+        Err("these lanes do not support ignoring window EOS".into())
+    }
 }
 
 /// One lane's window ([`MeshLanes::step_windows`]).

@@ -152,7 +152,8 @@ struct Live {
     spec: Option<SpecRequest>,
     /// The session route its drafter resumes on.
     spec_route: Option<SessionRoute>,
-    /// An unrepaired terminal window reset its live state.
+    window_stops: WindowStops,
+    /// An unrepaired terminal window has no reusable live state.
     invalidated: bool,
     /// A speculative request in a window lane: its drafter's `done` fields
     /// at the park, its lane windows counted on.
@@ -250,25 +251,17 @@ enum Wire {
 }
 
 impl Wire {
-    /// Whether the request sets a minimum token count or a think budget: the
-    /// driver then forces tokens, which a lane's windows never are.
-    fn forces_tokens(&self) -> bool {
+    fn window_stops(&self, route: GenerationRoute, drafter: &str, greedy: bool) -> WindowStops {
         match self {
             Wire::ChatMl {
                 min_tokens,
                 max_think_tokens,
                 ..
-            } => *min_tokens > 0 || *max_think_tokens > 0,
+            } => WindowStops::chatml(route, drafter, greedy, *min_tokens, *max_think_tokens),
             Wire::Gemma {
                 max_think_tokens, ..
-            } => *max_think_tokens > 0,
-            Wire::Inkling { .. }
-            | Wire::Plain { .. }
-            | Wire::Maple { .. }
-            | Wire::Deepseek4 { .. }
-            | Wire::MiniMax { .. }
-            | Wire::Glimmer { .. }
-            | Wire::Lfm2 { .. } => false,
+            } if *max_think_tokens > 0 => WindowStops::Resident,
+            _ => WindowStops::Lane,
         }
     }
 
@@ -1072,6 +1065,11 @@ impl Driver {
             Ok(spec) => (Some(spec), None),
             Err(declined) => (None, declined),
         };
+        let window_stops = wire.window_stops(
+            request_route,
+            drafter.map_or("", |d| d.name()),
+            sampler.temperature <= 0.0,
+        );
         let tag = NEXT_TAG
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
@@ -1128,6 +1126,7 @@ impl Driver {
             streamed: Vec::new(),
             spec,
             spec_route: None,
+            window_stops,
             invalidated: false,
             lane_spec: None,
             fallback: Vec::new(),
@@ -1289,7 +1288,7 @@ impl Driver {
                     }
                     self.core.release_resident();
                 }
-                _ if keeps_records => runner.records.push(record),
+                _ if keeps_records && !live.invalidated => runner.records.push(record),
                 _ => {
                     if let Some(lanes) = lanes_of(m) {
                         lanes.free_lane(live.tag);
@@ -1877,6 +1876,36 @@ fn routes_per_request(route: GenerationRoute) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WindowStops {
+    #[default]
+    Lane,
+    Resident,
+    /// Give ChatML sole control of EOS before the first lane window.
+    DeferToChatMl,
+    ChatMl,
+}
+
+impl WindowStops {
+    fn chatml(
+        route: GenerationRoute,
+        drafter: &str,
+        greedy: bool,
+        min_tokens: usize,
+        max_think_tokens: usize,
+    ) -> Self {
+        if max_think_tokens > 0 {
+            Self::Resident
+        } else if min_tokens == 0 {
+            Self::Lane
+        } else if route == GenerationRoute::Qwen4Spec && drafter == "mtp" && greedy {
+            Self::DeferToChatMl
+        } else {
+            Self::Resident
+        }
+    }
+}
+
 /// What [`Batch::lane_takes`] weighs: the staged lanes and the request.
 #[derive(Clone, Copy, Default)]
 struct LaneFit {
@@ -1888,7 +1917,7 @@ struct LaneFit {
     spec: bool,
     sampled: bool,
     penalties: bool,
-    forces_tokens: bool,
+    stops: WindowStops,
 }
 
 impl LaneFit {
@@ -1903,8 +1932,8 @@ impl LaneFit {
             Some("the lanes do not continue a sampled window stream")
         } else if self.penalties {
             Some("lane windows apply no penalties")
-        } else if self.forces_tokens {
-            Some("a minimum token count or think budget forces tokens, lane windows do not")
+        } else if self.stops == WindowStops::Resident {
+            Some("lane windows do not support this minimum token count or think budget")
         } else if !self.drafter_takes {
             Some("the lane drafter does not serve this request's speculation")
         } else {
@@ -1923,11 +1952,11 @@ fn spec_joins(
     drafter_home: bool,
     greedy: bool,
     penalties: bool,
-    forces_tokens: bool,
+    stops: WindowStops,
     record: bool,
     reused: usize,
 ) -> bool {
-    drafter_home && greedy && !penalties && !forces_tokens && !record && reused == 0
+    drafter_home && greedy && !penalties && stops != WindowStops::Resident && !record && reused == 0
 }
 
 fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> String {
@@ -2511,7 +2540,7 @@ impl<'a> Ctx<'a> {
         live.publish_fallback();
         if let (Some((spec_done, invalidated)), Some(spec)) = (spec, live.spec.as_ref()) {
             (spec.stamp)(&mut done, &spec_done);
-            live.invalidated = invalidated;
+            live.invalidated |= invalidated;
         }
         stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
         attach_continuous_batch_route_evidence(
@@ -3007,7 +3036,7 @@ impl Batch for Ctx<'_> {
                     home.is_some(),
                     live.sampler.temperature <= 0.0,
                     hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
-                    live.wire.forces_tokens(),
+                    live.window_stops,
                     continued_record(&self.runner.records, &live.prompt).is_some(),
                     home.map_or(0, |drafter| {
                         Plan::reuse(&*self.state, drafter, &live.prompt)
@@ -3133,8 +3162,7 @@ impl Batch for Ctx<'_> {
     /// Speculative requests on lanes that run windows (their windows are the
     /// singleton's greedy or naive sampled accept; sampled only on lanes that
     /// continue the seeded stream), AR ones on lanes that take AR requests.
-    /// A minimum token count or a think budget keeps a speculative request
-    /// resident: the lane's windows stop at EOS and are never forced.
+    /// Only greedy native Qwen4 MTP lanes can defer EOS to ChatML.
     fn lane_takes(&mut self, idx: usize) -> bool {
         let live = self.lives[idx]
             .as_mut()
@@ -3143,7 +3171,7 @@ impl Batch for Ctx<'_> {
             spec: live.spec.is_some(),
             sampled: live.sampler.temperature > 0.0,
             penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0,
-            forces_tokens: live.wire.forces_tokens(),
+            stops: live.window_stops,
             ..LaneFit::default()
         };
         if let Some(lanes) = self.state.engine_lanes() {
@@ -3275,16 +3303,21 @@ impl Batch for Ctx<'_> {
     }
 
     fn step_windows(&mut self, rows: &[(usize, usize)]) -> Result<Vec<Vec<u32>>, String> {
-        let tagged: Vec<(u64, usize)> = rows
-            .iter()
-            .map(|&(idx, drafts)| (self.live(idx).tag, drafts))
-            .collect();
-        let windows = self
+        let lanes = self
             .state
             .mesh_family()
             .and_then(|family| family.mesh_lanes())
-            .ok_or("the load staged no engine lanes")?
-            .step_windows(self.gpus, &tagged)?;
+            .ok_or("the load staged no engine lanes")?;
+        let mut tagged = Vec::with_capacity(rows.len());
+        for &(idx, drafts) in rows {
+            let live = self.lives[idx].as_mut().expect("admitted");
+            if live.window_stops == WindowStops::DeferToChatMl {
+                lanes.ignore_window_eos(live.tag)?;
+                live.window_stops = WindowStops::ChatMl;
+            }
+            tagged.push((live.tag, drafts));
+        }
+        let windows = lanes.step_windows(self.gpus, &tagged)?;
         Ok(rows
             .iter()
             .zip(windows)
@@ -3303,7 +3336,14 @@ impl Batch for Ctx<'_> {
     }
 
     fn trim_window(&mut self, idx: usize, kept: usize) -> Result<(), String> {
-        let tag = self.live(idx).tag;
+        let live = self.live(idx);
+        // Native MTP cannot trim its head and trunk together. Keep the cancel
+        // mark until the terminal settles, but never publish the extra rows.
+        if live.window_stops == WindowStops::ChatMl {
+            live.invalidated = true;
+            return Ok(());
+        }
+        let tag = live.tag;
         self.state
             .mesh_family()
             .and_then(|family| family.mesh_lanes())
@@ -4049,21 +4089,95 @@ mod tests {
         assert!(glimmer_near_cap(77, usize::MAX, cap));
     }
 
+    #[test]
+    fn chatml_window_counts_early_eos_and_stop_but_not_the_suffix() {
+        let tok = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"x":0,"STOP":1,"e":2},"merges":[]}}"#,
+        )
+        .unwrap();
+        let spec = ChatMl {
+            started_in_think: false,
+            tools: false,
+            stop: &["STOP".into()],
+            min_tokens: 2,
+            max_think_tokens: 0,
+            eos: &[2],
+            skip_eos_commit: false,
+        };
+        for (end, verdict, generated) in [(2, Verdict::Eos, 2), (1, Verdict::Stop, 3)] {
+            let mut run = RequestRun::new(1, 0, 8, SamplerConfig::default(), 1);
+            let mut stream = ChatMlStream::new(&spec, "min-window");
+            let mut streamed = Vec::new();
+            let mut host = Host {
+                id: "min-window",
+                out: &mut std::io::stdout(),
+                conversation: &mut vec![0],
+                seq_pos: &mut 1,
+                tokenizer: &tok,
+                prompt: &[0],
+                t0: Instant::now(),
+            };
+            for token in [2, 1, end, 0] {
+                let (actual, close) = stream.emit(&spec, &mut host, &mut streamed, token).unwrap();
+                assert!(close.is_empty());
+                if !run.apply_window_token(token, actual) {
+                    assert_eq!(actual, verdict);
+                    break;
+                }
+            }
+            assert_eq!(streamed, [2, 1, end]);
+            assert_eq!(*host.conversation, [0, 2, 1, end]);
+            assert_eq!(run.generated(), generated);
+        }
+    }
+
+    #[test]
+    fn only_greedy_native_qwen4_mtp_defers_eos_to_chatml() {
+        use GenerationRoute::{Qwen4Spec, QwenDflash};
+        use WindowStops::{DeferToChatMl, Lane, Resident};
+        for (route, name, greedy, min, think, expected) in [
+            (Qwen4Spec, "mtp", true, 1, 0, DeferToChatMl),
+            (Qwen4Spec, "mtp", true, 0, 0, Lane),
+            (Qwen4Spec, "mtp", true, 1, 1, Resident),
+            (Qwen4Spec, "mtp", true, 0, 1, Resident),
+            (Qwen4Spec, "mtp", false, 1, 0, Resident),
+            (Qwen4Spec, "dflash2", true, 1, 0, Resident),
+            (Qwen4Spec, "ngram", true, 1, 0, Resident),
+            (QwenDflash, "mtp", true, 1, 0, Resident),
+        ] {
+            let stops = WindowStops::chatml(route, name, greedy, min, think);
+            assert_eq!(stops, expected);
+            let resident = stops == Resident;
+            assert_eq!(spec_joins(true, greedy, false, stops, false, 0), !resident);
+            let fit = LaneFit {
+                spec: true,
+                windows: true,
+                drafter_takes: true,
+                sampled: !greedy,
+                sampled_windows: true,
+                stops,
+                ..LaneFit::default()
+            };
+            assert_eq!(fit.declined().is_some(), resident);
+        }
+    }
+
     /// HIPF-1034 S1: every rule of [`spec_joins`] alone refuses a joint
     /// window lane; the drafter-home rule guards the resident `HeadLag` rows.
     #[test]
     fn a_speculative_prompt_joins_only_when_every_rule_holds() {
-        let join = |(home, greedy, penalties, forces, record, reused)| {
-            spec_joins(home, greedy, penalties, forces, record, reused)
+        use WindowStops::{Lane, Resident};
+        let join = |(home, greedy, penalties, stops, record, reused)| {
+            spec_joins(home, greedy, penalties, stops, record, reused)
         };
-        assert!(join((true, true, false, false, false, 0)));
+        assert!(join((true, true, false, Lane, false, 0)));
         for (case, broken) in [
-            ("drafter out", (false, true, false, false, false, 0)),
-            ("sampled", (true, false, false, false, false, 0)),
-            ("penalties", (true, true, true, false, false, 0)),
-            ("forced tokens", (true, true, false, true, false, 0)),
-            ("lane record", (true, true, false, false, true, 0)),
-            ("session reuse", (true, true, false, false, false, 1)),
+            ("drafter out", (false, true, false, Lane, false, 0)),
+            ("sampled", (true, false, false, Lane, false, 0)),
+            ("penalties", (true, true, true, Lane, false, 0)),
+            ("forced tokens", (true, true, false, Resident, false, 0)),
+            ("lane record", (true, true, false, Lane, true, 0)),
+            ("session reuse", (true, true, false, Lane, false, 1)),
         ] {
             assert!(!join(broken), "{case}");
         }
@@ -4112,7 +4226,7 @@ mod tests {
             (
                 "forced tokens",
                 LaneFit {
-                    forces_tokens: true,
+                    stops: WindowStops::Resident,
                     ..parks
                 },
             ),
