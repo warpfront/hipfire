@@ -20,10 +20,11 @@ use hipfire_engine::emit::{emit_active_attempt_error, stage_terminal_tool_calls}
 use hipfire_engine::terminal::{await_client_terminal_commit, ClientTerminalDecision};
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::device_mesh::DeviceMesh;
-use hipfire_runtime::mesh_family::{LaneTransferError, MeshRunner};
+use hipfire_runtime::mesh_family::{LaneRecord, LaneTransferError, MeshRunner};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
-use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload, PrefillMedia};
+use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload, MediaIdentity, PrefillMedia};
 use std::io::Stdout;
 use std::time::Instant;
 
@@ -138,41 +139,78 @@ fn prepare_reuse(
     model: &mut dyn hipfire_runtime::arch_model::ArchModel,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
-    drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
     prompt: &[u32],
     multimodal: Option<MultimodalInput<'_>>,
     route: GenerationRoute,
     stdout: &mut Stdout,
     id: &str,
 ) -> Result<(ReuseMedia, usize, Option<usize>), Outcome> {
-    let media_id = multimodal.map(|mm| &mm.expanded.media);
-    let mut media = ReuseMedia::default();
-    let plan = media.plan(
-        (model, &mut runner.records, &mut *gpus, drafter),
+    prepare_reuse_with(
+        model,
+        runner,
+        gpus,
+        drafter,
+        prompt,
         multimodal,
-        |(model, records, _, drafter)| {
-            super::serve::peek_reuse_media(&**model, records, prompt, media_id, drafter.as_deref())
-        },
-        |(model, _, gpus, _), mm, estimate| {
+        stdout,
+        super::serve::peek_reuse_media,
+        |model, gpu, mm, estimate, stdout| {
             apply_media_prep(
-                prepare_prefill_media(
-                    &**model,
-                    &mut gpus.devices[0],
-                    mm.expanded,
-                    mm.payloads,
-                    estimate,
-                    id,
-                ),
+                prepare_prefill_media(model, gpu, mm.expanded, mm.payloads, estimate, id),
                 route,
                 stdout,
                 id,
             )
         },
-        |(model, records, gpus, drafter)| {
-            super::serve::plan_reuse_media_with_resume(
-                model, records, gpus, prompt, media_id, drafter,
-            )
+        super::serve::plan_reuse_media_with_resume,
+        |stdout, runner, gpus, error| unattested_record(stdout, id, runner, gpus, error),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_reuse_with<M: ?Sized>(
+    model: &mut M,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
+    prompt: &[u32],
+    multimodal: Option<MultimodalInput<'_>>,
+    stdout: &mut Stdout,
+    peek: impl FnOnce(
+        &M,
+        &[LaneRecord],
+        &[u32],
+        Option<&MediaIdentity>,
+        Option<&dyn Speculator>,
+    ) -> usize,
+    prepare: impl FnOnce(
+        &M,
+        &mut rdna_compute::Gpu,
+        MultimodalInput<'_>,
+        usize,
+        &mut Stdout,
+    ) -> MediaPrepStep,
+    plan: impl FnOnce(
+        &mut M,
+        &mut Vec<LaneRecord>,
+        &mut Gpus,
+        &[u32],
+        Option<&MediaIdentity>,
+        Option<&mut (dyn Speculator + 'static)>,
+    ) -> Result<(usize, Option<usize>), LaneTransferError>,
+    on_error: impl FnOnce(&mut Stdout, &mut MeshRunner, &Gpus, LaneTransferError) -> Outcome,
+) -> Result<(ReuseMedia, usize, Option<usize>), Outcome> {
+    let media_id = multimodal.map(|mm| &mm.expanded.media);
+    let mut media = ReuseMedia::default();
+    let plan = media.plan(
+        (model, &mut runner.records, &mut *gpus, drafter),
+        multimodal,
+        |(model, records, _, drafter)| peek(model, records, prompt, media_id, drafter.as_deref()),
+        |(model, _, gpus, _), mm, estimate| {
+            prepare(model, &mut gpus.devices[0], mm, estimate, stdout)
         },
+        |(model, records, gpus, drafter)| plan(model, records, gpus, prompt, media_id, drafter),
     );
     match plan {
         Ok(Some((reused, resume_from))) => Ok((media, reused, resume_from)),
@@ -181,7 +219,7 @@ fn prepare_reuse(
             if let Some(pm) = media.prefill_media {
                 pm.free_gpu(&mut gpus.devices[0]);
             }
-            Err(unattested_record(stdout, id, runner, gpus, error))
+            Err(on_error(stdout, runner, gpus, error))
         }
     }
 }
@@ -1119,6 +1157,106 @@ mod tests {
             assert_eq!(media.pre_media_err.as_deref(), error);
             assert_eq!(media.prefill_media.is_some(), calls == (1, 1));
             assert_eq!(media.reused_est, if calls.0 == 1 { 5 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn transfer_error_leaves_ready_media_with_the_caller() {
+        let mut media = ReuseMedia::default();
+        let result = media.plan(
+            (),
+            Some(empty_prefill_media()),
+            |_| 5,
+            |_, pm, _| MediaPrepStep::Ready(Box::new(pm)),
+            |_| Err(LaneTransferError::Transferred("unpark".into())),
+        );
+        assert!(matches!(result, Err(LaneTransferError::Transferred(msg)) if msg == "unpark"));
+        assert!(media.prefill_media.is_some());
+        assert!(media.pre_media_err.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device"]
+    fn ready_embeddings_survive_reuse_and_are_freed_before_transfer_failure() {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaSlot, SpliceSpan};
+
+        let mut gpus = Gpus::single(rdna_compute::Gpu::init().unwrap(), 1);
+        let mut runner = MeshRunner::new(DeviceMesh::single().unwrap()).unwrap();
+        let expanded = ExpandedPrompt {
+            tokens: vec![1, 2, 3, 4],
+            splice_spans: vec![SpliceSpan {
+                slot_start: 2,
+                len: 1,
+                emb_row_start: 0,
+            }],
+            image_spans: vec![],
+            media: MediaIdentity::new(vec![MediaSlot {
+                fingerprint: ImageFingerprint::from_bytes(b"image"),
+                slot_start: 2,
+                len: 1,
+            }]),
+            image_span_ranges: vec![0..1],
+        };
+        let values = [1.25, -2.5];
+        for fail in [false, true] {
+            let tensor = gpus.devices[0].upload_f32(&values, &[1, 2]).unwrap();
+            let parked = gpus.devices[0].pool_parked_bytes();
+            let mut reported = false;
+            let result = prepare_reuse_with(
+                &mut (),
+                &mut runner,
+                &mut gpus,
+                Some(&mut super::super::spec::NoDrafter),
+                &expanded.tokens,
+                Some(MultimodalInput {
+                    expanded: &expanded,
+                    payloads: &[],
+                }),
+                &mut std::io::stdout(),
+                |_, _, _, identity, drafter| {
+                    assert_eq!(identity, Some(&expanded.media));
+                    assert!(drafter.is_some());
+                    2
+                },
+                |_, _, mm, estimate, _| {
+                    assert_eq!(estimate, 2);
+                    MediaPrepStep::Ready(Box::new(PrefillMedia {
+                        plan: EmbedSplicePlan::new(mm.expanded.splice_spans.clone(), 0, 4, None)
+                            .unwrap(),
+                        visual_embeds: Some(tensor),
+                        identity: mm.expanded.media.clone(),
+                    }))
+                },
+                |_, _, _, _, identity, drafter| {
+                    assert_eq!(identity, Some(&expanded.media));
+                    assert!(drafter.is_some());
+                    if fail {
+                        Err(LaneTransferError::Transferred("unpark".into()))
+                    } else {
+                        Ok((2, Some(1)))
+                    }
+                },
+                |_, _, gpus, error| {
+                    assert!(
+                        matches!(error, LaneTransferError::Transferred(msg) if msg == "unpark")
+                    );
+                    assert!(gpus.devices[0].pool_parked_bytes() > parked);
+                    reported = true;
+                    Outcome::Served
+                },
+            );
+            assert_eq!(reported, fail);
+            if fail {
+                assert!(matches!(result, Err(Outcome::Served)));
+            } else {
+                let (media, reused, resume) = result.unwrap();
+                assert_eq!((reused, resume), (2, Some(1)));
+                let pm = media.prefill_media.unwrap();
+                assert_eq!(pm.identity, expanded.media);
+                let embeds = pm.visual_embeds.as_ref().unwrap();
+                assert_eq!(gpus.devices[0].download_f32(embeds).unwrap(), values);
+                pm.free_gpu(&mut gpus.devices[0]);
+            }
         }
     }
 
