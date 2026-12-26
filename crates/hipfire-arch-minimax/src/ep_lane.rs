@@ -544,7 +544,7 @@ pub fn forward_rows(
             for (dst, ws) in partial_refs.iter_mut().zip(workspaces.iter()) {
                 *dst = &ws.partial.buf;
             }
-            gpus.all_reduce_sum_f32(&partial_refs[..ranks], rows * hidden)
+            gpus.all_reduce_sum_f32_peer_rooted(&partial_refs[..ranks], rows * hidden)
                 .map_err(|e| format!("MiniMax EP lane L{layer_idx} routed all-reduce: {e:?}"))?;
         }
         for r in 0..ranks {
