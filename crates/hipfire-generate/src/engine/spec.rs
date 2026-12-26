@@ -783,6 +783,8 @@ pub(super) mod tests {
         /// which the wire then reports.
         abort: std::rc::Rc<std::cell::Cell<bool>>,
         abort_in_forward: bool,
+        /// The client aborts while a window runs, before any of it is emitted.
+        abort_in_verify: bool,
     }
 
     impl Forwards for Model {
@@ -830,6 +832,9 @@ pub(super) mod tests {
                 position,
                 "a window starts where the target is"
             );
+            if self.abort_in_verify {
+                self.abort.set(true);
+            }
             self.ran.push(seed);
             let n = if ar {
                 self.ar_steps += 1;
@@ -908,6 +913,8 @@ pub(super) mod tests {
         close_at: Option<usize>,
         cap: Option<usize>,
         abort: std::rc::Rc<std::cell::Cell<bool>>,
+        /// The client aborts right after this emission.
+        abort_after: Option<usize>,
     }
 
     impl Emit for Wire {
@@ -916,6 +923,9 @@ pub(super) mod tests {
             self.emitted.push(token);
             self.history.push(token);
             let n = self.emitted.len();
+            if self.abort_after == Some(n) {
+                self.abort.set(true);
+            }
             if self.eos_at == Some(n) {
                 // The fake model never picks the EOS id: substitute it.
                 *self.emitted.last_mut().unwrap() = EOS;
@@ -964,6 +974,7 @@ pub(super) mod tests {
             ar_steps: 0,
             abort: Default::default(),
             abort_in_forward: false,
+            abort_in_verify: false,
         }
     }
 
@@ -1167,6 +1178,80 @@ pub(super) mod tests {
             "no template tokens after cancellation"
         );
         assert_eq!(run.generated(), 3);
+        assert_eq!(run.position, 0);
+    }
+
+    /// An abort inside a window stops the stream before the next token and
+    /// trims the window to the emitted prefix as a terminal (no replay); the
+    /// target holds the `fed` rows of the history that `keep_fed` keeps.
+    #[test]
+    fn an_abort_inside_a_window_trims_to_the_emitted_prefix() {
+        let mut m = model(4, true);
+        // Emission 1 is the prompt's pick; the first window emits 2..=5.
+        let mut wire = Wire {
+            abort_after: Some(3),
+            abort: m.abort.clone(),
+            ..Wire::default()
+        };
+        let (exit, run) = run(&mut m, &mut wire, 12);
+        assert_eq!(exit, Exit::Aborted);
+        assert_eq!(wire.emitted.len(), 3, "no token after the abort");
+        assert_eq!(wire.emitted, ar_reference(&m.prompt, &wire.emitted));
+        assert_eq!(m.trims, [(5, wire.emitted[1..].to_vec(), None)]);
+        assert_eq!(run.position, m.prompt.len() + wire.history.len() - 1);
+        assert_eq!(
+            m.ran,
+            [&m.prompt[..], &wire.history[..wire.history.len() - 1]].concat()
+        );
+        assert!(fed_keepable(
+            m.prompt.len() + wire.history.len(),
+            run.position,
+            m.prompt.len()
+        ));
+
+        // A drafter that cannot repair resets: nothing is kept.
+        let mut m = model(4, false);
+        let mut wire = Wire {
+            abort_after: Some(3),
+            abort: m.abort.clone(),
+            ..Wire::default()
+        };
+        let (exit, run) = run_from(&mut m, &mut wire, 12, 0);
+        assert_eq!(exit, Exit::Aborted);
+        assert_eq!(wire.emitted.len(), 3);
+        assert_eq!(m.trims[0].2, None, "an abort trims without a replay");
+        assert!(m.ran.is_empty());
+        assert_eq!(run.position, 0);
+
+        // The token the abort follows forced template tokens: none goes out,
+        // and the window trims without a replay.
+        let mut m = model(4, false);
+        let mut wire = Wire {
+            abort_after: Some(3),
+            close_at: Some(3),
+            abort: m.abort.clone(),
+            ..Wire::default()
+        };
+        let (exit, _) = run_from(&mut m, &mut wire, 12, 0);
+        assert_eq!(exit, Exit::Aborted);
+        assert_eq!(wire.emitted.len(), 3, "no forced token after the abort");
+        assert_eq!(m.trims[0].2, None, "an abort trims without a replay");
+    }
+
+    /// An abort that lands while a window runs emits none of it and keeps
+    /// no prefix: the request rolls back.
+    #[test]
+    fn an_abort_during_a_window_emits_none_of_it() {
+        let mut m = model(4, true);
+        m.abort_in_verify = true;
+        let mut wire = Wire {
+            abort: m.abort.clone(),
+            ..Wire::default()
+        };
+        let (exit, run) = run(&mut m, &mut wire, 12);
+        assert_eq!(exit, Exit::Aborted);
+        assert_eq!(wire.emitted.len(), 1, "only the prompt's pick");
+        assert!(m.trims.is_empty());
         assert_eq!(run.position, 0);
     }
 

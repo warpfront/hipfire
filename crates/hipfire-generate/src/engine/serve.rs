@@ -384,12 +384,7 @@ impl Wire {
         }
     }
 
-    fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<hipfire_runtime::prompt_frame::ToolCall>), String> {
+    fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> super::chatml::Finished {
         match self {
             Wire::ChatMl { stream, .. } => stream.finish(out, length),
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
@@ -401,13 +396,6 @@ impl Wire {
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
             Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
-        }
-    }
-
-    fn malformed_action(&self) -> Option<&crate::common::Ds4MalformedTerminalAction> {
-        match self {
-            Wire::Deepseek4 { stream } => stream.malformed_action(),
-            _ => None,
         }
     }
 
@@ -2176,21 +2164,29 @@ fn cancel(
     }
 }
 
+/// A failed request's terminal: an engine fault (`gpu`) names its route; an
+/// error of another class (a malformed tool call) goes out as is.
 fn fail_execution(
     route: GenerationRoute,
     stdout: &mut dyn Write,
     id: &str,
     error: &str,
+    class: &'static str,
     released: Result<(), String>,
     retire: impl FnOnce() -> bool,
 ) -> Result<(), String> {
+    let message = if class == "gpu" {
+        format!("{} engine: {error}", route.name())
+    } else {
+        error.to_string()
+    };
     publish_terminal(stdout, retire, |out| {
         emit_generation_error(
             route,
             out,
             Some(id),
-            &format!("{} engine: {error}", route.name()),
-            "gpu",
+            &message,
+            class,
             false,
             released.is_ok(),
         );
@@ -2358,14 +2354,16 @@ impl<'a> Ctx<'a> {
             // A window lane's drafter went back at its park.
             None => (self.live(idx).lane_spec.take().map(|s| (s, false)), false),
         };
-        let exit = match exit {
+        // A finish error carries its class (a malformed tool call is a
+        // `validation` error); every other failure is an engine fault.
+        let (exit, class) = match exit {
             Exit::Finished(finish) => {
                 match self.finish(idx, place, finish, generated, first_commit, done_spec) {
                     Ok(()) => return Ok(()),
-                    Err(error) => Exit::Failed(error),
+                    Err((error, class)) => (Exit::Failed(error), class),
                 }
             }
-            exit => exit,
+            exit => (exit, "gpu"),
         };
         // An aborted resident request may leave epochs in flight; a failed
         // drain of them is a device failure, not a client cancel.
@@ -2379,7 +2377,7 @@ impl<'a> Ctx<'a> {
             },
             exit => exit,
         };
-        let mut live = self.lives[idx]
+        let live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
         live.publish_fallback();
@@ -2436,29 +2434,15 @@ impl<'a> Ctx<'a> {
                 released,
                 || self.sched.abort_lane(idx, &key, admission),
             ),
-            Exit::Failed(error) => {
-                if let Some(action) = live.wire.malformed_action() {
-                    publish_terminal(
-                        self.stdout,
-                        || self.sched.abort_lane(idx, &key, admission),
-                        |out| {
-                            emit_generation_error(
-                                self.route,
-                                out,
-                                Some(&key.id),
-                                &action.message,
-                                action.class,
-                                action.retryable,
-                                released.is_ok(),
-                            );
-                        },
-                    );
-                    return released.map_err(unattested);
-                }
-                fail_execution(self.route, self.stdout, &key.id, &error, released, || {
-                    self.sched.abort_lane(idx, &key, admission)
-                })
-            }
+            Exit::Failed(error) => fail_execution(
+                self.route,
+                self.stdout,
+                &key.id,
+                &error,
+                class,
+                released,
+                || self.sched.abort_lane(idx, &key, admission),
+            ),
             Exit::Finished(_) => unreachable!("handled above"),
         }
     }
@@ -2474,22 +2458,25 @@ impl<'a> Ctx<'a> {
         generated: usize,
         first_commit: Option<Instant>,
         spec: Option<(SpecDone, bool)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, &'static str)> {
+        let gpu = |error: String| (error, "gpu");
         if place == Place::Resident {
             // Greedy decode leaves its last epochs in flight.
             if let Some(request) = self.live(idx).request.take() {
                 self.runner
                     .end(request, self.gpus)
-                    .map_err(|error| format!("drain failed: {error}"))?;
+                    .map_err(|error| gpu(format!("drain failed: {error}")))?;
             }
         }
         let (slots, lane_capacity) = (self.sched.lanes.len(), self.sched.lane_capacity);
-        let live = self.lives[idx].as_mut().ok_or("finished request missing")?;
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or_else(|| gpu("finished request missing".into()))?;
         let (finish_reason, tool_calls) =
             live.wire
                 .finish(self.stdout, &live.key.id, finish == Finish::Length)?;
         let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
-            return Err("a finished request's lane is not running".into());
+            return Err(gpu("a finished request's lane is not running".into()));
         };
         let end = Instant::now();
         let prompt_done = live.prompt_done.unwrap_or(end);
@@ -2524,13 +2511,14 @@ impl<'a> Ctx<'a> {
         live.history = std::mem::take(&mut lane.conversation_tokens);
         live.streamed = std::mem::take(&mut lane.streamed_tokens);
         live.held = Some(place);
-        let ready = commit_ready_envelope(&done).ok_or("staged done is not an object")?;
+        let ready = commit_ready_envelope(&done)
+            .ok_or_else(|| gpu("staged done is not an object".into()))?;
         if !self.sched.mark_awaiting_commit(idx, done) {
-            return Err("mark_awaiting_commit failed".into());
+            return Err(gpu("mark_awaiting_commit failed".into()));
         }
         writeln!(self.stdout, "{ready}")
             .and_then(|()| self.stdout.flush())
-            .map_err(|e| e.to_string())
+            .map_err(|e| gpu(e.to_string()))
     }
 }
 
@@ -4495,7 +4483,7 @@ mod tests {
         assert_eq!(wire[0]["rolled_back"], rolled_back);
     }
 
-    fn retry_after_failed_execution(released: Result<(), String>) {
+    fn retry_after_failed_execution(released: Result<(), String>, class: &'static str) {
         let _guard = crate::ar::generation_test_lock();
         let (mut sched, key, admission) = queued_attempt("hipf833-execution");
         let (_, ticket) = sched.try_assign_one().unwrap();
@@ -4507,6 +4495,7 @@ mod tests {
             &mut out,
             &key.id,
             "execution failed",
+            class,
             released,
             || sched.abort_lane(ticket.lane, &key, admission),
         );
@@ -4518,18 +4507,36 @@ mod tests {
                 "engine rollback not attested; process restart required: reset failed",
             );
         }
-        assert_error(&out, "gpu", rolled_back);
+        assert_error(&out, class, rolled_back);
+        let message = lines(&out.wire)[0]["message"].clone();
+        if class == "gpu" {
+            assert_eq!(
+                message,
+                format!(
+                    "{} engine: execution failed",
+                    GenerationRoute::Qwen4Ar.name()
+                )
+            );
+        } else {
+            assert_eq!(message, "execution failed");
+        }
         out.assert_retry(&sched, admission);
     }
 
     #[test]
     fn execution_failure_allows_same_key_retry() {
-        retry_after_failed_execution(Ok(()));
+        retry_after_failed_execution(Ok(()), "gpu");
+    }
+
+    /// A malformed tool call at the finish keeps its class and message.
+    #[test]
+    fn a_validation_finish_failure_keeps_its_class() {
+        retry_after_failed_execution(Ok(()), "validation");
     }
 
     #[test]
     fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
-        retry_after_failed_execution(Err("reset failed".into()));
+        retry_after_failed_execution(Err("reset failed".into()), "gpu");
     }
 
     fn retry_after_driver_failure(held: bool) {

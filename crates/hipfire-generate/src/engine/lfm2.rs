@@ -16,7 +16,7 @@
 //!   fallback for unclosed spans.
 //! - Stop-sequence matching (`StopMatcher`) on visible text outside tool spans.
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Fallback, Verdict};
 use crate::ar::GenerationRoute;
 use crate::dense::{emit_active_attempt_error, emit_dense_token_text};
@@ -409,12 +409,7 @@ impl Lfm2Stream {
         Ok((Verdict::Continue, Vec::new()))
     }
 
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         let tail = self.text.flush();
         let visible = self.stop_matcher.push(&tail);
         if !visible.is_empty() {
@@ -502,7 +497,7 @@ impl Emit for Lfm2Emit<'_> {
 }
 
 impl ProtocolEmit for Lfm2Emit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, self.host.id, length)
     }
 
