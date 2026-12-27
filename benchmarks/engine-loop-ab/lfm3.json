@@ -1,0 +1,49 @@
+{
+  "name": "lfm3",
+  "model": "~/.hipfire/models/lfm3-1.7b.mq4p",
+  "load": {
+    "max_seq": 4096
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "legacy_cold": true,
+  "chat_system": true,
+  "sampled": false,
+  "eos_ids": [
+    124900
+  ],
+  "require_exercised": [
+    "multi_turn",
+    "abort_prefill",
+    "abort_decode"
+  ],
+  "tool_call": {
+    "max_tokens": 256,
+    "prompt": "What is the weather tomorrow in Paris? Call get_weather with city exactly Paris. Do not answer in prose.",
+    "expected_name": "get_weather",
+    "expected_arguments": {
+      "city": "Paris"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Look up tomorrow's weather for one city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

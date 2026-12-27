@@ -109,6 +109,15 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 - `expect_engine` (default false): every engine-arm done envelope must carry
   `"loop": "engine"`. Set it on every route on the engine allowlist, so that
   an engine arm that silently fell back to legacy fails.
+- `tool_call`: send the specified `prompt` and `tools` on both arms. Check
+  that each emits one call with `expected_name` and `expected_arguments`.
+  The event must match the terminal calls. Tool markup must not reach the answer.
+- `require_exercised`: `lfm3.json` requires `multi_turn` prefix reuse and
+  successful retries after `abort_prefill` and `abort_decode`. A cold retry
+  proves recovery, not reuse of cancelled state.
+- `sampled` (default true): LFM3 sets this to false because the legacy sampler
+  uses the wall clock instead of the request seed. Greedy checks still compare
+  committed token IDs and positions.
 - `conc`: the concurrency matrix, see Concurrency.
 - `batch_load` (default `{"continuous_batch_size": 4, "serve_vmm_batch": {}}`):
   merged over `load` for the batch-path cache scenario.

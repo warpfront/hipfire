@@ -11,6 +11,93 @@ use crate::dispatch::{DType, Gpu, GpuTensor};
 use crate::kernels;
 use hip_bridge::{HipError, HipResult};
 
+/// An event after a forward's device argmax and a stream independent of the
+/// legacy null stream to read the token id on.
+pub struct TokenReadback {
+    stream: hip_bridge::Stream,
+    event: hip_bridge::Event,
+    /// Pinned 4-byte landing for the id copy that `enqueue` queues on `stream`
+    /// right behind the argmax event.
+    pinned: hip_bridge::PinnedTransferBuffer,
+}
+
+impl TokenReadback {
+    /// Stream, event and pinned id buffer. A failure destroys whatever this
+    /// call already created.
+    pub fn create(hip: &hip_bridge::HipRuntime) -> Result<Self, hip_bridge::HipError> {
+        let stream = hip.stream_create_non_blocking()?;
+        let event = match hip.event_create_with_flags(hip_bridge::HIP_EVENT_DISABLE_TIMING) {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = hip.stream_destroy(stream);
+                return Err(error);
+            }
+        };
+        let pinned = match hip.transfer_buffer(std::mem::size_of::<i32>()) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                let _ = hip.event_destroy(event);
+                let _ = hip.stream_destroy(stream);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            stream,
+            event,
+            pinned,
+        })
+    }
+
+    /// Record the argmax-done event on the compute stream, then make the
+    /// readback stream wait on it and queue the 4-byte id copy into the pinned
+    /// buffer, so `read_token` only drains this stream. The copy reads
+    /// `token_ids` after the event, i.e. the argmax this call follows; every
+    /// later writer of `token_ids` first runs [`Self::complete`].
+    pub fn enqueue(
+        &mut self,
+        hip: &hip_bridge::HipRuntime,
+        token_ids: &hip_bridge::DeviceBuffer,
+        active: Option<&hip_bridge::Stream>,
+    ) -> Result<(), hip_bridge::HipError> {
+        hip.event_record(&self.event, active)?;
+        hip.stream_wait_event(&self.stream, &self.event)?;
+        self.pinned.download_async(
+            hip,
+            token_ids,
+            0,
+            std::mem::size_of::<i32>(),
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
+    /// Drain a queued id copy (no-op when none is pending), so `token_ids`
+    /// may be rewritten and the pinned bytes read.
+    pub fn complete(&mut self, hip: &hip_bridge::HipRuntime) -> Result<(), hip_bridge::HipError> {
+        self.pinned.complete(hip)
+    }
+
+    /// The id of the argmax `enqueue` followed: drains the queued copy and
+    /// reads the pinned bytes.
+    pub fn read_token(
+        &mut self,
+        hip: &hip_bridge::HipRuntime,
+    ) -> Result<u32, hip_bridge::HipError> {
+        let mut bytes = [0u8; 4];
+        self.pinned.complete(hip)?;
+        bytes.copy_from_slice(&self.pinned.as_bytes_mut()[..4]);
+        Ok(i32::from_ne_bytes(bytes) as u32)
+    }
+
+    /// Retire the copy before the caller frees the token storage. Attempt all cleanup steps.
+    pub fn free(mut self, hip: &hip_bridge::HipRuntime) -> HipResult<()> {
+        self.complete(hip)
+            .and(hip.stream_synchronize(&self.stream))
+            .and(hip.stream_destroy(self.stream))
+            .and(hip.event_destroy(self.event))
+    }
+}
+
 /// HIP source for the default parallel sampler module (`sample_top_p_parallel`,
 /// TOP_K 20). Shared by runtime ensure_kernel and the kernel registry so the
 /// cache hash is identical.

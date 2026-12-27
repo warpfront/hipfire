@@ -143,7 +143,7 @@ class Daemon:
 
         def generate(rid, req, abort):
             self.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
-            live[rid] = {"req": req, "abort": abort, "events": [], "ids": [], "prefill_progress": None}
+            live[rid] = {"req": req, "abort": abort, "events": [], "ids": [], "calls": [], "prefill_progress": None}
             if abort == "now":
                 abort_(rid)
 
@@ -177,6 +177,8 @@ class Daemon:
                     generate(*after[rid][1:], None)
             elif t == "committed":  # HIPFIRE_EMIT_TOKEN_IDS=1: exact token ids
                 s["ids"].append([e.get("tok_id"), e.get("pos")])
+            elif t == "tool_calls":
+                s["calls"].extend(e.get("calls") or [])
             elif t == "commit_ready":
                 if s["abort"] == "ready":  # the turn finished; the client leaves it
                     abort_(rid)
@@ -184,7 +186,7 @@ class Daemon:
                     self.send({"type": "commit", "id": rid, "attempt_id": 1})
             elif t in ("done", "error"):
                 r = result(t, s["events"], s["ids"], s["req"].get("max_tokens"), s["req"].get("min_tokens", 0),
-                           {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")})
+                           {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")}, s["calls"])
                 if s["abort"] == "prefill":
                     r.update(abort_sent=s["prefill_progress"] is not None,
                              prefill_progress=s["prefill_progress"])
@@ -238,11 +240,13 @@ class Daemon:
         return self.p.returncode
 
 
-def result(typ, events, ids, max_tokens, min_tokens, done):
+def result(typ, events, ids, max_tokens, min_tokens, done, calls=()):
     text = "".join(x[1] for x in events)
-    return {"type": typ, "events": events, "ids": ids, "text": text, "max_tokens": max_tokens,
-            "min_tokens": min_tokens,
-            "sha": hashlib.sha256(text.encode()).hexdigest()[:16], "done": done}
+    row = {"type": typ, "events": events, "ids": ids, "text": text, "max_tokens": max_tokens,
+           "min_tokens": min_tokens, "sha": hashlib.sha256(text.encode()).hexdigest()[:16], "done": done}
+    if calls:
+        row["calls"] = list(calls)
+    return row
 
 
 def greedy(prompt, max_tokens, **kw):
@@ -305,15 +309,22 @@ def run_arm(args, route, arm, out, eos_n=None):
         probe = d.generate("eos-probe", greedy(p, mt, **nothink))
         n = probe["done"].get("tokens", 0) if eos_n is None else eos_n
         res["eos_budget"] = [probe] + [d.generate(f"eos-{b}", greedy(p, b, **nothink)) for b in (n, n + 1) if b > 0]
-        # seeded sampled: same seed twice (reproducibility), then a seed sweep for
-        # the cross-arm distribution check
-        sp = dict(temperature=0.8, top_p=0.95, max_tokens=mt)
-        q = "Write a four-line poem about a city at night."
-        res["seeded_repro"] = [d.generate(f"s{k}", {"prompt": q, "seed": 1234, **sp}) for k in range(2)]
-        res["seeded_sweep"] = [d.generate(f"sw{s}", {"prompt": q, "seed": s, **sp})
-                               for s in range(args.seeds)]
-        # state leak: the cold prompt again after every scenario above (aborts,
-        # interleaved records, sampled requests) must give the cold tokens
+        # LFM3's sampler seeds from wall time and ignores the request seed.
+        if route.get("sampled", True):
+            sp = dict(temperature=0.8, top_p=0.95, max_tokens=mt)
+            q = "Write a four-line poem about a city at night."
+            res["seeded_repro"] = [d.generate(f"s{k}", {"prompt": q, "seed": 1234, **sp}) for k in range(2)]
+            res["seeded_sweep"] = [d.generate(f"sw{s}", {"prompt": q, "seed": s, **sp})
+                                   for s in range(args.seeds)]
+        if tool := route.get("tool_call"):
+            prompt = tool["prompt"]
+            res["tool_call"] = [d.generate(
+                "tool-call",
+                greedy(prompt, tool.get("max_tokens", mt), messages=[{"role": "user", "content": prompt}],
+                       tools=tool["tools"], thinking_enabled=False),
+            )]
+        # state leak: the cold prompt again after aborts, interleaved records, samples,
+        # and an optional tool call must give the cold tokens
         res["isolation"] = [d.generate("iso", greedy(COLD, mt))]
     finally:
         res["daemon_rc"] = d.close()
@@ -933,8 +944,12 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx} (the row after EOS)")
                 eos_row_turn = True
                 dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
-        if sc == "abort_prefill" and i == 0 and x["events"]:
-            note(UNEXERCISED, f"abort landed after {len(x['events'])} decode events, not in prefill")
+        if sc == "abort_prefill" and i == 0 and (x["events"] or y["events"]):
+            note(UNEXERCISED,
+                 f"abort landed after {len(x['events'])}/{len(y['events'])} legacy/engine decode events, not in prefill")
+        if sc == "abort_prefill" and i == 0:
+            if dx.get("finish_reason") != "aborted" or dy.get("finish_reason") != "aborted":
+                note(UNEXERCISED, f"abort did not land in prefill ({dx.get('finish_reason')} vs {dy.get('finish_reason')})")
         if sc == "abort_decode" and i == 0:
             if x.get("max_tokens") and len(x["events"]) > x["max_tokens"] // 2:
                 note(UNEXERCISED, f"abort landed at {len(x['events'])}/{x['max_tokens']} events")
@@ -956,6 +971,8 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             continue
         if x["events"] != y["events"]:
             note(DIFF, f"[{i}] tokens differ ({x['sha']} vs {y['sha']})")
+        if sc == "tool_call" and x.get("calls") != y.get("calls"):
+            note(DIFF, f"[{i}] tool_calls events differ")
         # Intended diff 8: legacy ids = engine ids + the terminal EOS of a spec
         # window, and each count follows its ids (legacy counts the EOS).
         spec_eos_drop = (spec_eos and terminal_eos(x, eos_ids) and x["ids"][:-1] == y.get("ids", [])
@@ -1051,6 +1068,40 @@ def loop_checks(res, expect_engine):
 
 
 
+def tool_call_checks(res, route):
+    """Require the configured structured tool call on both A/B arms."""
+    spec = route.get("tool_call")
+    if not spec:
+        return None
+    expected_name, expected_args = spec["expected_name"], spec.get("expected_arguments")
+    fails, calls_by_arm = [], {}
+    for arm in ARMS:
+        rows = res[arm].get("tool_call", [])
+        if len(rows) != 1:
+            fails.append(f"{arm} emitted {len(rows)} tool-call requests")
+            continue
+        row, done = rows[0], rows[0]["done"]
+        calls = row.get("calls") or []
+        if row["type"] != "done" or done.get("finish_reason") != "tool_calls":
+            fails.append(f"{arm} did not finish with tool_calls")
+        if any(marker in row.get("text", "") for marker in ("<tool_call>", "<function=", "</tool_call>")):
+            fails.append(f"{arm} leaked tool-call protocol text into content")
+        if not calls:
+            fails.append(f"{arm} emitted no tool_calls event")
+        if calls != (done.get("calls") or []):
+            fails.append(f"{arm} tool_calls event differs from terminal calls")
+        if len(calls) != 1 or not isinstance(calls[0], dict):
+            fails.append(f"{arm} emitted {len(calls)} calls, expected one")
+        else:
+            call = calls[0]
+            if call.get("name") != expected_name:
+                fails.append(f"{arm} called {call.get('name')!r}, expected {expected_name!r}")
+            if expected_args is not None and call.get("arguments") != expected_args:
+                fails.append(f"{arm} arguments {call.get('arguments')!r} != {expected_args!r}")
+        calls_by_arm[arm] = calls
+    return {"ok": not fails, "fails": fails, "calls": calls_by_arm}
+
+
 def judge(res, route, tvd_max, perf=None):
     """All gates over both arms' results. Pure: --self-test drives it with fakes."""
     scenarios = {}
@@ -1062,10 +1113,36 @@ def judge(res, route, tvd_max, perf=None):
                                 route.get("legacy_cold", False), route.get("multi_turn_eos_row", False),
                                 route.get("legacy_spec_eos", False), route.get("multi_turn_eos_row_drift", False))
         scenarios[sc] = {"status": status, "notes": notes}
-    sampled = sampled_checks(res)
-    sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
-                     and sampled["engine_distinct"] >= sampled["legacy_distinct"]
-                     and sampled["tvd_first8"] <= tvd_max)
+    if route.get("sampled", True):
+        sampled = sampled_checks(res)
+        sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
+                         and sampled["engine_distinct"] >= sampled["legacy_distinct"]
+                         and sampled["tvd_first8"] <= tvd_max)
+    else:
+        sampled = {"ok": True, "skipped": True}
+    required = route.get("require_exercised", ())
+    def exercised(sc):
+        if sc not in scenarios or any(len(res[arm][sc]) < 2 for arm in ARMS):
+            return False
+        if sc in ("abort_prefill", "abort_decode"):
+            # A cold retry is valid. The general UNEXERCISED result also covers
+            # absence of cache reuse after rollback, a separate claim.
+            for arm in ARMS:
+                aborted, retry = res[arm][sc]
+                if aborted["done"].get("finish_reason") != "aborted":
+                    return False
+                if sc == "abort_prefill" and aborted["events"]:
+                    return False
+                if sc == "abort_decode" and not 8 <= len(aborted["events"]) <= aborted["max_tokens"] // 2:
+                    return False
+                if retry["done"].get("finish_reason") not in NORMAL_FINISH or not toks(retry):
+                    return False
+            return True
+        return scenarios[sc]["status"] != UNEXERCISED
+
+    missing = [sc for sc in required if not exercised(sc)]
+    required_exercised = {"required": list(required), "missing": missing}
+    tool_call = tool_call_checks(res, route)
     # G-spec: engine mean tau >= legacy - 1 %; an engine that drops tau fails. On a spec_noise
     # route ~150 windows spread ~1 % sd run to run (HIPF-615), so G-spec is report-only there
     # and the conc k=1 cells (500+ windows each) gate tau.
@@ -1079,11 +1156,13 @@ def judge(res, route, tvd_max, perf=None):
     isolation = {arm: isolation_check(res[arm]) for arm in ARMS if "isolation" in res[arm]}
     g_perf = perf["median"]["g_perf"] if perf else None
     ok = (all(s["status"] != DIFF for s in scenarios.values()) and sampled["ok"]
+          and not missing and (tool_call is None or tool_call["ok"])
           and (g_spec is not False or route.get("spec_noise", False))
           and loop_ok and False not in isolation.values() and g_perf is not False
           and res["legacy"]["daemon_rc"] == res["engine"]["daemon_rc"] == 0)
-    return {"ok": ok, "scenarios": scenarios, "sampled": sampled, "tau": taus, "g_spec": g_spec,
-            "loop_ok": loop_ok, "loop": loops, "isolation": isolation, "g_perf": g_perf}
+    return {"ok": ok, "scenarios": scenarios, "sampled": sampled, "required_exercised": required_exercised,
+            "tool_call": tool_call, "tau": taus, "g_spec": g_spec, "loop_ok": loop_ok, "loop": loops,
+            "isolation": isolation, "g_perf": g_perf}
 
 
 def isolation_check(rows):
@@ -1321,6 +1400,8 @@ def self_test():
               [r("a" * 40, finish_reason="aborted"), fx]) == "unexercised"
     assert st("abort_decode", [ab[0], r("x")], [ab[0], r("x")]) == "unexercised"  # no reuse after the abort
     assert st("abort_prefill", [r("", "error", message="m"), r("x")], [r("", "error", message="m"), r("x")]) != "diff"
+    assert st("abort_prefill", [r("", finish_reason="stop"), fx],
+              [r("", finish_reason="stop"), fx]) == "unexercised"
     assert st("abort_decode", ab, [ab[0], r("", "error", message="m")]) == "diff"
     assert st("abort_decode", [ab[0], r("", "error", message="m")], [ab[0], r("", "error", message="m")]) == "diff"
     assert st("abort_prefill", [r("", finish_reason="aborted"), fx],
@@ -1471,6 +1552,7 @@ def self_test():
     assert ok(arm(), perf={"median": {"g_perf": "intended"}})
     chat_date_self_test()
     run_perf_self_test()
+    tool_call_self_test()
     assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
     part = arm(iso="ax")
     part["cold"][0]["done"]["prefill_tokens"] = 5
@@ -1485,6 +1567,34 @@ def self_test():
     batch_occupancy_self_test()
     fixture_sha256_self_test()
     print("self-test ok")
+
+
+def tool_call_self_test():
+    call = {"name": "get_weather", "arguments": {"city": "Paris"}}
+    row = {"type": "done", "events": [], "ids": [], "calls": [call], "text": "",
+           "done": {"finish_reason": "tool_calls", "calls": [call]}}
+    result = {arm: {"tool_call": [row], "daemon_rc": 0} for arm in ARMS}
+    route = {"sampled": False, "tool_call": {"expected_name": "get_weather", "expected_arguments": {"city": "Paris"}}}
+    assert tool_call_checks(result, route)["ok"]
+    judged = judge(result, route, 0.35)
+    assert judged["ok"] and judged["sampled"]["skipped"]
+    event_missing = {**row, "calls": []}
+    broken = {**result, "engine": {**result["engine"], "tool_call": [event_missing]}}
+    assert not tool_call_checks(broken, route)["ok"]
+    assert compare("tool_call", [row], [event_missing])[0] == DIFF
+    assert not tool_call_checks({**result, "engine": {**result["engine"], "tool_call": [{**row, "text": "<tool_call>"}]}},
+                                route)["ok"]
+    wrong_args = {**row, "calls": [{"name": "get_weather", "arguments": {"city": "Rome"}}]}
+    broken["engine"]["tool_call"] = [wrong_args]
+    assert not tool_call_checks(broken, route)["ok"]
+    assert not judge(result, {**route, "require_exercised": ["multi_turn"]}, 0.35)["ok"]
+    aborted = {**row, "done": {"finish_reason": "aborted"}, "calls": []}
+    retry = {**row, "done": {"finish_reason": "stop", "tokens": 1}, "ids": [[42, 0]], "calls": []}
+    gate = {**route, "require_exercised": ["abort_prefill"]}
+    cold = {arm: {**result[arm], "abort_prefill": [aborted, retry]} for arm in ARMS}
+    assert judge(cold, gate, 0.35)["ok"]
+    cold["engine"]["abort_prefill"] = [aborted, aborted]
+    assert not judge(cold, gate, 0.35)["ok"]
 
 
 def chat_date_self_test():
@@ -4710,6 +4820,7 @@ def fixture_sha256_self_test():
             globals()["run_arm"] = lambda *a, **k: {"eos_budget": [{"done": {"tokens": 1}}], "daemon_rc": 0}
             globals()["judge"] = lambda *a, **k: {
                 "ok": True, "scenarios": {}, "isolation": {}, "loop": {"engine": "engine"}, "loop_ok": True,
+                "tool_call": None, "required_exercised": {"required": [], "missing": []},
                 "g_spec": None, "sampled": dict(tvd_first8=0, legacy_reproducible=1, engine_reproducible=1,
                                                 legacy_distinct=1, engine_distinct=1)}
             globals()["host_state"] = lambda *a, **k: {}
@@ -4791,12 +4902,20 @@ def main():
         perf = run_perf(args, route, out) if args.perf else None
         j = judge(res, route, args.tvd_max, perf)
         # a pass with unexercised scenarios must not be citable as covering them
-        unex = [k for k, v in j["scenarios"].items() if v["status"] == UNEXERCISED]
-        unex += [f"isolation ({arm})" for arm, v in j["isolation"].items() if v == UNEXERCISED]
+        unex += [f"required scenario {sc} missing/unexercised" for sc in j["required_exercised"]["missing"]]
         sampled = j["sampled"]
         summary.append(", ".join(f"{k}={v['status']}" for k, v in j["scenarios"].items()))
-        summary.append(f"sampled tvd={sampled['tvd_first8']} repro={sampled['legacy_reproducible']}/"
-                       f"{sampled['engine_reproducible']} distinct={sampled['legacy_distinct']}/{sampled['engine_distinct']}")
+        if sampled.get("skipped"):
+            summary.append("sampled=skipped")
+        else:
+            summary.append(f"sampled tvd={sampled['tvd_first8']} repro={sampled['legacy_reproducible']}/"
+                           f"{sampled['engine_reproducible']} distinct={sampled['legacy_distinct']}/{sampled['engine_distinct']}")
+        if j["required_exercised"]["required"]:
+            status = "pass" if not j["required_exercised"]["missing"] else "FAIL: " + ", ".join(j["required_exercised"]["missing"])
+            summary.append(f"required-exercised={status}")
+        if j["tool_call"] is not None:
+            status = "pass" if j["tool_call"]["ok"] else "FAIL: " + "; ".join(j["tool_call"]["fails"])
+            summary.append(f"tool_call={status}")
         summary.append(f"loop={j['loop']['engine']}" + ("" if j["loop_ok"] else " (FAIL)"))
         summary.append(f"isolation={j['isolation']}")
         bad_rc = {arm: res[arm]["daemon_rc"] for arm in ARMS if res[arm]["daemon_rc"] != 0}
