@@ -1310,6 +1310,10 @@ impl MeshLanes for Qwen4Bundle {
     fn mark_for(&self, ran: &[u32]) -> Option<usize> {
         self.session.as_ref()?.mark_len(ran)
     }
+
+    fn cancelled_prompt_chunk(&self) -> Option<usize> {
+        self.spec_chunk_rows()
+    }
 }
 
 /// The unrun last pick of a window lane record at `at` (its pending `seed`)
