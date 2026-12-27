@@ -167,6 +167,10 @@ def handle_generate(req):
     scenario = scenario_from(req)
     LAST_SCENARIO = scenario
 
+    if scenario == "lfm3-orphan" and "lfm3-orphan-think-retry" in MODEL_PATH and generate_count == 1:
+        emit_typed_error(rid, aid, "transient before first event")
+        return
+
     if scenario == "lfm3-unstaged":
         emit_correlated({"type": "gen_start", "started_in_think": False}, rid, aid)
         for text in ("Paris", "</think>", "Paris"):
