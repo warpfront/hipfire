@@ -5582,10 +5582,12 @@ mod tests {
         }
     }
 
-    /// Legacy `generate_spec` passes the request's CACTUS delta to Qwen3.5
-    /// DFlash only.
+    /// HIPF-1724: every scheduler route passes the request's CACTUS delta to
+    /// `admit_cactus`: a greedy request clears it, a sampled one keeps it on a
+    /// drafter with the shared rule and does not speculate (`spec_to_ar`) on
+    /// one without it.
     #[test]
-    fn only_the_qwen35_dflash_route_passes_its_cactus_delta() {
+    fn every_scheduler_route_passes_its_cactus_delta_to_admit_cactus() {
         let model = LoadedModel::skeleton(
             5,
             Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
@@ -5596,32 +5598,45 @@ mod tests {
             None,
             None,
         );
-        let greedy = SamplerConfig {
-            temperature: 0.0,
+        let sampler = |temperature: f32| SamplerConfig {
+            temperature,
             repeat_window: 0,
             ..SamplerConfig::default()
         };
-        for (route, cactus) in [
-            (GenerationRoute::QwenDflash, 0.1),
-            (GenerationRoute::Qwen4Spec, 0.0),
-        ] {
-            let drafter = crate::engine::spec::NoDrafter;
-            let spec = speculative(
+        let run = |route, temperature, drafter: &dyn Speculator| {
+            speculative(
                 &model,
                 route,
                 None,
-                &greedy,
+                &sampler(temperature),
                 7,
                 8,
                 16,
                 false,
                 false,
                 "gfx1151",
-                Some(&drafter),
+                Some(drafter),
                 0.1,
             )
-            .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
-            assert_eq!(spec.config.cactus_delta, cactus, "{route:?}");
+        };
+        let (plain, cactus) = (
+            crate::engine::spec::NoDrafter,
+            crate::engine::spec::CactusDrafter,
+        );
+        for route in [GenerationRoute::QwenDflash, GenerationRoute::Qwen4Spec] {
+            let greedy = run(route, 0.0, &plain)
+                .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
+            assert_eq!(greedy.config.cactus_delta, 0.0, "{route:?}");
+            let kept = run(route, 0.7, &cactus)
+                .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
+            assert_eq!(kept.config.cactus_delta, 0.1, "{route:?}");
+            let refused = run(route, 0.7, &plain).err().flatten();
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|r| r.contains("does not apply CACTUS")),
+                "{route:?}: {refused:?}"
+            );
         }
     }
 
