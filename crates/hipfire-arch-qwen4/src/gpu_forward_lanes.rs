@@ -445,6 +445,21 @@ pub const GFX1151_MOE35B_LANE_RECEIPT: &str =
 pub const GFX1151_MOE35B_HIP717_LANE_RECEIPT: &str =
     "Qualify717 fn_lane_oracle a+c 2026-12-22 gfx1151 qwen4-35b-a3b mq4-xts hip7.17 q8+f32 gdn lanes1-8";
 
+/// Byte-oracle receipt behind the gfx1151 35B single-device rows under halo's nixpkgs
+/// HIP 7.2.53211-9999 compiler (nixpkgs-AMD clang 22.0.0, rocm-7.2.3; HIPF-1902,
+/// 2026-12-26/27): `fn_lane_oracle --policy production --g0 --controls` on the 35B mq4-xts
+/// fixture at lanes 1/2/4/8, contexts 64/512/2048 on the F32 GDN state and 64/512 on the Q8
+/// GDN state, 64 steps. Every per-stage probe was identical at probe k=2 and k=8, the
+/// combined production policy passed at every k with zero differing bytes, and the negative
+/// controls were detected, on both GDN states. The native-MTP window runs of the L1 and
+/// Qualify717 receipts could not run on halo: native-MTP lane stores are refused there (the
+/// row-exact verify cell is not qualified for this toolchain). These rows therefore bind
+/// AR-shaped steps only; a multi-row store (native-MTP or external-verify windows) keeps
+/// every stage per lane while the cell is refused for the load's toolchain
+/// (`Qwen4LaneStore::new`).
+pub const GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT: &str =
+    "QualifyHalo723 fn_lane_oracle a+c 2026-12-27 gfx1151 qwen4-35b-a3b mq4-xts hip7.2.53211-9999-nixpkgs q8+f32 gdn lanes1-8 ar-shape-only";
+
 /// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B single-device rows:
 /// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
 /// fixture, contexts 64/512/2048, on the F32 and the Q8 GDN state. Every lane at 1..8 lanes
@@ -501,6 +516,23 @@ const fn moe35b_hip717(stage: StageName, route: StageRoute) -> RowTwinProof {
             GFX1151_MOE35B_HIP717_LANE_RECEIPT,
         ),
         crate::toolchain_receipts::GFX1151_HIP717_BOUND,
+    )
+}
+
+/// One gfx1151 35B single-device row of the halo nixpkgs HIP 7.2.53211-9999 receipt
+/// (HIPF-1902). AR-shaped steps only; multi-row stores stay per lane while the row-exact
+/// verify cell is refused for the load's toolchain.
+const fn moe35b_nixpkgs(stage: StageName, route: StageRoute) -> RowTwinProof {
+    with_toolchains(
+        proof_for(
+            LANE_MOE35B_ONLY,
+            "gfx1151",
+            stage,
+            route,
+            LANE_SINGLE_ONLY,
+            GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT,
+        ),
+        crate::toolchain_receipts::GFX1151_NIXPKGS_BOUND,
     )
 }
 
@@ -930,6 +962,25 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
     moe35b_hip717(StageName::Head, StageRoute::Any),
     moe35b_hip717(StageName::Argmax, StageRoute::Any),
     moe35b_hip717(
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
+    ),
+    // The halo nixpkgs HIP 7.2.53211-9999 rows (HIPF-1902): the same 13 stages the HIP 7.17
+    // receipt covers, evidenced by the AR lane oracle on both GDN states. Multi-row stores
+    // keep every stage per lane while the row-exact verify cell is refused (lane.rs).
+    moe35b_nixpkgs(StageName::Embed, StageRoute::Any),
+    moe35b_nixpkgs(StageName::PleRows, StageRoute::Any),
+    moe35b_nixpkgs(StageName::HcRead, StageRoute::Any),
+    moe35b_nixpkgs(StageName::HcWrite, StageRoute::Any),
+    moe35b_nixpkgs(StageName::GdnInProj, StageRoute::Any),
+    moe35b_nixpkgs(StageName::GdnOutProj, StageRoute::Any),
+    moe35b_nixpkgs(StageName::QsaInProj, StageRoute::Any),
+    moe35b_nixpkgs(StageName::QsaOutProj, StageRoute::Any),
+    moe35b_nixpkgs(StageName::Moe, MOE35B_PACKED_ROUTE),
+    moe35b_nixpkgs(StageName::FinalHyper, StageRoute::Any),
+    moe35b_nixpkgs(StageName::Head, StageRoute::Any),
+    moe35b_nixpkgs(StageName::Argmax, StageRoute::Any),
+    moe35b_nixpkgs(
         StageName::PleProject,
         StageRoute::PleProject([DType::BF16; 2]),
     ),
@@ -6127,13 +6178,17 @@ mod tests {
 
     /// The gfx1151 MoE stage carries one row per profile: Flash-Next's `Any` row (#1360: the
     /// 35B classifies as the same packed expert class, so that receipt is narrowed by profile,
-    /// not route) and the 35B's own packed single-device row. The HIP 7.17 rows and the
-    /// gfx1201 35B receipt's rows are the 35B's alone. Every other row evidences both profiles.
+    /// not route) and the 35B's own packed single-device row. The HIP 7.17 rows, the halo
+    /// nixpkgs rows (HIPF-1902) and the gfx1201 35B receipt's rows are the 35B's alone. Every
+    /// other row evidences both profiles.
     #[test]
     fn gfx1151_moe_rows_are_per_profile() {
         for proof in LANE_ROW_TWIN_PROOFS {
             let expected: &[LaneProofProfile] = match (proof.arch, proof.stage) {
-                ("gfx1151", _) if proof.receipt == GFX1151_MOE35B_HIP717_LANE_RECEIPT => {
+                ("gfx1151", _)
+                    if proof.receipt == GFX1151_MOE35B_HIP717_LANE_RECEIPT
+                        || proof.receipt == GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT =>
+                {
                     &[LaneProofProfile::Moe35b]
                 }
                 ("gfx1201", _) if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT => {
@@ -6226,7 +6281,8 @@ mod tests {
         assert_eq!(shared.len(), 13);
         // gfx1151: one all-topology row per shared stage but `ple_project`, plus one
         // single-device `ple_project` row (its own receipt), the 35B's single-device
-        // packed MoE row and one 35B single-device HIP 7.17 row per shared stage.
+        // packed MoE row, one 35B single-device HIP 7.17 row per shared stage and one 35B
+        // single-device halo nixpkgs row per shared stage (HIPF-1902).
         // gfx1201: one PP row
         // and one EP row per shared stage, plus the second PP MoE row (the
         // mq3 slab class), the two EP Q8F16 QSA overlay rows (qsa_in x4,
@@ -6241,6 +6297,7 @@ mod tests {
             LANE_ROW_TWIN_PROOFS.len(),
             shared.len()
                 + 1
+                + shared.len()
                 + shared.len()
                 + 2 * shared.len()
                 + 1
@@ -6274,8 +6331,8 @@ mod tests {
                     };
                     // The PP MoE stage carries the mq2 and the mq3 slab rows; the
                     // gfx1151 single-device MoE stage Flash-Next's and the 35B's rows;
-                    // every gfx1151 single-device stage the 35B's HIP 7.17 row;
-                    // the EP QSA in/out stages the MQ6 and the Q8F16 rows.
+                    // every gfx1151 single-device stage the 35B's HIP 7.17 row and the
+                    // halo nixpkgs row; the EP QSA in/out stages the MQ6 and the Q8F16 rows.
                     let count = usize::from(expected)
                         + usize::from(
                             expected
@@ -6284,7 +6341,7 @@ mod tests {
                                 && stage == StageName::Moe,
                         )
                         + if expected && arch == "gfx1151" && topology == LaneTopology::Single {
-                            1 + usize::from(stage == StageName::Moe)
+                            2 + usize::from(stage == StageName::Moe)
                         } else {
                             0
                         }
@@ -6314,7 +6371,8 @@ mod tests {
                         assert!(!proof.receipt.is_empty());
                         match (arch, topology) {
                             ("gfx1151", _)
-                                if proof.receipt == GFX1151_MOE35B_HIP717_LANE_RECEIPT =>
+                                if proof.receipt == GFX1151_MOE35B_HIP717_LANE_RECEIPT
+                                    || proof.receipt == GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT =>
                             {
                                 assert_eq!(proof.domain, [LaneTopology::Single]);
                                 assert_eq!(proof.profiles, LANE_MOE35B_ONLY);
@@ -8041,6 +8099,68 @@ mod tests {
             under(LaneTopology::Single, LaneProofProfile::Moe35b, &moved).policy,
             LaneStagePolicy::all_per_lane()
         );
+    }
+
+    /// Under halo's nixpkgs HIP 7.2.53211-9999 (its own compile environment and gate/up
+    /// objects, HIPF-1902) the 35B single-device load shares exactly what the HIP 7.16 load
+    /// shares, on the halo receipt; Flash-Next and the 35B's PP/EP domains have no halo
+    /// receipt and run every stage per lane; a halo load with a moved gate/up object shares
+    /// nothing; the HIP 7.16 and 7.17 identities are not admitted by the halo rows.
+    #[test]
+    fn nixpkgs_shares_the_35b_single_device_stages_only() {
+        use rdna_compute::exactness_toolchain::ExactnessToolchain;
+        let arch = "gfx1151";
+        let nix =
+            ExactnessToolchain::matching(&crate::toolchain_receipts::GFX1151_NIXPKGS_BOUND[0]);
+        let release = crate::toolchain_receipts::release_identity(arch);
+        let under = |topology, profile, toolchain: &ExactnessToolchain| {
+            let mut routes = routes_from(LANE_ROW_TWIN_PROOFS, arch, topology);
+            if profile == LaneProofProfile::Moe35b {
+                routes[StageName::Moe.index()] = vec![instance_of(MOE35B_PACKED_ROUTE)];
+            }
+            LaneStagePolicy::for_bound_routes_under(arch, topology, profile, &routes, toolchain)
+        };
+        let proven = under(LaneTopology::Single, LaneProofProfile::Moe35b, &release);
+        let on_nix = under(LaneTopology::Single, LaneProofProfile::Moe35b, &nix);
+        assert_eq!(on_nix.toolchain_refusal, None);
+        assert_eq!(on_nix.policy, proven.policy);
+        assert_eq!(on_nix.policy.share(StageName::Moe), StageShare::OnceAllRows);
+        assert_eq!(on_nix.receipts, [GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT]);
+        for (topology, profile) in [
+            (LaneTopology::Single, LaneProofProfile::FlashNext),
+            (LaneTopology::Pp, LaneProofProfile::Moe35b),
+            (LaneTopology::Ep, LaneProofProfile::Moe35b),
+        ] {
+            let refused = under(topology, profile, &nix);
+            assert_eq!(
+                refused.policy,
+                LaneStagePolicy::all_per_lane(),
+                "{topology:?} {profile:?}"
+            );
+            assert!(
+                refused.toolchain_refusal.is_some(),
+                "{topology:?} {profile:?}"
+            );
+        }
+        let object = crate::toolchain_receipts::GFX1151_NIXPKGS_BOUND[0].objects[0];
+        let moved = nix.with_object(object.module, Ok("0".repeat(64)));
+        assert_eq!(
+            under(LaneTopology::Single, LaneProofProfile::Moe35b, &moved).policy,
+            LaneStagePolicy::all_per_lane()
+        );
+        // The older identities do not take the halo rows.
+        for identity in [
+            release,
+            ExactnessToolchain::matching(&crate::toolchain_receipts::GFX1151_HIP717_BOUND[0]),
+        ] {
+            let resolved = under(LaneTopology::Single, LaneProofProfile::Moe35b, &identity);
+            assert!(
+                !resolved
+                    .receipts
+                    .contains(&GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT),
+                "an older identity must not cite the halo receipt"
+            );
+        }
     }
 
     #[test]

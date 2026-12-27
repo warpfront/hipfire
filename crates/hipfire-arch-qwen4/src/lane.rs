@@ -2599,6 +2599,31 @@ impl Qwen4LaneStore {
                         "the 35B verify plan has no row-exact few-row MoE route".to_string(),
                     ));
                 }
+                // A multi-row store (native-MTP lanes or external-verify windows) shares
+                // stages only under a toolchain the row-exact verify cell is qualified for:
+                // the window shape's row evidence is the native-MTP lane oracle, and native-
+                // MTP stores are refused outright under a refused cell (below). A load whose
+                // cell is refused for its device-code toolchain therefore keeps every stage
+                // per lane in these stores, whatever the lane rows admit; AR-only stores
+                // resolve against the rows normally.
+                if (spec.is_some() || external_rows > 0)
+                    && bundle.moe35b_cell_toolchain_refusal().is_some()
+                {
+                    for stage in StageName::ALL {
+                        if resolution.policy.share(stage) != StageShare::PerLane {
+                            resolution.policy =
+                                resolution.policy.with(stage, StageShare::PerLane)?;
+                            resolution.per_lane.push((
+                                stage,
+                                "multi-row store under a toolchain the row-exact verify cell \
+                                 is refused for; the window shape's evidence is the native-MTP \
+                                 lane oracle, which that cell gates"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    resolution.receipts.clear();
+                }
                 let evidence = resolution.receipts.join(",");
                 eprintln!(
                     "{}",

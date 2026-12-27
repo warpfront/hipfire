@@ -61,6 +61,13 @@ pub const HIP_7_2_26015: &str = "HIP version: 7.2.26015-fc0010cf6a";
 /// `hipcc --version` first line of ROCm 7.2.1 (HIP 7.2.53211, AMD clang 22 `roc-7.2.1`).
 pub const HIP_7_2_53211: &str = "HIP version: 7.2.53211-e1a6bc5663";
 
+/// `hipcc --version` first line of halo's nixpkgs ROCm 7.2.3 build (HIP 7.2.53211, AMD clang
+/// 22 `rocm-7.2.3`, build suffix `-9999`). It carries the same version number as
+/// [`HIP_7_2_53211`] (the classic ROCm 7.2.1 packages) but a different compiler build, and
+/// the version line differs, so the two are distinct identities: a claim qualified under one
+/// does not cover the other.
+pub const HIP_7_2_53211_NIXPKGS: &str = "HIP version: 7.2.53211-9999";
+
 /// The environments a [`QualifiedToolchain`] holds under.
 #[derive(Clone, Copy, Debug)]
 pub enum QualifiedInputs {
