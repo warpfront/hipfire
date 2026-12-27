@@ -7,9 +7,7 @@
 //! See `lib.rs` for the layering rationale.
 
 use gemma4::emit::{GemmaEmit, GemmaThoughtRouter};
-use glimmer::dflash::{
-    glimmer_ar_forward_pending, glimmer_tap_layers, GlimmerProfitProbeKind, GlimmerSpecProfitGuard,
-};
+use glimmer::dflash::{glimmer_ar_forward_pending, glimmer_tap_layers};
 use hipfire_arch_cohere2moe as cohere2moe;
 use hipfire_arch_deepseek4 as deepseek4;
 use hipfire_arch_gemma4 as gemma4;
@@ -18,6 +16,7 @@ use hipfire_arch_lfm2moe as lfm2moe;
 use hipfire_arch_minimax as minimax;
 use hipfire_arch_muse_glimmer as glimmer;
 use hipfire_arch_qwen2::qwen2;
+use hipfire_runtime::dflash_window::{DflashProfitGuard, DflashProfitProbeKind};
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -4886,7 +4885,7 @@ pub fn generate_muse_glimmer(
         );
     }
     let mut profit_guard =
-        GlimmerSpecProfitGuard::new(use_spec && !profit_guard_env_off && !profit_guard_diag_off);
+        DflashProfitGuard::new(use_spec && !profit_guard_env_off && !profit_guard_diag_off);
     if use_spec {
         // Off-by-one note: target_layer_ids [1,13,25,37,49] are 0-based layer
         // indices (dflash_extract_layer_ids(52,5) with start=1.0, end=49.0,
@@ -5716,7 +5715,7 @@ pub fn generate_muse_glimmer(
                     && keep_rows > 0
                     && generated_count < max_tokens
                     && (bundle.state.n_tokens as usize) < cache_cap;
-                let mut probe_kind = GlimmerProfitProbeKind::None;
+                let mut probe_kind = DflashProfitProbeKind::None;
                 if full_window && profit_guard.enabled() && !profit_guard.is_retired() {
                     if let Err(e) = gpu.hip.device_synchronize() {
                         emit_error_with_id(
@@ -5740,10 +5739,10 @@ pub fn generate_muse_glimmer(
                 }
                 if matches!(
                     probe_kind,
-                    GlimmerProfitProbeKind::Warmup | GlimmerProfitProbeKind::Measured
+                    DflashProfitProbeKind::Warmup | DflashProfitProbeKind::Measured
                 ) {
                     // Already-emitted bonus at commit_end: decode once without re-route/re-count.
-                    let measured = matches!(probe_kind, GlimmerProfitProbeKind::Measured);
+                    let measured = matches!(probe_kind, DflashProfitProbeKind::Measured);
                     let probe_t0 = std::time::Instant::now();
                     let probe =
                         glimmer_ar_forward_pending(bundle, gpu, bonus, 0.0, 1.0, None, gpu_rng);

@@ -3,14 +3,15 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Muse Glimmer's inline DFlash on the engine loop: the load's drafter as the
-//! engine's speculator ([`GlimmerDflash`]) and the route's `done` fields.
+//! engine's speculator (the shared window policy over [`GlimmerDflashOps`])
+//! and the route's `done` fields.
 
-use hipfire_arch_muse_glimmer::dflash::GlimmerDflash;
+use hipfire_arch_muse_glimmer::dflash::GlimmerDflashOps;
 use hipfire_loader::LoadedModel;
 use rdna_compute::Gpu;
 
 /// Attach the load's DFlash drafter as the engine's speculator: a Glimmer
-/// load with a drafter on the bundle gets a [`GlimmerDflash`].
+/// load with a drafter on the bundle gets [`GlimmerDflashOps::speculator`].
 pub fn attach(m: &mut LoadedModel, gpu: &Gpu) {
     if m.speculator.is_some() {
         return;
@@ -29,7 +30,11 @@ pub fn attach(m: &mut LoadedModel, gpu: &Gpu) {
     .iter()
     .any(|v| hipfire_config::developer_var(v).ok().as_deref() == Some("1"));
     let guard_on = gpu.flags.glimmer_spec_profit_guard && !diag;
-    m.speculator = Some(Box::new(GlimmerDflash::new(block, ctx_capacity, guard_on)));
+    m.speculator = Some(Box::new(GlimmerDflashOps::speculator(
+        block,
+        ctx_capacity,
+        guard_on,
+    )));
 }
 
 /// The legacy DFlash fields of a greedy speculative Glimmer `done`.
@@ -75,7 +80,7 @@ fn stamp_dflash2(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: 
 
 fn stamp(done: &mut serde_json::Value, s: &super::spec::SpecDone, mode: &str) {
     done["dflash_mode"] = mode.into();
-    // `cycles`, `tau` and the profit guard's fields (`GlimmerDflash::done_fields`):
+    // `cycles`, `tau` and the profit guard's fields (`DflashWindow::done_fields`):
     // the engine tally also counts the guard's AR steps as windows.
     if let Some(serde_json::Value::Object(fields)) = &s.fields {
         for (key, value) in fields {

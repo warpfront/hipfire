@@ -44,6 +44,9 @@ pub mod dflash2_spec;
 pub mod dflash_adaptive_block;
 pub mod dflash_generic;
 pub mod dflash_online;
+/// Shared DFlash window policy (sequence, accept, emit cap, profit-guard
+/// floor) over a family's typed draft / verify / commit / AR operations.
+pub mod dflash_window;
 pub mod dspark_block_controller;
 pub mod dspark_core;
 /// CPU arithmetic oracles for the E8P-on-IU4 route (decode, SWAR unpack, `2C+s` fold, epoch, writer guard).
