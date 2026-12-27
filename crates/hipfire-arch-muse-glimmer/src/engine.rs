@@ -471,7 +471,9 @@ fn run_lane_epoch(
         &picks[..n],
     );
     if mask != 0 {
-        let row_lanes = match rows.row_slot {
+        // An identity map binds no map: the full-mask, full-causal layers then
+        // keep the unmapped lane attention kernel of the padded tile.
+        let row_lanes = match rows.row_slot.filter(|slots| !is_identity(slots)) {
             Some(slots) => {
                 let map = staged.row_lanes.try_sub_offset(0, n)?;
                 htod_i32(gpu, &map, slots.iter().map(|&l| l as i32))?;
@@ -531,6 +533,11 @@ fn run_lane_epoch(
         )?;
     }
     Ok(())
+}
+
+/// Row `r` holds lane `r` for every row.
+fn is_identity(slots: &[usize]) -> bool {
+    slots.iter().enumerate().all(|(row, &lane)| row == lane)
 }
 
 /// The live rows of a lane epoch that run the one-row decode, and the mask of
