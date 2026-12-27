@@ -471,10 +471,10 @@ pub trait MeshLanes {
     fn mark_for(&self, _ran: &[u32]) -> Option<usize> {
         None
     }
-    /// The prompt chunk for families that can resume an unmarked cancelled
-    /// prompt only at a complete tile. `None` permits any prefix.
-    fn cancelled_prompt_chunk(&self) -> Option<usize> {
-        None
+    /// Positions where a parked prompt can resume without a turn mark.
+    /// `None` refuses all unmarked prefixes; the default permits every row.
+    fn cancelled_prompt_grid(&self) -> Option<usize> {
+        Some(1)
     }
     /// Whether a finished conversation's lane is kept as its record
     /// ([`LaneRecord`]): a family whose decoded rows a cold turn would not

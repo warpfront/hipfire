@@ -1220,7 +1220,6 @@ impl Driver {
                             &live.prompt,
                             &live.history,
                             fed,
-                            self.max_batch_tokens,
                             None,
                         )
                     }
@@ -2013,7 +2012,6 @@ fn release_cancelled(
     prompt: &[u32],
     history: &[u32],
     fed: usize,
-    max_batch_tokens: usize,
     mut request: Option<MeshRequest>,
 ) -> Result<(), String> {
     // Inside its prompt the state holds the prompt rows it ran. Past it, a
@@ -2026,17 +2024,7 @@ fn release_cancelled(
     };
     let drafter = speculator.as_deref_mut().filter(|_| spec);
     let parked = state.engine_lanes().and_then(|lanes| {
-        park_cancelled(
-            lanes,
-            runner,
-            gpus,
-            tag,
-            prompt,
-            ran,
-            max_batch_tokens,
-            &mut request,
-            drafter,
-        )
+        park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
     });
     if let Some(parked) = parked {
         return parked;
@@ -2057,18 +2045,12 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
-// Peer latency can cut a tile short. Resuming there changes the cold prompt's
-// arithmetic. A turn mark restores its own state, not the partial tile.
-fn cancelled_keep(
-    mark: Option<usize>,
-    ran: usize,
-    chunk: Option<usize>,
-    max_batch_tokens: usize,
-) -> Option<usize> {
-    mark.or_else(|| {
-        // The batch cap splits each chunk into tiles. Each chunk restarts the grid.
-        let aligned = chunk.is_none_or(|rows| (ran % rows).is_multiple_of(max_batch_tokens));
-        aligned.then_some(ran)
+// A turn mark restores its own state. Only an unmarked prefix needs a safe
+// resume position and a free lane: it must not evict a committed turn.
+fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
+    lanes.mark_for(ran).or_else(|| {
+        (lanes.free_lanes() > 0 && ran.len().is_multiple_of(lanes.cancelled_prompt_grid()?))
+            .then_some(ran.len())
     })
 }
 
@@ -2090,24 +2072,11 @@ fn park_cancelled(
     tag: u64,
     prompt: &[u32],
     ran: &[u32],
-    max_batch_tokens: usize,
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Option<Result<(), String>> {
-    // What the lane keeps after the park: the prompt up to its mark, or
-    // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let mark = lanes.mark_for(ran);
-    let keep = cancelled_keep(
-        mark,
-        ran.len(),
-        lanes.cancelled_prompt_chunk(),
-        max_batch_tokens,
-    )?;
-    if !lanes.keeps_records()
-        || ran.is_empty()
-        || keep >= prompt.len()
-        || (mark.is_none() && lanes.free_lanes() == 0)
-    {
+    let keep = cancelled_keep(lanes, ran)?;
+    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
     match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
@@ -2457,7 +2426,6 @@ impl<'a> Ctx<'a> {
                     &live.prompt,
                     history,
                     fed,
-                    self.max_batch_tokens,
                     live.request,
                 )
             }
@@ -3536,20 +3504,6 @@ mod tests {
     use crate::engine::spec::tests::ReuseModel;
     use crate::engine::spec::NoDrafter;
 
-    #[test]
-    fn cancelled_prompt_keeps_marks_and_complete_tiles_only() {
-        let keep = |ran| cancelled_keep(None, ran, Some(8192), 4096);
-        for ran in [10, 380, 542, 1855, 4095, 4097, 8193] {
-            assert_eq!(keep(ran), None, "partial tile at {ran}");
-        }
-        for ran in [4096, 8192, 12288] {
-            assert_eq!(keep(ran), Some(ran));
-        }
-        assert_eq!(cancelled_keep(Some(51), 542, Some(8192), 4096), Some(51));
-        assert_eq!(cancelled_keep(None, 542, None, 4096), Some(542));
-        assert_eq!(cancelled_keep(None, 2048, Some(2048), 4096), Some(2048));
-    }
-
     fn plan_no_lanes(
         model: &mut ReuseModel,
         records: &mut Vec<LaneRecord>,
@@ -4252,6 +4206,33 @@ mod tests {
     /// Keeps the default `MeshLanes::windows_take`.
     struct TakingLanes;
     window_lanes!(TakingLanes {});
+
+    #[test]
+    fn cancelled_prompt_keeps_marks_and_complete_tiles_only() {
+        struct Lanes(Option<usize>, Option<usize>);
+        window_lanes!(Lanes {
+            fn mark_for(&self, _: &[u32]) -> Option<usize> {
+                self.0
+            }
+            fn cancelled_prompt_grid(&self) -> Option<usize> {
+                self.1
+            }
+        });
+        let tokens = [0; 8192];
+        let keep = |mark, grid, n| cancelled_keep(&Lanes(mark, grid), &tokens[..n]);
+        for ran in [8, 10, 380, 542, 1855, 3000, 4095, 4097] {
+            assert_eq!(keep(None, Some(16), ran), None, "partial tile at {ran}");
+        }
+        for ran in [16, 544, 4096, 8192] {
+            assert_eq!(keep(None, Some(16), ran), Some(ran));
+        }
+        assert_eq!(keep(None, Some(512), 544), None);
+        assert_eq!(keep(None, Some(512), 1024), Some(1024));
+        assert_eq!(keep(None, None, 4096), None);
+        assert_eq!(keep(Some(51), Some(16), 4096), Some(51));
+        assert_eq!(keep(Some(51), None, 542), Some(51));
+        assert_eq!(cancelled_keep(&TakingLanes, &tokens[..542]), Some(542));
+    }
 
     /// Its drafter declines every request.
     struct DecliningLanes;

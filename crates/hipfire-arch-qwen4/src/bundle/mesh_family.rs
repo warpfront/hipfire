@@ -1311,9 +1311,23 @@ impl MeshLanes for Qwen4Bundle {
         self.session.as_ref()?.mark_len(ran)
     }
 
-    fn cancelled_prompt_chunk(&self) -> Option<usize> {
-        self.spec_chunk_rows()
+    fn cancelled_prompt_grid(&self) -> Option<usize> {
+        cancelled_grid(self.state.gdn_stream_plan(), self.dflash_windows())
     }
+}
+
+// A dormant DFlash record keeps the open stream. Other lane swaps seal it,
+// so the state must already be at a quantization seam or a complete microtile.
+fn cancelled_grid(
+    plan: Option<&rdna_compute::gdn_stream::GdnPrefillPlan>,
+    keep_stream: bool,
+) -> Option<usize> {
+    let plan = plan?;
+    Some(if keep_stream {
+        1
+    } else {
+        plan.commit_rows.max(plan.micro_rows)
+    })
 }
 
 /// The unrun last pick of a window lane record at `at` (its pending `seed`)
@@ -1355,6 +1369,27 @@ mod tests {
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
     use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
+
+    #[test]
+    fn cancelled_grid_follows_the_stream_seal() {
+        use crate::{state::gdn_carry::gdn_stream_plan, GdnStateFormat, GdnStreamKind};
+
+        let grid =
+            |kind, format, keep| super::cancelled_grid(Some(&gdn_stream_plan(kind, format)), keep);
+        assert_eq!(
+            grid(GdnStreamKind::Wy16, GdnStateFormat::F32, false),
+            Some(16)
+        );
+        assert_eq!(
+            grid(GdnStreamKind::Scan64, GdnStateFormat::F32, false),
+            Some(64)
+        );
+        for format in [GdnStateFormat::Q8, GdnStateFormat::Q8Ef] {
+            assert_eq!(grid(GdnStreamKind::Wy16, format, false), Some(512));
+            assert_eq!(grid(GdnStreamKind::Wy16, format, true), Some(1));
+        }
+        assert_eq!(super::cancelled_grid(None, false), None);
+    }
 
     /// HIPF-869/HIPF-843/HIPF-925/HIPF-926: the engine runs every Flash-Next
     /// profile (with MTP, AR-only, stock-FP8 MTP) and Qwen4-35B-A3B on all
