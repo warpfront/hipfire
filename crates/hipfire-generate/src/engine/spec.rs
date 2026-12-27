@@ -1355,6 +1355,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_abort_after_the_finishing_token_still_finishes() {
+        let mut m = model(4, true);
+        let mut wire = Wire {
+            eos_at: Some(3),
+            abort_after: Some(3),
+            eos_uncommitted: true,
+            abort: m.abort.clone(),
+            ..Wire::default()
+        };
+        let (exit, _) = run(&mut m, &mut wire, 12);
+        assert!(matches!(exit, Exit::Finished(_)), "{exit:?}");
+    }
+
+    #[test]
     fn only_a_whole_prompt_within_the_history_is_kept() {
         assert!(fed_keepable(9, 5, 5));
         assert!(fed_keepable(9, 9, 5));

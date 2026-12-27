@@ -1247,6 +1247,7 @@ mod tests {
         calls: Vec<Call>,
         host_only: bool,
         abort_at_emit: Option<u32>,
+        abort_in_windows: Option<(usize, usize)>,
         decode_fails: Option<u32>,
         uncommitted_eos: Option<u32>,
         counted_stop: Option<u32>,
@@ -1638,6 +1639,13 @@ mod tests {
                 .iter()
                 .map(|&(idx, drafts)| {
                     assert!(self.in_lane.contains_key(&idx));
+                    if let Some((at, n)) = self.abort_in_windows.as_mut() {
+                        if *n == usize::MAX {
+                            *at = idx;
+                            self.aborted.insert(idx, true);
+                            *n = self.emitted.get(&idx).map_or(0, Vec::len);
+                        }
+                    }
                     let state = self.state.get_mut(&idx).unwrap();
                     state.push(self.seeds[&idx]);
                     let n = (drafts + 1).min(3);
@@ -2276,6 +2284,30 @@ mod tests {
         assert!(
             aborted > 0 && kept > 0,
             "no abort landed, or none kept a prefix"
+        );
+    }
+
+    #[test]
+    fn an_abort_during_a_lane_window_emits_none_of_it() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.spec = vec![0, 2, 3];
+        b.windows = true;
+        b.abort_in_windows = Some((usize::MAX, usize::MAX));
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        let (idx, n) = b.abort_in_windows.unwrap();
+        assert_ne!(n, usize::MAX, "no lane window ran");
+        assert!(ended
+            .iter()
+            .any(|e| e.idx == idx && e.exit == Exit::Aborted));
+        assert_eq!(
+            b.emitted[&idx].len(),
+            n,
+            "a token of the aborted window went out"
         );
     }
 

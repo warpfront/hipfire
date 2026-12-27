@@ -2218,6 +2218,51 @@ fn fail_execution(
     released.map_err(unattested)
 }
 
+/// How an ended request that did not commit settles: a client cancel, or a
+/// failure with its wire class.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Aborted,
+    Failed(String, &'static str),
+}
+
+impl End {
+    /// `exit` of a request; a finished one runs `finish` (its stream flush
+    /// and staged `done`). `None`: it committed. A finish error carries its
+    /// class (a malformed tool call is `validation`); every other failure is
+    /// an engine fault (`gpu`).
+    fn of(
+        exit: Exit,
+        finish: impl FnOnce(Finish) -> Result<(), (String, &'static str)>,
+    ) -> Option<Self> {
+        match exit {
+            Exit::Finished(f) => finish(f)
+                .err()
+                .map(|(error, class)| Self::Failed(error, class)),
+            Exit::Aborted => Some(Self::Aborted),
+            Exit::Failed(error) => Some(Self::Failed(error, "gpu")),
+        }
+    }
+
+    /// The terminal after the release: the cancel or the error.
+    fn publish(
+        self,
+        route: GenerationRoute,
+        stdout: &mut impl Write,
+        id: &str,
+        generated: usize,
+        released: Result<(), String>,
+        retire: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Aborted => cancel(route, stdout, id, generated, released, retire),
+            Self::Failed(error, class) => {
+                fail_execution(route, stdout, id, &error, class, released, retire)
+            }
+        }
+    }
+}
+
 fn unattested(error: String) -> String {
     format!("engine rollback not attested; process restart required: {error}")
 }
@@ -2378,35 +2423,29 @@ impl<'a> Ctx<'a> {
             // A window lane's drafter went back at its park.
             None => (self.live(idx).lane_spec.take().map(|s| (s, false)), false),
         };
-        // A finish error carries its class (a malformed tool call is a
-        // `validation` error); every other failure is an engine fault.
-        let (exit, class) = match exit {
-            Exit::Finished(finish) => {
-                match self.finish(idx, place, finish, generated, first_commit, done_spec) {
-                    Ok(()) => return Ok(()),
-                    Err((error, class)) => (Exit::Failed(error), class),
-                }
-            }
-            exit => (exit, "gpu"),
+        let Some(end) = End::of(exit, |finish| {
+            self.finish(idx, place, finish, generated, first_commit, done_spec)
+        }) else {
+            return Ok(());
         };
         // An aborted resident request may leave epochs in flight; a failed
         // drain of them is a device failure, not a client cancel.
-        let exit = match exit {
-            Exit::Aborted if place == Place::Resident => match self.runner.settle(self.gpus) {
+        let end = match end {
+            End::Aborted if place == Place::Resident => match self.runner.settle(self.gpus) {
                 Ok(()) => {
                     log_resident_cancel(self.live(idx).tag);
-                    Exit::Aborted
+                    End::Aborted
                 }
-                Err(error) => Exit::Failed(format!("drain failed: {error}")),
+                Err(error) => End::Failed(format!("drain failed: {error}"), "gpu"),
             },
-            exit => exit,
+            end => end,
         };
         let live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
         live.publish_fallback();
         let released = match place {
-            Place::Resident if matches!(exit, Exit::Aborted) => {
+            Place::Resident if matches!(end, End::Aborted) => {
                 let history = match &self.sched.lanes[idx] {
                     BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
                     _ => &[],
@@ -2432,7 +2471,7 @@ impl<'a> Ctx<'a> {
             }
             .and_then(|()| self.rollback(live.request)),
             Place::Resident => self.rollback(live.request),
-            Place::Lane if matches!(exit, Exit::Aborted) => match self.state.engine_lanes() {
+            Place::Lane if matches!(end, End::Aborted) => match self.state.engine_lanes() {
                 Some(lanes) => {
                     cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
                     Ok(())
@@ -2449,26 +2488,14 @@ impl<'a> Ctx<'a> {
         if place == Place::Resident {
             core.release_resident();
         }
-        match exit {
-            Exit::Aborted => cancel(
-                self.route,
-                self.stdout,
-                &key.id,
-                generated,
-                released,
-                || self.sched.abort_lane(idx, &key, admission),
-            ),
-            Exit::Failed(error) => fail_execution(
-                self.route,
-                self.stdout,
-                &key.id,
-                &error,
-                class,
-                released,
-                || self.sched.abort_lane(idx, &key, admission),
-            ),
-            Exit::Finished(_) => unreachable!("handled above"),
-        }
+        end.publish(
+            self.route,
+            self.stdout,
+            &key.id,
+            generated,
+            released,
+            || self.sched.abort_lane(idx, &key, admission),
+        )
     }
 
     /// A finished request: its stream flushed, its state kept where it ran
@@ -4670,12 +4697,16 @@ mod tests {
         let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
         let mut out = RetryAtTerminal::new(&key);
         let rolled_back = released.is_ok();
-        let result = fail_execution(
+        // A finish error and its class, through the settle's own transfer.
+        let end = End::of(Exit::Finished(Finish::Stop), |_| {
+            Err(("execution failed".into(), class))
+        })
+        .expect("a failed finish does not commit");
+        let result = end.publish(
             GenerationRoute::Qwen4Ar,
             &mut out,
             &key.id,
-            "execution failed",
-            class,
+            0,
             released,
             || sched.abort_lane(ticket.lane, &key, admission),
         );
@@ -4717,6 +4748,59 @@ mod tests {
     #[test]
     fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
         retry_after_failed_execution(Err("reset failed".into()), "gpu");
+    }
+
+    /// Every exit but a failed finish keeps its settle: a commit ends with
+    /// nothing, a cancel cancels, a driver failure is an engine fault.
+    #[test]
+    fn only_a_finish_error_brings_its_own_class() {
+        assert_eq!(End::of(Exit::Finished(Finish::Length), |_| Ok(())), None);
+        assert_eq!(
+            End::of(Exit::Aborted, |_| unreachable!()),
+            Some(End::Aborted)
+        );
+        assert_eq!(
+            End::of(Exit::Failed("x".into()), |_| unreachable!()),
+            Some(End::Failed("x".into(), "gpu"))
+        );
+    }
+
+    /// The finish classes of the batch wires: a malformed Gemma 4 or DSML
+    /// tool call is `validation`; a second DSML finish is an engine fault.
+    #[test]
+    fn malformed_tool_calls_finish_as_validation_errors() {
+        let tok = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"<|tool_call>call:f{a:":0,"<｜DSML｜tool_calls>":1},"merges":[]}}"#,
+        )
+        .unwrap();
+        let mut out = std::io::stdout();
+        let mut host = Host {
+            id: "finish-classes",
+            out: &mut out,
+            conversation: &mut Vec::new(),
+            seq_pos: &mut 0,
+            tokenizer: &tok,
+            prompt: &[],
+            t0: Instant::now(),
+        };
+        let spec = Gemma4Wire {
+            enable_thinking: false,
+            max_think_tokens: 0,
+            tools: true,
+            stop: &[],
+        };
+        let mut gemma = Gemma4Stream::new(&spec);
+        gemma.emit(&spec, &mut host, 0).unwrap();
+        let gemma = gemma.finish(host.out, host.id, false).unwrap_err();
+        let mut ds = super::super::deepseek4::Deepseek4Stream::new(false, 99);
+        ds.emit(&mut host, &mut Vec::new(), 1).unwrap();
+        let mut wire = Wire::Deepseek4 { stream: ds };
+        let dsml = wire.finish(host.out, host.id, false).unwrap_err();
+        let twice = wire.finish(host.out, host.id, false).unwrap_err();
+        assert_eq!(
+            (gemma.1, dsml.1, twice.1),
+            ("validation", "validation", "gpu")
+        );
     }
 
     fn retry_after_driver_failure(held: bool) {

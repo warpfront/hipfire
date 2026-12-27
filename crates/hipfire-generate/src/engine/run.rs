@@ -15,7 +15,10 @@ use super::{admit_budget, drive, DoneMetrics, Exit, Finish, RequestRun};
 use crate::ar::{
     emit_active_route_done_value, emit_engine_cancel, emit_generation_start, GenerationRoute,
 };
-use crate::common::{emit_fail_closed_error, emit_spec_cancel_after_rollback, RollbackEpilogue};
+use crate::common::{
+    emit_fail_closed_error, emit_fail_closed_error_as, emit_spec_cancel_after_rollback,
+    RollbackEpilogue,
+};
 use hipfire_engine::emit::{emit_active_attempt_error, stage_terminal_tool_calls};
 use hipfire_engine::terminal::{await_client_terminal_commit, ClientTerminalDecision};
 use hipfire_loader::{AsstTurnCache, LoadedModel};
@@ -959,7 +962,8 @@ fn unattested_record(
 }
 
 /// A failed request's terminal after its rollback: an engine fault names its
-/// route; an error of another class (a malformed tool call) goes out as is.
+/// route (a device OOM becomes `overload`); an error of another class (a
+/// malformed tool call) goes out as is, its class never read from its text.
 fn emit_rollback_error(
     out: &mut impl std::io::Write,
     id: &str,
@@ -967,12 +971,12 @@ fn emit_rollback_error(
     (message, class): (String, &'static str),
     epilogue: &RollbackEpilogue,
 ) {
-    let message = if class == "gpu" {
-        format!("{} engine: {message}", route.name())
+    if class == "gpu" {
+        let message = format!("{} engine: {message}", route.name());
+        emit_fail_closed_error(out, Some(id), &message, class, false, epilogue);
     } else {
-        message
-    };
-    emit_fail_closed_error(out, Some(id), &message, class, false, epilogue);
+        emit_fail_closed_error_as(out, Some(id), &message, class, false, epilogue);
+    }
 }
 
 /// How a speculative request ends: its terminal, the session commit or the
@@ -1444,6 +1448,65 @@ mod tests {
         assert_eq!(
             fault["message"],
             format!("{} engine: hip fault", GenerationRoute::InklingAr.name())
+        );
+        // A device OOM is still a retryable `overload`.
+        let oom = wire_error(("hipMalloc: out of memory".into(), "gpu"));
+        assert_eq!(
+            (oom["class"].as_str(), oom["retryable"].as_bool()),
+            (Some("overload"), Some(true))
+        );
+    }
+
+    /// A malformed Gemma 4 tool call whose text quotes "out of memory" stays
+    /// a `validation` error after the rollback, never a retryable `overload`.
+    #[test]
+    fn a_malformed_tool_call_quoting_out_of_memory_stays_validation() {
+        use super::super::gemma::Gemma4Wire;
+        let _lock = crate::ar::generation_test_lock();
+        let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"<|tool_call>call:f{out of memory}":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let wire = Gemma4Wire {
+            enable_thinking: false,
+            max_think_tokens: 0,
+            tools: true,
+            stop: &[1],
+        };
+        let (mut conversation, mut seq_pos) = (Vec::new(), 0);
+        let mut stdout = std::io::stdout();
+        let mut emitter = wire.open(Host {
+            id: "gemma-oom-text",
+            out: &mut stdout,
+            conversation: &mut conversation,
+            seq_pos: &mut seq_pos,
+            tokenizer: &tokenizer,
+            prompt: &[],
+            t0: Instant::now(),
+        });
+        emitter.commit_prompt();
+        emitter.emit(0).unwrap();
+        emitter.emit(1).unwrap();
+        let error = emitter.finish(false).unwrap_err();
+        assert_eq!(error.1, "validation");
+        let mut sink = Vec::new();
+        {
+            let _attempt = AttemptGuard::enter("gemma-oom-text", 98_105);
+            emit_rollback_error(
+                &mut sink,
+                "gemma-oom-text",
+                GenerationRoute::Gemma4Ar,
+                error,
+                &RollbackEpilogue {
+                    rolled_back: true,
+                    context: None,
+                },
+            );
+        }
+        let wire: serde_json::Value = serde_json::from_slice(&sink).expect("error wire json");
+        assert_eq!(
+            (wire["class"].as_str(), wire["retryable"].as_bool()),
+            (Some("validation"), Some(false))
         );
     }
 }
