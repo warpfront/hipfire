@@ -120,8 +120,10 @@ fn rows_exact_router_admitted(recipe: MoeRecipe, router_dtype: rdna_compute::DTy
 
 /// Admission of the few-row Path 1 expert route (indexed batched GEMV instead
 /// of Path 2 grouped WMMA) for a sigmoid epoch: the existing biased-sigmoid
-/// gate, or the gated row-exact router policy `RowsExact` (HIPF-1794), which
-/// selects the whole row-exact few-row route. Every other recipe refuses.
+/// gate (`has_selection_bias`), or the gated row-exact router policy
+/// `RowsExact` (HIPF-1794, passed as `rows_exact_policy`). Every other recipe
+/// refuses. The caller applies the arch and expert-dtype scope of each arm
+/// separately (HIPF-1946 S1: the `RowsExact` arm is gfx1151 + MQ4G256 only).
 fn few_row_path1_admitted(
     recipe: MoeRecipe,
     has_selection_bias: bool,
@@ -5135,25 +5137,15 @@ pub(super) fn select_prefill(
     // instead of Path 2 16-row grouped WMMA/MMQ. Larger standard prefill
     // chunks (> 16 rows) keep fast Path 2 grouped WMMA while the Q8_0 router
     // above stays on FP32 `run_rows_exact`.
-    //
-    // HIPF-1794: the gated row-exact router policy `RowsExact` also keeps
-    // Path 1 at few rows, so one opt-in selects the whole row-exact few-row
-    // route (router via `gemv_q8_0_rows_exact`, experts via the indexed
-    // batched GEMV). The stage-by-stage probe on the North-Mini-Code weights
-    // proved every Path 1 stage bitwise the singleton decode route at
-    // n = 1, 2, 3, 4, 8, 16, 17, 32, 64, 65. No family binds `RowsExact`
-    // yet, so no existing route moves.
     let keep_path1 = params.batch_size <= 16
         || (ctx.workload == crate::context::DispatchWorkload::SpeculativeVerify
             && params.batch_size <= 64);
-    let rows_exact_policy = matches!(
-        params.prelude.q8_router_policy,
-        MoeQ8RouterPolicy::RowsExact
-    );
+    // The existing biased-sigmoid gate, unchanged: any arch, MQ4G256 or
+    // MQ4G256V2 experts.
     if few_row_path1_admitted(
         params.recipe,
         params.prelude.selection_bias.is_some(),
-        rows_exact_policy,
+        false,
     ) && keep_path1
         && route.is_none()
         && !params.dtypes.routed_has_mixed_experts
@@ -5165,6 +5157,35 @@ pub(super) fn select_prefill(
             params.dtypes.routed_down,
             rdna_compute::DType::MQ4G256 | rdna_compute::DType::MQ4G256V2
         )
+    {
+        resolution.use_path2 = false;
+    }
+    // HIPF-1794 / HIPF-1946 S1: the gated row-exact router policy `RowsExact`
+    // also keeps Path 1 at few rows, so one opt-in selects the row-exact
+    // few-row route (router via `gemv_q8_0_rows_exact`, experts via the
+    // indexed batched GEMV, top-k via the per-row singleton kernel). The
+    // scope is the proven one only: gfx1151 with uniform MQ4G256 experts.
+    // Other archs and MQ4G256V2 keep Path 2 (on GCN5/CDNA the down would
+    // switch to the atomic Path 0, which no probe proved). The kernel-chain
+    // probe on the North-Mini-Code weights measured every Path 1 stage
+    // bitwise the singleton decode route at n = 1, 2, 3, 4, 8, 16, 17, 32,
+    // 64, 65; dispatch runs Path 1 only inside the few-row bounds above, and
+    // larger row counts keep Path 2 grouped WMMA, which is not row-exact.
+    // No family binds `RowsExact` yet, so no existing route moves. The family
+    // binding must pass a bitwise check through `seal_prefill` with
+    // `RowsExact` on gfx1151 before it lands (HIPF-1283).
+    let rows_exact_policy = matches!(
+        params.prelude.q8_router_policy,
+        MoeQ8RouterPolicy::RowsExact
+    );
+    if rows_exact_policy
+        && ctx.arch.is_gfx1151()
+        && few_row_path1_admitted(params.recipe, false, true)
+        && keep_path1
+        && route.is_none()
+        && !params.dtypes.routed_has_mixed_experts
+        && params.dtypes.routed_gate_up == rdna_compute::DType::MQ4G256
+        && params.dtypes.routed_down == rdna_compute::DType::MQ4G256
     {
         resolution.use_path2 = false;
     }
