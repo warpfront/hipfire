@@ -1937,14 +1937,6 @@ mod tests {
             Some(true),
             GenerationRoute::DotsOcr
         ));
-        assert!(runs_on_engine_explicit_for(
-            Some(true),
-            GenerationRoute::LfmAr
-        ));
-        assert!(
-            !runs_on_engine_explicit_for(None, GenerationRoute::LfmAr),
-            "LFM3 must keep auto on legacy"
-        );
         assert!(
             !runs_on_engine_explicit_for(None, GenerationRoute::DotsOcr),
             "auto must keep dots-ocr image on legacy"

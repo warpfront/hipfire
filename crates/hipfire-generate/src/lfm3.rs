@@ -23,6 +23,7 @@ use hipfire_engine::terminal::{
     ClientTerminalDecision,
 };
 use hipfire_loader::LoadedModel;
+use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::emit_text::{ToolOutputRouter, ToolRouteEvent};
 use hipfire_runtime::tokenizer::TokenTextStream;
 use std::path::Path;
@@ -447,10 +448,11 @@ pub fn generate_lfm3(
     // string-level guard in the decode loop below.
     let stop_toks = text_eos(m.tokenizer.as_ref().unwrap(), eos_tok);
 
-    // Cross-conversation reset: LFM3's hybrid conv+GQA state can't be cheaply
-    // rewound to an arbitrary prefix (the conv window chains back to token 0),
-    // so cold-rebuild every turn from position 0 — same as LFM2.5.
-    let _ = m.lfm3_mut().unwrap().state.reset(gpu);
+    // Legacy writes KV from row zero. Retire resident references before those writes.
+    if let Err(error) = m.lfm3_mut().unwrap().reset_session_state(gpu) {
+        emit_error_with_id(stdout, id, format!("lfm3 reset failed: {error}"));
+        return;
+    }
     m.seq_pos = 0;
     m.conversation_tokens.clear();
 

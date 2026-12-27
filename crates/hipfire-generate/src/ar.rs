@@ -3626,37 +3626,30 @@ pub fn generate(
         }
         GenerationRoute::LfmAr => {
             if m.arch_id == 26 {
-                let engine_requested =
-                    crate::engine::runs_on_engine_explicit(GenerationRoute::LfmAr);
-                if logprobs_top_k.is_some() {
-                    if engine_requested {
+                if crate::engine::runs_on_engine_explicit(GenerationRoute::LfmAr) {
+                    if logprobs_top_k.is_some() {
                         crate::engine::fell_back(
                             id,
                             crate::engine::Fallback::NoAdmission,
                             "logprobs requested",
                         );
-                    }
-                } else if crate::engine::lfm3::try_run_lfm3_engine(
-                    m,
-                    gpu,
-                    stdout,
-                    id,
-                    prompt,
-                    system_prompt,
-                    temp,
-                    top_p,
-                    max_tokens,
-                    enable_thinking,
-                    tools,
-                    messages_history,
-                    stop,
-                    request_seed,
-                ) {
-                    return;
-                }
-                if engine_requested {
-                    if let Some(state) = m.state.as_deref_mut() {
-                        state.session_commit_live(&[]);
+                    } else if crate::engine::lfm3::try_run_lfm3_engine(
+                        m,
+                        gpu,
+                        stdout,
+                        id,
+                        prompt,
+                        system_prompt,
+                        temp,
+                        top_p,
+                        max_tokens,
+                        enable_thinking,
+                        tools,
+                        messages_history,
+                        stop,
+                        request_seed,
+                    ) {
+                        return;
                     }
                 }
                 crate::lfm3::generate_lfm3(

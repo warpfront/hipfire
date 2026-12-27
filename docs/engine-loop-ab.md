@@ -20,6 +20,12 @@ flock ~/.halo-gpu.lock python3 scripts/engine_loop_ab.py \
     --out ~/mesh-validation/<KEY> [--perf] [--conc | --conc-only] [--batch | --batch-only]
 ```
 
+The separate LFM3 fallback A/B check:
+
+```sh
+PYTHONPATH=scripts python3 scripts/tests/lfm3_fallback.py DAEMON MODEL OUT_DIR
+```
+
 The harness takes the fixture digest from `fixture-sha256` (one global cache,
 HIPF-1131), found on `PATH` or in `~/.local/bin`. It writes the digest of the
 tool to the receipt as it is, after a check of the format (64 lowercase hex
@@ -110,11 +116,18 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   `"loop": "engine"`. Set it on every route on the engine allowlist, so that
   an engine arm that silently fell back to legacy fails.
 - `tool_call`: send the specified `prompt` and `tools` on both arms. Check
-  that each emits one call with `expected_name` and `expected_arguments`.
-  The event must match the terminal calls. Tool markup must not reach the answer.
-- `require_exercised`: `lfm3.json` requires `multi_turn` prefix reuse and
-  successful retries after `abort_prefill` and `abort_decode`. A cold retry
-  proves recovery, not reuse of cancelled state.
+  that each emits one call with `expected_name` and `expected_arguments`, with
+  matching event and terminal payloads, a `tool_calls` finish, and no protocol
+  markup in the answer. Identical wrong output on both arms still fails.
+- `load_opt_in` (default false): for LFM3, require `cache_capable: false` on
+  legacy and `true` on engine. Only that validated field difference is ignored
+  in the load comparison.
+- `require_token_ids` (default false): validate each committed token-id and
+  position as a nonnegative integer and check the engine's token count even
+  for an empty id list (with the terminal-EOS allowance).
+- `require_exercised` (default empty): explicitly gate named scenarios. Abort
+  retry success is checked separately from prefix reuse; a cold retry is
+  recovery, not proof of reuse.
 - `sampled` (default true): LFM3 sets this to false because the legacy sampler
   uses the wall clock instead of the request seed. Greedy checks still compare
   committed token IDs and positions.
@@ -179,12 +192,13 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   generation_config. On Qwen4 that is `[248046, 248044]` (`<|im_end|>` and
   `<|endoftext|>`): both loops stop on either one. A Gemma 4 route needs
   none, because its stream never commits the EOS. The `--batch` and `--conc`
-  gates check that every finished engine request has `tokens` = its
-  committed ids minus a terminal EOS id. The last id is a terminal EOS when
-  it is in `eos_ids` and the request ran past its `min_tokens` (default 0).
-  The request decides this, not the engine `finish_reason`. A finished
-  request with a count but no committed ids fails. `compare` also checks
-  this for every engine row that has ids.
+  gates check that every finished engine request has `tokens` = its committed
+  ids minus a terminal EOS id. The last id is terminal when it is in `eos_ids`
+  and the request ran past `min_tokens` (default 0). The request decides this,
+  not the engine `finish_reason`. A finished request with a count but no
+  committed ids fails. `compare` checks this for engine rows with ids, and for
+  empty or missing ids on `require_token_ids` routes; other routes may remain
+  text-only when their family emits no ids.
 
 ## Scenarios
 
@@ -195,7 +209,7 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 | `multi_turn` | 4 turns, each resending the history | token events, done fields incl. `cached_tokens` |
 | `interleaved` | two 2-turn conversations sent A1 B1 A2 B2: each turn 2 must reuse its own conversation's prefix with the other's state live in between | token events, done fields incl. `cached_tokens` |
 | `abort_prefill` | long prompt with the abort queued right behind it, then the same prompt again | abort result and the follow-up incl. `cached_tokens`. The abort lands at the loop's first stdin poll, which on some families comes after decode tokens |
-| `abort_decode` | abort after the 8th token or reasoning event, then the same prompt again | `finish_reason` must be `aborted` on both arms; the common prefix of the aborted stream; the follow-up exactly |
+| `abort_decode` | abort after the 8th token or reasoning event, then the same prompt again | both arms must report `done`/`aborted` with a nonempty committed prefix; compare that common prefix and the follow-up exactly |
 | `eos_budget` | probe the natural length `n` on the legacy arm, then rerun both arms with `max_tokens` `n` and `n+1` (the engine arm reuses the legacy `n`, because its own probe does not count EOS) | token events, done fields |
 | `seeded_repro` | the same seed twice at T=0.8 | each arm must reproduce itself; `cached_tokens`/`prefill_tokens` exact |
 | `seeded_sweep` | `--seeds` seeds at T=0.8 | the engine must give as many distinct outputs as legacy (it honours the seed); TVD of the first-8-token mix `<= --tvd-max` (0.35); `cached_tokens`/`prefill_tokens` exact |
@@ -215,15 +229,20 @@ comparison while `max_seq` and all static load fields stay strictly compared.
 `unexercised` or `diff`. Only `diff` fails a scenario. `unexercised` means the
 scenario did not test what its name says: the `eos_budget` probe hit its
 budget before EOS, a `multi_turn` turn after the first reused no prefix
-(`cached_tokens` 0), the `abort_prefill` abort landed after decode tokens, or
-the `abort_decode` abort landed past half the budget (all judged on the legacy
-arm); or, judged on the engine arm, an `interleaved` turn 2 or an abort
-follow-up reused no prefix. The legacy loop keeps one live session record and
-drops it on an abort (Qwen4 AR on halo: `interleaved` turn 2 and both abort
-follow-ups reuse 0, HIPF-472), so these measure the engine's N records.
-The receipt verdict is then `pass-partial` (exit 0) and the EVIDENCE disposition names the unexercised scenarios; a gate that relies on that scenario
-needs another route or fixture. Baseline: on Gemma 4 26B-A4B, `multi_turn`,
-`abort_prefill` and `abort_decode` are all `unexercised` (HIPF-475).
+(`cached_tokens` 0), a prefill abort missed or landed after visible events,
+or a decode abort landed before 8 events or past half the budget.
+Committed IDs on a prefill cancel, a missing decode cancel or an empty
+decode prefix fail the comparison. A required cancel must pass the timing
+check too. An `interleaved` turn 2 or an abort follow-up with no engine
+prefix hit leaves reuse unexercised. A completed
+abort retry proves recovery, not reuse. The legacy loop keeps one live session
+record and drops it on an abort (Qwen4 AR on halo: `interleaved` turn 2 and
+both abort follow-ups reuse 0, HIPF-472), so these measure the engine's N
+records. The receipt verdict is `pass-partial` (exit 0) whenever a passing run
+has any unexercised scenario or partial isolation; EVIDENCE names them. A gate
+that relies on one needs another route or fixture. Baseline: on Gemma 4
+26B-A4B, `multi_turn`, `abort_prefill` and `abort_decode` are all
+`unexercised` (HIPF-475).
 
 **Speculation counters** (`tau`, `cycles`, `rounds`, `accepted`,
 `mtp_windows`, `floor_ar_windows`, `ar_windows`, `mtp_retired`, `ngram_mod_*`,

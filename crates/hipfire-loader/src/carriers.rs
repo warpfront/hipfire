@@ -20862,14 +20862,16 @@ impl Carrier for Lfm3Carrier {
         dir_diag(&src);
         let meta = resolve_source_meta(&src, ctx.path)?;
         let session_domain = match &src {
-            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
-                hfq,
-                &meta.tokenizer,
-                meta.chat_template.as_deref(),
-                "lfm3",
-                ctx.gpu.device_id,
-            )),
-            ModelSource::Dir(_) => None,
+            ModelSource::Hfq(hfq) if hipfire_runtime::config::get().engine_loop == Some(true) => {
+                Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                    hfq,
+                    &meta.tokenizer,
+                    meta.chat_template.as_deref(),
+                    "lfm3",
+                    ctx.gpu.device_id,
+                ))
+            }
+            _ => None,
         };
 
         use hipfire_arch_lfm3 as lfm3;

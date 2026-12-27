@@ -6,6 +6,8 @@
   },
   "max_tokens": 64,
   "expect_engine": true,
+  "load_opt_in": true,
+  "require_token_ids": true,
   "legacy_cold": true,
   "chat_system": true,
   "sampled": false,

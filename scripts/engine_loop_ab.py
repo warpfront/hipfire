@@ -811,8 +811,11 @@ def done_view(done):
 CARD_CAP_TEXT = re.compile(r"\bcard \d+\b")
 
 
-def load_view(done):
+def load_view(done, load_opt_in=False, engine=False):
     v = {k: v for k, v in done_view(done).items() if k != "card_cap"}
+    # LFM3 opts into the cache only on the engine arm; validate the exact values in compare.
+    if load_opt_in and v.get("cache_capable") is engine:
+        v.pop("cache_capable")
     summary = v.get("load_summary")
     if isinstance(summary, dict):
         s = dict(summary)
@@ -835,7 +838,18 @@ MORE_REUSE = {"interleaved": 2, "abort_prefill": 1, "abort_decode": 1}
 
 def toks(r):
     """A result's committed token ids, without their positions."""
-    return [t for t, _ in (r or {}).get("ids", [])]
+    ids = (r or {}).get("ids", ())
+    if not isinstance(ids, (list, tuple)):
+        return []
+    return [pair[0] for pair in ids if isinstance(pair, (list, tuple)) and len(pair) == 2]
+
+
+def valid_id_positions(ids):
+    """JSON committed records are nonnegative integer (token id, position) pairs."""
+    return (isinstance(ids, list)
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and type(pair[0]) is int and pair[0] >= 0
+                    and type(pair[1]) is int and pair[1] >= 0 for pair in ids))
 
 
 def history_text(r):
@@ -866,7 +880,7 @@ def miscounted(rows, eos_ids):
 
 
 def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False,
-            eos_row=False, spec_eos=False, eos_drift=False):
+            eos_row=False, spec_eos=False, eos_drift=False, load_opt_in=False, require_token_ids=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
     the legacy loop restarts every turn cold (route key `legacy_cold`), so the
@@ -895,7 +909,10 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(DIFF, f"[{i}] {name} error: {r['done'].get('message')}")
         dx, dy = done_view(x["done"]), done_view(y["done"])
         if sc == "load":
-            if load_view(x["done"]) != load_view(y["done"]):
+            if load_opt_in and (x["done"].get("cache_capable") is not False
+                                or y["done"].get("cache_capable") is not True):
+                note(DIFF, "cache_capable must be false on legacy and true on engine")
+            if (load_view(x["done"], load_opt_in) != load_view(y["done"], load_opt_in, True)):
                 note(DIFF, "loaded envelope differs")
             continue
         if sc.startswith("seeded"):
@@ -903,16 +920,24 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 if dx.get(key) != dy.get(key):
                     note(DIFF, f"[{i}] {key}: {dx.get(key)!r} vs {dy.get(key)!r}")
             continue
+        for name, row in (("legacy", x), ("engine", y)):
+            if (require_token_ids or "ids" in row) and not valid_id_positions(row.get("ids")):
+                note(DIFF, f"[{i}] {name} has invalid committed ids or positions")
+            if require_token_ids and row["done"].get("finish_reason") != "aborted":
+                if type(row["done"].get("tokens")) is not int or row["done"]["tokens"] < 0:
+                    note(DIFF, f"[{i}] {name} has no valid token count")
         # the engine count follows its own ids, whatever the legacy arm does (HIPF-903 N1)
-        if toks(y) and miscounted({i: y}, eos_ids):
+        if (require_token_ids or y.get("ids")) and miscounted({i: y}, eos_ids):
             note(DIFF, f"[{i}] engine tokens {dy.get('tokens')} != its ids minus a terminal EOS")
         # coverage, judged on the legacy arm
         if sc == "eos_budget" and i == 0 and dx.get("finish_reason") != "stop":
             note(UNEXERCISED, "the probe hit its budget before EOS")
         if sc == "multi_turn" and i > 0 and not legacy_cold and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
-        # an exemption below holds only for turns that both arms finished normally
+        # A retry may recover cold; its success is separate from cached-prefix evidence below.
         normal = all(r["type"] == "done" and r["done"].get("finish_reason") in NORMAL_FINISH for r in (x, y))
+        if sc in ("abort_prefill", "abort_decode") and i == 1 and not normal:
+            note(DIFF, "[1] retry did not finish normally")
         if drift_at is not None:
             if not normal:
                 note(DIFF, f"[{i}] finish_reason {dx.get('finish_reason')} vs {dy.get('finish_reason')} "
@@ -944,19 +969,28 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx} (the row after EOS)")
                 eos_row_turn = True
                 dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
-        if sc == "abort_prefill" and i == 0 and (x["events"] or y["events"]):
-            note(UNEXERCISED,
-                 f"abort landed after {len(x['events'])}/{len(y['events'])} legacy/engine decode events, not in prefill")
         if sc == "abort_prefill" and i == 0:
+            if any(toks(r) for r in (x, y)):
+                note(DIFF, "prefill abort committed token ids")
+            if any(r["type"] != "done" for r in (x, y)):
+                note(DIFF, "prefill cancel did not return done")
             if dx.get("finish_reason") != "aborted" or dy.get("finish_reason") != "aborted":
                 note(UNEXERCISED, f"abort did not land in prefill ({dx.get('finish_reason')} vs {dy.get('finish_reason')})")
+            if x["events"] or y["events"]:
+                note(UNEXERCISED,
+                     f"abort landed after {len(x['events'])}/{len(y['events'])} legacy/engine decode events, not in prefill")
         if sc == "abort_decode" and i == 0:
-            if x.get("max_tokens") and len(x["events"]) > x["max_tokens"] // 2:
-                note(UNEXERCISED, f"abort landed at {len(x['events'])}/{x['max_tokens']} events")
-            if dx.get("finish_reason") != "aborted":
-                note(DIFF, f"abort did not land (finish_reason {dx.get('finish_reason')})")
-            if dx.get("finish_reason") != dy.get("finish_reason"):
-                note(DIFF, f"finish_reason {dx.get('finish_reason')} vs {dy.get('finish_reason')}")
+            cancelled = all(r["type"] == "done" and r["done"].get("finish_reason") == "aborted"
+                            for r in (x, y))
+            if not cancelled:
+                note(DIFF, "decode abort did not land on both arms")
+                continue
+            for name, row in (("legacy", x), ("engine", y)):
+                n, budget = len(row["events"]), row.get("max_tokens")
+                if type(budget) is not int or not 8 <= n <= budget // 2:
+                    note(UNEXERCISED, f"{name} decode abort landed at {n}/{budget} events")
+            if not toks(x) or not toks(y):
+                note(DIFF, "decode abort has no committed token prefix on both arms")
             # the abort lands asynchronously: only the common prefix is compared
             for f, xs, ys in (("events", x["events"], y["events"]), ("ids", toks(x), toks(y))):
                 if xs[:len(ys)] != ys[:len(xs)]:
@@ -975,8 +1009,12 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
             note(DIFF, f"[{i}] tool_calls events differ")
         # Intended diff 8: legacy ids = engine ids + the terminal EOS of a spec
         # window, and each count follows its ids (legacy counts the EOS).
-        spec_eos_drop = (spec_eos and terminal_eos(x, eos_ids) and x["ids"][:-1] == y.get("ids", [])
-                         and (dx.get("tokens"), dy.get("tokens")) == (len(x["ids"]), len(x["ids"]) - 1))
+        x_ids = x.get("ids", [])
+        y_ids = y.get("ids", [])
+        x_ids = x_ids if isinstance(x_ids, list) else []
+        y_ids = y_ids if isinstance(y_ids, list) else []
+        spec_eos_drop = (spec_eos and terminal_eos(x, eos_ids) and x_ids[:-1] == y_ids
+                         and (dx.get("tokens"), dy.get("tokens")) == (len(x_ids), len(x_ids) - 1))
         if toks(x) != toks(y):
             note(INTENDED if spec_eos_drop else DIFF,
                  f"[{i}] token ids differ" + (f" (legacy commits EOS {toks(x)[-1]})" if spec_eos_drop else ""))
@@ -1111,7 +1149,8 @@ def judge(res, route, tvd_max, perf=None):
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
                                 "drafter" in route.get("load", {}), route.get("eos_ids", ()),
                                 route.get("legacy_cold", False), route.get("multi_turn_eos_row", False),
-                                route.get("legacy_spec_eos", False), route.get("multi_turn_eos_row_drift", False))
+                                route.get("legacy_spec_eos", False), route.get("multi_turn_eos_row_drift", False),
+                                route.get("load_opt_in", False), route.get("require_token_ids", False))
         scenarios[sc] = {"status": status, "notes": notes}
     if route.get("sampled", True):
         sampled = sampled_checks(res)
@@ -1129,13 +1168,17 @@ def judge(res, route, tvd_max, perf=None):
             # absence of cache reuse after rollback, a separate claim.
             for arm in ARMS:
                 aborted, retry = res[arm][sc]
-                if aborted["done"].get("finish_reason") != "aborted":
+                if aborted["type"] != "done" or aborted["done"].get("finish_reason") != "aborted":
                     return False
-                if sc == "abort_prefill" and aborted["events"]:
+                if sc == "abort_prefill" and (aborted["events"] or toks(aborted)):
                     return False
-                if sc == "abort_decode" and not 8 <= len(aborted["events"]) <= aborted["max_tokens"] // 2:
-                    return False
-                if retry["done"].get("finish_reason") not in NORMAL_FINISH or not toks(retry):
+                if sc == "abort_decode":
+                    budget = aborted.get("max_tokens")
+                    if (type(budget) is not int or not 8 <= len(aborted["events"]) <= budget // 2
+                            or not toks(aborted)):
+                        return False
+                if (retry["type"] != "done" or retry["done"].get("finish_reason") not in NORMAL_FINISH
+                        or not toks(retry)):
                     return False
             return True
         return scenarios[sc]["status"] != UNEXERCISED
@@ -1174,6 +1217,12 @@ def isolation_check(rows):
     if 0 < (i["done"].get("cached_tokens") or 0) < prompt:
         return UNEXERCISED
     return (c["events"], c.get("ids", [])) == (i["events"], i.get("ids", []))
+
+
+def ab_unexercised(j):
+    return ([f"scenario {sc} unexercised" for sc, v in j["scenarios"].items() if v["status"] == UNEXERCISED]
+            + [f"{arm} isolation was partial" for arm, status in j["isolation"].items()
+               if status == UNEXERCISED])
 
 
 def tap_self_test():
@@ -1293,12 +1342,27 @@ def self_test():
                  load_summary={"context": "8192 (model 262144, card 16287429)", "line": "card 16287429"})]) == "equal"
     assert st("load", [r("", typ="loaded", max_seq=8192, card_cap=16287584)],
               [r("", typ="loaded", max_seq=4096, card_cap=16287429)]) == "diff"
+
+    lfm3_legacy = [r("", typ="loaded", arch="lfm3", cache_capable=False)]
+    lfm3_engine = [r("", typ="loaded", arch="lfm3", cache_capable=True)]
+    assert st("load", lfm3_legacy, lfm3_engine, load_opt_in=True) == "equal"
+    assert st("load", lfm3_legacy, lfm3_legacy, load_opt_in=True) == "diff"
+    assert st("load", lfm3_engine, lfm3_engine, load_opt_in=True) == "diff"
+    assert st("load", lfm3_legacy, lfm3_engine) == "diff"
     assert st("cold", [r("ab", w=[{"t_ms": 1}])], [r("ab", w=[{"t_ms": 2}])]) == "equal"
     assert st("cold", same, [r("ac", tokens=3, finish_reason="stop")]) == "diff"
     # Intended diff 2 needs the terminal id (HIPF-666 repro): a counted EOS
     # (stop or tool_calls) is intended, an uncounted stop-string token is not.
     def ids(*t):
         return [[x, p] for p, x in enumerate(t)]
+
+    id_row = {**r("ab", tokens=2, finish_reason="stop"), "ids": [[1, 0], [2, 1]]}
+    assert st("cold", [id_row], [id_row], require_token_ids=True) == "equal"
+    empty_ids = {**r("ab", tokens=1, finish_reason="stop"), "ids": []}
+    assert st("cold", [empty_ids], [empty_ids], require_token_ids=True) == "diff"
+    for bad_ids in ([[True, 0]], [[1, False]], [[-1, 0]], [[1, -1]], [[1]], None):
+        invalid = {**id_row, "ids": bad_ids}
+        assert st("cold", [invalid], [invalid], require_token_ids=True) == "diff", bad_ids
     eos = {"eos_ids": [9]}
     for fin in ("stop", "tool_calls"):
         legacy = [{**r("ab", tokens=3, finish_reason=fin), "ids": ids(1, 2, 9)}]
@@ -1387,29 +1451,37 @@ def self_test():
     lone = [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(9)}]
     assert st("cold", lone, [{**r("ab", tokens=0, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "intended"
     assert st("cold", lone, [{**r("ab", tokens=1, finish_reason="stop"), "ids": []}], spec_eos=True, **eos) == "diff"
-    # aborts
-    fx = r("x", cached_tokens=3)  # a follow-up that reused the prompt prefix
-    ab = [r("abcd", finish_reason="aborted"), fx]
-    assert st("abort_decode", ab, [r("abc", finish_reason="aborted"), fx]) == "equal"
-    assert st("abort_decode", ab, [r("abX", finish_reason="aborted"), fx]) == "diff"
-    assert st("abort_decode", ab, [r("abcd", finish_reason="stop"), fx]) == "diff"
-    assert st("abort_decode", ab, [r("abcd", finish_reason="aborted"), r("y", cached_tokens=3)]) == "diff"
-    assert st("abort_decode", [r("ab", finish_reason="stop"), fx],
-              [r("ab", finish_reason="stop"), fx]) == "diff"
-    assert st("abort_decode", [r("a" * 40, finish_reason="aborted"), fx],
-              [r("a" * 40, finish_reason="aborted"), fx]) == "unexercised"
-    assert st("abort_decode", [ab[0], r("x")], [ab[0], r("x")]) == "unexercised"  # no reuse after the abort
-    assert st("abort_prefill", [r("", "error", message="m"), r("x")], [r("", "error", message="m"), r("x")]) != "diff"
-    assert st("abort_prefill", [r("", finish_reason="stop"), fx],
-              [r("", finish_reason="stop"), fx]) == "unexercised"
-    assert st("abort_decode", ab, [ab[0], r("", "error", message="m")]) == "diff"
-    assert st("abort_decode", [ab[0], r("", "error", message="m")], [ab[0], r("", "error", message="m")]) == "diff"
-    assert st("abort_prefill", [r("", finish_reason="aborted"), fx],
-              [r("", finish_reason="aborted"), fx]) == "equal"
-    assert st("abort_prefill", [r("", finish_reason="aborted"), r("x")],
-              [r("", finish_reason="aborted"), r("x")]) == "unexercised"
-    assert st("abort_prefill", [r("ab", finish_reason="aborted"), fx],
-              [r("ab", finish_reason="aborted"), fx]) == "unexercised"
+    # A cold retry proves recovery, not reuse. A decode cancel needs a real prefix.
+    fx = r("x", tokens=1, finish_reason="stop", cached_tokens=3)
+    ad = {**r("abcdefgh", finish_reason="aborted"), "ids": ids(*range(1, 9))}
+    assert st("abort_decode", [ad, fx], [ad, fx]) == "equal"
+    assert st("abort_decode", [ad, fx],
+              [{**r("abcdefgX", finish_reason="aborted"), "ids": ids(*range(1, 9))}, fx]) == "diff"
+    absent = r("abcdefgh", finish_reason="stop")
+    assert st("abort_decode", [absent, fx], [absent, fx]) == "diff"
+    late = {**r("x" * 33, finish_reason="aborted"), "ids": ids(*range(33))}
+    assert st("abort_decode", [late, fx], [late, fx]) == "unexercised"
+    early = {**r("x" * 7, finish_reason="aborted"), "ids": ids(*range(7))}
+    assert st("abort_decode", [early, fx], [early, fx]) == "unexercised"
+    no_prefix = {**ad, "ids": []}
+    assert st("abort_decode", [ad, fx], [no_prefix, fx]) == "diff"
+    cold_retry = r("x", tokens=1, finish_reason="stop", cached_tokens=0)
+    assert st("abort_decode", [ad, cold_retry], [ad, cold_retry]) == "unexercised"
+    failed_retry = r("", finish_reason="aborted")
+    assert st("abort_decode", [ad, failed_retry], [ad, failed_retry]) == "diff"
+    assert st("abort_decode", [ad, r("", "error", message="m")],
+              [ad, r("", "error", message="m")]) == "diff"
+    cancelled_error = r("", "error", finish_reason="aborted")
+    assert st("abort_decode", [cancelled_error, fx], [cancelled_error, fx]) == "diff"
+    prefill = r("", finish_reason="aborted")
+    assert st("abort_prefill", [prefill, fx], [prefill, fx]) == "equal"
+    prefill_commit = {**prefill, "ids": ids(1)}
+    assert st("abort_prefill", [prefill_commit, fx], [prefill_commit, fx]) == "diff"
+    prefill_missed = r("", finish_reason="stop")
+    assert st("abort_prefill", [prefill_missed, fx], [prefill_missed, fx]) == "unexercised"
+    prefill_late = r("a", finish_reason="aborted")
+    assert st("abort_prefill", [prefill_late, fx], [prefill_late, fx]) == "unexercised"
+    assert st("abort_prefill", [cancelled_error, fx], [cancelled_error, fx]) == "diff"
     mt = [r("a", cached_tokens=0), r("b", cached_tokens=0)]
     assert st("multi_turn", mt, mt) == "unexercised"
     assert st("multi_turn", mt, [mt[0], r("b", cached_tokens=0, tokens=-1)]) == "diff"
@@ -1424,10 +1496,10 @@ def self_test():
     # positions: intended only on a Gemma 4 EAGLE route
     assert st("cold", [ids(r("ab"), [[1, 0]])], [ids(r("ab"), [[1, 5]])]) == "diff"
     assert st("cold", [ids(r("ab"), [[1, 0]])], [ids(r("ab"), [[1, 5]])], positions=True) == "intended"
-    assert st("abort_decode", [ids(ab[0], [[1, 0], [2, 1]]), r("x", cached_tokens=3)],
-              [ids(ab[0], [[1, 0]]), r("x", cached_tokens=3)]) == "equal"
-    assert st("abort_decode", [ids(ab[0], [[1, 0], [2, 1]]), r("x", cached_tokens=3)],
-              [ids(ab[0], [[1, 0], [3, 1]]), r("x", cached_tokens=3)]) == "diff"
+    assert st("abort_decode", [ids(ad, [[1, 0], [2, 1]]), fx],
+              [ids(ad, [[1, 0]]), fx]) == "equal"
+    assert st("abort_decode", [ids(ad, [[1, 0], [2, 1]]), fx],
+              [ids(ad, [[1, 0], [3, 1]]), fx]) == "diff"
     il = [r("a", cached_tokens=0), r("b", cached_tokens=0), r("c", cached_tokens=5), r("d", cached_tokens=0)]
     assert st("interleaved", il, il) == "unexercised"
     assert st("interleaved", il[:3], il[:3]) == "equal"
@@ -1436,8 +1508,8 @@ def self_test():
     lx = il[:2] + [r("c", cached_tokens=0, prefill_tokens=10)]
     assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=4)]) == "intended"
     assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=5)]) == "diff"
-    assert st("abort_decode", [ab[0], r("x", cached_tokens=0, prefill_tokens=9)],
-              [ab[0], r("x", cached_tokens=8, prefill_tokens=1)]) == "intended"
+    assert st("abort_decode", [ad, r("x", tokens=1, finish_reason="stop", cached_tokens=0, prefill_tokens=9)],
+              [ad, r("x", tokens=1, finish_reason="stop", cached_tokens=8, prefill_tokens=1)]) == "intended"
     # legacy_cold: a legacy loop that restarts every turn cold; engine multi_turn reuse is intended
     mc = [r("a", cached_tokens=0, prefill_tokens=5), r("b", cached_tokens=0, prefill_tokens=9)]
     mw = [mc[0], r("b", cached_tokens=8, prefill_tokens=1)]
@@ -1503,6 +1575,10 @@ def self_test():
 
     def ok(eng, leg=None, route=None, perf=None):
         return judge({"legacy": leg or arm(), "engine": eng}, route or {}, 0.35, perf)["ok"]
+
+    def gate(sc, legacy_rows, engine_rows, route=None):
+        arms = {"legacy": {sc: legacy_rows, "daemon_rc": 0}, "engine": {sc: engine_rows, "daemon_rc": 0}}
+        return judge(arms, {"sampled": False, **(route or {})}, 0.35)
     assert ok(arm())
     assert ok(arm(loop="engine"), route={"expect_engine": True})
     assert not ok(arm(rc=1))
@@ -1560,6 +1636,42 @@ def self_test():
     assert isolation_check(part) == UNEXERCISED and ok(part, leg=part)
     part["isolation"][0]["done"]["cached_tokens"] = 5  # the whole prompt restored: judged
     assert isolation_check(part) is False
+    retry = ids(r("x", tokens=1, finish_reason="stop", cached_tokens=0), [[42, 0]])
+    missing_reuse = gate("multi_turn",
+                         [r("a", tokens=1, finish_reason="stop", cached_tokens=0, prefill_tokens=5),
+                          r("b", tokens=1, finish_reason="stop", cached_tokens=0, prefill_tokens=5)],
+                         [r("a", tokens=1, finish_reason="stop", cached_tokens=0, prefill_tokens=5),
+                          r("b", tokens=1, finish_reason="stop", cached_tokens=0, prefill_tokens=5)],
+                         {"legacy_cold": True})
+    assert missing_reuse["ok"] and ab_unexercised(missing_reuse) == ["scenario multi_turn unexercised"]
+    assert not gate("multi_turn", mt, mt, {"legacy_cold": True, "require_exercised": ["multi_turn"]})["ok"]
+    for rows in ([late, retry], [early, retry]):
+        partial = gate("abort_decode", rows, rows)
+        assert partial["ok"] and partial["scenarios"]["abort_decode"]["status"] == UNEXERCISED
+        assert not gate("abort_decode", rows, rows, {"require_exercised": ["abort_decode"]})["ok"]
+    for cancel in (r("", finish_reason="stop"), r("a", finish_reason="aborted")):
+        partial = gate("abort_prefill", [cancel, retry], [cancel, retry])
+        assert partial["ok"] and partial["scenarios"]["abort_prefill"]["status"] == UNEXERCISED
+        assert not gate("abort_prefill", [cancel, retry], [cancel, retry],
+                        {"require_exercised": ["abort_prefill"]})["ok"]
+    for scenario, cancel in (("abort_decode", ad), ("abort_prefill", prefill)):
+        required = {"require_exercised": [scenario]}
+        assert gate(scenario, [cancel, retry], [cancel, retry], required)["ok"]
+        for rows in ([cancel], [cancelled_error, retry], [cancel, failed_retry]):
+            assert not gate(scenario, rows, rows, required)["ok"]
+    failed = gate("abort_decode", [ad, r("", finish_reason="aborted")],
+                  [ad, r("", finish_reason="aborted")])
+    assert not failed["ok"]
+    prefill_commit = ids(r("", finish_reason="aborted"), [[1, 0]])
+    assert not gate("abort_prefill", [prefill_commit, retry], [prefill_commit, retry])["ok"]
+    assert gate("cold", [id_row], [id_row], {"require_token_ids": True})["ok"]
+    for bad_ids in ([], [[True, 0]], [[1, False]], [[-1, 0]], [[1, -1]]):
+        broken = ids(r("ab", tokens=2, finish_reason="stop"), bad_ids)
+        assert not gate("cold", [broken], [broken], {"require_token_ids": True})["ok"]
+    part["isolation"][0]["done"]["cached_tokens"] = 1
+    part_j = judge({"legacy": part, "engine": part}, {"sampled": False}, 0.35)
+    assert part_j["ok"] and ab_unexercised(part_j) == [
+        "legacy isolation was partial", "engine isolation was partial"]
     tap_self_test()
     seal_self_test()
     conc_self_test()
@@ -1573,26 +1685,36 @@ def tool_call_self_test():
     call = {"name": "get_weather", "arguments": {"city": "Paris"}}
     row = {"type": "done", "events": [], "ids": [], "calls": [call], "text": "",
            "done": {"finish_reason": "tool_calls", "calls": [call]}}
-    result = {arm: {"tool_call": [row], "daemon_rc": 0} for arm in ARMS}
     route = {"sampled": False, "tool_call": {"expected_name": "get_weather", "expected_arguments": {"city": "Paris"}}}
-    assert tool_call_checks(result, route)["ok"]
-    judged = judge(result, route, 0.35)
-    assert judged["ok"] and judged["sampled"]["skipped"]
-    event_missing = {**row, "calls": []}
-    broken = {**result, "engine": {**result["engine"], "tool_call": [event_missing]}}
-    assert not tool_call_checks(broken, route)["ok"]
-    assert compare("tool_call", [row], [event_missing])[0] == DIFF
-    assert not tool_call_checks({**result, "engine": {**result["engine"], "tool_call": [{**row, "text": "<tool_call>"}]}},
-                                route)["ok"]
-    wrong_args = {**row, "calls": [{"name": "get_weather", "arguments": {"city": "Rome"}}]}
-    broken["engine"]["tool_call"] = [wrong_args]
-    assert not tool_call_checks(broken, route)["ok"]
+
+    def verdict(legacy, engine):
+        return judge({"legacy": {"tool_call": [legacy], "daemon_rc": 0},
+                      "engine": {"tool_call": [engine], "daemon_rc": 0}}, route, 0.35)
+
+    assert verdict(row, row)["ok"]
+    wrong_name = {"name": "get_forecast", "arguments": {"city": "Paris"}}
+    wrong_args = {"name": "get_weather", "arguments": {"city": "Rome"}}
+    for wrong in (wrong_name, wrong_args):
+        both_wrong = {**row, "calls": [wrong], "done": {**row["done"], "calls": [wrong]}}
+        assert not verdict(both_wrong, both_wrong)["ok"]
+    markup = {**row, "text": "<tool_call><function=get_weather>"}
+    assert not verdict(markup, markup)["ok"]
+    no_payload = {**row, "calls": [], "done": {**row["done"], "calls": []}}
+    assert not verdict(no_payload, no_payload)["ok"]
+    no_terminal = {**row, "done": {"finish_reason": "tool_calls"}}
+    assert not verdict(no_terminal, no_terminal)["ok"]
+    discordant = {**row, "done": {**row["done"], "calls": [wrong_args]}}
+    assert not verdict(discordant, discordant)["ok"]
+    wrong_finish = {**row, "done": {**row["done"], "finish_reason": "stop"}}
+    assert not verdict(wrong_finish, wrong_finish)["ok"]
+
+    result = {arm: {"tool_call": [row], "daemon_rc": 0} for arm in ARMS}
     assert not judge(result, {**route, "require_exercised": ["multi_turn"]}, 0.35)["ok"]
     aborted = {**row, "done": {"finish_reason": "aborted"}, "calls": []}
     retry = {**row, "done": {"finish_reason": "stop", "tokens": 1}, "ids": [[42, 0]], "calls": []}
     gate = {**route, "require_exercised": ["abort_prefill"]}
     cold = {arm: {**result[arm], "abort_prefill": [aborted, retry]} for arm in ARMS}
-    assert judge(cold, gate, 0.35)["ok"]
+    assert judge(cold, gate, 0.35)["ok"]  # normal cold retry is recovery, not reuse proof
     cold["engine"]["abort_prefill"] = [aborted, aborted]
     assert not judge(cold, gate, 0.35)["ok"]
 
@@ -4901,7 +5023,8 @@ def main():
                                None if arm == "legacy" else res["legacy"]["eos_budget"][0]["done"].get("tokens", 0))
         perf = run_perf(args, route, out) if args.perf else None
         j = judge(res, route, args.tvd_max, perf)
-        # a pass with unexercised scenarios must not be citable as covering them
+        unex += ab_unexercised(j)
+        # A required scenario that was not exercised is a failed route-specific gate.
         unex += [f"required scenario {sc} missing/unexercised" for sc in j["required_exercised"]["missing"]]
         sampled = j["sampled"]
         summary.append(", ".join(f"{k}={v['status']}" for k, v in j["scenarios"].items()))
