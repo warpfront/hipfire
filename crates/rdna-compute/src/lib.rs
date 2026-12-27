@@ -67,6 +67,7 @@ mod gemm_mq8g256;
 mod gemm_q8_a8;
 mod gemm_q8_fp8;
 mod gemm_q8_mmq_gfx11;
+mod gemm_q8_mmq_gfx906;
 mod gemm_vt;
 mod gemma4_ext;
 mod gemma4_ops;
@@ -209,6 +210,7 @@ pub use gemm_mq8g256::{
 pub use gemm_q8_a8::{Q8A8Activations, Q8A8Sched, Q8A8Tile};
 pub use gemm_q8_fp8::Q8Fp8Activations;
 pub use gemm_q8_mmq_gfx11::{q8_mmq_gfx11_admits, q8_mmq_pick_tile, Q8MmqActivations, Q8MmqTile};
+pub use gemm_q8_mmq_gfx906::q8_0_gfx906_mmq_head_selected;
 pub use scratch::{
     Int4MmqDownPrepared, Int4MmqDownReservation, Int4MmqPrepared, Int4MmqReservation,
     Int8MmqPrepared, Int8MmqReservation, Mq4v2Fp8Prepared,

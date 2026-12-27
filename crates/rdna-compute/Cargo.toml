@@ -1490,3 +1490,8 @@ required-features = ["lab"]
 [[example]]
 name = "q8_slot_rows_exact_oracle"
 required-features = ["lab"]
+
+# HIPF-1727 gfx906 Q8_0 MMQ head kernel microbench (lab); run with --features lab.
+[[example]]
+name = "bench_q8_0_mmq_gfx906"
+required-features = ["lab"]

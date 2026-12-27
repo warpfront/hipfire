@@ -8,6 +8,7 @@ use crate::dispatch::{
     launch_params_blob, DType, Gpu, GpuTensor, FP8_WMMA_MIN_BATCH, LLOYD_MQ3_GROUP_BYTES,
     LLOYD_MQ4_GROUP_BYTES,
 };
+use crate::gemm_q8_mmq_gfx906::q8_0_gfx906_mmq_head_selected;
 use crate::kernel_abi;
 use crate::kernels;
 use hip_bridge::{DeviceBuffer, HipResult};
@@ -27150,12 +27151,19 @@ impl Gpu {
     /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
     /// In admitted eager verify, the fallthrough uses a supported row tile
     /// or [`Self::gemv_q8_0`] for each row. On gfx906 the route precedence is:
-    /// admitted eager exact verify first, then the HIPF-1678 wide-head arm
-    /// (`n` <= 16, m >= 32768, K above the wide-GEMV bound ->
-    /// [`Self::gemm_q8_0_batched_wide_exact`]), then the HIPF-1663 few-row arm
-    /// (2..=8 route rows and `n` at most 8 -> per-row singleton
-    /// [`Self::gemv_q8_0_rows_exact`]); every other call runs scalar
-    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
+    /// admitted eager exact verify first, then the HIPF-1727 Q8_0 MMQ head
+    /// arm (same wide-head class as HIPF-1678 plus k % 128 == 0, 4-byte
+    /// weight alignment, not capturing, and the HIPFIRE_MMQ kill switch not
+    /// set to off -> [`Self::gemm_q8_0_mmq_gfx906_batched`]), then the
+    /// HIPF-1678 wide-head arm (`n` <= 16, m >= 32768, K above the
+    /// wide-GEMV bound -> [`Self::gemm_q8_0_batched_wide_exact`]), then the
+    /// HIPF-1663 few-row arm (2..=8 route rows and `n` at most 8 -> per-row
+    /// singleton [`Self::gemv_q8_0_rows_exact`]); every remaining call runs
+    /// scalar `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up
+    /// to 64 rows. Most of the HIPF-1678 wide-head class now takes the MMQ
+    /// arm first (with the accepted Q8_1 drift stated in the HIPF-1727 PR);
+    /// the wide_exact arm keeps the k % 128 != 0, misaligned, capturing and
+    /// killed calls.
     /// Before HIPF-1678 a wide-head call outside the few-row range (for example
     /// a Glimmer verify at n = 9) ran scalar, not the per-row singleton.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
@@ -27229,6 +27237,33 @@ impl Gpu {
             }
             return Ok(());
         }
+        // gfx906 (wave64, no WMMA) HIPF-1727 head arm: at the lm_head
+        // class with K % 128 == 0, route to the wave64 dp4a Q8_0 MMQ
+        // kernel (`gemm_q8_0_mmq_gfx906_batched`) instead of the
+        // wide_exact arm below. The MMQ kernel streams the weight once
+        // per call (mmq_x >= n) and computes the dots with dp4a instead
+        // of scalar FMA, attacking the compute/latency bound the
+        // HIPF-1678 microbench measured (wide_exact 14-116 ms at B=1..16
+        // against a ~2 ms HBM2 bound at 728 GB/s). The gate refines the
+        // wide arm's class (adds k % 128 == 0, the 4-byte weight-base
+        // alignment the kernel's dword loads need, and the capture
+        // exclusion the Q8_1 pre-quantize requires), so its reach is a
+        // subset of the arm it precedes. Numerics change by design: the
+        // activation is quantized to Q8_1 and the per-32-K fold order
+        // changes (kernel header invariant 6; bit-identical to the gfx11
+        // Q8_0 MMQ kernels on the same quantized activations). Expected
+        // drift and greedy-id comparisons are stated in the HIPF-1727 PR.
+        if q8_0_gfx906_mmq_head_selected(
+            self.arch_caps.is_gfx906(),
+            n,
+            m,
+            k,
+            (a_raw.buf.as_ptr() as usize) % 4 == 0,
+            self.graphs.capture_mode,
+            self.flags.mmq_override != Some(false),
+        ) {
+            return self.gemm_q8_0_mmq_gfx906_batched(a_raw, x, y, m, k, n);
+        }
         // gfx906 (wave64, no WMMA): the scalar `gemm_q8_0_batched` issues all 64
         // predicated batch slots per weight load at any `n`, so a small-batch
         // call on a wide weight costs up to ~7x the bandwidth-bound time
@@ -27240,6 +27275,10 @@ impl Gpu {
         // names the lm_head shape class (wide M, K above the wide-GEMV domain)
         // so the HIPF-1663 few-row per-row arm keeps every other shape
         // untouched; this arm must sit before that arm when both are present.
+        // Most of this shape class now takes the HIPF-1727 MMQ arm above
+        // first (k % 128 == 0, aligned, not capturing, MMQ not killed), with
+        // the larger accepted Q8_1 drift stated in the HIPF-1727 PR; this arm
+        // keeps the remainder (k % 128 != 0, misaligned, capturing, killed).
         // The gate is shape-only, so it also fires on every other gfx906
         // Q8_0 head of this shape class (other model families, engine lane
         // rows, strict EAGLE) — those calls change bytes too: wide_exact
