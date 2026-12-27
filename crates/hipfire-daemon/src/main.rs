@@ -3630,20 +3630,18 @@ fn main() {
                     image_base64.is_some() || image.is_some() || !images_list.is_empty();
                 let vision_route = hipfire_loader::vision_route(m.arch_id);
 
-                // A tools request on a vision turn is only renderable on the
-                // LFM3-VL route: its vendor template has a real
-                // `{% if tools %}` block AND the model emits the
-                // `<tool_call><function=…>` shape `generate_lfm3_vl` routes.
-                // Every other vision template carries no tool format, and
-                // dropping the schemas silently is the worst outcome — the
-                // model still produces a confident tool call, just for a tool
-                // inventory it was never given (verified on LFM3-VL before
-                // this wiring: with `tools` supplied but unrendered it wrote
-                // `set_colour("#E81C1C")` into prose instead of calling it).
-                // Refuse by name instead.
+                // A tools request on a vision turn is renderable on LFM3-VL
+                // and Qwen4Vl: both use Jinja chat templates with a real
+                // `{% if tools %}` block and route `<tool_call><function=…>`
+                // through their tool-call emitter. Every other vision template
+                // carries no tool format, and dropping the schemas silently is
+                // the worst outcome — refuse by name instead.
                 if has_image
                     && tools_json.is_some()
-                    && !matches!(vision_route, hipfire_loader::VisionRoute::Lfm3Vl)
+                    && !matches!(
+                        vision_route,
+                        hipfire_loader::VisionRoute::Lfm3Vl | hipfire_loader::VisionRoute::Qwen4Vl
+                    )
                 {
                     hipfire_generate::dense::emit_active_attempt_error(
                         &mut stdout,
@@ -3651,7 +3649,7 @@ fn main() {
                         &format!(
                             "tools are not supported on the {:?} vision route — its chat \
                              template embeds no tool format; request the image turn without \
-                             `tools` (LFM3-VL is the only vision route that renders them)",
+                             `tools` (only LFM3-VL and Qwen4Vl render them)",
                             vision_route
                         ),
                         "unsupported",
