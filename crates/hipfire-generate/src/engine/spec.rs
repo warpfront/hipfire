@@ -642,6 +642,8 @@ pub(super) mod tests {
         pub(in crate::engine) media_plan_calls: Cell<usize>,
         pub(in crate::engine) planned_media:
             RefCell<Option<hipfire_runtime::vision::MediaIdentity>>,
+        /// The staged engine lanes; `None`: the model stages none.
+        pub(in crate::engine) lanes: Option<UnparkFailsLanes>,
         spec_plan: Option<(usize, Option<usize>)>,
         media_reuse: usize,
     }
@@ -657,10 +659,55 @@ pub(super) mod tests {
                 session_plan_calls: Cell::new(0),
                 media_plan_calls: Cell::new(0),
                 planned_media: RefCell::new(None),
+                lanes: None,
                 spec_plan,
                 media_reuse,
             }
         }
+    }
+
+    /// Engine lanes whose unpark fails with a transfer error: the move left
+    /// state unattested.
+    pub(in crate::engine) struct UnparkFailsLanes;
+
+    impl hipfire_runtime::mesh_family::MeshLanes for UnparkFailsLanes {
+        fn lane_capacity(&self) -> usize {
+            1
+        }
+        fn free_lanes(&self) -> usize {
+            0
+        }
+        fn lane_rows(&self) -> usize {
+            1
+        }
+        fn park(
+            &mut self,
+            _: &mut hipfire_runtime::multi_gpu::Gpus,
+            _: u64,
+            _: &[u32],
+            _: &[u32],
+            _: u32,
+            _: usize,
+        ) -> Result<(), hipfire_runtime::mesh_family::LaneTransferError> {
+            unreachable!()
+        }
+        fn unpark(
+            &mut self,
+            _: &mut hipfire_runtime::multi_gpu::Gpus,
+            _: u64,
+            _: &[u32],
+            _: Option<&mut dyn Speculator>,
+        ) -> Result<(), hipfire_runtime::mesh_family::LaneTransferError> {
+            Err(hipfire_runtime::mesh_family::LaneTransferError::Transferred("unpark".into()))
+        }
+        fn step_lanes(
+            &mut self,
+            _: &mut hipfire_runtime::multi_gpu::Gpus,
+            _: &[(u64, u32, hipfire_runtime::mesh_family::LanePick)],
+        ) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+            unreachable!()
+        }
+        fn free_lane(&mut self, _: u64) {}
     }
 
     impl hipfire_runtime::arch_model::ArchModel for ReuseModel {
@@ -707,6 +754,11 @@ pub(super) mod tests {
             self.media_plan_calls.set(self.media_plan_calls.get() + 1);
             *self.planned_media.borrow_mut() = media.cloned();
             self.media_reuse
+        }
+        fn engine_lanes(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshLanes> {
+            self.lanes
+                .as_mut()
+                .map(|l| l as &mut dyn hipfire_runtime::mesh_family::MeshLanes)
         }
         fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
     }

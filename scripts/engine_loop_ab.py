@@ -1385,6 +1385,11 @@ def self_test():
     for cached in (0, 1, 8):
         assert st("multi_turn", m3, [*d3[:2], t("z", cached_tokens=cached, prefill_tokens=16 - cached)],
                   **drift) == "diff"
+    # a fourth turn: the need is the engine's previous prompt (16 rows), not legacy's (15) or the drift turn's (9)
+    m4 = [*m3, t("e", cached_tokens=17, prefill_tokens=2)]
+    for cached, want in ((15, "diff"), (16, "intended")):
+        assert st("multi_turn", m4, [*d3, t("w", cached_tokens=cached, prefill_tokens=20 - cached)],
+                  **drift) == want
     assert st("multi_turn", m3, [e0, t("xy", cached_tokens=6, prefill_tokens=3), d3[2]], **drift) == "diff"  # not the EOS row
     assert st("multi_turn", m3, [e0, t("bc", cached_tokens=7, prefill_tokens=2), d3[2]], **drift) == "diff"  # equal turn, then a diff
     m3l = [t("a", cached_tokens=0, prefill_tokens=5), *m3[1:]]
@@ -1399,15 +1404,15 @@ def self_test():
     merged = t("bc", cached_tokens=7, prefill_tokens=2)
     merged["events"] = [["t", "bc"]]
     notes = compare("multi_turn", m3, [e0, merged, d3[2]], **drift)[1]
-    assert [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
+    assert [DIFF, "[1] tokens differ (bc vs bc)"] in notes and [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
     # the drift needs both a changed text and changed ids: either one alone keeps turn 2 compared (HIPF-1675 S1)
     same_text = t("bc", cached_tokens=7, prefill_tokens=2)
     same_text["ids"] = [[1, 0], [2, 1]]
     same_ids = t("xy", cached_tokens=7, prefill_tokens=2)
     same_ids["ids"] = m3[1]["ids"]
-    for turn in (same_text, same_ids):
+    for turn, first in ((same_text, "[1] token ids differ"), (same_ids, "[1] tokens differ (bc vs xy)")):
         notes = compare("multi_turn", m3, [e0, turn, d3[2]], **drift)[1]
-        assert [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
+        assert [DIFF, first] in notes and [DIFF, "[2] tokens differ (d vs z)"] in notes, notes
     assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
     assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 

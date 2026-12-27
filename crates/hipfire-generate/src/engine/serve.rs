@@ -1630,12 +1630,17 @@ pub(super) fn peek_reuse_media(
     }
 }
 
-/// The device steps of the reuse planner. A CPU test stands in for [`Gpus`]
-/// to pin the planner wiring without a HIP device.
+/// The device steps of the reuse planner: [`plan_reuse_media_with_resume`]
+/// returns the device to eager launches, then may move a parked lane record
+/// onto the resident state.
 pub(super) trait ReuseGpus {
     /// The device that holds the resident state and the media embeddings.
     fn lead(&mut self) -> &mut rdna_compute::Gpu;
+    /// Drain the phase stream and return to eager launches before the
+    /// planner moves state on the device.
     fn resume_eager(&mut self) -> Result<(), LaneTransferError>;
+    /// Move the lane record `tag` onto the resident state at `tokens`;
+    /// `drafter`: the request's, which takes the record's draft state.
     fn unpark(
         &mut self,
         lanes: &mut dyn MeshLanes,
