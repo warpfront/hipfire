@@ -30,10 +30,11 @@
 //! ([`crate::session`]), so a finished lane is freed.
 
 use crate::arch_model::Inkling2Bundle;
+use crate::dspark_body::TAP_ROW;
 use crate::gpu::{DecodeHealth, Inkling2GpuState};
 use crate::gpu_prefill::{
-    forward_decode_device_head, forward_lane_rows, forward_window_lanes, prefill_chunk_rows,
-    prefill_supported, WindowHeadBuf, WindowLane,
+    forward_decode_device_head, forward_decode_gpu_taps, forward_lane_rows, forward_window_lanes,
+    prefill_chunk_rows, prefill_supported, WindowHeadBuf, WindowLane,
 };
 use crate::spec_target::verify_window::{Ticket, VerifyWindow, MAX_WINDOW_ROWS};
 use hipfire_config::LaneRowExact;
@@ -58,6 +59,9 @@ struct Lane {
     journal: Option<VerifyWindow>,
     /// The lane window the shared verify opened and its accept closes.
     ticket: Option<Ticket>,
+    /// The verify walked the block by C1 rows: the state holds exactly the
+    /// consumed rows, so the accept publishes no journal.
+    walked: bool,
 }
 
 /// Inkling-2's lane state beside the runtime's [`LaneStore`].
@@ -66,6 +70,8 @@ pub struct Inkling2Lanes {
     /// The load runs the blocked prefill over `>= 2` rows, so an epoch of
     /// 2+ shared AR rows runs [`forward_lane_rows`] in one forward.
     mixed: bool,
+    /// `serve.batch_exact`: an exact mode verifies each lane as its singleton.
+    exact: LaneRowExact,
     /// `[lanes * MAX_WINDOW_ROWS, vocab]` head of the shared window (window
     /// lanes only).
     window_head: Option<WindowHeadBuf>,
@@ -259,8 +265,19 @@ impl Inkling2Bundle {
     }
 
     /// The `serve.batch_exact` ack of the staged lanes; `None` without lanes.
+    /// A window epoch of 2+ lanes shares one forward only with
+    /// `serve.batch_exact` off, and those rows can drift from the singleton
+    /// (whose walk is not the window's arithmetic).
     pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        LaneStateFamily::lane_store(self).map(|store| store.rows_exact(row_budget))
+        let store = LaneStateFamily::lane_store(self)?;
+        Some(hipfire_runtime::lane_store::lane_rows_exact(
+            store.shared(),
+            hipfire_runtime::mesh_family::MeshLanes::windows(self),
+            false,
+            store.sampled(),
+            store.exact(),
+            row_budget,
+        ))
     }
 
     fn staged_mut(&mut self) -> Result<&mut Inkling2Lanes> {
@@ -393,7 +410,7 @@ impl LaneStateFamily for Inkling2Bundle {
         gpu: &mut Gpu,
         n: usize,
         _slots: &LaneSlots,
-        _exact: LaneRowExact,
+        exact: LaneRowExact,
     ) -> Result<LaneAlloc> {
         if n == 0 {
             return Err("inkling2 engine lanes need at least one lane".into());
@@ -413,6 +430,7 @@ impl LaneStateFamily for Inkling2Bundle {
         let mut staged = Inkling2Lanes {
             lanes: Vec::with_capacity(n),
             mixed,
+            exact,
             window_head: None,
             draft_target: DraftTarget {
                 eos,
@@ -427,6 +445,7 @@ impl LaneStateFamily for Inkling2Bundle {
                         state,
                         journal: None,
                         ticket: None,
+                        walked: false,
                     });
                 }
                 Err(e) => {
@@ -555,9 +574,11 @@ impl LaneStateFamily for Inkling2Bundle {
         Err("inkling2 window lanes verify through their own drafters".into())
     }
 
-    /// Open each lane's journal, run all blocks as one exact window, and give
-    /// each drafter its rows' picks. On a failure every lane is restored to
-    /// its entry state.
+    /// Verify each lane's block. With `serve.batch_exact` off and 2+ lanes,
+    /// all blocks run as one exact window forward (each row bitwise the row
+    /// of that lane's singleton window; a block the singleton walks drifts).
+    /// Otherwise each lane takes its singleton's verify: the C1 walk for a
+    /// block the singleton walks, a one-lane window for the others.
     fn verify_window_lanes(
         &mut self,
         gpu: &mut Gpu,
@@ -588,93 +609,28 @@ impl LaneStateFamily for Inkling2Bundle {
             }
             typed.push(d);
         }
-        let Inkling2Bundle {
-            config,
-            gpu_weights,
-            gpu_state,
-            ..
-        } = self;
-        let gw = gpu_weights
-            .as_ref()
-            .ok_or("inkling2 window lanes: no GPU weights")?;
-        let gs = gpu_state
-            .as_mut()
-            .ok_or("inkling2 window lanes: no GPU state")?;
-        let routes = gs.prefill_routes;
-        let scratch = gs
-            .prefill_scratch
-            .as_ref()
-            .ok_or("inkling2 window lanes: no prefill scratch")?;
-        let staged = gs.lanes.as_mut().ok_or("no inkling2 engine lanes staged")?;
-        let head = staged
-            .window_head
-            .as_ref()
-            .ok_or("inkling2 window lanes: no window head")?;
-        let indices: Vec<usize> = blocks.iter().map(|&(_, _, lane)| lane).collect();
-        let mut lanes = borrow_lanes_mut(&mut staged.lanes, &indices)?;
-        // Open every lane's window; on a refusal close those already open.
-        for (i, &(start, len, lane)) in blocks.iter().enumerate() {
-            let slot = &mut *lanes[i];
-            let journal = slot
-                .journal
-                .as_mut()
-                .ok_or_else(|| format!("inkling2 window lane {lane} has no journal"))?;
-            match journal.lane_open(
-                gpu,
-                &mut slot.state,
-                rows.positions[start],
-                &tokens[start..start + len],
-            ) {
-                Ok(ticket) => slot.ticket = Some(ticket),
-                Err(e) => {
-                    for opened in &mut lanes[..i] {
-                        let journal = opened.journal.as_mut().expect("opened above");
-                        let _ = journal.lane_abort(gpu, &mut opened.state);
-                        opened.ticket = None;
-                    }
-                    return Err(e);
-                }
-            }
+        let shared = self.staged_mut()?.exact == LaneRowExact::Off && blocks.len() >= 2;
+        if shared {
+            return window_lanes(self, gpu, tokens, rows.positions, &blocks, &mut typed);
         }
-        let ran = {
-            let mut window: Vec<WindowLane<'_>> = lanes
-                .iter_mut()
-                .zip(&blocks)
-                .zip(&typed)
-                .map(|((slot, &(start, len, _)), d)| WindowLane {
-                    journal: slot.journal.as_ref().expect("opened above").lane_journal(),
-                    state: &mut slot.state,
-                    ids: &tokens[start..start + len],
-                    taps: d.capture(),
-                })
-                .collect();
-            forward_window_lanes(config, gw, scratch, routes, gpu, &mut window, head)
-        };
-        let marked = ran.and_then(|()| {
-            for slot in lanes.iter_mut() {
-                let ticket = slot.ticket.as_ref().expect("opened above");
-                slot.journal
-                    .as_mut()
-                    .expect("opened above")
-                    .lane_ran(&mut slot.state, ticket)?;
+        let eos = self.eos_tok;
+        for (i, &(start, len, lane)) in blocks.iter().enumerate() {
+            let one = &mut typed[i..=i];
+            if !one[0].walks() {
+                window_lanes(self, gpu, tokens, rows.positions, &blocks[i..=i], one)?;
+                continue;
             }
-            head.read_picks(gpu, tokens.len())
-        });
-        let all = match marked {
-            Ok(all) => all,
-            Err(e) => {
-                for (slot, d) in lanes.iter_mut().zip(typed.iter_mut()) {
-                    if let Some(journal) = slot.journal.as_mut() {
-                        let _ = journal.lane_abort(gpu, &mut slot.state);
-                    }
-                    slot.ticket = None;
-                    d.clear_window();
-                }
-                return Err(e);
-            }
-        };
-        for (d, &(start, len, _)) in typed.iter_mut().zip(&blocks) {
-            d.set_picks(all[start..start + len].to_vec())?;
+            let ids = &tokens[start..start + len];
+            let capture = one[0].capture();
+            // A view: the walk writes the drafter's capture through `self`.
+            let capture = GpuTensor {
+                buf: capture.buf.byte_view(0, capture.buf.size()),
+                shape: capture.shape.clone(),
+                dtype: capture.dtype,
+            };
+            let walked = walk_lane(self, gpu, lane, rows.positions[start], ids, &capture, eos)?;
+            one[0].set_picks(walked)?;
+            self.staged_mut()?.lanes[lane].walked = true;
         }
         Ok(())
     }
@@ -695,6 +651,10 @@ impl LaneStateFamily for Inkling2Bundle {
             .lanes
             .get_mut(lane)
             .ok_or_else(|| format!("inkling2 lane {lane} is not staged"))?;
+        if std::mem::take(&mut slot.walked) {
+            // The walk forwarded exactly the consumed rows.
+            return d.accept(gpu, eos);
+        }
         let ticket = slot
             .ticket
             .take()
@@ -713,6 +673,181 @@ impl LaneStateFamily for Inkling2Bundle {
             }
         }
     }
+}
+
+/// Run `blocks` (`(first row, rows, lane)` of `tokens`) as one exact window:
+/// open each lane's journal, run the shared forward, give each drafter its
+/// rows' picks. On a failure every lane is restored to its entry state.
+fn window_lanes(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    positions: &[usize],
+    blocks: &[(usize, usize, usize)],
+    typed: &mut [&mut CommittedWindowDrafter],
+) -> Result<()> {
+    let Inkling2Bundle {
+        config,
+        gpu_weights,
+        gpu_state,
+        ..
+    } = bundle;
+    let gw = gpu_weights
+        .as_ref()
+        .ok_or("inkling2 window lanes: no GPU weights")?;
+    let gs = gpu_state
+        .as_mut()
+        .ok_or("inkling2 window lanes: no GPU state")?;
+    let routes = gs.prefill_routes;
+    let scratch = gs
+        .prefill_scratch
+        .as_ref()
+        .ok_or("inkling2 window lanes: no prefill scratch")?;
+    let staged = gs.lanes.as_mut().ok_or("no inkling2 engine lanes staged")?;
+    let head = staged
+        .window_head
+        .as_ref()
+        .ok_or("inkling2 window lanes: no window head")?;
+    let indices: Vec<usize> = blocks.iter().map(|&(_, _, lane)| lane).collect();
+    let mut lanes = borrow_lanes_mut(&mut staged.lanes, &indices)?;
+    // Open every lane's window; on a refusal close those already open.
+    for (i, &(start, len, lane)) in blocks.iter().enumerate() {
+        let slot = &mut *lanes[i];
+        let journal = slot
+            .journal
+            .as_mut()
+            .ok_or_else(|| format!("inkling2 window lane {lane} has no journal"))?;
+        match journal.lane_open(
+            gpu,
+            &mut slot.state,
+            positions[start],
+            &tokens[start..start + len],
+        ) {
+            Ok(ticket) => slot.ticket = Some(ticket),
+            Err(e) => {
+                for opened in &mut lanes[..i] {
+                    let journal = opened.journal.as_mut().expect("opened above");
+                    let _ = journal.lane_abort(gpu, &mut opened.state);
+                    opened.ticket = None;
+                }
+                return Err(e);
+            }
+        }
+    }
+    let ran = {
+        let mut window: Vec<WindowLane<'_>> = lanes
+            .iter_mut()
+            .zip(blocks)
+            .zip(typed.iter())
+            .map(|((slot, &(start, len, _)), d)| WindowLane {
+                journal: slot.journal.as_ref().expect("opened above").lane_journal(),
+                state: &mut slot.state,
+                ids: &tokens[start..start + len],
+                taps: d.capture(),
+            })
+            .collect();
+        forward_window_lanes(config, gw, scratch, routes, gpu, &mut window, head)
+    };
+    let rows: usize = blocks.iter().map(|&(_, len, _)| len).sum();
+    let marked = ran.and_then(|()| {
+        for slot in lanes.iter_mut() {
+            let ticket = slot.ticket.as_ref().expect("opened above");
+            slot.journal
+                .as_mut()
+                .expect("opened above")
+                .lane_ran(&mut slot.state, ticket)?;
+        }
+        head.read_picks(gpu, rows)
+    });
+    let all = match marked {
+        Ok(all) => all,
+        Err(e) => {
+            for (slot, d) in lanes.iter_mut().zip(typed.iter_mut()) {
+                if let Some(journal) = slot.journal.as_mut() {
+                    let _ = journal.lane_abort(gpu, &mut slot.state);
+                }
+                slot.ticket = None;
+                d.clear_window();
+            }
+            return Err(e);
+        }
+    };
+    // The window's rows are the blocks' rows in block order.
+    let mut row0 = 0;
+    for (d, &(_, len, _)) in typed.iter_mut().zip(blocks) {
+        d.set_picks(all[row0..row0 + len].to_vec())?;
+        row0 += len;
+    }
+    Ok(())
+}
+
+/// The singleton walk of `block` on lane `lane` at `position`: forward the
+/// seed, then each draft while it equals the pick after the row before
+/// (stopping after an accepted EOS), each row the tapped C1 decode on the
+/// lane's state with its taps at its row of `taps`. Rows past the walk pick
+/// `u32::MAX` (the greedy acceptance never reads them). The lane state then
+/// holds exactly the consumed rows.
+fn walk_lane(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    lane: usize,
+    position: usize,
+    block: &[u32],
+    taps: &GpuTensor,
+    eos: u32,
+) -> Result<Vec<u32>> {
+    let mut staged = bundle
+        .gpu_state
+        .as_mut()
+        .and_then(|gs| gs.lanes.take())
+        .ok_or("no inkling2 engine lanes staged")?;
+    let result = (|| -> Result<Vec<u32>> {
+        let state = &mut staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("inkling2 lane {lane} is not staged"))?
+            .state;
+        if state.seq_pos != position {
+            return Err(format!(
+                "inkling2 window lane {lane} sits at {}, not at its block position {position}",
+                state.seq_pos
+            ));
+        }
+        if taps.buf.size() < block.len() * TAP_ROW * 4 {
+            return Err("inkling2 window lane: the walk's tap rows are short".into());
+        }
+        let gs = bundle
+            .gpu_state
+            .as_mut()
+            .ok_or("inkling2 lane: no GPU state")?;
+        gs.swap_request_state(state);
+        let mut picks = vec![u32::MAX; block.len()];
+        let walked = (|| -> Result<()> {
+            for (i, &token) in block.iter().enumerate() {
+                let row = GpuTensor {
+                    buf: taps.buf.byte_view(i * TAP_ROW * 4, TAP_ROW * 4),
+                    shape: vec![TAP_ROW],
+                    dtype: DType::F32,
+                };
+                let logits = forward_decode_gpu_taps(bundle, gpu, token, position + i, &row)?;
+                let pick = hipfire_runtime::llama::argmax(&logits);
+                picks[i] = pick;
+                let accepted_eos = i > 0 && token == eos;
+                if accepted_eos || block.get(i + 1) != Some(&pick) {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(gs) = bundle.gpu_state.as_mut() {
+            gs.swap_request_state(state);
+        }
+        walked.map(|()| picks)
+    })();
+    if let Some(gs) = bundle.gpu_state.as_mut() {
+        gs.lanes = Some(staged);
+    }
+    result
 }
 
 /// The stand-in target of a window lane's drafter ([`CommittedWindowDrafter`]
@@ -797,6 +932,7 @@ mod tests {
                     state,
                     journal: None,
                     ticket: None,
+                    walked: false,
                 }
             })
             .collect()
@@ -873,7 +1009,7 @@ mod hw {
     use crate::config::Inkling2Config;
     use crate::dspark_body::TAP_ROW;
     use crate::gpu::{upload, Inkling2KvCodec};
-    use crate::gpu_prefill::{forward_decode_gpu_taps, forward_prefill_gpu, PrefillLogits};
+    use crate::gpu_prefill::{forward_prefill_gpu, PrefillLogits};
     use crate::weights::Inkling2Weights;
     use hipfire_runtime::arch_model::ArchModel;
     use hipfire_runtime::hfq::HfqFile;
@@ -939,24 +1075,25 @@ mod hw {
         out
     }
 
-    /// Lanes of different positions and block widths (one seed-only block)
-    /// verify in one shared window: each lane's picks, taps and published
-    /// state are bitwise those of the singleton route, which verifies by C1
-    /// rows. Every mismatch is reported.
+    /// Lanes of different positions and block widths share one window: each
+    /// lane's picks, taps and published state are bitwise those of its
+    /// singleton window (the verify the singleton route runs for a block of
+    /// 2+ rows that windows). Every mismatch is reported. A block the
+    /// singleton walks takes the per-lane walk in an exact mode instead.
     #[test]
     #[ignore = "needs a GPU and INKLING2_MQ4"]
-    fn window_lanes_are_bitwise_the_c1_rows() {
+    fn window_lanes_are_bitwise_the_singleton_windows() {
         let mut gpu = Gpu::init().expect("gpu init");
         let mut bad = Vec::new();
         for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8] {
             let mut b = load(&mut gpu, codec);
             // (prompt rows, block rows, kept rows): ring wraps on the SWA
-            // visits, a full keep, a seed-only block, an all-rejected block.
+            // visits, a full keep, an all-rejected block, a two-row block.
             let shape = [
                 (700usize, 8usize, 3usize),
                 (101, 5, 5),
                 (64, 8, 1),
-                (12, 1, 1),
+                (12, 2, 1),
             ];
             let cfg = b.config.clone();
             let mut want = Vec::new();
@@ -964,30 +1101,36 @@ mod hw {
             for (l, &(p, rows, keep)) in shape.iter().enumerate() {
                 let prompt = ids(17 + l as u64, p);
                 let block = ids(99 + l as u64, rows);
-                // The singleton route verifies by C1 rows (the walk; a one-row
-                // block never takes the window): each row's pick and taps, and
-                // the state after the kept rows.
+                // The singleton window over the lane's prompt: the verify the
+                // singleton route runs for a block of 2+ rows that windows.
                 let mut reference = prefilled(&mut b, &mut gpu, &prompt);
                 b.gpu_state
                     .as_mut()
                     .unwrap()
                     .swap_request_state(&mut reference);
-                let taps = gpu.alloc_tensor(&[TAP_ROW], DType::F32).unwrap();
-                let (mut picks, mut tap_rows, mut kept) = (Vec::new(), Vec::new(), None);
-                for (i, &token) in block.iter().enumerate() {
-                    let logits = forward_decode_gpu_taps(&mut b, &mut gpu, token, p + i, &taps)
-                        .expect("C1 row");
-                    picks.push(hipfire_runtime::llama::argmax(&logits));
-                    tap_rows.extend(gpu.download_f32(&taps).unwrap());
-                    if i + 1 == keep {
-                        kept = Some(snapshot(&mut gpu, b.gpu_state.as_ref().unwrap()));
-                    }
-                }
+                let mut w = VerifyWindow::new(&b, &mut gpu, MAX_WINDOW_ROWS).unwrap();
+                w.set_sites(Some(crate::spec_target::COPY_WINDOW_SITES));
+                let taps = gpu.alloc_tensor(&[rows * TAP_ROW], DType::F32).unwrap();
+                let ticket = w.prepare(&mut b, &mut gpu, p, &block).unwrap();
+                let picks = w
+                    .enqueue(
+                        &mut b,
+                        &mut gpu,
+                        &ticket,
+                        crate::spec_target::verify_window::HeadOut::Picks,
+                        Some(&taps),
+                    )
+                    .unwrap()
+                    .picks;
+                w.publish_prefix(&mut b, &mut gpu, &ticket, keep).unwrap();
+                w.finalize(&mut b).unwrap();
+                let tap_rows = gpu.download_f32(&taps).unwrap();
                 b.gpu_state
                     .as_mut()
                     .unwrap()
                     .swap_request_state(&mut reference);
-                want.push((picks, tap_rows, kept.expect("keep <= rows")));
+                want.push((picks, tap_rows, snapshot(&mut gpu, &reference)));
+                w.free(&mut gpu);
                 let _ = gpu.free_tensor(taps);
                 reference.free_gpu(&mut gpu);
                 tests.push((prefilled(&mut b, &mut gpu, &prompt), block, keep));
@@ -1054,7 +1197,7 @@ mod hw {
                 let (want_picks, want_taps, want_state) = &want[l];
                 if picks[row0..row0 + rows] != want_picks[..] {
                     bad.push(format!(
-                        "{codec:?} lane {l} picks {:?} != C1 {want_picks:?}",
+                        "{codec:?} lane {l} picks {:?} != singleton {want_picks:?}",
                         &picks[row0..row0 + rows]
                     ));
                 }
@@ -1076,7 +1219,7 @@ mod hw {
                         .fold(0.0f32, f32::max);
                     let e = cfg.n_embd;
                     bad.push(format!(
-                        "{codec:?} lane {l} taps: first row {} tap {} ch {} ({} vs C1 {}), {diffs} differ, max |d| {max}",
+                        "{codec:?} lane {l} taps: first row {} tap {} ch {} ({} vs singleton {}), {diffs} differ, max |d| {max}",
                         i / TAP_ROW,
                         (i % TAP_ROW) / e,
                         i % e,
@@ -1109,7 +1252,7 @@ mod hw {
         }
         assert!(
             bad.is_empty(),
-            "{} mismatches against the C1 rows",
+            "{} mismatches against the singleton windows",
             bad.len()
         );
     }

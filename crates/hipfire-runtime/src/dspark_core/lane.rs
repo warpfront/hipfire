@@ -114,6 +114,15 @@ impl CommittedWindowDrafter {
         Ok(())
     }
 
+    /// Whether the singleton route walks the drafted block by C1 rows (the
+    /// target's window takes 2+ rows of a copy window, or of a learned block
+    /// whose body opts in).
+    pub fn walks(&self) -> bool {
+        self.pending.as_ref().is_none_or(|p| {
+            p.block.len() < 2 || !(p.copy || self.ctx.body.verify_learned_in_window())
+        })
+    }
+
     /// Forget the window in flight (a failed verify).
     pub fn clear_window(&mut self) {
         self.pending = None;
