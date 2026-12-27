@@ -3083,24 +3083,34 @@ mod tests {
     }
 
     #[test]
-    fn image_prefill_scope_returns_the_plan_on_every_exit() {
+    fn image_prefill_scope_returns_the_plan_and_embeddings_on_every_exit() {
+        let mut backing = [0f32; 8];
+        let ptr = backing.as_mut_ptr().cast::<std::ffi::c_void>();
+        // A borrowed host address: the scope only moves the tensor, never reads it.
+        let buf =
+            unsafe { hip_bridge::DeviceBuffer::from_raw(ptr, std::mem::size_of_val(&backing)) };
         let mut vl = VlPrefill {
             plan: Some(VlPlan::new(Vec::new(), 0, 4, None).unwrap()),
-            embeds: None,
+            embeds: Some(GpuTensor {
+                buf,
+                shape: vec![1, 8],
+                dtype: rdna_compute::DType::F32,
+            }),
             host: None,
         };
+        let embeds_back = |vl: &VlPrefill| vl.embeds.as_ref().map(|t| t.buf.as_ptr()) == Some(ptr);
         // A forward error inside the scope.
         let err = vl.in_scope(8, || {
             assert!(vl_prefill::is_active());
             Err("forward failed".into())
         });
         assert_eq!(err, Err("forward failed".to_string()));
-        assert!(vl.plan.is_some() && !vl_prefill::is_active());
-        // A refused entry (dim 0) hands the plan back too.
+        assert!(vl.plan.is_some() && embeds_back(&vl) && !vl_prefill::is_active());
+        // A refused entry (dim 0) hands the plan and the embeddings back too.
         assert!(vl.in_scope(0, || Ok(())).is_err());
-        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        assert!(vl.plan.is_some() && embeds_back(&vl) && !vl_prefill::is_active());
         assert_eq!(vl.in_scope(8, || Ok(())), Ok(()));
-        assert!(vl.plan.is_some() && !vl_prefill::is_active());
+        assert!(vl.plan.is_some() && embeds_back(&vl) && !vl_prefill::is_active());
     }
 
     #[test]
