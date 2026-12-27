@@ -32,7 +32,8 @@ use hipfire_dispatch::pipeline::boundary_project::{
     BoundaryProjectOp, BoundaryProjection, OutRound, ProjectShare,
 };
 use hipfire_dispatch::pipeline::latent_attention::{
-    ExpandedMirror, KvExpansion, LatentAttentionOp, LatentCache, LatentGeometry, RowRange,
+    ExpandedMirror, KvExpansion, LatentAttentionOp, LatentCache, LatentGeometry, LatentLane,
+    RowRange,
 };
 use hipfire_dispatch::pipeline::rda::{
     RdaLayer, RdaLayerState, RdaOp, RdaProjected, RdaStage, RdaTape,
@@ -51,7 +52,7 @@ use crate::forward::RaonWork;
 use crate::mla::{raon_mla_scale, MlaRoute, RAON_MLA_EPS};
 use crate::moe::{raon_dense_op, raon_moe_op, RaonDenseRefs, RaonMoeLayerRefs};
 use crate::precision::RaonPrecisionSite;
-use crate::projection::{is_mq8, rows_exact};
+use crate::projection::{is_mq8, rows_exact, rows_exact_max};
 use crate::state::{RaonPrefillScratch, RaonState, MLA_TILE_ROWS};
 use crate::weights::{MhcSiteWeights, MlaWeights, RaonFfn, RaonLayerWeights, RdaWeights};
 
@@ -626,6 +627,209 @@ pub(crate) fn mla_steps<'a>(
             &scratch.mla_attn,
             &scratch.branch_out,
             rows,
+            route,
+            b,
+            go_tier,
+        ),
+    ]);
+    Ok(steps)
+}
+
+/// One lane of a packed MLA call (HIPF-1819): its packed rows in the shared
+/// scratch planes and its own slot state. The lanes of one call pack their
+/// rows disjointly from row 0; each lane addresses its own latent cache,
+/// device position and expanded mirror, so query row `i` of a lane sees only
+/// that lane through the lane's local position + i.
+pub(crate) struct MlaLane<'a> {
+    /// First packed row of the lane in the scratch planes.
+    pub row_start: usize,
+    /// The lane's own slot state (latent cache, position, expanded mirror).
+    pub state: &'a RaonState,
+    /// Host copy of the lane's position (rows cached before this call).
+    pub start: usize,
+    /// Packed rows of the lane this call.
+    pub rows: usize,
+}
+
+/// The dispatch lane descriptors of `lanes` for MLA layer `mi`: each lane's
+/// own cache, position, capacity and (on the decompressed route) mirror.
+fn dispatch_lanes<'a>(
+    lanes: &'a [MlaLane<'a>],
+    mi: usize,
+    mla_route: MlaRoute,
+) -> Result<Vec<LatentLane<'a>>, String> {
+    lanes
+        .iter()
+        .map(|l| {
+            let mirror = match mla_route {
+                MlaRoute::Decompressed => {
+                    let m = l
+                        .state
+                        .expanded_mirror()
+                        .ok_or("raon1_mini: MLA attention needs a backed expanded K/V mirror")?;
+                    Some(ExpandedMirror {
+                        knope: &m.knope[mi],
+                        vmir: &m.vmir[mi],
+                        capacity_rows: m.rows,
+                        q8: m.q8,
+                    })
+                }
+                MlaRoute::Absorbed => None,
+            };
+            Ok(LatentLane {
+                row_start: l.row_start,
+                cache: LatentCache {
+                    rows: &l.state.mla_cache[mi],
+                    capacity_rows: l.state.capacity_rows(),
+                    pos: &l.state.seq_len,
+                    host_pos: Some(l.start),
+                },
+                mirror,
+                range: RowRange::NewRows { count: l.rows },
+            })
+        })
+        .collect()
+}
+
+/// The MLA layer `mi` over packed lanes (HIPF-1819): ONE set of weight
+/// projections over all packed rows (q_a/kv_a/g, the q norm, q_b, and one
+/// shared `kv_b` expansion on the decompressed route), then the per-lane cache
+/// write, gather, mirror scatter and attention. Each lane's cache rows, mirror
+/// rows and attention output are byte-identical to the singleton [`mla_steps`]
+/// call over that lane's rows; the Q8 and BF16 mirror formats and the absorbed
+/// route past the mirror budget are preserved.
+///
+/// The lanes must pack their rows disjointly; the total must fit the scratch
+/// planes (`scratch.rows`) and the decompression tile ([`MLA_TILE_ROWS`]).
+/// The engine sequences these steps and advances each lane's position; the
+/// route files and the G-spec stay with HIPF-973.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mla_lane_steps<'a>(
+    arch: &str,
+    cfg: &RaonConfig,
+    w: &'a MlaWeights,
+    mi: usize,
+    lanes: &'a [MlaLane<'a>],
+    scratch: &'a RaonPrefillScratch,
+    work: &'a RaonWork,
+    mla_route: MlaRoute,
+) -> Result<Vec<Step<'a>>, String> {
+    let total: usize = lanes.iter().map(|l| l.rows).sum();
+    if lanes.is_empty() || total == 0 {
+        return Err("raon mla lanes: no packed rows".into());
+    }
+    if total > scratch.rows || total > MLA_TILE_ROWS {
+        return Err(format!(
+            "raon mla lanes: {total} packed rows exceed the scratch rows ({}) or the \
+             decompression tile ({MLA_TILE_ROWS})",
+            scratch.rows
+        ));
+    }
+    let x = &scratch.branch_in;
+    let b = OutRound::Bf16;
+    let route = rows_route(arch, total);
+    let geometry = latent_geometry(cfg);
+    let dl = dispatch_lanes(lanes, mi, mla_route)?;
+    let q_tier = work.site_tiers.get(RaonPrecisionSite::MlaQ);
+    let kv_tier = work.site_tiers.get(RaonPrecisionSite::MlaKv);
+    let go_tier = work.site_tiers.get(RaonPrecisionSite::MlaGo);
+    // q_a / kv_a / g read the same `x`: quantize it once for whichever of them
+    // runs A8, or for the MQ8G256 weights (whose rotated int8 route does not
+    // depend on the tier).
+    let share = if is_mq8(&w.q_a_proj) || [q_tier, kv_tier, go_tier].contains(&PrefillActTier::A8) {
+        ProjectShare::A8 {
+            tier: PrefillActTier::A8,
+        }
+    } else {
+        ProjectShare::Own
+    };
+    let mut steps = vec![
+        project(
+            x,
+            total,
+            route,
+            share,
+            vec![
+                out(&w.q_a_proj, &scratch.mla_qa, b, q_tier),
+                out(&w.kv_a_proj, &scratch.mla_kv_a, b, kv_tier),
+                out(&w.g_proj, &scratch.mla_g, b, go_tier),
+            ],
+        ),
+        Step::LatentAttention(LatentAttentionOp::NormRows {
+            x: &scratch.mla_qa,
+            gamma: &w.q_a_norm,
+            out: &scratch.mla_qa_norm,
+            rows: total,
+            width: cfg.q_lora,
+            eps: RAON_MLA_EPS,
+        }),
+        project_one(
+            &w.q_b_proj,
+            &scratch.mla_qa_norm,
+            &scratch.mla_q,
+            total,
+            route,
+            b,
+            q_tier,
+        ),
+        Step::LatentAttention(LatentAttentionOp::SplitKvLanes {
+            geometry,
+            lanes: dl.clone(),
+            kv_a: &scratch.mla_kv_a,
+            gamma: &w.kv_a_norm,
+            eps: RAON_MLA_EPS,
+            rows: total,
+        }),
+    ];
+    if mla_route == MlaRoute::Decompressed {
+        // One gather over all lanes, ONE shared kv_b projection over the packed
+        // rows, then the per-lane mirror scatter.
+        steps.extend([
+            Step::LatentAttention(LatentAttentionOp::GatherLatentLanes {
+                geometry,
+                lanes: dl.clone(),
+                out: &scratch.mla_latent_plane,
+                rows: total,
+            }),
+            project_one(
+                &w.kv_b_proj,
+                &scratch.mla_latent_plane,
+                &scratch.mla_kv_tile,
+                total,
+                rows_route(arch, total),
+                OutRound::Exact,
+                kv_tier,
+            ),
+            Step::LatentAttention(LatentAttentionOp::DecompressLanes {
+                geometry,
+                lanes: dl.clone(),
+                projected: &scratch.mla_kv_tile,
+                rows: total,
+            }),
+        ]);
+    }
+    steps.extend([
+        Step::LatentAttention(LatentAttentionOp::AttentionLanes {
+            geometry,
+            lanes: dl.clone(),
+            q: &scratch.mla_q,
+            y: &scratch.mla_attn,
+            scale: raon_mla_scale(&geometry),
+            route: work.mla.attention_route_base(mla_route, mi)?,
+            decode_exact_max: rows_exact_max(arch),
+            rows: total,
+        }),
+        Step::LatentAttention(LatentAttentionOp::Gate {
+            y: &scratch.mla_attn,
+            g: &scratch.mla_g,
+            out: &scratch.mla_attn,
+            elements: total * cfg.n_heads * cfg.v_head,
+        }),
+        project_one(
+            &w.o_proj,
+            &scratch.mla_attn,
+            &scratch.branch_out,
+            total,
             route,
             b,
             go_tier,

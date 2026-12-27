@@ -392,6 +392,40 @@ impl RaonMlaWork {
         }
     }
 
+    /// Attention route operands for MLA layer ordinal `mi` under `route`,
+    /// without the multi-row selection: a packed-lane call
+    /// ([`crate::program::mla_lane_steps`]) takes each lane's multi-row route
+    /// from its own row count (`decode_exact_max`), so it needs the base route
+    /// only. The split-KV workspace holds `rows_exact_max` planes (at least
+    /// one), enough for any lane configuration.
+    pub fn attention_route_base(
+        &self,
+        route: MlaRoute,
+        mi: usize,
+    ) -> Result<AttentionRoute<'_>, String> {
+        let ws = Some(&self.split_ws);
+        match route {
+            MlaRoute::Decompressed => Ok(AttentionRoute::Tiled { workspace: ws }),
+            MlaRoute::Absorbed => {
+                let ab = &self.absorb;
+                if mi >= ab.packed.len() {
+                    return Err(
+                        "raon mla: absorbed route selected but its packed weights are not built"
+                            .into(),
+                    );
+                }
+                Ok(AttentionRoute::Absorbed {
+                    ops: AbsorbOperands {
+                        packed: &ab.packed[mi],
+                        q_abs: &ab.q_abs,
+                        z: &ab.z,
+                    },
+                    workspace: ws,
+                })
+            }
+        }
+    }
+
     /// Every device address a captured graph bakes from this owner.
     pub fn binding_key(&self) -> Vec<usize> {
         let mut k = vec![

@@ -101,6 +101,46 @@ pub enum RowRange {
     Absolute { start: usize, count: usize },
 }
 
+/// One lane of a packed latent-attention call (HIPF-1819): the lane's packed
+/// rows start at `row_start` in the shared activation planes (`kv_a`, `q`,
+/// `y`, the gathered latent plane, the projected expansion plane) and address
+/// the lane's OWN cache, device position, capacity and expanded mirror.
+///
+/// Query row `i` of a lane sees only that lane's keys, through the lane's
+/// local position: visible keys are `j <= *pos_lane + i` (the singleton
+/// contract, per lane). Each lane is served by the same row-local launches
+/// the singleton ops use, over sub-views of the shared planes, so a lane's
+/// cache rows, mirror rows and attention output are byte-identical to the
+/// separate singleton calls over that lane's rows.
+///
+/// The weight projections stay outside these ops (as in the singleton route):
+/// the caller runs them ONCE over all packed rows, so one shared `kv_b`
+/// projection serves every lane.
+#[derive(Clone, Copy)]
+pub struct LatentLane<'a> {
+    /// First packed row of the lane in the shared activation planes.
+    pub row_start: usize,
+    /// The lane's own latent cache view (rows, device position, capacity).
+    pub cache: LatentCache<'a>,
+    /// The lane's own expanded mirror. Required by the decompressed routes;
+    /// `None` for the absorbed route.
+    pub mirror: Option<ExpandedMirror<'a>>,
+    /// Which of the lane's cache rows the stage covers. `SplitKvLanes` and
+    /// `AttentionLanes` take `NewRows` only (they are position-based, like
+    /// their singleton twins); the gather and the mirror scatter also take
+    /// `Absolute`.
+    pub range: RowRange,
+}
+
+impl LatentLane<'_> {
+    /// Packed rows of the lane.
+    pub fn count(&self) -> usize {
+        match self.range {
+            RowRange::NewRows { count } | RowRange::Absolute { count, .. } => count,
+        }
+    }
+}
+
 /// How cached latent rows become expanded K_nope/V rows.
 #[derive(Clone, Copy)]
 pub enum KvExpansion<'a> {
@@ -249,6 +289,68 @@ pub enum LatentAttentionOp<'a> {
     /// `*pos += rows` on the device: the cache length advance after the last
     /// stage of a call that read it (graph-recordable, no host write).
     Advance { pos: &'a GpuTensor, rows: usize },
+    /// Packed-lane cache write: every lane's rows normalize into the lane's
+    /// own cache at the lane's own position. `kv_a` holds every lane's rows
+    /// packed at its `row_start` (`[rows, latent + tail]` F32). Position-based
+    /// (`NewRows` lanes only), like [`Self::SplitKv`].
+    SplitKvLanes {
+        geometry: LatentGeometry,
+        lanes: Vec<LatentLane<'a>>,
+        kv_a: &'a GpuTensor,
+        gamma: &'a GpuTensor,
+        eps: f32,
+        /// Total packed rows over all lanes.
+        rows: usize,
+    },
+    /// Packed-lane gather: every lane's `range` rows into one shared F32
+    /// `[rows, latent]` plane at the lane's `row_start`, the operand of ONE
+    /// shared external (e.g. `kv_b`) projection over all packed rows.
+    GatherLatentLanes {
+        geometry: LatentGeometry,
+        lanes: Vec<LatentLane<'a>>,
+        out: &'a GpuTensor,
+        /// Total packed rows over all lanes.
+        rows: usize,
+    },
+    /// Packed-lane mirror scatter from ONE shared projected plane: the
+    /// external projector output `[rows, n_heads*(nope+v_dim)]` F32 (the shared
+    /// `kv_b` projection over the gathered plane) scatters into each lane's own
+    /// mirror at the lane's `range` rows. BF16 and Q8 mirrors per lane.
+    DecompressLanes {
+        geometry: LatentGeometry,
+        lanes: Vec<LatentLane<'a>>,
+        projected: &'a GpuTensor,
+        /// Total packed rows over all lanes.
+        rows: usize,
+    },
+    /// Packed-lane attention: query row `i` of a lane sees only that lane's
+    /// keys through the lane's local position (`j <= *pos_lane + i`).
+    /// Position-based (`NewRows` lanes only), like [`Self::Attention`]. Each
+    /// lane launches the route its own row count takes, so unequal lane spans
+    /// (AR rows, unequal DFlash2 verify blocks) are served in one op: a
+    /// single-row lane takes the split-KV decode, a lane of
+    /// `2..=decode_exact_max` rows the multi-row exact decode, a wider lane
+    /// the flash prefill — the route each separate singleton call would take.
+    /// The absorbed route reads each lane's own cache; its packed expansion
+    /// weight is shared and its scratch planes are sub-viewed per lane.
+    AttentionLanes {
+        geometry: LatentGeometry,
+        lanes: Vec<LatentLane<'a>>,
+        /// `[rows, n_heads, nope+tail]` F32 (BF16-valued), packed at `row_start`.
+        q: &'a GpuTensor,
+        /// `[rows, n_heads, v_dim]` F32 (BF16-valued), packed at `row_start`.
+        y: &'a GpuTensor,
+        scale: f32,
+        /// The attention route. The `*Rows` variants are refused here: the
+        /// per-lane multi-row route comes from `decode_exact_max`.
+        route: AttentionRoute<'a>,
+        /// Widest lane row count that runs the multi-row exact decode (the
+        /// device's row-exact verify width; below 2 disables it). At most
+        /// `LATENT_DECODE_ROWS_CAP`.
+        decode_exact_max: usize,
+        /// Total packed rows over all lanes.
+        rows: usize,
+    },
     /// Pack a layer's expanded `kv_b` operator (`[latent, n_heads * (nope +
     /// v_dim)]` F32: the projector applied to the identity) into the absorbed
     /// route's BF16 weight. Load time.
@@ -331,6 +433,239 @@ fn resolve_range(
     }
 }
 
+// ── packed lanes (HIPF-1819) ────────────────────────────────────────────────
+
+/// Byte range of a tensor's buffer, for the lane aliasing checks.
+fn tensor_bytes(t: &GpuTensor) -> (usize, usize) {
+    let base = t.buf.as_ptr() as usize;
+    (base, base.saturating_add(t.buf.size()))
+}
+
+fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// `rows * per_row` with an overflow refusal.
+fn lane_elems(rows: usize, per_row: usize, what: &str) -> Result<usize, DispatchError> {
+    rows.checked_mul(per_row).ok_or_else(|| {
+        refuse(format!(
+            "latent_attention lanes: {what} extent overflows usize"
+        ))
+    })
+}
+
+/// A shared plane holds at least `min_elems` elements of dtype `d`.
+fn need_plane(
+    t: &GpuTensor,
+    d: rdna_compute::DType,
+    min_elems: usize,
+    what: &str,
+) -> Result<(), DispatchError> {
+    if t.dtype != d {
+        return Err(refuse(format!(
+            "latent_attention lanes: {what} must be {d:?}, got {:?}",
+            t.dtype
+        )));
+    }
+    if t.numel() < min_elems {
+        return Err(refuse(format!(
+            "latent_attention lanes: {what} holds {} elements, needs {min_elems}",
+            t.numel()
+        )));
+    }
+    Ok(())
+}
+
+/// The sub-view of a shared F32 plane at `row_start` keeps the 16-byte
+/// alignment the launchers require of their base pointers (4 F32 elements).
+fn check_lane_alignment(
+    row_start: usize,
+    row_elems: usize,
+    what: &str,
+) -> Result<(), DispatchError> {
+    let off = row_start.checked_mul(row_elems).ok_or_else(|| {
+        refuse(format!(
+            "latent_attention lanes: {what} row offset overflows usize"
+        ))
+    })?;
+    if row_elems != 0 && off % 4 != 0 {
+        return Err(refuse(format!(
+            "latent_attention lanes: {what} row {row_start} (row width {row_elems} elements) \
+             breaks the 16-byte plane alignment"
+        )));
+    }
+    Ok(())
+}
+
+/// The shared host checks of every packed-lane op: the lanes' packed rows are
+/// disjoint and inside `rows`, each lane's cache range and mirror admission
+/// hold, and no two lanes alias a cache, mirror or position buffer. Runs
+/// before any launch, so a refusal (capacity, aliasing, geometry) mutates
+/// nothing. `need_mirror`: the op reads each lane's expanded mirror.
+/// `pos_based`: the op is position-based and takes `NewRows` lanes only.
+fn validate_lanes(
+    lanes: &[LatentLane<'_>],
+    rows: usize,
+    need_mirror: bool,
+    pos_based: bool,
+) -> Result<(), DispatchError> {
+    if lanes.is_empty() {
+        return Err(refuse("latent_attention lanes: no lanes".into()));
+    }
+    for (i, lane) in lanes.iter().enumerate() {
+        let count = lane.count();
+        if count == 0 {
+            return Err(refuse(format!(
+                "latent_attention lanes: lane {i} has no rows"
+            )));
+        }
+        if lane.row_start.checked_add(count).map_or(true, |e| e > rows) {
+            return Err(refuse(format!(
+                "latent_attention lanes: lane {i} rows {}..{} outside the {rows} packed rows",
+                lane.row_start,
+                lane.row_start.saturating_add(count)
+            )));
+        }
+        if pos_based && !matches!(lane.range, RowRange::NewRows { .. }) {
+            return Err(refuse(format!(
+                "latent_attention lanes: lane {i} takes absolute rows; this op is position-based \
+                 (NewRows lanes only)"
+            )));
+        }
+        resolve_range(&lane.cache, lane.range)?;
+        if need_mirror {
+            let m = lane.mirror.ok_or_else(|| {
+                refuse(format!(
+                    "latent_attention lanes: lane {i} needs its expanded mirror"
+                ))
+            })?;
+            let end = match lane.range {
+                RowRange::Absolute { start, count } => start.checked_add(count),
+                RowRange::NewRows { count } => lane.cache.host_pos.map(|p| p + count),
+            };
+            check_mirror(&m, end)?;
+        }
+    }
+    for (i, lane) in lanes.iter().enumerate() {
+        let end = lane.row_start.saturating_add(lane.count());
+        for (j, other) in lanes.iter().enumerate().skip(i + 1) {
+            let other_end = other.row_start.saturating_add(other.count());
+            if lane.row_start < other_end && other.row_start < end {
+                return Err(refuse(format!(
+                    "latent_attention lanes: lanes {i} and {j} share packed rows"
+                )));
+            }
+            if overlaps(
+                tensor_bytes(lane.cache.rows),
+                tensor_bytes(other.cache.rows),
+            ) {
+                return Err(refuse(format!(
+                    "latent_attention lanes: lanes {i} and {j} share a cache buffer"
+                )));
+            }
+            if overlaps(tensor_bytes(lane.cache.pos), tensor_bytes(other.cache.pos)) {
+                return Err(refuse(format!(
+                    "latent_attention lanes: lanes {i} and {j} share a position scalar"
+                )));
+            }
+            if let (Some(a), Some(b)) = (lane.mirror, other.mirror) {
+                for (x, y, what) in [
+                    (a.knope, b.knope, "K_nope mirror"),
+                    (a.vmir, b.vmir, "V mirror"),
+                ] {
+                    if overlaps(tensor_bytes(x), tensor_bytes(y)) {
+                        return Err(refuse(format!(
+                            "latent_attention lanes: lanes {i} and {j} share a {what} buffer"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The multi-row route one lane takes under `decode_exact_max`: the multi-row
+/// exact decode for `2..=decode_exact_max` rows, the flash prefill above it
+/// (a single-row lane always takes the split-KV decode, whatever this says).
+fn lane_rows_route(count: usize, decode_exact_max: usize) -> MlaRowsRoute {
+    if count >= 2 && count <= decode_exact_max {
+        MlaRowsRoute::DecodeExact
+    } else {
+        MlaRowsRoute::Flash
+    }
+}
+
+/// The split-KV workspace a packed-lane attention op needs, refused before any
+/// launch: one plane for any single-row lane (the split-KV decode), one plane
+/// per row of a lane that takes the multi-row exact decode; the flash
+/// prefill and the reference route need none.
+fn validate_lane_workspace(
+    g: &LatentGeometry,
+    lanes: &[LatentLane<'_>],
+    route: &AttentionRoute<'_>,
+    decode_exact_max: usize,
+) -> Result<(), DispatchError> {
+    if decode_exact_max > rdna_compute::latent_attention_decode::LATENT_DECODE_ROWS_CAP {
+        return Err(refuse(format!(
+            "latent_attention lanes: decode_exact_max {decode_exact_max} exceeds the multi-row \
+             decode cap {}",
+            rdna_compute::latent_attention_decode::LATENT_DECODE_ROWS_CAP
+        )));
+    }
+    let workspace = match route {
+        AttentionRoute::Reference => return Ok(()),
+        AttentionRoute::Tiled { workspace } | AttentionRoute::Absorbed { workspace, .. } => {
+            *workspace
+        }
+        AttentionRoute::TiledRows { .. } | AttentionRoute::AbsorbedRows { .. } => {
+            return Err(refuse(
+                "latent_attention lanes: the *Rows routes are refused; the per-lane multi-row \
+                 route comes from decode_exact_max"
+                    .into(),
+            ))
+        }
+    };
+    let mut planes = 0usize;
+    for lane in lanes {
+        let c = lane.count();
+        planes = planes.max(if c == 1 {
+            1
+        } else if lane_rows_route(c, decode_exact_max) == MlaRowsRoute::DecodeExact {
+            c
+        } else {
+            0
+        });
+    }
+    if planes == 0 {
+        return Ok(());
+    }
+    let ws = workspace.ok_or_else(|| {
+        refuse("latent_attention lanes: the decode route needs the split-KV workspace".into())
+    })?;
+    let need = lane_elems(
+        rdna_compute::latent_attention_decode::latent_attention_decode_workspace_elems(
+            g.n_heads,
+            // The absorbed route attends in latent space: its value view is
+            // the latent channels wide, not `v_dim`.
+            match route {
+                AttentionRoute::Absorbed { .. } | AttentionRoute::AbsorbedRows { .. } => g.latent,
+                _ => g.v_dim,
+            },
+        ),
+        planes,
+        "split-KV workspace",
+    )?;
+    if ws.dtype != rdna_compute::DType::F32 || ws.numel() < need {
+        return Err(refuse(format!(
+            "latent_attention lanes: the split-KV workspace holds {} elements, needs {need} \
+             ({planes} planes)",
+            ws.numel()
+        )));
+    }
+    Ok(())
+}
+
 impl LatentAttentionOp<'_> {
     /// The host checks [`execute_latent_attention`] runs before a stage
     /// launches (geometry, cache bounds, mirror admission, the attention
@@ -409,6 +744,141 @@ impl LatentAttentionOp<'_> {
                     return Err(refuse(
                         "position advance needs rows and an i32 counter".into(),
                     ));
+                }
+            }
+            LatentAttentionOp::SplitKvLanes {
+                geometry,
+                lanes,
+                kv_a,
+                gamma,
+                rows,
+                ..
+            } => {
+                check_geometry(geometry)?;
+                validate_lanes(lanes, *rows, false, true)?;
+                let width = geometry.row_width();
+                need_plane(
+                    kv_a,
+                    rdna_compute::DType::F32,
+                    lane_elems(*rows, width, "kv_a")?,
+                    "kv_a plane",
+                )?;
+                if gamma.numel() < geometry.latent
+                    || !matches!(
+                        gamma.dtype,
+                        rdna_compute::DType::F32 | rdna_compute::DType::BF16
+                    )
+                {
+                    return Err(refuse(
+                        "latent_attention lanes: the latent gamma must be F32 or BF16 and hold \
+                         the latent channels"
+                            .into(),
+                    ));
+                }
+                for lane in lanes.iter() {
+                    check_lane_alignment(lane.row_start, width, "kv_a")?;
+                }
+            }
+            LatentAttentionOp::GatherLatentLanes {
+                geometry,
+                lanes,
+                out,
+                rows,
+            } => {
+                check_geometry(geometry)?;
+                validate_lanes(lanes, *rows, false, false)?;
+                need_plane(
+                    out,
+                    rdna_compute::DType::F32,
+                    lane_elems(*rows, geometry.latent, "gather out")?,
+                    "gathered latent plane",
+                )?;
+                for lane in lanes.iter() {
+                    check_lane_alignment(lane.row_start, geometry.latent, "gather out")?;
+                }
+            }
+            LatentAttentionOp::DecompressLanes {
+                geometry,
+                lanes,
+                projected,
+                rows,
+            } => {
+                check_geometry(geometry)?;
+                validate_lanes(lanes, *rows, true, false)?;
+                let per = geometry.n_heads * (geometry.nope + geometry.v_dim);
+                need_plane(
+                    projected,
+                    rdna_compute::DType::F32,
+                    lane_elems(*rows, per, "projected plane")?,
+                    "projected expansion plane",
+                )?;
+                for lane in lanes.iter() {
+                    check_lane_alignment(lane.row_start, per, "projected expansion plane")?;
+                }
+            }
+            LatentAttentionOp::AttentionLanes {
+                geometry,
+                lanes,
+                q,
+                y,
+                route,
+                decode_exact_max,
+                rows,
+                ..
+            } => {
+                check_geometry(geometry)?;
+                let absorbed = matches!(
+                    route,
+                    AttentionRoute::Absorbed { .. } | AttentionRoute::AbsorbedRows { .. }
+                );
+                validate_lanes(lanes, *rows, !absorbed, true)?;
+                let dqk = geometry.n_heads * geometry.qk_dim();
+                let dv = geometry.n_heads * geometry.v_dim;
+                need_plane(
+                    q,
+                    rdna_compute::DType::F32,
+                    lane_elems(*rows, dqk, "q")?,
+                    "query plane",
+                )?;
+                need_plane(
+                    y,
+                    rdna_compute::DType::F32,
+                    lane_elems(*rows, dv, "y")?,
+                    "output plane",
+                )?;
+                for lane in lanes.iter() {
+                    check_lane_alignment(lane.row_start, dqk, "query plane")?;
+                    check_lane_alignment(lane.row_start, dv, "output plane")?;
+                    attention_preflight(
+                        geometry,
+                        &lane.cache,
+                        lane.mirror.as_ref(),
+                        lane.count(),
+                        route,
+                    )?;
+                }
+                validate_lane_workspace(geometry, lanes, route, *decode_exact_max)?;
+                if let AttentionRoute::Absorbed { ops, .. }
+                | AttentionRoute::AbsorbedRows { ops, .. } = route
+                {
+                    let qa_row = geometry.n_heads * (geometry.latent + geometry.tail);
+                    let z_row = geometry.n_heads * geometry.latent;
+                    need_plane(
+                        ops.q_abs,
+                        rdna_compute::DType::F32,
+                        lane_elems(*rows, qa_row, "q_abs")?,
+                        "absorbed query scratch",
+                    )?;
+                    need_plane(
+                        ops.z,
+                        rdna_compute::DType::F32,
+                        lane_elems(*rows, z_row, "z")?,
+                        "absorbed context scratch",
+                    )?;
+                    for lane in lanes.iter() {
+                        check_lane_alignment(lane.row_start, qa_row, "absorbed query scratch")?;
+                        check_lane_alignment(lane.row_start, z_row, "absorbed context scratch")?;
+                    }
                 }
             }
             LatentAttentionOp::PackAbsorbed { geometry, .. } => check_geometry(geometry)?,
@@ -581,6 +1051,36 @@ pub fn execute_latent_attention(
         LatentAttentionOp::Advance { pos, rows } => {
             gpu.device_counter_add_i32(pos, *rows as i32).map_err(hip)
         }
+        LatentAttentionOp::SplitKvLanes {
+            geometry,
+            lanes,
+            kv_a,
+            gamma,
+            eps,
+            ..
+        } => execute_split_kv_lanes(gpu, geometry, lanes, kv_a, gamma, *eps),
+        LatentAttentionOp::GatherLatentLanes {
+            geometry,
+            lanes,
+            out,
+            ..
+        } => execute_gather_lanes(gpu, geometry, lanes, out),
+        LatentAttentionOp::DecompressLanes {
+            geometry,
+            lanes,
+            projected,
+            ..
+        } => execute_decompress_lanes(gpu, geometry, lanes, projected),
+        LatentAttentionOp::AttentionLanes {
+            geometry,
+            lanes,
+            q,
+            y,
+            scale,
+            route,
+            decode_exact_max,
+            ..
+        } => execute_attention_lanes(gpu, geometry, lanes, q, y, *scale, route, *decode_exact_max),
         LatentAttentionOp::PackAbsorbed {
             geometry,
             expanded,
@@ -651,6 +1151,81 @@ fn attention_preflight(
     Ok(())
 }
 
+/// The expanded-mirror K_nope/V views of a tiled call: BF16 element-unit views
+/// for a BF16 mirror, byte-unit plane views for a Q8 mirror.
+fn mirror_kv_views<'a>(
+    g: &LatentGeometry,
+    m: &ExpandedMirror<'a>,
+) -> (LatentRows<'a>, LatentRows<'a>) {
+    if m.q8 {
+        (
+            LatentRows {
+                buf: m.knope,
+                offset: 0,
+                tok_stride: q8_plane_row_bytes(g.n_heads, g.nope),
+                head_stride: g.nope,
+                width: g.nope,
+            },
+            LatentRows {
+                buf: m.vmir,
+                offset: 0,
+                tok_stride: q8_plane_row_bytes(g.n_heads, g.v_dim),
+                head_stride: g.v_dim,
+                width: g.v_dim,
+            },
+        )
+    } else {
+        (
+            LatentRows {
+                buf: m.knope,
+                offset: 0,
+                tok_stride: g.n_heads * g.nope,
+                head_stride: g.nope,
+                width: g.nope,
+            },
+            LatentRows {
+                buf: m.vmir,
+                offset: 0,
+                tok_stride: g.n_heads * g.v_dim,
+                head_stride: g.v_dim,
+                width: g.v_dim,
+            },
+        )
+    }
+}
+
+/// The absorbed route's latent-space views of one cache: K = the normalized
+/// latent channels, the shared tail, V = the latent channels again.
+fn absorbed_cache_views<'a>(
+    g: &LatentGeometry,
+    cache: &LatentCache<'a>,
+) -> (LatentRows<'a>, LatentRows<'a>, LatentRows<'a>) {
+    let width = g.row_width();
+    (
+        LatentRows {
+            buf: cache.rows,
+            offset: 0,
+            tok_stride: width,
+            head_stride: 0,
+            width: g.latent,
+        },
+        LatentRows {
+            buf: cache.rows,
+            offset: g.latent,
+            tok_stride: width,
+            head_stride: 0,
+            width: g.tail,
+        },
+        LatentRows {
+            buf: cache.rows,
+            offset: 0,
+            tok_stride: width,
+            head_stride: 0,
+            width: g.latent,
+        },
+    )
+}
+
 /// Run the selected attention route for one stage.
 #[allow(clippy::too_many_arguments)]
 fn attention(
@@ -691,42 +1266,7 @@ fn attention(
         AttentionRoute::Tiled { workspace } | AttentionRoute::TiledRows { workspace, .. } => {
             let rows_route = route.rows_route();
             let m = need_mirror(mirror, cache, rows, "tiled")?;
-            // BF16 mirror: element-unit views; Q8 mirror: byte-unit plane views.
-            let (k_a, v) = if m.q8 {
-                (
-                    LatentRows {
-                        buf: m.knope,
-                        offset: 0,
-                        tok_stride: q8_plane_row_bytes(g.n_heads, g.nope),
-                        head_stride: g.nope,
-                        width: g.nope,
-                    },
-                    LatentRows {
-                        buf: m.vmir,
-                        offset: 0,
-                        tok_stride: q8_plane_row_bytes(g.n_heads, g.v_dim),
-                        head_stride: g.v_dim,
-                        width: g.v_dim,
-                    },
-                )
-            } else {
-                (
-                    LatentRows {
-                        buf: m.knope,
-                        offset: 0,
-                        tok_stride: g.n_heads * g.nope,
-                        head_stride: g.nope,
-                        width: g.nope,
-                    },
-                    LatentRows {
-                        buf: m.vmir,
-                        offset: 0,
-                        tok_stride: g.n_heads * g.v_dim,
-                        head_stride: g.v_dim,
-                        width: g.v_dim,
-                    },
-                )
-            };
+            let (k_a, v) = mirror_kv_views(g, m);
             let a = TiledAttention {
                 q,
                 y,
@@ -757,30 +1297,13 @@ fn attention(
                 q, ops.packed, ops.q_abs, rows, g.n_heads, g.nope, g.tail, g.v_dim, g.latent,
             )
             .map_err(hip)?;
+            let (k_a, k_b, v) = absorbed_cache_views(g, cache);
             let a = TiledAttention {
                 q: ops.q_abs,
                 y: ops.z,
-                k_a: LatentRows {
-                    buf: cache.rows,
-                    offset: 0,
-                    tok_stride: width,
-                    head_stride: 0,
-                    width: g.latent,
-                },
-                k_b: LatentRows {
-                    buf: cache.rows,
-                    offset: g.latent,
-                    tok_stride: width,
-                    head_stride: 0,
-                    width: g.tail,
-                },
-                v: LatentRows {
-                    buf: cache.rows,
-                    offset: 0,
-                    tok_stride: width,
-                    head_stride: 0,
-                    width: g.latent,
-                },
+                k_a,
+                k_b,
+                v,
                 pos: cache.pos,
                 pos_offset: 0,
                 n_rows: rows,
@@ -830,6 +1353,295 @@ fn run_tiled(
     } else {
         gpu.latent_attention_flash_prefill(a).map_err(hip)
     }
+}
+
+// ── packed-lane execution (HIPF-1819) ───────────────────────────────────────
+//
+// Every lane op validates all lanes before its first launch
+// (`execute_latent_attention` runs `validate` first), then serves each lane
+// with the same row-local launchers the singleton ops use, over non-owning
+// sub-views of the shared planes. A lane's cache rows, mirror rows and
+// attention output are therefore byte-identical to the separate singleton
+// calls over that lane's rows; the weight projections stay outside these ops
+// and run once over all packed rows.
+
+/// Non-owning view of `count` rows of a shared plane at `row_start`.
+fn lane_view(
+    plane: &GpuTensor,
+    row_start: usize,
+    row_elems: usize,
+    count: usize,
+    what: &str,
+) -> Result<GpuTensor, DispatchError> {
+    let off = row_start.checked_mul(row_elems).ok_or_else(|| {
+        refuse(format!(
+            "latent_attention lanes: {what} row offset overflows usize"
+        ))
+    })?;
+    let len = count.checked_mul(row_elems).ok_or_else(|| {
+        refuse(format!(
+            "latent_attention lanes: {what} view length overflows usize"
+        ))
+    })?;
+    plane
+        .try_sub_offset(off, len)
+        .map_err(|e| refuse(format!("latent_attention lanes: {what}: {e}")))
+}
+
+fn execute_split_kv_lanes(
+    gpu: &mut Gpu,
+    g: &LatentGeometry,
+    lanes: &[LatentLane<'_>],
+    kv_a: &GpuTensor,
+    gamma: &GpuTensor,
+    eps: f32,
+) -> Result<(), DispatchError> {
+    let width = g.row_width();
+    for lane in lanes {
+        let count = lane.count();
+        let view = lane_view(kv_a, lane.row_start, width, count, "kv_a plane")?;
+        gpu.latent_attention_split_kv(
+            &view,
+            gamma,
+            lane.cache.rows,
+            lane.cache.pos,
+            count,
+            g.latent,
+            g.tail,
+            eps,
+            lane.cache.capacity_rows,
+        )
+        .map_err(hip)?;
+    }
+    Ok(())
+}
+
+fn execute_gather_lanes(
+    gpu: &mut Gpu,
+    g: &LatentGeometry,
+    lanes: &[LatentLane<'_>],
+    out: &GpuTensor,
+) -> Result<(), DispatchError> {
+    for lane in lanes {
+        let (dev_base, row0, count) = resolve_range(&lane.cache, lane.range)?;
+        let view = lane_view(
+            out,
+            lane.row_start,
+            g.latent,
+            count,
+            "gathered latent plane",
+        )?;
+        gpu.latent_attention_gather_latent(
+            lane.cache.rows,
+            dev_base.then_some(lane.cache.pos),
+            &view,
+            row0,
+            count,
+            g.latent,
+            g.tail,
+            lane.cache.capacity_rows,
+        )
+        .map_err(hip)?;
+    }
+    Ok(())
+}
+
+fn execute_decompress_lanes(
+    gpu: &mut Gpu,
+    g: &LatentGeometry,
+    lanes: &[LatentLane<'_>],
+    projected: &GpuTensor,
+) -> Result<(), DispatchError> {
+    let per = g.n_heads * (g.nope + g.v_dim);
+    for lane in lanes {
+        let m = lane.mirror.ok_or_else(|| {
+            refuse(
+                "latent_attention lanes: the mirror scatter needs the lane's expanded mirror"
+                    .into(),
+            )
+        })?;
+        let (dev_base, row0, count) = resolve_range(&lane.cache, lane.range)?;
+        let base = dev_base.then_some(lane.cache.pos);
+        let view = lane_view(
+            projected,
+            lane.row_start,
+            per,
+            count,
+            "projected expansion plane",
+        )?;
+        if m.q8 {
+            gpu.latent_attention_scatter_expanded_q8(
+                &view,
+                m.knope,
+                m.vmir,
+                base,
+                row0,
+                count,
+                g.n_heads,
+                g.nope,
+                g.v_dim,
+                m.capacity_rows,
+            )
+            .map_err(hip)?;
+        } else {
+            gpu.latent_attention_scatter_expanded(
+                &view,
+                m.knope,
+                m.vmir,
+                base,
+                row0,
+                count,
+                g.n_heads,
+                g.nope,
+                g.v_dim,
+                m.capacity_rows,
+            )
+            .map_err(hip)?;
+        }
+    }
+    Ok(())
+}
+
+/// One lane's attention launch: the singleton route logic over the lane's own
+/// cache, position, mirror and sub-viewed query/output planes. The multi-row
+/// route follows the lane's own row count (`decode_exact_max`), so a lane is
+/// byte-identical to the separate singleton call over its rows.
+#[allow(clippy::too_many_arguments)]
+fn attention_lane(
+    gpu: &mut Gpu,
+    g: &LatentGeometry,
+    lane: &LatentLane<'_>,
+    q: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+    scale: f32,
+    route: &AttentionRoute<'_>,
+    decode_exact_max: usize,
+) -> Result<(), DispatchError> {
+    let cache = &lane.cache;
+    let mirror = lane.mirror.as_ref();
+    let width = g.row_width();
+    let rows_route = lane_rows_route(rows, decode_exact_max);
+    match route {
+        AttentionRoute::Reference => {
+            let m = need_mirror(mirror, cache, rows, "reference")?;
+            gpu.latent_attention_serial(
+                q,
+                cache.rows,
+                m.knope,
+                m.vmir,
+                y,
+                cache.pos,
+                rows,
+                g.n_heads,
+                g.nope,
+                g.tail,
+                g.v_dim,
+                g.latent,
+                cache.capacity_rows,
+                m.capacity_rows,
+                scale,
+            )
+            .map_err(hip)
+        }
+        AttentionRoute::Tiled { workspace } | AttentionRoute::TiledRows { workspace, .. } => {
+            let m = need_mirror(mirror, cache, rows, "tiled")?;
+            let (k_a, v) = mirror_kv_views(g, m);
+            let a = TiledAttention {
+                q,
+                y,
+                k_a,
+                k_b: LatentRows {
+                    buf: cache.rows,
+                    offset: g.latent,
+                    tok_stride: width,
+                    head_stride: 0,
+                    width: g.tail,
+                },
+                v,
+                pos: cache.pos,
+                pos_offset: 0,
+                n_rows: rows,
+                n_heads: g.n_heads,
+                scale,
+                max_rows: cache.capacity_rows.min(m.capacity_rows),
+                round_y_bf16: true,
+            };
+            run_tiled(gpu, &a, *workspace, m.q8, rows_route)
+        }
+        AttentionRoute::Absorbed { ops, workspace }
+        | AttentionRoute::AbsorbedRows { ops, workspace, .. } => {
+            let q_abs = lane_view(
+                ops.q_abs,
+                lane.row_start,
+                g.n_heads * (g.latent + g.tail),
+                rows,
+                "absorbed query scratch",
+            )?;
+            let z = lane_view(
+                ops.z,
+                lane.row_start,
+                g.n_heads * g.latent,
+                rows,
+                "absorbed context scratch",
+            )?;
+            gpu.latent_attention_absorb_q(
+                q, ops.packed, &q_abs, rows, g.n_heads, g.nope, g.tail, g.v_dim, g.latent,
+            )
+            .map_err(hip)?;
+            let (k_a, k_b, v) = absorbed_cache_views(g, cache);
+            let a = TiledAttention {
+                q: &q_abs,
+                y: &z,
+                k_a,
+                k_b,
+                v,
+                pos: cache.pos,
+                pos_offset: 0,
+                n_rows: rows,
+                n_heads: g.n_heads,
+                scale,
+                max_rows: cache.capacity_rows,
+                round_y_bf16: false,
+            };
+            run_tiled(gpu, &a, *workspace, false, rows_route)?;
+            gpu.latent_attention_absorb_v(
+                &z, ops.packed, y, rows, g.n_heads, g.nope, g.v_dim, g.latent, true,
+            )
+            .map_err(hip)
+        }
+    }
+}
+
+fn execute_attention_lanes(
+    gpu: &mut Gpu,
+    g: &LatentGeometry,
+    lanes: &[LatentLane<'_>],
+    q: &GpuTensor,
+    y: &GpuTensor,
+    scale: f32,
+    route: &AttentionRoute<'_>,
+    decode_exact_max: usize,
+) -> Result<(), DispatchError> {
+    let dqk = g.n_heads * g.qk_dim();
+    let dv = g.n_heads * g.v_dim;
+    for lane in lanes {
+        let count = lane.count();
+        let q_view = lane_view(q, lane.row_start, dqk, count, "query plane")?;
+        let y_view = lane_view(y, lane.row_start, dv, count, "output plane")?;
+        attention_lane(
+            gpu,
+            g,
+            lane,
+            &q_view,
+            &y_view,
+            count,
+            scale,
+            route,
+            decode_exact_max,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -976,5 +1788,445 @@ mod validate_tests {
         }
         .validate()
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod lane_validate_tests {
+    use super::*;
+    use rdna_compute::DType;
+
+    const G: LatentGeometry = LatentGeometry {
+        n_heads: 2,
+        nope: 8,
+        tail: 4,
+        v_dim: 8,
+        latent: 16,
+    };
+
+    /// A host-only tensor with a distinct fake buffer (validation never
+    /// dereferences it).
+    fn fake(ptr: usize, bytes: usize, elements: usize, dtype: DType) -> GpuTensor {
+        let mut t = GpuTensor::null_for_test();
+        t.buf = unsafe { hip_bridge::DeviceBuffer::from_raw(ptr as *mut std::ffi::c_void, bytes) };
+        t.shape = vec![elements];
+        t.dtype = dtype;
+        t
+    }
+
+    fn f32(ptr: usize, elements: usize) -> GpuTensor {
+        fake(ptr, elements * 4, elements, DType::F32)
+    }
+
+    fn bf16(ptr: usize, elements: usize) -> GpuTensor {
+        fake(ptr, elements * 2, elements, DType::BF16)
+    }
+
+    /// One lane with its own cache, position and mirror buffers.
+    struct LaneBufs {
+        cache: GpuTensor,
+        pos: GpuTensor,
+        knope: GpuTensor,
+        vmir: GpuTensor,
+    }
+
+    fn lane_bufs(tag: usize, cap: usize) -> LaneBufs {
+        let base = 0x1000_0000 + tag * 0x10_0000;
+        LaneBufs {
+            cache: bf16(base, cap * G.row_width()),
+            pos: fake(base + 0x1000, 4, 1, DType::F32),
+            knope: bf16(base + 0x2000, cap * G.n_heads * G.nope),
+            vmir: bf16(base + 0x3000, cap * G.n_heads * G.v_dim),
+        }
+    }
+
+    fn lane<'a>(
+        row_start: usize,
+        count: usize,
+        b: &'a LaneBufs,
+        cap: usize,
+        host_pos: usize,
+    ) -> LatentLane<'a> {
+        LatentLane {
+            row_start,
+            cache: LatentCache {
+                rows: &b.cache,
+                capacity_rows: cap,
+                pos: &b.pos,
+                host_pos: Some(host_pos),
+            },
+            mirror: Some(ExpandedMirror {
+                knope: &b.knope,
+                vmir: &b.vmir,
+                capacity_rows: cap,
+                q8: false,
+            }),
+            range: RowRange::NewRows { count },
+        }
+    }
+
+    fn split_kv_lanes<'a>(
+        lanes: &[LatentLane<'a>],
+        kv_a: &'a GpuTensor,
+        gamma: &'a GpuTensor,
+        rows: usize,
+    ) -> LatentAttentionOp<'a> {
+        LatentAttentionOp::SplitKvLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            kv_a,
+            gamma,
+            eps: 1e-6,
+            rows,
+        }
+    }
+
+    #[test]
+    fn disjoint_lanes_validate() {
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let lanes = [lane(0, 2, &b0, 8, 4), lane(2, 1, &b1, 8, 0)];
+        let kv_a = f32(0x5000_0000, 3 * G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 3).validate().is_ok());
+    }
+
+    #[test]
+    fn lanes_refuse_shared_and_outside_packed_rows() {
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let kv_a = f32(0x5000_0000, 3 * G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        // Overlapping packed rows.
+        let lanes = [lane(0, 2, &b0, 8, 4), lane(1, 2, &b1, 8, 0)];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 3).validate().is_err());
+        // Rows outside the packed plane.
+        let lanes = [lane(0, 2, &b0, 8, 4), lane(2, 2, &b1, 8, 0)];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 3).validate().is_err());
+        // No lanes, and a lane with no rows.
+        assert!(split_kv_lanes(&[], &kv_a, &gamma, 3).validate().is_err());
+        let lanes = [lane(0, 0, &b0, 8, 4)];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 3).validate().is_err());
+    }
+
+    #[test]
+    fn lanes_refuse_cache_overflow_before_any_launch() {
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let kv_a = f32(0x5000_0000, 3 * G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        // Lane 1 overflows: host_pos 7 + 2 rows > capacity 8.
+        let lanes = [lane(0, 1, &b0, 8, 4), lane(1, 2, &b1, 8, 7)];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 3).validate().is_err());
+        // The mirror admission refuses the same overflow.
+        let lanes = [lane(0, 1, &b0, 8, 4), lane(1, 2, &b1, 8, 7)];
+        let projected = f32(0x5000_2000, 3 * G.n_heads * (G.nope + G.v_dim));
+        assert!(LatentAttentionOp::DecompressLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            projected: &projected,
+            rows: 3,
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn lanes_refuse_aliased_buffers() {
+        let b0 = lane_bufs(0, 8);
+        let kv_a = f32(0x5000_0000, 2 * G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        // Two lanes over one cache buffer.
+        let lanes = [lane(0, 1, &b0, 8, 4), lane(1, 1, &b0, 8, 4)];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 2).validate().is_err());
+        // Two lanes over one position scalar.
+        let b1 = lane_bufs(1, 8);
+        let mut l1 = lane(1, 1, &b1, 8, 0);
+        l1.cache.pos = &b0.pos;
+        let lanes = [lane(0, 1, &b0, 8, 4), l1];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 2).validate().is_err());
+        // Two lanes over one mirror buffer.
+        let mut l1 = lane(1, 1, &b1, 8, 0);
+        l1.mirror = Some(ExpandedMirror {
+            knope: &b0.knope,
+            vmir: &b1.vmir,
+            capacity_rows: 8,
+            q8: false,
+        });
+        let lanes = [lane(0, 1, &b0, 8, 4), l1];
+        let projected = f32(0x5000_2000, 2 * G.n_heads * (G.nope + G.v_dim));
+        assert!(LatentAttentionOp::DecompressLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            projected: &projected,
+            rows: 2,
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn pos_based_lane_ops_refuse_absolute_rows() {
+        let b0 = lane_bufs(0, 8);
+        let kv_a = f32(0x5000_0000, G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        let mut l0 = lane(0, 1, &b0, 8, 4);
+        l0.range = RowRange::Absolute { start: 4, count: 1 };
+        let lanes = [l0];
+        // SplitKvLanes is position-based: Absolute refuses.
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 1).validate().is_err());
+        // The gather takes Absolute rows.
+        let out = f32(0x5000_3000, G.latent);
+        assert!(LatentAttentionOp::GatherLatentLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            out: &out,
+            rows: 1,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn lanes_refuse_misaligned_row_starts() {
+        // A geometry whose plane row is not a multiple of 4 F32 elements.
+        let g = LatentGeometry {
+            n_heads: 1,
+            nope: 4,
+            tail: 2,
+            v_dim: 4,
+            latent: 6,
+        };
+        let b0 = lane_bufs(0, 8);
+        let b1 = lane_bufs(1, 8);
+        let mut l0 = lane(0, 1, &b0, 8, 0);
+        let mut l1 = lane(1, 1, &b1, 8, 0);
+        l0.cache = LatentCache {
+            rows: &b0.cache,
+            capacity_rows: 8,
+            pos: &b0.pos,
+            host_pos: Some(0),
+        };
+        l1.cache = LatentCache {
+            rows: &b1.cache,
+            capacity_rows: 8,
+            pos: &b1.pos,
+            host_pos: Some(0),
+        };
+        let lanes = [l0, l1];
+        // Gather out row = latent = 6 elements: row_start 1 -> 6 % 4 != 0.
+        let out = f32(0x5000_3000, 2 * g.latent);
+        assert!(LatentAttentionOp::GatherLatentLanes {
+            geometry: g,
+            lanes: lanes.to_vec(),
+            out: &out,
+            rows: 2,
+        }
+        .validate()
+        .is_err());
+        // Row start 0 stays aligned.
+        let lanes = [lane(0, 2, &b0, 8, 0)];
+        let out = f32(0x5000_3000, 2 * g.latent);
+        assert!(LatentAttentionOp::GatherLatentLanes {
+            geometry: g,
+            lanes: lanes.to_vec(),
+            out: &out,
+            rows: 2,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn attention_lanes_need_the_workspace_and_the_row_cap() {
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let lanes = [lane(0, 1, &b0, 8, 4), lane(1, 1, &b1, 8, 0)];
+        let q = f32(0x5000_0000, 2 * G.n_heads * G.qk_dim());
+        let y = f32(0x5000_1000, 2 * G.n_heads * G.v_dim);
+        let ws_elems =
+            rdna_compute::latent_attention_decode::latent_attention_decode_workspace_elems(
+                G.n_heads, G.v_dim,
+            );
+        let ws = f32(0x5000_2000, ws_elems);
+        let attn = |route, decode_exact_max| LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            q: &q,
+            y: &y,
+            scale: 1.0,
+            route,
+            decode_exact_max,
+            rows: 2,
+        };
+        // Two single-row lanes under the tiled route need one workspace plane.
+        assert!(attn(
+            AttentionRoute::Tiled {
+                workspace: Some(&ws)
+            },
+            0
+        )
+        .validate()
+        .is_ok());
+        assert!(attn(AttentionRoute::Tiled { workspace: None }, 0)
+            .validate()
+            .is_err());
+        let small = f32(0x5000_3000, ws_elems - 1);
+        assert!(attn(
+            AttentionRoute::Tiled {
+                workspace: Some(&small)
+            },
+            0
+        )
+        .validate()
+        .is_err());
+        // The *Rows routes are refused: decode_exact_max selects the per-lane route.
+        assert!(attn(
+            AttentionRoute::TiledRows {
+                workspace: Some(&ws),
+                rows_route: MlaRowsRoute::DecodeExact,
+            },
+            0,
+        )
+        .validate()
+        .is_err());
+        // decode_exact_max above the multi-row cap refuses.
+        assert!(attn(
+            AttentionRoute::Tiled {
+                workspace: Some(&ws)
+            },
+            17
+        )
+        .validate()
+        .is_err());
+        // A 16-row lane under decode_exact_max 16 takes the multi-row exact
+        // decode and needs 16 workspace planes.
+        let wide = [lane(0, 16, &b0, 32, 4)];
+        let q16 = f32(0x5000_0000, 16 * G.n_heads * G.qk_dim());
+        let y16 = f32(0x5000_1000, 16 * G.n_heads * G.v_dim);
+        let ws16 = f32(0x5000_2000, ws_elems * 16);
+        let ws15 = f32(0x5000_3000, ws_elems * 15);
+        assert!(LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: wide.to_vec(),
+            q: &q16,
+            y: &y16,
+            scale: 1.0,
+            route: AttentionRoute::Tiled {
+                workspace: Some(&ws16),
+            },
+            decode_exact_max: 16,
+            rows: 16,
+        }
+        .validate()
+        .is_ok());
+        assert!(LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: wide.to_vec(),
+            q: &q16,
+            y: &y16,
+            scale: 1.0,
+            route: AttentionRoute::Tiled {
+                workspace: Some(&ws15),
+            },
+            decode_exact_max: 16,
+            rows: 16,
+        }
+        .validate()
+        .is_err());
+        // The same lane above decode_exact_max takes the flash prefill: no
+        // workspace needed.
+        assert!(LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: wide.to_vec(),
+            q: &q16,
+            y: &y16,
+            scale: 1.0,
+            route: AttentionRoute::Tiled { workspace: None },
+            decode_exact_max: 4,
+            rows: 16,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn decompress_lanes_need_each_lanes_mirror() {
+        let b0 = lane_bufs(0, 8);
+        let mut l0 = lane(0, 1, &b0, 8, 4);
+        l0.mirror = None;
+        let lanes = [l0];
+        let projected = f32(0x5000_2000, G.n_heads * (G.nope + G.v_dim));
+        assert!(LatentAttentionOp::DecompressLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            projected: &projected,
+            rows: 1,
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn absorbed_lanes_workspace_uses_the_latent_width() {
+        // The absorbed route attends in latent space: its value view is
+        // `latent` wide, so the split-KV workspace planes are
+        // ws_elems(n_heads, latent), not ws_elems(n_heads, v_dim).
+        let b0 = lane_bufs(0, 8);
+        let lanes = [lane(0, 1, &b0, 8, 4)];
+        let q = f32(0x5000_0000, G.n_heads * G.qk_dim());
+        let y = f32(0x5000_1000, G.n_heads * G.v_dim);
+        let q_abs = f32(0x5000_2000, G.n_heads * (G.latent + G.tail));
+        let z = f32(0x5000_3000, G.n_heads * G.latent);
+        let packed = bf16(
+            0x5000_4000,
+            rdna_compute::latent_attention_absorb::latent_attention_absorb_packed_elems(
+                G.n_heads, G.nope, G.v_dim, G.latent,
+            ),
+        );
+        let ws_elems = |dv: usize| {
+            rdna_compute::latent_attention_decode::latent_attention_decode_workspace_elems(
+                G.n_heads, dv,
+            )
+        };
+        let ws_vdim = f32(0x5000_5000, ws_elems(G.v_dim));
+        let ws_latent = f32(0x5000_6000, ws_elems(G.latent));
+        // A v_dim-sized workspace fits the decompressed route but not the
+        // absorbed one (latent 16 > v_dim 8 in this geometry).
+        assert!(ws_elems(G.latent) > ws_elems(G.v_dim));
+        assert!(LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            q: &q,
+            y: &y,
+            scale: 1.0,
+            route: AttentionRoute::Absorbed {
+                ops: AbsorbOperands {
+                    packed: &packed,
+                    q_abs: &q_abs,
+                    z: &z,
+                },
+                workspace: Some(&ws_vdim),
+            },
+            decode_exact_max: 0,
+            rows: 1,
+        }
+        .validate()
+        .is_err());
+        assert!(LatentAttentionOp::AttentionLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            q: &q,
+            y: &y,
+            scale: 1.0,
+            route: AttentionRoute::Absorbed {
+                ops: AbsorbOperands {
+                    packed: &packed,
+                    q_abs: &q_abs,
+                    z: &z,
+                },
+                workspace: Some(&ws_latent),
+            },
+            decode_exact_max: 0,
+            rows: 1,
+        }
+        .validate()
+        .is_ok());
     }
 }
