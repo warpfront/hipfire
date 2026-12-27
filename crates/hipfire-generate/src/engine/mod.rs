@@ -1382,7 +1382,14 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                 ));
             }
             let mut kept = 0;
+            let mut aborted = false;
             for &token in &window.emit {
+                // A client abort stops the stream before the next token, as
+                // the legacy loops check it per token.
+                if io.aborted() {
+                    aborted = true;
+                    break;
+                }
                 let before = io.history().len();
                 let (verdict, close) = io.emit(token)?;
                 let committed = io.history().len() > before;
@@ -1391,33 +1398,44 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                     break;
                 }
             }
+            // An abort after the last emitted token of a continuing request
+            // also ends it: no template token it forced goes out, no replay.
+            let aborted = aborted || (run.finish.is_none() && io.aborted());
+            // The window rows the target keeps: the emitted ones; after an
+            // abort before any of them, the seed's row, so the target holds
+            // exactly the committed history (`keep_fed`).
+            let rows = if aborted { kept.max(1) } else { kept };
             // A window that ended on an accepted EOS draft ran `accepted + 1`
             // rows, one past what its kept tokens need. A drafter that leaves
             // that row on the target trims it like a stop inside the window.
             let eos_row = !ar
-                && window.accepted + 1 > kept
+                && window.accepted + 1 > rows
                 && run
                     .draft
                     .as_ref()
                     .is_some_and(|d| d.drafter.commits_accepted_eos_row());
-            let trim = if kept < window.emit.len() || eos_row {
-                let finishing = run.finish.is_some();
+            let trim = if rows < window.emit.len() || eos_row {
+                let finishing = run.finish.is_some() || aborted;
                 let d = run.draft.as_mut().expect("a speculative request");
                 // A continuing request re-prefills every committed token
-                // but the next seed.
+                // but the next seed; a terminal (a stop or an abort) only
+                // trims.
                 let replay = (!finishing).then(|| &d.emitted[..d.emitted.len() - 1]);
                 Some(io.trim(
                     &mut *d.drafter,
                     start,
                     seed,
-                    &window.emit[..kept],
+                    &window.emit[..rows],
                     ar,
                     replay,
                 )?)
             } else {
                 None
             };
-            run.apply_window(start, &window, kept, ar, trim);
+            run.apply_window(start, &window, rows, ar, trim);
+            // An abort ends the request with the cancel at the next poll; a
+            // repaired target keeps the emitted prefix for `keep_fed`.
+            run.interrupted |= aborted;
             if run.interrupted {
                 return Ok(());
             }

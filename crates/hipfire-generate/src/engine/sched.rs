@@ -964,6 +964,12 @@ impl Scheduler {
         };
         for (&(idx, _), committed) in rows.iter().zip(windows) {
             for (i, &token) in committed.iter().enumerate() {
+                // A client abort stops the stream before the next token; the
+                // cancelled lane rewinds to its turn start whatever it ran.
+                if b.aborted(idx) {
+                    ended.push(self.end(idx, Exit::Aborted));
+                    break;
+                }
                 let trim = (i + 1 < committed.len()).then_some(i + 1);
                 if !self.window_token(b, idx, token, trim, ended) {
                     break;
@@ -1241,6 +1247,7 @@ mod tests {
         calls: Vec<Call>,
         host_only: bool,
         abort_at_emit: Option<u32>,
+        abort_in_windows: Option<(usize, usize)>,
         decode_fails: Option<u32>,
         uncommitted_eos: Option<u32>,
         counted_stop: Option<u32>,
@@ -1632,6 +1639,13 @@ mod tests {
                 .iter()
                 .map(|&(idx, drafts)| {
                     assert!(self.in_lane.contains_key(&idx));
+                    if let Some((at, n)) = self.abort_in_windows.as_mut() {
+                        if *n == usize::MAX {
+                            *at = idx;
+                            self.aborted.insert(idx, true);
+                            *n = self.emitted.get(&idx).map_or(0, Vec::len);
+                        }
+                    }
                     let state = self.state.get_mut(&idx).unwrap();
                     state.push(self.seeds[&idx]);
                     let n = (drafts + 1).min(3);
@@ -2232,6 +2246,69 @@ mod tests {
             }
         }
         assert!(trims > 0, "no stop fell inside a lane window");
+    }
+
+    /// A client abort inside a window, resident or in a lane, stops the
+    /// stream at the token it followed. A resident request's target then
+    /// holds exactly its `fed` rows of the history, which `keep_fed` keeps.
+    #[test]
+    fn an_abort_inside_a_window_streams_no_later_token() {
+        let prompts = prompts();
+        let reference = alone();
+        let (mut aborted, mut kept) = (0, 0);
+        for windows in [false, true] {
+            for &token in [&reference[0], &reference[2], &reference[3]]
+                .into_iter()
+                .flatten()
+            {
+                let mut b = fake(&prompts, 4, 4);
+                b.spec = vec![0, 2, 3];
+                b.windows = windows;
+                b.abort_at_emit = Some(token);
+                let mut s = Scheduler::default();
+                for idx in 0..prompts.len() {
+                    s.admit(idx);
+                }
+                let ended = run_all(&mut s, &mut b);
+                for e in ended.iter().filter(|e| e.exit == Exit::Aborted) {
+                    aborted += 1;
+                    let at = format!("request {} aborted at {token}, windows {windows}", e.idx);
+                    assert_eq!(b.emitted[&e.idx].last(), Some(&token), "{at}");
+                    if e.place == Place::Resident && e.drafting.is_some() && e.fed > 0 {
+                        kept += 1;
+                        assert_eq!(b.state[&e.idx], b.history[&e.idx][..e.fed], "{at}");
+                    }
+                }
+            }
+        }
+        assert!(
+            aborted > 0 && kept > 0,
+            "no abort landed, or none kept a prefix"
+        );
+    }
+
+    #[test]
+    fn an_abort_during_a_lane_window_emits_none_of_it() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        b.spec = vec![0, 2, 3];
+        b.windows = true;
+        b.abort_in_windows = Some((usize::MAX, usize::MAX));
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        let (idx, n) = b.abort_in_windows.unwrap();
+        assert_ne!(n, usize::MAX, "no lane window ran");
+        assert!(ended
+            .iter()
+            .any(|e| e.idx == idx && e.exit == Exit::Aborted));
+        assert_eq!(
+            b.emitted[&idx].len(),
+            n,
+            "a token of the aborted window went out"
+        );
     }
 
     #[test]

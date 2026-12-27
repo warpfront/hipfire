@@ -774,11 +774,25 @@ pub fn emit_fail_closed_error(
     retryable: bool,
     epilogue: &RollbackEpilogue,
 ) {
+    let (class, retryable) = fail_closed_wire(message, class, retryable);
+    emit_fail_closed_error_as(stdout, id, message, class, retryable, epilogue);
+}
+
+/// [`emit_fail_closed_error`] with the wire class as given: never reclassified
+/// from the message, which for a protocol error quotes model output (a
+/// malformed tool call may spell "out of memory").
+pub fn emit_fail_closed_error_as(
+    stdout: &mut impl std::io::Write,
+    id: Option<&str>,
+    message: &str,
+    class: &str,
+    retryable: bool,
+    epilogue: &RollbackEpilogue,
+) {
     let full = match &epilogue.context {
         Some(ctx) if !epilogue.rolled_back => format!("{message} ({ctx})"),
         _ => message.to_string(),
     };
-    let (class, retryable) = fail_closed_wire(message, class, retryable);
     emit_active_error_route_aware(stdout, id, &full, class, retryable, epilogue.rolled_back);
     let _ = stdout.flush();
 }

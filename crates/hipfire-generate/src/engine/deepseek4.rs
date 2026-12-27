@@ -4,7 +4,7 @@
 
 //! DeepSeek V4's DSML prompt and stream on the engine route.
 
-use super::chatml::Host;
+use super::chatml::{Finished, Host};
 use super::Verdict;
 use hipfire_arch_deepseek4::dsml::{StreamEvent, StreamParser};
 use hipfire_engine::scheduler::BatchPendingRequest;
@@ -117,14 +117,9 @@ impl Deepseek4Stream {
     }
 
     /// Flush text fragments and classify a safe or malformed turn.
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        id: &str,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         if self.terminal.is_some() {
-            return Err("one finish per request".into());
+            return Err(("one finish per request".into(), "gpu"));
         }
         let remainder = self.text.flush();
         self.feed(out, id, &remainder);
@@ -138,7 +133,9 @@ impl Deepseek4Stream {
             length,
         );
         let result = match &terminal {
-            crate::common::Ds4ArEpRouteTerminal::Malformed(action) => Err(action.message.clone()),
+            crate::common::Ds4ArEpRouteTerminal::Malformed(action) => {
+                Err((action.message.clone(), action.class))
+            }
             crate::common::Ds4ArEpRouteTerminal::Safe {
                 finish_reason,
                 wire_tool_calls,
@@ -147,13 +144,6 @@ impl Deepseek4Stream {
         };
         self.terminal = Some(terminal);
         result
-    }
-
-    pub fn malformed_action(&self) -> Option<&crate::common::Ds4MalformedTerminalAction> {
-        match self.terminal.as_ref()? {
-            crate::common::Ds4ArEpRouteTerminal::Malformed(action) => Some(action),
-            crate::common::Ds4ArEpRouteTerminal::Safe { .. } => None,
-        }
     }
 
     /// Store the exact emitted token ids only after the client commits.

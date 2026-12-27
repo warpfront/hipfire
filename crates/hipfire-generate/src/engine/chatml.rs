@@ -41,10 +41,15 @@ pub trait WireProtocol {
     fn stamp_done(&self, _done: &mut serde_json::Value, _metrics: &super::DoneMetrics) {}
 }
 
+/// A terminal: the finish reason and the calls it carries, or the error and
+/// its wire class (`validation` for malformed model output, as the legacy
+/// loops report it; `gpu` for an engine fault).
+pub type Finished = Result<(&'static str, Vec<ToolCall>), (String, &'static str)>;
+
 /// One request's emitter: [`Emit`] for the loop, plus the terminal.
 pub trait ProtocolEmit: Emit {
-    /// Flush the stream; the finish reason and the calls the terminal carries.
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String>;
+    /// Flush the stream; the terminal ([`Finished`]).
+    fn finish(&mut self, length: bool) -> Finished;
     fn out(&mut self) -> &mut Stdout;
     /// Forget the committed history (a rolled-back request).
     fn clear_history(&mut self);
@@ -213,16 +218,15 @@ impl ChatMlStream {
         self.think_budget.window_cap(in_think)
     }
 
-    /// Flush the stream; the finish reason and the calls the terminal carries.
-    pub fn finish(
-        &mut self,
-        out: &mut Stdout,
-        length: bool,
-    ) -> Result<(&'static str, Vec<ToolCall>), String> {
-        let semantic = self.semantic.take().ok_or("one finish per request")?;
+    /// Flush the stream; the terminal. Both failures are engine faults.
+    pub fn finish(&mut self, out: &mut Stdout, length: bool) -> Finished {
+        let semantic = self
+            .semantic
+            .take()
+            .ok_or(("one finish per request".to_string(), "gpu"))?;
         let (finish, visible) = semantic
             .finish(out, length)
-            .map_err(|e| format!("semantic finish failed: {e}"))?;
+            .map_err(|e| (format!("semantic finish failed: {e}"), "gpu"))?;
         let terminal = (finish.finish_reason, finish.wire_tool_calls.clone());
         self.finished = Some((finish, visible));
         Ok(terminal)
@@ -302,7 +306,7 @@ impl Emit for ChatMlEmit<'_> {
 }
 
 impl ProtocolEmit for ChatMlEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         self.stream.finish(self.host.out, length)
     }
 

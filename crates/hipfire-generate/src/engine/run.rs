@@ -15,7 +15,10 @@ use super::{admit_budget, drive, DoneMetrics, Exit, Finish, RequestRun};
 use crate::ar::{
     emit_active_route_done_value, emit_engine_cancel, emit_generation_start, GenerationRoute,
 };
-use crate::common::{emit_fail_closed_error, emit_spec_cancel_after_rollback, RollbackEpilogue};
+use crate::common::{
+    emit_fail_closed_error, emit_fail_closed_error_as, emit_spec_cancel_after_rollback,
+    RollbackEpilogue,
+};
 use hipfire_engine::emit::{emit_active_attempt_error, stage_terminal_tool_calls};
 use hipfire_engine::terminal::{await_client_terminal_commit, ClientTerminalDecision};
 use hipfire_loader::{AsstTurnCache, LoadedModel};
@@ -523,7 +526,7 @@ impl Job<'_> {
                             state: &mut dyn hipfire_runtime::arch_model::ArchModel,
                             runner: &mut MeshRunner,
                             gpus: &mut Gpus,
-                            error: Option<String>,
+                            error: Option<(String, &'static str)>,
                             generated: usize| {
             *spec_deferred_seed = None;
             emitter.clear_history();
@@ -558,18 +561,18 @@ impl Job<'_> {
                     emit_engine_cancel(route, emitter.out(), id, generated);
                 }
                 None => emit_spec_cancel_after_rollback(emitter.out(), id, generated, &epilogue),
-                Some(message) => emit_fail_closed_error(
-                    emitter.out(),
-                    Some(id),
-                    &format!("{} engine: {message}", route.name()),
-                    "gpu",
-                    false,
-                    &epilogue,
-                ),
+                Some(error) => emit_rollback_error(emitter.out(), id, route, error, &epilogue),
             }
         };
         if let Some(err) = pre_media_err {
-            rollback(&mut *emitter, &mut *state, runner, gpus, Some(err), 0);
+            rollback(
+                &mut *emitter,
+                &mut *state,
+                runner,
+                gpus,
+                Some((err, "gpu")),
+                0,
+            );
             return Outcome::Served;
         }
         let family = state
@@ -581,7 +584,14 @@ impl Job<'_> {
                 if let Some(pm) = prefill_media {
                     pm.free_gpu(&mut gpus.devices[0]);
                 }
-                rollback(&mut *emitter, &mut *state, runner, gpus, Some(error), 0);
+                rollback(
+                    &mut *emitter,
+                    &mut *state,
+                    runner,
+                    gpus,
+                    Some((error, "gpu")),
+                    0,
+                );
                 return Outcome::Served;
             }
         };
@@ -633,7 +643,7 @@ impl Job<'_> {
                     &mut *state,
                     runner,
                     gpus,
-                    Some(error),
+                    Some((error, "gpu")),
                     run.generated(),
                 );
                 return Outcome::Served;
@@ -953,6 +963,24 @@ fn unattested_record(
     Outcome::Served
 }
 
+/// A failed request's terminal after its rollback: an engine fault names its
+/// route (a device OOM becomes `overload`); an error of another class (a
+/// malformed tool call) goes out as is, its class never read from its text.
+fn emit_rollback_error(
+    out: &mut impl std::io::Write,
+    id: &str,
+    route: GenerationRoute,
+    (message, class): (String, &'static str),
+    epilogue: &RollbackEpilogue,
+) {
+    if class == "gpu" {
+        let message = format!("{} engine: {message}", route.name());
+        emit_fail_closed_error(out, Some(id), &message, class, false, epilogue);
+    } else {
+        emit_fail_closed_error_as(out, Some(id), &message, class, false, epilogue);
+    }
+}
+
 /// How a speculative request ends: its terminal, the session commit or the
 /// rollback that resets target and drafter.
 struct SpecEnd<'a> {
@@ -992,7 +1020,7 @@ impl SpecEnd<'_> {
         let generated = run.generated();
         let mut rollback = |emitter: &mut dyn ProtocolEmit,
                             run: &mut RequestRun,
-                            error: Option<String>| {
+                            error: Option<(String, &'static str)>| {
             // A client cancel past the prompt keeps what the target ran live
             // where it keeps sessions, as the legacy cancel does.
             if error.is_none()
@@ -1039,14 +1067,7 @@ impl SpecEnd<'_> {
                     emit_engine_cancel(route, emitter.out(), id, generated);
                 }
                 None => emit_spec_cancel_after_rollback(emitter.out(), id, generated, &epilogue),
-                Some(message) => emit_fail_closed_error(
-                    emitter.out(),
-                    Some(id),
-                    &format!("{} engine: {message}", route.name()),
-                    "gpu",
-                    false,
-                    &epilogue,
-                ),
+                Some(error) => emit_rollback_error(emitter.out(), id, route, error, &epilogue),
             }
         };
         let finish = match exit {
@@ -1056,7 +1077,7 @@ impl SpecEnd<'_> {
                 return Outcome::Served;
             }
             Exit::Failed(error) => {
-                rollback(emitter, run, Some(error));
+                rollback(emitter, run, Some((error, "gpu")));
                 return Outcome::Served;
             }
         };
@@ -1352,5 +1373,142 @@ mod tests {
         );
         assert!(matches!(step, MediaPrepStep::Ready(_)));
         assert!(ready_sink.is_empty());
+    }
+
+    /// A malformed Inkling-2-Mini tool call fails the engine turn as a
+    /// `validation` error with the legacy message; an engine fault stays
+    /// `gpu` and names its route.
+    #[test]
+    fn a_malformed_inkling_tool_call_is_a_validation_error() {
+        use super::super::inkling::InklingWire;
+        use hipfire_runtime::emit_text::MessageFrameMarkers;
+        let _lock = crate::ar::generation_test_lock();
+        let tools = [serde_json::json!({"type": "function", "function": {"name": "get"}})];
+        let wire = InklingWire {
+            markers: MessageFrameMarkers {
+                message_open: 1,
+                message_close: 2,
+                reasoning: 3,
+                text: 4,
+                protocol: Vec::new(),
+                invoke_json: Some(5),
+                invoke_text: Some(6),
+            },
+            tools: Some(&tools),
+            eos: 7,
+        };
+        let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let (mut conversation, mut seq_pos, prompt) = (Vec::new(), 0, [0u32]);
+        let mut stdout = std::io::stdout();
+        let mut emitter = wire.open(Host {
+            id: "inkling-malformed",
+            out: &mut stdout,
+            conversation: &mut conversation,
+            seq_pos: &mut seq_pos,
+            tokenizer: &tokenizer,
+            prompt: &prompt,
+            t0: Instant::now(),
+        });
+        emitter.commit_prompt();
+        // A text tool invocation, which no template emits; the turn then
+        // ends on EOS (not a length cut).
+        for token in [1, 6, 2] {
+            emitter.emit(token).unwrap();
+        }
+        let error = emitter.finish(false).unwrap_err();
+        assert_eq!(error.1, "validation");
+        let rolled_back = RollbackEpilogue {
+            rolled_back: true,
+            context: None,
+        };
+        let wire_error = |error: (String, &'static str)| {
+            let mut sink = Vec::new();
+            let _attempt = AttemptGuard::enter("inkling-malformed", 98_104);
+            emit_rollback_error(
+                &mut sink,
+                "inkling-malformed",
+                GenerationRoute::InklingAr,
+                error,
+                &rolled_back,
+            );
+            serde_json::from_slice::<serde_json::Value>(&sink).expect("error wire json")
+        };
+        let malformed = wire_error(error);
+        assert_eq!(malformed["type"], "error");
+        assert_eq!(malformed["class"], "validation");
+        assert_eq!(malformed["retryable"], false);
+        assert_eq!(malformed["rolled_back"], true);
+        assert_eq!(
+            malformed["message"],
+            "malformed Inkling-2-Mini tool call: text tool invocation is not supported"
+        );
+        let fault = wire_error(("hip fault".into(), "gpu"));
+        assert_eq!(fault["class"], "gpu");
+        assert_eq!(
+            fault["message"],
+            format!("{} engine: hip fault", GenerationRoute::InklingAr.name())
+        );
+        // A device OOM is still a retryable `overload`.
+        let oom = wire_error(("hipMalloc: out of memory".into(), "gpu"));
+        assert_eq!(
+            (oom["class"].as_str(), oom["retryable"].as_bool()),
+            (Some("overload"), Some(true))
+        );
+    }
+
+    /// A malformed Gemma 4 tool call whose text quotes "out of memory" stays
+    /// a `validation` error after the rollback, never a retryable `overload`.
+    #[test]
+    fn a_malformed_tool_call_quoting_out_of_memory_stays_validation() {
+        use super::super::gemma::Gemma4Wire;
+        let _lock = crate::ar::generation_test_lock();
+        let tokenizer = hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"<|tool_call>call:f{out of memory}":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let wire = Gemma4Wire {
+            enable_thinking: false,
+            max_think_tokens: 0,
+            tools: true,
+            stop: &[1],
+        };
+        let (mut conversation, mut seq_pos) = (Vec::new(), 0);
+        let mut stdout = std::io::stdout();
+        let mut emitter = wire.open(Host {
+            id: "gemma-oom-text",
+            out: &mut stdout,
+            conversation: &mut conversation,
+            seq_pos: &mut seq_pos,
+            tokenizer: &tokenizer,
+            prompt: &[],
+            t0: Instant::now(),
+        });
+        emitter.commit_prompt();
+        emitter.emit(0).unwrap();
+        emitter.emit(1).unwrap();
+        let error = emitter.finish(false).unwrap_err();
+        assert_eq!(error.1, "validation");
+        let mut sink = Vec::new();
+        {
+            let _attempt = AttemptGuard::enter("gemma-oom-text", 98_105);
+            emit_rollback_error(
+                &mut sink,
+                "gemma-oom-text",
+                GenerationRoute::Gemma4Ar,
+                error,
+                &RollbackEpilogue {
+                    rolled_back: true,
+                    context: None,
+                },
+            );
+        }
+        let wire: serde_json::Value = serde_json::from_slice(&sink).expect("error wire json");
+        assert_eq!(
+            (wire["class"].as_str(), wire["retryable"].as_bool()),
+            (Some("validation"), Some(false))
+        );
     }
 }

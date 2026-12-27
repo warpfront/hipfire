@@ -6,7 +6,7 @@
 //! (`generate_muse_glimmer`) Harmony channel router, stop set, ATEM tool-call
 //! terminal and assistant-turn cache, unchanged.
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::{DoneMetrics, Emit, Verdict};
 use crate::dense::{
     glimmer_store_cached_turn, parse_glimmer_atem, GlimmerChannelRecorder, GlimmerEmit,
@@ -202,7 +202,7 @@ impl Emit for GlimmerEmitter<'_> {
 }
 
 impl ProtocolEmit for GlimmerEmitter<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> Finished {
         Ok(self.stream.finish(self.host.out, self.host.id, length))
     }
 
