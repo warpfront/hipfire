@@ -4985,6 +4985,16 @@ mod tests {
             qwen4_ep_geometry_refusal(4, 1, 1, "gfx1151", &[], Some(1), true),
             None
         );
+        assert!(qwen4_ep_geometry_refusal(
+            4,
+            1,
+            1,
+            "gfx1151",
+            &["gfx1151", "gfx906"],
+            Some(2),
+            true
+        )
+        .is_some_and(|e| e.contains("rank 1 is gfx906")));
     }
 
     #[test]
