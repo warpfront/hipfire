@@ -486,7 +486,7 @@ struct Driver {
     route: GenerationRoute,
     /// The device's arch (a drafter's n-gram takeover is per GPU).
     gpu_arch: String,
-    /// A rollback was not attested: the resident state must never serve again.
+    /// A rollback or drain failed: the scheduler must never serve again.
     poisoned: bool,
     /// Requests handed to the singleton at assignment, in assignment order;
     /// published to the inbox front when the batch drains ([`publish_handoffs`]).
@@ -494,6 +494,26 @@ struct Driver {
     /// Total separate prompt rows and the first start time in this tick.
     sep_prefill_tick: Option<(usize, Instant)>,
     slices: Slices,
+}
+
+pub(super) fn check_epoch(
+    quarantine: Option<&str>,
+    transfer_failure: Option<String>,
+    poisoned: &mut bool,
+) -> Result<(), String> {
+    if let Some(error) = transfer_failure.or_else(|| quarantine.map(str::to_owned)) {
+        *poisoned = true;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A direct forward has no mesh ticket. A failed drain must stop every
+/// route on the lent device, not only the current load.
+pub(super) fn failed_drain(runner: &mut MeshRunner, gpus: &mut Gpus, reason: String) -> String {
+    gpus.devices[0].quarantine_retained_replay_owners(&reason);
+    runner.quarantine(gpus, reason.clone());
+    reason
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -632,10 +652,12 @@ impl Driver {
                 &mut self.slices,
             )?;
             ended.extend(self.core.prompts(&mut ctx));
-            if let Some(error) = ctx.transfer_failure {
-                self.poisoned = true;
-                return Err(error);
-            }
+            // Stop before arrivals or a peer's next token on a failed drain.
+            check_epoch(
+                ctx.runner.quarantined(),
+                ctx.transfer_failure,
+                &mut self.poisoned,
+            )?;
             if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
                 break;
             }
@@ -653,6 +675,11 @@ impl Driver {
             &mut self.slices,
         )?;
         ended.extend(self.core.lanes_step(&mut ctx));
+        check_epoch(
+            ctx.runner.quarantined(),
+            ctx.transfer_failure.take(),
+            &mut self.poisoned,
+        )?;
         let mut attested = Ok(());
         for ended in ended.drain(..) {
             attested = attested.and(ctx.settle(&mut self.core, ended));
@@ -2494,7 +2521,7 @@ impl<'a> Ctx<'a> {
         let released = match place {
             // Partial layers changed recurrent state but not the prompt position.
             // Never park that state as a reusable prefix.
-            Place::Resident if self.slices.tile.is_some() => {
+            Place::Resident if self.slices.has_partial_tile() => {
                 self.state.session_commit_live_mesh(self.gpus, &[]);
                 self.rollback(live.request)
                     .and(self.slices.release(&mut self.gpus.devices[0]))
@@ -2808,7 +2835,7 @@ impl Batch for Ctx<'_> {
             .mesh_family()
             .and_then(|f| f.sliced_prompt(&self.gpus.devices[0]))
         else {
-            return if self.slices.tile.is_some() {
+            return if self.slices.has_partial_tile() {
                 Err("resident slice lost its forward".into())
             } else {
                 Ok(PromptSlice::Whole)
@@ -3350,11 +3377,12 @@ impl Batch for Ctx<'_> {
             .ok_or("the load staged no engine lanes")?
             .step_lanes(gpus, &tagged)
             .inspect_err(|_| {
-                // G9 has no mesh ticket. A partial forward must drain before slot reuse.
-                if self.route == GenerationRoute::Deepseek4Ar {
+                if matches!(
+                    self.route,
+                    GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+                ) {
                     if let Err(error) = gpus.devices[0].hip.device_synchronize() {
-                        self.runner
-                            .quarantine(gpus, format!("G9 lane drain: {error:?}"));
+                        failed_drain(self.runner, gpus, format!("lane drain: {error:?}"));
                     }
                 }
             })?;

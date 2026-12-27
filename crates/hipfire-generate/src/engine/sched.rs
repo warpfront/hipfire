@@ -1297,6 +1297,8 @@ mod tests {
         slice_pending: Option<(usize, usize)>,
         /// `(idx, rows, peers)` passed to `prefill_slice`.
         slice_calls: Vec<(usize, Range<usize>, bool)>,
+        /// `prefill_slice` of this request fails.
+        slice_fails: Option<usize>,
 
         /// [`Batch::joins`] calls.
         joins_asked: usize,
@@ -1502,6 +1504,9 @@ mod tests {
             peers: bool,
         ) -> Result<PromptSlice, String> {
             self.slice_calls.push((idx, rows.clone(), peers));
+            if self.slice_fails == Some(idx) {
+                return Err("slice failed".into());
+            }
             let Some((waiting, left)) = self.slice_pending.as_mut() else {
                 return Ok(PromptSlice::Whole);
             };
@@ -1913,6 +1918,102 @@ mod tests {
             b.slice_calls.iter().filter(|(idx, _, _)| *idx == 1).count(),
             1
         );
+    }
+
+    #[test]
+    fn slice_rows_obey_the_tick_cap_and_a_complete_tile_is_the_epoch() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut b = fake(&prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.prompt_budget_override = Some(2);
+        b.slice_pending = Some((1, 0));
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        let calls: Vec<_> = b.slice_calls.iter().filter(|c| c.0 == 1).collect();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].1.len() <= 2,
+            "slice rows obey the cap: {:?}",
+            calls[0].1
+        );
+        assert_eq!(
+            b.state[&1].len(),
+            calls[0].1.len(),
+            "one tile per resident epoch"
+        );
+    }
+
+    #[test]
+    fn a_failed_slice_fails_the_request_without_a_whole_epoch() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut b = fake(&prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.slice_fails = Some(1);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        let ended = s.tick(&mut b);
+        assert!(ended.iter().any(|e| e.idx == 1
+            && e.place == Place::Resident
+            && matches!(e.exit, Exit::Failed(_))));
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+    }
+
+    #[test]
+    fn failed_slice_drain_stops_a_live_peer() {
+        use crate::engine::serve::check_epoch;
+
+        let (mut s, mut b) = pending_slice_setup(&[vec![2], vec![3, 4, 5, 6, 7]]);
+        b.calls.clear();
+        b.slice_fails = Some(1);
+        let ended = s.prompts(&mut b);
+        assert!(matches!(
+            ended.as_slice(),
+            [Ended {
+                idx: 1,
+                exit: Exit::Failed(_),
+                ..
+            }]
+        ));
+        assert_eq!(s.lanes().count(), 1);
+        let mut poisoned = false;
+        let result = check_epoch(Some("slice sync failed"), None, &mut poisoned)
+            .map(|()| s.lanes_step(&mut b));
+        assert!(result.is_err() && poisoned);
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Emit(_) | Call::Lanes(_) | Call::Park(_))));
+        assert!(!b.history.contains_key(&1));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU; quarantines the device for the rest of the process"]
+    fn failed_slice_drain_refuses_device_reuse() {
+        use crate::engine::serve::failed_drain;
+        use hipfire_runtime::{device_mesh::DeviceMesh, mesh_family::MeshRunner, multi_gpu::Gpus};
+        use rdna_compute::{DType, Gpu};
+
+        let mut gpu = Gpu::init().unwrap();
+        let mesh = DeviceMesh::single().unwrap();
+        let mut runner = MeshRunner::new(mesh.clone()).unwrap();
+        let drained = Gpus::lend_single(&mut gpu, &mesh, 1, |gpus| {
+            failed_drain(&mut runner, gpus, "injected slice sync failure".into());
+            runner.settle(gpus)
+        });
+        assert!(runner
+            .quarantined()
+            .unwrap()
+            .contains("process restart required"));
+        assert!(runner.records.is_empty());
+        assert!(drained.is_err());
+        assert!(gpu
+            .quarantined()
+            .unwrap()
+            .contains("injected slice sync failure"));
+        assert!(gpu.zeros(&[1], DType::F32).is_err());
     }
 
     /// Each request's tokens served alone.

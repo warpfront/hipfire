@@ -14,7 +14,7 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 pub(super) struct Slices {
     pub step_ms: u64,
     pub decode_ms: f64,
-    pub tile: Option<(Range<usize>, usize)>,
+    tile: Option<(Range<usize>, usize)>,
     row_layer_ms: Option<f64>,
     tail_row_ms: f64,
     stash: Option<GpuTensor>,
@@ -22,7 +22,24 @@ pub(super) struct Slices {
 
 impl Slices {
     pub fn active(&self, peers: bool) -> bool {
-        self.tile.is_some() || (peers && self.step_ms != 0)
+        self.has_partial_tile() || (peers && self.step_ms != 0)
+    }
+
+    pub(super) fn has_partial_tile(&self) -> bool {
+        self.tile.is_some()
+    }
+
+    fn cursor(
+        &self,
+        rows: &Range<usize>,
+        choose: impl FnOnce(usize) -> Result<usize, String>,
+    ) -> Result<(Range<usize>, usize), String> {
+        // A new budget or the last peer's exit must not recut a tile.
+        if let Some(cursor) = &self.tile {
+            return Ok(cursor.clone());
+        }
+        let count = choose(rows.len())?;
+        Ok((rows.start..rows.start + count, 0))
     }
 
     pub fn release(&mut self, gpu: &mut Gpu) -> Result<(), String> {
@@ -71,13 +88,9 @@ impl Slices {
         peers: bool,
     ) -> Result<PromptSlice, String> {
         let layers = bundle.n_layers();
-        let (tile, next) = if let Some(cursor) = &self.tile {
-            // Neither a changed row budget nor the last peer's exit can recut this tile.
-            cursor.clone()
-        } else {
-            let count = bundle.next_prompt_rows(gpus, &live.prompt, rows.len())?;
-            (rows.start..rows.start + count, 0)
-        };
+        let (tile, next) = self.cursor(&rows, |cap| {
+            bundle.next_prompt_rows(gpus, &live.prompt, cap)
+        })?;
         if tile.start != rows.start
             || bundle.position() != tile.start
             || tile.is_empty()
@@ -124,13 +137,12 @@ impl Slices {
             self.stash.as_ref().expect("allocated above"),
             last.then(|| request.logits()),
         );
-        // Unlike a mesh epoch this direct forward has no ticket. Drain even after an error.
+        // Drain even after an error.
         if let Err(error) = gpu.hip.device_synchronize() {
             let reason = format!("resident slice drain: {error:?}");
             // The device can still write the stash. Treat it as an undrained mesh output.
             std::mem::forget(self.stash.take());
-            runner.quarantine(gpus, reason.clone());
-            return Err(reason);
+            return Err(super::failed_drain(runner, gpus, reason));
         }
         result?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -183,5 +195,21 @@ mod tests {
         assert_eq!(slices.layer_end(true, 8192., 2, 40, 2), 7);
         assert!(slices.active(false));
         assert_eq!(slices.layer_end(false, 8192., 2, 40, 2), 40);
+    }
+
+    #[test]
+    fn cursor_keeps_the_original_tile_after_peers_exit() {
+        let mut slices = Slices::new(350);
+        slices.tile = Some((40..56, 6));
+        let cursor = slices.cursor(&(40..80), |_| panic!("recut a partial tile"));
+        assert_eq!(cursor.unwrap(), (40..56, 6));
+    }
+
+    #[test]
+    fn a_partial_tile_always_requires_rollback() {
+        let mut slices = Slices::new(350);
+        assert!(!slices.has_partial_tile());
+        slices.tile = Some((0..8192, 2));
+        assert!(slices.has_partial_tile());
     }
 }
