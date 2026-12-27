@@ -32,7 +32,7 @@ use crate::batch::{
     publish_terminal,
 };
 use crate::common::{
-    emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
+    emit_fail_closed_error_for_route, fail_closed_wire, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
 };
 use hipfire_engine::emit::*;
@@ -2188,8 +2188,10 @@ fn cancel(
     }
 }
 
-/// A failed request's terminal: an engine fault (`gpu`) names its route; an
-/// error of another class (a malformed tool call) goes out as is.
+/// A failed request's terminal: an engine fault (`gpu`) names its route (a
+/// device OOM becomes a retryable `overload`, as on the singleton route); an
+/// error of another class (a malformed tool call) goes out as is, its class
+/// never read from its text.
 fn fail_execution(
     route: GenerationRoute,
     stdout: &mut dyn Write,
@@ -2199,10 +2201,15 @@ fn fail_execution(
     released: Result<(), String>,
     retire: impl FnOnce() -> bool,
 ) -> Result<(), String> {
-    let message = if class == "gpu" {
-        format!("{} engine: {error}", route.name())
+    let (message, class, retryable) = if class == "gpu" {
+        let (class, retryable) = fail_closed_wire(error, class, false);
+        (
+            format!("{} engine: {error}", route.name()),
+            class,
+            retryable,
+        )
     } else {
-        error.to_string()
+        (error.to_string(), class, false)
     };
     publish_terminal(stdout, retire, |out| {
         emit_generation_error(
@@ -2211,7 +2218,7 @@ fn fail_execution(
             Some(id),
             &message,
             class,
-            false,
+            retryable,
             released.is_ok(),
         );
     });
@@ -4748,6 +4755,53 @@ mod tests {
     #[test]
     fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
         retry_after_failed_execution(Err("reset failed".into()), "gpu");
+    }
+
+    /// `end` published after an attested release for a queued attempt that
+    /// holds a lane: its wire, with the same key free to retry at once.
+    fn publish_with_retry(id: &str, end: End) -> Vec<serde_json::Value> {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt(id);
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtTerminal::new(&key);
+        end.publish(
+            GenerationRoute::Qwen4Ar,
+            &mut out,
+            &key.id,
+            3,
+            Ok(()),
+            || sched.abort_lane(ticket.lane, &key, admission),
+        )
+        .unwrap();
+        out.assert_retry(&sched, admission);
+        lines(&out.wire)
+    }
+
+    /// A cancel publishes the engine cancel, never an error.
+    #[test]
+    fn a_cancel_allows_same_key_retry() {
+        let end = End::of(Exit::Aborted, |_| unreachable!()).expect("a cancel does not commit");
+        let wire = publish_with_retry("hipf1983-cancel", end);
+        assert!(wire.iter().all(|line| line["type"] != "error"), "{wire:?}");
+        let done = wire.last().expect("a terminal");
+        assert_eq!(done["type"], "done", "{wire:?}");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["loop"], "engine");
+        assert_eq!(done["completion_tokens"], 3);
+    }
+
+    /// A device OOM in the batch is a retryable `overload`, as on the
+    /// singleton route.
+    #[test]
+    fn a_batch_device_oom_is_a_retryable_overload() {
+        let end = End::Failed("hipMalloc: out of memory".into(), "gpu");
+        let wire = publish_with_retry("hipf1983-oom", end);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["class"], "overload");
+        assert_eq!(wire[0]["retryable"], true);
+        assert_eq!(wire[0]["rolled_back"], true);
     }
 
     /// Every exit but a failed finish keeps its settle: a commit ends with
