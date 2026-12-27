@@ -616,9 +616,10 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
         "partial_values",
         "selected_indices",
     ] {
-        rows.push((format!("qsa[L2].{field}"), String::new()));
+        rows.push((format!("qsa[L2].{field}"), field.to_owned()));
     }
     assert!(canonical_rows(&layers, false, false, vec![rows.clone()]).is_ok());
+    assert!(canonical_rows(&layers, true, false, vec![rows.clone()]).is_err());
     let mut band = rows.clone();
     band.push(rows[0].clone());
     assert!(canonical_rows(&layers, false, false, vec![band]).is_err());
@@ -653,6 +654,7 @@ fn canonical_carry_requires_both_keys_on_every_linear_layer() {
         assert_eq!(json!(complete), json!(expected));
     }
     captured.pop();
+    assert!(canonical_rows(&layers, false, false, vec![rows.clone(), captured.clone()]).is_err());
     assert!(canonical_rows(&layers, false, true, vec![band, captured]).is_err());
     assert!(canonical_rows(&layers, false, false, vec![rows.clone(), extra.clone()]).is_err());
     for i in 0..extra.len() {
