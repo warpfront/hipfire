@@ -42,6 +42,9 @@ impl DsparkCommittedBody for CopyOnlyBody {
     fn tap_schema(&self) -> &DsparkTapSchema {
         &self.schema
     }
+    fn fork_lane(&self, _gpu: &mut Gpu) -> Option<Result<Box<dyn DsparkCommittedBody>, String>> {
+        Some(Ok(Box::new(Self::new(self.position_capacity))))
+    }
 
     fn block_size(&self) -> usize {
         BLOCK

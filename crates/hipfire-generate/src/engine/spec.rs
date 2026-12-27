@@ -343,11 +343,33 @@ fn fed_keepable(history: usize, fed: usize, prompt_len: usize) -> bool {
     (prompt_len..=history).contains(&fed)
 }
 
+/// How a forward borrows its speculative target.
+pub enum SpecTargetAccess<'a> {
+    Borrowed(&'a mut dyn SpecTarget),
+    WithModel(&'a mut dyn ArchModel),
+}
+
+impl SpecTargetAccess<'_> {
+    fn with<R>(&mut self, mut f: impl FnMut(&mut dyn SpecTarget) -> R) -> Result<R, String> {
+        match self {
+            Self::Borrowed(target) => Ok(f(&mut **target)),
+            Self::WithModel(model) => {
+                let mut result = None;
+                if !model.with_spec_target(&mut |target| result = Some(f(target))) {
+                    return Err("the model is no speculative target".into());
+                }
+                result.ok_or_else(|| "the model did not lend a speculative target".into())
+            }
+        }
+    }
+}
+
 /// The engine's speculative forwards on a single-card target: the legacy
 /// loop's prefill, window, repair, realign and forced-advance calls.
+
 pub struct DraftForwards<'a> {
     pub gpu: &'a mut rdna_compute::Gpu,
-    pub target: &'a mut dyn SpecTarget,
+    pub target: SpecTargetAccess<'a>,
     pub id: &'a str,
     pub prompt: &'a [u32],
     /// The session route the drafter resumes on (it begins its own on `Mtp`;
@@ -398,55 +420,74 @@ impl Forwards for DraftForwards<'_> {
         d: &mut dyn Speculator,
         start: usize,
     ) -> Result<Option<u32>, String> {
-        let id = self.id;
-        let batch_admission = self.batch_admission;
+        let DraftForwards {
+            gpu,
+            target,
+            id,
+            prompt,
+            route,
+            resume_from,
+            budget,
+            prompt_done,
+            batch_admission,
+            ..
+        } = self;
+        let gpu = &mut **gpu;
+        let id = *id;
+        let prompt = *prompt;
+        let route = *route;
+        let resume_from = *resume_from;
+        let budget = *budget;
+        let batch_admission = *batch_admission;
         let _progress = batch_admission
             .map(|(key, _)| hipfire_runtime::prefill_progress::scope(id, Some(key.attempt_id)));
-        let prompt = self.prompt;
-        // The request writes the prompt, its budget and one window past the
-        // last seed (one-shot advisory for the session begin inside prefill).
-        self.target.session_request_write_limit(
-            prompt
-                .len()
-                .saturating_add(self.budget)
-                .saturating_add(d.block_size()),
-        );
-        // Two-stage prefill: the first token returns before the drafter's
-        // last head fill ([`Forwards::finish_prefill`]).
-        d.defer_prefill_tail(true);
-        if batch_admission.is_some() && start > 0 {
-            set_prefill_rewind(d, Some(start));
-        }
-        if let Some(ckpt) = self.resume_from {
-            d.rewind_to(self.gpu, self.target, ckpt)?;
-        }
-        let abort = || abort_requested(id, batch_admission);
-        let outcome = spec_prefill(
-            None,
-            self.gpu,
-            d,
-            self.target,
-            self.route,
-            prompt,
-            &prompt[start..],
-            start,
-            start > 0,
-            self.resume_from,
-            &abort,
-        );
-        d.defer_prefill_tail(false);
-        if batch_admission.is_some() && start > 0 {
-            set_prefill_rewind(d, None);
-        }
-        match outcome? {
+        let outcome = target.with(|target| -> Result<PrefillOutcome, String> {
+            // The request writes the prompt, its budget and one window past the
+            // last seed (one-shot advisory for the session begin inside prefill).
+            target.session_request_write_limit(
+                prompt
+                    .len()
+                    .saturating_add(budget)
+                    .saturating_add(d.block_size()),
+            );
+            // Two-stage prefill: the first token returns before the drafter's
+            // last head fill ([`Forwards::finish_prefill`]).
+            d.defer_prefill_tail(true);
+            if batch_admission.is_some() && start > 0 {
+                set_prefill_rewind(d, Some(start));
+            }
+            if let Some(ckpt) = resume_from {
+                d.rewind_to(gpu, target, ckpt)?;
+            }
+            let abort = || abort_requested(id, batch_admission);
+            let outcome = spec_prefill(
+                None,
+                gpu,
+                d,
+                target,
+                route,
+                prompt,
+                &prompt[start..],
+                start,
+                start > 0,
+                resume_from,
+                &abort,
+            );
+            d.defer_prefill_tail(false);
+            if batch_admission.is_some() && start > 0 {
+                set_prefill_rewind(d, None);
+            }
+            match outcome? {
+                PrefillOutcome::Ready { first_token } => {
+                    target.map_ahead_for_decode(gpu, prompt.len(), budget, d.block_size());
+                    Ok(PrefillOutcome::Ready { first_token })
+                }
+                PrefillOutcome::Aborted => Ok(PrefillOutcome::Aborted),
+            }
+        });
+        match outcome?? {
             PrefillOutcome::Ready { first_token } => {
-                self.target.map_ahead_for_decode(
-                    self.gpu,
-                    prompt.len(),
-                    self.budget,
-                    d.block_size(),
-                );
-                *self.prompt_done = Some(Instant::now());
+                **prompt_done = Some(Instant::now());
                 Ok(Some(first_token))
             }
             PrefillOutcome::Aborted => {
@@ -462,7 +503,8 @@ impl Forwards for DraftForwards<'_> {
     }
 
     fn finish_prefill(&mut self, d: &mut dyn Speculator) -> Result<(), String> {
-        d.finish_prefill(self.gpu, self.target)
+        let DraftForwards { gpu, target, .. } = self;
+        target.with(|target| d.finish_prefill(&mut **gpu, target))?
     }
 
     fn verify(
@@ -474,21 +516,31 @@ impl Forwards for DraftForwards<'_> {
         max_emit: usize,
         ar: bool,
     ) -> Result<SpecStep, String> {
-        if ar {
-            return d
-                .ar_step(self.gpu, self.target, position, seed, emitted)
-                .map(|token| SpecStep::new([token], token, 0, 0));
-        }
-        d.step(
-            self.gpu,
-            self.target,
-            position,
-            seed,
-            emitted,
-            None,
-            self.temperature,
-            max_emit,
-        )
+        let DraftForwards {
+            gpu,
+            target,
+            temperature,
+            ..
+        } = self;
+        let gpu = &mut **gpu;
+        let temperature = *temperature;
+        target.with(|target| {
+            if ar {
+                return d
+                    .ar_step(gpu, target, position, seed, emitted)
+                    .map(|token| SpecStep::new([token], token, 0, 0));
+            }
+            d.step(
+                gpu,
+                target,
+                position,
+                seed,
+                emitted,
+                None,
+                temperature,
+                max_emit,
+            )
+        })?
     }
 
     fn advance(
@@ -497,22 +549,29 @@ impl Forwards for DraftForwards<'_> {
         tokens: &[u32],
         position: usize,
     ) -> Result<bool, String> {
-        let id = self.id;
-        let batch_admission = self.batch_admission;
+        let DraftForwards {
+            gpu,
+            target,
+            id,
+            batch_admission,
+            ..
+        } = self;
+        let gpu = &mut **gpu;
+        let id = *id;
+        let batch_admission = *batch_admission;
         let abort = || abort_requested(id, batch_admission);
         // Some drafters report "handled" after an abort interrupted their
         // partial advance. The driver treats true as complete, so report the
         // abort and let it roll back instead of committing every forced token.
-        if spec_forced_advance(None, self.gpu, d, self.target, tokens, position, &abort)? {
-            return Ok(!abort());
-        }
-        match self
-            .target
-            .spec_advance(self.gpu, tokens, position, false, &abort, None)?
-        {
-            SpecAdvance::Ready { .. } => Ok(true),
-            SpecAdvance::Aborted => Ok(false),
-        }
+        target.with(|target| {
+            if spec_forced_advance(None, gpu, d, target, tokens, position, &abort)? {
+                return Ok(!abort());
+            }
+            match target.spec_advance(gpu, tokens, position, false, &abort, None)? {
+                SpecAdvance::Ready { .. } => Ok(true),
+                SpecAdvance::Aborted => Ok(false),
+            }
+        })?
     }
 
     fn trim(
@@ -524,44 +583,50 @@ impl Forwards for DraftForwards<'_> {
         ar: bool,
         replay: Option<&[u32]>,
     ) -> Result<Trim, String> {
-        // An AR step retains no pre-window state to restore.
-        if !ar && spec_repair_terminal_prefix(None, self.gpu, d, self.target, start, seed, kept)? {
-            return Ok(Trim::Repaired);
-        }
-        let Some(tail) = replay else {
-            if let Some(error) = spec_reset_for_realign(None, self.gpu, d, self.target, true) {
-                return Err(format!("terminal prefix reset failed: {error}"));
+        let DraftForwards {
+            gpu,
+            target,
+            prompt,
+            id,
+            route,
+            batch_admission,
+            ..
+        } = self;
+        let gpu = &mut **gpu;
+        let prompt = *prompt;
+        let id = *id;
+        let route = *route;
+        let batch_admission = *batch_admission;
+        target.with(|target| {
+            // An AR step retains no pre-window state to restore.
+            if !ar && spec_repair_terminal_prefix(None, gpu, d, target, start, seed, kept)? {
+                return Ok(Trim::Repaired);
             }
-            return Ok(Trim::Reset);
-        };
-        if let Some(error) = spec_reset_for_realign(None, self.gpu, d, self.target, false) {
-            return Err(format!("prefix realign reset failed: {error}"));
-        }
-        let mut history = Vec::with_capacity(self.prompt.len() + tail.len());
-        history.extend_from_slice(self.prompt);
-        history.extend_from_slice(tail);
-        let id = self.id;
-        let batch_admission = self.batch_admission;
-        // The prefill's pick is not history.
-        let abort = || abort_requested(id, batch_admission);
-        let outcome = spec_prefill(
-            None,
-            self.gpu,
-            d,
-            self.target,
-            self.route,
-            &history,
-            &history,
-            0,
-            false,
-            None,
-            &abort,
-        )
-        .map_err(|error| format!("spec_prefix_realign: {error}"))?;
-        Ok(match outcome {
-            PrefillOutcome::Ready { .. } => Trim::Realigned,
-            PrefillOutcome::Aborted => Trim::Aborted,
-        })
+            let Some(tail) = replay else {
+                // Inkling finalizes its published window on return; reset
+                // invalidates state but leaves the emitted token prefix intact.
+                if let Some(error) = spec_reset_for_realign(None, gpu, d, target, true) {
+                    return Err(format!("terminal prefix reset failed: {error}"));
+                }
+                return Ok(Trim::Reset);
+            };
+            if let Some(error) = spec_reset_for_realign(None, gpu, d, target, false) {
+                return Err(format!("prefix realign reset failed: {error}"));
+            }
+            let mut history = Vec::with_capacity(prompt.len() + tail.len());
+            history.extend_from_slice(prompt);
+            history.extend_from_slice(tail);
+            // The prefill's pick is not history.
+            let abort = || abort_requested(id, batch_admission);
+            let outcome = spec_prefill(
+                None, gpu, d, target, route, &history, &history, 0, false, None, &abort,
+            )
+            .map_err(|error| format!("spec_prefix_realign: {error}"))?;
+            Ok(match outcome {
+                PrefillOutcome::Ready { .. } => Trim::Realigned,
+                PrefillOutcome::Aborted => Trim::Aborted,
+            })
+        })?
     }
 }
 

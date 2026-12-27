@@ -480,20 +480,31 @@ impl VerifyWindow {
     /// The journal arena for windows of up to `max_rows` rows
     /// (`1..=`[`MAX_WINDOW_ROWS`]) on this load.
     pub fn new(bundle: &Inkling2Bundle, gpu: &mut Gpu, max_rows: usize) -> Result<Self, String> {
+        let gs = bundle
+            .gpu_state
+            .as_ref()
+            .ok_or("inkling2 verify window: no gpu state")?;
+        Self::on_state(&bundle.config, gs, gpu, max_rows)
+    }
+
+    /// [`Self::new`] over the state `gs` of a load of `cfg`: the journal
+    /// tables name the buffers of `gs` (the resident state or one lane's).
+    fn on_state(
+        cfg: &crate::config::Inkling2Config,
+        gs: &Inkling2GpuState,
+        gpu: &mut Gpu,
+        max_rows: usize,
+    ) -> Result<Self, String> {
         if max_rows == 0 || max_rows > MAX_WINDOW_ROWS {
             return Err(format!(
                 "inkling2 verify window: {max_rows} rows outside 1..={MAX_WINDOW_ROWS}"
             ));
         }
-        let gs = bundle
-            .gpu_state
-            .as_ref()
-            .ok_or("inkling2 verify window: no gpu state")?;
         let n_visit = gs.conv.len();
         let (planes, row_bytes) = if gs.kv_codec.is_q8() {
             (1, INKLING2_Q8_ROW_BYTES)
         } else {
-            (bundle.config.n_head_kv, bundle.config.head_dim * 2)
+            (cfg.n_head_kv, cfg.head_dim * 2)
         };
         let conv_bytes = gs.conv.first().map_or(0, |c| c.buf.size());
         if n_visit == 0 || conv_bytes == 0 || gs.conv.iter().any(|c| c.buf.size() != conv_bytes) {
@@ -510,8 +521,8 @@ impl VerifyWindow {
             n_visit,
             conv_bytes,
             bank_bytes,
-            bundle.config.n_head_kv * bundle.config.head_dim,
-            bundle.config.n_embd,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_embd,
         )
         .err();
         kernels::ensure(gpu)?;
@@ -527,12 +538,8 @@ impl VerifyWindow {
                     return Err(format!("inkling2 verify window: alloc undo: {e:?}"));
                 }
             };
-        let head = match WindowHeadBuf::new(
-            gpu,
-            max_rows,
-            bundle.config.vocab_size,
-            bundle.config.unpadded_vocab_size,
-        ) {
+        let head = match WindowHeadBuf::new(gpu, max_rows, cfg.vocab_size, cfg.unpadded_vocab_size)
+        {
             Ok(h) => h,
             Err(e) => {
                 let _ = gpu.free_tensor(conv_bank);
@@ -1180,6 +1187,19 @@ impl VerifyWindow {
         ) {
             self.finalize(bundle)?;
         }
+        let gs = Self::gs(bundle)?;
+        self.open_ticket(gpu, gs, position, ids)
+    }
+
+    /// [`Self::prepare`] on the state `gs`, after its health check and the
+    /// finalize of a published ticket.
+    fn open_ticket(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+        position: usize,
+        ids: &[u32],
+    ) -> Result<Ticket, String> {
         if self.open.is_some() {
             return Err("inkling2 verify window: a ticket is outstanding".into());
         }
@@ -1190,7 +1210,6 @@ impl VerifyWindow {
                 self.max_rows
             ));
         }
-        let gs = Self::gs(bundle)?;
         if gs.verify_open {
             return Err("inkling2 verify window: another window owns this state".into());
         }
@@ -1706,12 +1725,22 @@ impl VerifyWindow {
         gpu: &mut Gpu,
         ran: bool,
     ) -> Result<(), String> {
+        let gs = Self::gs(bundle)?;
+        self.rollback_state(gpu, gs, ran)
+    }
+
+    /// [`Self::rollback`] on the state `gs`.
+    fn rollback_state(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+        ran: bool,
+    ) -> Result<(), String> {
         let open = self
             .open
             .as_ref()
             .ok_or("inkling2 verify window: no open ticket")?;
         let (p, n) = (open.position, open.rows);
-        let gs = Self::gs(bundle)?;
         if ran {
             self.restore_conv(gpu, gs, 0)?;
             self.restore_slots(gpu, gs, p, 0, n)?;
@@ -1734,6 +1763,18 @@ impl VerifyWindow {
         ticket: &Ticket,
         keep: usize,
     ) -> Result<(), String> {
+        let gs = Self::gs(bundle)?;
+        self.publish_state(gpu, gs, ticket, keep)
+    }
+
+    /// [`Self::publish_prefix`] on the state `gs`.
+    fn publish_state(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+        ticket: &Ticket,
+        keep: usize,
+    ) -> Result<(), String> {
         let open = self.check(ticket)?;
         if open.phase != Phase::Enqueued {
             return Err("inkling2 verify window: publish needs an enqueued ticket".into());
@@ -1742,7 +1783,6 @@ impl VerifyWindow {
         if keep > n {
             return Err(format!("inkling2 verify window: keep {keep} > {n} rows"));
         }
-        let gs = Self::gs(bundle)?;
         if keep < n {
             self.restore_prefix_conv(gpu, gs, keep)?;
             self.restore_slots(gpu, gs, p, keep, n)?;
@@ -1855,6 +1895,101 @@ impl VerifyWindow {
             Some(_) => Err("inkling2 verify window: finalize on an unpublished ticket".into()),
             None => Ok(()),
         }
+    }
+
+    // ── Engine window lanes (`crate::lanes`) ─────────────────────────────────
+    //
+    // One arena per lane, built on that lane's state. The rows of every lane
+    // run in one shared exact forward ([`crate::gpu_prefill::forward_window_lanes`]),
+    // so a lane ticket is opened, marked run, and published here, but never
+    // enqueued. Each row is bitwise the singleton window's row.
+
+    /// The journal arena of one engine window lane over its state `gs`, with
+    /// every site on its exact tile (the copy window's sites).
+    pub(crate) fn for_lane(
+        cfg: &crate::config::Inkling2Config,
+        gs: &Inkling2GpuState,
+        gpu: &mut Gpu,
+    ) -> Result<Self, String> {
+        let mut window = Self::on_state(cfg, gs, gpu, MAX_WINDOW_ROWS)?;
+        window.set_sites(Some(crate::spec_target::COPY_WINDOW_SITES));
+        Ok(window)
+    }
+
+    /// Open the window of rows `ids` at `position` on the lane state `gs`:
+    /// journal what the rows destroy and pick the conv encoding. The caller
+    /// then runs the rows with [`Self::lane_journal`] and calls
+    /// [`Self::lane_ran`], or [`Self::lane_abort`] on a failure.
+    pub(crate) fn lane_open(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+        position: usize,
+        ids: &[u32],
+    ) -> Result<Ticket, String> {
+        gs.check_decode_health()?;
+        let ticket = self.open_ticket(gpu, gs, position, ids)?;
+        let enc = self.choose_encoding(ids.len());
+        self.open.as_mut().expect("opened above").enc = enc;
+        Ok(ticket)
+    }
+
+    /// The conv journal the open lane window's rows write.
+    pub(crate) fn lane_journal(&self) -> WindowJournal<'_> {
+        WindowJournal {
+            bank: &self.conv_bank,
+            n_visit: self.n_visit,
+            conv_bytes: self.conv_bytes,
+            raw8: self.open.as_ref().map(|o| o.enc) == Some(PrefixEncoding::Raw8),
+        }
+    }
+
+    /// The rows ran: the committed prefix of `gs` is the entry prefix again
+    /// until [`Self::lane_publish`].
+    pub(crate) fn lane_ran(
+        &mut self,
+        gs: &mut Inkling2GpuState,
+        ticket: &Ticket,
+    ) -> Result<(), String> {
+        let open = self.check(ticket)?;
+        if open.phase != Phase::Prepared {
+            return Err("inkling2 verify window: a lane ticket ran twice".into());
+        }
+        let open = self.open.as_mut().expect("checked above");
+        Self::set_cursors(gs, open, 0);
+        open.phase = Phase::Enqueued;
+        Ok(())
+    }
+
+    /// Keep rows `0..keep` of the lane window and close it.
+    pub(crate) fn lane_publish(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+        ticket: &Ticket,
+        keep: usize,
+    ) -> Result<(), String> {
+        self.publish_state(gpu, gs, ticket, keep)?;
+        gs.verify_open = false;
+        self.open = None;
+        Ok(())
+    }
+
+    /// Undo every row of the open lane window (the rows may have run in part)
+    /// and close it.
+    pub(crate) fn lane_abort(
+        &mut self,
+        gpu: &mut Gpu,
+        gs: &mut Inkling2GpuState,
+    ) -> Result<(), String> {
+        self.rollback_state(gpu, gs, true)
+    }
+
+    /// Close an open lane window without a restore: the lane state is
+    /// overwritten next (a park) or reset.
+    pub(crate) fn lane_close(&mut self, gs: &mut Inkling2GpuState) {
+        gs.verify_open = false;
+        self.open = None;
     }
 }
 

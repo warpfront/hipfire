@@ -5700,6 +5700,37 @@ pub fn propose_candidates_from_rows_penalized(
     capture: Option<&mut Vec<f32>>,
     penalty: Option<&mut SelectorPenalty<'_>>,
 ) -> HipResult<DflashCandidateProposal> {
+    propose_candidates_from_rows_penalized_with_vocab(
+        weights,
+        projection,
+        ids,
+        unaries,
+        rows,
+        anchor,
+        temperature,
+        uniforms,
+        weights.selector_logit_vocab(),
+        capture,
+        penalty,
+    )
+}
+
+/// [`propose_candidates_from_rows_penalized`] with an explicit logit width.
+/// A lane can select from a padded head without changing shared weight metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_candidates_from_rows_penalized_with_vocab(
+    weights: &DflashWeights,
+    projection: &[f32],
+    ids: &[u32],
+    unaries: &[f32],
+    rows: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    vocab: usize,
+    capture: Option<&mut Vec<f32>>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+) -> HipResult<DflashCandidateProposal> {
     if rows == 0 {
         return Err(hip_bridge::HipError::new(0, "rows must be >0"));
     }
@@ -5723,7 +5754,6 @@ pub fn propose_candidates_from_rows_penalized(
     if ids.len() != rows * k || unaries.len() != rows * k {
         return Err(hip_bridge::HipError::new(0, "ids/unaries length != rows*K"));
     }
-    let vocab = weights.selector_logit_vocab();
     propose_inner_capture(
         vocab,
         weights.selector_scoring,
@@ -6181,6 +6211,27 @@ pub fn selector_readback_with(
     logits: SelectorLogits<'_>,
     rows: usize,
 ) -> HipResult<SelectorReadback> {
+    selector_readback_with_vocab(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        logits,
+        rows,
+        weights.selector_logit_vocab(),
+    )
+}
+
+/// [`selector_readback_with`] with an explicit logit width.
+pub fn selector_readback_with_vocab(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
+    rows: usize,
+    vocab: usize,
+) -> HipResult<SelectorReadback> {
     if rows == 0 {
         return Err(hip_bridge::HipError::new(0, "rows must be >0"));
     }
@@ -6195,7 +6246,7 @@ pub fn selector_readback_with(
             "selector_top_k must be in [1,16]",
         ));
     }
-    let vocab = weights.selector_logit_vocab();
+
     if hidden.buf.size() < rows * 4 {
         return Err(hip_bridge::HipError::new(0, "hidden buffer too small"));
     }
@@ -6357,15 +6408,49 @@ pub fn propose_candidates_selector_traced(
     ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
     trace: Option<&mut SelectorTrace>,
 ) -> HipResult<DflashCandidateProposal> {
+    propose_candidates_selector_traced_with_vocab(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        logits,
+        rows,
+        anchor,
+        temperature,
+        uniforms,
+        weights.selector_logit_vocab(),
+        penalty,
+        ready,
+        trace,
+    )
+}
+
+/// [`propose_candidates_selector_traced`] with an explicit logit width.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_candidates_selector_traced_with_vocab(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: SelectorLogits<'_>,
+    rows: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    vocab: usize,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+    ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
+    trace: Option<&mut SelectorTrace>,
+) -> HipResult<DflashCandidateProposal> {
     let SelectorReadback {
         projection: host_proj,
         ids: top_ids,
         unaries: top_vals,
         ..
-    } = selector_readback_with(gpu, weights, scratch, hidden, logits, rows)?;
+    } = selector_readback_with_vocab(gpu, weights, scratch, hidden, logits, rows, vocab)?;
     ready(gpu)?;
     let mut captured = trace.is_some().then(Vec::new);
-    let proposal = propose_candidates_from_rows_penalized(
+    let proposal = propose_candidates_from_rows_penalized_with_vocab(
         weights,
         &host_proj,
         &top_ids,
@@ -6374,6 +6459,7 @@ pub fn propose_candidates_selector_traced(
         anchor,
         temperature,
         uniforms,
+        vocab,
         captured.as_mut(),
         penalty,
     )?;

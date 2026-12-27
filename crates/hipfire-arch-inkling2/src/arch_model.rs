@@ -97,6 +97,18 @@ impl ArchModel for Inkling2Bundle {
         Inkling2Bundle::engine_lanes_exact(self, row_budget)
     }
 
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        Some(Inkling2Bundle::stage_engine_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
+
     fn session_cache_attached(&self) -> bool {
         self.session().is_some()
     }
@@ -141,7 +153,8 @@ impl ArchModel for Inkling2Bundle {
         f: &mut dyn FnMut(&mut dyn hipfire_runtime::spec::SpecTarget),
     ) -> bool {
         use crate::spec_target::{BundleTapForward, InklingSpecTarget};
-        let mut target = InklingSpecTarget::new(BundleTapForward::new(self));
+        let position = self.gpu_state.as_ref().map_or(0, |gs| gs.seq_pos);
+        let mut target = InklingSpecTarget::at(BundleTapForward::new(self), position);
         f(&mut target);
         target.into_inner().into_bundle();
         true
@@ -154,6 +167,10 @@ impl ArchModel for Inkling2Bundle {
             // Unproven retirement: quarantined, every owner is leaked.
             std::mem::forget(self);
             return;
+        }
+        // The lane drafters borrow the trunk's head weights: free them first.
+        if let Some(store) = self.gpu_state.as_mut().and_then(|gs| gs.lane_store.take()) {
+            store.free_gpu(gpu);
         }
         if let Some(gw) = self.gpu_weights {
             gw.free_gpu(gpu);

@@ -53,6 +53,8 @@ use rayon::prelude::*;
 use rdna_compute::dspark_tower::{DsparkGemmCfg, DsparkGemmIo};
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor};
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub const HIDDEN: usize = 2304;
 pub const N_HEAD: usize = 24;
@@ -363,15 +365,23 @@ pub trait InklingTargetHead {
         rows: usize,
         out: &GpuTensor,
     ) -> Result<(), String>;
+    fn fork_lane(&self, gpu: &mut Gpu) -> Result<Box<dyn InklingTargetHead>, String> {
+        let _ = gpu;
+        Err("inkling dspark: target head cannot fork a lane".into())
+    }
     fn free(self: Box<Self>, gpu: &mut Gpu);
+}
+
+struct Bf16TargetHeadWeights {
+    embed: GpuTensor,
+    embed_norm: GpuTensor,
+    unembed: GpuTensor,
 }
 
 /// Raw BF16 target embedding / `embed_norm` / unembed, resident on the device
 /// (the source teacher's tensors; the CPU reference binds the same ones).
 pub struct Bf16TargetHead {
-    embed: GpuTensor,
-    embed_norm: GpuTensor,
-    unembed: GpuTensor,
+    weights: Arc<Bf16TargetHeadWeights>,
     id: GpuTensor,
     lin: Lin,
 }
@@ -391,10 +401,13 @@ impl Bf16TargetHead {
         {
             return Err("inkling dspark target head: embed/unembed shape".into());
         }
-        Ok(Self {
+        let weights = Arc::new(Bf16TargetHeadWeights {
             embed: upload_bf16(gpu, embed, &[PADDED_VOCAB, HIDDEN])?,
             embed_norm: upload_f32(gpu, &widen(embed_norm))?,
             unembed: upload_bf16(gpu, unembed, &[PADDED_VOCAB, HIDDEN])?,
+        });
+        Ok(Self {
+            weights,
             id: gpu.upload_raw(&[0u8; 4], &[4]).map_err(hip("alloc id"))?,
             lin: Lin::new(gpu),
         })
@@ -410,9 +423,9 @@ impl InklingTargetHead for Bf16TargetHead {
         }
         upload_i32(gpu, &self.id, &[id as i32])?;
         let row = view(out, 0, &[HIDDEN]);
-        gpu.embedding_lookup_bf16_batched(&self.embed, &row, &self.id, 1, HIDDEN)
+        gpu.embedding_lookup_bf16_batched(&self.weights.embed, &row, &self.id, 1, HIDDEN)
             .map_err(hip("anchor embedding"))?;
-        gpu.rmsnorm_batched(&row, &self.embed_norm, &row, 1, HIDDEN, EPS)
+        gpu.rmsnorm_batched(&row, &self.weights.embed_norm, &row, 1, HIDDEN, EPS)
             .map_err(hip("anchor embed_norm"))?;
         round(gpu, &row, HIDDEN)
     }
@@ -424,15 +437,26 @@ impl InklingTargetHead for Bf16TargetHead {
         rows: usize,
         out: &GpuTensor,
     ) -> Result<(), String> {
-        let u = view(&self.unembed, 0, &[VOCAB, HIDDEN]);
+        let u = view(&self.weights.unembed, 0, &[VOCAB, HIDDEN]);
         self.lin
             .run(gpu, &u, x, out, VOCAB, HIDDEN, rows)
             .map_err(hip("unembed"))
     }
 
+    fn fork_lane(&self, gpu: &mut Gpu) -> Result<Box<dyn InklingTargetHead>, String> {
+        Ok(Box::new(Self {
+            weights: Arc::clone(&self.weights),
+            id: gpu.upload_raw(&[0u8; 4], &[4]).map_err(hip("alloc id"))?,
+            lin: Lin::new(gpu),
+        }))
+    }
+
     fn free(self: Box<Self>, gpu: &mut Gpu) {
-        for t in [self.embed, self.embed_norm, self.unembed, self.id] {
-            let _ = gpu.free_tensor(t);
+        let _ = gpu.free_tensor(self.id);
+        if let Ok(weights) = Arc::try_unwrap(self.weights) {
+            for t in [weights.embed, weights.embed_norm, weights.unembed] {
+                let _ = gpu.free_tensor(t);
+            }
         }
     }
 }
@@ -447,9 +471,15 @@ impl InklingTargetHead for Bf16TargetHead {
 /// over the padded vocabulary, compacted to the visible one. The sidecar's fold
 /// ([`InklingFold::from_sidecar`]) was derived from the same decoded unembed.
 ///
-/// The views and the embedding pointer borrow the trunk: the body must be freed
-/// (`DsparkCommittedBody::free`) before the trunk's `Inkling2GpuWeights`.
+/// The views and the embedding pointer borrow the trunk: the body and its
+/// lane forks must be freed before the trunk's `Inkling2GpuWeights`.
 pub struct PackedTargetHead {
+    weights: Arc<PackedTargetHeadWeights>,
+    /// Owned scratch: `[K_MAX, PADDED_VOCAB]` raw logits before compaction.
+    padded: GpuTensor,
+}
+
+struct PackedTargetHeadWeights {
     /// Non-owning: the trunk's unembed, all [`PADDED_VOCAB`] rows.
     unembed: WeightTensor,
     /// Non-owning: the trunk's F32 `embed_norm` (`[HIDDEN]`).
@@ -457,8 +487,6 @@ pub struct PackedTargetHead {
     /// The trunk's host-resident qt44 embedding bytes (`PADDED_VOCAB` rows).
     embed: *const u8,
     embed_len: usize,
-    /// Owned scratch: `[K_MAX, PADDED_VOCAB]` raw logits before compaction.
-    padded: GpuTensor,
 }
 
 /// Packed bytes of one qt44 embedding row (`HIDDEN / 256` groups of 136 bytes).
@@ -469,8 +497,8 @@ impl PackedTargetHead {
     ///
     /// # Safety
     /// `trunk` (its `unembed`, `embed_norm` and `embed_packed` allocations)
-    /// must outlive the returned head and stay unmoved on the device and the
-    /// host: free the body that owns this head first.
+    /// must outlive the body and all lane forks and stay unmoved on device and
+    /// host.
     pub unsafe fn bind(gpu: &mut Gpu, trunk: &Inkling2GpuWeights) -> Result<Self, String> {
         let u = &trunk.unembed;
         if u.m != PADDED_VOCAB || u.k != HIDDEN || u.awq_scale.is_some() {
@@ -513,12 +541,21 @@ impl PackedTargetHead {
             lloyd_lut_f16: u.lloyd_lut_f16,
             lloyd_lut_c16: u.lloyd_lut_c16,
         };
-        let embed_norm = view(&trunk.embed_norm, 0, &[HIDDEN]);
-        Ok(Self {
+        let weights = Arc::new(PackedTargetHeadWeights {
             unembed,
-            embed_norm,
+            embed_norm: view(&trunk.embed_norm, 0, &[HIDDEN]),
             embed: e.bytes.as_ptr(),
             embed_len: e.bytes.len(),
+        });
+        Ok(Self {
+            weights,
+            padded: alloc(gpu, K_MAX * PADDED_VOCAB)?,
+        })
+    }
+
+    pub(crate) fn fork(&self, gpu: &mut Gpu) -> Result<Self, String> {
+        Ok(Self {
+            weights: Arc::clone(&self.weights),
             padded: alloc(gpu, K_MAX * PADDED_VOCAB)?,
         })
     }
@@ -531,11 +568,13 @@ impl PackedTargetHead {
                 "inkling dspark: anchor id {id} outside the vocabulary"
             ));
         }
-        debug_assert_eq!(self.embed_len, PADDED_VOCAB * EMBED_ROW_BYTES);
-        // SAFETY: `bind`'s contract keeps the trunk's `embed_packed.bytes`
-        // (`embed_len` bytes at `embed`) alive and unmodified.
+        debug_assert_eq!(self.weights.embed_len, PADDED_VOCAB * EMBED_ROW_BYTES);
+        // SAFETY: bind keeps the trunk's packed bytes alive and unmodified.
         let packed = unsafe {
-            std::slice::from_raw_parts(self.embed.add(id * EMBED_ROW_BYTES), EMBED_ROW_BYTES)
+            std::slice::from_raw_parts(
+                self.weights.embed.add(id * EMBED_ROW_BYTES),
+                EMBED_ROW_BYTES,
+            )
         };
         Ok(hipfire_runtime::weight_backend::dequantize_weight_to_f32(
             44, packed, HIDDEN,
@@ -563,13 +602,14 @@ impl PackedTargetHead {
         if rows == 1 {
             weight_gemv(
                 gpu,
-                &self.unembed,
+                &self.weights.unembed,
                 &view(&xv, 0, &[HIDDEN]),
                 &view(&y, 0, &[PADDED_VOCAB]),
             )
             .map_err(hip("padded unembed gemv"))
         } else {
-            weight_gemm(gpu, &self.unembed, &xv, &y, rows).map_err(hip("padded unembed gemm"))
+            weight_gemm(gpu, &self.weights.unembed, &xv, &y, rows)
+                .map_err(hip("padded unembed gemm"))
         }
     }
 }
@@ -581,7 +621,7 @@ impl InklingTargetHead for PackedTargetHead {
         let dst = view(out, 0, &[HIDDEN]);
         gpu.memcpy_htod_auto(&dst.buf, &bytes)
             .map_err(hip("anchor row upload"))?;
-        gpu.rmsnorm_batched(&dst, &self.embed_norm, &dst, 1, HIDDEN, EPS)
+        gpu.rmsnorm_batched(&dst, &self.weights.embed_norm, &dst, 1, HIDDEN, EPS)
             .map_err(hip("anchor embed_norm"))?;
         round(gpu, &dst, HIDDEN)
     }
@@ -603,13 +643,13 @@ impl InklingTargetHead for PackedTargetHead {
         if rows == 1 {
             weight_gemv(
                 gpu,
-                &self.unembed,
+                &self.weights.unembed,
                 &view(&xv, 0, &[HIDDEN]),
                 &view(&y, 0, &[PADDED_VOCAB]),
             )
             .map_err(hip("unembed gemv"))?;
         } else {
-            weight_gemm(gpu, &self.unembed, &xv, &y, rows).map_err(hip("unembed gemm"))?;
+            weight_gemm(gpu, &self.weights.unembed, &xv, &y, rows).map_err(hip("unembed gemm"))?;
         }
         // [rows, PADDED_VOCAB] -> [rows, VOCAB]: drop the padding columns.
         gpu.memcpy_dtod_2d_at_ordered_async(
@@ -625,6 +665,10 @@ impl InklingTargetHead for PackedTargetHead {
         .map_err(hip("unembed compact"))
     }
 
+    fn fork_lane(&self, gpu: &mut Gpu) -> Result<Box<dyn InklingTargetHead>, String> {
+        Ok(Box::new(PackedTargetHead::fork(self, gpu)?))
+    }
+
     fn free(self: Box<Self>, gpu: &mut Gpu) {
         // The unembed and embed_norm are the trunk's views: not freed here.
         let _ = gpu.free_tensor(self.padded);
@@ -635,7 +679,7 @@ impl InklingTargetHead for PackedTargetHead {
 // Body
 // ---------------------------------------------------------------------------
 
-struct Layer {
+struct LayerWeights {
     local: bool,
     dflare_norm: GpuTensor,
     input_ln: GpuTensor,
@@ -643,8 +687,7 @@ struct Layer {
     q_norm: GpuTensor,
     k_norm: GpuTensor,
     k_norm_ctx: GpuTensor,
-    /// `[q_proj; k_proj; v_proj]` rows, `[QD + 2 * KVD, HIDDEN]`: one fused weight, the chain
-    /// reads its three members as row views.
+    /// `[q_proj; k_proj; v_proj]` rows, `[QD + 2 * KVD, HIDDEN]`.
     wqkv: GpuTensor,
     /// `[k_proj_ctx; v_proj_ctx]` rows, `[2 * KVD, HIDDEN]`.
     wkv_ctx: GpuTensor,
@@ -652,17 +695,10 @@ struct Layer {
     /// `[gate_proj; up_proj]` rows, `[2 * FFN, HIDDEN]`.
     wgu: GpuTensor,
     w_down: GpuTensor,
-    /// Context K (normalized, rotated) / V of committed rows `[base, len)` at
-    /// slots `row - base`, plus `BLOCK` transient slots after the last row.
-    k_ctx: GpuTensor,
-    v_ctx: GpuTensor,
-    /// Slots (rows) of `k_ctx` / `v_ctx`, transient tail included.
-    slots: usize,
-    base: usize,
 }
 
-impl Layer {
-    fn tensors(self) -> [GpuTensor; 13] {
+impl LayerWeights {
+    fn tensors(self) -> [GpuTensor; 11] {
         [
             self.dflare_norm,
             self.input_ln,
@@ -675,9 +711,30 @@ impl Layer {
             self.wo,
             self.wgu,
             self.w_down,
-            self.k_ctx,
-            self.v_ctx,
         ]
+    }
+}
+
+struct Layer {
+    weights: Arc<LayerWeights>,
+    /// Context K/V for rows `[base, len)`, then `BLOCK` transient slots.
+    k_ctx: GpuTensor,
+    v_ctx: GpuTensor,
+    slots: usize,
+    base: usize,
+}
+
+impl Deref for Layer {
+    type Target = LayerWeights;
+
+    fn deref(&self) -> &Self::Target {
+        &self.weights
+    }
+}
+
+impl Layer {
+    fn state_tensors(self) -> [GpuTensor; 2] {
+        [self.k_ctx, self.v_ctx]
     }
 }
 
@@ -728,56 +785,118 @@ struct Scratch {
 
 impl Scratch {
     fn new(gpu: &mut Gpu) -> Result<Self, String> {
-        let ones = upload_f32(gpu, &[1.0f32; RANK])?;
+        let mut live: Vec<Option<GpuTensor>> = Vec::new();
+        macro_rules! at {
+            ($alloc:expr) => {
+                match $alloc {
+                    Ok(t) => {
+                        live.push(Some(t));
+                        live.len() - 1
+                    }
+                    Err(e) => {
+                        for t in live.into_iter().rev().flatten() {
+                            let _ = gpu.free_tensor(t);
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        macro_rules! take {
+            ($i:ident) => {
+                live[$i].take().expect("scratch slot taken twice")
+            };
+        }
+        let taps = at!(alloc(gpu, INGEST_ROWS * TAP_ROW));
+        let tap_major = at!(alloc(gpu, N_TAP * INGEST_ROWS * HIDDEN));
+        let mixed = at!(alloc(gpu, INGEST_ROWS * HIDDEN));
+        let mix_tmp = at!(alloc(gpu, INGEST_ROWS * HIDDEN));
+        let ctx_k = at!(alloc(gpu, INGEST_ROWS * KVD));
+        let ctx_v = at!(alloc(gpu, INGEST_ROWS * KVD));
+        let ctx_pos = at!(alloc(gpu, INGEST_ROWS));
+        let x = at!(alloc(gpu, BLOCK * HIDDEN));
+        let residual = at!(alloc(gpu, BLOCK * HIDDEN));
+        let sum = at!(alloc(gpu, BLOCK * HIDDEN));
+        let h = at!(alloc(gpu, BLOCK * HIDDEN));
+        let o = at!(alloc(gpu, BLOCK * HIDDEN));
+        let q = at!(alloc(gpu, BLOCK * QD));
+        let attn = at!(alloc(gpu, BLOCK * QD));
+        let k = at!(alloc(gpu, BLOCK * KVD));
+        let v = at!(alloc(gpu, BLOCK * KVD));
+        let g = at!(alloc(gpu, BLOCK * FFN));
+        let u = at!(alloc(gpu, BLOCK * FFN));
+        let act = at!(alloc(gpu, BLOCK * FFN));
+        let blk_pos = at!(alloc(gpu, BLOCK));
+        let frnn = at!(alloc(gpu, HIDDEN));
+        let xctx = at!(alloc(gpu, K_MAX * 2 * HIDDEN));
+        let ctx_raw = at!(alloc(gpu, K_MAX * 3 * RANK));
+        let sw = at!(alloc(gpu, 2 * RANK));
+        let rec = at!(alloc(gpu, 3 * RANK));
+        let raw = at!(alloc(gpu, 3 * RANK));
+        let keep = at!(alloc(gpu, RANK));
+        let omg = at!(alloc(gpu, RANK));
+        let upd = at!(alloc(gpu, RANK));
+        let ones = at!(upload_f32(gpu, &[1.0f32; RANK]));
+        let base = at!(alloc(gpu, K_MAX * VOCAB));
+        let bias = at!(alloc(gpu, VOCAB));
+        let logits = at!(alloc(gpu, VOCAB));
+        let prev = at!(gpu.upload_raw(&[0u8; 4], &[4]).map_err(hip("alloc prev")));
+        let picks = at!(gpu
+            .upload_raw(&[0u8; 4 * K_MAX], &[4 * K_MAX])
+            .map_err(hip("alloc picks")));
+        let st_a = at!(alloc(gpu, RANK));
+        let st_b = at!(alloc(gpu, RANK));
+        let zero_st = at!(upload_f32(gpu, &[0.0f32; RANK]));
+        let latent = at!(alloc(gpu, RANK));
+        let pick_ws = at!(gpu
+            .upload_raw(
+                &vec![0u8; Gpu::DSPARK_PICK_WS_WORDS * 4],
+                &[Gpu::DSPARK_PICK_WS_WORDS * 4],
+            )
+            .map_err(hip("alloc pick workspace")));
+        let pick_hi = at!(alloc(gpu, VOCAB));
         Ok(Self {
-            taps: alloc(gpu, INGEST_ROWS * TAP_ROW)?,
-            tap_major: alloc(gpu, N_TAP * INGEST_ROWS * HIDDEN)?,
-            mixed: alloc(gpu, INGEST_ROWS * HIDDEN)?,
-            mix_tmp: alloc(gpu, INGEST_ROWS * HIDDEN)?,
-            ctx_k: alloc(gpu, INGEST_ROWS * KVD)?,
-            ctx_v: alloc(gpu, INGEST_ROWS * KVD)?,
-            ctx_pos: alloc(gpu, INGEST_ROWS)?,
-            x: alloc(gpu, BLOCK * HIDDEN)?,
-            residual: alloc(gpu, BLOCK * HIDDEN)?,
-            sum: alloc(gpu, BLOCK * HIDDEN)?,
-            h: alloc(gpu, BLOCK * HIDDEN)?,
-            o: alloc(gpu, BLOCK * HIDDEN)?,
-            q: alloc(gpu, BLOCK * QD)?,
-            attn: alloc(gpu, BLOCK * QD)?,
-            k: alloc(gpu, BLOCK * KVD)?,
-            v: alloc(gpu, BLOCK * KVD)?,
-            g: alloc(gpu, BLOCK * FFN)?,
-            u: alloc(gpu, BLOCK * FFN)?,
-            act: alloc(gpu, BLOCK * FFN)?,
-            blk_pos: alloc(gpu, BLOCK)?,
-            frnn: alloc(gpu, HIDDEN)?,
-            xctx: alloc(gpu, K_MAX * 2 * HIDDEN)?,
-            ctx_raw: alloc(gpu, K_MAX * 3 * RANK)?,
-            sw: alloc(gpu, 2 * RANK)?,
-            rec: alloc(gpu, 3 * RANK)?,
-            raw: alloc(gpu, 3 * RANK)?,
-            keep: alloc(gpu, RANK)?,
-            omg: alloc(gpu, RANK)?,
-            upd: alloc(gpu, RANK)?,
-            ones,
-            base: alloc(gpu, K_MAX * VOCAB)?,
-            bias: alloc(gpu, VOCAB)?,
-            logits: alloc(gpu, VOCAB)?,
-            prev: gpu.upload_raw(&[0u8; 4], &[4]).map_err(hip("alloc prev"))?,
-            picks: gpu
-                .upload_raw(&[0u8; 4 * K_MAX], &[4 * K_MAX])
-                .map_err(hip("alloc picks"))?,
-            st_a: alloc(gpu, RANK)?,
-            st_b: alloc(gpu, RANK)?,
-            zero_st: upload_f32(gpu, &[0.0f32; RANK])?,
-            latent: alloc(gpu, RANK)?,
-            pick_ws: gpu
-                .upload_raw(
-                    &vec![0u8; Gpu::DSPARK_PICK_WS_WORDS * 4],
-                    &[Gpu::DSPARK_PICK_WS_WORDS * 4],
-                )
-                .map_err(hip("alloc pick workspace"))?,
-            pick_hi: alloc(gpu, VOCAB)?,
+            taps: take!(taps),
+            tap_major: take!(tap_major),
+            mixed: take!(mixed),
+            mix_tmp: take!(mix_tmp),
+            ctx_k: take!(ctx_k),
+            ctx_v: take!(ctx_v),
+            ctx_pos: take!(ctx_pos),
+            x: take!(x),
+            residual: take!(residual),
+            sum: take!(sum),
+            h: take!(h),
+            o: take!(o),
+            q: take!(q),
+            attn: take!(attn),
+            k: take!(k),
+            v: take!(v),
+            g: take!(g),
+            u: take!(u),
+            act: take!(act),
+            blk_pos: take!(blk_pos),
+            frnn: take!(frnn),
+            xctx: take!(xctx),
+            ctx_raw: take!(ctx_raw),
+            sw: take!(sw),
+            rec: take!(rec),
+            raw: take!(raw),
+            keep: take!(keep),
+            omg: take!(omg),
+            upd: take!(upd),
+            ones: take!(ones),
+            base: take!(base),
+            bias: take!(bias),
+            logits: take!(logits),
+            prev: take!(prev),
+            picks: take!(picks),
+            st_a: take!(st_a),
+            st_b: take!(st_b),
+            zero_st: take!(zero_st),
+            latent: take!(latent),
+            pick_ws: take!(pick_ws),
+            pick_hi: take!(pick_hi),
         })
     }
 
@@ -888,13 +1007,11 @@ impl TowerGemms {
     }
 }
 
-/// The Inkling-2-Mini DSpark draft body (see the module docs).
-pub struct InklingDsparkBody {
-    schema: DsparkTapSchema,
-    layers: Vec<Layer>,
+pub struct InklingDsparkSharedWeights {
+    layers: Vec<Arc<LayerWeights>>,
     norm: GpuTensor,
     mask_embed: GpuTensor,
-    /// `mask_embed` repeated for the [`K_MAX`] fill-in rows (one copy builds them).
+    /// `mask_embed` repeated for the [`K_MAX`] fill-in rows.
     mask_rows: GpuTensor,
     markov_norm: GpuTensor,
     /// `bf16(softmax(fuse_weight[row]))`; rows 0..3 = draft layers, 3 = Markov.
@@ -909,6 +1026,11 @@ pub struct InklingDsparkBody {
     fold_b: GpuTensor,
     /// 4-bit copy of `fold_w` (160 B per id) the pruned pick bounds the dot from.
     fold_pack: GpuTensor,
+}
+
+pub struct InklingDsparkState {
+    shared: Arc<InklingDsparkSharedWeights>,
+    layers: Vec<Layer>,
     head: Box<dyn InklingTargetHead>,
     /// BF16-rounded taps of the last `TAP_RING` committed rows, slot `pos % TAP_RING`.
     tap_ring: GpuTensor,
@@ -922,6 +1044,156 @@ pub struct InklingDsparkBody {
     lin: Lin,
     route: TowerRoute,
     gemms: TowerGemms,
+}
+
+impl Deref for InklingDsparkState {
+    type Target = InklingDsparkSharedWeights;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+impl InklingDsparkSharedWeights {
+    fn free_gpu(self, gpu: &mut Gpu) {
+        for layer in self.layers {
+            if let Ok(weights) = Arc::try_unwrap(layer) {
+                for t in weights.tensors() {
+                    let _ = gpu.free_tensor(t);
+                }
+            }
+        }
+        for t in [
+            self.norm,
+            self.mask_embed,
+            self.mask_rows,
+            self.markov_norm,
+            self.markov_w1,
+            self.rnn_w_ctx,
+            self.rnn_w_rec,
+            self.rnn_b,
+            self.fold_w,
+            self.fold_b,
+            self.fold_pack,
+        ] {
+            let _ = gpu.free_tensor(t);
+        }
+    }
+}
+
+fn free_layer_state(gpu: &mut Gpu, layers: Vec<Layer>) {
+    for layer in layers {
+        for t in layer.state_tensors() {
+            let _ = gpu.free_tensor(t);
+        }
+    }
+}
+
+impl InklingDsparkState {
+    fn fork(gpu: &mut Gpu, source: &Self) -> Result<Self, String> {
+        let head = source.head.fork_lane(gpu)?;
+        let mut layers = Vec::with_capacity(source.layers.len());
+        for layer in &source.layers {
+            let k_ctx = match alloc(gpu, layer.slots * KVD) {
+                Ok(t) => t,
+                Err(e) => {
+                    free_layer_state(gpu, layers);
+                    head.free(gpu);
+                    return Err(e);
+                }
+            };
+            let v_ctx = match alloc(gpu, layer.slots * KVD) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = gpu.free_tensor(k_ctx);
+                    free_layer_state(gpu, layers);
+                    head.free(gpu);
+                    return Err(e);
+                }
+            };
+            layers.push(Layer {
+                weights: Arc::clone(&layer.weights),
+                k_ctx,
+                v_ctx,
+                slots: layer.slots,
+                base: 0,
+            });
+        }
+        let s = match Scratch::new(gpu) {
+            Ok(s) => s,
+            Err(e) => {
+                free_layer_state(gpu, layers);
+                head.free(gpu);
+                return Err(e);
+            }
+        };
+        let tap_ring = match alloc(gpu, TAP_RING * TAP_ROW) {
+            Ok(t) => t,
+            Err(e) => {
+                for t in s.tensors() {
+                    let _ = gpu.free_tensor(t);
+                }
+                free_layer_state(gpu, layers);
+                head.free(gpu);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            shared: Arc::clone(&source.shared),
+            layers,
+            head,
+            tap_ring,
+            s,
+            len: 0,
+            position_capacity: source.position_capacity,
+            trace_enabled: source.trace_enabled,
+            host_pick: source.host_pick,
+            pruned_pick: source.pruned_pick,
+            trace: InklingDraftTrace::default(),
+            lin: Lin::new(gpu),
+            route: source.route,
+            gemms: source.gemms,
+        })
+    }
+
+    fn free(self, gpu: &mut Gpu) {
+        let Self {
+            shared,
+            layers,
+            head,
+            tap_ring,
+            s,
+            ..
+        } = self;
+        head.free(gpu);
+        free_layer_state(gpu, layers);
+        for t in s.tensors() {
+            let _ = gpu.free_tensor(t);
+        }
+        let _ = gpu.free_tensor(tap_ring);
+        if let Ok(shared) = Arc::try_unwrap(shared) {
+            shared.free_gpu(gpu);
+        }
+    }
+}
+
+/// The Inkling-2-Mini DSpark draft body (see the module docs).
+pub struct InklingDsparkBody {
+    schema: DsparkTapSchema,
+    state: InklingDsparkState,
+}
+
+impl Deref for InklingDsparkBody {
+    type Target = InklingDsparkState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for InklingDsparkBody {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 impl InklingDsparkBody {
@@ -962,6 +1234,7 @@ impl InklingDsparkBody {
             upload_f32(gpu, &widen(bytes(n)?))
         };
         let mut layers = Vec::with_capacity(N_LAYER);
+        let mut shared_layers = Vec::with_capacity(N_LAYER);
         for (i, &local) in LOCAL_LAYERS.iter().enumerate() {
             let p = |n: &str| format!("layers.{i}.{n}");
             let bw = |gpu: &mut Gpu, n: &str, shape: &[usize]| -> Result<GpuTensor, String> {
@@ -980,7 +1253,7 @@ impl InklingDsparkBody {
             } else {
                 position_capacity.min(GLOBAL_INITIAL_ROWS) + BLOCK
             };
-            layers.push(Layer {
+            let weights = Arc::new(LayerWeights {
                 local,
                 dflare_norm: f32w(gpu, &p("dflare_norm.weight"))?,
                 input_ln: f32w(gpu, &p("input_layernorm.weight"))?,
@@ -1009,11 +1282,23 @@ impl InklingDsparkBody {
                     &[2 * FFN, HIDDEN],
                 )?,
                 w_down: bw(gpu, "mlp.down_proj.weight", &[HIDDEN, FFN])?,
-                k_ctx: alloc(gpu, slots * KVD)?,
-                v_ctx: alloc(gpu, slots * KVD)?,
+            });
+            let k_ctx = alloc(gpu, slots * KVD)?;
+            let v_ctx = match alloc(gpu, slots * KVD) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = gpu.free_tensor(k_ctx);
+                    return Err(e);
+                }
+            };
+            layers.push(Layer {
+                weights: Arc::clone(&weights),
+                k_ctx,
+                v_ctx,
                 slots,
                 base: 0,
             });
+            shared_layers.push(weights);
         }
         let fuse = widen(bytes("fuse_weight")?);
         let mut alpha = [[0.0f32; N_TAP]; N_LAYER + 1];
@@ -1043,12 +1328,8 @@ impl InklingDsparkBody {
             let rows: Vec<f32> = (0..K_MAX).flat_map(|_| one.iter().copied()).collect();
             upload_f32(gpu, &rows)?
         };
-        let body = Self {
-            schema: DsparkTapSchema {
-                taps: TAP_VISITS.to_vec(),
-                dim: HIDDEN,
-            },
-            layers,
+        let shared = Arc::new(InklingDsparkSharedWeights {
+            layers: shared_layers,
             norm: f32w(gpu, "norm.weight")?,
             mask_embed: f32w(gpu, "mask_embed")?,
             mask_rows,
@@ -1067,24 +1348,36 @@ impl InklingDsparkBody {
             fold_pack: gpu
                 .zeros(&[VOCAB * Gpu::DSPARK_FOLD_PACK_ROW_BYTES], DType::Raw)
                 .map_err(hip("alloc fold pack"))?,
-            head,
-            tap_ring: alloc(gpu, TAP_RING * TAP_ROW)?,
-            s,
-            len: 0,
-            position_capacity,
-            trace_enabled: false,
-            host_pick: false,
-            pruned_pick: true,
-            trace: InklingDraftTrace::default(),
-            lin: Lin::new(gpu),
-            route: TowerRoute::Fused,
-            gemms: TowerGemms::for_arch(&gpu.arch),
+        });
+        let body = Self {
+            schema: DsparkTapSchema {
+                taps: TAP_VISITS.to_vec(),
+                dim: HIDDEN,
+            },
+            state: InklingDsparkState {
+                shared,
+                layers,
+                head,
+                tap_ring: alloc(gpu, TAP_RING * TAP_ROW)?,
+                s,
+                len: 0,
+                position_capacity,
+                trace_enabled: false,
+                host_pick: false,
+                pruned_pick: true,
+                trace: InklingDraftTrace::default(),
+                lin: Lin::new(gpu),
+                route: TowerRoute::Fused,
+                gemms: TowerGemms::for_arch(&gpu.arch),
+            },
         };
         gpu.dspark_fold_pack(&body.fold_w, &body.fold_pack, VOCAB)
             .map_err(hip("fold pack"))?;
         Ok(body)
     }
+}
 
+impl InklingDsparkState {
     /// `bf16(softmax(fuse_weight))` rows (draft layers 0..3, then Markov).
     pub fn alpha(&self) -> &[[f32; N_TAP]; N_LAYER + 1] {
         &self.alpha
@@ -1256,7 +1549,7 @@ impl InklingDsparkBody {
             Self::reserve(gpu, layer, start, start + rows, cap)?;
             Self::mix(
                 gpu,
-                &self.alpha[l],
+                &self.shared.alpha[l],
                 &s.tap_major,
                 rows * HIDDEN,
                 n,
@@ -1670,7 +1963,7 @@ impl InklingDsparkBody {
             Self::reserve(gpu, layer, start, start + rows, cap)?;
             gpu.dspark_mix_norm(
                 &src,
-                self.alpha[l],
+                self.shared.alpha[l],
                 TAP_ROW,
                 HIDDEN,
                 &layer.dflare_norm,
@@ -1985,9 +2278,9 @@ pub fn pick_first_max(
 /// target's context capacity.
 ///
 /// # Safety
-/// The returned body borrows `trunk`'s unembed, `embed_norm` and host embedding
-/// bytes (see [`PackedTargetHead::bind`]): free the body (`free`) before the
-/// trunk, and do not move or drop the trunk's weights while it lives.
+/// The returned body and its lane forks borrow `trunk`'s unembed,
+/// `embed_norm` and host embedding bytes: the parent frees all lanes and the
+/// body before the trunk and keeps the trunk's weights unmoved.
 pub unsafe fn load_packed_body(
     gpu: &mut Gpu,
     src: &InklingDsparkWeights,
@@ -2015,6 +2308,14 @@ pub unsafe fn load_packed_body(
 impl DsparkCommittedBody for InklingDsparkBody {
     fn tap_schema(&self) -> &DsparkTapSchema {
         &self.schema
+    }
+    fn fork_lane(&self, gpu: &mut Gpu) -> Option<Result<Box<dyn DsparkCommittedBody>, String>> {
+        Some(InklingDsparkState::fork(gpu, &self.state).map(|state| {
+            Box::new(Self {
+                schema: self.schema.clone(),
+                state,
+            }) as Box<dyn DsparkCommittedBody>
+        }))
     }
 
     fn block_size(&self) -> usize {
@@ -2099,7 +2400,8 @@ impl DsparkCommittedBody for InklingDsparkBody {
             return self.draft_block_fused(gpu, seed, position, x_head);
         }
         let n = BLOCK * HIDDEN;
-        self.head.anchor_embedding(gpu, seed, &self.s.x)?;
+        let (head, s) = (&mut self.state.head, &self.state.s);
+        head.anchor_embedding(gpu, seed, &s.x)?;
         for j in 1..BLOCK {
             copy(gpu, &self.s.x, j * HIDDEN, &self.mask_embed, 0, HIDDEN)?;
         }
@@ -2128,22 +2430,23 @@ impl DsparkCommittedBody for InklingDsparkBody {
         k: usize,
         mut pick: Option<&mut DraftPick<'_>>,
     ) -> Result<DraftResult, String> {
+        let body = &mut self.state;
         if k == 0 || k > K_MAX {
             return Err(format!("inkling dspark: k {k} outside 1..={K_MAX}"));
         }
-        if self.len == 0 {
+        if body.len == 0 {
             return Err("inkling dspark: no committed row for f_rnn".into());
         }
-        if self.route == TowerRoute::Fused {
-            return self.score_block_fused(gpu, x_head, seed, k);
+        if body.route == TowerRoute::Fused {
+            return body.score_block_fused(gpu, x_head, seed, k);
         }
-        let s = &self.s;
+        let s = &body.s;
         // f_rnn from the last committed row, P - 1 (never the anchor's row).
-        let frnn_row = self.len - 1;
-        let ring = view(&self.tap_ring, (frnn_row % TAP_RING) * TAP_ROW, &[TAP_ROW]);
-        Self::mix(
+        let frnn_row = body.len - 1;
+        let ring = view(&body.tap_ring, (frnn_row % TAP_RING) * TAP_ROW, &[TAP_ROW]);
+        InklingDsparkState::mix(
             gpu,
-            &self.alpha[N_LAYER],
+            &body.shared.alpha[N_LAYER],
             &ring,
             HIDDEN,
             HIDDEN,
@@ -2151,13 +2454,13 @@ impl DsparkCommittedBody for InklingDsparkBody {
             &s.mix_tmp,
         )?;
         let frnn = view(&s.frnn, 0, &[1, HIDDEN]);
-        gpu.rmsnorm_batched(&frnn, &self.markov_norm, &frnn, 1, HIDDEN, EPS)
+        gpu.rmsnorm_batched(&frnn, &body.shared.markov_norm, &frnn, 1, HIDDEN, EPS)
             .map_err(hip("markov dflare_norm"))?;
         round(gpu, &frnn, HIDDEN)?;
         // Base logits of fill-in rows 1..=k.
         let rows = view(x_head, HIDDEN, &[k, HIDDEN]);
         let base = view(&s.base, 0, &[k, VOCAB]);
-        self.head.unembed(gpu, &rows, k, &base)?;
+        body.head.unembed(gpu, &rows, k, &base)?;
         round(gpu, &base, k * VOCAB)?;
         // Per-row operand: rnn_b + [hidden_j, f_rnn] · W[:, 2R:].
         for j in 0..k {
@@ -2173,10 +2476,10 @@ impl DsparkCommittedBody for InklingDsparkBody {
         }
         let xctx = view(&s.xctx, 0, &[k, 2 * HIDDEN]);
         let ctx_raw = view(&s.ctx_raw, 0, &[k, 3 * RANK]);
-        self.lin
+        body.lin
             .run(
                 gpu,
-                &self.rnn_w_ctx,
+                &body.shared.rnn_w_ctx,
                 &xctx,
                 &ctx_raw,
                 3 * RANK,
@@ -2186,7 +2489,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
             .map_err(hip("rnn_proj ctx"))?;
         for j in 0..k {
             let row = view(&s.ctx_raw, j * 3 * RANK, &[3 * RANK]);
-            gpu.add_inplace_f32(&row, &self.rnn_b)
+            gpu.add_inplace_f32(&row, &body.shared.rnn_b)
                 .map_err(hip("rnn_proj bias"))?;
         }
         let state = view(&s.sw, 0, &[RANK]);
@@ -2202,7 +2505,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
             frnn_row: Some(frnn_row),
             ..Default::default()
         };
-        if self.trace_enabled {
+        if body.trace_enabled {
             trace.frnn = gpu
                 .download_f32(&view(&s.frnn, 0, &[HIDDEN]))
                 .map_err(hip("trace f_rnn"))?;
@@ -2216,7 +2519,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
         // step's previous id) and the window's ids are read back once. The host
         // path (oracle, and tracing) downloads every step's logits instead.
         // A sampled proposal reads each step's row on the host too.
-        let host_pick = self.host_pick || self.trace_enabled || pick.is_some();
+        let host_pick = body.host_pick || body.trace_enabled || pick.is_some();
         let mut tokens = Vec::with_capacity(k);
         let mut host = Vec::new();
         for step in 0..k {
@@ -2228,12 +2531,20 @@ impl DsparkCommittedBody for InklingDsparkBody {
             } else {
                 copy(gpu, &s.prev, 0, &s.picks, step - 1, 1)?;
             }
-            gpu.embedding_lookup_bf16_batched(&self.markov_w1, &w1, &s.prev, 1, RANK)
+            gpu.embedding_lookup_bf16_batched(&body.shared.markov_w1, &w1, &s.prev, 1, RANK)
                 .map_err(hip("markov_w1"))?;
             let sw = view(&s.sw, 0, &[1, 2 * RANK]);
             let rec = view(&s.rec, 0, &[1, 3 * RANK]);
-            self.lin
-                .run(gpu, &self.rnn_w_rec, &sw, &rec, 3 * RANK, 2 * RANK, 1)
+            body.lin
+                .run(
+                    gpu,
+                    &body.shared.rnn_w_rec,
+                    &sw,
+                    &rec,
+                    3 * RANK,
+                    2 * RANK,
+                    1,
+                )
                 .map_err(hip("rnn_proj rec"))?;
             let ctx_row = view(&s.ctx_raw, step * 3 * RANK, &[3 * RANK]);
             let raw = view(&s.raw, 0, &[3 * RANK]);
@@ -2256,10 +2567,10 @@ impl DsparkCommittedBody for InklingDsparkBody {
             gpu.add_f32(&s.keep, &s.upd, &state).map_err(hip("state"))?;
             round(gpu, &state, RANK)?;
             // Folded hidden_out correction, then the target softcap.
-            self.lin
-                .run(gpu, &self.fold_w, &latent, &bias, VOCAB, RANK, 1)
+            body.lin
+                .run(gpu, &body.shared.fold_w, &latent, &bias, VOCAB, RANK, 1)
                 .map_err(hip("fold"))?;
-            gpu.add_inplace_f32(&bias, &self.fold_b)
+            gpu.add_inplace_f32(&bias, &body.shared.fold_b)
                 .map_err(hip("fold bias"))?;
             round(gpu, &bias, VOCAB)?;
             let base_row = view(&s.base, step * VOCAB, &[VOCAB]);
@@ -2272,7 +2583,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
             if host_pick {
                 gpu.download_f32_into(&logits, &mut host)
                     .map_err(hip("logits d2h"))?;
-                if self.trace_enabled {
+                if body.trace_enabled {
                     trace
                         .states
                         .push(gpu.download_f32(&state).map_err(hip("trace state"))?);
@@ -2307,7 +2618,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
                     .map(|c| u32::from_le_bytes(*c)),
             );
         }
-        self.trace = trace;
+        body.trace = trace;
         Ok(DraftResult {
             tokens,
             logits: Vec::new(),
@@ -2325,32 +2636,7 @@ impl DsparkCommittedBody for InklingDsparkBody {
     }
 
     fn free(self: Box<Self>, gpu: &mut Gpu) {
-        let me = *self;
-        me.head.free(gpu);
-        for layer in me.layers {
-            for t in layer.tensors() {
-                let _ = gpu.free_tensor(t);
-            }
-        }
-        for t in me.s.tensors() {
-            let _ = gpu.free_tensor(t);
-        }
-        for t in [
-            me.norm,
-            me.mask_embed,
-            me.markov_norm,
-            me.markov_w1,
-            me.rnn_w_ctx,
-            me.rnn_w_rec,
-            me.rnn_b,
-            me.fold_w,
-            me.fold_b,
-            me.fold_pack,
-            me.tap_ring,
-            me.mask_rows,
-        ] {
-            let _ = gpu.free_tensor(t);
-        }
+        self.state.free(gpu);
     }
 }
 

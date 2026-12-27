@@ -260,6 +260,16 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
         }
     }
 
+    /// A target over a forward whose state already holds `position` committed
+    /// rows: an engine batch lends the target for one call at a time
+    /// ([`ArchModel::with_spec_target`]), so each loan resumes the request.
+    pub fn at(fwd: F, position: usize) -> Self {
+        Self {
+            position,
+            ..Self::new(fwd)
+        }
+    }
+
     pub fn forward(&mut self) -> &mut F {
         &mut self.fwd
     }
@@ -782,7 +792,7 @@ pub struct BundleTapForward<B = Box<Inkling2Bundle>> {
 
 /// The exact-window sites of the copy lane: every site on its N-row tile
 /// (each bit-equal to the one-row C1 site, `B3-REPORT`).
-const COPY_WINDOW_SITES: WindowSites = WindowSites {
+pub(crate) const COPY_WINDOW_SITES: WindowSites = WindowSites {
     dense: true,
     experts: true,
     head: true,

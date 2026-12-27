@@ -940,6 +940,7 @@ fn body(
             taps: None,
             win: Some(&wctx),
             lanes: None,
+            lane_win: None,
             device_head: None,
         };
         let mut g = Gs::Frozen(gs);

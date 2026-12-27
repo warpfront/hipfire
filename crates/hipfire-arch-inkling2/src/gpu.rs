@@ -1617,6 +1617,9 @@ pub struct Inkling2GpuState {
     pub session: Option<hipfire_runtime::session_cache::SessionDriver>,
     /// The engine loop's staged lanes ([`crate::lanes`]); `None` without.
     pub lanes: Option<crate::lanes::Inkling2Lanes>,
+    /// The runtime half of the staged lanes ([`hipfire_runtime::lane_store`]):
+    /// the lane table and the window lanes' drafters.
+    pub lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
     /// Lab fault seam ([`Self::lab_plant_eager_fault`]): `(pos, visit)`.
     #[cfg(any(test, feature = "lab"))]
     planted_eager_fault: Option<(usize, usize)>,
@@ -2097,6 +2100,7 @@ impl Inkling2GpuState {
             engine_logits: Vec::new(),
             session: None,
             lanes: None,
+            lane_store: None,
             #[cfg(any(test, feature = "lab"))]
             planted_eager_fault: None,
         })
@@ -2270,11 +2274,15 @@ impl Inkling2GpuState {
             engine_logits: Vec::new(),
             session: None,
             lanes: None,
+            lane_store: None,
             planted_eager_fault: None,
         }
     }
 
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
+        if let Some(store) = self.lane_store.take() {
+            store.free_gpu(gpu);
+        }
         if let Some(lanes) = self.lanes.take() {
             lanes.free_gpu(gpu);
         }

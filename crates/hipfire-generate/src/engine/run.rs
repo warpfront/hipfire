@@ -9,7 +9,7 @@
 
 use super::chatml::{Host, ProtocolEmit, WireProtocol};
 use super::mesh::MeshForwards;
-use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
+use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest, SpecTargetAccess};
 use super::vision::{prepare_prefill_media, MediaPrep};
 use super::{admit_budget, drive, DoneMetrics, Exit, Finish, RequestRun};
 use crate::ar::{
@@ -349,8 +349,9 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
     } else if m
         .speculator
         .as_deref()
-        .is_some_and(|d| !matches!(m.arch_id, 10 | 11) || d.name() != "ngram")
+        .is_some_and(|drafter| ar_speculator_declines(m.arch_id, drafter))
     {
+        // Inkling's next speculative prefill is cold and resets its drafter body.
         // AR rollback only resets the target. MiniMax and LFM2's CPU n-gram
         // drafters have no target state and take no part in a sampled AR request.
         return Err("a speculator is attached".into());
@@ -366,6 +367,11 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
         .mesh_family()
         .ok_or("the model declares no engine family")?;
     family.admit(gpus)
+}
+
+fn ar_speculator_declines(arch_id: u32, drafter: &dyn Speculator) -> bool {
+    arch_id != hipfire_arch_inkling2::ARCH_ID
+        && (!matches!(arch_id, 10 | 11) || drafter.name() != "ngram")
 }
 
 /// Run `body` on the daemon's device lent as the load's one-owner mesh, with
@@ -892,7 +898,7 @@ impl Job<'_> {
                         &mut run,
                         &mut DraftForwards {
                             gpu: &mut gpus.devices[0],
-                            target,
+                            target: SpecTargetAccess::Borrowed(target),
                             id,
                             prompt,
                             route: plan.route,
@@ -1140,6 +1146,19 @@ mod tests {
             clear_terminal_control();
             set_active_attempt_id(0);
         }
+    }
+
+    #[test]
+    fn load_declines_allows_inkling_ar_with_a_drafter_but_keeps_gemma_refusal() {
+        let drafter = crate::engine::spec::NoDrafter;
+        assert!(!ar_speculator_declines(
+            hipfire_arch_inkling2::ARCH_ID,
+            &drafter
+        ));
+        assert!(ar_speculator_declines(
+            hipfire_arch_gemma4::ARCH_ID,
+            &drafter
+        ));
     }
 
     #[test]

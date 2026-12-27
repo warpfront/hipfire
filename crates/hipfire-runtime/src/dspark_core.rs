@@ -24,6 +24,9 @@ use crate::spec_sampling::{
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+mod lane;
+pub use lane::{CommittedLane, CommittedWindowDrafter};
+
 // ── Per-window phase profiler (HIPFIRE_DSPARK_PROFILE=1) ─────────────────────
 // Gated behind an env var; zero overhead when disabled.
 #[derive(Default)]
@@ -429,6 +432,14 @@ pub trait DsparkCommittedBody {
     /// Forget every committed row (cold start, reset).
     fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String>;
     fn free(self: Box<Self>, gpu: &mut Gpu);
+    /// A body for one engine window lane ([`CommittedWindowDrafter`]): the same
+    /// draft model, its weights shared and never copied, with its own empty
+    /// committed context (`committed_len() == 0`) and scratch. A fork and its
+    /// source may be freed in any order. `None` (the default): this body forks
+    /// no lane, so its load stages no window lanes.
+    fn fork_lane(&self, _gpu: &mut Gpu) -> Option<Result<Box<dyn DsparkCommittedBody>, String>> {
+        None
+    }
 }
 
 // ── private helpers (ported from hipfire-arch-deepseek4::forward) ────────────
@@ -2547,6 +2558,22 @@ impl MtpDrafter for DsparkDrafter {
         // `committed_step` ingests the seed and every accepted draft, an
         // accepted EOS included.
         matches!(self.binding, DsparkBinding::Committed(_))
+    }
+
+    fn mtp_fork_lane(
+        &mut self,
+        gpu: &mut Gpu,
+    ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
+        self.fork_window_lane(gpu)
+    }
+
+    fn mtp_swap_committed_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: &mut CommittedLane,
+        position: Option<usize>,
+    ) -> Result<(), String> {
+        self.swap_committed_lane(gpu, lane, position)
     }
 }
 

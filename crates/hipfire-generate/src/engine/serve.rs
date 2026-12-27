@@ -1476,9 +1476,8 @@ fn ngram_only_spec_gate(
 }
 
 /// The speculative route a batched request takes on this load, as its
-/// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
-/// `Qwen4Spec`), or Gemma 4 EAGLE or n-gram (one window past the budget
-/// fits). `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
+/// singleton would: Inkling DSpark/DFlash, native Qwen4 MTP or DFlash2, or
+/// Gemma 4 EAGLE or n-gram. `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
 #[allow(clippy::too_many_arguments)]
 fn speculative(
     m: &LoadedModel,
@@ -1515,6 +1514,40 @@ fn speculative(
             stamp: crate::dense::gemma4_spec_engine_done,
         });
     }
+    if route == GenerationRoute::InklingAr {
+        if let Some(reason) = crate::dense::inkling_spec_ar_reason(
+            sampler.temperature,
+            sampler.repeat_penalty,
+            sampler.repeat_window,
+            sampler.presence_penalty,
+            sampler.frequency_penalty,
+            !drafter.requires_greedy(),
+        ) {
+            return Err(Some(reason.to_owned()));
+        }
+        let capacity = m
+            .inkling2()
+            .and_then(|bundle| bundle.gpu_state.as_ref().map(|state| state.max_seq))
+            .unwrap_or(m.max_seq)
+            .min(m.max_seq);
+        if !crate::dense::inkling_spec_engine_fits(prompt_len, budget, capacity) {
+            return Err(Some(
+                "the speculative request may reach the last context row".into(),
+            ));
+        }
+        return Ok(crate::dense::inkling_spec_request(
+            sampler.temperature,
+            sampler.top_p,
+            sampler.top_k,
+            sampler.min_p,
+            seed,
+            sampler.repeat_penalty,
+            sampler.repeat_window,
+            sampler.presence_penalty,
+            sampler.frequency_penalty,
+        ));
+    }
+
     match route {
         GenerationRoute::Qwen4Spec
         | GenerationRoute::MiniMaxSpec
@@ -3547,10 +3580,15 @@ impl Batch for Ctx<'_> {
         let live = self.lives[idx]
             .as_mut()
             .ok_or("draft of a missing request")?;
-        let target = self
-            .state
-            .spec_target()
-            .ok_or("the model is no speculative target")?;
+        let target = if self.route == GenerationRoute::InklingAr {
+            super::spec::SpecTargetAccess::WithModel(self.state)
+        } else {
+            super::spec::SpecTargetAccess::Borrowed(
+                self.state
+                    .spec_target()
+                    .ok_or("the model is no speculative target")?,
+            )
+        };
         Ok(DraftForwards {
             gpu: &mut self.gpus.devices[0],
             target,
@@ -5507,5 +5545,143 @@ mod tests {
             assert!(ngram_only_spec_gate(route, "dflash2", 0.0).is_err());
         }
         assert!(ngram_only_spec_gate(GenerationRoute::Qwen4Spec, "dflash2", 0.7).is_ok());
+    }
+
+    #[test]
+    fn inkling_speculative_matches_singleton_admission_and_declines() {
+        struct Drafter {
+            requires_greedy: bool,
+        }
+
+        impl Speculator for Drafter {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<hipfire_runtime::spec::PrefillOutcome, String> {
+                unreachable!()
+            }
+
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<hipfire_runtime::spec::SpecStep, String> {
+                unreachable!()
+            }
+
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn block_size(&self) -> usize {
+                4
+            }
+
+            fn ctx_capacity(&self) -> usize {
+                4096
+            }
+
+            fn name(&self) -> &'static str {
+                "dspark"
+            }
+
+            fn requires_greedy(&self) -> bool {
+                self.requires_greedy
+            }
+
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let model = LoadedModel::skeleton(
+            hipfire_arch_inkling2::ARCH_ID,
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let select = |sampler: &SamplerConfig,
+                      prompt_len: usize,
+                      budget: usize,
+                      drafter: &dyn Speculator| {
+            speculative(
+                &model,
+                GenerationRoute::InklingAr,
+                None,
+                sampler,
+                17,
+                prompt_len,
+                budget,
+                false,
+                false,
+                "gfx1151",
+                Some(drafter),
+                0.0,
+            )
+        };
+        let dspark = Drafter {
+            requires_greedy: false,
+        };
+        let neutral = SamplerConfig {
+            repeat_window: 64,
+            ..SamplerConfig::greedy()
+        };
+        let request = match select(&neutral, 8, 16, &dspark) {
+            Ok(request) => request,
+            Err(reason) => panic!("greedy Inkling DSpark declined: {reason:?}"),
+        };
+        assert_eq!(request.config.rng_seed, 17);
+
+        let penalized = SamplerConfig {
+            repeat_penalty: 1.2,
+            repeat_window: 64,
+            ..SamplerConfig::greedy()
+        };
+        assert_eq!(
+            select(&penalized, 8, 16, &dspark)
+                .err()
+                .flatten()
+                .as_deref(),
+            Some(
+                "repeat/presence/frequency penalties at temperature 0 (the greedy DSpark verify reproduces the unpenalized argmax only)"
+            )
+        );
+
+        let greedy_drafter = Drafter {
+            requires_greedy: true,
+        };
+        let sampled = SamplerConfig {
+            temperature: 0.7,
+            ..SamplerConfig::greedy()
+        };
+        assert_eq!(
+            select(&sampled, 8, 16, &greedy_drafter)
+                .err()
+                .flatten()
+                .as_deref(),
+            Some("temperature > 0 (the attached draft does not verify sampled turns)")
+        );
+        assert_eq!(
+            select(&neutral, 4000, 96, &dspark)
+                .err()
+                .flatten()
+                .as_deref(),
+            Some("the speculative request may reach the last context row")
+        );
     }
 }

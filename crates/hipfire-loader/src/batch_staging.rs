@@ -105,7 +105,8 @@ pub fn stage_continuous_batch(
     if let Some(req) = vmm {
         if requested > 1 {
             // Engine-loop families that stage lanes through `ArchModel`
-            // (Gemma 4, LLaMA, Qwen2, dots-ocr, and eligible single-device DS4).
+            // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
+            // single-device DS4).
             let ds4 = m.arch_id == hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID;
             let ds4_lanes_allowed = ds4_engine_lanes_allowed(
                 ds4,
@@ -130,11 +131,14 @@ pub fn stage_continuous_batch(
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();
                 let qwen35 = m.qwen35().is_some();
+                let inkling2 = m.inkling2().is_some();
                 let drafter = speculator
                     .as_deref_mut()
                     // Qwen3.5 forks attached DFlash/MTP drafters into window
-                    // lanes, so pass its drafter through even when req.spec is false.
-                    .filter(|_| req.spec || qwen35)
+                    // lanes, so pass its drafter through even when req.spec is
+                    // false. Inkling-2 too: a drafter that forks no window lane
+                    // refuses the lanes, and the load stays sequential.
+                    .filter(|_| req.spec || qwen35 || inkling2)
                     .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
                 let staged = m.state.as_deref_mut().and_then(|state| {
                     state.stage_engine_lanes(gpu, requested, req.sampled, drafter)
@@ -164,37 +168,6 @@ pub fn stage_continuous_batch(
                         Err(error) => {
                             eprintln!(
                                 "[daemon] {arch_key} engine lanes refused: {error} — fallback to sequential"
-                            );
-                            BatchStaging::default()
-                        }
-                    });
-                }
-                // Inkling-2 lanes run AR rows only: a load with a speculator
-                // keeps its legacy loop (HIPF-544 B1), so it stages none.
-                if m.inkling2().is_some() {
-                    let staged = match m.speculator.as_ref() {
-                        Some(spec) => Err(format!("a speculator ({}) is attached", spec.name())),
-                        None => m.inkling2_mut().expect("checked above").stage_engine_lanes(
-                            gpu,
-                            requested,
-                            req.sampled,
-                        ),
-                    };
-                    return Ok(match staged {
-                        Ok(()) => {
-                            eprintln!("[daemon] inkling2 engine lanes staged: lanes={requested}");
-                            BatchStaging {
-                                capable: true,
-                                slots: requested,
-                                lane_capacity: max_seq,
-                                vmm: true,
-                                row_budget: req.row_budget,
-                                ..BatchStaging::default()
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "[daemon] inkling2 engine lanes refused: {error} — fallback to sequential"
                             );
                             BatchStaging::default()
                         }

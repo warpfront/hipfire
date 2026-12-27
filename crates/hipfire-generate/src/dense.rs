@@ -6726,7 +6726,7 @@ mod inkling_context_refusal_tests {
 /// the legacy admission fitted: the engine keeps one trailer row past it
 /// ([`crate::engine::admit_budget`]). Else the request declines to legacy,
 /// which serves the whole budget.
-fn inkling_spec_engine_fits(prompt: usize, max_tokens: usize, capacity: usize) -> bool {
+pub(crate) fn inkling_spec_engine_fits(prompt: usize, max_tokens: usize, capacity: usize) -> bool {
     prompt.saturating_add(max_tokens).saturating_add(1) <= capacity
 }
 
@@ -7074,18 +7074,17 @@ pub fn generate_inkling(
     );
     // The request contract of the speculative routes (DFlash 2, DSpark, the
     // copy lane), the same on both loops.
-    let spec_config = SpecRequestConfig {
+    let spec_request = inkling_spec_request(
         temp,
         top_p,
         top_k,
-        min_p: min_p.unwrap_or(0.0),
-        rng_seed: u64::from(request_seed),
+        min_p,
+        request_seed,
         repeat_penalty,
         repeat_window,
         presence_penalty,
         frequency_penalty,
-        ..SpecRequestConfig::default()
-    };
+    );
     // G12: AR and speculative turns run on the engine loop when the flag is
     // set and the load admits them; a decline (nothing emitted) keeps the
     // loops below. Dispatch before `emit_generation_start` (`opened: false`)
@@ -7131,10 +7130,7 @@ pub fn generate_inkling(
             // request that cannot also hold one window declines to legacy).
             context_fit: true,
             generated_only_penalties: false,
-            spec: spec.then(|| crate::engine::spec::SpecRequest {
-                config: spec_config,
-                stamp: inkling_spec_engine_done,
-            }),
+            spec: spec.then_some(spec_request.clone()),
         };
         match crate::engine::run::run(
             m,
@@ -7195,7 +7191,7 @@ pub fn generate_inkling(
             frame_markers,
             tools,
             t0,
-            spec_config,
+            spec_request.config,
         );
         return;
     }
@@ -7505,7 +7501,7 @@ fn inkling_finish_turn(
 /// penalized greedy turn stays on AR. A sampled turn (temperature > 0) runs the
 /// rejection verify under the request's own policy, penalties included, when
 /// the attached draft verifies sampled turns (`sampled_draft`).
-fn inkling_spec_ar_reason(
+pub(crate) fn inkling_spec_ar_reason(
     temp: f32,
     repeat_penalty: f32,
     repeat_window: usize,
@@ -7527,6 +7523,36 @@ fn inkling_spec_ar_reason(
     cfg.penalties_active().then_some(
         "repeat/presence/frequency penalties at temperature 0 (the greedy DSpark verify reproduces the unpenalized argmax only)",
     )
+}
+
+/// Build the Inkling engine request shared by its singleton and batch routes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inkling_spec_request(
+    temp: f32,
+    top_p: f32,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    seed: u32,
+    repeat_penalty: f32,
+    repeat_window: usize,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+) -> crate::engine::spec::SpecRequest {
+    crate::engine::spec::SpecRequest {
+        config: SpecRequestConfig {
+            temp,
+            top_p,
+            top_k,
+            min_p: min_p.unwrap_or(0.0),
+            rng_seed: u64::from(seed),
+            repeat_penalty,
+            repeat_window,
+            presence_penalty,
+            frequency_penalty,
+            ..SpecRequestConfig::default()
+        },
+        stamp: inkling_spec_engine_done,
+    }
 }
 
 /// Whether this Inkling turn runs the explicit DSpark route: a draft head is

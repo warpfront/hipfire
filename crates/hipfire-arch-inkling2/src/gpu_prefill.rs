@@ -94,6 +94,7 @@ use std::sync::{Arc, LazyLock};
 mod window;
 mod window_frozen;
 mod window_plan;
+pub(crate) use window::{forward_window_lanes, WindowLane};
 pub use window::{
     forward_window_rows, forward_window_rows_traced, raw8_admission, raw8_stream_offset_bytes,
     window_argmax_strided, WindowDense, WindowHead, WindowHeadBuf, WindowJournal, WindowSites,
@@ -1474,6 +1475,7 @@ fn prefill_blocks(
             taps: blk_taps.as_ref(),
             win: None,
             lanes: None,
+            lane_win: None,
             device_head: blk_device_head,
         };
         let mut o = Owned::default();
@@ -2365,6 +2367,9 @@ struct BlockCtx<'a> {
     /// Shared multi-lane decode epoch: per-row states and gather maps; `None`
     /// on every single-sequence path.
     lanes: Option<&'a LaneRowSet<'a>>,
+    /// Shared exact window over engine window lanes: each lane's row segment
+    /// and journal ([`window::forward_window_lanes`]); `None` elsewhere.
+    lane_win: Option<&'a window::LaneWindowSet<'a>>,
     /// Device destination for the last row's unpadded logits (`HeadRows::Last`
     /// only; avoids D2H + H2D round-trip on the engine loop).
     device_head: Option<&'a GpuTensor>,
@@ -2827,6 +2832,19 @@ fn visit_body(
                 attn_heads,
             )?;
         }
+    } else if let Some(lw) = c.lane_win {
+        window::attn_lanes(
+            gpu,
+            c,
+            layer,
+            gs.lanes()?,
+            lw,
+            ar,
+            visit,
+            swa,
+            [q, r, k_raw, v_raw, sinks, attn_heads],
+            dyn_kv,
+        )?;
     } else {
         let ring = gs.visit_rows[visit];
         if c.frozen.is_none() && !swa && p + n > ring {
@@ -3023,6 +3041,7 @@ fn visit_body(
                     &**gs,
                     ar,
                     c.win.expect("window"),
+                    &c.win.expect("window").pos,
                     visit,
                     p,
                     n,
@@ -3203,6 +3222,19 @@ fn visit_body(
                 "attn post conv (lane)",
             )?;
         }
+    } else if let Some(lw) = c.lane_win {
+        window::conv_res_lanes(
+            gpu,
+            gs.lanes()?,
+            lw,
+            ar,
+            visit,
+            (wo_out, &layer.attn_post_conv, 2 * ekv),
+            e,
+            res,
+            cur,
+            "attn post conv (window lane)",
+        )?;
     } else if fold_o {
         let wo = &layer.wo;
         if wo.gpu_dtype != DType::MQ4G256V2 || wo.awq_scale.is_none() || wo.m != e {
@@ -3395,6 +3427,33 @@ fn visit_body(
                 "moe post conv (lane)",
             )?;
         }
+    } else if let Some(lw) = c.lane_win {
+        let lstates = gs.lanes()?;
+        window::conv_res_lanes(
+            gpu,
+            lstates,
+            lw,
+            ar,
+            visit,
+            (moe_raw, &layer.mlp_post_conv, 2 * ekv + e),
+            e,
+            Some(ar.get(cur)),
+            visit_out,
+            "moe post conv (window lane)",
+        )?;
+        window::conv_history_lanes(
+            gpu,
+            lstates,
+            lw,
+            ar,
+            visit,
+            [
+                (k_raw, 0, ekv),
+                (v_raw, ekv, ekv),
+                (wo_out, 2 * ekv, e),
+                (moe_raw, 2 * ekv + e, e),
+            ],
+        )?;
     } else {
         hip(
             gpu.inkling2_fz_conv_res(
@@ -4957,16 +5016,18 @@ fn head_rows(
     r
 }
 
-/// Final mix, norm, LM head + softcap and per-row argmax / logits readback for
-/// one shared multi-lane decode epoch (`c.rows` lanes, at most 64).
+/// Final mix, norm, LM head + softcap for one shared multi-lane decode epoch
+/// (`c.rows` lanes, at most 64): row `b`'s unpadded logits into row `b` of
+/// `head.logits` and, for a [`LanePick::Top1`] row, its argmax into slot `b`
+/// of `head.top1` (the lane store reads both back).
 fn lane_head_outs(
     gpu: &mut Gpu,
     c: &BlockCtx<'_>,
     o: &Owned,
-    need_logits: &[bool],
-    top1_buf: &GpuTensor,
-) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
-    use hipfire_runtime::mesh_family::DecodeOut;
+    picks: &[hipfire_runtime::mesh_family::LanePick],
+    head: hipfire_runtime::mesh_family::EpochHead<'_>,
+) -> Result<(), String> {
+    use hipfire_runtime::mesh_family::LanePick;
     let cfg = c.cfg;
     let gw = c.gw;
     let n = c.rows;
@@ -4979,16 +5040,15 @@ fn lane_head_outs(
             gw.output_query.buf.size() / 4
         ));
     }
-    if top1_buf.buf.size() < n * 4 {
+    if head.logits.buf.size() < n * unpadded * 4 || head.top1.is_some_and(|t| t.buf.size() < n * 4)
+    {
         return Err(format!(
-            "inkling2 lane decode: top1 buffer {} B < {} B",
-            top1_buf.buf.size(),
-            n * 4
+            "inkling2 lane decode: the head buffers hold fewer than {n} rows"
         ));
     }
     let x = o.x.as_ref().ok_or("inkling2 lane decode: missing x")?;
     let mut ar = Arena::default();
-    let r = (|| -> Result<Vec<DecodeOut>, String> {
+    let r = (|| -> Result<(), String> {
         let mut states = Vec::with_capacity(o.blocks.len() + 1);
         for b in o.blocks.iter().chain(std::iter::once(x)) {
             states.push(view(b, 0, &[n, e])?);
@@ -5027,49 +5087,36 @@ fn lane_head_outs(
         } else {
             head_logits(gpu, cfg, gw, ar.get(hidden), ar.get(logits), n, c.mode.gemm)?;
         }
-        let mut any_top1 = false;
-        for (b, &want_logits) in need_logits.iter().enumerate() {
-            if !want_logits {
-                let row = view(ar.get(logits), b * vocab, &[unpadded])?;
-                let slot = GpuTensor {
-                    buf: top1_buf.buf.byte_view(b * 4, 4),
-                    shape: vec![4],
-                    dtype: DType::Raw,
-                };
-                hip(
-                    gpu.argmax_f32_batched(&row, &slot, unpadded, 1),
-                    "lane argmax",
-                )?;
-                any_top1 = true;
+        let dst = view(head.logits, 0, &[n * unpadded])?;
+        hip(
+            gpu.copy_rows_strided_f32(
+                &view(ar.get(logits), 0, &[n * vocab])?,
+                &dst,
+                n,
+                unpadded,
+                vocab,
+                unpadded,
+                0,
+                None,
+            ),
+            "lane logits rows",
+        )?;
+        for (b, &pick) in picks.iter().enumerate() {
+            if pick != LanePick::Top1 {
+                continue;
             }
-        }
-        let top1_bytes = if any_top1 {
-            let slice = GpuTensor {
-                buf: top1_buf.buf.byte_view(0, n * 4),
-                shape: vec![n * 4],
+            let top1 = head.top1.ok_or("inkling2 lane row has no argmax slot")?;
+            let slot = GpuTensor {
+                buf: top1.buf.byte_view(b * 4, 4),
+                shape: vec![4],
                 dtype: DType::Raw,
             };
-            hip(gpu.download_raw_bytes(&slice), "lane argmax readback")?
-        } else {
-            Vec::new()
-        };
-        let mut out = Vec::with_capacity(n);
-        for (b, &want_logits) in need_logits.iter().enumerate() {
-            if want_logits {
-                let row = hip(
-                    gpu.download_f32(&view(ar.get(logits), b * vocab, &[unpadded])?),
-                    "lane logits download",
-                )?;
-                out.push(DecodeOut::Logits(row));
-            } else {
-                let id = top1_bytes
-                    .get(b * 4..b * 4 + 4)
-                    .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-                    .ok_or_else(|| "inkling2 lane argmax readback is short".to_string())?;
-                out.push(DecodeOut::Top1(id));
-            }
+            hip(
+                gpu.argmax_f32_batched(&view(&dst, b * unpadded, &[unpadded])?, &slot, unpadded, 1),
+                "lane argmax",
+            )?;
         }
-        Ok(out)
+        Ok(())
     })();
     ar.free(gpu);
     r
@@ -5078,7 +5125,8 @@ fn lane_head_outs(
 /// One shared decode epoch over `lanes.len() >= 2` independent lanes in a
 /// single forward through all 48 visits and the LM head, reading the model
 /// weights once. Each lane decodes `tokens[b]` at its own `seq_pos` against
-/// its own KV planes and conv histories.
+/// its own KV planes and conv histories; row `b` writes the epoch head as
+/// [`lane_head_outs`] says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_lane_rows(
     cfg: &Inkling2Config,
@@ -5088,16 +5136,16 @@ pub(crate) fn forward_lane_rows(
     gpu: &mut Gpu,
     lanes: &mut [&mut Inkling2GpuState],
     tokens: &[u32],
-    need_logits: &[bool],
-    top1_buf: &GpuTensor,
-) -> Result<Vec<hipfire_runtime::mesh_family::DecodeOut>, String> {
+    picks: &[hipfire_runtime::mesh_family::LanePick],
+    head: hipfire_runtime::mesh_family::EpochHead<'_>,
+) -> Result<(), String> {
     let n = lanes.len();
     if n < 2 || n > 64 {
         return Err(format!(
             "inkling2 lane decode: row count {n} outside 2..=64"
         ));
     }
-    if tokens.len() != n || need_logits.len() != n {
+    if tokens.len() != n || picks.len() != n {
         return Err("inkling2 lane decode: mismatched lane row lengths".into());
     }
     if n > scratch.rows {
@@ -5194,11 +5242,12 @@ pub(crate) fn forward_lane_rows(
             taps: None,
             win: None,
             lanes: Some(&lctx),
+            lane_win: None,
             device_head: None,
         };
         let mut g = Gs::Lanes(lanes);
         drive_trunk(gpu, &ctx, &mut g, tokens, &mut o, None)
-            .and_then(|()| lane_head_outs(gpu, &ctx, &o, need_logits, top1_buf))
+            .and_then(|()| lane_head_outs(gpu, &ctx, &o, picks, head))
     };
     gpu.flags = saved;
     if o.touched {
@@ -5219,12 +5268,12 @@ pub(crate) fn forward_lane_rows(
     for m in maps {
         m.free(gpu);
     }
-    let outs = r?;
+    r?;
     for lgs in lanes.iter_mut() {
         let pos = lgs.seq_pos;
         lgs.commit_step_rows(pos, 1);
     }
-    Ok(outs)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5313,6 +5362,7 @@ pub(crate) fn frozen_visit(
         taps: None,
         win: None,
         lanes: None,
+        lane_win: None,
         device_head: None,
     };
     let mut g = Gs::Frozen(gs);

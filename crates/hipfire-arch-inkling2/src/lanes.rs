@@ -2,70 +2,84 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Inkling-2's engine lanes ([`MeshLanes`]): one extra per-request state
-//! (per-visit KV planes, conv histories, cursors and position tags) for each
-//! request that decodes beside others.
+//! Inkling-2's engine lanes on the runtime lane store
+//! ([`hipfire_runtime::lane_store`], [`LaneStateFamily`]): one extra request
+//! state (per-visit KV planes, conv histories, cursors and position tags) for
+//! each request that decodes beside others.
 //!
-//! When two or more eligible rows decode in the same epoch and the load runs
-//! the blocked prefill (`mixed`), [`MeshLanes::step_lanes`] runs one shared
-//! forward over all of them ([`forward_lane_rows`]): every weight-bound op
-//! (embed, AttnRes mix, controllers, dense projections, router, grouped MoE,
-//! LM head) runs batched over `N` rows so the weights are read once, while
-//! each lane's short conv and decode attention run against its own state at
-//! its own position. Its rows can drift from the one-row decode (batched
-//! GEMMs vs GEMVs).
-//!
-//! Rows of the row-exact class (`serve.batch_exact`), lone shared rows, and
-//! loads without the blocked prefill run the one-row eager decode instead
-//! ([`forward_decode_device_head`] / [`forward_decode_gpu`]), with the lane's
-//! state swapped into the resident state for the step. The load's scratch,
-//! decode arena and serve state stay put, so a one-row lane step is the
+//! **AR rows.** A shared epoch of two or more rows on a load with the blocked
+//! prefill (`mixed`) runs one [`forward_lane_rows`]: every weight-bound op runs
+//! batched over the rows so the weights are read once, while each lane's short
+//! conv and decode attention run against its own state. Its rows can drift from
+//! the one-row decode. A row-exact epoch (`serve.batch_exact`) and a lone row
+//! run the one-row eager decode ([`forward_decode_device_head`]) with the
+//! lane's state swapped into the resident state, so a one-row lane step is the
 //! resident row of the same state (C1 == CN).
 //!
-//! A lane is never a conversation record ([`MeshLanes::keeps_records`]):
-//! decode rows are not prefill rows ([`crate::session`]), so a finished lane
-//! is freed.
+//! **Window rows.** A load with a DFlash 2 or DSpark drafter stages window
+//! lanes: each lane holds a fork of the drafter's context
+//! ([`hipfire_runtime::dspark_core::CommittedWindowDrafter`]) and a journal
+//! arena ([`VerifyWindow::for_lane`]). One window epoch verifies the
+//! `[seed, drafts..]` blocks of all lanes in one exact forward
+//! ([`forward_window_lanes`]): each row is bitwise the row of that lane's
+//! singleton window, and each lane keeps its accepted prefix from its journal.
+//! The verify is exact at any lane count and in every `serve.batch_exact`
+//! mode ([`LaneStateFamily::exact_window_verify`]).
+//!
+//! A lane is never a conversation record: decode rows are not prefill rows
+//! ([`crate::session`]), so a finished lane is freed.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::gpu::{DecodeHealth, Inkling2GpuState};
 use crate::gpu_prefill::{
-    forward_decode_device_head, forward_decode_gpu, forward_lane_rows, prefill_chunk_rows,
-    prefill_supported,
+    forward_decode_device_head, forward_lane_rows, forward_window_lanes, prefill_chunk_rows,
+    prefill_supported, WindowHeadBuf, WindowLane,
 };
+use crate::spec_target::verify_window::{Ticket, VerifyWindow, MAX_WINDOW_ROWS};
 use hipfire_config::LaneRowExact;
-use hipfire_runtime::batch_exact::{class_row_exact, decode_lane_row_exact, ExactAck};
-use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, MeshLanes};
+use hipfire_runtime::batch_exact::ExactAck;
+use hipfire_runtime::dspark_core::CommittedWindowDrafter;
+use hipfire_runtime::lane_store::{
+    stage_lanes, LaneAlloc, LaneBackingPolicy, LaneDrafter, LaneStateFamily, LaneStore,
+};
+use hipfire_runtime::mesh_family::{
+    EpochRecipe, LaneCapture, LanePick, LaneRows, LaneSlots, LaneTransferError,
+};
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::spec::{GreedyAccept, SpecScratch, SpecTarget, Speculator};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+/// One staged lane.
 struct Lane {
-    /// The lane's per-request state (only its request fields are used).
+    /// The lane's request state (only its request fields are used).
     state: Inkling2GpuState,
-    /// The request holding the lane; `None` = free.
-    tag: Option<u64>,
+    /// The lane's exact-window journal (window lanes only).
+    journal: Option<VerifyWindow>,
+    /// The lane window the shared verify opened and its accept closes.
+    ticket: Option<Ticket>,
 }
 
-/// The staged lanes, the one-row device head for lone/exact greedy rows, and
-/// the multi-lane device argmax slot buffer.
+/// Inkling-2's lane state beside the runtime's [`LaneStore`].
 pub struct Inkling2Lanes {
     lanes: Vec<Lane>,
-    /// One unpadded logits row for lone/exact greedy rows (no D2H/H2D).
-    logits: GpuTensor,
-    /// `[lanes.len()]` u32 argmax slots (raw bytes).
-    top1: GpuTensor,
-    /// Sampled requests may take a lane (`serve.batch_sampled`).
-    sampled: bool,
-    /// The load supports the blocked prefill over `>= 2` rows, so an epoch of
-    /// 2+ shared rows runs [`forward_lane_rows`] in one forward.
+    /// The load runs the blocked prefill over `>= 2` rows, so an epoch of
+    /// 2+ shared AR rows runs [`forward_lane_rows`] in one forward.
     mixed: bool,
-    /// `serve.batch_exact`: which rows keep the one-row decode.
-    exact: LaneRowExact,
+    /// `[lanes * MAX_WINDOW_ROWS, vocab]` head of the shared window (window
+    /// lanes only).
+    window_head: Option<WindowHeadBuf>,
+    /// The target a window lane's drafter receives: the lane drafters draft
+    /// from their own context and never call it.
+    draft_target: DraftTarget,
 }
 
 impl Inkling2Lanes {
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
         for lane in self.lanes {
+            if let Some(journal) = lane.journal {
+                journal.free(gpu);
+            }
             if lane.state.decode_health() == DecodeHealth::Quarantined {
                 // Unproven device retirement: never return its buffers to the pool.
                 std::mem::forget(lane.state);
@@ -73,23 +87,10 @@ impl Inkling2Lanes {
                 lane.state.free_gpu(gpu);
             }
         }
-        let _ = gpu.free_tensor(self.logits);
-        let _ = gpu.free_tensor(self.top1);
+        if let Some(head) = self.window_head {
+            head.free(gpu);
+        }
     }
-}
-
-/// Whether `lane` can accept a new parked request: free and not quarantined.
-fn lane_is_parkable(lane: &Lane) -> bool {
-    lane.tag.is_none() && lane.state.decode_health() != DecodeHealth::Quarantined
-}
-
-/// Indices into `rows` that can share a batched multi-lane forward.
-fn shared_row_indices(mode: LaneRowExact, picks: &[LanePick]) -> Vec<usize> {
-    picks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &pick)| (!class_row_exact(mode, pick.class())).then_some(i))
-        .collect()
 }
 
 /// Copy a host logits row into the device tensor `logits`.
@@ -98,30 +99,6 @@ pub(crate) fn upload_row(gpu: &mut Gpu, row: &[f32], logits: &GpuTensor) -> Resu
     let bytes = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len() * 4) };
     gpu.memcpy_htod_auto(&logits.buf, bytes)
         .map_err(|e| format!("inkling2 logits upload: {e:?}"))
-}
-
-/// Device argmax of `logits` (`unpadded_vocab_size` F32) into the first 4
-/// bytes of `top1_buf`.
-fn argmax_device_row(
-    gpu: &mut Gpu,
-    logits: &GpuTensor,
-    top1_buf: &GpuTensor,
-    vocab: usize,
-) -> Result<u32> {
-    let slot = GpuTensor {
-        buf: top1_buf.buf.byte_view(0, 4),
-        shape: vec![4],
-        dtype: DType::Raw,
-    };
-    gpu.argmax_f32_batched(logits, &slot, vocab, 1)
-        .map_err(|e| format!("inkling2 argmax: {e:?}"))?;
-    let bytes = gpu
-        .download_raw_bytes(&slot)
-        .map_err(|e| format!("inkling2 argmax readback: {e:?}"))?;
-    bytes
-        .get(..4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "inkling2 argmax readback is short".to_string())
 }
 
 /// Copy the request state of `src` (written rows, conv, host cursors) into
@@ -156,11 +133,8 @@ fn copy_request_state(
     Ok(())
 }
 
-/// Borrow distinct `lanes[indices[k]].state` mutably in the order of `indices`.
-fn borrow_lane_states_mut<'a>(
-    lanes: &'a mut [Lane],
-    indices: &[usize],
-) -> Result<Vec<&'a mut Inkling2GpuState>> {
+/// Borrow distinct `lanes[indices[k]]` mutably in the order of `indices`.
+fn borrow_lanes_mut<'a>(lanes: &'a mut [Lane], indices: &[usize]) -> Result<Vec<&'a mut Lane>> {
     let mut order: Vec<(usize, usize)> = indices
         .iter()
         .enumerate()
@@ -170,31 +144,257 @@ fn borrow_lane_states_mut<'a>(
     for w in order.windows(2) {
         if w[0].0 == w[1].0 {
             return Err(format!(
-                "inkling2 lane decode: duplicate lane index {} in one epoch",
+                "inkling2 lane epoch: duplicate lane index {} in one epoch",
                 w[0].0
             ));
         }
     }
-    let mut slots: Vec<Option<&'a mut Inkling2GpuState>> =
-        (0..indices.len()).map(|_| None).collect();
+    let mut slots: Vec<Option<&'a mut Lane>> = (0..indices.len()).map(|_| None).collect();
     let mut next = 0usize;
     for (idx, lane) in lanes.iter_mut().enumerate() {
         if next < order.len() && order[next].0 == idx {
-            slots[order[next].1] = Some(&mut lane.state);
+            slots[order[next].1] = Some(lane);
             next += 1;
         }
     }
     if next != order.len() {
-        return Err("inkling2 lane decode: lane index out of range".into());
+        return Err("inkling2 lane epoch: lane index out of range".into());
     }
     Ok(slots.into_iter().map(|s| s.expect("filled")).collect())
 }
 
+/// The window lane `drafter` as its concrete type.
+fn window_drafter(drafter: &mut dyn LaneDrafter) -> Result<&mut CommittedWindowDrafter> {
+    drafter
+        .as_any_mut()
+        .and_then(|d| d.downcast_mut::<CommittedWindowDrafter>())
+        .ok_or_else(|| "inkling2 window lanes run the committed DSpark drafter only".into())
+}
+
+/// Split `rows` of a window epoch into `(first row, row count, lane)` blocks:
+/// each lane's rows are contiguous and at consecutive positions.
+fn lane_blocks(rows: &LaneRows<'_>, n: usize) -> Result<Vec<(usize, usize, usize)>> {
+    let slots = rows
+        .row_slot
+        .ok_or("inkling2 window rows carry no lane slots")?;
+    if slots.len() != n || rows.positions.len() != n {
+        return Err("inkling2 window rows: one slot and position per row".into());
+    }
+    let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+    for r in 0..n {
+        match blocks.last_mut() {
+            Some((start, len, lane))
+                if *lane == slots[r] && rows.positions[r] == rows.positions[*start] + *len =>
+            {
+                *len += 1;
+            }
+            _ => {
+                if blocks.iter().any(|&(_, _, lane)| lane == slots[r]) {
+                    return Err(format!("inkling2 window rows: lane {} split", slots[r]));
+                }
+                blocks.push((r, 1, slots[r]));
+            }
+        }
+    }
+    Ok(blocks)
+}
+
 impl Inkling2Bundle {
-    /// Stage `n` engine lanes, each a request state shaped like the resident
-    /// one; `sampled` admits sampled requests to them. AR only: a load with
-    /// a speculator keeps its legacy loop, so its caller refuses before this.
-    pub fn stage_engine_lanes(&mut self, gpu: &mut Gpu, n: usize, sampled: bool) -> Result<()> {
+    /// Stage `n` engine lanes on the runtime lane store, each a request state
+    /// shaped like the resident one; `sampled` admits sampled AR requests.
+    /// With `drafter` (the load's DFlash 2 or DSpark speculator) the lanes run
+    /// its windows; a drafter that forks no lane refuses the whole staging.
+    pub fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<()> {
+        let windows = drafter.is_some();
+        stage_lanes(self, gpu, n, sampled, drafter)?;
+        if windows {
+            if let Err(error) = self.stage_lane_windows(gpu) {
+                if let Some(store) = self.gpu_state.as_mut().and_then(|gs| gs.lane_store.take()) {
+                    store.free_gpu(gpu);
+                }
+                self.free_lane_state(gpu);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The journal arena of every lane and the shared window head.
+    fn stage_lane_windows(&mut self, gpu: &mut Gpu) -> Result<()> {
+        let n = LaneStateFamily::lane_store(self).map_or(0, LaneStore::capacity);
+        let rows = n * MAX_WINDOW_ROWS;
+        if !prefill_supported(self, gpu) || prefill_chunk_rows(self, gpu) < rows {
+            return Err(format!(
+                "inkling2 window lanes need the blocked prefill over {rows} rows on {}",
+                gpu.arch
+            ));
+        }
+        let cfg = self.config.clone();
+        let staged = self
+            .gpu_state
+            .as_mut()
+            .and_then(|gs| gs.lanes.as_mut())
+            .ok_or("inkling2 window lanes: no lane state")?;
+        staged.window_head = Some(WindowHeadBuf::new(
+            gpu,
+            rows,
+            cfg.vocab_size,
+            cfg.unpadded_vocab_size,
+        )?);
+        for lane in &mut staged.lanes {
+            lane.journal = Some(VerifyWindow::for_lane(&cfg, &lane.state, gpu)?);
+        }
+        Ok(())
+    }
+
+    /// The staged lanes' `sampled` flag; `None` without lanes.
+    pub fn engine_lanes_sampled(&self) -> Option<bool> {
+        LaneStateFamily::lane_store(self).map(LaneStore::sampled)
+    }
+
+    /// The `serve.batch_exact` ack of the staged lanes; `None` without lanes.
+    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
+        LaneStateFamily::lane_store(self).map(|store| store.rows_exact(row_budget))
+    }
+
+    fn staged_mut(&mut self) -> Result<&mut Inkling2Lanes> {
+        self.gpu_state
+            .as_mut()
+            .and_then(|gs| gs.lanes.as_mut())
+            .ok_or_else(|| "no inkling2 engine lanes staged".into())
+    }
+}
+
+/// One AR lane epoch on the staged lanes; the resident position is kept. A
+/// shared [`EpochRecipe::LaneRows`] epoch of 2+ rows on a `mixed` load runs
+/// one [`forward_lane_rows`]; every other row runs the one-row eager decode on
+/// its lane.
+pub(crate) fn run_lane_epoch(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    rows: &LaneRows<'_>,
+) -> Result<()> {
+    let LaneCapture::Head { output, picks } = rows.capture else {
+        return Err("inkling2 AR lanes capture the one-row head".into());
+    };
+    let slots = rows
+        .row_slot
+        .ok_or("inkling2 lanes address each row by its lane")?;
+    let n = tokens.len();
+    if picks.len() < n || slots.len() != n || rows.positions.len() != n {
+        return Err("inkling2 lane epoch needs one pick, slot and position per row".into());
+    }
+    let mut staged = bundle
+        .gpu_state
+        .as_mut()
+        .and_then(|gs| gs.lanes.take())
+        .ok_or("no inkling2 engine lanes staged")?;
+    let result = (|| -> Result<()> {
+        for (r, &lane) in slots.iter().enumerate() {
+            let at = staged
+                .lanes
+                .get(lane)
+                .ok_or_else(|| format!("inkling2 lane {lane} is not staged"))?
+                .state
+                .seq_pos;
+            if at != rows.positions[r] {
+                return Err(format!(
+                    "inkling2 lane {lane} sits at {at}, not at its epoch position {}",
+                    rows.positions[r]
+                ));
+            }
+        }
+        if staged.mixed && n >= 2 && rows.recipe == EpochRecipe::LaneRows {
+            let gw = bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2 lane decode: no GPU weights")?;
+            let gs = bundle
+                .gpu_state
+                .as_ref()
+                .ok_or("inkling2 lane decode: no GPU state")?;
+            let scratch = gs
+                .prefill_scratch
+                .as_ref()
+                .ok_or("inkling2 lane decode: no prefill scratch")?;
+            let routes = gs.prefill_routes;
+            let mut lanes = borrow_lanes_mut(&mut staged.lanes, slots)?;
+            let mut states: Vec<&mut Inkling2GpuState> =
+                lanes.iter_mut().map(|lane| &mut lane.state).collect();
+            return forward_lane_rows(
+                &bundle.config,
+                gw,
+                scratch,
+                routes,
+                gpu,
+                &mut states,
+                tokens,
+                &picks[..n],
+                output,
+            );
+        }
+        let vocab = bundle.config.unpadded_vocab_size;
+        for (r, (&token, &lane)) in tokens.iter().zip(slots).enumerate() {
+            let state = &mut staged.lanes[lane].state;
+            let gs = bundle
+                .gpu_state
+                .as_mut()
+                .ok_or("inkling2 lane: no GPU state")?;
+            gs.swap_request_state(state);
+            let position = gs.seq_pos;
+            let dst = output.logits.try_sub_offset(r * vocab, vocab)?;
+            let out = forward_decode_device_head(bundle, gpu, token, position, &dst).and_then(
+                |()| match (picks[r], output.top1) {
+                    (LanePick::Top1, Some(top1)) => {
+                        let slot = GpuTensor {
+                            buf: top1.buf.byte_view(r * 4, 4),
+                            shape: vec![4],
+                            dtype: DType::Raw,
+                        };
+                        gpu.argmax_f32_batched(&dst, &slot, vocab, 1)
+                            .map_err(|e| format!("inkling2 lane argmax: {e:?}"))
+                    }
+                    (LanePick::Top1, None) => Err("inkling2 lane row has no argmax slot".into()),
+                    _ => Ok(()),
+                },
+            );
+            if let Some(gs) = bundle.gpu_state.as_mut() {
+                gs.swap_request_state(state);
+            }
+            out?;
+        }
+        Ok(())
+    })();
+    if let Some(gs) = bundle.gpu_state.as_mut() {
+        gs.lanes = Some(staged);
+    }
+    result
+}
+
+impl LaneStateFamily for Inkling2Bundle {
+    /// Lanes own their state ([`LaneBackingPolicy::DescriptorSwap`]): no
+    /// slot-owned arena.
+    fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
+        Ok(LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: self.gpu_state.as_ref().map_or(0, |gs| gs.max_seq),
+        })
+    }
+
+    fn alloc_lane_state(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        _slots: &LaneSlots,
+        _exact: LaneRowExact,
+    ) -> Result<LaneAlloc> {
         if n == 0 {
             return Err("inkling2 engine lanes need at least one lane".into());
         }
@@ -202,6 +402,7 @@ impl Inkling2Bundle {
             && (2..=64).contains(&n)
             && prefill_chunk_rows(self, gpu) >= n;
         let cfg = self.config.clone();
+        let eos = self.eos_tok;
         let gs = self
             .gpu_state
             .as_mut()
@@ -209,31 +410,24 @@ impl Inkling2Bundle {
         if gs.lanes.is_some() {
             return Err("inkling2 engine lanes are already staged".into());
         }
-        let attn_fa2 = gs.attn_fa2;
-        let vocab = cfg.unpadded_vocab_size;
-        let logits = gpu
-            .zeros(&[vocab], DType::F32)
-            .map_err(|e| format!("inkling2 lane logits: {e:?}"))?;
-        let top1 = match gpu.zeros(&[n * std::mem::size_of::<u32>()], DType::Raw) {
-            Ok(top1) => top1,
-            Err(e) => {
-                let _ = gpu.free_tensor(logits);
-                return Err(format!("inkling2 lane argmax slot: {e:?}"));
-            }
-        };
         let mut staged = Inkling2Lanes {
             lanes: Vec::with_capacity(n),
-            logits,
-            top1,
-            sampled,
             mixed,
-            exact: hipfire_config::qwen4_lane_row_exact(),
+            window_head: None,
+            draft_target: DraftTarget {
+                eos,
+                ctx: gs.max_seq,
+            },
         };
         for _ in 0..n {
             match Inkling2GpuState::new_with_max_seq(gpu, &cfg, gs.max_seq, gs.kv_codec) {
                 Ok(mut state) => {
-                    state.attn_fa2 = attn_fa2;
-                    staged.lanes.push(Lane { state, tag: None });
+                    state.attn_fa2 = gs.attn_fa2;
+                    staged.lanes.push(Lane {
+                        state,
+                        journal: None,
+                        ticket: None,
+                    });
                 }
                 Err(e) => {
                     staged.free_gpu(gpu);
@@ -242,93 +436,85 @@ impl Inkling2Bundle {
             }
         }
         gs.lanes = Some(staged);
-        Ok(())
-    }
-
-    /// The staged lanes' `sampled` flag; `None` without lanes.
-    pub fn engine_lanes_sampled(&self) -> Option<bool> {
-        self.gpu_state.as_ref()?.lanes.as_ref().map(|l| l.sampled)
-    }
-
-    /// The `serve.batch_exact` ack of the staged lanes; `None` without lanes.
-    pub fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
-        let l = self.gpu_state.as_ref()?.lanes.as_ref()?;
-        Some(ExactAck::of(l.sampled, row_budget, |phase, rows, class| {
-            decode_lane_row_exact(l.mixed, l.exact, phase, rows, class)
-        }))
-    }
-
-    fn staged(&self) -> Option<&Inkling2Lanes> {
-        self.gpu_state.as_ref()?.lanes.as_ref()
-    }
-}
-
-impl MeshLanes for Inkling2Bundle {
-    fn lane_capacity(&self) -> usize {
-        self.staged().map_or(0, |staged| staged.lanes.len())
-    }
-
-    fn free_lanes(&self) -> usize {
-        self.staged().map_or(0, |staged| {
-            staged
-                .lanes
-                .iter()
-                .filter(|lane| lane_is_parkable(lane))
-                .count()
+        Ok(LaneAlloc {
+            policy: LaneBackingPolicy::DescriptorSwap,
+            shared: mixed,
         })
     }
 
-    /// One epoch steps every decoding lane.
-    fn lane_rows(&self) -> usize {
-        self.lane_capacity()
+    fn free_lane_state(&mut self, gpu: &mut Gpu) {
+        if let Some(staged) = self.gpu_state.as_mut().and_then(|gs| gs.lanes.take()) {
+            staged.free_gpu(gpu);
+        }
     }
 
-    fn keeps_records(&self) -> bool {
-        false
+    fn lane_store(&self) -> Option<&LaneStore> {
+        self.gpu_state.as_ref()?.lane_store.as_ref()
     }
 
-    /// Copy the resident request into a free lane; the prompt's snapshots
+    /// Lanes stage only on a load with its GPU state, which it keeps until
+    /// it is freed.
+    fn lane_store_mut(&mut self) -> &mut Option<LaneStore> {
+        &mut self
+            .gpu_state
+            .as_mut()
+            .expect("inkling2 engine lanes live in the GPU state")
+            .lane_store
+    }
+
+    /// Copy the resident request into lane `lane`; the prompt's snapshots
     /// publish now (as on a client cancel), and the resident state resets.
-    fn park(
+    /// The resident buffers never move, so a decode graph captured on them
+    /// stays valid.
+    fn transfer_to_lane(
         &mut self,
         gpus: &mut Gpus,
-        tag: u64,
-        prompt: &[u32],
-        ran: &[u32],
-        _seed: u32,
-        _remaining: usize,
+        lane: usize,
+        rows: usize,
+        _prompt: &[u32],
+        _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
         let gpu = crate::mesh_family::device(gpus)?;
-        let position = prompt.len() + ran.len();
         let gs = self
             .gpu_state
             .as_mut()
             .ok_or("inkling2 park: no GPU state")?;
         gs.check_decode_health()
             .map_err(|e| LaneTransferError::Refused(e.into()))?;
-        if gs.seq_pos != position {
+        if gs.verify_open {
+            return Err(LaneTransferError::Refused(
+                "park: the resident state has an open verify window".into(),
+            ));
+        }
+        if gs.seq_pos != rows {
             return Err(LaneTransferError::Refused(format!(
-                "park: the resident state sits at {}, not after its {position} tokens",
+                "park: the resident state sits at {}, not after its {rows} rows",
                 gs.seq_pos
             )));
         }
         let mut staged = gs.lanes.take().ok_or("no inkling2 engine lanes staged")?;
-        let copied = match staged.lanes.iter_mut().find(|lane| lane_is_parkable(lane)) {
-            None => Err(LaneTransferError::Refused(
-                "no free inkling2 engine lane".into(),
-            )),
+        let copied = match staged.lanes.get_mut(lane) {
+            None => Err(LaneTransferError::Refused(format!(
+                "inkling2 lane {lane} is not staged"
+            ))),
+            Some(slot) if slot.state.decode_health() == DecodeHealth::Quarantined => Err(
+                LaneTransferError::Refused(format!("inkling2 lane {lane} is quarantined")),
+            ),
             // A failed copy may have written the lane: it stays free, the
-            // resident state is untouched. Reset a previously latched lane
-            // before copying fresh state into it.
-            Some(lane) => {
-                let ready = if lane.state.check_decode_health().is_err() {
-                    lane.state.reset_session_state(gpu)
+            // resident state is untouched. A window a failed epoch left open
+            // closes first; a latched lane resets.
+            Some(slot) => {
+                if let Some(journal) = slot.journal.as_mut() {
+                    journal.lane_close(&mut slot.state);
+                }
+                slot.ticket = None;
+                let ready = if slot.state.check_decode_health().is_err() {
+                    slot.state.reset_session_state(gpu)
                 } else {
                     Ok(())
                 };
                 ready
-                    .and_then(|()| copy_request_state(gpu, &mut lane.state, gs))
-                    .map(|()| lane.tag = Some(tag))
+                    .and_then(|()| copy_request_state(gpu, &mut slot.state, gs))
                     .map_err(LaneTransferError::Refused)
             }
         };
@@ -344,125 +530,257 @@ impl MeshLanes for Inkling2Bundle {
         Ok(())
     }
 
-    fn unpark(
-        &mut self,
-        _gpus: &mut Gpus,
-        tag: u64,
-        _tokens: &[u32],
-        _drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
-    ) -> std::result::Result<(), LaneTransferError> {
-        Err(LaneTransferError::Refused(format!(
-            "inkling2 lane {tag} is not a conversation record"
-        )))
+    fn exact_window_verify(&self) -> bool {
+        true
     }
 
-    fn step_lanes(
-        &mut self,
-        gpus: &mut Gpus,
-        rows: &[(u64, u32, LanePick)],
-    ) -> Result<Vec<DecodeOut>> {
-        let gpu = crate::mesh_family::device(gpus)?;
-        let mut staged = self
-            .gpu_state
-            .as_mut()
-            .and_then(|gs| gs.lanes.take())
-            .ok_or("no inkling2 engine lanes staged")?;
-        let result = (|| -> Result<Vec<DecodeOut>> {
-            let lane_of = rows
-                .iter()
-                .map(|&(tag, ..)| {
-                    staged
-                        .lanes
-                        .iter()
-                        .position(|lane| lane.tag == Some(tag))
-                        .ok_or_else(|| format!("no inkling2 lane holds request {tag}"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let picks: Vec<LanePick> = rows.iter().map(|&(_, _, pick)| pick).collect();
-            let shared = shared_row_indices(staged.exact, &picks);
-            let mut outs: Vec<Option<DecodeOut>> = rows.iter().map(|_| None).collect();
-            if staged.mixed && shared.len() >= 2 {
-                let shared_lanes: Vec<usize> = shared.iter().map(|&i| lane_of[i]).collect();
-                let tokens: Vec<u32> = shared.iter().map(|&i| rows[i].1).collect();
-                let need_logits: Vec<bool> = shared
-                    .iter()
-                    .map(|&i| rows[i].2 != LanePick::Top1)
-                    .collect();
-                let gw = self
-                    .gpu_weights
-                    .as_ref()
-                    .ok_or("inkling2 lane decode: no GPU weights")?;
-                let gs = self
-                    .gpu_state
-                    .as_ref()
-                    .ok_or("inkling2 lane decode: no GPU state")?;
-                let scratch = gs
-                    .prefill_scratch
-                    .as_ref()
-                    .ok_or("inkling2 lane decode: no prefill scratch")?;
-                let routes = gs.prefill_routes;
-                let mut lane_states = borrow_lane_states_mut(&mut staged.lanes, &shared_lanes)?;
-                let mixed_outs = forward_lane_rows(
-                    &self.config,
-                    gw,
-                    scratch,
-                    routes,
-                    gpu,
-                    &mut lane_states,
-                    &tokens,
-                    &need_logits,
-                    &staged.top1,
-                )?;
-                for (&i, out) in shared.iter().zip(mixed_outs) {
-                    outs[i] = Some(out);
-                }
-            }
-            let vocab = self.config.unpadded_vocab_size;
-            for (i, &(_, token, pick)) in rows.iter().enumerate() {
-                if outs[i].is_some() {
-                    continue;
-                }
-                let lane = &mut staged.lanes[lane_of[i]];
-                let gs = self
-                    .gpu_state
-                    .as_mut()
-                    .ok_or("inkling2 lane: no GPU state")?;
-                gs.swap_request_state(&mut lane.state);
-                let position = gs.seq_pos;
-                let out = match pick {
-                    LanePick::Top1 => {
-                        forward_decode_device_head(self, gpu, token, position, &staged.logits)
-                            .and_then(|()| {
-                                argmax_device_row(gpu, &staged.logits, &staged.top1, vocab)
-                            })
-                            .map(DecodeOut::Top1)
-                    }
-                    LanePick::GreedyLogits | LanePick::SeededLogits | LanePick::SampledLogits => {
-                        forward_decode_gpu(self, gpu, token, position).map(DecodeOut::Logits)
-                    }
-                };
-                if let Some(gs) = self.gpu_state.as_mut() {
-                    gs.swap_request_state(&mut lane.state);
-                }
-                outs[i] = Some(out?);
-            }
-            Ok(outs.into_iter().map(|o| o.expect("filled")).collect())
-        })();
-        if let Some(gs) = self.gpu_state.as_mut() {
-            gs.lanes = Some(staged);
-        }
-        result
-    }
-
-    fn free_lane(&mut self, tag: u64) {
-        if let Some(lane) = self
+    /// The lane drafters draft from their own context: the target they get is
+    /// a stand-in and never forwards.
+    fn swap_window_lane(&mut self, _lane: usize, _position: usize) -> &mut dyn SpecTarget {
+        &mut self
             .gpu_state
             .as_mut()
             .and_then(|gs| gs.lanes.as_mut())
-            .and_then(|staged| staged.lanes.iter_mut().find(|lane| lane.tag == Some(tag)))
-        {
-            lane.tag = None;
+            .expect("a window epoch runs on staged lanes")
+            .draft_target
+    }
+
+    fn verify_lanes(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _rows: &LaneRows<'_>,
+        _picks: &mut Vec<u32>,
+    ) -> Result<()> {
+        Err("inkling2 window lanes verify through their own drafters".into())
+    }
+
+    /// Open each lane's journal, run all blocks as one exact window, and give
+    /// each drafter its rows' picks. On a failure every lane is restored to
+    /// its entry state.
+    fn verify_window_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        rows: &LaneRows<'_>,
+        picks: &mut Vec<u32>,
+        drafters: &mut [&mut dyn LaneDrafter],
+    ) -> Result<()> {
+        picks.clear();
+        if !matches!(rows.capture, LaneCapture::Own) {
+            return Err("inkling2 window lanes capture into their drafters".into());
         }
+        let blocks = lane_blocks(rows, tokens.len())?;
+        if blocks.len() != drafters.len() {
+            return Err(format!(
+                "inkling2 window: {} lane blocks for {} drafters",
+                blocks.len(),
+                drafters.len()
+            ));
+        }
+        let mut typed = Vec::with_capacity(drafters.len());
+        for (drafter, &(start, len, lane)) in drafters.iter_mut().zip(&blocks) {
+            let d = window_drafter(&mut **drafter)?;
+            if d.block() != Some((rows.positions[start], &tokens[start..start + len])) {
+                return Err(format!(
+                    "inkling2 window lane {lane}: the block is not its draft"
+                ));
+            }
+            typed.push(d);
+        }
+        let Inkling2Bundle {
+            config,
+            gpu_weights,
+            gpu_state,
+            ..
+        } = self;
+        let gw = gpu_weights
+            .as_ref()
+            .ok_or("inkling2 window lanes: no GPU weights")?;
+        let gs = gpu_state
+            .as_mut()
+            .ok_or("inkling2 window lanes: no GPU state")?;
+        let routes = gs.prefill_routes;
+        let scratch = gs
+            .prefill_scratch
+            .as_ref()
+            .ok_or("inkling2 window lanes: no prefill scratch")?;
+        let staged = gs.lanes.as_mut().ok_or("no inkling2 engine lanes staged")?;
+        let head = staged
+            .window_head
+            .as_ref()
+            .ok_or("inkling2 window lanes: no window head")?;
+        let indices: Vec<usize> = blocks.iter().map(|&(_, _, lane)| lane).collect();
+        let mut lanes = borrow_lanes_mut(&mut staged.lanes, &indices)?;
+        // Open every lane's window; on a refusal close those already open.
+        for (i, &(start, len, lane)) in blocks.iter().enumerate() {
+            let slot = &mut *lanes[i];
+            let journal = slot
+                .journal
+                .as_mut()
+                .ok_or_else(|| format!("inkling2 window lane {lane} has no journal"))?;
+            match journal.lane_open(
+                gpu,
+                &mut slot.state,
+                rows.positions[start],
+                &tokens[start..start + len],
+            ) {
+                Ok(ticket) => slot.ticket = Some(ticket),
+                Err(e) => {
+                    for opened in &mut lanes[..i] {
+                        let journal = opened.journal.as_mut().expect("opened above");
+                        let _ = journal.lane_abort(gpu, &mut opened.state);
+                        opened.ticket = None;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let ran = {
+            let mut window: Vec<WindowLane<'_>> = lanes
+                .iter_mut()
+                .zip(&blocks)
+                .zip(&typed)
+                .map(|((slot, &(start, len, _)), d)| WindowLane {
+                    journal: slot.journal.as_ref().expect("opened above").lane_journal(),
+                    state: &mut slot.state,
+                    ids: &tokens[start..start + len],
+                    taps: d.capture(),
+                })
+                .collect();
+            forward_window_lanes(config, gw, scratch, routes, gpu, &mut window, head)
+        };
+        let marked = ran.and_then(|()| {
+            for slot in lanes.iter_mut() {
+                let ticket = slot.ticket.as_ref().expect("opened above");
+                slot.journal
+                    .as_mut()
+                    .expect("opened above")
+                    .lane_ran(&mut slot.state, ticket)?;
+            }
+            head.read_picks(gpu, tokens.len())
+        });
+        let all = match marked {
+            Ok(all) => all,
+            Err(e) => {
+                for (slot, d) in lanes.iter_mut().zip(typed.iter_mut()) {
+                    if let Some(journal) = slot.journal.as_mut() {
+                        let _ = journal.lane_abort(gpu, &mut slot.state);
+                    }
+                    slot.ticket = None;
+                    d.clear_window();
+                }
+                return Err(e);
+            }
+        };
+        for (d, &(start, len, _)) in typed.iter_mut().zip(&blocks) {
+            d.set_picks(all[start..start + len].to_vec())?;
+        }
+        Ok(())
+    }
+
+    /// Accept lane `lane`'s verified block with its drafter and keep the
+    /// consumed rows (the seed and every accepted draft) from its journal.
+    fn accept_window(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: usize,
+        drafter: &mut dyn LaneDrafter,
+        _block: &[u32],
+    ) -> Result<GreedyAccept> {
+        let eos = self.eos_tok;
+        let d = window_drafter(drafter)?;
+        let staged = self.staged_mut()?;
+        let slot = staged
+            .lanes
+            .get_mut(lane)
+            .ok_or_else(|| format!("inkling2 lane {lane} is not staged"))?;
+        let ticket = slot
+            .ticket
+            .take()
+            .ok_or_else(|| format!("inkling2 window lane {lane} has no verified window"))?;
+        let journal = slot
+            .journal
+            .as_mut()
+            .ok_or_else(|| format!("inkling2 window lane {lane} has no journal"))?;
+        let accepted = d.accept(gpu, eos);
+        let keep = accepted.as_ref().map_or(0, |acc| acc.accepted + 1);
+        match journal.lane_publish(gpu, &mut slot.state, &ticket, keep) {
+            Ok(()) => accepted,
+            Err(e) => {
+                let _ = journal.lane_abort(gpu, &mut slot.state);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The stand-in target of a window lane's drafter ([`CommittedWindowDrafter`]
+/// drafts from its own committed context). Every forward refuses.
+struct DraftTarget {
+    eos: u32,
+    ctx: usize,
+}
+
+const DRAFT_ONLY: &str = "inkling2 window lane target: drafters do not forward the target";
+
+impl SpecTarget for DraftTarget {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn reset_recurrent(&mut self, _gpu: &mut Gpu) -> std::result::Result<(), String> {
+        Err(DRAFT_ONLY.into())
+    }
+
+    fn new_spec_scratch(
+        &mut self,
+        _gpu: &mut Gpu,
+        _block_size: usize,
+    ) -> std::result::Result<Box<dyn SpecScratch>, String> {
+        Err(DRAFT_ONLY.into())
+    }
+
+    fn spec_advance(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _start_pos: usize,
+        _reset: bool,
+        _abort: &dyn Fn() -> bool,
+        _logits_out: Option<&mut Vec<f32>>,
+    ) -> std::result::Result<hipfire_runtime::spec::SpecAdvance, String> {
+        Err(DRAFT_ONLY.into())
+    }
+
+    fn verify_block(
+        &mut self,
+        _gpu: &mut Gpu,
+        _block: &[u32],
+        _position: usize,
+        _scratch: &mut dyn SpecScratch,
+        _hidden_out: Option<&mut Vec<f32>>,
+    ) -> std::result::Result<Vec<u32>, String> {
+        Err(DRAFT_ONLY.into())
+    }
+
+    fn commit_prefix(
+        &mut self,
+        _gpu: &mut Gpu,
+        _block: &[u32],
+        _accepted: usize,
+        _position: usize,
+        _scratch: &mut dyn SpecScratch,
+    ) -> std::result::Result<(), String> {
+        Err(DRAFT_ONLY.into())
+    }
+
+    fn eos_token(&self) -> u32 {
+        self.eos
+    }
+
+    fn ctx_capacity(&self) -> usize {
+        self.ctx
     }
 }
 
@@ -470,82 +788,296 @@ impl MeshLanes for Inkling2Bundle {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shared_row_indices_honors_batch_exact_mode() {
-        let picks = [
-            LanePick::Top1,
-            LanePick::GreedyLogits,
-            LanePick::SeededLogits,
-            LanePick::SampledLogits,
-            LanePick::Top1,
-        ];
-        assert_eq!(
-            shared_row_indices(LaneRowExact::Off, &picks),
-            vec![0, 1, 2, 3, 4]
-        );
-        assert_eq!(shared_row_indices(LaneRowExact::Greedy, &picks), vec![2, 3]);
-        // Unseeded sampled rows have no reference: they share the forward.
-        assert_eq!(
-            shared_row_indices(LaneRowExact::GreedySeeded, &picks),
-            vec![3]
-        );
-    }
-
-    #[test]
-    fn borrow_lane_states_mut_reorders_and_rejects_duplicates_and_oob() {
-        let mut lanes: Vec<Lane> = (0..4)
+    fn stub_lanes(n: usize) -> Vec<Lane> {
+        (0..n)
             .map(|pos| {
                 let mut state = Inkling2GpuState::cpu_stub();
                 state.seq_pos = pos * 10 + 1;
-                Lane { state, tag: None }
+                Lane {
+                    state,
+                    journal: None,
+                    ticket: None,
+                }
             })
-            .collect();
+            .collect()
+    }
 
-        // Out-of-order indices preserve the requested order and allow independent mutation.
+    #[test]
+    fn borrow_lanes_mut_reorders_and_rejects_duplicates_and_oob() {
+        let mut lanes = stub_lanes(4);
         {
-            let mut borrowed = borrow_lane_states_mut(&mut lanes, &[3, 1, 0]).unwrap();
-            let positions: Vec<usize> = borrowed.iter().map(|s| s.seq_pos).collect();
+            let mut borrowed = borrow_lanes_mut(&mut lanes, &[3, 1, 0]).unwrap();
+            let positions: Vec<usize> = borrowed.iter().map(|l| l.state.seq_pos).collect();
             assert_eq!(positions, vec![31, 11, 1]);
-            borrowed[0].seq_pos += 100;
-            borrowed[1].seq_pos += 200;
-            borrowed[2].seq_pos += 300;
+            borrowed[0].state.seq_pos += 100;
+            borrowed[1].state.seq_pos += 200;
+            borrowed[2].state.seq_pos += 300;
         }
         assert_eq!(lanes[3].state.seq_pos, 131);
         assert_eq!(lanes[1].state.seq_pos, 211);
         assert_eq!(lanes[0].state.seq_pos, 301);
         assert_eq!(lanes[2].state.seq_pos, 21);
-
-        // Duplicate lane index is refused.
-        let dup = borrow_lane_states_mut(&mut lanes, &[2, 0, 2])
+        let dup = borrow_lanes_mut(&mut lanes, &[2, 0, 2])
             .err()
             .expect("duplicate lane index should fail");
         assert!(dup.contains("duplicate"), "{dup}");
-
-        // Out-of-range lane index is refused.
-        let oob = borrow_lane_states_mut(&mut lanes, &[1, 4])
+        let oob = borrow_lanes_mut(&mut lanes, &[1, 4])
             .err()
             .expect("out-of-range lane index should fail");
         assert!(oob.contains("out of range"), "{oob}");
     }
 
-    #[test]
-    fn quarantined_lane_is_excluded_from_parkable_lanes() {
-        let mut lanes: Vec<Lane> = (0..3)
-            .map(|_| Lane {
-                state: Inkling2GpuState::cpu_stub(),
-                tag: None,
-            })
-            .collect();
-        lanes[0].state.latch_decode_quarantined("join failed");
-        lanes[1].state.latch_decode_needs_reset("step failed");
-        lanes[2].tag = Some(7);
+    fn rows<'a>(
+        slots: &'a [usize],
+        positions: &'a [usize],
+        lane_slots: &'a LaneSlots,
+    ) -> LaneRows<'a> {
+        LaneRows {
+            recipe: EpochRecipe::LaneRows,
+            slots: lane_slots,
+            capture: LaneCapture::Own,
+            positions,
+            row_slot: Some(slots),
+            active_mask: u64::MAX,
+        }
+    }
 
-        // Lane 0 is Quarantined (unparkable), lane 1 is NeedsReset (parkable
-        // after reset_session_state), lane 2 is occupied.
-        assert!(!lane_is_parkable(&lanes[0]));
-        assert!(lane_is_parkable(&lanes[1]));
-        assert!(!lane_is_parkable(&lanes[2]));
-        let picked = lanes.iter().position(lane_is_parkable);
-        assert_eq!(picked, Some(1));
+    #[test]
+    fn lane_blocks_split_rows_by_lane_and_refuse_a_split_lane() {
+        let lane_slots = LaneSlots {
+            arenas: Vec::new(),
+            lane_capacity: 64,
+        };
+        let slots = [2, 2, 2, 0, 3, 3];
+        let positions = [40, 41, 42, 7, 9, 10];
+        let blocks = lane_blocks(&rows(&slots, &positions, &lane_slots), 6).unwrap();
+        assert_eq!(blocks, vec![(0, 3, 2), (3, 1, 0), (4, 2, 3)]);
+        // A lane whose rows come back after another lane's is refused.
+        let slots = [2, 0, 2];
+        let positions = [40, 7, 41];
+        assert!(lane_blocks(&rows(&slots, &positions, &lane_slots), 3).is_err());
+        // A gap in a lane's positions starts a block the lane already holds.
+        let slots = [1, 1];
+        let positions = [5, 7];
+        assert!(lane_blocks(&rows(&slots, &positions, &lane_slots), 2).is_err());
+    }
+}
+
+/// The exact window lanes against the singleton window, on a GPU:
+/// `INKLING2_MQ4=<typed-XTS .hfq> cargo test -p hipfire-arch-inkling2 --lib
+/// lanes::hw -- --ignored --test-threads=1`.
+#[cfg(test)]
+mod hw {
+    use super::*;
+    use crate::arch_model::Inkling2State;
+    use crate::config::Inkling2Config;
+    use crate::dspark_body::TAP_ROW;
+    use crate::gpu::{upload, Inkling2KvCodec};
+    use crate::gpu_prefill::{forward_prefill_gpu, PrefillLogits};
+    use crate::spec_target::verify_window::HeadOut;
+    use crate::spec_target::COPY_WINDOW_SITES;
+    use crate::weights::Inkling2Weights;
+    use hipfire_runtime::arch_model::ArchModel;
+    use hipfire_runtime::hfq::HfqFile;
+
+    const MAX_SEQ: usize = 1024;
+
+    fn load(gpu: &mut Gpu, codec: Inkling2KvCodec) -> Inkling2Bundle {
+        let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4 to the typed-XTS .hfq");
+        let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
+        let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+        let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
+        let (gw, gs) = upload(&weights, &cfg, gpu, MAX_SEQ, codec).expect("upload");
+        Inkling2Bundle {
+            config: cfg,
+            weights,
+            state: Inkling2State { seq_pos: 0 },
+            eos_tok: 200006,
+            gpu_weights: Some(gw),
+            gpu_state: Some(gs),
+        }
+    }
+
+    /// Deterministic ids inside the vocabulary.
+    fn ids(seed: u64, n: usize) -> Vec<u32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) % 199_000) as u32 + 100
+            })
+            .collect()
+    }
+
+    /// A request state of the load's shape, prefilled with `prompt`.
+    fn prefilled(b: &mut Inkling2Bundle, gpu: &mut Gpu, prompt: &[u32]) -> Inkling2GpuState {
+        let gs = b.gpu_state.as_ref().unwrap();
+        let mut state =
+            Inkling2GpuState::new_with_max_seq(gpu, &b.config, gs.max_seq, gs.kv_codec).unwrap();
+        state.attn_fa2 = gs.attn_fa2;
+        b.gpu_state.as_mut().unwrap().swap_request_state(&mut state);
+        forward_prefill_gpu(b, gpu, prompt, 0, PrefillLogits::None).expect("prefill");
+        b.gpu_state.as_mut().unwrap().swap_request_state(&mut state);
+        state
+    }
+
+    /// Every byte of the request state: conv histories, K/V planes, cursors.
+    fn snapshot(gpu: &mut Gpu, gs: &Inkling2GpuState) -> Vec<Vec<u8>> {
+        let mut out =
+            vec![format!("{} {:?} {:?}", gs.seq_pos, gs.visit_cap, gs.visit_pos_tags).into_bytes()];
+        for v in 0..gs.conv.len() {
+            for t in std::iter::once(&gs.conv[v])
+                .chain(&gs.k_cache[v])
+                .chain(&gs.v_cache[v])
+            {
+                out.push(gpu.download_raw_bytes(t).expect("state download"));
+            }
+        }
+        out
+    }
+
+    /// Lanes of different positions and block widths (one seed-only block)
+    /// verify in one shared window: each lane's picks, taps and published
+    /// state are bitwise those of its singleton window.
+    #[test]
+    #[ignore = "needs a GPU and INKLING2_MQ4"]
+    fn window_lanes_are_bitwise_the_singleton_windows() {
+        let mut gpu = Gpu::init().expect("gpu init");
+        for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8] {
+            let mut b = load(&mut gpu, codec);
+            // (prompt rows, block rows, kept rows): ring wraps on the SWA
+            // visits, a full keep, a seed-only block, an all-rejected block.
+            let shape = [
+                (700usize, 8usize, 3usize),
+                (101, 5, 5),
+                (64, 8, 1),
+                (12, 1, 1),
+            ];
+            let cfg = b.config.clone();
+            let mut want = Vec::new();
+            let mut tests = Vec::new();
+            for (l, &(p, rows, keep)) in shape.iter().enumerate() {
+                let prompt = ids(17 + l as u64, p);
+                let block = ids(99 + l as u64, rows);
+                // The singleton: the resident window over the lane's state.
+                let mut reference = prefilled(&mut b, &mut gpu, &prompt);
+                b.gpu_state
+                    .as_mut()
+                    .unwrap()
+                    .swap_request_state(&mut reference);
+                let mut w = VerifyWindow::new(&b, &mut gpu, MAX_WINDOW_ROWS).unwrap();
+                w.set_sites(Some(COPY_WINDOW_SITES));
+                let taps = gpu.alloc_tensor(&[rows * TAP_ROW], DType::F32).unwrap();
+                let ticket = w.prepare(&mut b, &mut gpu, p, &block).unwrap();
+                let picks = w
+                    .enqueue(&mut b, &mut gpu, &ticket, HeadOut::Picks, Some(&taps))
+                    .unwrap()
+                    .picks;
+                w.publish_prefix(&mut b, &mut gpu, &ticket, keep).unwrap();
+                w.finalize(&mut b).unwrap();
+                let tap_rows = gpu.download_f32(&taps).unwrap();
+                b.gpu_state
+                    .as_mut()
+                    .unwrap()
+                    .swap_request_state(&mut reference);
+                want.push((picks, tap_rows, snapshot(&mut gpu, &reference)));
+                w.free(&mut gpu);
+                let _ = gpu.free_tensor(taps);
+                reference.free_gpu(&mut gpu);
+                tests.push((prefilled(&mut b, &mut gpu, &prompt), block, keep));
+            }
+            // The lanes: one shared window over every lane's block.
+            let mut journals: Vec<VerifyWindow> = tests
+                .iter()
+                .map(|(state, ..)| VerifyWindow::for_lane(&cfg, state, &mut gpu).unwrap())
+                .collect();
+            let taps: Vec<GpuTensor> = tests
+                .iter()
+                .map(|(_, block, _)| {
+                    gpu.alloc_tensor(&[block.len() * TAP_ROW], DType::F32)
+                        .unwrap()
+                })
+                .collect();
+            let total: usize = tests.iter().map(|(_, block, _)| block.len()).sum();
+            let head = WindowHeadBuf::new(&mut gpu, total, cfg.vocab_size, cfg.unpadded_vocab_size)
+                .unwrap();
+            let tickets: Vec<Ticket> = tests
+                .iter_mut()
+                .zip(&mut journals)
+                .map(|((state, block, _), w)| {
+                    let p = state.seq_pos;
+                    w.lane_open(&mut gpu, state, p, block).unwrap()
+                })
+                .collect();
+            {
+                let gw = b.gpu_weights.as_ref().unwrap();
+                let gs = b.gpu_state.as_ref().unwrap();
+                let mut lanes: Vec<WindowLane<'_>> = tests
+                    .iter_mut()
+                    .zip(&journals)
+                    .zip(&taps)
+                    .map(|(((state, block, _), w), t)| WindowLane {
+                        state,
+                        ids: block,
+                        journal: w.lane_journal(),
+                        taps: t,
+                    })
+                    .collect();
+                forward_window_lanes(
+                    &cfg,
+                    gw,
+                    gs.prefill_scratch.as_ref().unwrap(),
+                    gs.prefill_routes,
+                    &mut gpu,
+                    &mut lanes,
+                    &head,
+                )
+                .unwrap();
+            }
+            let picks = head.read_picks(&gpu, total).unwrap();
+            let mut row0 = 0;
+            for (l, (((state, block, keep), w), ticket)) in tests
+                .iter_mut()
+                .zip(&mut journals)
+                .zip(&tickets)
+                .enumerate()
+            {
+                let rows = block.len();
+                w.lane_ran(state, ticket).unwrap();
+                w.lane_publish(&mut gpu, state, ticket, *keep).unwrap();
+                let (want_picks, want_taps, want_state) = &want[l];
+                assert_eq!(
+                    &picks[row0..row0 + rows],
+                    &want_picks[..],
+                    "{codec:?} lane {l} picks"
+                );
+                let got_taps = gpu.download_f32(&taps[l]).unwrap();
+                assert!(
+                    got_taps
+                        .iter()
+                        .zip(want_taps)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{codec:?} lane {l} taps"
+                );
+                assert!(
+                    snapshot(&mut gpu, state) == *want_state,
+                    "{codec:?} lane {l} state"
+                );
+                row0 += rows;
+            }
+            head.free(&mut gpu);
+            for t in taps {
+                let _ = gpu.free_tensor(t);
+            }
+            for w in journals {
+                w.free(&mut gpu);
+            }
+            for (state, ..) in tests {
+                state.free_gpu(&mut gpu);
+            }
+            Box::new(b).free_gpu(&mut gpu);
+        }
     }
 }
