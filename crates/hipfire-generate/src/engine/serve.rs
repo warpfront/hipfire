@@ -2045,13 +2045,17 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
-// A turn mark restores its own state. Only an unmarked prefix needs a safe
-// resume position and a free lane: it must not evict a committed turn.
+// Only a shorter mark triggers a rewind. At equality the retry adopts the
+// lane state, so the swap must preserve it just as for an unmarked prefix.
 fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
-    lanes.mark_for(ran).or_else(|| {
-        (lanes.free_lanes() > 0 && ran.len().is_multiple_of(lanes.cancelled_prompt_grid()?))
-            .then_some(ran.len())
-    })
+    match lanes.mark_for(ran) {
+        Some(mark) if mark < ran.len() => return Some(mark),
+        None if lanes.free_lanes() == 0 => return None,
+        _ => {}
+    }
+    ran.len()
+        .is_multiple_of(lanes.cancelled_prompt_grid()?)
+        .then_some(ran.len())
 }
 
 /// A resident request the client cancelled, its state drained after `ran`
@@ -4208,18 +4212,10 @@ mod tests {
     window_lanes!(TakingLanes {});
 
     #[test]
-    fn cancelled_prompt_keeps_marks_and_complete_tiles_only() {
-        struct Lanes(Option<usize>, Option<usize>);
-        window_lanes!(Lanes {
-            fn mark_for(&self, _: &[u32]) -> Option<usize> {
-                self.0
-            }
-            fn cancelled_prompt_grid(&self) -> Option<usize> {
-                self.1
-            }
-        });
+    fn cancelled_prompt_keeps_rewinds_and_complete_tiles_only() {
         let tokens = [0; 8192];
-        let keep = |mark, grid, n| cancelled_keep(&Lanes(mark, grid), &tokens[..n]);
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(mark, grid), &tokens[..n]);
+        assert_eq!(cancelled_keep(&TakingLanes, &tokens[..542]), Some(542));
         for ran in [8, 10, 380, 542, 1855, 3000, 4095, 4097] {
             assert_eq!(keep(None, Some(16), ran), None, "partial tile at {ran}");
         }
@@ -4231,7 +4227,29 @@ mod tests {
         assert_eq!(keep(None, None, 4096), None);
         assert_eq!(keep(Some(51), Some(16), 4096), Some(51));
         assert_eq!(keep(Some(51), None, 542), Some(51));
-        assert_eq!(cancelled_keep(&TakingLanes, &tokens[..542]), Some(542));
+    }
+
+    struct CancelLanes(Option<usize>, Option<usize>);
+    window_lanes!(CancelLanes {
+        fn mark_for(&self, _: &[u32]) -> Option<usize> {
+            self.0
+        }
+        fn cancelled_prompt_grid(&self) -> Option<usize> {
+            self.1
+        }
+    });
+
+    #[test]
+    fn equal_mark_needs_the_seal_grid() {
+        let tokens = [0; 2048];
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(Some(mark), grid), &tokens[..n]);
+        assert_eq!(keep(1792, Some(512), 1792), None);
+        assert_eq!(keep(1357, Some(16), 1357), None);
+        assert_eq!(keep(1792, None, 1792), None);
+        assert_eq!(keep(2048, Some(512), 2048), Some(2048));
+        assert_eq!(keep(1792, Some(16), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(1), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(512), 2000), Some(1792));
     }
 
     /// Its drafter declines every request.

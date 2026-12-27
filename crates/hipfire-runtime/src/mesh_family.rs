@@ -471,8 +471,8 @@ pub trait MeshLanes {
     fn mark_for(&self, _ran: &[u32]) -> Option<usize> {
         None
     }
-    /// Positions where a parked prompt can resume without a turn mark.
-    /// `None` refuses all unmarked prefixes; the default permits every row.
+    /// Positions where a parked prompt can resume without a rewind.
+    /// `None` requires a rewind; the default permits every row.
     fn cancelled_prompt_grid(&self) -> Option<usize> {
         Some(1)
     }
