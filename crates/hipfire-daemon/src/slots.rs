@@ -550,21 +550,18 @@ fn resolve_swap_policy(process: &hipfire_config::ProcessConfig) -> (u64, u64, Pa
 }
 
 impl SlotBackend {
-    /// CPU preflight then GPU load. Called only when experimental_multi_slot load is requested.
+    /// Load after CPU preflight. Called only when experimental_multi_slot is requested.
     /// `kv_mode_raw`/`kv_backend` are the load's effective KV selector and
     /// backend (already gated by `validate_load_caps` to the static tier
     /// ladder and `legacy`); they ride into `EngineConfig` so `Rig::build`
     /// fails closed if a tier-less or non-legacy value arrives.
     ///
-    /// `vision_mode` / `vision` are the load's resolved vision-tower ladder
-    /// (`params.vision_mode` + `params.vision`/`HIPFIRE_VISION_SIDECAR`,
-    /// already gated by the caller). They exist because the multi-slot route
-    /// used to resolve the `.vl` sibling on its own, ignoring both — so a VL
-    /// trunk paid the tower's ~1 GB under the documented text-only default,
-    /// and an explicit `serve --vision` was dropped here.
+    /// `vision_mode` is the caller's resolved vision-tower ladder.
+    /// `preflight` carries the sidecar resolved before teardown.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         model_path: &str,
+        preflight: Preflight,
         n_slots: usize,
         cap_tokens: usize,
         prefill_chunk: usize,
@@ -578,11 +575,8 @@ impl SlotBackend {
         dflash_draft: Option<PathBuf>,
         dflash_required: bool,
         vision_mode: &str,
-        vision: Option<String>,
         max_batch_tokens_override: Option<usize>,
     ) -> Result<Self, String> {
-        // CPU preflight: open HFQ, arch, VL, config, tokenizer.
-        let preflight = cpu_preflight(model_path, vision_mode, vision.as_deref())?;
         let arch_id = preflight.arch_id;
         let arch_str = preflight.arch_str.clone();
         // The engine applies the same gate to its depth (`SlotEngine::spawn`);
@@ -2105,7 +2099,7 @@ impl Drop for SlotGuard<'_> {
 
 // ── CPU preflight ────────────────────────────────────────────────────────────
 
-struct Preflight {
+pub(super) struct Preflight {
     /// Raw HFQ arch id — the factory's dispatch key (5|6 = qwen3_5 today).
     arch_id: u32,
     arch_str: String,
@@ -2128,7 +2122,7 @@ struct Preflight {
     rec_top_p: Option<f32>,
 }
 
-fn cpu_preflight(
+pub(super) fn cpu_preflight(
     model_path: &str,
     vision_mode: &str,
     vision: Option<&str>,
