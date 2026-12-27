@@ -1152,23 +1152,30 @@ def seal_self_test():
         Path(f"{tape}.complete").write_text(f"inv {good}\n")
         assert sealed_tape(tape, "inv", time.monotonic()) == b"x\n"
         # The two tapes share one wait: the output seal arrives at 0.6 s, the request seal never.
-        # A separate wait for each tape would end at 1.6 s, not at 1.0 s.
+        # A separate wait for each tape would end at 1.6 s, not at 1.0 s. A fake clock replaces `time`.
+        # Only the sleeps of sealed_tape move it, so host load cannot delay the seal (HIPF-1949).
         wire = d / "w.jsonl"
         wire.write_bytes(b"y\n")
         Path(f"{wire}.in").write_bytes(b"z\n")
         seal = "inv " + hashlib.sha256(b"y\n").hexdigest() + "\n"
-        timer = threading.Timer(0.6, Path(f"{wire}.complete").write_text, [seal])
-        start = time.monotonic()
-        timer.start()
+        now = 0.0
+
+        def sleep(s):
+            nonlocal now
+            if now < 0.6 <= now + s:
+                Path(f"{wire}.complete").write_text(seal)
+            now += s
+        old_time = time
         try:
+            globals()["time"] = types.SimpleNamespace(monotonic=lambda: now, sleep=sleep)
             sealed_capture(wire, "inv", wait=1.0)
         except ValueError as err:
             assert "w.jsonl.in: capture did not complete" in str(err), err
         else:
             raise AssertionError("a capture without a request seal was accepted")
         finally:
-            timer.join()
-        assert 0.9 < time.monotonic() - start < 1.3, time.monotonic() - start
+            globals()["time"] = old_time
+        assert 1.0 <= now < 1.1, now
 
 
 def self_test():
