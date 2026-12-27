@@ -54,6 +54,17 @@ pub(super) enum MediaPrep {
     DeviceError(String),
 }
 
+/// Classify a [`VisionEncodeError`]: `Validation` preserves live GPU/KV state,
+/// `Device` triggers fail-closed rollback, and `Err` (`TerminalSync`) means the
+/// caller must exit.
+pub(super) fn classify_encode_error(err: VisionEncodeError) -> Result<MediaPrep, String> {
+    match err {
+        VisionEncodeError::Validation(e) => Ok(MediaPrep::Validation(e)),
+        VisionEncodeError::Device(e) => Ok(MediaPrep::DeviceError(e)),
+        VisionEncodeError::TerminalSync(e) => Err(e),
+    }
+}
+
 /// Validate that an encoded visual tensor has the exact expected element count
 /// and at least the required backing byte size (pooled GPU buffers may exceed
 /// `expected_elems * 4`, never be smaller).
@@ -331,22 +342,20 @@ pub(super) fn prepare_prefill_media(
                 free_encoded(gpu, encoded);
                 return MediaPrep::Aborted;
             }
-            Err(VisionEncodeError::TerminalSync(msg)) => {
-                // Outstanding, uncancelled GPU work: report, flush and exit
-                // WITHOUT GPU cleanup, as legacy; the supervisor restarts.
-                eprintln!("[engine/vl] {msg}");
-                emit_active_attempt_error(stdout, Some(id), &msg, "internal", false, false);
-                let _ = stdout.flush();
-                std::process::exit(1);
-            }
-            Err(VisionEncodeError::Validation(err)) => {
-                free_encoded(gpu, encoded);
-                return MediaPrep::Validation(err);
-            }
-            Err(VisionEncodeError::Device(err)) => {
-                free_encoded(gpu, encoded);
-                return MediaPrep::DeviceError(err);
-            }
+            Err(err) => match classify_encode_error(err) {
+                Ok(prep) => {
+                    free_encoded(gpu, encoded);
+                    return prep;
+                }
+                Err(msg) => {
+                    // Outstanding, uncancelled GPU work: report, flush and exit
+                    // WITHOUT GPU cleanup, as legacy; the supervisor restarts.
+                    eprintln!("[engine/vl] {msg}");
+                    emit_active_attempt_error(stdout, Some(id), &msg, "internal", false, false);
+                    let _ = stdout.flush();
+                    std::process::exit(1);
+                }
+            },
         }
     }
 
@@ -649,10 +658,26 @@ mod tests {
         assert_eq!(vision_route_label(GenerationRoute::QwenAr), "qwen_ar");
     }
 
-    /// Fake encoder: records the `sole_image` flag of each call, then answers
-    /// with `reply`.
+    #[test]
+    fn classify_encode_error_preserves_validation_device_and_terminal_boundary() {
+        let classify = |e| match classify_encode_error(e) {
+            Ok(MediaPrep::Validation(m)) => format!("validation {m}"),
+            Ok(MediaPrep::DeviceError(m)) => format!("device {m}"),
+            Ok(_) => unreachable!(),
+            Err(m) => format!("exit {m}"),
+        };
+        let v = VisionEncodeError::Validation("corrupt png".into());
+        assert_eq!(classify(v), "validation corrupt png");
+        let d = VisionEncodeError::Device("hip launch failed".into());
+        assert_eq!(classify(d), "device hip launch failed");
+        let t = VisionEncodeError::TerminalSync("sync timed out".into());
+        assert_eq!(classify(t), "exit sync timed out");
+    }
+
+    /// Fake encoder: records the `sole_image` flag and the payload of each
+    /// call, then answers with `reply`.
     struct RecordingEncoder {
-        sole: std::sync::Mutex<Vec<bool>>,
+        calls: std::sync::Mutex<Vec<(bool, ImageFingerprint)>>,
         reply: fn() -> Result<Option<GpuTensor>, VisionEncodeError>,
     }
 
@@ -666,11 +691,14 @@ mod tests {
         fn encode(
             &self,
             _: &mut Gpu,
-            _: &ImagePayload,
+            payload: &ImagePayload,
             sole_image: bool,
             _: &dyn Fn() -> bool,
         ) -> Result<Option<GpuTensor>, VisionEncodeError> {
-            self.sole.lock().unwrap().push(sole_image);
+            self.calls
+                .lock()
+                .unwrap()
+                .push((sole_image, payload.fingerprint));
             (self.reply)()
         }
     }
@@ -713,7 +741,7 @@ mod tests {
         images: usize,
         reused: usize,
         reply: fn() -> Result<Option<GpuTensor>, VisionEncodeError>,
-    ) -> (MediaPrep, Vec<bool>) {
+    ) -> (MediaPrep, Vec<(bool, ImageFingerprint)>) {
         let slot = 999u32;
         let fps: Vec<_> = (0..images)
             .map(|i| ImageFingerprint::from_bytes(&[i as u8]))
@@ -749,7 +777,7 @@ mod tests {
             })
             .collect();
         let model = EncoderModel(RecordingEncoder {
-            sole: Default::default(),
+            calls: Default::default(),
             reply,
         });
         let prep = prepare_prefill_media(
@@ -761,7 +789,7 @@ mod tests {
             reused,
             "hipf-1701-sole-image",
         );
-        (prep, model.0.sole.into_inner().unwrap())
+        (prep, model.0.calls.into_inner().unwrap())
     }
 
     #[test]
@@ -769,10 +797,12 @@ mod tests {
     fn prepare_prefill_media_flags_the_sole_new_image_and_maps_encode_errors() {
         let mut gpu = Gpu::init().unwrap();
         // Image 0 fills slots 2..6 (after its start token), so 6 reused tokens cache it.
-        for (images, reused, sole) in [(2, 0, false), (2, 6, true), (1, 0, true)] {
-            let (prep, flags) = prepare_with(&mut gpu, images, reused, || Ok(None));
+        for (images, reused, sole, image) in [(2, 0, false, 0u8), (2, 6, true, 1), (1, 0, true, 0)]
+        {
+            let (prep, calls) = prepare_with(&mut gpu, images, reused, || Ok(None));
             assert!(matches!(prep, MediaPrep::Aborted));
-            assert_eq!(flags, vec![sole], "{images} images, {reused} reused");
+            let want = (sole, ImageFingerprint::from_bytes(&[image]));
+            assert_eq!(calls, vec![want], "{images} images, {reused} reused");
         }
         let (prep, _) = prepare_with(&mut gpu, 1, 0, || {
             Err(VisionEncodeError::Validation("corrupt png".into()))

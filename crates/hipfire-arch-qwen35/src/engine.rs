@@ -3084,24 +3084,28 @@ mod tests {
 
     #[test]
     fn image_prefill_scope_returns_the_plan_and_embeddings_on_every_exit() {
-        let mut backing = [0f32; 8];
-        let ptr = backing.as_mut_ptr().cast::<std::ffi::c_void>();
-        // A borrowed host address: the scope only moves the tensor, never reads it.
-        let buf =
-            unsafe { hip_bridge::DeviceBuffer::from_raw(ptr, std::mem::size_of_val(&backing)) };
+        // Metadata-only tensors: the scope moves them and never reads them.
+        let fake = |addr: usize| GpuTensor {
+            buf: unsafe { hip_bridge::DeviceBuffer::metadata_only(addr as *mut _, 32) },
+            shape: vec![1, 8],
+            dtype: rdna_compute::DType::F32,
+        };
+        let ptr = 0x1000 as *mut std::ffi::c_void;
         let mut vl = VlPrefill {
             plan: Some(VlPlan::new(Vec::new(), 0, 4, None).unwrap()),
-            embeds: Some(GpuTensor {
-                buf,
-                shape: vec![1, 8],
-                dtype: rdna_compute::DType::F32,
-            }),
+            embeds: Some(fake(ptr as usize)),
             host: None,
         };
         let embeds_back = |vl: &VlPrefill| vl.embeds.as_ref().map(|t| t.buf.as_ptr()) == Some(ptr);
-        // A forward error inside the scope.
+        // A forward error inside the scope. A second entry there is refused
+        // and hands its own embeddings back.
         let err = vl.in_scope(8, || {
             assert!(vl_prefill::is_active());
+            let plan = VlPlan::new(Vec::new(), 0, 4, None).unwrap();
+            let Err((_, _, Some(t))) = vl_prefill::enter(plan, Some(fake(0x2000)), 8) else {
+                panic!("a nested scope must be refused with its embeddings");
+            };
+            assert_eq!(t.buf.as_ptr() as usize, 0x2000);
             Err("forward failed".into())
         });
         assert_eq!(err, Err("forward failed".to_string()));
