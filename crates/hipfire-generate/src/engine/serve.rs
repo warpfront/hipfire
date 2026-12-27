@@ -4963,6 +4963,18 @@ mod tests {
         assert_eq!(wire[0]["rolled_back"], true);
     }
 
+    /// A malformed tool call that quotes "out of memory" stays `validation`
+    /// in the batch: its class is never read from its text.
+    #[test]
+    fn a_batch_validation_error_quoting_out_of_memory_keeps_its_class() {
+        let end = End::Failed("malformed tool call: out of memory".into(), "validation");
+        let wire = publish_with_retry("hipf1983-validation-oom", end);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["class"], "validation");
+        assert_eq!(wire[0]["retryable"], false);
+        assert_eq!(wire[0]["message"], "malformed tool call: out of memory");
+    }
+
     /// Every exit but a failed finish keeps its settle: a commit ends with
     /// nothing, a cancel cancels, a driver failure is an engine fault.
     #[test]
