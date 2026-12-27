@@ -1,0 +1,3 @@
+### Engine loop: Qwen3.5-VL image turns on the shared vision seam
+
+- **Added: `hipfire serve` batches Qwen3.5-VL image chats on the engine scheduler (HIPF-1953).** The daemon load ack reports `continuous_batch_images` when the staged engine lanes take image requests (`ArchModel::engine_lanes_take_images` under an explicit `engine` loop, the rule of the daemon admission). With the flag, the gateway admits an image chat (`image_url` parts in `messages`, or `image_base64`) as batch-eligible and sets `serve_continuous_batch`. Before, the gateway kept every image request sequential, so it took the singleton route. Tools, logprobs, adaptive KV and the other refusals do not change.

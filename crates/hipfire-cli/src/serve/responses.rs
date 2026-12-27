@@ -931,7 +931,8 @@ mod tests {
             None,
             Some("qwen3_5"),
             true,
-            true
+            true,
+            false
         ));
     }
 

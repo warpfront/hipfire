@@ -3109,12 +3109,7 @@ fn engine_lane_request_eligible(
     // Image requests take the scheduler only on a family that opts in, under
     // an explicit `engine` loop as the singleton vision route; that route
     // refuses `min_tokens`, so such a request stays out of the batch.
-    let images = m
-        .state
-        .as_deref()
-        .is_some_and(|s| s.engine_lanes_take_images())
-        && crate::engine::runs_on_engine_explicit(route)
-        && !request_sets_min_tokens(msg);
+    let images = engine_lanes_take_images(m, route) && !request_sets_min_tokens(msg);
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
@@ -3144,6 +3139,17 @@ fn raon_dflash_lane_admits(sampling: &hipfire_engine::scheduler::BatchSampling) 
         && sampling.repeat_penalty == 1.0
         && sampling.presence_penalty == 0.0
         && sampling.frequency_penalty == 0.0
+}
+
+/// Whether the engine lanes of `route` take image requests: the family opts in
+/// (`ArchModel::engine_lanes_take_images`) and the loop is an explicit
+/// `engine`, as for the singleton vision route. The load ack reports it as
+/// `continuous_batch_images`, so the gateway batches image chats.
+fn engine_lanes_take_images(m: &LoadedModel, route: GenerationRoute) -> bool {
+    m.state
+        .as_deref()
+        .is_some_and(|s| s.engine_lanes_take_images())
+        && crate::engine::runs_on_engine_explicit(route)
 }
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
@@ -3538,6 +3544,9 @@ fn vmm_engine_lane_ack(
         slots,
         row_budget,
         p.max_batch_tokens,
+    );
+    v["continuous_batch_images"] = serde_json::json!(
+        engine_lanes_route(m).is_some_and(|route| engine_lanes_take_images(m, route))
     );
     if m.arch_id == hipfire_arch_raon::ARCH_ID {
         let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());

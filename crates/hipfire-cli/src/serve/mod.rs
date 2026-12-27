@@ -526,6 +526,9 @@ pub(crate) struct ServeRuntime {
     /// batch lanes render appended multi-turn text chats, so HTTP admission may
     /// batch them. Typed capability; the route name is never consulted.
     pub(crate) continuous_batch_history: bool,
+    /// Daemon load ack reported `continuous_batch_images`: its batch lanes
+    /// take image chat requests, so HTTP admission may batch them.
+    pub(crate) continuous_batch_images: bool,
     pub(crate) current_max_seq: u64,
     pub(crate) cache_capable: bool,
     pub(crate) kv_override: Option<String>,
@@ -1246,7 +1249,8 @@ impl Drop for AdmissionGuard {
 ///
 /// Message shape follows the load ack. Routes without history capability admit
 /// one plain user turn. Routes with `continuous_batch_history_capable` admit
-/// multi-turn text chats. DeepSeek4 still refuses stop sequences because its
+/// multi-turn text chats, and with `continuous_batch_images` also image parts
+/// and `image_base64`. DeepSeek4 still refuses stop sequences because its
 /// engine lanes do not run the singleton stop matcher.
 pub(crate) fn is_batch_eligible_request(
     body: &serde_json::Value,
@@ -1254,6 +1258,7 @@ pub(crate) fn is_batch_eligible_request(
     current_arch: Option<&str>,
     daemon_batch_capable: bool,
     history_capable: bool,
+    images_capable: bool,
 ) -> bool {
     if !daemon_batch_capable {
         return false;
@@ -1301,12 +1306,12 @@ pub(crate) fn is_batch_eligible_request(
         return false;
     }
     // Images via explicit image_base64.
-    if body.get("image_base64").is_some() {
+    if body.get("image_base64").is_some() && !images_capable {
         return false;
     }
     // Message history shape depends on the batch route.
     if !(if history_capable {
-        batch_messages_are_text_chat(body)
+        batch_messages_are_text_chat(body, images_capable)
     } else {
         batch_messages_are_single_user(body)
     }) {
@@ -1341,13 +1346,21 @@ pub(crate) fn is_batch_eligible_request(
 /// `continuous_batch_history_capable` flag, valid only alongside
 /// `continuous_batch_capable`. Route names are not inspected.
 pub(crate) fn ack_history_capable(loaded: &serde_json::Value) -> bool {
-    let flag = |key: &str| {
-        loaded
-            .get(key)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
-    flag("continuous_batch_capable") && flag("continuous_batch_history_capable")
+    ack_flag(loaded, "continuous_batch_capable")
+        && ack_flag(loaded, "continuous_batch_history_capable")
+}
+
+/// Load-ack image capability: `continuous_batch_images`, valid only with
+/// [`ack_history_capable`] (image chats are history-shaped).
+pub(crate) fn ack_images_capable(loaded: &serde_json::Value) -> bool {
+    ack_history_capable(loaded) && ack_flag(loaded, "continuous_batch_images")
+}
+
+fn ack_flag(loaded: &serde_json::Value, key: &str) -> bool {
+    loaded
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Load-ack `reasoning_effort_probe_error`: `Some` only for a non-empty string,
@@ -1402,9 +1415,10 @@ pub(crate) fn batch_messages_are_single_user(body: &serde_json::Value) -> bool {
 /// `system`/`user`/`assistant` turn with plain string content and no non-empty
 /// `tool_calls`. Multi-turn text chats render through the same Jinja template
 /// on the VMM batch route. Tool turns/tool_calls (grammar-constrained sampling
-/// and the tool parser are not per-row in the batch executor) and
-/// multipart/image content (vision path) stay sequential.
-pub(crate) fn batch_messages_are_text_chat(body: &serde_json::Value) -> bool {
+/// and the tool parser are not per-row in the batch executor) stay sequential.
+/// Multipart content stays sequential unless `images`: then an array of only
+/// `text` and `image_url` parts is admitted (lanes that take images).
+pub(crate) fn batch_messages_are_text_chat(body: &serde_json::Value, images: bool) -> bool {
     let Some(messages) = body.get("messages") else {
         return true;
     };
@@ -1423,7 +1437,19 @@ pub(crate) fn batch_messages_are_text_chat(body: &serde_json::Value) -> bool {
                 return false;
             }
         }
-        matches!(m.get("content"), Some(serde_json::Value::String(_)))
+        match m.get("content") {
+            Some(serde_json::Value::String(_)) => true,
+            Some(serde_json::Value::Array(parts)) => {
+                images
+                    && parts.iter().all(|part| {
+                        matches!(
+                            part.get("type").and_then(serde_json::Value::as_str),
+                            Some("text" | "image_url")
+                        )
+                    })
+            }
+            _ => false,
+        }
     })
 }
 
@@ -2218,6 +2244,7 @@ pub(crate) fn serve_foreground(
             current_reasoning_efforts: Vec::new(),
             continuous_batch_capable: false,
             continuous_batch_history: false,
+            continuous_batch_images: false,
             current_max_seq: 0,
             cache_capable: false,
             kv_override: args.kv_mode.clone(),
@@ -2756,6 +2783,7 @@ impl ServeRuntime {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             self.continuous_batch_history = ack_history_capable(&loaded);
+            self.continuous_batch_images = ack_images_capable(&loaded);
             self.current_max_seq = loaded
                 .get("max_seq")
                 .and_then(serde_json::Value::as_u64)
@@ -2908,6 +2936,7 @@ impl ServeRuntime {
         self.current_reasoning_efforts = Vec::new();
         self.continuous_batch_capable = false;
         self.continuous_batch_history = false;
+        self.continuous_batch_images = false;
         self.current_max_seq = 0;
         self.cache_capable = false;
         self.resident_model = None;
@@ -4225,6 +4254,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Eligible: absent messages (prompt path) for Qwen.
@@ -4234,6 +4264,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Eligible: empty messages array for Qwen.
@@ -4243,6 +4274,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Tools disqualify.
@@ -4252,6 +4284,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Image / multipart content disqualifies.
@@ -4261,6 +4294,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Multipart text-only array content also disqualifies (must be plain string).
@@ -4270,6 +4304,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // system+user history disqualifies.
@@ -4282,6 +4317,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // user+assistant multi-turn disqualifies.
@@ -4294,6 +4330,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Tool-call content on the sole message disqualifies.
@@ -4307,6 +4344,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Qwen tp=4 pure EP is eligible when daemon admits batch.
@@ -4317,6 +4355,7 @@ mod tests {
             Some(4),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // Qwen tp=2 (and any non-1/non-4) disqualifies.
@@ -4326,6 +4365,7 @@ mod tests {
             Some(2),
             Some("qwen35"),
             true,
+            false,
             false
         ));
         // DeepSeek4 single-turn requests use the same staged batch authority.
@@ -4335,6 +4375,7 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
+            false,
             false
         ));
         // Daemon load says batch incapable: HTTP admission must not invent it.
@@ -4344,6 +4385,7 @@ mod tests {
             &body,
             Some(1),
             Some("qwen35"),
+            false,
             false,
             false
         ));
@@ -4355,6 +4397,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // Eligible: absent messages for LFM.
@@ -4364,6 +4407,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // Eligible: empty messages for LFM.
@@ -4373,6 +4417,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // LFM rejects system+user the same way.
@@ -4385,6 +4430,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // LFM rejects user+assistant.
@@ -4397,6 +4443,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // LFM rejects tool-call content.
@@ -4410,6 +4457,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // LFM rejects image/multipart content.
@@ -4422,6 +4470,7 @@ mod tests {
             Some(1),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // LFM tp=4 disqualifies (dense remains tp=1 only).
@@ -4432,6 +4481,7 @@ mod tests {
             Some(4),
             Some("lfm2"),
             true,
+            false,
             false
         ));
         // Daemon load says batch incapable: LFM HTTP admission must not invent it.
@@ -4441,6 +4491,7 @@ mod tests {
             &body,
             Some(1),
             Some("lfm2"),
+            false,
             false,
             false
         ));
@@ -4459,13 +4510,15 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
-            true
+            true,
+            false
         ));
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
     }
@@ -4483,13 +4536,15 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
-            true
+            true,
+            false
         ));
         assert!(!is_batch_eligible_request(
             &history,
             Some(1),
             Some("deepseek4"),
             true,
+            false,
             false
         ));
         let stop = serde_json::json!({"model":"deepseek4:671b","stop":["END"]});
@@ -4498,7 +4553,8 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
-            true
+            true,
+            false
         ));
         let tools = serde_json::json!({"model":"deepseek4:671b","tools":[{}]});
         assert!(!is_batch_eligible_request(
@@ -4506,7 +4562,8 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
-            true
+            true,
+            false
         ));
     }
     #[test]
@@ -4527,7 +4584,8 @@ mod tests {
             Some(1),
             Some("qwen4"),
             true,
-            ack_history_capable(&fn_lanes)
+            ack_history_capable(&fn_lanes),
+            false
         ));
         // A route without the capability keeps the single-user-turn rule.
         let unsupported = serde_json::json!({
@@ -4540,7 +4598,8 @@ mod tests {
             Some(1),
             Some("qwen4"),
             true,
-            ack_history_capable(&unsupported)
+            ack_history_capable(&unsupported),
+            false
         ));
         // Capability without batch capability never admits.
         assert!(!ack_history_capable(&serde_json::json!({
@@ -4551,33 +4610,140 @@ mod tests {
 
     #[test]
     fn batch_messages_text_chat_shape() {
-        assert!(batch_messages_are_text_chat(&serde_json::json!({})));
+        assert!(batch_messages_are_text_chat(&serde_json::json!({}), false));
         assert!(batch_messages_are_text_chat(
-            &serde_json::json!({"messages":[]})
+            &serde_json::json!({"messages":[]}),
+            false
         ));
-        assert!(batch_messages_are_text_chat(&serde_json::json!({
-            "messages":[
-                {"role":"system","content":"sys"},
-                {"role":"user","content":"hi"},
-                {"role":"assistant","content":"hello","tool_calls":[]},
-                {"role":"user","content":"again"}
-            ]
+        assert!(batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":[
+                    {"role":"system","content":"sys"},
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","content":"hello","tool_calls":[]},
+                    {"role":"user","content":"again"}
+                ]
+            }),
+            false
+        ));
+        assert!(!batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":[{"role":"user","content":"hi"},{"role":"tool","content":"r"}]
+            }),
+            false
+        ));
+        assert!(!batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c0","type":"function","function":{"name":"x","arguments":"{}"}}]}]
+            }),
+            false
+        ));
+        assert!(!batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]
+            }),
+            false
+        ));
+        assert!(!batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":[{"role":"user"}]
+            }),
+            false
+        ));
+        assert!(!batch_messages_are_text_chat(
+            &serde_json::json!({
+                "messages":"hi"
+            }),
+            false
+        ));
+    }
+
+    #[test]
+    fn image_chat_batch_admission_follows_the_images_ack() {
+        let ack = |images: bool| {
+            serde_json::json!({
+                "continuous_batch_capable": true,
+                "continuous_batch_history_capable": true,
+                "continuous_batch_images": images
+            })
+        };
+        assert!(ack_images_capable(&ack(true)));
+        assert!(!ack_images_capable(&ack(false)));
+        // The image flag needs history capability.
+        assert!(!ack_images_capable(&serde_json::json!({
+            "continuous_batch_capable": true,
+            "continuous_batch_images": true
         })));
-        assert!(!batch_messages_are_text_chat(&serde_json::json!({
-            "messages":[{"role":"user","content":"hi"},{"role":"tool","content":"r"}]
-        })));
-        assert!(!batch_messages_are_text_chat(&serde_json::json!({
-            "messages":[{"role":"assistant","content":"x","tool_calls":[{"id":"c0","type":"function","function":{"name":"x","arguments":"{}"}}]}]
-        })));
-        assert!(!batch_messages_are_text_chat(&serde_json::json!({
-            "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]
-        })));
-        assert!(!batch_messages_are_text_chat(&serde_json::json!({
-            "messages":[{"role":"user"}]
-        })));
-        assert!(!batch_messages_are_text_chat(&serde_json::json!({
-            "messages":"hi"
-        })));
+        let image_part = serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA"}
+        });
+        let parts = serde_json::json!({"model": "qwen3.8:27b", "messages": [
+            {"role": "user", "content": [image_part, {"type": "text", "text": "What is this?"}]},
+            {"role": "assistant", "content": "A square."},
+            {"role": "user", "content": "Which colour?"}
+        ]});
+        let base64 = serde_json::json!({"model": "qwen3.8:27b", "image_base64": "AAAA",
+            "messages": [{"role": "user", "content": "What is this?"}]});
+        for body in [&parts, &base64] {
+            assert!(is_batch_eligible_request(
+                body,
+                None,
+                Some("qwen3_5"),
+                true,
+                true,
+                true
+            ));
+            assert!(!is_batch_eligible_request(
+                body,
+                None,
+                Some("qwen3_5"),
+                true,
+                true,
+                false
+            ));
+        }
+        // Without history capability the image flag admits nothing.
+        assert!(!is_batch_eligible_request(
+            &parts,
+            None,
+            Some("qwen3_5"),
+            true,
+            false,
+            true
+        ));
+        // The other refusals stay with the flag set.
+        let mut tools = parts.clone();
+        tools["tools"] = serde_json::json!([{}]);
+        assert!(!is_batch_eligible_request(
+            &tools,
+            None,
+            Some("qwen3_5"),
+            true,
+            true,
+            true
+        ));
+        let mut adaptive = parts.clone();
+        adaptive["kv_adaptive"] = serde_json::json!("balanced");
+        assert!(!is_batch_eligible_request(
+            &adaptive,
+            None,
+            Some("qwen3_5"),
+            true,
+            true,
+            true
+        ));
+        let audio = serde_json::json!({"model": "qwen3.8:27b", "messages": [
+            {"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}
+        ]});
+        assert!(!is_batch_eligible_request(
+            &audio,
+            None,
+            Some("qwen3_5"),
+            true,
+            true,
+            true
+        ));
     }
 
     #[test]
@@ -4712,6 +4878,7 @@ mod tests {
             current_reasoning_efforts: vec!["xhigh".to_owned()],
             continuous_batch_capable: true,
             continuous_batch_history: false,
+            continuous_batch_images: false,
             current_max_seq: 32768,
             cache_capable: true,
             kv_override: Some("q8".to_owned()),

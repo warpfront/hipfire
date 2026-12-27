@@ -17842,6 +17842,7 @@ effort = "high"
                     current_reasoning_efforts: Vec::new(),
                     continuous_batch_capable: false,
                     continuous_batch_history: false,
+                    continuous_batch_images: false,
                     current_max_seq: 0,
                     cache_capable: false,
                     kv_override: None,
