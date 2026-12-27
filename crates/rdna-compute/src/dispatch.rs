@@ -1063,6 +1063,18 @@ pub enum DType {
     /// W2-G128 (qt=67): FWHT-128 rotated 2.125 bpw symmetric planar W2 routed down
     /// (`[codes: M*K/4][scales: M*(K/128)*2]`, `w = sc * (2*q - 3)`, 34 B/128 weights).
     W2G128,
+    /// NL3-G256 (qt=68): FWHT-256 rotated 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit
+    /// (`[codes: M*(K/128)*48][sub_u4: M*(K/128)*4][super_f16: M*(K/128)*2]`, 54 B/128 weights,
+    /// `G=16` sub-scales `(nib+1)/16`, int8 LUT `±{14,44,78,125}`).
+    NL3G256,
+    /// NL3-G128 (qt=69): FWHT-128 rotated 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit routed down.
+    NL3G128,
+    /// NL4-G256 (qt=70): FWHT-256 rotated 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit
+    /// (`[codes: M*(K/128)*64][sub_u4: M*(K/128)*4][super_f16: M*(K/128)*2]`, 70 B/128 weights,
+    /// `G=16` sub-scales `(nib+1)/16`, sign-magnitude int8 LUT `±{6,18,31,44,58,75,96,127}`).
+    NL4G256,
+    /// NL4-G128 (qt=71): FWHT-128 rotated 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit routed down.
+    NL4G128,
 }
 
 impl DType {
@@ -1140,7 +1152,11 @@ impl DType {
             | DType::W3G256
             | DType::W3G128
             | DType::W2G256
-            | DType::W2G128 => 1, // byte-level
+            | DType::W2G128
+            | DType::NL3G256
+            | DType::NL3G128
+            | DType::NL4G256
+            | DType::NL4G128 => 1, // byte-level
         }
     }
 
@@ -1166,6 +1182,8 @@ impl DType {
             DType::W5G256 | DType::W5G128 => grouped(128, 82),
             DType::W3G256 | DType::W3G128 => grouped(128, 50),
             DType::W2G256 | DType::W2G128 => grouped(128, 34),
+            DType::NL3G256 | DType::NL3G128 => grouped(128, 54),
+            DType::NL4G256 | DType::NL4G128 => grouped(128, 70),
             // qt=56: one byte per code; the 16-byte tensor header is not per-row.
             // qt=55 (`FP8E4M3B128`) is expert-blocked, not row-strided: `None`;
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
@@ -1260,18 +1278,38 @@ impl DType {
         matches!(self, DType::W2G256 | DType::W2G128)
     }
 
+    /// Whether this is one of the 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit G=16 formats
+    /// (`NL3G256` qt=68 gate/up, `NL3G128` qt=69 down; 54 B per 128 weights).
+    pub fn is_nl3(self) -> bool {
+        matches!(self, DType::NL3G256 | DType::NL3G128)
+    }
+
+    /// Whether this is one of the 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit G=16 formats
+    /// (`NL4G256` qt=70 gate/up, `NL4G128` qt=71 down; 70 B per 128 weights).
+    pub fn is_nl4(self) -> bool {
+        matches!(self, DType::NL4G256 | DType::NL4G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
     /// dtype, the launchers read the layout.
     pub fn shipped_layout(self) -> DType {
         match self {
-            DType::MQ4G256V2P | DType::W6G256 | DType::W5G256 | DType::W3G256 | DType::W2G256 => {
-                DType::MQ4G256V2
-            }
-            DType::MQ4G128V2P | DType::W6G128 | DType::W5G128 | DType::W3G128 | DType::W2G128 => {
-                DType::MQ4G128V2
-            }
+            DType::MQ4G256V2P
+            | DType::W6G256
+            | DType::W5G256
+            | DType::W3G256
+            | DType::W2G256
+            | DType::NL3G256
+            | DType::NL4G256 => DType::MQ4G256V2,
+            DType::MQ4G128V2P
+            | DType::W6G128
+            | DType::W5G128
+            | DType::W3G128
+            | DType::W2G128
+            | DType::NL3G128
+            | DType::NL4G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1814,6 +1852,10 @@ pub enum Qwen4ExpertLayout {
     W5,
     /// 2.125 bpw symmetric planar `W2G256` / `W2G128` (qt66/qt67).
     W2,
+    /// 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit G=16 `NL3G256` / `NL3G128` (qt68/qt69).
+    Nl3,
+    /// 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit G=16 `NL4G256` / `NL4G128` (qt70/qt71).
+    Nl4,
 }
 
 impl Qwen4ExpertLayout {
@@ -1825,13 +1867,18 @@ impl Qwen4ExpertLayout {
             DType::W6G256 | DType::W6G128 => Self::W6,
             DType::W5G256 | DType::W5G128 => Self::W5,
             DType::W2G256 | DType::W2G128 => Self::W2,
+            DType::NL3G256 | DType::NL3G128 => Self::Nl3,
+            DType::NL4G256 | DType::NL4G128 => Self::Nl4,
             _ => Self::Mq4,
         }
     }
 
-    /// Whether this layout uses a non-MQ4 codec (`W2`, `W3`, `W5`, or `W6`).
+    /// Whether this layout uses a non-MQ4 codec (`W2`, `W3`, `W5`, `W6`, `NL3`, or `NL4`).
     pub const fn is_non_mq4(self) -> bool {
-        matches!(self, Self::W3 | Self::W6 | Self::W5 | Self::W2)
+        matches!(
+            self,
+            Self::W3 | Self::W6 | Self::W5 | Self::W2 | Self::Nl3 | Self::Nl4
+        )
     }
 }
 

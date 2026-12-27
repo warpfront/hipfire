@@ -12820,3 +12820,23 @@ pub const QWEN4_MOE_EP_A8_W2_SRC: &str = concat!(
 /// Single-row and batched MoE GEMV kernels for `W2G256` / `W2G128` (2.125 bpw planar W2) on gfx1201.
 pub const GEMV_W2_MOE_K8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemv_w2_moe_k8.gfx12.hip");
+/// 3.375 bpw non-uniform Gaussian Lloyd-Max + G=16 u4 sub-scale planar NL3 (`NL3G256` qt=68 /
+/// `NL3G128` qt=69) A8 grouped MoE WMMA kernels on gfx1201.
+pub const QWEN4_MOE_EP_A8_NL3_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_nl3.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `NL3G256` / `NL3G128` (3.375 bpw NL3) on gfx1201.
+pub const GEMV_NL3_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_nl3_moe_k8.gfx12.hip");
+/// 4.375 bpw non-uniform Gaussian Lloyd-Max + G=16 u4 sub-scale planar NL4 (`NL4G256` qt=70 /
+/// `NL4G128` qt=71) A8 grouped MoE WMMA kernels on gfx1201.
+pub const QWEN4_MOE_EP_A8_NL4_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_nl4.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for `NL4G256` / `NL4G128` (4.375 bpw NL4) on gfx1201.
+pub const GEMV_NL4_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_nl4_moe_k8.gfx12.hip");

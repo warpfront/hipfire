@@ -156,6 +156,10 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::W5G128
             | DType::W2G256
             | DType::W2G128
+            | DType::NL3G256
+            | DType::NL3G128
+            | DType::NL4G256
+            | DType::NL4G128
     )
 }
 
@@ -348,6 +352,10 @@ fn qwen4_quant_source() -> DTypeConstraint {
         DType::W5G128,
         DType::W2G256,
         DType::W2G128,
+        DType::NL3G256,
+        DType::NL3G128,
+        DType::NL4G256,
+        DType::NL4G128,
     ])
 }
 
@@ -3238,6 +3246,8 @@ impl Qwen4Weights {
                     || tensor.dtype.is_w3()
                     || tensor.dtype.is_w5()
                     || tensor.dtype.is_w6()
+                    || tensor.dtype.is_nl3()
+                    || tensor.dtype.is_nl4()
                 {
                     continue;
                 }
@@ -6011,6 +6021,10 @@ mod tests {
             DType::W5G128,
             DType::W2G256,
             DType::W2G128,
+            DType::NL3G256,
+            DType::NL3G128,
+            DType::NL4G256,
+            DType::NL4G128,
         ]);
         let col = ShardPolicy::ColumnShard { axis: 0 };
         let rep = ShardPolicy::Replicate;

@@ -55,10 +55,11 @@ const CODEC_W6: u8 = 1;
 const CODEC_W5: u8 = 2;
 const CODEC_W3: u8 = 4;
 const CODEC_W2: u8 = 5;
+const CODEC_NL3: u8 = 6;
+const CODEC_NL4: u8 = 7;
 
 /// Explicit per-matrix codec tag stored in `QXC1` v5 (and inferred for v1-v3).
-/// Keeps 2-bit W2, 3-bit W3, and 4-bit MQ4 distinct so a W2/W3 solve can never silently
-/// pack into MQ4.
+/// Keeps 2-bit W2, 3-bit W3, 4-bit MQ4, and non-uniform G=16 NL3/NL4 distinct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MatrixCodec {
     Mq4,
@@ -66,6 +67,8 @@ pub(crate) enum MatrixCodec {
     W5,
     W3,
     W2,
+    Nl3,
+    Nl4,
 }
 
 impl MatrixCodec {
@@ -76,6 +79,8 @@ impl MatrixCodec {
             Self::W5 => CODEC_W5,
             Self::W3 => CODEC_W3,
             Self::W2 => CODEC_W2,
+            Self::Nl3 => CODEC_NL3,
+            Self::Nl4 => CODEC_NL4,
         }
     }
 
@@ -86,18 +91,28 @@ impl MatrixCodec {
             CODEC_W5 => Ok(Self::W5),
             CODEC_W3 => Ok(Self::W3),
             CODEC_W2 => Ok(Self::W2),
+            CODEC_NL3 => Ok(Self::Nl3),
+            CODEC_NL4 => Ok(Self::Nl4),
             other => Err(format!("unknown QXC1 v5 matrix codec tag {other}")),
         }
     }
 
     pub(crate) fn from_bits(bits: u8) -> Result<Self, String> {
-        match bits {
-            2 => Ok(Self::W2),
-            3 => Ok(Self::W3),
-            4 => Ok(Self::Mq4),
-            5 => Ok(Self::W5),
-            6 => Ok(Self::W6),
-            _ => Err(format!("unsupported codec bit width {bits}")),
+        Self::from_bits_mode(bits, false)
+    }
+
+    pub(crate) fn from_bits_mode(bits: u8, nl: bool) -> Result<Self, String> {
+        match (bits, nl) {
+            (2, false) => Ok(Self::W2),
+            (3, false) => Ok(Self::W3),
+            (3, true) => Ok(Self::Nl3),
+            (4, false) => Ok(Self::Mq4),
+            (4, true) => Ok(Self::Nl4),
+            (5, false) => Ok(Self::W5),
+            (6, false) => Ok(Self::W6),
+            _ => Err(format!(
+                "unsupported codec combination bits={bits}, nl={nl}"
+            )),
         }
     }
 
@@ -108,6 +123,8 @@ impl MatrixCodec {
             Self::W5 => "W5",
             Self::W3 => "W3",
             Self::W2 => "W2",
+            Self::Nl3 => "NL3",
+            Self::Nl4 => "NL4",
         }
     }
 }
@@ -212,6 +229,79 @@ impl MatrixCodes {
         codes: &[u8],
     ) -> Result<Self, String> {
         Self::from_nibble_codes(rows, k, scales, codes, 3, MatrixCodec::W2)
+    }
+
+    /// Build from unpacked 3-bit NL3 codes (`0..=7`), per-128 f16 super-scales, and per-128
+    /// `sub_u4` (`8 x u4` sub-scales for G=16).
+    pub(crate) fn from_codes_nl3(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        sub_u4: &[u32],
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_nl_codes(rows, k, scales, sub_u4, codes, 7, MatrixCodec::Nl3)
+    }
+
+    /// Build from unpacked 4-bit NL4 sign-magnitude codes (`0..=15`), per-128 f16 super-scales,
+    /// and per-128 `sub_u4` (`8 x u4` sub-scales for G=16).
+    pub(crate) fn from_codes_nl4(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        sub_u4: &[u32],
+        codes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_nl_codes(rows, k, scales, sub_u4, codes, 15, MatrixCodec::Nl4)
+    }
+
+    fn from_nl_codes(
+        rows: usize,
+        k: usize,
+        scales: Vec<u16>,
+        sub_u4: &[u32],
+        codes: &[u8],
+        max_code: u8,
+        codec: MatrixCodec,
+    ) -> Result<Self, String> {
+        let count = Self::checked_count(rows, k)?;
+        let groups = count / GROUP;
+        if scales.len() != groups || sub_u4.len() != groups {
+            return Err(format!(
+                "NL scales={} sub_u4={} for {rows}x{k}, expected {groups}",
+                scales.len(),
+                sub_u4.len()
+            ));
+        }
+        if codes.len() != count {
+            return Err(format!(
+                "{} codes for a {rows}x{k} matrix, expected {count}",
+                codes.len()
+            ));
+        }
+        if let Some(bad) = codes.iter().position(|&code| code > max_code) {
+            return Err(format!(
+                "code {} at index {bad} exceeds max {max_code} for {}",
+                codes[bad],
+                codec.name()
+            ));
+        }
+        let nibbles = codes
+            .chunks_exact(2)
+            .map(|pair| pair[0] | (pair[1] << 4))
+            .collect();
+        let mut hi2 = Vec::with_capacity(groups * 4);
+        for &su in sub_u4 {
+            hi2.extend_from_slice(&su.to_le_bytes());
+        }
+        Ok(Self {
+            rows,
+            k,
+            codec,
+            scales,
+            nibbles,
+            hi2,
+        })
     }
 
     fn from_nibble_codes(
@@ -634,6 +724,116 @@ impl MatrixCodes {
         }
         Ok(out)
     }
+
+    /// 3.375 bpw non-uniform Gaussian Lloyd-Max + G=16 u4_shift planar NL3 (`NL3G256`/`NL3G128`):
+    /// `[codes: M*(K/128)*48 B][sub_u4: M*(K/128)*4 B][super_f16: M*(K/128)*2 B]` (54 B/128).
+    pub(crate) fn pack_nl3(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::Nl3 {
+            return Err(format!(
+                "cannot pack {} expert record into 3.375 bpw NL3",
+                self.codec.name()
+            ));
+        }
+        let count = self.rows * self.k;
+        let groups = count / GROUP;
+        let codes_bytes = groups * 48;
+        let subs_bytes = groups * 4;
+        let scales_bytes = groups * 2;
+        if self.hi2.len() != subs_bytes {
+            return Err(format!(
+                "record has {} sub_u4 bytes, expected {subs_bytes} for NL3",
+                self.hi2.len()
+            ));
+        }
+        let mut out = vec![0u8; codes_bytes + subs_bytes + scales_bytes];
+        let (codes_plane, rest) = out.split_at_mut(codes_bytes);
+        let (subs_plane, scales_plane) = rest.split_at_mut(subs_bytes);
+        subs_plane.copy_from_slice(&self.hi2);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "NL3 group {group} super-scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            let nib = &self.nibbles[group * 64..(group + 1) * 64];
+            let dst = &mut codes_plane[group * 48..(group + 1) * 48];
+            if scale_bits == 0 {
+                subs_plane[group * 4..group * 4 + 4].fill(0);
+                dst.fill(0);
+                continue;
+            }
+            for oct in 0..16 {
+                let mut c = [0u32; 8];
+                for p in 0..4 {
+                    let byte = nib[oct * 4 + p];
+                    let lo = u32::from(byte & 0x0f);
+                    let hi = u32::from(byte >> 4);
+                    if lo > 7 || hi > 7 {
+                        return Err(format!(
+                            "NL3 group {group} code exceeds 7 (lo={lo}, hi={hi})"
+                        ));
+                    }
+                    c[p * 2] = lo;
+                    c[p * 2 + 1] = hi;
+                }
+                let v = c[0]
+                    | (c[1] << 3)
+                    | (c[2] << 6)
+                    | (c[3] << 9)
+                    | (c[4] << 12)
+                    | (c[5] << 15)
+                    | (c[6] << 18)
+                    | (c[7] << 21);
+                dst[oct * 3] = (v & 0xFF) as u8;
+                dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 4.375 bpw non-uniform Gaussian Lloyd-Max + G=16 u4_shift planar NL4 (`NL4G256`/`NL4G128`):
+    /// `[codes: M*(K/128)*64 B][sub_u4: M*(K/128)*4 B][super_f16: M*(K/128)*2 B]` (70 B/128).
+    pub(crate) fn pack_nl4(&self) -> Result<Vec<u8>, String> {
+        if self.codec != MatrixCodec::Nl4 {
+            return Err(format!(
+                "cannot pack {} expert record into 4.375 bpw NL4",
+                self.codec.name()
+            ));
+        }
+        let count = self.rows * self.k;
+        let groups = count / GROUP;
+        let codes_bytes = groups * 64;
+        let subs_bytes = groups * 4;
+        let scales_bytes = groups * 2;
+        if self.hi2.len() != subs_bytes {
+            return Err(format!(
+                "record has {} sub_u4 bytes, expected {subs_bytes} for NL4",
+                self.hi2.len()
+            ));
+        }
+        let mut out = vec![0u8; codes_bytes + subs_bytes + scales_bytes];
+        let (codes_plane, rest) = out.split_at_mut(codes_bytes);
+        let (subs_plane, scales_plane) = rest.split_at_mut(subs_bytes);
+        codes_plane.copy_from_slice(&self.nibbles);
+        subs_plane.copy_from_slice(&self.hi2);
+        for group in 0..groups {
+            let scale_bits = self.scales[group];
+            if scale_bits != 0 && (scale_bits & 0x8000 != 0 || (scale_bits >> 10) & 0x1f == 0x1f) {
+                return Err(format!(
+                    "NL4 group {group} super-scale 0x{scale_bits:04x} is negative or not finite"
+                ));
+            }
+            scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            if scale_bits == 0 {
+                codes_plane[group * 64..(group + 1) * 64].fill(0);
+                subs_plane[group * 4..group * 4 + 4].fill(0);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `(scale, zero)` bits of a symmetric group: `z = f16(-8 s)`; a zero scale is
@@ -675,9 +875,8 @@ impl ExpertRecord {
                 CODEC_MQ4 => RECORD_VERSION,
                 CODEC_W6 => RECORD_VERSION_W6,
                 CODEC_W5 => RECORD_VERSION_W5,
-                // W3 and W2 always use QXC1 v5 so their explicit codec tags stay distinct from
-                // 4-bit MQ4 (`RECORD_VERSION = 1`).
-                CODEC_W3 | CODEC_W2 => RECORD_VERSION_MIXED,
+                // W3, W2, NL3, NL4 always use QXC1 v5 so their explicit codec tags stay distinct.
+                CODEC_W3 | CODEC_W2 | CODEC_NL3 | CODEC_NL4 => RECORD_VERSION_MIXED,
                 _ => unreachable!(),
             }
         } else {
@@ -714,7 +913,7 @@ impl ExpertRecord {
                 out.extend_from_slice(&scale.to_le_bytes());
             }
             out.extend_from_slice(&matrix.nibbles);
-            if matches!(tag, CODEC_W6 | CODEC_W5) {
+            if matches!(tag, CODEC_W6 | CODEC_W5 | CODEC_NL3 | CODEC_NL4) {
                 out.extend_from_slice(&matrix.hi2);
             }
         }
@@ -769,6 +968,7 @@ impl ExpertRecord {
                 MatrixCodec::Mq4 | MatrixCodec::W3 | MatrixCodec::W2 => (count / 2, 0),
                 MatrixCodec::W6 => (count / 2, count / 4),
                 MatrixCodec::W5 => (count / 2, count / 8),
+                MatrixCodec::Nl3 | MatrixCodec::Nl4 => (count / 2, (count / GROUP) * 4),
             };
             let end = position
                 .checked_add(scale_bytes + nibble_bytes + hi2_bytes)

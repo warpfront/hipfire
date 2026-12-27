@@ -8567,6 +8567,67 @@ impl Qwen4Bundle {
         self.spec_host_top1 = vec![0; top1_len];
         Ok(())
     }
+
+    /// Temporarily swap one layer's routed-expert `(gate_up, down)` runtime in VRAM
+    /// for in-place sensitivity probing (`qwen4_kld rco-probe`). Restores the original
+    /// layer and frees the temporary pointer tables before returning.
+    pub fn with_moe_layer_override<T>(
+        &mut self,
+        gpu: &mut Gpu,
+        layer: usize,
+        gate_up_override: Option<&GpuTensor>,
+        down_override: Option<&GpuTensor>,
+        f: impl FnOnce(&mut Self, &mut Gpu) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = match gate_up_override {
+            Some(t) => t,
+            None => self
+                .weights
+                .resident(&moe_w.experts_gate_up)
+                .map_err(|e| e.to_string())?,
+        };
+        let dn = match down_override {
+            Some(t) => t,
+            None => self
+                .weights
+                .resident(&moe_w.experts_down)
+                .map_err(|e| e.to_string())?,
+        };
+        let new_rt = crate::gpu_forward::Qwen4MoeLayerRuntime::from_moe_override(
+            gpu,
+            &self.weights,
+            moe_w,
+            layer,
+            &self.config,
+            gu,
+            dn,
+        )
+        .map_err(|e| e.to_string())?;
+        let old_rt = {
+            let exec = self
+                .execution
+                .as_mut()
+                .ok_or_else(|| "Qwen4Bundle execution is not initialized".to_string())?;
+            exec.moe[layer].replace(new_rt)
+        };
+        let result = f(self, gpu);
+        if let Some(exec) = self.execution.as_mut() {
+            let tmp = match old_rt {
+                Some(prev) => exec.moe[layer].replace(prev),
+                None => exec.moe[layer].take(),
+            };
+            if let Some(t) = tmp {
+                let _ = t.free_gpu(gpu);
+            }
+        }
+        result
+    }
 }
 
 #[cfg(test)]

@@ -5881,6 +5881,46 @@ impl Qwen4MoeLayerRuntime {
         )
     }
 
+    /// Single-device runtime with explicit `(gate_up, down)` GPU tensor overrides
+    /// (used by `qwen4_kld rco-probe` for fast in-VRAM per-layer sensitivity sweeps).
+    pub(crate) fn from_moe_override(
+        gpu: &mut Gpu,
+        weights: &Qwen4Weights,
+        moe: &MoeWeights,
+        layer_label: usize,
+        config: &Qwen4Config,
+        gate_up: &GpuTensor,
+        down: &GpuTensor,
+    ) -> Result<Self, Qwen4GpuForwardError> {
+        let mut rt = Self::build(
+            gpu,
+            weights,
+            moe,
+            layer_label,
+            config,
+            Qwen4ExpertTableLayout::Single,
+            None,
+            None,
+            true,
+            false,
+            crate::d2_default::PcieShare::Off,
+            crate::expert_tier_owners::ExpertReadView::Resident,
+            false,
+            Some((gate_up, down)),
+            None,
+        )?;
+        let sym = rt.verify_symmetric(gpu, config)?;
+        if !sym {
+            let _ = rt.free_gpu(gpu);
+            return Err(invalid(format!(
+                "layer {layer_label} override experts failed symmetric verification"
+            )));
+        }
+        rt.generic_a8 = true;
+        rt.generic_a4 = false;
+        Ok(rt)
+    }
+
     /// Single-device runtime: the layer's resident tensors hold every expert.
     pub(crate) fn from_moe(
         gpu: &mut Gpu,
@@ -6378,7 +6418,11 @@ impl Qwen4MoeLayerRuntime {
             || gate_up_dtype.is_w5()
             || down_dtype.is_w5()
             || gate_up_dtype.is_w2()
-            || down_dtype.is_w2();
+            || down_dtype.is_w2()
+            || gate_up_dtype.is_nl3()
+            || down_dtype.is_nl3()
+            || gate_up_dtype.is_nl4()
+            || down_dtype.is_nl4();
         if let Err(reason) = qwen4_wide_experts_arch_ok(gpu.arch_caps.is_gfx1201(), is_non_mq4) {
             return Err(invalid(format!(
                 "layer {layer_label} routed experts ({gate_up_dtype:?}/{down_dtype:?}): \
@@ -7797,12 +7841,16 @@ impl Qwen4MoeLayerRuntime {
             || self.resource_gate_up_dtype.is_w3()
             || self.resource_gate_up_dtype.is_w6()
             || self.resource_gate_up_dtype.is_w5()
-            || self.resource_gate_up_dtype.is_w2();
+            || self.resource_gate_up_dtype.is_w2()
+            || self.resource_gate_up_dtype.is_nl3()
+            || self.resource_gate_up_dtype.is_nl4();
         let dn_auto_sym = self.resource_down_dtype.is_mq4_planar()
             || self.resource_down_dtype.is_w3()
             || self.resource_down_dtype.is_w6()
             || self.resource_down_dtype.is_w5()
-            || self.resource_down_dtype.is_w2();
+            || self.resource_down_dtype.is_w2()
+            || self.resource_down_dtype.is_nl3()
+            || self.resource_down_dtype.is_nl4();
         if gu_auto_sym && dn_auto_sym {
             // DESIGN F1 (planar), W2, W3, W5, and W6 are symmetric by construction
             // and do not carry QT44/QT53 zero-point headers.
@@ -14341,6 +14389,8 @@ impl Qwen4GpuForward {
             let mut has_w5_layers = false;
             let mut has_w6_layers = false;
             let mut has_w2_layers = false;
+            let mut has_nl3_layers = false;
+            let mut has_nl4_layers = false;
             if let Some(placement) = bundle.weights.ep_placement() {
                 let seal = bundle.ep_seal().cloned().ok_or_else(|| {
                     invalid("an EP placement needs the load's seal (bind_ep_seal)")
@@ -14442,11 +14492,15 @@ impl Qwen4GpuForward {
                 let mut gu_w5 = 0usize;
                 let mut gu_w6 = 0usize;
                 let mut gu_w2 = 0usize;
+                let mut gu_nl3 = 0usize;
+                let mut gu_nl4 = 0usize;
                 let mut gu_mq4 = 0usize;
                 let mut dn_w3 = 0usize;
                 let mut dn_w5 = 0usize;
                 let mut dn_w6 = 0usize;
                 let mut dn_w2 = 0usize;
+                let mut dn_nl3 = 0usize;
+                let mut dn_nl4 = 0usize;
                 let mut dn_mq4 = 0usize;
                 for layer_ref in &bundle.weights.layer_refs {
                     if let Some(moe_w) = layer_ref.ffn.moe() {
@@ -14459,7 +14513,10 @@ impl Qwen4GpuForward {
                                 DType::W5G256 => gu_w5 += 1,
                                 DType::W6G256 => gu_w6 += 1,
                                 DType::W2G256 => gu_w2 += 1,
-                                d if d.is_w3() || d.is_w5() || d.is_w6() || d.is_w2() => {
+                                DType::NL3G256 => gu_nl3 += 1,
+                                DType::NL4G256 => gu_nl4 += 1,
+                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
+                                {
                                     return Err(invalid(format!(
                                         "layer has invalid gate_up expert dtype {:?}",
                                         gu.dtype
@@ -14472,7 +14529,10 @@ impl Qwen4GpuForward {
                                 DType::W5G128 => dn_w5 += 1,
                                 DType::W6G128 => dn_w6 += 1,
                                 DType::W2G128 => dn_w2 += 1,
-                                d if d.is_w3() || d.is_w5() || d.is_w6() || d.is_w2() => {
+                                DType::NL3G128 => dn_nl3 += 1,
+                                DType::NL4G128 => dn_nl4 += 1,
+                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
+                                {
                                     return Err(invalid(format!(
                                         "layer has invalid down expert dtype {:?}",
                                         dn.dtype
@@ -14487,22 +14547,22 @@ impl Qwen4GpuForward {
                 has_w5_layers = gu_w5 > 0 || dn_w5 > 0;
                 has_w6_layers = gu_w6 > 0 || dn_w6 > 0;
                 has_w2_layers = gu_w2 > 0 || dn_w2 > 0;
-                let uniform_gu_w3 =
-                    gu_w3 > 0 && gu_w5 == 0 && gu_w6 == 0 && gu_w2 == 0 && gu_mq4 == 0;
-                let uniform_gu_w5 =
-                    gu_w5 > 0 && gu_w3 == 0 && gu_w6 == 0 && gu_w2 == 0 && gu_mq4 == 0;
-                let uniform_gu_w6 =
-                    gu_w6 > 0 && gu_w3 == 0 && gu_w5 == 0 && gu_w2 == 0 && gu_mq4 == 0;
-                let uniform_gu_w2 =
-                    gu_w2 > 0 && gu_w3 == 0 && gu_w5 == 0 && gu_w6 == 0 && gu_mq4 == 0;
-                let uniform_dn_w3 =
-                    dn_w3 > 0 && dn_w5 == 0 && dn_w6 == 0 && dn_w2 == 0 && dn_mq4 == 0;
-                let uniform_dn_w5 =
-                    dn_w5 > 0 && dn_w3 == 0 && dn_w6 == 0 && dn_w2 == 0 && dn_mq4 == 0;
-                let uniform_dn_w6 =
-                    dn_w6 > 0 && dn_w3 == 0 && dn_w5 == 0 && dn_w2 == 0 && dn_mq4 == 0;
-                let uniform_dn_w2 =
-                    dn_w2 > 0 && dn_w3 == 0 && dn_w5 == 0 && dn_w6 == 0 && dn_mq4 == 0;
+                has_nl3_layers = gu_nl3 > 0 || dn_nl3 > 0;
+                has_nl4_layers = gu_nl4 > 0 || dn_nl4 > 0;
+                let gu_total = gu_w3 + gu_w5 + gu_w6 + gu_w2 + gu_nl3 + gu_nl4 + gu_mq4;
+                let dn_total = dn_w3 + dn_w5 + dn_w6 + dn_w2 + dn_nl3 + dn_nl4 + dn_mq4;
+                let uniform_gu_w3 = gu_w3 > 0 && gu_w3 == gu_total;
+                let uniform_gu_w5 = gu_w5 > 0 && gu_w5 == gu_total;
+                let uniform_gu_w6 = gu_w6 > 0 && gu_w6 == gu_total;
+                let uniform_gu_w2 = gu_w2 > 0 && gu_w2 == gu_total;
+                let uniform_gu_nl3 = gu_nl3 > 0 && gu_nl3 == gu_total;
+                let uniform_gu_nl4 = gu_nl4 > 0 && gu_nl4 == gu_total;
+                let uniform_dn_w3 = dn_w3 > 0 && dn_w3 == dn_total;
+                let uniform_dn_w5 = dn_w5 > 0 && dn_w5 == dn_total;
+                let uniform_dn_w6 = dn_w6 > 0 && dn_w6 == dn_total;
+                let uniform_dn_w2 = dn_w2 > 0 && dn_w2 == dn_total;
+                let uniform_dn_nl3 = dn_nl3 > 0 && dn_nl3 == dn_total;
+                let uniform_dn_nl4 = dn_nl4 > 0 && dn_nl4 == dn_total;
                 let any_mq4 = gu_mq4 > 0 || dn_mq4 > 0;
                 let planar = if !any_mq4 {
                     false
@@ -14520,6 +14580,10 @@ impl Qwen4GpuForward {
                     rdna_compute::Qwen4ExpertLayout::W5
                 } else if uniform_gu_w2 {
                     rdna_compute::Qwen4ExpertLayout::W2
+                } else if uniform_gu_nl3 {
+                    rdna_compute::Qwen4ExpertLayout::Nl3
+                } else if uniform_gu_nl4 {
+                    rdna_compute::Qwen4ExpertLayout::Nl4
                 } else if planar && gu_mq4 > 0 {
                     rdna_compute::Qwen4ExpertLayout::Mq4Planar
                 } else {
@@ -14533,6 +14597,10 @@ impl Qwen4GpuForward {
                     rdna_compute::Qwen4ExpertLayout::W5
                 } else if uniform_dn_w2 {
                     rdna_compute::Qwen4ExpertLayout::W2
+                } else if uniform_dn_nl3 {
+                    rdna_compute::Qwen4ExpertLayout::Nl3
+                } else if uniform_dn_nl4 {
+                    rdna_compute::Qwen4ExpertLayout::Nl4
                 } else if planar && dn_mq4 > 0 {
                     rdna_compute::Qwen4ExpertLayout::Mq4Planar
                 } else {
@@ -14544,15 +14612,25 @@ impl Qwen4GpuForward {
                     || gu_w5 != dn_w5
                     || gu_w6 != dn_w6
                     || gu_w2 != dn_w2
+                    || gu_nl3 != dn_nl3
+                    || gu_nl4 != dn_nl4
                     || gu_mq4 != dn_mq4
-                    || [gu_w3 > 0, gu_w5 > 0, gu_w6 > 0, gu_w2 > 0, gu_mq4 > 0]
-                        .into_iter()
-                        .filter(|&x| x)
-                        .count()
+                    || [
+                        gu_w3 > 0,
+                        gu_w5 > 0,
+                        gu_w6 > 0,
+                        gu_w2 > 0,
+                        gu_nl3 > 0,
+                        gu_nl4 > 0,
+                        gu_mq4 > 0,
+                    ]
+                    .into_iter()
+                    .filter(|&x| x)
+                    .count()
                         > 1;
                 if mixed_or_asym {
                     eprintln!(
-                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, W2={gu_w2}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}) down(MQ4={dn_mq4}, W2={dn_w2}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}) planar={planar}"
+                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, W2={gu_w2}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}, NL3={gu_nl3}, NL4={gu_nl4}) down(MQ4={dn_mq4}, W2={dn_w2}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}, NL3={dn_nl3}, NL4={dn_nl4}) planar={planar}"
                     );
                 }
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);
@@ -14943,14 +15021,13 @@ impl Qwen4GpuForward {
                 let mut spill_a4_layers = 0usize;
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
-                    let layer_is_a8_only = layer.resource_gate_up_dtype.is_w3()
-                        || layer.resource_gate_up_dtype.is_w5()
-                        || layer.resource_gate_up_dtype.is_w6()
-                        || layer.resource_gate_up_dtype.is_w2()
-                        || layer.resource_down_dtype.is_w3()
-                        || layer.resource_down_dtype.is_w5()
-                        || layer.resource_down_dtype.is_w6()
-                        || layer.resource_down_dtype.is_w2();
+                    let layer_is_a8_only =
+                        rdna_compute::Qwen4ExpertLayout::from_dtype(layer.resource_gate_up_dtype)
+                            .is_non_mq4()
+                            || rdna_compute::Qwen4ExpertLayout::from_dtype(
+                                layer.resource_down_dtype,
+                            )
+                            .is_non_mq4();
                     layer.generic_a8 = a8_wanted && layer.symmetric;
                     if let Err(reason) = qwen4_wide_experts_a8_ok(
                         layer_is_a8_only,
@@ -15064,6 +15141,8 @@ impl Qwen4GpuForward {
                             has_w5_layers,
                             has_w6_layers,
                             has_w2_layers,
+                            has_nl3_layers,
+                            has_nl4_layers,
                         )?;
                         eprintln!(
                             "  qwen4 generic MoE A8 expert prefill (kernel.qwen4_moe_ep_a8): \
@@ -15071,7 +15150,13 @@ impl Qwen4GpuForward {
                         );
                     }
                 }
-            } else if has_w3_layers || has_w5_layers || has_w6_layers || has_w2_layers {
+            } else if has_w3_layers
+                || has_w5_layers
+                || has_w6_layers
+                || has_w2_layers
+                || has_nl3_layers
+                || has_nl4_layers
+            {
                 return Err(invalid(
                     "non-MQ4 (W2/W3/W5/W6) routed experts require exact gfx1201 with \
                      single-device symmetric A8 MoE enabled (cannot run with EP, stock FP8, S1 \
@@ -15081,14 +15166,11 @@ impl Qwen4GpuForward {
             // Final defense-in-depth check: never leave any non-MQ4 routed layer without A8
             // admitted (e.g., if `verified == 0` or A8 was disabled via `HIPFIRE_QWEN4_MOE_EP_A8=0`).
             for layer in moe.iter().flatten() {
-                let is_non_mq4 = layer.resource_gate_up_dtype.is_w3()
-                    || layer.resource_gate_up_dtype.is_w5()
-                    || layer.resource_gate_up_dtype.is_w6()
-                    || layer.resource_gate_up_dtype.is_w2()
-                    || layer.resource_down_dtype.is_w3()
-                    || layer.resource_down_dtype.is_w5()
-                    || layer.resource_down_dtype.is_w6()
-                    || layer.resource_down_dtype.is_w2();
+                let is_non_mq4 =
+                    rdna_compute::Qwen4ExpertLayout::from_dtype(layer.resource_gate_up_dtype)
+                        .is_non_mq4()
+                        || rdna_compute::Qwen4ExpertLayout::from_dtype(layer.resource_down_dtype)
+                            .is_non_mq4();
                 if let Err(reason) =
                     qwen4_wide_experts_a8_ok(is_non_mq4, layer.generic_a8, layer.host_mapped())
                 {
@@ -21415,9 +21497,13 @@ impl Qwen4GpuForward {
                                 "the Hessian capture cannot run with the DFlash2 layer capture",
                             ));
                         }
-                        Some(capture.install_tap().map_err(|error| {
-                            invalid(format!("Hessian capture: {error}"))
-                        })?)
+                        if capture.needs_swiglu_tap() {
+                            Some(capture.install_tap().map_err(|error| {
+                                invalid(format!("Hessian capture: {error}"))
+                            })?)
+                        } else {
+                            None
+                        }
                     }
                     None => None,
                 };

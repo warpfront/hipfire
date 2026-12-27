@@ -3361,6 +3361,54 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 ]
             );
             add!(
+                "qwen4_moe_ep_a8_nl3_gfx12",
+                kernels::QWEN4_MOE_EP_A8_NL3_SRC,
+                [
+                    "qwen4_moe_ep_a8_nl3_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_nl3_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_nl3_gate_up_nt1",
+                    "qwen4_moe_ep_a8_nl3_gate_up_nt2",
+                    "qwen4_moe_ep_a8_nl3_down_nt1",
+                    "qwen4_moe_ep_a8_nl3_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_nl3g128_moe_ninepath_d4_gfx1201",
+                    "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
+                "qwen4_moe_ep_a8_nl4_gfx12",
+                kernels::QWEN4_MOE_EP_A8_NL4_SRC,
+                [
+                    "qwen4_moe_ep_a8_nl4_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_nl4_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_nl4_gate_up_nt1",
+                    "qwen4_moe_ep_a8_nl4_gate_up_nt2",
+                    "qwen4_moe_ep_a8_nl4_down_nt1",
+                    "qwen4_moe_ep_a8_nl4_down_nt2",
+                ]
+            );
+            add!(
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_nl4g128_moe_ninepath_d4_gfx1201",
+                    "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
                 "gemv_mq4p_moe_k8_gfx12",
                 kernels::GEMV_MQ4P_MOE_K8_GFX12_SRC,
                 [
@@ -14318,12 +14366,16 @@ mod tests {
             "gemv_mq6sym_i8_gfx1201",
             "gemm_mq6sym_i8_gfx1201",
         ];
-        // Sub-4-bit routed-expert codecs (W3 planar, W2 planar) on gfx1201.
-        const QWEN4_SUB4_ADDED_MODULES: [&str; 4] = [
+        // Sub-4-bit & non-uniform G=16 routed-expert codecs (W3, W2, NL3, NL4) on gfx1201.
+        const QWEN4_SUB4_ADDED_MODULES: [&str; 8] = [
             "qwen4_moe_ep_a8_w3_gfx12",
             "gemv_w3_moe_k8_gfx12",
             "qwen4_moe_ep_a8_w2_gfx12",
             "gemv_w2_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl3_gfx12",
+            "gemv_nl3_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl4_gfx12",
+            "gemv_nl4_moe_k8_gfx12",
         ];
         for module in Q8G_ADDED_MODULES
             .iter()

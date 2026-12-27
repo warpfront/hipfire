@@ -3283,6 +3283,7 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut hess_layers: Option<String> = None;
     let (mut hess_weights, mut hess_split) = (HessianWeights::Both, WindowSplit::All);
     let mut layers_per_pass = 1usize;
+    let mut probe_specs: Vec<String> = Vec::new();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         let number = |v: String| v.parse::<usize>().map_err(|e| format!("{flag}: {e}"));
@@ -3345,6 +3346,7 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 0 => return Err("--score-tail: rows must be positive".into()),
                 rows => score_tail = Some(rows),
             },
+            "--spec" => probe_specs.push(value()?),
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
     }
@@ -3394,6 +3396,9 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             ple_hot,
             &pin,
         ),
+        ("rco-probe", Some(model), None, Some(ref_path), Some(output)) => {
+            rco_probe(&model, &ref_path, &output, max_chunks, &probe_specs, &pin)
+        }
         ("s11ref", Some(model), None, Some(ref_path), Some(output)) => {
             let corpus = corpus.ok_or(
                 "s11ref requires --corpus CORPUS.json (prefix tokens are not stored in S11REF)",
@@ -3501,6 +3506,471 @@ fn main() {
         eprintln!("qwen4_kld: {error}");
         std::process::exit(1);
     }
+}
+
+fn rco_f16_neg8_bits(scale_bits: u16) -> u16 {
+    if scale_bits == 0 {
+        return 0x8000;
+    }
+    let exp = ((scale_bits >> 10) & 0x1f) as i32;
+    let mant = scale_bits & 0x03ff;
+    if exp == 0 {
+        // Subnormal: multiply by 8 via f32
+        let f = half::f16::from_bits(scale_bits).to_f32() * -8.0;
+        half::f16::from_f32(f).to_bits()
+    } else {
+        let new_exp = (exp + 3).min(30) as u16;
+        0x8000 | (new_exp << 10) | mant
+    }
+}
+
+fn load_and_pack_qxc_side(
+    dir: &Path,
+    layer: usize,
+    n_experts: usize,
+    side: &str,
+    codec_str: &str,
+) -> Result<(Vec<u8>, DType), String> {
+    let is_gu = side == "gu";
+    let dtype = match (is_gu, codec_str) {
+        (true, "w2") => DType::W2G256,
+        (false, "w2") => DType::W2G128,
+        (true, "w3") => DType::W3G256,
+        (false, "w3") => DType::W3G128,
+        (true, "mq4") => DType::MQ4G256V2,
+        (false, "mq4") => DType::MQ4G128V2,
+        (true, "w5") => DType::W5G256,
+        (false, "w5") => DType::W5G128,
+        (true, "w6") => DType::W6G256,
+        (false, "w6") => DType::W6G128,
+        (true, "nl3") => DType::NL3G256,
+        (false, "nl3") => DType::NL3G128,
+        (true, "nl4") => DType::NL4G256,
+        (false, "nl4") => DType::NL4G128,
+        _ => return Err(format!("unknown side/codec {side}/{codec_str}")),
+    };
+    let ldir = dir.join(format!("L{layer:02}"));
+    let mut all_out: Vec<u8> = Vec::new();
+    for e in 0..n_experts {
+        let path = ldir.join(format!("E{e:03}.qxc"));
+        if !path.exists() {
+            // Fallback for rare dead/unvisited experts omitted by min-tokens filter:
+            // emit canonical zero-scale expert of the exact wire byte size.
+            let (rows, k) = if is_gu { (1024usize, 2048usize) } else { (2048usize, 512usize) };
+            let count = rows * k;
+            let groups = count / 128;
+            let byte_len = match codec_str {
+                "mq4" => if is_gu { (count / 256) * 136 } else { groups * 68 },
+                "w2" => count / 4 + groups * 2,
+                "w3" => count * 3 / 8 + groups * 2,
+                "w5" => count / 2 + count / 8 + groups * 2,
+                "w6" => count / 2 + count / 4 + groups * 2,
+                "nl3" => groups * 48 + groups * 4 + groups * 2,
+                "nl4" => groups * 64 + groups * 4 + groups * 2,
+                _ => unreachable!(),
+            };
+            all_out.resize(all_out.len() + byte_len, 0u8);
+            continue;
+        }
+        let buf = std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        if buf.len() < 40 || &buf[0..4] != b"QXC1" {
+            return Err(format!("bad QXC1 magic in {}", path.display()));
+        }
+        let rd_u32 = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let ver = rd_u32(4);
+        let gu_rows = rd_u32(24) as usize;
+        let gu_k = rd_u32(28) as usize;
+        let dn_rows = rd_u32(32) as usize;
+        let dn_k = rd_u32(36) as usize;
+        let (gu_c, dn_c, mut off) = match ver {
+            1 => (0u8, 0u8, 40usize),
+            2 => (1, 1, 40),
+            3 => (2, 2, 40),
+            5 => (buf[40], buf[41], 42),
+            _ => return Err(format!("unsupported QXC1 ver {ver}")),
+        };
+        let matrix_len = |rows: usize, k: usize, c: u8| -> usize {
+            let count = rows * k;
+            let groups = count / 128;
+            match c {
+                2 => groups * 2 + count / 2 + count / 8,
+                1 => groups * 2 + count / 2 + count / 4,
+                6 | 7 => groups * 2 + count / 2 + groups * 4,
+                _ => groups * 2 + count / 2,
+            }
+        };
+        let (rows, k, c) = if is_gu {
+            (gu_rows, gu_k, gu_c)
+        } else {
+            off += matrix_len(gu_rows, gu_k, gu_c);
+            (dn_rows, dn_k, dn_c)
+        };
+        let count = rows * k;
+        let groups = count / 128;
+        let scales_bytes = &buf[off..off + groups * 2];
+        off += groups * 2;
+        let mut packed = match codec_str {
+            "mq4" => {
+                let nibs = &buf[off..off + count / 2];
+                if is_gu {
+                    let g256 = count / 256;
+                    let mut out = vec![0u8; g256 * 136];
+                    for g in 0..g256 {
+                        let dst = &mut out[g * 136..(g + 1) * 136];
+                        dst[8..].copy_from_slice(&nibs[g * 128..(g + 1) * 128]);
+                        for h in 0..2 {
+                            let sb = u16::from_le_bytes(
+                                scales_bytes[(g * 2 + h) * 2..(g * 2 + h) * 2 + 2]
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            let zb = rco_f16_neg8_bits(sb);
+                            dst[h * 4..h * 4 + 2].copy_from_slice(&sb.to_le_bytes());
+                            dst[h * 4 + 2..h * 4 + 4].copy_from_slice(&zb.to_le_bytes());
+                            if sb == 0 {
+                                dst[8 + h * 64..8 + (h + 1) * 64].fill(0x88);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    let mut out = vec![0u8; groups * 68];
+                    for g in 0..groups {
+                        let dst = &mut out[g * 68..(g + 1) * 68];
+                        let sb = u16::from_le_bytes(
+                            scales_bytes[g * 2..g * 2 + 2].try_into().unwrap(),
+                        );
+                        let zb = rco_f16_neg8_bits(sb);
+                        dst[0..2].copy_from_slice(&sb.to_le_bytes());
+                        dst[2..4].copy_from_slice(&zb.to_le_bytes());
+                        if sb == 0 {
+                            dst[4..].fill(0x88);
+                        } else {
+                            dst[4..].copy_from_slice(&nibs[g * 64..(g + 1) * 64]);
+                        }
+                    }
+                    out
+                }
+            }
+            "w2" => {
+                let nibs = &buf[off..off + count / 2];
+                let codes_bytes = count / 4;
+                let mut out = vec![0u8; codes_bytes + groups * 2];
+                let (cp, sp) = out.split_at_mut(codes_bytes);
+                sp.copy_from_slice(scales_bytes);
+                for g in 0..groups {
+                    let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
+                    let nib = &nibs[g * 64..(g + 1) * 64];
+                    let dst = &mut cp[g * 32..(g + 1) * 32];
+                    for q in 0..32 {
+                        if sb == 0 {
+                            dst[q] = 0xAA;
+                        } else {
+                            let (b0, b1) = (nib[q * 2], nib[q * 2 + 1]);
+                            dst[q] = (b0 & 3) | (((b0 >> 4) & 3) << 2) | ((b1 & 3) << 4) | (((b1 >> 4) & 3) << 6);
+                        }
+                    }
+                }
+                out
+            }
+            "w3" => {
+                let nibs = &buf[off..off + count / 2];
+                let codes_bytes = count * 3 / 8;
+                let mut out = vec![0u8; codes_bytes + groups * 2];
+                let (cp, sp) = out.split_at_mut(codes_bytes);
+                sp.copy_from_slice(scales_bytes);
+                for g in 0..groups {
+                    let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
+                    let nib = &nibs[g * 64..(g + 1) * 64];
+                    let dst = &mut cp[g * 48..(g + 1) * 48];
+                    for oct in 0..16 {
+                        let mut cs = [4u32; 8];
+                        if sb != 0 {
+                            for p in 0..4 {
+                                let b = nib[oct * 4 + p];
+                                cs[p * 2] = u32::from(b & 7);
+                                cs[p * 2 + 1] = u32::from((b >> 4) & 7);
+                            }
+                        }
+                        let v = cs[0] | (cs[1] << 3) | (cs[2] << 6) | (cs[3] << 9)
+                            | (cs[4] << 12) | (cs[5] << 15) | (cs[6] << 18) | (cs[7] << 21);
+                        dst[oct * 3] = (v & 0xFF) as u8;
+                        dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                        dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+                    }
+                }
+                out
+            }
+            "w5" => {
+                let nibs = &buf[off..off + count / 2];
+                let hi1 = &buf[off + count / 2..off + count / 2 + count / 8];
+                let mut out = Vec::with_capacity(count / 2 + count / 8 + groups * 2);
+                out.extend_from_slice(nibs);
+                out.extend_from_slice(hi1);
+                out.extend_from_slice(scales_bytes);
+                out
+            }
+            "w6" => {
+                let nibs = &buf[off..off + count / 2];
+                let hi2 = &buf[off + count / 2..off + count / 2 + count / 4];
+                let mut out = Vec::with_capacity(count / 2 + count / 4 + groups * 2);
+                out.extend_from_slice(nibs);
+                out.extend_from_slice(hi2);
+                out.extend_from_slice(scales_bytes);
+                out
+            }
+            "nl3" => {
+                if c != 6 {
+                    return Err(format!("expected NL3 codec=6 in {}, got {c}", path.display()));
+                }
+                let nibs = &buf[off..off + count / 2];
+                let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
+                let codes_bytes = groups * 48;
+                let mut out = vec![0u8; codes_bytes + groups * 4 + groups * 2];
+                let (cp, rest) = out.split_at_mut(codes_bytes);
+                let (subp, sp) = rest.split_at_mut(groups * 4);
+                subp.copy_from_slice(subs);
+                sp.copy_from_slice(scales_bytes);
+                for g in 0..groups {
+                    let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
+                    if sb == 0 {
+                        subp[g * 4..g * 4 + 4].fill(0);
+                        continue;
+                    }
+                    let nib = &nibs[g * 64..(g + 1) * 64];
+                    let dst = &mut cp[g * 48..(g + 1) * 48];
+                    for oct in 0..16 {
+                        let mut cs = [0u32; 8];
+                        for p in 0..4 {
+                            let b = nib[oct * 4 + p];
+                            cs[p * 2] = u32::from(b & 7);
+                            cs[p * 2 + 1] = u32::from((b >> 4) & 7);
+                        }
+                        let v = cs[0] | (cs[1] << 3) | (cs[2] << 6) | (cs[3] << 9)
+                            | (cs[4] << 12) | (cs[5] << 15) | (cs[6] << 18) | (cs[7] << 21);
+                        dst[oct * 3] = (v & 0xFF) as u8;
+                        dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                        dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+                    }
+                }
+                out
+            }
+            "nl4" => {
+                if c != 7 {
+                    return Err(format!("expected NL4 codec=7 in {}, got {c}", path.display()));
+                }
+                let nibs = &buf[off..off + count / 2];
+                let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
+                let mut out = Vec::with_capacity(count / 2 + groups * 4 + groups * 2);
+                out.extend_from_slice(nibs);
+                out.extend_from_slice(subs);
+                out.extend_from_slice(scales_bytes);
+                out
+            }
+            _ => unreachable!(),
+        };
+        all_out.append(&mut packed);
+    }
+    Ok((all_out, dtype))
+}
+
+fn rco_probe(
+    model: &Path,
+    ref_path: &Path,
+    output: &Path,
+    max_chunks: Option<usize>,
+    specs: &[String],
+    pin: &HotsetPin,
+) -> Result<(), String> {
+    let reference = KldRef::open(ref_path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(ref_path).map_err(|e| e.to_string())?;
+    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let h = &reference.header;
+    let (n_ctx, window) = (h.n_ctx, h.window);
+    let n_chunk = h.n_chunk.min(max_chunks.unwrap_or(8));
+    let tokens = reference.tokens(&mmap).map_err(|e| e.to_string())?;
+    let (from, to) = (window.score_from, window.score_to);
+
+    // Pre-decode TopKBlocks so scoring loop has zero mmap overhead
+    let mut ref_blocks: Vec<Vec<TopKBlock>> = Vec::with_capacity(n_chunk);
+    for c in 0..n_chunk {
+        let mut cb = Vec::with_capacity(to - from);
+        for i in 0..(to - from) {
+            let b = reference.block(&mmap, c, i).map_err(|e| e.to_string())?;
+            cb.push(TopKBlock {
+                residual_logprob: b.residual_logprob,
+                top: b.top.to_vec(),
+            });
+        }
+        ref_blocks.push(cb);
+    }
+
+    const KLD_S1_MAX_SEQ: usize = hipfire_arch_qwen4::slowlink_admission::S1_WINDOW_ROWS;
+    let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
+    let mut m = Model::load_for_route(model, max_seq, n_ctx, None, pin, false)?;
+    m.gpu
+        .prewarm_qwen4_moe_non_mq4_experts(true, true, true, true, true, true, true)
+        .map_err(|e| e.to_string())?;
+
+    let eval_kld = |m: &mut Model| -> Result<(f64, f64), String> {
+        let (mut kld_sum, mut top1, mut scored) = (0.0f64, 0usize, 0usize);
+        for c in 0..n_chunk {
+            let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+            let mut rows = m.chunk_logits(chunk, Prefill::Whole)?;
+            rows.truncate(to * m.vocab);
+            rows.drain(..from * m.vocab);
+            for (i, block) in ref_blocks[c].iter().enumerate() {
+                let row = &rows[i * m.vocab..(i + 1) * m.vocab];
+                kld_sum += kld_from_block(block, row).map_err(|e| e.to_string())?;
+                let argmax = row
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx as u32);
+                top1 += usize::from(argmax == Some(block.top[0].0));
+                scored += 1;
+            }
+        }
+        Ok((kld_sum / scored as f64, top1 as f64 / scored as f64))
+    };
+
+    let t0 = Instant::now();
+    let (base_kld, base_top1) = eval_kld(&mut m)?;
+    eprintln!(
+        "rco-probe base ({n_chunk} chunks, {:.1}s): KLD={base_kld:.6} top1={base_top1:.4}",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let n_layers = m.bundle.config.num_hidden_layers;
+    let n_experts = m.bundle.config.num_experts;
+    let mut results = serde_json::Map::new();
+    results.insert("base_kld".into(), serde_json::json!(base_kld));
+    results.insert("base_top1".into(), serde_json::json!(base_top1));
+    results.insert("n_chunks".into(), serde_json::json!(n_chunk));
+    let mut layer_entries = if output.exists() {
+        std::fs::read_to_string(output)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("probes").and_then(|p| p.as_object()).cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+
+    for spec in specs {
+        let parts: Vec<&str> = spec.splitn(4, ':').collect();
+        if parts.len() != 4 {
+            return Err(format!("bad --spec `{spec}`: expected LABEL:SIDE:CODEC:DIR"));
+        }
+        let (label, side, codec, dir_str) = (parts[0], parts[1], parts[2], parts[3]);
+        if layer_entries.contains_key(label) {
+            eprintln!("  [{label}] already present in {}, skipping", output.display());
+            continue;
+        }
+        let dir = Path::new(dir_str);
+        let mut per_layer = serde_json::Map::new();
+        for layer in 0..n_layers {
+            let ldir = dir.join(format!("L{layer:02}"));
+            if !ldir.join("E000.qxc").exists() {
+                continue;
+            }
+            let ts = Instant::now();
+            let (gu_raw_opt, dn_raw_opt) = if side == "both" {
+                let (gc, dc) = codec
+                    .split_once('+')
+                    .ok_or_else(|| format!("both side expects GU+DN codec, got `{codec}`"))?;
+                (
+                    Some(load_and_pack_qxc_side(dir, layer, n_experts, "gu", gc)?),
+                    Some(load_and_pack_qxc_side(dir, layer, n_experts, "dn", dc)?),
+                )
+            } else if side == "gu" {
+                (
+                    Some(load_and_pack_qxc_side(dir, layer, n_experts, "gu", codec)?),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(load_and_pack_qxc_side(dir, layer, n_experts, "dn", codec)?),
+                )
+            };
+            let gu_tensor = match gu_raw_opt {
+                Some((raw, dtype)) => {
+                    let mut t = m.gpu.upload_raw(&raw, &[raw.len()]).map_err(|e| e.to_string())?;
+                    t.dtype = dtype;
+                    Some(t)
+                }
+                None => None,
+            };
+            let dn_tensor = match dn_raw_opt {
+                Some((raw, dtype)) => {
+                    let mut t = m.gpu.upload_raw(&raw, &[raw.len()]).map_err(|e| e.to_string())?;
+                    t.dtype = dtype;
+                    Some(t)
+                }
+                None => None,
+            };
+            let eval_res = {
+                let gu_ov = gu_tensor.as_ref();
+                let dn_ov = dn_tensor.as_ref();
+                let bundle = &mut m.bundle;
+                let gpu = &mut m.gpu;
+                let logits = &m.logits;
+                let vocab = m.vocab;
+                bundle.with_moe_layer_override(gpu, layer, gu_ov, dn_ov, |bundle, gpu| {
+                    let (mut kld_sum, mut top1, mut scored) = (0.0f64, 0usize, 0usize);
+                    for c in 0..n_chunk {
+                        let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+                        bundle.reset(gpu).map_err(|e| e.to_string())?;
+                        let lview = logits.sub_offset(0, chunk.len() * vocab);
+                        bundle
+                            .forward_chunk(gpu, chunk, &lview, None)
+                            .map_err(|e| e.to_string())?;
+                        let mut rows = gpu
+                            .download_f32(&all_logits_view(logits, chunk.len(), vocab))
+                            .map_err(|e| e.to_string())?;
+                        rows.truncate(to * vocab);
+                        rows.drain(..from * vocab);
+                        for (i, block) in ref_blocks[c].iter().enumerate() {
+                            let row = &rows[i * vocab..(i + 1) * vocab];
+                            kld_sum += kld_from_block(block, row).map_err(|e| e.to_string())?;
+                            let argmax = row
+                                .iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                                .map(|(idx, _)| idx as u32);
+                            top1 += usize::from(argmax == Some(block.top[0].0));
+                            scored += 1;
+                        }
+                    }
+                    Ok((kld_sum / scored as f64, top1 as f64 / scored as f64))
+                })
+            };
+            if let Some(t) = gu_tensor {
+                let _ = m.gpu.free_tensor(t);
+            }
+            if let Some(t) = dn_tensor {
+                let _ = m.gpu.free_tensor(t);
+            }
+            let (kld, top1) = eval_res?;
+            let dkld = kld - base_kld;
+            eprintln!(
+                "  [{label}] L{layer:02}: KLD={kld:.6} (dKLD={dkld:+.6}) top1={top1:.4} ({:.2}s)",
+                ts.elapsed().as_secs_f64()
+            );
+            per_layer.insert(
+                format!("{layer}"),
+                serde_json::json!({"kld": kld, "dkld": dkld, "top1": top1}),
+            );
+        }
+        layer_entries.insert(label.to_string(), serde_json::Value::Object(per_layer));
+        results.insert("probes".into(), serde_json::Value::Object(layer_entries.clone()));
+        let json = serde_json::to_string_pretty(&serde_json::Value::Object(results.clone()))
+            .map_err(|e| e.to_string())?;
+        std::fs::write(output, json).map_err(|e| e.to_string())?;
+    }
+    eprintln!("rco-probe DONE -> {}", output.display());
+    Ok(())
 }
 
 #[cfg(test)]

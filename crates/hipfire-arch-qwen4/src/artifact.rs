@@ -74,6 +74,14 @@ const QWEN4_QT_W5G128: u8 = 65;
 const QWEN4_QT_W2G256: u8 = 66;
 /// W2G128 (qt=67): 2.125 bpw symmetric planar W2 routed down (34 B/128 weights effective, group_size 128).
 const QWEN4_QT_W2G128: u8 = 67;
+/// NL3G256 (qt=68): 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit G=16 gate/up (54 B/128 weights, group_size 256).
+const QWEN4_QT_NL3G256: u8 = 68;
+/// NL3G128 (qt=69): 3.375 bpw non-linear Gaussian Lloyd-Max 3-bit G=16 down (54 B/128 weights, group_size 128).
+const QWEN4_QT_NL3G128: u8 = 69;
+/// NL4G256 (qt=70): 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit G=16 gate/up (70 B/128 weights, group_size 256).
+const QWEN4_QT_NL4G256: u8 = 70;
+/// NL4G128 (qt=71): 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit G=16 down (70 B/128 weights, group_size 128).
+const QWEN4_QT_NL4G128: u8 = 71;
 /// One FWHT-256 segment: the unit the encoder rotates and the decode GEMV/GEMM
 /// assert (`assert!(k % 256 == 0)`).  A payload that only satisfied the
 /// 32-weight block size would pass every byte count here and then either panic
@@ -462,6 +470,10 @@ fn source_dtype_name(quant_type: u8) -> Option<&'static str> {
         QWEN4_QT_W5G128 => Some("W5G128"),
         QWEN4_QT_W2G256 => Some("W2G256"),
         QWEN4_QT_W2G128 => Some("W2G128"),
+        QWEN4_QT_NL3G256 => Some("NL3G256"),
+        QWEN4_QT_NL3G128 => Some("NL3G128"),
+        QWEN4_QT_NL4G256 => Some("NL4G256"),
+        QWEN4_QT_NL4G128 => Some("NL4G128"),
         _ => None,
     }
 }
@@ -722,6 +734,50 @@ fn validate_weight_geometry(
             let (row_stride, extent) =
                 quantized_extent(&info.shape, &entry.name, DType::W2G128, 128)?;
             (Some(DType::W2G128), extent, row_stride)
+        }
+        QWEN4_QT_NL3G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt68 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::NL3G256, 256)?;
+            (Some(DType::NL3G256), extent, row_stride)
+        }
+        QWEN4_QT_NL3G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt69 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::NL3G128, 128)?;
+            (Some(DType::NL3G128), extent, row_stride)
+        }
+        QWEN4_QT_NL4G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt70 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::NL4G256, 256)?;
+            (Some(DType::NL4G256), extent, row_stride)
+        }
+        QWEN4_QT_NL4G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt71 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::NL4G128, 128)?;
+            (Some(DType::NL4G128), extent, row_stride)
         }
         QWEN4_QT_FP8E4M3B128 => {
             if info.group_size != 128 {
@@ -1910,6 +1966,10 @@ fn routed_tensors_symmetric(hfq: &HfqFile, names: &[&str]) -> Result<bool, Qwen4
             || (info.quant_type == QWEN4_QT_W5G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
             || (info.quant_type == QWEN4_QT_W2G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
             || (info.quant_type == QWEN4_QT_W2G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_NL3G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_NL3G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_NL4G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_NL4G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
         {
             // W2, W3, W5, and W6 are symmetric by construction and carry no zero-point header.
             continue;

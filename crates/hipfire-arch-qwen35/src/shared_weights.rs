@@ -206,6 +206,8 @@ dtype_table! {
     W5G256 = 75, W5G128 = 76,
     // Qwen4 2.125 bpw symmetric planar W2 routed experts (qt 66/67; additive tags).
     W2G256 = 77, W2G128 = 78,
+    // Qwen4 3.375/4.375 bpw non-linear Lloyd-Max G=16 routed experts (qt 68..71; additive tags).
+    NL3G256 = 79, NL3G128 = 80, NL4G256 = 81, NL4G128 = 82,
 }
 
 fn embd_tag(f: EmbeddingFormat) -> SwResult<u8> {

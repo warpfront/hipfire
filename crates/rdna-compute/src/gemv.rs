@@ -17091,6 +17091,24 @@ impl Gpu {
                     "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
                 },
             ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
                 "gemv_mq4p_moe_k8_gfx12",
                 kernels::GEMV_MQ4P_MOE_K8_GFX12_SRC,
@@ -17438,6 +17456,16 @@ impl Gpu {
                 "gemv_w2_moe_k8_gfx12",
                 kernels::GEMV_W2_MOE_K8_GFX12_SRC,
                 "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201",
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
                 "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
@@ -18758,6 +18786,24 @@ impl Gpu {
                     "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
                 } else {
                     "gemv_w2g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl3g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl4g128_moe_ninepath_d4_gfx1201"
                 },
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (

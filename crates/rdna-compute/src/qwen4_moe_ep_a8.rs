@@ -60,6 +60,10 @@ pub const EP_A8_W6_MODULE: &str = "qwen4_moe_ep_a8_w6_gfx12";
 pub const EP_A8_W5_MODULE: &str = "qwen4_moe_ep_a8_w5_gfx12";
 /// Module of the 2.125 bpw symmetric planar W2 (`W2G256` / `W2G128`) A8 MoE WMMA entries.
 pub const EP_A8_W2_MODULE: &str = "qwen4_moe_ep_a8_w2_gfx12";
+/// Module of the 3.375 bpw non-uniform G=16 planar NL3 (`NL3G256` / `NL3G128`) A8 MoE WMMA entries.
+pub const EP_A8_NL3_MODULE: &str = "qwen4_moe_ep_a8_nl3_gfx12";
+/// Module of the 4.375 bpw non-uniform G=16 planar NL4 (`NL4G256` / `NL4G128`) A8 MoE WMMA entries.
+pub const EP_A8_NL4_MODULE: &str = "qwen4_moe_ep_a8_nl4_gfx12";
 
 /// Developer kill switch for the optimized fused gate/up + rotate128 + b128 down A8 route
 /// (`=0` disables for A/B comparison against the legacy unfused A8 chain; default on).
@@ -257,6 +261,60 @@ pub fn ep_a8_w2_down_symbol(nt: usize) -> Option<&'static str> {
     Some(match nt {
         1 => "qwen4_moe_ep_a8_w2_down_nt1",
         2 => "qwen4_moe_ep_a8_w2_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_nl3_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar unfused gate/up entry.
+pub fn ep_a8_nl3_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar down entry.
+pub fn ep_a8_nl3_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_nl4_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar unfused gate/up entry.
+pub fn ep_a8_nl4_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar down entry.
+pub fn ep_a8_nl4_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_down_nt2",
         _ => return None,
     })
 }
@@ -646,21 +704,26 @@ impl Gpu {
             has_layout(crate::Qwen4ExpertLayout::W5),
             has_layout(crate::Qwen4ExpertLayout::W6),
             has_layout(crate::Qwen4ExpertLayout::W2),
+            has_layout(crate::Qwen4ExpertLayout::Nl3),
+            has_layout(crate::Qwen4ExpertLayout::Nl4),
         )?;
         self.prewarm_moe_down_combine()
     }
 
-    /// Prewarm non-MQ4 routed-expert A8 WMMA and K8 GEMV modules (`W3`/`W5`/`W6`/`W2`) from
+    /// Prewarm non-MQ4 routed-expert A8 WMMA and K8 GEMV modules (`W3`/`W5`/`W6`/`W2`/`NL3`/`NL4`) from
     /// the layer dtypes actually present in the model (including hybrid/asymmetric loads where
     /// uniform device flags are false). Exact gfx1201 only.
+    #[allow(clippy::too_many_arguments)]
     pub fn prewarm_qwen4_moe_non_mq4_experts(
         &mut self,
         w3: bool,
         w5: bool,
         w6: bool,
         w2: bool,
+        nl3: bool,
+        nl4: bool,
     ) -> HipResult<()> {
-        if !self.arch_caps.is_gfx1201() || (!w3 && !w5 && !w6 && !w2) {
+        if !self.arch_caps.is_gfx1201() || (!w3 && !w5 && !w6 && !w2 && !nl3 && !nl4) {
             return Ok(());
         }
         self.bind_thread()?;
@@ -776,6 +839,64 @@ impl Gpu {
                 self.ensure_kernel(
                     "gemv_w2_moe_k8_gfx12",
                     kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if nl3 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_nl3_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_rot)?;
+                let f_gu = ep_a8_nl3_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_nl3_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl3g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl3_moe_k8_gfx12",
+                    kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if nl4 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_nl4_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_rot)?;
+                let f_gu = ep_a8_nl4_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_nl4_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl4g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl4_moe_k8_gfx12",
+                    kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
                     func,
                 )?;
             }
@@ -1081,6 +1202,16 @@ impl Gpu {
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
             }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = ep_a8_nl3_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = ep_a8_nl4_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
+            }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = ep_a8_opt_gate_up_rot_symbol(planar, nt)
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
@@ -1224,6 +1355,16 @@ impl Gpu {
                 let f = ep_a8_w2_down_symbol(nt)
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = ep_a8_nl3_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = ep_a8_nl4_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
             }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = ep_a8_opt_down_symbol(planar, nt)
@@ -1525,6 +1666,24 @@ impl Gpu {
                 }
                 .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = if down {
+                    ep_a8_nl3_down_symbol(nt)
+                } else {
+                    ep_a8_nl3_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = if down {
+                    ep_a8_nl4_down_symbol(nt)
+                } else {
+                    ep_a8_nl4_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
             }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = if down {
