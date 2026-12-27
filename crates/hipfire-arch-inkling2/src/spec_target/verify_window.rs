@@ -506,8 +506,16 @@ impl VerifyWindow {
         } else {
             (cfg.n_head_kv, cfg.head_dim * 2)
         };
-        let conv_bytes = gs.conv.first().map_or(0, |c| c.buf.size());
-        if n_visit == 0 || conv_bytes == 0 || gs.conv.iter().any(|c| c.buf.size() != conv_bytes) {
+        // The logical size: a state allocated after the load can take pooled
+        // buffers larger than the history they hold.
+        let conv_bytes = gs.conv.first().map_or(0, GpuTensor::byte_size);
+        if n_visit == 0
+            || conv_bytes == 0
+            || gs
+                .conv
+                .iter()
+                .any(|c| c.byte_size() != conv_bytes || c.buf.size() < conv_bytes)
+        {
             return Err("inkling2 verify window: unexpected conv layout".into());
         }
         if row_bytes % 4 != 0 {

@@ -923,16 +923,19 @@ mod hw {
         state
     }
 
-    /// Every byte of the request state: conv histories, K/V planes, cursors.
+    /// The committed request state: conv histories, the K/V rows a later row
+    /// can read (`min(seq_pos, ring)` per visit; pooled buffers hold other
+    /// bytes past them), cursors and tags.
     fn snapshot(gpu: &mut Gpu, gs: &Inkling2GpuState) -> Vec<Vec<u8>> {
         let mut out =
             vec![format!("{} {:?} {:?}", gs.seq_pos, gs.visit_cap, gs.visit_pos_tags).into_bytes()];
         for v in 0..gs.conv.len() {
-            for t in std::iter::once(&gs.conv[v])
-                .chain(&gs.k_cache[v])
-                .chain(&gs.v_cache[v])
-            {
-                out.push(gpu.download_raw_bytes(t).expect("state download"));
+            out.push(gpu.download_raw_bytes(&gs.conv[v]).expect("conv download"));
+            let ring = gs.visit_rows[v];
+            for t in gs.k_cache[v].iter().chain(&gs.v_cache[v]) {
+                let mut plane = gpu.download_raw_bytes(t).expect("KV download");
+                plane.truncate(gs.seq_pos.min(ring) * (t.byte_size() / ring));
+                out.push(plane);
             }
         }
         out
