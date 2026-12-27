@@ -142,12 +142,17 @@ class Daemon:
         live = {}
 
         def generate(rid, req, abort):
-            self.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
             live[rid] = {"req": req, "abort": abort, "events": [], "ids": [], "calls": [], "prefill_progress": None}
+            if isinstance(abort, int):
+                live[rid].update(start_ns=time.monotonic_ns(), timing=[])
+            self.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
             if abort == "now":
                 abort_(rid)
 
         def abort_(rid):
+            s = live[rid]
+            if "timing" in s:
+                s["abort_send_ms"] = (time.monotonic_ns() - s["start_ns"]) / 1e6
             self.send({"type": "abort", "id": rid, "attempt_id": 1})
             if rid in (then or {}):
                 generate(*then[rid], None)
@@ -161,6 +166,9 @@ class Daemon:
             s = live.get(rid)
             if s is None or rid in out:
                 continue
+            if "timing" in s:
+                s["timing"].append({"type": t, "t_ms": e.get("t_ms"),
+                                    "recv_ms": (time.monotonic_ns() - s["start_ns"]) / 1e6})
             if t == "gen_start" and s["abort"] == "start":
                 abort_(rid)
             elif (t == "prefill_progress" and s["abort"] == "prefill"
@@ -187,6 +195,8 @@ class Daemon:
             elif t in ("done", "error"):
                 r = result(t, s["events"], s["ids"], s["req"].get("max_tokens"), s["req"].get("min_tokens", 0),
                            {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")}, s["calls"])
+                if "timing" in s:
+                    r.update(timing=s["timing"], abort_send_ms=s.get("abort_send_ms"))
                 if s["abort"] == "prefill":
                     r.update(abort_sent=s["prefill_progress"] is not None,
                              prefill_progress=s["prefill_progress"])
@@ -923,6 +933,8 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
         for name, row in (("legacy", x), ("engine", y)):
             if (require_token_ids or "ids" in row) and not valid_id_positions(row.get("ids")):
                 note(DIFF, f"[{i}] {name} has invalid committed ids or positions")
+            if require_token_ids and row["events"] and not toks(row):
+                note(DIFF, f"[{i}] {name} has visible events without committed ids")
             if require_token_ids and row["done"].get("finish_reason") != "aborted":
                 if type(row["done"].get("tokens")) is not int or row["done"]["tokens"] < 0:
                     note(DIFF, f"[{i}] {name} has no valid token count")
@@ -989,6 +1001,16 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold
                 n, budget = len(row["events"]), row.get("max_tokens")
                 if type(budget) is not int or not 8 <= n <= budget // 2:
                     note(UNEXERCISED, f"{name} decode abort landed at {n}/{budget} events")
+                if type(budget) is int and n > budget // 2 >= 8 and row.get("abort_send_ms") is not None:
+                    # The token triggers the abort before its committed record arrives.
+                    stamps = [e["t_ms"] for e in row["timing"] if e["type"] == "committed"]
+                    if len(stamps) == n and all(type(v) is int for v in stamps):
+                        lag = row["abort_send_ms"] - stamps[7]
+                        window = stamps[budget // 2] - stamps[7]
+                        if lag > window:
+                            note(UNEXERCISED, f"{name} harness lag {lag:.1f} ms exceeded {window} ms decode window")
+                        else:
+                            note(DIFF, f"{name} decode exceeded the window despite timely abort ({lag:.1f} ms lag)")
             if not toks(x) or not toks(y):
                 note(DIFF, "decode abort has no committed token prefix on both arms")
             # the abort lands asynchronously: only the common prefix is compared
@@ -1461,6 +1483,10 @@ def self_test():
     assert st("abort_decode", [absent, fx], [absent, fx]) == "diff"
     late = {**r("x" * 33, finish_reason="aborted"), "ids": ids(*range(33))}
     assert st("abort_decode", [late, fx], [late, fx]) == "unexercised"
+    timed = dict(late, timing=[{"type": "committed", "t_ms": 10 * i} for i in range(33)])
+    status, reasons = compare("abort_decode", [late, fx], [dict(timed, abort_send_ms=321), fx])
+    assert status == UNEXERCISED and any("harness lag" in text for _, text in reasons)
+    assert st("abort_decode", [late, fx], [dict(timed, abort_send_ms=80), fx]) == DIFF
     early = {**r("x" * 7, finish_reason="aborted"), "ids": ids(*range(7))}
     assert st("abort_decode", [early, fx], [early, fx]) == "unexercised"
     no_prefix = {**ad, "ids": []}
@@ -1665,13 +1691,30 @@ def self_test():
     prefill_commit = ids(r("", finish_reason="aborted"), [[1, 0]])
     assert not gate("abort_prefill", [prefill_commit, retry], [prefill_commit, retry])["ok"]
     assert gate("cold", [id_row], [id_row], {"require_token_ids": True})["ok"]
-    for bad_ids in ([], [[True, 0]], [[1, False]], [[-1, 0]], [[1, -1]]):
+    visible = ids(r("a", tokens=0, finish_reason="stop"), [])
+    assert not gate("cold", [visible], [visible], {"require_token_ids": True})["ok"]
+    for bad_ids in ([], [[True, 0]], [[1, False]], [[-1, 0]], [[1, -1]], [[1, 0], [-1, 1]]):
         broken = ids(r("ab", tokens=2, finish_reason="stop"), bad_ids)
         assert not gate("cold", [broken], [broken], {"require_token_ids": True})["ok"]
     part["isolation"][0]["done"]["cached_tokens"] = 1
     part_j = judge({"legacy": part, "engine": part}, {"sampled": False}, 0.35)
     assert part_j["ok"] and ab_unexercised(part_j) == [
         "legacy isolation was partial", "engine isolation was partial"]
+    # Exercise the published verdict, not just the judge's partial-coverage list.
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as tmp:
+        route_file = Path(tmp) / "partial.json"
+        route_file.write_text(json.dumps({"model": __file__, "sampled": False}))
+        argv = [__file__, "--route", str(route_file), "--daemon", __file__, "--out", str(Path(tmp) / "out")]
+        rows = dict(part, eos_budget=[id_row])
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(globals(), {"run_arm": lambda *_: rows}), \
+                contextlib.redirect_stdout(None):
+            try:
+                main()
+            except SystemExit as exc:
+                assert exc.code == 0
+        receipt = json.loads((Path(tmp) / "out" / "partial.json").read_text())
+        assert receipt["verdict"] == "pass-partial" and "legacy isolation was partial" in receipt["unexercised"]
     tap_self_test()
     seal_self_test()
     conc_self_test()
@@ -5036,6 +5079,8 @@ def main():
         if j["required_exercised"]["required"]:
             status = "pass" if not j["required_exercised"]["missing"] else "FAIL: " + ", ".join(j["required_exercised"]["missing"])
             summary.append(f"required-exercised={status}")
+            for sc in j["required_exercised"]["missing"]:
+                summary.extend(text for _, text in j["scenarios"].get(sc, {}).get("notes", []))
         if j["tool_call"] is not None:
             status = "pass" if j["tool_call"]["ok"] else "FAIL: " + "; ".join(j["tool_call"]["fails"])
             summary.append(f"tool_call={status}")
