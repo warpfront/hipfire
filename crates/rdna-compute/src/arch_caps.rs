@@ -107,6 +107,14 @@ pub fn qwen4_q8g_trunk_enabled(arch: &str) -> bool {
         || (arch == "gfx1100" && hipfire_config::developer_bool("HIPFIRE_QWEN4_GFX1100_Q8G", true))
 }
 
+/// Row-exact Q8 slot attention pair and ring write (HIPF-1793), shared by
+/// the runtime admission and the precompile inventory (which only has an
+/// architecture name, not a GPU). gfx1151 only; every other arch keeps the
+/// singleton Q8 slot route.
+pub fn q8_slot_rows_exact_enabled(arch: &str) -> bool {
+    arch == "gfx1151"
+}
+
 impl ArchCaps {
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms

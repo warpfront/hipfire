@@ -1012,6 +1012,146 @@ fn slot_kv_write(
     }
 }
 
+/// Whether the HIPF-1793 row-exact Q8 slot route takes this attend. Opt-in
+/// behind `HIPFIRE_Q8_SLOT_ROWS_EXACT=1` (default off: the batched slotted
+/// pair keeps running). Requires the Q8 tier, no tree bias, no output gate,
+/// F32 Q, per-row positions, flash partials, and a geometry the row-exact
+/// pair admits (gfx1151, head_dim 128/256/512, not the gfx1151 GQA pair
+/// shape). `io.physical_cap` is one slot's capacity, uniform across slots.
+fn rows_exact_slot_route_enabled(
+    gpu: &Gpu,
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams,
+) -> bool {
+    if hipfire_config::developer_var("HIPFIRE_Q8_SLOT_ROWS_EXACT").as_deref() != Ok("1") {
+        return false;
+    }
+    if SlotTier::of(plan.attend_key) != Some(SlotTier::Q8) {
+        return false;
+    }
+    if io.tree_bias.is_some() || io.output_gate.is_some() || io.output_awq_scale.is_some() {
+        return false;
+    }
+    if io.q.dtype != DType::F32 || io.positions.is_none() || io.flash_partials.is_none() {
+        return false;
+    }
+    gpu.attention_flash_q8_0_rows_exact_slots_admitted(
+        io.n_heads,
+        io.n_kv_heads,
+        io.head_dim,
+        io.batch_size,
+        io.physical_cap,
+        plan.window,
+    )
+}
+
+/// The HIPF-1793 row-exact Q8 slot attend: each row writes its K/V row into
+/// its own slot slab at the ring row (`pos % physical_cap` when
+/// `plan.window > 0`, else `pos`) with the singleton writer's arithmetic,
+/// then attends that slab with the singleton decode tile+reduce arithmetic
+/// at its own position. Per-row outputs and committed KV are bitwise
+/// identical to the singleton decode route on the same slab viewed as a
+/// standalone cache of capacity `io.physical_cap`.
+///
+/// Unlike the batched slotted route, positions may exceed one slot's
+/// capacity when `plan.window > 0` (the ring wrap); with `plan.window <= 0`
+/// every `positions[r] + 1` must stay within `io.physical_cap`, as on the
+/// singleton full-attention route. `io.max_ctx_len` bounds every
+/// `positions[r] + 1` in both cases. The partials buffer must hold at least
+/// one row of `n_heads * ceil(physical_cap / tile) * (2 + head_dim)` floats
+/// with the tile `q8_flash_tile_size` resolves for this shape; the launcher
+/// chunks the rows to fit it.
+fn slot_attend_rows_exact(
+    gpu: &mut Gpu,
+    plan: &crate::families::kv_tier::KvTierPlan,
+    io: &AttnParams,
+    slots: AttnSlots,
+    write_kv: bool,
+) -> Result<(), DispatchError> {
+    let refuse = |why: &str| DispatchError::Hip(why.into());
+    validate_attention_geometry(io)?;
+    if plan.batch_size != io.batch_size {
+        return Err(refuse("slot plan and parameters have different row counts"));
+    }
+    if SlotTier::of(plan.attend_key) != Some(SlotTier::Q8) {
+        return Err(refuse("the row-exact slot route takes the Q8 tier only"));
+    }
+    if io.tree_bias.is_some() {
+        return Err(refuse("tree verify has no slot addressing"));
+    }
+    if io.q.dtype == DType::Raw {
+        return Err(refuse("Raw Q has no slot kernels"));
+    }
+    if io.output_gate.is_some() || io.output_awq_scale.is_some() {
+        return Err(refuse(
+            "slot attention does not support output_gate or output_awq_scale",
+        ));
+    }
+    if io.max_ctx_len == 0 {
+        return Err(refuse("slot max_ctx_len must be positive"));
+    }
+    if plan.window <= 0 && io.max_ctx_len > io.physical_cap {
+        return Err(refuse(
+            "full-causal slot rows cannot wrap: max_ctx_len exceeds physical_cap",
+        ));
+    }
+    let positions = io
+        .positions
+        .ok_or_else(|| refuse("slot rows need per-row positions"))?;
+    let partials = io
+        .flash_partials
+        .ok_or_else(|| refuse("slot rows need flash partials"))?;
+    validate_slot_rows(io, plan.attend_key, write_kv)?;
+    slots.validate_indices(positions, io.batch_size)?;
+    if write_kv {
+        gpu.kv_cache_write_q8_0_ring_slots(
+            io.k_cache,
+            io.k,
+            positions,
+            io.n_kv_heads,
+            io.head_dim,
+            io.batch_size,
+            slots.slot_descs,
+            slots.row_slot,
+            false,
+            plan.window,
+            io.physical_cap,
+        )
+        .map_err(|error| DispatchError::Hip(format!("row-exact slot K write: {error}")))?;
+        gpu.kv_cache_write_q8_0_ring_slots(
+            io.v_cache,
+            io.v,
+            positions,
+            io.n_kv_heads,
+            io.head_dim,
+            io.batch_size,
+            slots.slot_descs,
+            slots.row_slot,
+            true,
+            plan.window,
+            io.physical_cap,
+        )
+        .map_err(|error| DispatchError::Hip(format!("row-exact slot V write: {error}")))?;
+    }
+    gpu.attention_flash_q8_0_rows_exact_slots(
+        io.q,
+        io.k_cache,
+        io.v_cache,
+        io.output,
+        positions,
+        io.n_heads,
+        io.n_kv_heads,
+        io.head_dim,
+        io.physical_cap,
+        io.batch_size,
+        partials,
+        plan.window,
+        slots.slot_descs,
+        slots.row_slot,
+    )
+    .map_err(|error| DispatchError::Hip(format!("row-exact slot attend: {error}")))
+}
+
 /// Attention of every row over its own slot, causal through its own
 /// position and windowed by `plan.window` on every tier: the flash tile of
 /// the tier, for one row or many.
@@ -1022,6 +1162,13 @@ fn slot_attend(
     slots: AttnSlots,
     write_kv: bool,
 ) -> Result<(), DispatchError> {
+    // HIPF-1793 row-exact Q8 slot route (opt-in, default off): reproduces the
+    // singleton decode tile+reduce arithmetic per row over the row's own slot
+    // slab, including the ring wrap past one slot's capacity on windowed
+    // layers. The batched slotted pair below stays the default.
+    if rows_exact_slot_route_enabled(gpu, plan, io) {
+        return slot_attend_rows_exact(gpu, plan, io, slots, write_kv);
+    }
     let (tier, pos, partials) =
         validate_slot_buffers(plan, io, slots, gpu.attn_tile_size(), write_kv)?;
     if write_kv {

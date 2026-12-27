@@ -465,6 +465,7 @@ developer_callsite	*	HIPFIRE_Q8_CLASSES#developer_var=-
 developer_callsite	*	HIPFIRE_Q8_CLASSES#developer_var=is_err
 developer_callsite	*	HIPFIRE_Q8_CLASSES#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_Q8_FLASH_TILE#developer_var=ok.and_then.filter.unwrap_or_else
+developer_callsite	*	HIPFIRE_Q8_SLOT_ROWS_EXACT#developer_var=as_deref.!=Ok("1")
 developer_callsite	*	HIPFIRE_QKVZA_CPOL#developer_var=as_deref.==Ok("slc")
 developer_callsite	*	HIPFIRE_QKVZA_SCALAR_PREP#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QKVZA_SCALAR_PREP#developer_var=as_deref.==Some("1")
