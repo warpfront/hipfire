@@ -873,9 +873,7 @@ mod hw {
     use crate::config::Inkling2Config;
     use crate::dspark_body::TAP_ROW;
     use crate::gpu::{upload, Inkling2KvCodec};
-    use crate::gpu_prefill::{forward_prefill_gpu, PrefillLogits};
-    use crate::spec_target::verify_window::HeadOut;
-    use crate::spec_target::COPY_WINDOW_SITES;
+    use crate::gpu_prefill::{forward_decode_gpu_taps, forward_prefill_gpu, PrefillLogits};
     use crate::weights::Inkling2Weights;
     use hipfire_runtime::arch_model::ArchModel;
     use hipfire_runtime::hfq::HfqFile;
@@ -943,11 +941,13 @@ mod hw {
 
     /// Lanes of different positions and block widths (one seed-only block)
     /// verify in one shared window: each lane's picks, taps and published
-    /// state are bitwise those of its singleton window.
+    /// state are bitwise those of the singleton route, which verifies by C1
+    /// rows. Every mismatch is reported.
     #[test]
     #[ignore = "needs a GPU and INKLING2_MQ4"]
-    fn window_lanes_are_bitwise_the_singleton_windows() {
+    fn window_lanes_are_bitwise_the_c1_rows() {
         let mut gpu = Gpu::init().expect("gpu init");
+        let mut bad = Vec::new();
         for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8] {
             let mut b = load(&mut gpu, codec);
             // (prompt rows, block rows, kept rows): ring wraps on the SWA
@@ -964,29 +964,30 @@ mod hw {
             for (l, &(p, rows, keep)) in shape.iter().enumerate() {
                 let prompt = ids(17 + l as u64, p);
                 let block = ids(99 + l as u64, rows);
-                // The singleton: the resident window over the lane's state.
+                // The singleton route verifies by C1 rows (the walk; a one-row
+                // block never takes the window): each row's pick and taps, and
+                // the state after the kept rows.
                 let mut reference = prefilled(&mut b, &mut gpu, &prompt);
                 b.gpu_state
                     .as_mut()
                     .unwrap()
                     .swap_request_state(&mut reference);
-                let mut w = VerifyWindow::new(&b, &mut gpu, MAX_WINDOW_ROWS).unwrap();
-                w.set_sites(Some(COPY_WINDOW_SITES));
-                let taps = gpu.alloc_tensor(&[rows * TAP_ROW], DType::F32).unwrap();
-                let ticket = w.prepare(&mut b, &mut gpu, p, &block).unwrap();
-                let picks = w
-                    .enqueue(&mut b, &mut gpu, &ticket, HeadOut::Picks, Some(&taps))
-                    .unwrap()
-                    .picks;
-                w.publish_prefix(&mut b, &mut gpu, &ticket, keep).unwrap();
-                w.finalize(&mut b).unwrap();
-                let tap_rows = gpu.download_f32(&taps).unwrap();
+                let taps = gpu.alloc_tensor(&[TAP_ROW], DType::F32).unwrap();
+                let (mut picks, mut tap_rows, mut kept) = (Vec::new(), Vec::new(), None);
+                for (i, &token) in block.iter().enumerate() {
+                    let logits = forward_decode_gpu_taps(&mut b, &mut gpu, token, p + i, &taps)
+                        .expect("C1 row");
+                    picks.push(hipfire_runtime::llama::argmax(&logits));
+                    tap_rows.extend(gpu.download_f32(&taps).unwrap());
+                    if i + 1 == keep {
+                        kept = Some(snapshot(&mut gpu, b.gpu_state.as_ref().unwrap()));
+                    }
+                }
                 b.gpu_state
                     .as_mut()
                     .unwrap()
                     .swap_request_state(&mut reference);
-                want.push((picks, tap_rows, snapshot(&mut gpu, &reference)));
-                w.free(&mut gpu);
+                want.push((picks, tap_rows, kept.expect("keep <= rows")));
                 let _ = gpu.free_tensor(taps);
                 reference.free_gpu(&mut gpu);
                 tests.push((prefilled(&mut b, &mut gpu, &prompt), block, keep));
@@ -1051,23 +1052,44 @@ mod hw {
                 w.lane_ran(state, ticket).unwrap();
                 w.lane_publish(&mut gpu, state, ticket, *keep).unwrap();
                 let (want_picks, want_taps, want_state) = &want[l];
-                assert_eq!(
-                    &picks[row0..row0 + rows],
-                    &want_picks[..],
-                    "{codec:?} lane {l} picks"
-                );
+                if picks[row0..row0 + rows] != want_picks[..] {
+                    bad.push(format!(
+                        "{codec:?} lane {l} picks {:?} != C1 {want_picks:?}",
+                        &picks[row0..row0 + rows]
+                    ));
+                }
                 let got_taps = gpu.download_f32(&taps[l]).unwrap();
-                assert!(
-                    got_taps
+                if let Some(i) = got_taps
+                    .iter()
+                    .zip(want_taps)
+                    .position(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    let diffs = got_taps
                         .iter()
                         .zip(want_taps)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{codec:?} lane {l} taps"
-                );
-                assert!(
-                    snapshot(&mut gpu, state) == *want_state,
-                    "{codec:?} lane {l} state"
-                );
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    let max = got_taps
+                        .iter()
+                        .zip(want_taps)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let e = cfg.n_embd;
+                    bad.push(format!(
+                        "{codec:?} lane {l} taps: first row {} tap {} ch {} ({} vs C1 {}), {diffs} differ, max |d| {max}",
+                        i / TAP_ROW,
+                        (i % TAP_ROW) / e,
+                        i % e,
+                        got_taps[i],
+                        want_taps[i]
+                    ));
+                }
+                let got_state = snapshot(&mut gpu, state);
+                if let Some(t) = (0..got_state.len()).find(|&t| got_state[t] != want_state[t]) {
+                    bad.push(format!(
+                        "{codec:?} lane {l} state: first tensor {t} differs"
+                    ));
+                }
                 row0 += rows;
             }
             head.free(&mut gpu);
@@ -1082,5 +1104,13 @@ mod hw {
             }
             Box::new(b).free_gpu(&mut gpu);
         }
+        for line in &bad {
+            eprintln!("MISMATCH {line}");
+        }
+        assert!(
+            bad.is_empty(),
+            "{} mismatches against the C1 rows",
+            bad.len()
+        );
     }
 }
