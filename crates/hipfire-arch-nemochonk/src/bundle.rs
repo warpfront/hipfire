@@ -636,7 +636,18 @@ mod tests {
             + at.total_bytes
             + 56 * 512 * 8
             + 56 * crate::weights::HOST_TAIL_PAD_BYTES;
-        assert_eq!(resident, 55_319_992_254);
+        // Scratch written out term by term: the per-row buffers, the MoE
+        // grouping buffers, one logits row, then the token ids.
+        let rows = PROMPT_CHUNK_ROWS as u64;
+        let routes = rows * 10;
+        let grouped = (routes + routes.min(512) * 15 + 15) / 16 * 16;
+        let scratch_elems = rows * 118_901 + 512 + 513 + grouped + grouped / 16 + routes + 262_144;
+        let scratch = scratch_elems * 4 + rows * 4;
+        // Weights, attention, GDP state, rings, scratch, pointer tables, pads.
+        assert_eq!(
+            resident,
+            55_164_346_814 + 33_554_432 + 25_165_824 + 6_488_064 + scratch + 229_376 + 58_720_256
+        );
         bundle.weights.free_gpu(ctx.gpu);
         bundle.state.free_gpu(ctx.gpu);
     }
