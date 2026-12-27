@@ -12,6 +12,8 @@ use crate::{
 };
 use hipfire_arch_inkling2;
 use hipfire_arch_minimax::{config_from_safetensors, load_weights_from_safetensors, MiniMaxState};
+use hipfire_arch_qwen4::ep_seal::Qwen4EpSeal;
+use hipfire_arch_qwen4::weights::{Qwen4EpPlacement, Qwen4Manifest};
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::HfqModelSource;
 use hipfire_runtime::kv_backend::KvBackend;
@@ -2239,6 +2241,56 @@ fn qwen4_ep_emulation_map(devices: &[i32]) -> String {
         .join(", ")
 }
 
+// The planner and the seal must account for the same repacked expert bytes.
+fn qwen4_drop_zero(
+    manifest: Qwen4Manifest,
+    hfq: &hipfire_runtime::hfq::HfqFile,
+    arch: &str,
+) -> Result<Qwen4Manifest, String> {
+    use hipfire_arch_qwen4::artifact::{apply_expert_drop_zero, expert_drop_zero_requested_for};
+    apply_expert_drop_zero(
+        manifest,
+        hfq,
+        arch,
+        expert_drop_zero_requested_for(hfq.path()),
+    )
+    .map(|(manifest, _)| manifest)
+    .map_err(|error| error.to_string())
+}
+
+fn prepare_qwen4_ep_manifest(
+    manifest: Qwen4Manifest,
+    ranks: usize,
+    prepare: impl FnOnce(Qwen4Manifest) -> Result<Qwen4Manifest, String>,
+) -> Result<Qwen4Manifest, String> {
+    let placed = manifest
+        .with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks })
+        .map_err(|error| format!("qwen4: {error}"))?;
+    prepare(placed)
+}
+
+// Reject slabs before a packed MTP head can supply the only group.
+fn seal_qwen4_ep_for_load(
+    manifest: Qwen4Manifest,
+    trunk_layers: usize,
+    ranks: usize,
+    physical_devices: &[i32],
+    source: &hipfire_runtime::model_source::SourceIdentity,
+    generation: &str,
+    prepare: impl FnOnce(Qwen4Manifest) -> Result<Qwen4Manifest, String>,
+) -> Result<Qwen4EpSeal, String> {
+    let prepared = prepare_qwen4_ep_manifest(manifest, ranks, prepare)?;
+    Qwen4EpSeal::seal(
+        &prepared,
+        trunk_layers,
+        ranks,
+        physical_devices,
+        source,
+        generation,
+    )
+    .map_err(|error| format!("qwen4: {error}"))
+}
+
 /// Resolve the expert-parallel plan for `ep`: `None` for `ep <= 1`; otherwise
 /// the geometry and (with real devices) architecture and peer-access checks of
 /// [`crate::admission::qwen4_ep_preflight`], then the load's seal planned from
@@ -2287,26 +2339,14 @@ fn plan_qwen4_ep(
         hfq,
         std::path::Path::new(&shared.path),
     )?;
-    // DESIGN F1: seal the manifest the ranks will load: with the drop-zero flag on and every
-    // header proven symmetric, the routed stacks are declared planar so the sealed table
-    // describes the repacked bytes (same decision, same verdict cache as the planner and ranks).
-    let seal = hipfire_arch_qwen4::ep_seal::Qwen4EpSeal::seal_for_load(
+    let seal = seal_qwen4_ep_for_load(
         receipt.manifest,
         receipt.config.num_hidden_layers,
         ep,
         &devices,
         &identity,
         &generation,
-        |manifest| {
-            hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
-                manifest,
-                hfq,
-                &gpu.arch,
-                hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()),
-            )
-            .map(|(manifest, _)| manifest)
-            .map_err(|error| error.to_string())
-        },
+        |manifest| qwen4_drop_zero(manifest, hfq, &gpu.arch),
     )?;
     Ok(Some(Qwen4EpPlan {
         seal: std::sync::Arc::new(seal),
@@ -3520,23 +3560,9 @@ pub fn qwen4_ep_vram_layers(
             )
         })?;
     }
-    let mut manifest = receipt
-        .manifest
-        .with_expert_parallel(hipfire_arch_qwen4::weights::Qwen4EpPlacement {
-            rank: 0,
-            ranks: spans.ranks(),
-        })
-        .map_err(|error| format!("qwen4: {error}"))?;
-    // DESIGN F1: the planner charges the planar (drop-zero) expert bytes exactly
-    // when each rank's load will repack (same decision, same verdict cache).
-    manifest = hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
-        manifest,
-        hfq,
-        &gpu.arch,
-        hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()),
-    )
-    .map_err(|error| error.to_string())?
-    .0;
+    let mut manifest = prepare_qwen4_ep_manifest(receipt.manifest, spans.ranks(), |manifest| {
+        qwen4_drop_zero(manifest, hfq, &gpu.arch)
+    })?;
     qwen4_apply_ep_embed_host(&mut manifest.weights, spans.ranks(), &gpu.arch);
     let state_format = hipfire_arch_qwen4::resolve_state_format(
         &shared.kv_mode,
@@ -19637,6 +19663,91 @@ mod qwen4_ep_reserve_loader_tests {
             "text_config": text
         });
         Qwen4Config::from_value(&value).expect("pinned Flash-Next fixture config")
+    }
+
+    #[test]
+    fn ep_load_rejects_slabs_before_seal_and_seals_all_packed_groups() {
+        use hipfire_arch_qwen4::ep_seal::fixtures::source_of;
+        use hipfire_arch_qwen4::weights::{Qwen4TierRecipe, WeightError};
+        use hipfire_runtime::weight_manifest::ShardPolicy;
+        use rdna_compute::DType;
+
+        let config = config();
+        let packed = Qwen4Manifest::build_with_recipe(
+            &config,
+            Qwen4TierRecipe::FlashNextPacked {
+                trunk_tier: DType::Q8_0,
+                mtp_source: false,
+            },
+        )
+        .unwrap();
+        let mut source = source_of(&packed, 10);
+        let seal = seal_qwen4_ep_for_load(
+            packed,
+            config.num_hidden_layers,
+            2,
+            &[0, 1],
+            &source,
+            "g1",
+            |placed| {
+                let (prepared, count) = placed
+                    .with_expert_drop_zero(|entry| {
+                        assert!(matches!(entry.policy, ShardPolicy::ExpertSharded { .. }));
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(count, 49 * 2);
+                Ok(prepared)
+            },
+        )
+        .unwrap();
+        assert!(seal
+            .plans()
+            .iter()
+            .map(|plan| plan.layer())
+            .eq((0..49).map(Some)));
+        for plan in seal.plans() {
+            let expert = &plan.experts()[0];
+            assert_eq!(expert.gate.dtype, DType::MQ4G256V2P);
+            assert_eq!(expert.up.dtype, DType::MQ4G256V2P);
+            assert_eq!(expert.down.dtype, DType::MQ4G128V2P);
+        }
+
+        // A premature seal must fail on the missing MTP tensors, not on placement.
+        source.manifest.clear();
+        let arenas = crate::qwen4_slab::tests::all_w3_plan();
+        for mtp_source in [false, true] {
+            let slab = Qwen4Manifest::build_with_recipe(
+                &config,
+                Qwen4TierRecipe::FlashNextSlab {
+                    trunk_tier: DType::Q8_0,
+                    mtp_source,
+                    arenas: arenas.clone(),
+                },
+            )
+            .unwrap();
+            let placement = slab
+                .clone()
+                .with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks: 2 });
+            assert!(
+                matches!(placement, Err(WeightError::EpPlacement(message)) if message.contains("expert slabs")),
+                "mtp_source={mtp_source}: expected slab placement refusal"
+            );
+            let error = seal_qwen4_ep_for_load(
+                slab,
+                config.num_hidden_layers,
+                2,
+                &[0, 1],
+                &source,
+                "g1",
+                Ok,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("expert slabs"),
+                "mtp_source={mtp_source}: {error}"
+            );
+        }
     }
 
     fn layer_bytes(config: &Qwen4Config) -> u64 {

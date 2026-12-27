@@ -26977,7 +26977,7 @@ mod ep_rank_generic_tests {
     /// share, sealed slots per host layer; another rank's or mesh's seal is refused.
     #[test]
     fn ep_stage_layout_reads_the_rank_seal_and_refuses_another() {
-        use crate::ep_seal::{tests::source_of, Qwen4EpRankSeal, Qwen4EpSeal};
+        use crate::ep_seal::{fixtures::source_of, Qwen4EpRankSeal, Qwen4EpSeal};
         let manifest =
             crate::weights::Qwen4Manifest::build(&crate::config::compact_test_config()).unwrap();
         let source = source_of(&manifest, 10);
