@@ -913,16 +913,14 @@ fn qwen4_ep_arch_admitted(arch: &str, emulated: bool) -> bool {
 /// gfx1100 or gfx1201 arch and one visible device per rank (or, under the
 /// developer-only logical emulation `HIPFIRE_EMULATE_GPUS`, at least one
 /// physical device that the ranks alias onto).
-/// Pre-allocation check from what admission already knows: the daemon's own
-/// device architecture and the visible device count (`None` skips the count,
-/// as in [`visible_device_count`]). `ep <= 1` never refuses. Per-device
-/// architectures and peer access are checked with real devices by
-/// [`qwen4_ep_preflight`] at load.
+/// Check the primary device and the participating prefix of the rank hints.
+/// At load, [`qwen4_ep_preflight`] checks the actual devices and peer access.
 pub(crate) fn qwen4_ep_geometry_refusal(
     ep: usize,
     pp: usize,
     tp: usize,
     gpu_arch: &str,
+    rank_archs: &[&str],
     n_devices: Option<usize>,
     emulated: bool,
 ) -> Option<String> {
@@ -939,6 +937,13 @@ pub(crate) fn qwen4_ep_geometry_refusal(
             "qwen4: expert parallelism (topology.ep = {ep}) requires gfx1100 or gfx1201 on every rank \
              (gfx1151 only under HIPFIRE_EMULATE_GPUS); device 0 is {gpu_arch}"
         ));
+    }
+    for (rank, &arch) in rank_archs.iter().take(ep).enumerate() {
+        if arch != gpu_arch {
+            return Some(format!(
+                "qwen4: expert parallelism (topology.ep = {ep}) requires the same architecture on every rank; device 0 is {gpu_arch}, rank {rank} is {arch}"
+            ));
+        }
     }
     let needed = if emulated { 1 } else { ep };
     match n_devices {
@@ -3698,6 +3703,7 @@ pub fn admit_source_with_options(
             pp,
             tp,
             gpu_arch,
+            hints.rank_archs.unwrap_or_default(),
             effective_visible_device_count(hints.rank_archs),
             hipfire_runtime::config::get().emulate_gpus.is_some(),
         ) {
@@ -4936,47 +4942,47 @@ mod tests {
     #[test]
     fn qwen4_ep_geometry_refusal_names_the_missing_requirement() {
         assert_eq!(
-            qwen4_ep_geometry_refusal(1, 1, 1, "gfx1030", Some(1), false),
+            qwen4_ep_geometry_refusal(1, 1, 1, "gfx1030", &[], Some(1), false),
             None
         );
         assert_eq!(
-            qwen4_ep_geometry_refusal(4, 1, 1, "gfx1201", Some(4), false),
+            qwen4_ep_geometry_refusal(4, 1, 1, "gfx1201", &[], Some(4), false),
             None
         );
         assert_eq!(
-            qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", Some(6), false),
+            qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", &[], Some(6), false),
             None
         );
         assert_eq!(
-            qwen4_ep_geometry_refusal(8, 1, 1, "gfx1100", Some(8), false),
+            qwen4_ep_geometry_refusal(8, 1, 1, "gfx1100", &[], Some(8), false),
             None
         );
         assert_eq!(
-            qwen4_ep_geometry_refusal(2, 1, 1, "gfx1201", None, false),
+            qwen4_ep_geometry_refusal(2, 1, 1, "gfx1201", &[], None, false),
             None
         );
-        let arch = qwen4_ep_geometry_refusal(4, 1, 1, "gfx1151", Some(4), false).unwrap();
+        let arch = qwen4_ep_geometry_refusal(4, 1, 1, "gfx1151", &[], Some(4), false).unwrap();
         assert!(
             arch.contains("gfx1100 or gfx1201") && arch.contains("expert parallelism"),
             "{arch}"
         );
-        let count = qwen4_ep_geometry_refusal(4, 1, 1, "gfx1201", Some(2), false).unwrap();
+        let count = qwen4_ep_geometry_refusal(4, 1, 1, "gfx1201", &[], Some(2), false).unwrap();
         assert!(
             count.contains("4 visible devices") && count.contains("2 visible"),
             "{count}"
         );
-        assert!(qwen4_ep_geometry_refusal(2, 2, 1, "gfx1201", Some(2), false).is_some());
-        assert!(qwen4_ep_geometry_refusal(2, 1, 2, "gfx1201", Some(2), false).is_some());
+        assert!(qwen4_ep_geometry_refusal(2, 2, 1, "gfx1201", &[], Some(2), false).is_some());
+        assert!(qwen4_ep_geometry_refusal(2, 1, 2, "gfx1201", &[], Some(2), false).is_some());
         // Emulation needs one physical device, not one per rank.
         assert_eq!(
-            qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", Some(1), true),
+            qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", &[], Some(1), true),
             None
         );
-        assert!(qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", Some(0), true).is_some());
-        assert!(qwen4_ep_geometry_refusal(6, 1, 1, "gfx1030", Some(1), true).is_some());
+        assert!(qwen4_ep_geometry_refusal(6, 1, 1, "gfx1100", &[], Some(0), true).is_some());
+        assert!(qwen4_ep_geometry_refusal(6, 1, 1, "gfx1030", &[], Some(1), true).is_some());
         // gfx1151 runs logical ranks under emulation only.
         assert_eq!(
-            qwen4_ep_geometry_refusal(4, 1, 1, "gfx1151", Some(1), true),
+            qwen4_ep_geometry_refusal(4, 1, 1, "gfx1151", &[], Some(1), true),
             None
         );
     }
@@ -6278,6 +6284,18 @@ mod tests {
             cleanup(&trunk);
         }
 
+        #[test]
+        fn qwen4_vmm_ranks_require_runtime_support() {
+            use super::super::qwen4_vmm_ranks_refusal;
+
+            let ranks = &["gfx1100", "gfx1201"];
+            assert_eq!(qwen4_vmm_ranks_refusal("gfx1100", ranks, true), None);
+            assert_eq!(
+                qwen4_vmm_ranks_refusal("gfx1100", ranks, false).as_deref(),
+                Some("HIP VMM symbols/granularity unavailable")
+            );
+        }
+
         /// HIPF-1595 (M11): `qwen4_vmm_ranks_refusal` must sort participating
         /// ranks so two distinct unsupported architectures produce the same
         /// refusal regardless of rank order.
@@ -6526,11 +6544,7 @@ mod tests {
             path
         }
 
-        /// HIPF-1595 (M12): `admit_source` for `QWEN4_ARCH_ID` on a multi-rank
-        /// load must check every participating rank via `qwen4_vmm_ranks_refusal`
-        /// rather than `qwen4_vmm_refusal(gpu_arch, ...)`, so an unsupported
-        /// rank > 0 falls back to legacy under `Automatic` and refuses under
-        /// `Explicit(Vmm)`.
+        /// EP geometry must reject mixed ranks before the KV backend decision.
         #[test]
         fn qwen4_multi_rank_admit_source_checks_every_participating_rank() {
             struct EpOverrideGuard(Option<usize>);
@@ -6556,96 +6570,61 @@ mod tests {
             let fixture = CleanupGuard(write_sparse_qwen4_flash_next_hfq("multi-rank-vmm"));
             let path = fixture.0.to_str().unwrap();
 
-            let admit = |ep: usize, request: KvBackendRequest, ranks: &[&str]| {
-                let _ep = EpOverrideGuard::set(ep);
-                let hints = KvBackendHints {
-                    kv_mode: None,
-                    kv_k: None,
-                    kv_v: None,
-                    qwen_default_q8: false,
-                    kv_adaptive: None,
-                    deepseek4_heterogeneous: false,
-                    vmm_runtime_refusal: None,
-                    free_vram_bytes: None,
-                    unified_memory: false,
-                    rank_archs: Some(ranks),
+            let admit =
+                |ep: usize, request: KvBackendRequest, ranks: &[&str], vmm_runtime_refusal| {
+                    let _ep = EpOverrideGuard::set(ep);
+                    let hints = KvBackendHints {
+                        kv_mode: None,
+                        kv_k: None,
+                        kv_v: None,
+                        qwen_default_q8: false,
+                        kv_adaptive: None,
+                        deepseek4_heterogeneous: false,
+                        vmm_runtime_refusal,
+                        free_vram_bytes: None,
+                        unified_memory: false,
+                        rank_archs: Some(ranks),
+                    };
+                    super::super::admit_source(
+                        path, 1, 1, request, None, ranks[0], None, "off", None, 2048, hints,
+                    )
                 };
-                super::super::admit_source(
-                    path, 1, 1, request, None, ranks[0], None, "off", None, 2048, hints,
-                )
-            };
 
-            // Multi-rank EP=2 where rank 0 supports Qwen4 VMM (gfx1100 or
-            // gfx1201) and rank 1 does not (gfx906): automatic falls back to
-            // legacy naming gfx906, explicit VMM refuses naming gfx906, and
-            // explicit legacy succeeds with no fallback reason.
-            for ranks in [&["gfx1100", "gfx906"][..], &["gfx1201", "gfx906"][..]] {
-                let auto = admit(2, KvBackendRequest::Automatic, ranks)
-                    .expect("multi-rank Qwen4 with unsupported rank 1 admits with legacy fallback");
-                assert_eq!(auto.kv_backend, KvBackend::Legacy, "{ranks:?}");
-                assert!(
-                    auto.kv_backend_reason
-                        .as_deref()
-                        .is_some_and(|msg| msg.contains("gfx906")),
-                    "{ranks:?}: {:?}",
-                    auto.kv_backend_reason
-                );
-
-                let err = admit(2, KvBackendRequest::Explicit(KvBackend::Vmm), ranks)
-                    .map(|_| ())
-                    .expect_err("explicit vmm must refuse when Qwen4 rank 1 lacks VMM support");
-                assert!(
-                    err.contains("gfx906") && err.contains("--kv-backend legacy"),
-                    "{ranks:?}: {err}"
-                );
-
-                let legacy = admit(2, KvBackendRequest::Explicit(KvBackend::Legacy), ranks)
-                    .expect("explicit legacy admits");
-                assert_eq!(legacy.kv_backend, KvBackend::Legacy, "{ranks:?}");
-                assert!(legacy.kv_backend_reason.is_none(), "{ranks:?}");
+            for ranks in [
+                ["gfx1100", "gfx906"],
+                ["gfx906", "gfx1100"],
+                ["gfx1100", "gfx1201"],
+                ["gfx1201", "gfx1100"],
+            ] {
+                for request in [
+                    KvBackendRequest::Automatic,
+                    KvBackendRequest::Explicit(KvBackend::Legacy),
+                    KvBackendRequest::Explicit(KvBackend::Vmm),
+                ] {
+                    let err = admit(2, request, &ranks, None).map(|_| ()).unwrap_err();
+                    assert!(
+                        err.contains("expert parallelism") && err.contains("gfx1100"),
+                        "{err}"
+                    );
+                }
             }
 
-            // Reversed order with gfx906 at rank 0 is also never granted VMM
-            // (refused pre-allocation by Qwen4 EP geometry).
-            let rev_err = admit(2, KvBackendRequest::Automatic, &["gfx906", "gfx1100"])
-                .map(|_| ())
-                .expect_err("EP=2 with gfx906 at rank 0 must refuse");
-            assert!(rev_err.contains("gfx906"), "{rev_err}");
-
-            // Both orders of two VMM-certified EP architectures keep automatic
-            // VMM.
-            for ranks in [&["gfx1100", "gfx1201"][..], &["gfx1201", "gfx1100"][..]] {
-                let admitted = admit(2, KvBackendRequest::Automatic, ranks)
-                    .expect("all-supported multi-rank Qwen4 admits VMM");
-                assert_eq!(admitted.kv_backend, KvBackend::Vmm, "{ranks:?}");
-                assert!(admitted.kv_backend_reason.is_none(), "{ranks:?}");
-            }
-
-            // Participating rank truncation: idle gfx906 at rank 2 does not
-            // veto EP=2 VMM, while EP=3 includes rank 2 and falls back to
-            // legacy.
-            let three_visible = &["gfx1100", "gfx1201", "gfx906"][..];
-            let ep2 = admit(2, KvBackendRequest::Automatic, three_visible)
-                .expect("EP=2 on first two certified ranks admits VMM");
+            // Only EP=3 uses the third visible device.
+            let three_visible = &["gfx1100", "gfx1100", "gfx906"];
+            let ep2 = admit(2, KvBackendRequest::Automatic, three_visible, None).unwrap();
             assert_eq!(ep2.kv_backend, KvBackend::Vmm);
-            let ep3 = admit(3, KvBackendRequest::Automatic, three_visible)
-                .expect("EP=3 including rank 2 gfx906 falls back to legacy");
-            assert_eq!(ep3.kv_backend, KvBackend::Legacy);
-            assert!(
-                ep3.kv_backend_reason
-                    .as_deref()
-                    .is_some_and(|msg| msg.contains("gfx906")),
-                "{:?}",
-                ep3.kv_backend_reason
-            );
+            let err = admit(3, KvBackendRequest::Automatic, three_visible, None)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(err.contains("rank 2 is gfx906"), "{err}");
 
             // Single-device EP=1 on ["gfx1151", "gfx906"] vs ["gfx906", "gfx1151"]:
             // rank 0 alone participates, so gfx1151 keeps VMM and gfx906 falls
             // back to legacy.
-            let single_1151 = admit(1, KvBackendRequest::Automatic, &["gfx1151", "gfx906"])
+            let single_1151 = admit(1, KvBackendRequest::Automatic, &["gfx1151", "gfx906"], None)
                 .expect("single-GPU gfx1151 with idle gfx906 admits VMM");
             assert_eq!(single_1151.kv_backend, KvBackend::Vmm);
-            let single_906 = admit(1, KvBackendRequest::Automatic, &["gfx906", "gfx1151"])
+            let single_906 = admit(1, KvBackendRequest::Automatic, &["gfx906", "gfx1151"], None)
                 .expect("single-GPU gfx906 falls back to legacy");
             assert_eq!(single_906.kv_backend, KvBackend::Legacy);
             assert!(
@@ -6656,6 +6635,21 @@ mod tests {
                 "{:?}",
                 single_906.kv_backend_reason
             );
+
+            let refused = Some("hipMemAddressReserve failed");
+            let auto = admit(1, KvBackendRequest::Automatic, &["gfx1151"], refused).unwrap();
+            assert_eq!(auto.kv_backend, KvBackend::Legacy);
+            let reason = "HIP VMM symbols/granularity unavailable";
+            assert!(auto.kv_backend_reason.unwrap().contains(reason));
+            let err = admit(
+                1,
+                KvBackendRequest::Explicit(KvBackend::Vmm),
+                &["gfx1151"],
+                refused,
+            )
+            .map(|_| ())
+            .unwrap_err();
+            assert!(err.contains(reason), "{err}");
         }
         /// #1058: a runtime whose `hipMemAddressReserve` fails must resolve the
         /// automatic backend to legacy at admission (before any weight is

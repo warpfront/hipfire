@@ -2255,7 +2255,7 @@ fn plan_qwen4_ep(
     }
     let emulated = hipfire_runtime::config::get().emulate_gpus.is_some();
     if let Some(refusal) =
-        crate::admission::qwen4_ep_geometry_refusal(ep, pp, 1, &gpu.arch, None, emulated)
+        crate::admission::qwen4_ep_geometry_refusal(ep, pp, 1, &gpu.arch, &[], None, emulated)
     {
         return Err(refusal);
     }
