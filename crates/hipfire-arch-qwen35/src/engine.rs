@@ -27,8 +27,9 @@
 //! [`vl_prefill::enter`], one scope per forward; other loads prefill per
 //! token. Decode rotates at `slot + rope_delta` ([`qwen35::forward_scratch_mrope`]).
 //! An image conversation continues only as a pure extension with the same
-//! images ([`Qwen35EngineState::plan_media_reuse`]) and never parks in a lane
-//! (lanes decode at 1D slot phases).
+//! images ([`Qwen35EngineState::plan_media_reuse`]). It parks in a lane with
+//! its phases and images: its lane rows rotate at `slot + rope_delta` through
+//! the per-row M-RoPE phases of [`run_layers_slots`] (`SlotBatch::pos3`).
 
 use crate::dflash_cb::{self, DflashCbScratch, DflashCbVerifyLane};
 use crate::dflash_spec::DflashWindowMark;
@@ -124,6 +125,11 @@ struct Qwen35LaneOwner {
     /// Dedicated turn-start DeltaNet snapshot so an aborted lane can always
     /// rewind to its `turn_start` prefix even after suffix prefill/decode.
     turn_start_ckpt: Option<(usize, DeltaNetSnapshot)>,
+    /// 3D M-RoPE phases of an image conversation (its decode rows rotate at
+    /// `slot + rope_delta`); `None` for a text conversation.
+    mrope: Option<MropeCtx>,
+    /// Images of the conversation the lane holds.
+    media: MediaIdentity,
 }
 
 impl Qwen35LaneOwner {
@@ -759,6 +765,20 @@ fn select_unpark_restore(
         })
 }
 
+/// Per-row M-RoPE phases of a lane epoch: empty when every row is a text
+/// conversation (the 1D kernel), else `[p, p, p]` for a text row (the same
+/// angles) and the image conversation's decode phase for an image row.
+fn lane_pos3(phases: &[Option<&MropeCtx>], positions: &[usize]) -> Vec<[i32; 3]> {
+    if phases.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    phases
+        .iter()
+        .zip(positions)
+        .map(|(phase, &pos)| phase.map_or([pos as i32; 3], |m| m.pos3(pos)))
+        .collect()
+}
+
 /// Run one lane epoch over the staged `DescriptorSwap` lanes.
 fn run_lane_epoch(
     cfg: &Qwen35Config,
@@ -900,12 +920,28 @@ fn run_lane_epoch(
                 dn_ptrs.push(Some(&staged.lanes[lane_idx].dn));
             }
             let dn_table = DnTable(dn_ptrs);
+            let phases: Vec<_> = slots
+                .iter()
+                .map(|&lane_idx| staged.lanes[lane_idx].mrope.as_ref())
+                .collect();
+            let pos3 = lane_pos3(&phases, rows.positions);
+            let use_mrope = !pos3.is_empty();
+            if use_mrope {
+                let bytes: Vec<u8> = pos3
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect();
+                gpu.hip
+                    .memcpy_htod(&shared.pbs.pos3.buf, &bytes)
+                    .map_err(|e| format!("qwen35 lane pos3 upload: {e}"))?;
+            }
             let batch = SlotBatch {
                 m_per_slot: vec![1; n],
                 tokens: tokens.to_vec(),
                 positions: shared.positions_i32.clone(),
                 row_slot: shared.row_slot_i32.clone(),
-                pos3: Vec::new(),
+                pos3,
                 ext_emb: Vec::new(),
             };
             let max_ctx_len = (rows.positions.iter().copied().max().unwrap_or(0) + 1).max(1);
@@ -955,7 +991,7 @@ fn run_lane_epoch(
                     n,
                     max_ctx_len,
                     max_ctx_len,
-                    false,
+                    use_mrope,
                     cfg.n_layers,
                     None,
                 )
@@ -1037,7 +1073,8 @@ fn step_one_exact(
     std::mem::swap(resident_dn, &mut lane.dn);
     let prev_graph_eligible = gpu.graphs.ar_graph_eligible;
     gpu.graphs.ar_graph_eligible = false;
-    let out = qwen35::forward_scratch(
+    // `None` (a text conversation) is the plain `forward_scratch`.
+    let out = qwen35::forward_scratch_mrope(
         gpu,
         weights,
         cfg,
@@ -1046,6 +1083,7 @@ fn step_one_exact(
         resident_kv,
         resident_dn,
         scratch,
+        lane.mrope.as_ref(),
     )
     .map_err(|e| format!("qwen35 exact lane decode: {e}"))
     .and_then(|()| {
@@ -1557,6 +1595,8 @@ impl LaneStateFamily for Qwen35Bundle {
                 checkpoints: Vec::new(),
                 user_turn_ckpt: None,
                 turn_start_ckpt: None,
+                mrope: None,
+                media: MediaIdentity::empty(),
             });
         }
         let shared = if shared_supported {
@@ -1602,13 +1642,8 @@ impl LaneStateFamily for Qwen35Bundle {
         _prompt: &[u32],
         _ran: &[u32],
     ) -> std::result::Result<(), LaneTransferError> {
-        // A lane decodes at 1D slot phases; an image conversation's rows past
-        // the prompt sit at `slot + rope_delta`, so it stays resident.
-        if self.engine.live_has_media() {
-            return Err(LaneTransferError::Refused(
-                "an image conversation keeps 3D M-RoPE phases the engine lanes do not run".into(),
-            ));
-        }
+        // An image conversation's rows past the prompt rotate at
+        // `slot + rope_delta`: its phases move with it ([`lane_pos3`]).
         let gpu = device(gpus)?;
         let staged = self
             .engine
@@ -1637,6 +1672,8 @@ impl LaneStateFamily for Qwen35Bundle {
         target.checkpoints = std::mem::take(&mut self.engine.checkpoints);
         target.user_turn_ckpt = self.engine.user_turn_ckpt.take();
         target.turn_start_ckpt = self.engine.turn_start_ckpt.take();
+        target.mrope = self.engine.mrope.take();
+        target.media = std::mem::replace(&mut self.engine.live_media, MediaIdentity::empty());
         // Reset the newly resident (previously free lane's) state.
         self.kv_cache.compact_offset = 0;
         self.dn_state
@@ -1804,7 +1841,11 @@ impl LaneStateFamily for Qwen35Bundle {
         self.engine.position = keep;
         self.engine.live_tokens.clear();
         self.engine.live_tokens.extend_from_slice(&tokens[..keep]);
-        self.engine.live_media = MediaIdentity::empty();
+        // The images of the kept rows: an image turn may continue them as a
+        // pure extension, whose phases its prompt plans again.
+        self.engine.live_media =
+            std::mem::replace(&mut src.media, MediaIdentity::empty()).truncate_to(keep);
+        src.mrope = None;
         self.engine.mrope = None;
         self.engine.resident_turn_start = 0;
         self.engine.chunk_max = None;
@@ -3004,6 +3045,21 @@ mod tests {
             select_unpark_restore(4, hash, None, [(4, hash + 1)].into_iter()),
             None
         );
+    }
+
+    #[test]
+    fn lane_rows_rotate_image_conversations_at_their_rope_delta() {
+        let cfg = test_config(false);
+        let image = MropeCtx::new(&cfg, 0, vec![[0, 0, 0], [1, 1, 1], [1, 2, 3]], 2);
+        // Text-only epochs keep the 1D kernel.
+        assert!(lane_pos3(&[None, None], &[7, 9]).is_empty());
+        // A text row keeps its 1D angles; an image row past its prompt runs
+        // at `slot + rope_delta`, as the resident decode does.
+        assert_eq!(
+            lane_pos3(&[None, Some(&image)], &[7, 5]),
+            vec![[7, 7, 7], [7, 7, 7]]
+        );
+        assert_eq!(lane_pos3(&[Some(&image)], &[3]), vec![[5, 5, 5]]);
     }
 
     #[test]

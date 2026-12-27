@@ -18,18 +18,18 @@
 //! 6. Build [`PrefillMedia`] and dispatch through `engine::run::run_multimodal`,
 //!    with RAII GPU buffer cleanup on every exit path.
 //!
-//! Multimodal requests currently run on the singleton engine path
-//! (`engine::run::run_multimodal`). A multimodal prompt never continues a
-//! parked lane record because production `LaneRecord::media` is always empty
-//! and `serve::continued_record_media` requires
-//! `r.media.is_empty() == prompt_media.is_empty()`.
+//! Multimodal requests run on the singleton engine path
+//! (`engine::run::run_multimodal`), and a family that opts in
+//! ([`ArchModel::engine_lanes_take_images`]) also serves them on the engine
+//! scheduler (`engine::serve`). A multimodal prompt continues a parked lane
+//! record only with the same images in the reused prefix
+//! (`serve::continued_record_media`).
 
 use super::chatml::WireProtocol;
 use super::run::{MultimodalInput, Outcome, Request};
 use crate::ar::GenerationRoute;
 use crate::vision::{GenerateVLParams, ImageSource as WireImageSource};
 use hipfire_engine::emit::emit_active_attempt_error;
-use hipfire_engine::terminal::check_abort;
 use hipfire_loader::LoadedModel;
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::prompt_frame::{JinjaChatFrame, IMAGE_SLOT};
@@ -268,6 +268,7 @@ pub(crate) fn remap_unencoded_spans(
 
 /// Encode only the images not covered by `reused`, with abort polling and
 /// strict RAII cleanup of every intermediate GPU tensor.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_prefill_media(
     state: &dyn ArchModel,
     gpu: &mut Gpu,
@@ -276,6 +277,7 @@ pub(super) fn prepare_prefill_media(
     payloads: &[ImagePayload],
     reused: usize,
     id: &str,
+    aborted: &dyn Fn() -> bool,
 ) -> MediaPrep {
     let Some(encoder) = state.vision_encoder() else {
         return MediaPrep::DeviceError("the model declares no vision encoder".into());
@@ -316,7 +318,7 @@ pub(super) fn prepare_prefill_media(
     };
 
     for &img_idx in &unencoded {
-        if check_abort(id) {
+        if aborted() {
             free_encoded(gpu, encoded);
             return MediaPrep::Aborted;
         }
@@ -325,9 +327,7 @@ pub(super) fn prepare_prefill_media(
             .get(img_idx)
             .map(|r| expanded.splice_spans[r.clone()].iter().map(|s| s.len).sum())
             .unwrap_or(0);
-        match encoder.encode(gpu, &payloads[img_idx], unencoded.len() == 1, &|| {
-            check_abort(id)
-        }) {
+        match encoder.encode(gpu, &payloads[img_idx], unencoded.len() == 1, aborted) {
             Ok(Some(tensor)) => {
                 if let Err(err) =
                     check_encoded_visual_shape(tensor.numel(), tensor.buf.size(), img_rows, dim)
@@ -788,6 +788,7 @@ mod tests {
             &payloads,
             reused,
             "hipf-1701-sole-image",
+            &|| false,
         );
         (prep, model.0.calls.into_inner().unwrap())
     }

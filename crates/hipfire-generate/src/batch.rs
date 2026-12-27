@@ -2955,7 +2955,7 @@ pub fn is_vmm_batch_request_eligible(
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !lane_request_shape_ok(msg, m, false) {
+    if !staged || !lane_request_shape_ok(msg, m, false, false) {
         return false;
     }
     // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
@@ -3009,14 +3009,15 @@ pub(crate) fn request_tools_batchable(msg: &serde_json::Value) -> bool {
 }
 
 /// The request checks every lane route shares: a text chat without tools,
-/// images, logprobs, budget alerts or an invalid stop, on a load without
-/// adaptive KV.
+/// images (unless `images`), logprobs, budget alerts or an invalid stop, on
+/// a load without adaptive KV.
 fn lane_request_shape_ok(
     msg: &serde_json::Value,
     m: &LoadedModel,
     multi_turn_without_jinja: bool,
+    images: bool,
 ) -> bool {
-    let has_image = hipfire_engine::prompt::wire_has_image(msg);
+    let has_image = hipfire_engine::prompt::wire_has_image(msg) && !images;
     let has_tools = !request_tools_batchable(msg);
     let jinja = m.chat_template.is_some();
     let shape_ok = if jinja || multi_turn_without_jinja {
@@ -3062,7 +3063,16 @@ fn engine_lane_request_eligible(
             | GenerationRoute::Qwen2Ar
             | GenerationRoute::MapleAr
     );
-    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja)
+    // Image requests take the scheduler only on a family that opts in, under
+    // an explicit `engine` loop as the singleton vision route; that route
+    // refuses `min_tokens`, so such a request stays out of the batch.
+    let images = m
+        .state
+        .as_deref()
+        .is_some_and(|s| s.engine_lanes_take_images())
+        && crate::engine::runs_on_engine_explicit(route)
+        && !request_sets_min_tokens(msg);
+    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
         return false;
@@ -3646,6 +3656,28 @@ pub fn batch_request_eligible_for_route(
     } else {
         is_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
     }
+}
+
+/// Daemon, at an image request: whether it joins the engine scheduler
+/// instead of the singleton vision route. Only a family whose lanes take
+/// image requests admits one ([`engine_lane_request_eligible`]), as an
+/// engine lane route, so this is [`batch_request_eligible_for_route`] of
+/// that route: the daemon's batch admission below then admits it too.
+pub fn image_joins_batch(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    vmm_batch: Option<VmmBatchParams>,
+    continuous_batch_size: usize,
+    inbox: &mut DaemonInbox,
+) -> bool {
+    vmm_route_active(vmm_batch, m)
+        && is_vmm_batch_request_eligible(
+            msg,
+            m,
+            continuous_batch_size,
+            parse_serve_continuous_batch(msg),
+        )
+        && inbox.has_pending_batch_generate()
 }
 
 /// gfx942 single-device fn-lanes (P2): an eligible request that finds no peer queued waits up to
@@ -9461,7 +9493,7 @@ mod tests {
             let m = msg(tools.clone());
             assert_eq!(request_tools_batchable(&m), batches, "{tools:?}");
             assert_eq!(
-                lane_request_shape_ok(&m, &model, true),
+                lane_request_shape_ok(&m, &model, true, false),
                 batches,
                 "{tools:?}"
             );
