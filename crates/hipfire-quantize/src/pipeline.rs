@@ -2522,22 +2522,7 @@ pub(crate) fn run() {
     // Q/K/V bias on the LLaMA loader path). See docs/plans/
     // dots-ocr-devlog.md §7 (R1) for the bring-up context.
     let arch_id = args.arch_id.unwrap_or(auto_arch_id);
-    let lfm3_mq4p = arch_id == 26
-        && arch_str == "lfm3"
-        && config["hidden_size"] == 2048
-        && config["num_hidden_layers"] == 24
-        && config["vocab_size"] == 128000
-        && config["tie_word_embeddings"] == true
-        && use_mq4v2
-        && args.uniform
-        && args.mq4v2_symmetric
-        && !args.awq
-        && args.imatrix.is_none()
-        && args.hessian_dir.is_none()
-        && product_tier.is_none()
-        && args.fixed_tier.is_none()
-        && !args.q8_router
-        && !args.no_q8_conv1d;
+    let lfm3_mq4p = lfm3_mq4p_enabled(arch_id, arch_str, &config, use_mq4v2, &args, product_tier);
     guard_qwen3_arch_override(auto_arch_id, arch_id, args.force_arch_id);
     if arch_id != auto_arch_id {
         eprintln!(
@@ -5541,6 +5526,32 @@ fn lfm2_dense_mq_name_matches(name: &str, use_mq4v2: bool) -> bool {
         || name.ends_with(".w1.weight")
         || name.ends_with(".w2.weight")
         || name.ends_with(".w3.weight")
+}
+
+fn lfm3_mq4p_enabled(
+    arch_id: u32,
+    arch_str: &str,
+    config: &serde_json::Value,
+    use_mq4v2: bool,
+    args: &QuantizeArgs,
+    product_tier: Option<ProductTier>,
+) -> bool {
+    arch_id == 26
+        && arch_str == "lfm3"
+        && config["hidden_size"] == 2048
+        && config["num_hidden_layers"] == 24
+        && config["vocab_size"] == 128000
+        && config["tie_word_embeddings"] == true
+        && use_mq4v2
+        && args.uniform
+        && args.mq4v2_symmetric
+        && !args.awq
+        && args.imatrix.is_none()
+        && args.hessian_dir.is_none()
+        && product_tier.is_none()
+        && args.fixed_tier.is_none()
+        && !args.q8_router
+        && !args.no_q8_conv1d
 }
 
 fn lfm3_mq4p_layout(tensors: &[HfqTensor]) -> bool {
@@ -8569,42 +8580,136 @@ mod handle_main_quant_f16_fallback_tests {
     }
 
     #[test]
+    fn lfm3_mq4p_gate_accepts_only_uniform_symmetric_mq4v2_lfm3() {
+        use clap::Parser;
+        let mut args = QuantizeArgs::try_parse_from([
+            "hipfire-quantize",
+            "--input",
+            "fixture",
+            "--output",
+            "fixture.hfq",
+            "--format",
+            "mq4v2",
+        ])
+        .unwrap();
+        let config = serde_json::json!({
+            "hidden_size": 2048,
+            "num_hidden_layers": 24,
+            "vocab_size": 128000,
+            "tie_word_embeddings": true,
+        });
+        for (label, arch_id, arch_str, use_mq4v2, uniform, symmetric, expected) in [
+            ("eligible recipe", 26, "lfm3", true, true, true, true),
+            ("different arch id", 25, "lfm3", true, true, true, false),
+            ("different arch family", 26, "lfm2", true, true, true, false),
+            ("different format", 26, "lfm3", false, true, true, false),
+            ("not uniform", 26, "lfm3", true, false, true, false),
+            ("not symmetric", 26, "lfm3", true, true, false, false),
+        ] {
+            args.uniform = uniform;
+            args.mq4v2_symmetric = symmetric;
+            assert_eq!(
+                lfm3_mq4p_enabled(arch_id, arch_str, &config, use_mq4v2, &args, None),
+                expected,
+                "{label}",
+            );
+        }
+    }
+
+    fn lfm3_layout_tensor(name: String, shape: &[u32], quant_type: QuantType) -> HfqTensor {
+        HfqTensor {
+            name,
+            quant_type,
+            shape: shape.to_vec(),
+            group_size: 0,
+            data: Vec::new(),
+            spilled_len: 0,
+        }
+    }
+
+    #[test]
+    fn lfm3_mq4p_manifest_checks_types_and_counts() {
+        let mut tensors = Vec::with_capacity(286);
+        tensors.push(lfm3_layout_tensor(
+            "model.embed_tokens.weight".into(),
+            &[128000, 2048],
+            QuantType::Q8F16,
+        ));
+        for (count, suffix, shape, qt) in [
+            (13, "conv.conv.weight", &[2048, 1, 7][..], QuantType::Q8F16),
+            (153, "q_proj.weight", &[2048, 2048], QuantType::MQ4G256V2),
+            (119, "input_layernorm.weight", &[2048], QuantType::F16),
+        ] {
+            tensors.extend(
+                (0..count).map(|i| lfm3_layout_tensor(format!("model.{i}.{suffix}"), shape, qt)),
+            );
+        }
+        assert!(lfm3_mq4p_layout(&tensors));
+
+        tensors[1].quant_type = QuantType::MQ4G256V2;
+        assert!(!lfm3_mq4p_layout(&tensors), "qt44 filter");
+        tensors[1].quant_type = QuantType::Q8F16;
+
+        let norm = tensors.pop().unwrap();
+        assert!(!lfm3_mq4p_layout(&tensors), "missing norm");
+        tensors.push(norm);
+        tensors.push(lfm3_layout_tensor(
+            "extra.weight".into(),
+            &[1, 2048],
+            QuantType::MQ4G256V2,
+        ));
+        assert!(!lfm3_mq4p_layout(&tensors), "extra projection");
+    }
+
+    #[test]
     fn lfm3_depthwise_filter_stays_q8_in_mq4v2() {
-        let mut flags = flags_for_mq4();
-        flags.use_mq4g256 = false;
-        flags.use_mq4v2 = true;
-        flags.q8_conv1d_default = true;
-        let mut tensors = Vec::new();
-        let ctx = PerTensorCtx {
-            name: "model.layers.0.conv.conv.weight",
-            file_idx: 0,
-            n_elements: 2048 * 7,
-            arch_id: 26,
-            is_vision: false,
-        };
-        let values = vec![0.25; ctx.n_elements];
-        handle_main_quant(
-            &ctx,
-            &meta("F16", vec![2048, 1, 7]),
-            &f16_bytes_of(&values),
-            &flags,
-            &MainQuantOuter {
-                kmap: &HashMap::new(),
-                hessian_dir: &None,
-            },
-            &mut MainQuantState {
-                hfq_tensors: &mut tensors,
-                quantized_params: &mut 0,
-                total_quant_error: &mut 0.0,
-                max_quant_error: &mut 0.0,
-                _n_quant_groups: &mut 0,
-                spill: &mut None,
-            },
-            &HashMap::new(),
-            &[],
-        );
-        assert_eq!(tensors[0].quant_type, QuantType::Q8F16);
-        assert_eq!(tensors[0].data, quantize_q8f16(&values));
+        let values = vec![0.25; 2048 * 7];
+        let raw = f16_bytes_of(&values);
+        for (arch_id, use_mq4v2, expected) in [
+            (26, true, QuantType::Q8F16),
+            (25, true, QuantType::MQ4G256V2),
+            (26, false, QuantType::MQ4G256),
+        ] {
+            let mut flags = flags_for_mq4();
+            flags.use_mq4g256 = !use_mq4v2;
+            flags.use_mq4v2 = use_mq4v2;
+            flags.q8_conv1d_default = true;
+            let mut tensors = Vec::new();
+            let ctx = PerTensorCtx {
+                name: "model.layers.0.conv.conv.weight",
+                file_idx: 0,
+                n_elements: values.len(),
+                arch_id,
+                is_vision: false,
+            };
+            handle_main_quant(
+                &ctx,
+                &meta("F16", vec![2048, 1, 7]),
+                &raw,
+                &flags,
+                &MainQuantOuter {
+                    kmap: &HashMap::new(),
+                    hessian_dir: &None,
+                },
+                &mut MainQuantState {
+                    hfq_tensors: &mut tensors,
+                    quantized_params: &mut 0,
+                    total_quant_error: &mut 0.0,
+                    max_quant_error: &mut 0.0,
+                    _n_quant_groups: &mut 0,
+                    spill: &mut None,
+                },
+                &HashMap::new(),
+                &[],
+            );
+            assert_eq!(
+                tensors[0].quant_type, expected,
+                "{arch_id} mq4v2={use_mq4v2}"
+            );
+            if expected == QuantType::Q8F16 {
+                assert_eq!(tensors[0].data, quantize_q8f16(&values));
+            }
+        }
     }
 
     #[test]
