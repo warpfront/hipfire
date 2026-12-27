@@ -361,7 +361,22 @@ pub fn preprocessed_dims_from_bytes(
     spatial_merge_size: usize,
 ) -> Result<(usize, usize), String> {
     let (orig_w, orig_h) = hipfire_runtime::imagedec::probe_dimensions(data)?;
-    let (orig_w, orig_h) = (orig_w as usize, orig_h as usize);
+    preprocessed_dims(
+        orig_h as usize,
+        orig_w as usize,
+        patch_size,
+        spatial_merge_size,
+    )
+}
+
+/// [`preprocessed_dims_from_bytes`] for header dimensions the caller already
+/// probed (`ImagePayload::{height, width}`).
+pub fn preprocessed_dims(
+    orig_h: usize,
+    orig_w: usize,
+    patch_size: usize,
+    spatial_merge_size: usize,
+) -> Result<(usize, usize), String> {
     if orig_w * orig_h > MAX_DIMENSION_PIXELS {
         return Err(format!(
             "image dimensions ({orig_w}x{orig_h}) exceed maximum ({MAX_DIMENSION_PIXELS} pixels)"

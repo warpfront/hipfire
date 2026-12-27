@@ -3323,6 +3323,19 @@ fn finish_qwen35_load(
     // `Box<dyn ArchModel>`. LoadedModel.kv_adaptive is the runtime home for downshift hooks.
     bundle.vision_config = vision_config;
     bundle.vision_weights = vision_weights;
+    // The image placeholder ids come from the tokenizer (Qwen VL variants
+    // differ), as the legacy route resolves them.
+    if bundle.vision_config.is_some() {
+        let id = |name| tokenizer.special_token_id(name);
+        bundle.engine.vision_tokens = match (
+            id("<|vision_start|>"),
+            id("<|image_pad|>"),
+            id("<|vision_end|>"),
+        ) {
+            (Some(start), Some(pad), Some(end)) => Some([start, pad, end]),
+            _ => None,
+        };
+    }
     let kv_adaptive = bundle.kv_adaptive.take();
     let state: Option<Box<dyn hipfire_runtime::arch_model::ArchModel>> = Some(Box::new(bundle));
     let mut model = LoadedModel {

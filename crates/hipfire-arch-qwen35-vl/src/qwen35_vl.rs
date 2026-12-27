@@ -3260,6 +3260,140 @@ pub fn vision_forward_patches(
     job.finish(gpu, weights, config)
 }
 
+/// Why [`encode_image`] failed.
+#[derive(Debug)]
+pub enum EncodeFail {
+    /// The image is at fault; no device work ran for it.
+    Request(String),
+    /// A device failure after work was enqueued (phase label, message).
+    Forward(&'static str, String),
+    /// The VCN path failed its terminal sync: its device work is
+    /// outstanding and uncancelled, so the process must exit without GPU
+    /// cleanup.
+    TerminalSync(String),
+}
+
+/// Encode one image (its encoded bytes, resized to `img_h` x `img_w` by
+/// [`crate::image::preprocessed_dims`]) into `[n_visual][out_hidden_size]`
+/// f32 rows. `allow_vcn` lets the image take the pooled VCN decode when
+/// `image.decode` asks for it; every other image extracts patches on the
+/// CPU. `abort` is polled between tower layers; `Ok(None)` is a clean abort
+/// (all tower buffers freed).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_image(
+    gpu: &mut Gpu,
+    weights: &VisionWeights,
+    config: &VisionConfig,
+    bytes: &[u8],
+    img_h: usize,
+    img_w: usize,
+    allow_vcn: bool,
+    abort: &dyn Fn() -> bool,
+) -> Result<Option<Vec<f32>>, EncodeFail> {
+    use crate::image;
+    let (grid_h, grid_w) = (img_h / config.patch_size, img_w / config.patch_size);
+    let run = |gpu: &mut Gpu, job: HipResult<VisionTowerJob>, phase: &'static str| {
+        let mut job = job.map_err(|e| EncodeFail::Forward(phase, e.to_string()))?;
+        loop {
+            if abort() {
+                return job
+                    .free(gpu)
+                    .map(|()| None)
+                    .map_err(|e| EncodeFail::Forward(phase, e.to_string()));
+            }
+            match job.step_layer(gpu, weights, config) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    let message = match job.free(gpu) {
+                        Ok(()) => error.to_string(),
+                        Err(cleanup) => format!("{error}; {cleanup}"),
+                    };
+                    return Err(EncodeFail::Forward(phase, message));
+                }
+            }
+        }
+        job.finish(gpu, weights, config)
+            .map(Some)
+            .map_err(|e| EncodeFail::Forward(phase, e.to_string()))
+    };
+    #[cfg(feature = "vcn-jpeg")]
+    {
+        // VCN pre-pass (opt-in via `image.decode`): pooled libva decode plus
+        // resized target dims. `VcnDecoded` holds the shared session lease;
+        // `vcn_to_patches` consumes it right after its terminal sync.
+        let vcn = if allow_vcn && image::resolve_image_decode() != image::ImageDecode::Cpu {
+            image::vcn_decode(bytes, config.patch_size, config.spatial_merge_size)
+        } else {
+            None
+        };
+        if let Some(d) = vcn.filter(|d| (d.img_h, d.img_w) == (img_h, img_w)) {
+            match image::vcn_to_patches(
+                gpu,
+                d,
+                config.patch_size,
+                config.temporal_patch_size,
+                config.spatial_merge_size,
+            ) {
+                Ok(vp) => {
+                    // Owned input: the job frees `patches` after patch
+                    // embedding, on either outcome.
+                    let job = VisionTowerJob::new_patches(
+                        gpu, weights, config, vp.patches, vp.grid_h, vp.grid_w,
+                    );
+                    return run(gpu, job, "vision_forward_vcn");
+                }
+                // `Recoverable`: proven pre-enqueue or after a successful
+                // terminal sync, so this GPU is healthy.
+                Err(e) if e.fallback_safe() => {
+                    eprintln!("[daemon/vl] VCN patch build failed ({e}) — CPU fallback");
+                }
+                Err(e) => {
+                    return Err(EncodeFail::TerminalSync(format!(
+                        "VL vcn_terminal_sync: {e} (GPU work outstanding and uncancelled; daemon terminating)"
+                    )));
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "vcn-jpeg"))]
+    {
+        // `image.decode = vcn|auto` asks for VCN, but this binary was built
+        // without the `vcn-jpeg` feature: CPU decode is correct, warn once.
+        let _ = allow_vcn;
+        static VCN_FEATURE_WARNED: std::sync::Once = std::sync::Once::new();
+        if image::resolve_image_decode() != image::ImageDecode::Cpu {
+            VCN_FEATURE_WARNED.call_once(|| {
+                eprintln!(
+                    "[daemon/vl] image.decode requests VCN but this binary lacks the `vcn-jpeg` feature — CPU fallback"
+                );
+            });
+        }
+    }
+    let (pixels, fb_h, fb_w) =
+        image::load_and_preprocess_from_bytes(bytes, config.patch_size, config.spatial_merge_size)
+            .map_err(EncodeFail::Request)?;
+    // The header-derived dims and the decoded dims come from the same
+    // `smart_resize`; feeding `extract_patches` mismatched geometry would
+    // corrupt silently.
+    if (fb_h, fb_w) != (img_h, img_w) {
+        return Err(EncodeFail::Request(format!(
+            "image resize mismatch (header {img_w}x{img_h} vs decoded {fb_w}x{fb_h}) — refusing to encode mismatched geometry"
+        )));
+    }
+    let patches = image::extract_patches(
+        &pixels,
+        3,
+        img_h,
+        img_w,
+        config.patch_size,
+        config.temporal_patch_size,
+        config.spatial_merge_size,
+    );
+    let job = VisionTowerJob::new(gpu, weights, config, &patches, grid_h, grid_w);
+    run(gpu, job, "vision_forward")
+}
+
 /// Largest patch count the product preprocessing can emit: the image pixel
 /// budget (`HIPFIRE_VL_MAX_PIXELS`, default 2 MP) over the pixels of one
 /// patch.

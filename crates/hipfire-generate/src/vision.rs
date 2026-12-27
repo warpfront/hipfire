@@ -994,109 +994,30 @@ fn vl_encode_image(
     stdout: &mut std::io::Stdout,
     id: &str,
 ) -> Result<Vec<f32>, VlEncodeFail> {
-    let cpu_patches = |image: &VlImage| -> Result<Vec<f32>, VlEncodeFail> {
-        let (pixels, fb_h, fb_w) = image::load_and_preprocess_from_bytes(
-            &image.bytes,
-            config.patch_size,
-            config.spatial_merge_size,
-        )
-        .map_err(VlEncodeFail::Request)?;
-        // The header-derived dims and the decoded dims come from the same
-        // `smart_resize`; if they ever disagree, feeding `extract_patches`
-        // mismatched geometry would corrupt silently.
-        if (fb_h, fb_w) != (image.img_h, image.img_w) {
-            return Err(VlEncodeFail::Request(format!(
-                "image resize mismatch (header {}x{} vs decoded {fb_w}x{fb_h}) — refusing to encode mismatched geometry",
-                image.img_w, image.img_h
-            )));
-        }
-        Ok(image::extract_patches(
-            &pixels,
-            3,
-            image.img_h,
-            image.img_w,
-            config.patch_size,
-            config.temporal_patch_size,
-            config.spatial_merge_size,
-        ))
-    };
-    #[cfg(feature = "vcn-jpeg")]
-    {
-        // VCN pre-pass (opt-in via `image.decode`): pooled libva decode plus
-        // resized target dims. `VcnDecoded` holds the shared session lease; at
-        // most one lives per request and `vcn_to_patches` consumes it right
-        // after its terminal sync.
-        let vcn = if allow_vcn && image::resolve_image_decode() != image::ImageDecode::Cpu {
-            image::vcn_decode(&image.bytes, config.patch_size, config.spatial_merge_size)
-        } else {
-            None
-        };
-        if let Some(d) = vcn.filter(|d| (d.img_h, d.img_w) == (image.img_h, image.img_w)) {
-            // By value: `vcn_to_patches` consumes the session lease after its
-            // terminal sync, so the surface is reusable before the tower runs.
-            match image::vcn_to_patches(
-                gpu,
-                d,
-                config.patch_size,
-                config.temporal_patch_size,
-                config.spatial_merge_size,
-            ) {
-                Ok(vp) => {
-                    // Owned input: `vision_forward_patches` frees `patches`
-                    // after patch embedding — nothing to release here, on
-                    // either outcome.
-                    return qwen35_vl::vision_forward_patches(
-                        gpu, weights, config, vp.patches, vp.grid_h, vp.grid_w,
-                    )
-                    .map_err(|e| VlEncodeFail::Forward("vision_forward_vcn", e.to_string()));
-                }
-                Err(e) if e.fallback_safe() => {
-                    // `Recoverable`: proven pre-enqueue or after a successful
-                    // terminal sync, so this GPU is healthy.
-                    eprintln!("[daemon/vl] VCN patch build failed ({e}) — CPU fallback");
-                }
-                Err(e) => {
-                    // `TerminalSync`: the work was NOT cancelled and the device
-                    // is suspect — outstanding kernels may still read/write the
-                    // pooled surface and the request allocations. Report, flush
-                    // and terminate WITHOUT destructors or GPU cleanup; the
-                    // supervisor must restart the daemon.
-                    let msg = format!(
-                        "VL vcn_terminal_sync: {e} (GPU work outstanding and uncancelled; daemon terminating)"
-                    );
-                    eprintln!("[daemon/vl] {msg}");
-                    write_error(stdout, id, &msg);
-                    let _ = stdout.flush();
-                    std::process::exit(1);
-                }
-            }
-        }
-    }
-    #[cfg(not(feature = "vcn-jpeg"))]
-    {
-        // `image.decode = vcn|auto` requests the VCN path, but this binary was
-        // built without the `vcn-jpeg` cargo feature. CPU decode is correct —
-        // warn once so the operator intent never silently no-ops.
-        let _ = (allow_vcn, &stdout, id);
-        static VCN_FEATURE_WARNED: std::sync::Once = std::sync::Once::new();
-        if image::resolve_image_decode() != image::ImageDecode::Cpu {
-            VCN_FEATURE_WARNED.call_once(|| {
-                eprintln!(
-                    "[daemon/vl] image.decode requests VCN but this binary lacks the `vcn-jpeg` feature — CPU fallback"
-                );
-            });
-        }
-    }
-    let patches = cpu_patches(image)?;
-    qwen35_vl::vision_forward(
+    match qwen35_vl::encode_image(
         gpu,
         weights,
         config,
-        &patches,
-        image.grid.grid_h,
-        image.grid.grid_w,
-    )
-    .map_err(|e| VlEncodeFail::Forward("vision_forward", e.to_string()))
+        &image.bytes,
+        image.img_h,
+        image.img_w,
+        allow_vcn,
+        &|| false,
+    ) {
+        Ok(Some(rows)) => Ok(rows),
+        Ok(None) => unreachable!("the legacy encode never aborts"),
+        Err(qwen35_vl::EncodeFail::Request(e)) => Err(VlEncodeFail::Request(e)),
+        Err(qwen35_vl::EncodeFail::Forward(phase, e)) => Err(VlEncodeFail::Forward(phase, e)),
+        Err(qwen35_vl::EncodeFail::TerminalSync(msg)) => {
+            // Outstanding, uncancelled GPU work: report, flush and terminate
+            // WITHOUT destructors or GPU cleanup; the supervisor restarts the
+            // daemon.
+            eprintln!("[daemon/vl] {msg}");
+            write_error(stdout, id, &msg);
+            let _ = stdout.flush();
+            std::process::exit(1);
+        }
+    }
 }
 /// Strip an optional `data:...;base64,` prefix and base64-decode image bytes.
 /// Shared by the VCN pre-pass and the CPU fallback below so both see the
@@ -1240,6 +1161,29 @@ pub fn generate_vl(
                 .unwrap_or("adaptive KV is poisoned; unload/reload required");
             write_error(stdout, id, reason);
             return;
+        }
+    }
+    // G12: single-device image turns run on the shared engine vision seam
+    // under an explicit `generation.engine_loop = engine` (HIPF-1288). A
+    // decline emits nothing past `gen_start`; the legacy loop below serves it.
+    if m.pp <= 1 && m.ep.is_none() && crate::engine::runs_on_engine_explicit(route) {
+        match qwen_vl_on_engine(
+            m,
+            gpu,
+            stdout,
+            params,
+            &rendered_tokens,
+            whole_conversation,
+            started_in_think,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+                // Legacy writes the resident KV/DN without the engine's record.
+                if let Some(state) = m.state.as_deref_mut() {
+                    state.session_commit_live(&[]);
+                }
+            }
         }
     }
     let vision_config = m.vision_config().unwrap().clone();
@@ -2418,6 +2362,131 @@ pub fn generate_vl(
             );
         }
     }
+}
+
+/// A Qwen3.5-VL image turn on the shared engine vision seam: the legacy
+/// render (`rendered`, one `<|image_pad|>` per image, whole conversation when
+/// `whole_conversation`) widens each pad to its image's visual rows, and
+/// `engine::run` encodes only the images the live conversation does not hold.
+/// `gen_start` is out already.
+fn qwen_vl_on_engine(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut std::io::Stdout,
+    params: &GenerateVLParams,
+    rendered: &[u32],
+    whole_conversation: bool,
+    started_in_think: bool,
+) -> crate::engine::run::Outcome {
+    use crate::engine::run::Outcome;
+    use hipfire_runtime::vision::{expand_placeholders, VisionPlaceholderSpec};
+    let id = params.id;
+    let prepared = {
+        let Some(encoder) = m.state.as_deref().and_then(|s| s.vision_encoder()) else {
+            return Outcome::Declined("the model declares no vision encoder".into());
+        };
+        let VisionPlaceholderSpec::Framed { pad_token, .. } = encoder.spec() else {
+            return Outcome::Declined("the vision encoder is not framed".into());
+        };
+        crate::engine::vision::decode_image_payloads(&params.image_sources, encoder.max_images())
+            .and_then(|payloads| {
+                let geometries = payloads
+                    .iter()
+                    .map(|p| encoder.probe(p))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let fingerprints: Vec<_> = payloads.iter().map(|p| p.fingerprint).collect();
+                // The render already framed each image; only its pad widens.
+                let pad_only = VisionPlaceholderSpec::Framed {
+                    start_token: None,
+                    pad_token,
+                    end_token: None,
+                };
+                let expanded = expand_placeholders(
+                    rendered,
+                    pad_token,
+                    &pad_only,
+                    &geometries,
+                    &fingerprints,
+                    |_, _| Err("Qwen VL images are not tiled".into()),
+                )?;
+                Ok((payloads, expanded))
+            })
+    };
+    let (payloads, expanded) = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            emit_active_attempt_error(stdout, Some(id), &e, "validation", false, false);
+            return Outcome::Served;
+        }
+    };
+    // A single-turn render is not the conversation the live state holds.
+    if !whole_conversation {
+        if let Some(state) = m.state.as_deref_mut() {
+            state.session_commit_live(&[]);
+        }
+    }
+    let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+    if let Some(tok) = m.tokenizer.as_ref() {
+        let im_end = tok.encode("<|im_end|>");
+        if im_end.len() == 1 && !eos.contains(&im_end[0]) {
+            eos.push(im_end[0]);
+        }
+        for t in tok.terminator_ids() {
+            if !eos.contains(&t) {
+                eos.push(t);
+            }
+        }
+    }
+    let kv_adaptive = m.kv_adaptive.take();
+    if let Some(bundle) = m.qwen35_mut() {
+        bundle.set_engine_turn_boundary(None);
+        bundle.engine.kv_adaptive = kv_adaptive;
+    }
+    let protocol = crate::engine::chatml::ChatMl {
+        started_in_think,
+        tools: false,
+        stop: &[],
+        min_tokens: 0,
+        max_think_tokens: params.max_think_tokens,
+        eos: &eos,
+        skip_eos_commit: false,
+    };
+    let request = crate::engine::run::Request {
+        sampler: SamplerConfig {
+            temperature: params.temp,
+            top_p: params.top_p,
+            repeat_penalty: params.repeat_penalty,
+            repeat_window: params.repeat_window,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: None,
+            min_p: None,
+        },
+        max_tokens: params.max_tokens,
+        seed: params.seed,
+        opened: true,
+        context_fit: false,
+        spec: None,
+        // Transcription repeats prompt names and numbers (legacy hunt3 M-D).
+        generated_only_penalties: true,
+    };
+    let outcome = crate::engine::run::run_multimodal(
+        m,
+        gpu,
+        stdout,
+        id,
+        crate::ar::GenerationRoute::QwenAr,
+        &expanded.tokens,
+        &protocol,
+        request,
+        crate::engine::run::MultimodalInput {
+            expanded: &expanded,
+            payloads: &payloads,
+        },
+    );
+    m.kv_adaptive = m.qwen35_mut().and_then(|b| b.engine.kv_adaptive.take());
+    outcome
 }
 
 pub fn generate_vl_dots_ocr(
