@@ -1630,28 +1630,64 @@ pub(super) fn peek_reuse_media(
     }
 }
 
+/// The device steps of the reuse planner. A CPU test stands in for [`Gpus`]
+/// to pin the planner wiring without a HIP device.
+pub(super) trait ReuseGpus {
+    /// The device that holds the resident state and the media embeddings.
+    fn lead(&mut self) -> &mut rdna_compute::Gpu;
+    fn resume_eager(&mut self) -> Result<(), LaneTransferError>;
+    fn unpark(
+        &mut self,
+        lanes: &mut dyn MeshLanes,
+        tag: u64,
+        tokens: &[u32],
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<(), LaneTransferError>;
+}
+
+impl ReuseGpus for Gpus {
+    fn lead(&mut self) -> &mut rdna_compute::Gpu {
+        &mut self.devices[0]
+    }
+
+    fn resume_eager(&mut self) -> Result<(), LaneTransferError> {
+        if let [gpu] = &mut self.devices[..] {
+            gpu.resume_eager()
+                .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn unpark(
+        &mut self,
+        lanes: &mut dyn MeshLanes,
+        tag: u64,
+        tokens: &[u32],
+        drafter: Option<&mut dyn Speculator>,
+    ) -> Result<(), LaneTransferError> {
+        lanes.unpark(self, tag, tokens, drafter)
+    }
+}
+
 /// Media-aware prefix reuse on the resident state, plus any divergent-render
 /// checkpoint position `resume_from` that the drafter must rewind to before
 /// suffix prefill.
 pub(super) fn plan_reuse_media_with_resume(
     state: &mut dyn ArchModel,
     records: &mut Vec<LaneRecord>,
-    gpus: &mut Gpus,
+    gpus: &mut impl ReuseGpus,
     prompt: &[u32],
     media: Option<&hipfire_runtime::vision::MediaIdentity>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<(usize, Option<usize>), LaneTransferError> {
-    if let [gpu] = &mut gpus.devices[..] {
-        gpu.resume_eager()
-            .map_err(|e| LaneTransferError::Transferred(e.to_string()))?;
-    }
+    gpus.resume_eager()?;
     plan_resident_reuse(
         state,
         records,
         prompt,
         media,
         drafter,
-        |lanes, tag, tokens, drafter| lanes.unpark(gpus, tag, tokens, drafter),
+        |lanes, tag, tokens, drafter| gpus.unpark(lanes, tag, tokens, drafter),
     )
 }
 

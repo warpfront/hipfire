@@ -8,7 +8,7 @@
   DeltaNet resume checkpoints, adaptive KV downshift and reset, and the
   ChatML wire protocol with assistant-turn replay. Requests with logprobs,
   active budget alerts or active tool grammar keep the legacy loop and
-  report `no_admission`. `auto` keeps Qwen3.5 on the legacy loop.
+  report `no_admission`.
 - **Qwen3.5 DFlash and MTP run on the engine loop** (HIPF-1286). With
   `generation.engine_loop = engine`, a single-device Qwen3.5 load with a
   DFlash drafter or MTP sidecar runs through the shared engine loop
@@ -24,11 +24,8 @@
   DeltaNet snapshot lets cancelled lane turns rewind to their committed prior
   turn. `serve.batch_exact = off` (default) decodes all active rows in one
   shared `run_layers_slots` pass so weights read once per epoch. `greedy` and
-  `seeded` keep exact-class rows on the singleton decode path. A load with a
-  drafter stages no engine lanes in Slice 1, and it does not fall back to the
-  legacy VMM lanes: its concurrent DFlash/MTP requests run one at a time until
-  HIPF-1597. Only a load whose default engine route is declined keeps the
-  legacy VMM lanes.
+  `seeded` keep exact-class rows on the singleton decode path. A load whose
+  default engine route is declined keeps the legacy VMM lanes.
 - **engine_loop_ab: Qwen3.5 load and floor judgment** (HIPF-1286). The
   harness ignores `spec_us_per_token` (a wall-time rate), `floor.source`
   (cold vs cached floor snapshot provenance) and `floor.cold_windows`

@@ -153,7 +153,8 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   with the same text resend the same history, so the later turns stay
   compared). The later turns answer another history: the harness does not
   compare them, it fails one that does not end on a normal finish on both
-  arms, and it reports one as unexercised when the engine reuses no prefix.
+  arms, and it fails one whose engine `cached_tokens` is below the whole
+  prompt (`cached_tokens` + `prefill_tokens`) of the previous engine turn.
   Set it on the
   `qwen38-27b-ar` route (HIPF-1600). On MQ4G256V2 its `mt1` reused 47 rows
   against 48 and gave other text. The legacy loop on the engine `mt0` state
