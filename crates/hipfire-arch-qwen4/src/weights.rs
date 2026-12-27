@@ -7942,12 +7942,73 @@ mod tests {
             assert_eq!(mtp_bands, 1);
             assert_eq!(arenas_seen.len(), 48);
         }
+    }
 
-        // The packed MTP head alone cannot supply the trunk's EP groups.
-        assert!(matches!(
-            base.with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks: 2 }),
-            Err(WeightError::EpPlacement(_))
-        ));
+    #[test]
+    fn ep_load_rejects_slabs_before_seal_and_seals_all_packed_groups() {
+        use crate::ep_seal::{tests::source_of, Qwen4EpSeal};
+
+        let config = pinned_config();
+        let packed = Qwen4Manifest::build_with_recipe(
+            &config,
+            Qwen4TierRecipe::FlashNextPacked {
+                trunk_tier: DType::Q8_0,
+                mtp_source: false,
+            },
+        )
+        .unwrap();
+        let mut source = source_of(&packed, 10);
+        let seal = Qwen4EpSeal::seal_for_load(
+            packed,
+            config.num_hidden_layers,
+            2,
+            &[0, 1],
+            &source,
+            "g1",
+            Ok,
+        )
+        .unwrap();
+        assert!(seal
+            .plans()
+            .iter()
+            .map(|plan| plan.layer())
+            .eq((0..49).map(Some)));
+
+        // A premature seal must fail on the missing MTP tensors, not on placement.
+        source.manifest.clear();
+        let arenas = nonuniform_slab_plan();
+        for mtp_source in [false, true] {
+            let slab = Qwen4Manifest::build_with_recipe(
+                &config,
+                Qwen4TierRecipe::FlashNextSlab {
+                    trunk_tier: DType::Q8_0,
+                    mtp_source,
+                    arenas: arenas.clone(),
+                },
+            )
+            .unwrap();
+            let placement = slab
+                .clone()
+                .with_expert_parallel(Qwen4EpPlacement { rank: 0, ranks: 2 });
+            assert!(
+                matches!(placement, Err(WeightError::EpPlacement(message)) if message.contains("expert slabs")),
+                "mtp_source={mtp_source}: expected slab placement refusal"
+            );
+            let error = Qwen4EpSeal::seal_for_load(
+                slab,
+                config.num_hidden_layers,
+                2,
+                &[0, 1],
+                &source,
+                "g1",
+                Ok,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("expert slabs"),
+                "mtp_source={mtp_source}: {error}"
+            );
+        }
     }
 
     #[test]

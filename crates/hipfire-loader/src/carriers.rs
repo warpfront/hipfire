@@ -2290,30 +2290,24 @@ fn plan_qwen4_ep(
     // DESIGN F1: seal the manifest the ranks will load: with the drop-zero flag on and every
     // header proven symmetric, the routed stacks are declared planar so the sealed table
     // describes the repacked bytes (same decision, same verdict cache as the planner and ranks).
-    let sealed_manifest = hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
-        receipt
-            .manifest
-            .clone()
-            .with_expert_parallel(hipfire_arch_qwen4::weights::Qwen4EpPlacement {
-                rank: 0,
-                ranks: ep,
-            })
-            .map_err(|error| format!("qwen4: {error}"))?,
-        hfq,
-        &gpu.arch,
-        hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()),
-    )
-    .map_err(|error| error.to_string())?
-    .0;
-    let seal = hipfire_arch_qwen4::ep_seal::Qwen4EpSeal::seal(
-        &sealed_manifest,
+    let seal = hipfire_arch_qwen4::ep_seal::Qwen4EpSeal::seal_for_load(
+        receipt.manifest,
         receipt.config.num_hidden_layers,
         ep,
         &devices,
         &identity,
         &generation,
-    )
-    .map_err(|error| format!("qwen4: {error}"))?;
+        |manifest| {
+            hipfire_arch_qwen4::artifact::apply_expert_drop_zero(
+                manifest,
+                hfq,
+                &gpu.arch,
+                hipfire_arch_qwen4::artifact::expert_drop_zero_requested_for(hfq.path()),
+            )
+            .map(|(manifest, _)| manifest)
+            .map_err(|error| error.to_string())
+        },
+    )?;
     Ok(Some(Qwen4EpPlan {
         seal: std::sync::Arc::new(seal),
         shared: shared.clone(),
