@@ -74,6 +74,7 @@ use hipfire_runtime::weight_manifest::ExpertSourceLayout;
 use rdna_compute::moe::{qwen4_ep_owner_pins_check, Qwen4EpOwnerTables};
 use rdna_compute::replay::ReplayState;
 use rdna_compute::retained_keys::{CaptureKind, VerifyRecipe};
+use rdna_compute::sampling::TokenReadback;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor, TrunkFamily};
 use smallvec::SmallVec;
@@ -12743,91 +12744,6 @@ pub struct Qwen4GpuForward {
     pub(crate) ep_tail_borrow: Option<ep_tail_borrow::EpTailBorrow>,
 }
 
-/// An event after a forward's device argmax and a stream independent of the
-/// legacy null stream to read the token id on.
-struct TokenReadback {
-    stream: hip_bridge::Stream,
-    event: hip_bridge::Event,
-    /// Pinned 4-byte landing for the id copy that `enqueue` queues on `stream`
-    /// right behind the argmax event.
-    pinned: hip_bridge::PinnedTransferBuffer,
-}
-
-// SAFETY: `TokenReadback` exclusively owns its stream, event and pinned id
-// buffer. `Stream` and `Event` are already `Send`; the pinned buffer's raw
-// stream handle is the same kind of opaque HIP handle, its `hipHostMalloc`
-// allocation has a single owner (no aliasing across threads) and its HIP
-// function pointers/library are thread-agnostic. Every use goes through
-// `&mut self`, so there is no concurrent access, and teardown drains the
-// stream first (`Qwen4GpuForward::free_gpu`, `PinnedTransferBuffer::drop`).
-unsafe impl Send for TokenReadback {}
-
-impl TokenReadback {
-    /// Stream, event and pinned id buffer. A failure destroys whatever this
-    /// call already created.
-    fn create(hip: &hip_bridge::HipRuntime) -> Result<Self, hip_bridge::HipError> {
-        let stream = hip.stream_create_non_blocking()?;
-        let event = match hip.event_create_with_flags(hip_bridge::HIP_EVENT_DISABLE_TIMING) {
-            Ok(event) => event,
-            Err(error) => {
-                let _ = hip.stream_destroy(stream);
-                return Err(error);
-            }
-        };
-        let pinned = match hip.transfer_buffer(std::mem::size_of::<i32>()) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                let _ = hip.event_destroy(event);
-                let _ = hip.stream_destroy(stream);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            stream,
-            event,
-            pinned,
-        })
-    }
-
-    /// Record the argmax-done event on the compute stream, then make the
-    /// readback stream wait on it and queue the 4-byte id copy into the pinned
-    /// buffer, so `read_token` only drains this stream. The copy reads
-    /// `token_ids` after the event, i.e. the argmax this call follows; every
-    /// later writer of `token_ids` first runs [`Self::complete`].
-    fn enqueue(
-        &mut self,
-        hip: &hip_bridge::HipRuntime,
-        token_ids: &hip_bridge::DeviceBuffer,
-        active: Option<&hip_bridge::Stream>,
-    ) -> Result<(), hip_bridge::HipError> {
-        hip.event_record(&self.event, active)?;
-        hip.stream_wait_event(&self.stream, &self.event)?;
-        self.pinned.download_async(
-            hip,
-            token_ids,
-            0,
-            std::mem::size_of::<i32>(),
-            Some(&self.stream),
-        )?;
-        Ok(())
-    }
-
-    /// Drain a queued id copy (no-op when none is pending), so `token_ids`
-    /// may be rewritten and the pinned bytes read.
-    fn complete(&mut self, hip: &hip_bridge::HipRuntime) -> Result<(), hip_bridge::HipError> {
-        self.pinned.complete(hip)
-    }
-
-    /// The id of the argmax `enqueue` followed: drains the queued copy and
-    /// reads the pinned bytes.
-    fn read_token(&mut self, hip: &hip_bridge::HipRuntime) -> Result<u32, hip_bridge::HipError> {
-        let mut bytes = [0u8; 4];
-        self.pinned.complete(hip)?;
-        bytes.copy_from_slice(&self.pinned.as_bytes_mut()[..4]);
-        Ok(i32::from_ne_bytes(bytes) as u32)
-    }
-}
-
 /// `HIPFIRE_QWEN4_CUT_LAYERS`: developer knob naming the absolute trunk layer
 /// indices at which a new band starts (the cut-safe Single schedule).
 pub(crate) const CUT_LAYERS_ENV: &str = "HIPFIRE_QWEN4_CUT_LAYERS";
@@ -17286,18 +17202,9 @@ impl Qwen4GpuForward {
                 first.get_or_insert(error);
             }
         }
-        if let Some(mut readback) = token_readback {
-            // Drain the id copy first: the pinned buffer drops with `readback`.
-            let drained = readback.pinned.complete(&gpu.hip);
-            for result in [
-                drained,
-                gpu.hip.stream_synchronize(&readback.stream),
-                gpu.hip.stream_destroy(readback.stream),
-                gpu.hip.event_destroy(readback.event),
-            ] {
-                if let Err(error) = result {
-                    first.get_or_insert(error);
-                }
+        if let Some(readback) = token_readback {
+            if let Err(error) = readback.free(&gpu.hip) {
+                first.get_or_insert(error);
             }
         }
         for layer in moe
@@ -27000,7 +26907,7 @@ mod ep_rank_generic_tests {
     /// share, sealed slots per host layer; another rank's or mesh's seal is refused.
     #[test]
     fn ep_stage_layout_reads_the_rank_seal_and_refuses_another() {
-        use crate::ep_seal::{tests::source_of, Qwen4EpRankSeal, Qwen4EpSeal};
+        use crate::ep_seal::{fixtures::source_of, Qwen4EpRankSeal, Qwen4EpSeal};
         let manifest =
             crate::weights::Qwen4Manifest::build(&crate::config::compact_test_config()).unwrap();
         let source = source_of(&manifest, 10);

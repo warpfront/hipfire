@@ -549,7 +549,7 @@ def main(argv: list[str]) -> int:
     cfg = MIRRORS[name]
     repo_root = Path(__file__).resolve().parent.parent
     dest = Path(os.path.abspath(Path(argv[1]) if len(argv) == 2 else repo_root / "mirror-preview" / name))
-    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    for var in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
         os.environ.pop(var, None)
     os.environ.update({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"})
     # local-only: isolate from user git config

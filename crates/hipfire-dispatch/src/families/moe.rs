@@ -857,7 +857,17 @@ pub struct MoeSharedPrefill<'a> {
 #[derive(Clone, Copy)]
 pub enum MoeQ8RouterPolicy<'a> {
     DispatcherEntry,
-    FreshFp16Wmma { scratch: &'a GpuTensor },
+    FreshFp16Wmma {
+        scratch: &'a GpuTensor,
+    },
+    /// Gated row-exact router projection (HIPF-1794): the few-row launch of
+    /// `gemv_q8_0_rows_exact`, bitwise the singleton decode GEMV per row.
+    /// Admitted only for the sigmoid routed-no-shared recipe with a Q8_0
+    /// router; any other shape fails closed with a typed refusal instead of
+    /// falling back to a WMMA projection. No family binds this policy yet, so
+    /// no existing route changes; the family binding that opts in owns the
+    /// served gate.
+    RowsExact,
 }
 
 /// Complete prefill prologue declaration.

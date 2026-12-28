@@ -4,6 +4,7 @@
 # Runs the real hook in a scratch repo. Gate stubs record their own paths.
 # Synthetic daemon logs exercise the real Qwen2 gate on the CPU.
 set -u
+unset $(git rev-parse --local-env-vars)  # scratch repos must not see the caller's repo (HIPF-1792)
 # Env config overrides the repo-local core.quotePath pin below.
 unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT HIPFIRE_PRECOMMIT_GPU HALO_GPU_LOCK
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

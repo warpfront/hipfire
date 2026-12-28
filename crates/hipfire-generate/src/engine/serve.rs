@@ -17,13 +17,16 @@
 //! request that finished in a lane keeps that lane as its conversation's
 //! record once committed ([`LaneRecord`]); a cancel frees it.
 
+mod slices;
+
+use self::slices::Slices;
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
 use super::glimmer::{GlimmerStream, GlimmerWire};
 use super::inkling::{InklingStream, InklingWire};
 use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
-use super::sched::{Batch, Ended, Place, Scheduler};
+use super::sched::{Batch, Ended, Place, PromptSlice, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
@@ -32,7 +35,7 @@ use crate::batch::{
     publish_terminal,
 };
 use crate::common::{
-    emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
+    emit_fail_closed_error_for_route, fail_closed_wire, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
 };
 use hipfire_engine::emit::*;
@@ -95,9 +98,11 @@ pub fn drive(
         poisoned: false,
         handoffs: Vec::new(),
         sep_prefill_tick: None,
+        slices: Slices::new(params.lane_prefill_step_ms),
     };
     let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
+        let result = result.and(driver.slices.release(&mut gpus.devices[0]));
         if let Err(error) = &result {
             driver.fail_all(sched, m, runner, gpus, stdout, error);
         }
@@ -481,13 +486,34 @@ struct Driver {
     route: GenerationRoute,
     /// The device's arch (a drafter's n-gram takeover is per GPU).
     gpu_arch: String,
-    /// A rollback was not attested: the resident state must never serve again.
+    /// A rollback or drain failed: the scheduler must never serve again.
     poisoned: bool,
     /// Requests handed to the singleton at assignment, in assignment order;
     /// published to the inbox front when the batch drains ([`publish_handoffs`]).
     handoffs: Vec<DaemonMsg>,
     /// Total separate prompt rows and the first start time in this tick.
     sep_prefill_tick: Option<(usize, Instant)>,
+    slices: Slices,
+}
+
+pub(super) fn check_epoch(
+    quarantine: Option<&str>,
+    transfer_failure: Option<String>,
+    poisoned: &mut bool,
+) -> Result<(), String> {
+    if let Some(error) = transfer_failure.or_else(|| quarantine.map(str::to_owned)) {
+        *poisoned = true;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A direct forward has no mesh ticket. A failed drain must stop every
+/// route on the lent device, not only the current load.
+pub(super) fn failed_drain(runner: &mut MeshRunner, gpus: &mut Gpus, reason: String) -> String {
+    gpus.devices[0].quarantine_retained_replay_owners(&reason);
+    runner.quarantine(gpus, reason.clone());
+    reason
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -511,13 +537,14 @@ struct Ctx<'a> {
     /// State moved and its reset did not complete. Stop before the next epoch.
     transfer_failure: Option<String>,
     sep_prefill_tick: &'a mut Option<(usize, Instant)>,
+    slices: &'a mut Slices,
 }
 
 static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct PeerWait<'a> {
     records: &'a [LaneRecord],
-    gpus: &'a Gpus,
+    joint_rows: &'a dyn Fn(&dyn MeshLanes) -> usize,
     received: Option<DaemonMsg>,
 }
 
@@ -558,7 +585,7 @@ impl Driver {
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
             let mut peer = PeerWait {
                 records: &runner.records,
-                gpus,
+                joint_rows: &|lanes| lanes.joint_prompt_rows(gpus),
                 received: None,
             };
             self.arrivals(sched, m, stdout, inbox, Some(&mut peer))?;
@@ -622,12 +649,15 @@ impl Driver {
                 gpus,
                 stdout,
                 &mut self.sep_prefill_tick,
+                &mut self.slices,
             )?;
             ended.extend(self.core.prompts(&mut ctx));
-            if let Some(error) = ctx.transfer_failure {
-                self.poisoned = true;
-                return Err(error);
-            }
+            // Stop before arrivals or a peer's next token on a failed drain.
+            check_epoch(
+                ctx.runner.quarantined(),
+                ctx.transfer_failure,
+                &mut self.poisoned,
+            )?;
             if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
                 break;
             }
@@ -642,8 +672,14 @@ impl Driver {
             gpus,
             stdout,
             &mut self.sep_prefill_tick,
+            &mut self.slices,
         )?;
         ended.extend(self.core.lanes_step(&mut ctx));
+        check_epoch(
+            ctx.runner.quarantined(),
+            ctx.transfer_failure.take(),
+            &mut self.poisoned,
+        )?;
         let mut attested = Ok(());
         for ended in ended.drain(..) {
             attested = attested.and(ctx.settle(&mut self.core, ended));
@@ -657,7 +693,7 @@ impl Driver {
         &mut self,
         sched: &mut ContinuousBatchScheduler,
         m: &mut LoadedModel,
-        stdout: &mut Stdout,
+        stdout: &mut impl Write,
         inbox: &mut DaemonInbox,
         mut peer: Option<&mut PeerWait<'_>>,
     ) -> Result<bool, String> {
@@ -687,7 +723,8 @@ impl Driver {
         }
         let mut admitted = false;
         while let Some((key, ticket)) = sched.try_assign_one() {
-            let wait = peer.take().filter(|_| {
+            // A refusal can leave the next request alone and eligible to wait.
+            let wait = peer.as_deref_mut().filter(|_| {
                 sched.inbox.is_empty() && sched.max_batch > 1 && inbox.backlog.is_empty()
             });
             self.admit(
@@ -1077,7 +1114,7 @@ impl Driver {
                 if let Some(lanes) = state.engine_lanes() {
                     let prefers = lanes.prefers_lane_prefill() && lanes.lane_capacity() >= 2;
                     let ar = lanes.ar_lanes();
-                    let limit = lanes.joint_prompt_rows(peer.gpus);
+                    let limit = (peer.joint_rows)(lanes);
                     peer.received = wait_for_peer(
                         inbox,
                         sched.active_count(),
@@ -2069,6 +2106,19 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
+// Only a shorter mark triggers a rewind. An equal mark needs the same grid
+// as an unmarked prefix, but only the unmarked prefix needs a free lane.
+fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
+    match lanes.mark_for(ran) {
+        Some(mark) if mark < ran.len() => return Some(mark),
+        None if lanes.free_lanes() == 0 => return None,
+        _ => {}
+    }
+    ran.len()
+        .is_multiple_of(lanes.cancelled_prompt_grid()?)
+        .then_some(ran.len())
+}
+
 /// A resident request the client cancelled, its state drained after `ran`
 /// (its prompt's rows so far, or its whole turn): the state (a speculative
 /// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
@@ -2090,15 +2140,8 @@ fn park_cancelled(
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Option<Result<(), String>> {
-    // What the lane keeps after the park: the prompt up to its mark, or
-    // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let mark = lanes.mark_for(ran);
-    let keep = mark.unwrap_or(ran.len());
-    if !lanes.keeps_records()
-        || ran.is_empty()
-        || keep >= prompt.len()
-        || (mark.is_none() && lanes.free_lanes() == 0)
-    {
+    let keep = cancelled_keep(lanes, ran)?;
+    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
     match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
@@ -2224,8 +2267,10 @@ fn cancel(
     }
 }
 
-/// A failed request's terminal: an engine fault (`gpu`) names its route; an
-/// error of another class (a malformed tool call) goes out as is.
+/// A failed request's terminal: an engine fault (`gpu`) names its route (a
+/// device OOM becomes a retryable `overload`, as on the singleton route); an
+/// error of another class (a malformed tool call) goes out as is, its class
+/// never read from its text.
 fn fail_execution(
     route: GenerationRoute,
     stdout: &mut dyn Write,
@@ -2235,10 +2280,15 @@ fn fail_execution(
     released: Result<(), String>,
     retire: impl FnOnce() -> bool,
 ) -> Result<(), String> {
-    let message = if class == "gpu" {
-        format!("{} engine: {error}", route.name())
+    let (message, class, retryable) = if class == "gpu" {
+        let (class, retryable) = fail_closed_wire(error, class, false);
+        (
+            format!("{} engine: {error}", route.name()),
+            class,
+            retryable,
+        )
     } else {
-        error.to_string()
+        (error.to_string(), class, false)
     };
     publish_terminal(stdout, retire, |out| {
         emit_generation_error(
@@ -2247,7 +2297,7 @@ fn fail_execution(
             Some(id),
             &message,
             class,
-            false,
+            retryable,
             released.is_ok(),
         );
     });
@@ -2373,6 +2423,7 @@ impl<'a> Ctx<'a> {
         gpus: &'a mut Gpus,
         stdout: &'a mut Stdout,
         sep_prefill_tick: &'a mut Option<(usize, Instant)>,
+        slices: &'a mut Slices,
     ) -> Result<Self, String> {
         let LoadedModel {
             state,
@@ -2404,6 +2455,7 @@ impl<'a> Ctx<'a> {
             ),
             transfer_failure: None,
             sep_prefill_tick,
+            slices,
         })
     }
 
@@ -2481,6 +2533,13 @@ impl<'a> Ctx<'a> {
             .expect("an ended request is admitted");
         live.publish_fallback();
         let released = match place {
+            // Partial layers changed recurrent state but not the prompt position.
+            // Never park that state as a reusable prefix.
+            Place::Resident if self.slices.has_partial_tile() => {
+                self.state.session_commit_live_mesh(self.gpus, &[]);
+                self.rollback(live.request)
+                    .and(self.slices.release(&mut self.gpus.devices[0]))
+            }
             Place::Resident if matches!(end, End::Aborted) => {
                 let history = match &self.sched.lanes[idx] {
                     BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
@@ -2774,6 +2833,31 @@ impl Batch for Ctx<'_> {
             live.seed,
         )
         .with_route(self.route, live.seed))
+    }
+
+    fn prefill_slice(
+        &mut self,
+        idx: usize,
+        rows: Range<usize>,
+        peers: bool,
+    ) -> Result<PromptSlice, String> {
+        if self.route != GenerationRoute::Qwen4Ar || !self.slices.active(peers) {
+            return Ok(PromptSlice::Whole);
+        }
+        let Some(bundle) = self
+            .state
+            .mesh_family()
+            .and_then(|f| f.sliced_prompt(&self.gpus.devices[0]))
+        else {
+            return if self.slices.has_partial_tile() {
+                Err("resident slice lost its forward".into())
+            } else {
+                Ok(PromptSlice::Whole)
+            };
+        };
+        let live = self.lives[idx].as_mut().ok_or("missing resident prompt")?;
+        self.slices
+            .run(bundle, self.runner, self.gpus, live, rows, peers)
     }
 
     fn prefill(
@@ -3307,14 +3391,18 @@ impl Batch for Ctx<'_> {
             .ok_or("the load staged no engine lanes")?
             .step_lanes(gpus, &tagged)
             .inspect_err(|_| {
-                // G9 has no mesh ticket. A partial forward must drain before slot reuse.
-                if self.route == GenerationRoute::Deepseek4Ar {
+                if matches!(
+                    self.route,
+                    GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+                ) {
                     if let Err(error) = gpus.devices[0].hip.device_synchronize() {
-                        self.runner
-                            .quarantine(gpus, format!("G9 lane drain: {error:?}"));
+                        failed_drain(self.runner, gpus, format!("lane drain: {error:?}"));
                     }
                 }
             })?;
+        if self.route == GenerationRoute::Qwen4Ar && self.slices.step_ms != 0 {
+            self.slices.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
         if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
             let (grid_step, _) = prompt_bounds(self.state, self.max_batch_tokens);
             self.sched.prompt_budget.observe_prefill(
@@ -4206,6 +4294,9 @@ mod tests {
     /// Window lanes whose hooks never run; `$extra` holds their overrides.
     macro_rules! window_lanes {
         ($name:ident { $($extra:tt)* }) => {
+            window_lanes!($name, 2, { $($extra)* });
+        };
+        ($name:ident, $free:literal, { $($extra:tt)* }) => {
             impl MeshLanes for $name {
                 $($extra)*
                 fn windows(&self) -> bool {
@@ -4215,7 +4306,7 @@ mod tests {
                     2
                 }
                 fn free_lanes(&self) -> usize {
-                    2
+                    $free
                 }
                 fn lane_rows(&self) -> usize {
                     2
@@ -4255,6 +4346,65 @@ mod tests {
     /// Keeps the default `MeshLanes::windows_take`.
     struct TakingLanes;
     window_lanes!(TakingLanes {});
+
+    #[test]
+    fn cancelled_prompt_keeps_rewinds_and_complete_tiles_only() {
+        let tokens = [0; 8192];
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(mark, grid), &tokens[..n]);
+        assert_eq!(cancelled_keep(&TakingLanes, &tokens[..542]), Some(542));
+        for ran in [8, 10, 380, 542, 1855, 3000, 4095, 4097] {
+            assert_eq!(keep(None, Some(16), ran), None, "partial tile at {ran}");
+        }
+        for ran in [16, 544, 4096, 8192] {
+            assert_eq!(keep(None, Some(16), ran), Some(ran));
+        }
+        assert_eq!(keep(None, Some(512), 544), None);
+        assert_eq!(keep(None, Some(512), 1024), Some(1024));
+        assert_eq!(keep(None, None, 4096), None);
+        assert_eq!(keep(Some(51), Some(16), 4096), Some(51));
+        assert_eq!(keep(Some(51), None, 542), Some(51));
+    }
+
+    struct CancelLanes(Option<usize>, Option<usize>);
+    window_lanes!(CancelLanes {
+        fn mark_for(&self, _: &[u32]) -> Option<usize> {
+            self.0
+        }
+        fn cancelled_prompt_grid(&self) -> Option<usize> {
+            self.1
+        }
+    });
+
+    #[test]
+    fn equal_mark_needs_the_seal_grid() {
+        let tokens = [0; 2048];
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(Some(mark), grid), &tokens[..n]);
+        assert_eq!(keep(1792, Some(512), 1792), None);
+        assert_eq!(keep(1357, Some(16), 1357), None);
+        assert_eq!(keep(1792, None, 1792), None);
+        assert_eq!(keep(2048, Some(512), 2048), Some(2048));
+        assert_eq!(keep(1792, Some(16), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(1), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(512), 2000), Some(1792));
+    }
+
+    #[test]
+    fn full_lanes_refuse_unmarked_prefixes_only() {
+        struct FullLanes(Option<usize>);
+        window_lanes!(FullLanes, 0, {
+            fn mark_for(&self, _: &[u32]) -> Option<usize> {
+                self.0
+            }
+            fn cancelled_prompt_grid(&self) -> Option<usize> {
+                Some(16)
+            }
+        });
+        let tokens = [0; 4096];
+        assert_eq!(cancelled_keep(&FullLanes(None), &tokens), None);
+        assert_eq!(cancelled_keep(&FullLanes(Some(51)), &tokens), Some(51));
+        assert_eq!(cancelled_keep(&FullLanes(Some(4096)), &tokens), Some(4096));
+        assert_eq!(cancelled_keep(&FullLanes(Some(4095)), &tokens), Some(4095));
+    }
 
     /// Its drafter declines every request.
     struct DecliningLanes;
@@ -4573,6 +4723,7 @@ mod tests {
             poisoned: false,
             handoffs: Vec::new(),
             sep_prefill_tick: None,
+            slices: Slices::default(),
         }
     }
 
@@ -4786,6 +4937,65 @@ mod tests {
         retry_after_failed_execution(Err("reset failed".into()), "gpu");
     }
 
+    /// `end` published after an attested release for a queued attempt that
+    /// holds a lane: its wire, with the same key free to retry at once.
+    fn publish_with_retry(id: &str, end: End) -> Vec<serde_json::Value> {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt(id);
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtTerminal::new(&key);
+        end.publish(
+            GenerationRoute::Qwen4Ar,
+            &mut out,
+            &key.id,
+            3,
+            Ok(()),
+            || sched.abort_lane(ticket.lane, &key, admission),
+        )
+        .unwrap();
+        out.assert_retry(&sched, admission);
+        lines(&out.wire)
+    }
+
+    /// A cancel publishes the engine cancel, never an error.
+    #[test]
+    fn a_cancel_allows_same_key_retry() {
+        let end = End::of(Exit::Aborted, |_| unreachable!()).expect("a cancel does not commit");
+        let wire = publish_with_retry("hipf1983-cancel", end);
+        assert!(wire.iter().all(|line| line["type"] != "error"), "{wire:?}");
+        let done = wire.last().expect("a terminal");
+        assert_eq!(done["type"], "done", "{wire:?}");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["loop"], "engine");
+        assert_eq!(done["completion_tokens"], 3);
+    }
+
+    /// A device OOM in the batch is a retryable `overload`, as on the
+    /// singleton route.
+    #[test]
+    fn a_batch_device_oom_is_a_retryable_overload() {
+        let end = End::Failed("hipMalloc: out of memory".into(), "gpu");
+        let wire = publish_with_retry("hipf1983-oom", end);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["class"], "overload");
+        assert_eq!(wire[0]["retryable"], true);
+        assert_eq!(wire[0]["rolled_back"], true);
+    }
+
+    /// A malformed tool call that quotes "out of memory" stays `validation`
+    /// in the batch: its class is never read from its text.
+    #[test]
+    fn a_batch_validation_error_quoting_out_of_memory_keeps_its_class() {
+        let end = End::Failed("malformed tool call: out of memory".into(), "validation");
+        let wire = publish_with_retry("hipf1983-validation-oom", end);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["class"], "validation");
+        assert_eq!(wire[0]["retryable"], false);
+        assert_eq!(wire[0]["message"], "malformed tool call: out of memory");
+    }
+
     /// Every exit but a failed finish keeps its settle: a commit ends with
     /// nothing, a cancel cancels, a driver failure is an engine fault.
     #[test]
@@ -4963,8 +5173,8 @@ mod tests {
         assert_eq!(tick, Some((128, start)));
     }
 
-    #[test]
-    fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
+    mod lane_admission {
+        use super::*;
         use hipfire_dispatch::pipeline::step_graph::StepGraph;
         use hipfire_runtime::arch_model::ArchModel;
         use hipfire_runtime::llama::KvCache;
@@ -4973,11 +5183,11 @@ mod tests {
         use hipfire_runtime::spec::Speculator;
         use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
-        struct StubModel {
-            has_mesh: bool,
-            bounds: Option<(usize, usize)>,
-            supports_mixed: bool,
-            admits_mixed: bool,
+        pub(super) struct StubModel {
+            pub(super) has_mesh: bool,
+            pub(super) bounds: Option<(usize, usize)>,
+            pub(super) supports_mixed: bool,
+            pub(super) admits_mixed: bool,
         }
 
         impl MeshLanes for StubModel {
@@ -4989,6 +5199,9 @@ mod tests {
             }
             fn lane_rows(&self) -> usize {
                 4
+            }
+            fn prefers_lane_prefill(&self) -> bool {
+                true
             }
             fn admits_mixed(&self) -> bool {
                 self.admits_mixed
@@ -5106,8 +5319,169 @@ mod tests {
             fn mesh_family(&mut self) -> Option<&mut dyn MeshFamily> {
                 self.has_mesh.then_some(self)
             }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
             fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
         }
+
+        #[test]
+        fn peer_wait_after_budget_refusal_precedes_start_only_for_a_lone_cold_prompt() {
+            use std::sync::mpsc::{sync_channel, SyncSender};
+
+            struct RecordStart {
+                wire: Vec<u8>,
+                tx: SyncSender<DaemonMsg>,
+                arrival: Option<DaemonMsg>,
+                received_at_start: Option<bool>,
+            }
+
+            impl Write for RecordStart {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.wire.extend_from_slice(bytes);
+                    if self.wire.ends_with(b"\n") {
+                        let events = lines(&self.wire);
+                        match events.last().unwrap()["type"].as_str() {
+                            Some("error") => {
+                                self.tx.try_send(self.arrival.take().unwrap()).unwrap()
+                            }
+                            Some("gen_start") if self.received_at_start.is_none() => {
+                                // The one-slot channel has room only after the peer wait.
+                                let probe = DaemonMsg::ParseError("probe".into());
+                                self.received_at_start = Some(self.tx.try_send(probe).is_ok());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let _guard = crate::ar::generation_test_lock();
+            for (attempt, warm, queued, waits) in [
+                (1, false, false, true),
+                (2, true, false, false),
+                (3, false, true, false),
+            ] {
+                let tokenizer = Tokenizer::from_hf_json(
+                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+                )
+                .unwrap();
+                let mut model = LoadedModel::skeleton(
+                    0,
+                    tokenizer,
+                    128,
+                    128,
+                    String::new(),
+                    Some("xx".into()),
+                    None,
+                );
+                model.state = Some(Box::new(StubModel {
+                    has_mesh: true,
+                    bounds: None,
+                    supports_mixed: false,
+                    admits_mixed: false,
+                }));
+                let mut driver = qwen_driver();
+                driver.lives.push(None);
+                let mut sched = ContinuousBatchScheduler::new(2, 128);
+                let (tx, rx) = sync_channel(1);
+                let mut inbox = DaemonInbox::new(rx);
+                let request = |id: &str, max_tokens: usize| {
+                    let admission = batch_announce_terminal(id, attempt).unwrap();
+                    DaemonMsg::RegularWithAdmission(
+                        serde_json::json!({
+                            "type": "generate", "id": id, "attempt_id": attempt, "prompt": "xx",
+                            "serve_continuous_batch": true, "temperature": 0.0, "max_tokens": max_tokens,
+                        }),
+                        admission,
+                    )
+                };
+                if queued {
+                    inbox.push_front(request("queued", 1));
+                }
+                inbox.push_front(request("second", 1));
+                inbox.push_front(request("refused", 128));
+                let mut out = RecordStart {
+                    wire: Vec::new(),
+                    tx,
+                    arrival: Some(request("third", 1)),
+                    received_at_start: None,
+                };
+                let records = [LaneRecord {
+                    tag: 7,
+                    tokens: vec![0],
+                    required: 1,
+                    prompt_len: 0,
+                    media: hipfire_runtime::vision::MediaIdentity::empty(),
+                }];
+                let mut peer = PeerWait {
+                    records: if warm { &records } else { &[] },
+                    joint_rows: &|_| 128,
+                    received: None,
+                };
+                driver
+                    .arrivals(
+                        &mut sched,
+                        &mut model,
+                        &mut out,
+                        &mut inbox,
+                        Some(&mut peer),
+                    )
+                    .unwrap();
+                let events = lines(&out.wire);
+                assert_eq!(events[0]["class"], "context_length", "{events:?}");
+                assert_eq!(events[0]["id"], "refused");
+                assert_eq!(
+                    events.len(),
+                    2 + usize::from(queued),
+                    "attempt {attempt}: {events:?}, active={} queued={:?}",
+                    sched.active_count(),
+                    sched.inbox
+                );
+                assert_eq!(events[1]["id"], "second");
+                assert_eq!(
+                    out.received_at_start,
+                    Some(waits),
+                    "warm={warm} queued={queued}"
+                );
+                assert_eq!(peer.received.is_some(), waits);
+                if waits {
+                    assert!(matches!(inbox.try_recv(), Ok(DaemonMsg::ParseError(_))));
+                    inbox.push_front(peer.received.unwrap());
+                    driver
+                        .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
+                        .unwrap();
+                    assert_eq!(driver.lives[1].as_ref().unwrap().key.id, "third");
+                } else {
+                    let DaemonMsg::RegularWithAdmission(_, admission) = inbox.try_recv().unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert!(batch_clear_terminal_at_generation(
+                        "third", attempt, admission
+                    ));
+                }
+                assert_eq!(sched.active_count(), if warm { 1 } else { 2 });
+                for (idx, live) in driver.lives.iter().enumerate() {
+                    if let Some(live) = live {
+                        assert!(sched.abort_lane(idx, &live.key, live.admission));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_budget_does_not_require_mixed_lanes_or_a_family_grid() {
+        use lane_admission::StubModel;
 
         let mut sched = ContinuousBatchScheduler::new(4, 4096);
         let mut opted = StubModel {

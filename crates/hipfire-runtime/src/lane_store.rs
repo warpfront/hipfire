@@ -1605,15 +1605,22 @@ mod tests {
             store
                 .step(&rows, |store, lanes| {
                     assert_eq!(lanes, [first, second]);
-                    let mut picks = vec![SeededLogits, SampledLogits];
+                    let plan_picks = [SeededLogits, SampledLogits];
                     let plan = |mode| {
-                        plan_step(store.alloc.policy, store.alloc.shared, mode, lanes, &picks)
+                        plan_step(
+                            store.alloc.policy,
+                            store.alloc.shared,
+                            mode,
+                            lanes,
+                            &plan_picks,
+                        )
                     };
                     let (shared, exact) = plan(Off);
                     assert_eq!(shared, [0, 1]);
                     assert!(exact.is_empty());
                     assert_eq!(plan(Greedy), (vec![0, 1], vec![]));
                     assert_eq!(plan(GreedySeeded), (vec![], vec![0, 1]));
+                    let mut picks = vec![Top1; rows.len()];
                     let tile = store.lane_tile(
                         super::EpochRecipe::LaneRows,
                         &shared,
@@ -1626,7 +1633,7 @@ mod tests {
                     assert_eq!(tile.positions, [positions[first], positions[second]]);
                     assert_eq!(tile.tokens, [11, 12]);
                     assert_eq!(tile.mask, 0b11);
-                    assert!(picks == [SeededLogits, SampledLogits]);
+                    assert!(picks == plan_picks);
                     Ok(tile
                         .tokens
                         .into_iter()
@@ -1648,6 +1655,57 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn arena_tiles_preserve_sparse_rows_and_pick_modes() {
+        let mut store = store_with_tags(&[Some(10), None, Some(12), Some(13)]);
+        store.alloc.policy = ArenaCopy;
+        let lanes = [0, 2, 3];
+        let rows = [
+            (10, 11, Top1),
+            (12, 22, SeededLogits),
+            (13, 33, SampledLogits),
+        ];
+        for (lane, position) in store.lanes.iter_mut().zip([44, 7, 31, 19]) {
+            lane.position = position;
+        }
+
+        let picks = [Top1, SeededLogits, SampledLogits];
+        let (shared, exact) = plan_step(ArenaCopy, true, Off, &lanes, &picks);
+        assert_eq!(shared, [0, 1, 2]);
+        assert!(exact.is_empty());
+
+        let mut tile_picks = vec![Top1; rows.len()];
+        let tile = store.lane_tile(
+            super::EpochRecipe::LaneRows,
+            &shared,
+            &lanes,
+            &rows,
+            &mut tile_picks,
+        );
+        assert!(tile.padded);
+        assert_eq!(tile.tile_rows, [0, 2, 3]);
+        assert_eq!(tile.tokens, [11, 0, 22, 33]);
+        assert_eq!(tile.positions, [44, 0, 31, 19]);
+        assert_eq!(tile.slots, [0, 0, 2, 3]);
+        assert_eq!(tile.mask, 0b1101);
+        assert!(tile_picks == [Top1, Top1, SeededLogits, SampledLogits]);
+
+        let exact_tile = store.lane_tile(
+            super::EpochRecipe::ExactLaneRows,
+            &[1],
+            &lanes,
+            &rows,
+            &mut tile_picks,
+        );
+        assert!(!exact_tile.padded);
+        assert_eq!(exact_tile.tile_rows, [0]);
+        assert_eq!(exact_tile.tokens, [22]);
+        assert_eq!(exact_tile.positions, [31]);
+        assert_eq!(exact_tile.slots, [2]);
+        assert_eq!(exact_tile.mask, 0b1);
+        assert!(tile_picks == [SeededLogits]);
     }
 
     /// `serve.batch_exact` keeps its class on the one-row program; the rest

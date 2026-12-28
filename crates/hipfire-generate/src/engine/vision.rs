@@ -54,17 +54,14 @@ pub(super) enum MediaPrep {
     DeviceError(String),
 }
 
-/// Classify a [`VisionEncodeError`] into the matching [`MediaPrep`] outcome.
-///
-/// `Validation` preserves live GPU/KV state; `Device` triggers fail-closed
-/// rollback.
-pub(super) fn classify_encode_error(err: VisionEncodeError) -> MediaPrep {
+/// Classify a [`VisionEncodeError`]: `Validation` preserves live GPU/KV state,
+/// `Device` triggers fail-closed rollback, and `Err` (`TerminalSync`) means the
+/// caller must exit.
+pub(super) fn classify_encode_error(err: VisionEncodeError) -> Result<MediaPrep, String> {
     match err {
-        VisionEncodeError::Validation(e) => MediaPrep::Validation(e),
-        // `prepare_prefill_media` exits on `TerminalSync` before it classifies.
-        VisionEncodeError::Device(e) | VisionEncodeError::TerminalSync(e) => {
-            MediaPrep::DeviceError(e)
-        }
+        VisionEncodeError::Validation(e) => Ok(MediaPrep::Validation(e)),
+        VisionEncodeError::Device(e) => Ok(MediaPrep::DeviceError(e)),
+        VisionEncodeError::TerminalSync(e) => Err(e),
     }
 }
 
@@ -345,18 +342,20 @@ pub(super) fn prepare_prefill_media(
                 free_encoded(gpu, encoded);
                 return MediaPrep::Aborted;
             }
-            Err(VisionEncodeError::TerminalSync(msg)) => {
-                // Outstanding, uncancelled GPU work: report, flush and exit
-                // WITHOUT GPU cleanup, as legacy; the supervisor restarts.
-                eprintln!("[engine/vl] {msg}");
-                emit_active_attempt_error(stdout, Some(id), &msg, "internal", false, false);
-                let _ = stdout.flush();
-                std::process::exit(1);
-            }
-            Err(err) => {
-                free_encoded(gpu, encoded);
-                return classify_encode_error(err);
-            }
+            Err(err) => match classify_encode_error(err) {
+                Ok(prep) => {
+                    free_encoded(gpu, encoded);
+                    return prep;
+                }
+                Err(msg) => {
+                    // Outstanding, uncancelled GPU work: report, flush and exit
+                    // WITHOUT GPU cleanup, as legacy; the supervisor restarts.
+                    eprintln!("[engine/vl] {msg}");
+                    emit_active_attempt_error(stdout, Some(id), &msg, "internal", false, false);
+                    let _ = stdout.flush();
+                    std::process::exit(1);
+                }
+            },
         }
     }
 
@@ -623,18 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_encode_error_preserves_validation_vs_device_boundary() {
-        match classify_encode_error(VisionEncodeError::Validation("corrupt png".into())) {
-            MediaPrep::Validation(msg) => assert_eq!(msg, "corrupt png"),
-            _ => panic!("Validation encode error must map to MediaPrep::Validation"),
-        }
-        match classify_encode_error(VisionEncodeError::Device("hip launch failed".into())) {
-            MediaPrep::DeviceError(msg) => assert_eq!(msg, "hip launch failed"),
-            _ => panic!("Device encode error must map to MediaPrep::DeviceError"),
-        }
-    }
-
-    #[test]
     fn check_encoded_visual_shape_allows_pool_slack_and_rejects_elem_or_byte_mismatch() {
         let rows = 4usize;
         let dim = 16usize;
@@ -669,5 +656,161 @@ mod tests {
     fn vision_route_label_matches_legacy_dots_ocr_prefix() {
         assert_eq!(vision_route_label(GenerationRoute::DotsOcr), "dots.ocr");
         assert_eq!(vision_route_label(GenerationRoute::QwenAr), "qwen_ar");
+    }
+
+    #[test]
+    fn classify_encode_error_preserves_validation_device_and_terminal_boundary() {
+        let classify = |e| match classify_encode_error(e) {
+            Ok(MediaPrep::Validation(m)) => format!("validation {m}"),
+            Ok(MediaPrep::DeviceError(m)) => format!("device {m}"),
+            Ok(_) => unreachable!(),
+            Err(m) => format!("exit {m}"),
+        };
+        let v = VisionEncodeError::Validation("corrupt png".into());
+        assert_eq!(classify(v), "validation corrupt png");
+        let d = VisionEncodeError::Device("hip launch failed".into());
+        assert_eq!(classify(d), "device hip launch failed");
+        let t = VisionEncodeError::TerminalSync("sync timed out".into());
+        assert_eq!(classify(t), "exit sync timed out");
+    }
+
+    /// Fake encoder: records the `sole_image` flag and the payload of each
+    /// call, then answers with `reply`.
+    struct RecordingEncoder {
+        calls: std::sync::Mutex<Vec<(bool, ImageFingerprint)>>,
+        reply: fn() -> Result<Option<GpuTensor>, VisionEncodeError>,
+    }
+
+    impl VisionEncoder for RecordingEncoder {
+        fn spec(&self) -> VisionPlaceholderSpec {
+            unreachable!()
+        }
+        fn probe(&self, _: &ImagePayload) -> Result<VisionGeometry, String> {
+            unreachable!()
+        }
+        fn encode(
+            &self,
+            _: &mut Gpu,
+            payload: &ImagePayload,
+            sole_image: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Option<GpuTensor>, VisionEncodeError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((sole_image, payload.fingerprint));
+            (self.reply)()
+        }
+    }
+
+    struct EncoderModel(RecordingEncoder);
+
+    impl ArchModel for EncoderModel {
+        fn dim(&self) -> usize {
+            8
+        }
+        fn n_layers(&self) -> usize {
+            1
+        }
+        fn vocab_size(&self) -> usize {
+            16
+        }
+        fn arch_key(&self) -> &'static str {
+            "qwen35"
+        }
+        fn eos_ids(&self) -> Vec<u32> {
+            vec![1]
+        }
+        fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+            None
+        }
+        fn reset_session_state(&mut self, _: &mut Gpu) -> Result<(), String> {
+            Ok(())
+        }
+        fn vision_encoder(&self) -> Option<&dyn VisionEncoder> {
+            Some(&self.0)
+        }
+        fn free_gpu(self: Box<Self>, _: &mut Gpu) {}
+    }
+
+    /// Run `prepare_prefill_media` on a prompt with `images` 4-token images
+    /// and `reused` cached tokens; returns the outcome and the `sole_image`
+    /// flag of each encode call.
+    fn prepare_with(
+        gpu: &mut Gpu,
+        images: usize,
+        reused: usize,
+        reply: fn() -> Result<Option<GpuTensor>, VisionEncodeError>,
+    ) -> (MediaPrep, Vec<(bool, ImageFingerprint)>) {
+        let slot = 999u32;
+        let fps: Vec<_> = (0..images)
+            .map(|i| ImageFingerprint::from_bytes(&[i as u8]))
+            .collect();
+        let geometry = VisionGeometry {
+            n_visual_tokens: 4,
+            grid_h: 4,
+            grid_w: 4,
+            tiles: None,
+        };
+        let expanded = expand_placeholders(
+            &std::iter::once(1)
+                .chain((0..images).flat_map(|_| [slot, 2]))
+                .collect::<Vec<u32>>(),
+            slot,
+            &VisionPlaceholderSpec::Framed {
+                start_token: Some(10),
+                pad_token: 11,
+                end_token: Some(12),
+            },
+            &vec![geometry; images],
+            &fps,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let payloads: Vec<_> = fps
+            .iter()
+            .map(|&fingerprint| ImagePayload {
+                bytes: Vec::new(),
+                width: 1,
+                height: 1,
+                fingerprint,
+            })
+            .collect();
+        let model = EncoderModel(RecordingEncoder {
+            calls: Default::default(),
+            reply,
+        });
+        let prep = prepare_prefill_media(
+            &model,
+            gpu,
+            &mut std::io::stdout(),
+            &expanded,
+            &payloads,
+            reused,
+            "hipf-1701-sole-image",
+        );
+        (prep, model.0.calls.into_inner().unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device"]
+    fn prepare_prefill_media_flags_the_sole_new_image_and_maps_encode_errors() {
+        let mut gpu = Gpu::init().unwrap();
+        // Image 0 fills slots 2..6 (after its start token), so 6 reused tokens cache it.
+        for (images, reused, sole, image) in [(2, 0, false, 0u8), (2, 6, true, 1), (1, 0, true, 0)]
+        {
+            let (prep, calls) = prepare_with(&mut gpu, images, reused, || Ok(None));
+            assert!(matches!(prep, MediaPrep::Aborted));
+            let want = (sole, ImageFingerprint::from_bytes(&[image]));
+            assert_eq!(calls, vec![want], "{images} images, {reused} reused");
+        }
+        let (prep, _) = prepare_with(&mut gpu, 1, 0, || {
+            Err(VisionEncodeError::Validation("corrupt png".into()))
+        });
+        assert!(matches!(prep, MediaPrep::Validation(msg) if msg == "corrupt png"));
+        let (prep, _) = prepare_with(&mut gpu, 1, 0, || {
+            Err(VisionEncodeError::Device("hip launch failed".into()))
+        });
+        assert!(matches!(prep, MediaPrep::DeviceError(msg) if msg == "hip launch failed"));
     }
 }

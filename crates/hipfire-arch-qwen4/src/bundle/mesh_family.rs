@@ -136,6 +136,13 @@ impl Qwen4Bundle {
         sampling: Option<crate::lane::LaneSampling>,
         request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
+        // Lane rows rotate at their KV position: an image turn's decode rows
+        // need `position + rope_delta`, so they stay on the resident state.
+        if self.image_context.is_some() {
+            return Err(LaneTransferError::Refused(
+                "park: an image turn stays on the resident state".into(),
+            ));
+        }
         let epoch = lane_epoch(tag);
         let seed = *generated.last().ok_or("park: no pending seed")?;
         let position = prompt.len() + generated.len() - 1;
@@ -484,7 +491,58 @@ impl Qwen4Bundle {
     }
 }
 
+impl hipfire_runtime::mesh_family::SlicedPrompt for Qwen4Bundle {
+    fn slice_layout(&self, rows: usize) -> Option<(usize, usize)> {
+        if !self.lane_prefill_slice_admits(self.position(), rows) {
+            return None;
+        }
+        Some((
+            self.prefill_slice_min_cut(),
+            self.lane_prefill_stash_bytes()?,
+        ))
+    }
+
+    fn resident_prefill_slice(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        stash: &GpuTensor,
+        logits: Option<&GpuTensor>,
+    ) -> Result<()> {
+        let last = layers.end == self.config.num_hidden_layers;
+        if logits.is_some() && !last {
+            return Err("Qwen4 resident prefill logits require the terminal layer slice".into());
+        }
+        if layers.start > 0 {
+            self.lane_prefill_streams(gpu, stash, tokens.len(), true)?;
+        }
+        self.with_prefill_slice(Some(layers), |bundle| match logits {
+            Some(logits) => bundle.forward_chunk_final_incumbent(gpu, tokens, logits, None),
+            None => bundle.forward_chunk_silent_incumbent(gpu, tokens),
+        })
+        .map_err(text)?;
+        if !last {
+            self.lane_prefill_streams(gpu, stash, tokens.len(), false)?;
+        }
+        Ok(())
+    }
+}
+
 impl MeshFamily for Qwen4Bundle {
+    fn sliced_prompt(
+        &mut self,
+        gpu: &Gpu,
+    ) -> Option<&mut dyn hipfire_runtime::mesh_family::SlicedPrompt> {
+        if crate::lane_slice::serve_slicing_cell(&self.config.profile, &gpu.arch_caps)
+            && !self.npu_trunk_planned()
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph> {
         qwen4_step_graph_with_output(&self.config, MeshRoute::Prefill, head, top1)
     }
@@ -524,6 +582,27 @@ impl MeshFamily for Qwen4Bundle {
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
         self.session_begin(device(gpus)?, prompt, reused, SessionRoute::Ar)
             .map_err(text)
+    }
+
+    /// An image prompt is a cold singleton turn ([`Qwen4Bundle::begin_image_prompt`]).
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<hipfire_runtime::vision::PrefillMedia>,
+    ) -> Result<()> {
+        let Some(media) = media else {
+            return self.begin_prompt(gpus, prompt, reused);
+        };
+        let gpu = device(gpus)?;
+        if reused != 0 {
+            media.free_gpu(gpu);
+            return Err(format!(
+                "a Qwen4 image prompt is cold, not {reused} rows reused"
+            ));
+        }
+        self.begin_image_prompt(gpu, prompt, media).map_err(text)
     }
 
     /// Apply the lane limit to ordinary prefill after the NPU and session cuts.
@@ -1310,6 +1389,24 @@ impl MeshLanes for Qwen4Bundle {
     fn mark_for(&self, ran: &[u32]) -> Option<usize> {
         self.session.as_ref()?.mark_len(ran)
     }
+
+    fn cancelled_prompt_grid(&self) -> Option<usize> {
+        cancelled_grid(self.state.gdn_stream_plan(), self.dflash_windows())
+    }
+}
+
+// A dormant DFlash record keeps the open stream. Other lane swaps seal it,
+// so the state must already be at a quantization seam or a complete microtile.
+fn cancelled_grid(
+    plan: Option<&rdna_compute::gdn_stream::GdnPrefillPlan>,
+    keep_stream: bool,
+) -> Option<usize> {
+    let plan = plan?;
+    Some(if keep_stream {
+        1
+    } else {
+        plan.commit_rows.max(plan.micro_rows)
+    })
 }
 
 /// The unrun last pick of a window lane record at `at` (its pending `seed`)
@@ -1351,6 +1448,27 @@ mod tests {
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
     use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
+
+    #[test]
+    fn cancelled_grid_follows_the_stream_seal() {
+        use crate::{state::gdn_carry::gdn_stream_plan, GdnStateFormat, GdnStreamKind};
+
+        let grid =
+            |kind, format, keep| super::cancelled_grid(Some(&gdn_stream_plan(kind, format)), keep);
+        assert_eq!(
+            grid(GdnStreamKind::Wy16, GdnStateFormat::F32, false),
+            Some(16)
+        );
+        assert_eq!(
+            grid(GdnStreamKind::Scan64, GdnStateFormat::F32, false),
+            Some(64)
+        );
+        for format in [GdnStateFormat::Q8, GdnStateFormat::Q8Ef] {
+            assert_eq!(grid(GdnStreamKind::Wy16, format, false), Some(512));
+            assert_eq!(grid(GdnStreamKind::Wy16, format, true), Some(1));
+        }
+        assert_eq!(super::cancelled_grid(None, false), None);
+    }
 
     /// HIPF-869/HIPF-843/HIPF-925/HIPF-926: the engine runs every Flash-Next
     /// profile (with MTP, AR-only, stock-FP8 MTP) and Qwen4-35B-A3B on all

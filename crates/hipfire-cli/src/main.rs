@@ -2972,11 +2972,10 @@ fn rm_with_sidecar_pins(
 /// kinds; printing only `token` left a turn that spent its whole budget
 /// thinking with an empty stdout. `content` is the answer alone, as the served
 /// `message.content` (`--json`, `--no-stream`).
-struct RunStdout<W: Write> {
+struct RunStdout<'a, W: Write> {
     out: W,
     legacy_started_in_think: Option<bool>,
-    json: bool,
-    no_stream: bool,
+    args: &'a RunArgs,
     content: String,
     /// The streamed line ended at `commit_ready`, before the commit is sent,
     /// so later daemon stderr never lands on it.
@@ -2996,12 +2995,11 @@ fn lfm3_reply(content: &str, started: bool) -> (&str, &str) {
     ("", content)
 }
 
-impl<W: Write> RunStdout<W> {
-    fn new(out: W, json: bool, no_stream: bool) -> Self {
+impl<'a, W: Write> RunStdout<'a, W> {
+    fn new(out: W, args: &'a RunArgs) -> Self {
         Self {
             out,
-            json,
-            no_stream,
+            args,
             content: String::new(),
             legacy_started_in_think: None,
             line_ended: false,
@@ -3009,7 +3007,7 @@ impl<W: Write> RunStdout<W> {
     }
 
     fn streaming(&self) -> bool {
-        !self.json && !self.no_stream
+        !self.args.json && !self.args.no_stream
     }
 
     fn on_event(&mut self, event: &serde_json::Value) -> std::io::Result<()> {
@@ -3041,23 +3039,18 @@ impl<W: Write> RunStdout<W> {
         Ok(())
     }
 
-    fn write_output(
-        &mut self,
-        arch: &str,
-        has_image: bool,
-        done: &serde_json::Value,
-    ) -> Result<()> {
+    fn write_output(&mut self, arch: &str, done: &serde_json::Value) -> Result<()> {
         if self.streaming() {
             if !self.line_ended {
                 writeln!(self.out)?;
             }
         } else {
-            let lfm3_text = arch == "lfm3" && !has_image;
+            let lfm3_text = arch == "lfm3" && self.args.image.is_none();
             let content = match (lfm3_text, self.legacy_started_in_think) {
                 (true, Some(started)) => lfm3_reply(&self.content, started).1,
                 _ => &self.content,
             };
-            write_run_output(&mut self.out, content, self.json, done)?;
+            write_run_output(&mut self.out, content, self.args.json, done)?;
         }
         Ok(())
     }
@@ -3351,8 +3344,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(system) = system_prompt {
         request["system"] = serde_json::Value::String(system);
     }
-    let has_image = args.image.is_some();
-    if let Some(image) = args.image {
+    if let Some(image) = &args.image {
         request["image"] = serde_json::Value::String(image.display().to_string());
     }
     let contract = loaded
@@ -3383,7 +3375,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         &supported_efforts,
     )?;
 
-    let mut stdout = RunStdout::new(std::io::stdout(), args.json, args.no_stream);
+    let mut stdout = RunStdout::new(std::io::stdout(), &args);
     // Prefill progress redraws one stderr line, only on a terminal and never
     // under `--json`; it is erased before the first text is written.
     let mut prefill = prefill_progress::PrefillLine::new(
@@ -3421,11 +3413,7 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     if let Some(message) = spill.as_mut().and_then(spill::SpillMonitor::check) {
         spill::emit(&message);
     }
-    stdout.write_output(
-        loaded["arch"].as_str().unwrap_or_default(),
-        has_image,
-        &done,
-    )?;
+    stdout.write_output(loaded["arch"].as_str().unwrap_or_default(), &done)?;
     if args.stats && !args.json {
         eprintln!(
             "{}",
@@ -9193,7 +9181,7 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
         unix_timestamp()
     );
     run_checked(
-        Command::new("git")
+        git_cmd()
             .current_dir(&repo)
             .args(["update-ref", &backup_ref, &previous_head]),
         "git update-ref backup",
@@ -9211,7 +9199,7 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
         let message = format!("hipfire-update-{}", unix_timestamp());
         eprintln!("local modifications detected; stashing as {message}");
         run_checked(
-            Command::new("git").current_dir(&repo).args([
+            git_cmd().current_dir(&repo).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -9507,28 +9495,23 @@ fn restore_update_checkpoint(repo: &Path, checkpoint: &UpdateCheckpoint) -> Resu
     // Failed-target Cargo/source mutations are wiped only after the original
     // user work is already in the update stash, so restore cannot be blocked.
     run_checked(
-        Command::new("git")
-            .current_dir(repo)
-            .args(["reset", "--hard"]),
+        git_cmd().current_dir(repo).args(["reset", "--hard"]),
         "git reset failed target",
     )?;
     run_checked(
-        Command::new("git").current_dir(repo).args(["clean", "-fd"]),
+        git_cmd().current_dir(repo).args(["clean", "-fd"]),
         "git clean failed target",
     )?;
     if let Some(branch) = checkpoint.branch.as_deref() {
         run_checked(
-            Command::new("git").current_dir(repo).args([
-                "checkout",
-                "-B",
-                branch,
-                &checkpoint.head,
-            ]),
+            git_cmd()
+                .current_dir(repo)
+                .args(["checkout", "-B", branch, &checkpoint.head]),
             "git restore previous branch",
         )?;
     } else {
         run_checked(
-            Command::new("git")
+            git_cmd()
                 .current_dir(repo)
                 .args(["checkout", "--detach", &checkpoint.head]),
             "git restore previous commit",
@@ -9543,7 +9526,7 @@ fn restore_update_checkpoint(repo: &Path, checkpoint: &UpdateCheckpoint) -> Resu
 fn reapply_update_stash(repo: &Path, stash_sha: &str) -> Result<()> {
     // Preserve staged index state from the original dirty tree.
     if let Err(err) = run_checked(
-        Command::new("git")
+        git_cmd()
             .current_dir(repo)
             .args(["stash", "apply", "--index", stash_sha]),
         "git stash apply --index",
@@ -9566,9 +9549,7 @@ fn reapply_update_stash(repo: &Path, stash_sha: &str) -> Result<()> {
             };
             if hash == stash_sha || stash_sha.starts_with(hash) || hash.starts_with(stash_sha) {
                 let _ = run_checked(
-                    Command::new("git")
-                        .current_dir(repo)
-                        .args(["stash", "drop", gd]),
+                    git_cmd().current_dir(repo).args(["stash", "drop", gd]),
                     "git stash drop",
                 );
                 break;
@@ -9666,7 +9647,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
             let tracking = format!("refs/remotes/origin/{}", selector.value);
             let refspec = format!("+{remote}:{tracking}");
             run_checked(
-                Command::new("git")
+                git_cmd()
                     .current_dir(repo)
                     .args(["fetch", "origin", &refspec]),
                 "git fetch branch",
@@ -9684,7 +9665,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
                 bail!("origin has no tag '{}'", selector.value);
             }
             run_checked(
-                Command::new("git")
+                git_cmd()
                     .current_dir(repo)
                     .args(["fetch", "--depth", "1", "origin", &remote]),
                 "git fetch tag",
@@ -9698,7 +9679,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
         }
         RevisionKind::Commit => {
             run_checked(
-                Command::new("git").current_dir(repo).args([
+                git_cmd().current_dir(repo).args([
                     "fetch",
                     "--depth",
                     "1",
@@ -9722,7 +9703,7 @@ fn checkout_revision(repo: &Path, resolved: &ResolvedRevision) -> Result<()> {
     if let Some(tracking) = &resolved.tracking_ref {
         refuse_unpushed_branch_commits(repo, &resolved.selector.value, tracking)?;
         run_checked(
-            Command::new("git").current_dir(repo).args([
+            git_cmd().current_dir(repo).args([
                 "checkout",
                 "-B",
                 &resolved.selector.value,
@@ -9732,7 +9713,7 @@ fn checkout_revision(repo: &Path, resolved: &ResolvedRevision) -> Result<()> {
         )
     } else {
         run_checked(
-            Command::new("git")
+            git_cmd()
                 .current_dir(repo)
                 .args(["checkout", "--detach", &resolved.commit]),
             "git checkout pinned revision",
@@ -9771,7 +9752,7 @@ fn refuse_unpushed_branch_commits(repo: &Path, branch: &str, tracking: &str) -> 
 }
 
 fn is_ancestor(repo: &Path, maybe_ancestor: &str, commit: &str) -> Result<bool> {
-    let status = Command::new("git")
+    let status = git_cmd()
         .current_dir(repo)
         .args(["merge-base", "--is-ancestor", maybe_ancestor, commit])
         .status()
@@ -9780,7 +9761,7 @@ fn is_ancestor(repo: &Path, maybe_ancestor: &str, commit: &str) -> Result<bool> 
 }
 
 fn remote_ref_exists(repo: &Path, reference: &str) -> Result<bool> {
-    let output = Command::new("git")
+    let output = git_cmd()
         .current_dir(repo)
         .args(["ls-remote", "--exit-code", "origin", reference])
         .output()
@@ -9810,8 +9791,35 @@ fn sha256_path(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Every git call goes through here so an inherited GIT_DIR, GIT_WORK_TREE or
+/// GIT_COMMON_DIR cannot point the update route (or its tests) at another repo
+/// (HIPF-1792). Keep in sync with `git rev-parse --local-env-vars`.
+pub(crate) fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = git_cmd()
         .current_dir(repo)
         .args(args)
         .output()
@@ -11228,6 +11236,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_cmd_removes_every_git_local_env_var() {
+        let out = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap();
+        let cmd = git_cmd();
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for var in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+            assert!(removed.iter().any(|r| r == var), "git_cmd keeps {var}");
+        }
+    }
+
+    #[test]
     fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
         let mut output = Vec::new();
         parse_wire_lines(
@@ -11681,17 +11706,21 @@ mod tests {
     /// path as `hipfire run`.
     fn run_output_of(
         events: &[serde_json::Value],
-        json: bool,
-        no_stream: bool,
+        flags: &[&str],
         arch: &str,
-        has_image: bool,
         done: &serde_json::Value,
     ) -> String {
-        let mut stdout = RunStdout::new(Vec::new(), json, no_stream);
+        let argv = ["hipfire", "run", "model"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let Some(Commands::Run(args)) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected run subcommand");
+        };
+        let mut stdout = RunStdout::new(Vec::new(), &args);
         for event in events {
             stdout.on_event(event).unwrap();
         }
-        stdout.write_output(arch, has_image, done).unwrap();
+        stdout.write_output(arch, done).unwrap();
         String::from_utf8(stdout.out).unwrap()
     }
 
@@ -11708,34 +11737,32 @@ mod tests {
                 serde_json::json!({"type": "commit_ready"}),
             ];
             assert_eq!(
-                run_output_of(&events, false, true, "lfm3", false, &done),
+                run_output_of(&events, &["--no-stream"], "lfm3", &done),
                 "Paris\n"
             );
         }
         let mut start = serde_json::json!({"type": "gen_start", "started_in_think": true});
         let cut = [start.clone(), token("private")];
-        assert_eq!(run_output_of(&cut, false, true, "lfm3", false, &done), "\n");
+        assert_eq!(run_output_of(&cut, &["--no-stream"], "lfm3", &done), "\n");
         start["started_in_think"] = false.into();
         assert_eq!(
             run_output_of(
                 &[start.clone(), token("Paris")],
-                false,
-                true,
+                &["--no-stream"],
                 "lfm3",
-                false,
                 &done
             ),
             "Paris\n"
         );
         let incomplete = [start.clone(), token("<think>private")];
         assert_eq!(
-            run_output_of(&incomplete, false, true, "lfm3", false, &done),
+            run_output_of(&incomplete, &["--no-stream"], "lfm3", &done),
             "\n"
         );
         start["contract_version"] = 2.into();
         let literal = [start, token("literal </think>")];
         assert_eq!(
-            run_output_of(&literal, false, true, "lfm3", false, &done),
+            run_output_of(&literal, &["--no-stream"], "lfm3", &done),
             "literal </think>\n"
         );
 
@@ -11744,11 +11771,16 @@ mod tests {
             token("literal </think>"),
         ];
         assert_eq!(
-            run_output_of(&non_lfm3, false, true, "qwen3", false, &done),
+            run_output_of(&non_lfm3, &["--no-stream"], "qwen3", &done),
             "literal </think>\n"
         );
         assert_eq!(
-            run_output_of(&non_lfm3, false, true, "lfm3", true, &done),
+            run_output_of(
+                &non_lfm3,
+                &["--no-stream", "--image", "test.png"],
+                "lfm3",
+                &done
+            ),
             "literal </think>\n"
         );
     }
@@ -11783,10 +11815,10 @@ mod tests {
             ];
             let done = serde_json::json!({"finish_reason": finish});
             assert_eq!(
-                run_output_of(&events, false, true, "lfm3", false, &done),
+                run_output_of(&events, &["--no-stream"], "lfm3", &done),
                 format!("{answer}\n")
             );
-            let output = run_output_of(&events, true, false, "lfm3", false, &done);
+            let output = run_output_of(&events, &["--json"], "lfm3", &done);
             let json: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(json["content"], answer);
             assert_eq!(json["finish_reason"], finish);
@@ -11810,14 +11842,7 @@ mod tests {
             commit_ready.clone(),
         ];
         assert_eq!(
-            run_output_of(
-                &thinking,
-                false,
-                false,
-                "qwen3",
-                false,
-                &serde_json::json!({})
-            ),
+            run_output_of(&thinking, &[], "qwen3", &serde_json::json!({})),
             "The user wants a short poem.\n"
         );
         // Thinking then an answer: the stream prints both, in order, as
@@ -11830,26 +11855,12 @@ mod tests {
             commit_ready,
         ];
         assert_eq!(
-            run_output_of(
-                &answered,
-                false,
-                false,
-                "qwen3",
-                false,
-                &serde_json::json!({})
-            ),
+            run_output_of(&answered, &[], "qwen3", &serde_json::json!({})),
             "Rain.Rain falls softly.\n"
         );
         // `--no-stream` writes the assembled answer after generation.
         assert_eq!(
-            run_output_of(
-                &answered,
-                false,
-                true,
-                "lfm3",
-                false,
-                &serde_json::json!({})
-            ),
+            run_output_of(&answered, &["--no-stream"], "lfm3", &serde_json::json!({})),
             "Rain falls softly.\n"
         );
     }
@@ -16572,11 +16583,7 @@ effort = "high"
     #[test]
     fn update_fetches_and_checks_out_branch_from_local_origin() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .status()
-                .unwrap();
+            let status = git_cmd().current_dir(repo).args(args).status().unwrap();
             assert!(status.success(), "git {}", args.join(" "));
         }
 
@@ -16645,11 +16652,7 @@ effort = "high"
     #[test]
     fn update_refuses_branch_with_unpushed_commits() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .status()
-                .unwrap();
+            let status = git_cmd().current_dir(repo).args(args).status().unwrap();
             assert!(status.success(), "git {}", args.join(" "));
         }
 
@@ -16731,11 +16734,7 @@ effort = "high"
     }
 
     fn git_test(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let status = git_cmd().current_dir(repo).args(args).status().unwrap();
         assert!(status.success(), "git {}", args.join(" "));
     }
 
@@ -16965,7 +16964,7 @@ effort = "high"
         fs::write(installed.join("scratch.txt"), "untracked-user\n").unwrap();
 
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -17207,7 +17206,7 @@ effort = "high"
         let previous_head = git_output(&installed, &["rev-parse", "HEAD"]).unwrap();
         fs::write(installed.join("dirty.txt"), "user-edit\n").unwrap();
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -18587,6 +18586,79 @@ effort = "high"
 
         let stream = capture_stream(h.port(), h.base_body("lfm3-orphan", true)).unwrap();
         assert_eq!(stream.content, "ParisParis");
+        assert_eq!(stream.reasoning, "");
+
+        let mut messages = h.base_body("lfm3-orphan", false);
+        messages["max_tokens"] = 64.into();
+        let (status, bytes) = raw_post(h.port(), "/v1/messages", &messages);
+        let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 200, "{message}");
+        assert_eq!(message["content"][0]["type"], "thinking", "{message}");
+        assert_eq!(message["content"][0]["thinking"], "Paris", "{message}");
+        assert_eq!(message["content"][1]["type"], "text", "{message}");
+        assert_eq!(message["content"][1]["text"], "Paris", "{message}");
+
+        let responses = serde_json::json!({
+            "model": h.model(),
+            "input": "lfm3-orphan please",
+            "max_output_tokens": 64,
+            "stream": false,
+        });
+        let (status, bytes) = raw_post(h.port(), "/v1/responses", &responses);
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["output"][0]["type"], "reasoning", "{response}");
+        assert_eq!(
+            response["output"][0]["content"][0]["text"], "Paris",
+            "{response}"
+        );
+        assert_eq!(response["output"][1]["type"], "message", "{response}");
+        assert_eq!(
+            response["output"][1]["content"][0]["text"], "Paris",
+            "{response}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfm3_orphan_retry_stream_preserves_started_in_think() {
+        let label = "lfm3-orphan-think-retry";
+        let h = Task11HttpHarness::spawn_with_retry(label, Duration::ZERO);
+        let stream = capture_stream(h.port(), h.base_body(label, true)).unwrap();
+        assert_eq!(stream.reasoning, "Paris");
+        assert_eq!(stream.content, "Paris");
+        let log = h.read_requests_log();
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "generate").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfm3_media_keeps_both_parts_of_the_reply() {
+        let h = Task11HttpHarness::spawn("lfm3-orphan");
+        for (part, field, expected) in [
+            (
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}}),
+                "images_base64",
+                serde_json::json!(["AQID"]),
+            ),
+            (
+                serde_json::json!({"type": "input_audio", "input_audio": {"data": "AQID", "format": "wav"}}),
+                "audio_base64",
+                serde_json::json!("AQID"),
+            ),
+        ] {
+            let mut body = h.base_body("lfm3-orphan", false);
+            body["messages"][0]["content"] = serde_json::json!([
+                {"type": "text", "text": "lfm3-orphan please"}, part
+            ]);
+            let (status, json, text) = post_status(h.port(), &body);
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(
+                json["choices"][0]["message"]["content"], "ParisParis",
+                "{text}"
+            );
+            assert_eq!(last_generate_without_ids(&h)[field], expected);
+        }
     }
 
     #[cfg(unix)]

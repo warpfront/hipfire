@@ -929,6 +929,7 @@ pub struct Lfm3State {
     // head
     pub final_norm_buf: GpuTensor, // [hidden]
     pub logits: GpuTensor,         // [vocab]
+    pub device_token: GpuTensor,   // one device-resident i32 token id
 }
 
 impl Lfm3State {
@@ -1022,6 +1023,9 @@ impl Lfm3State {
             sandwich_buf: alloc(gpu, hidden, "sandwich_buf")?,
             final_norm_buf: alloc(gpu, hidden, "final_norm_buf")?,
             logits: alloc(gpu, cfg.vocab_size, "logits")?,
+            device_token: gpu
+                .alloc_tensor(&[std::mem::size_of::<u32>()], DType::Raw)
+                .map_err(|e| format!("lfm3: alloc device_token: {e:?}"))?,
         })
     }
 
@@ -1060,6 +1064,7 @@ impl Lfm3State {
         let _ = gpu.free_tensor(self.sandwich_buf);
         let _ = gpu.free_tensor(self.final_norm_buf);
         let _ = gpu.free_tensor(self.logits);
+        let _ = gpu.free_tensor(self.device_token);
         // LEAK-1: the 4-byte position scalar buffer was allocated in the
         // constructor but never freed (inherited from the lfm2moe template).
         let _ = gpu.hip.free(self.pos_buf);

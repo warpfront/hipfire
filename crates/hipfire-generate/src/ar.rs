@@ -3626,6 +3626,32 @@ pub fn generate(
         }
         GenerationRoute::LfmAr => {
             if m.arch_id == 26 {
+                if crate::engine::runs_on_engine_explicit(GenerationRoute::LfmAr) {
+                    if logprobs_top_k.is_some() {
+                        crate::engine::fell_back(
+                            id,
+                            crate::engine::Fallback::NoAdmission,
+                            "logprobs requested",
+                        );
+                    } else if crate::engine::lfm3::try_run_lfm3_engine(
+                        m,
+                        gpu,
+                        stdout,
+                        id,
+                        prompt,
+                        system_prompt,
+                        temp,
+                        top_p,
+                        max_tokens,
+                        enable_thinking,
+                        tools,
+                        messages_history,
+                        stop,
+                        request_seed,
+                    ) {
+                        return;
+                    }
+                }
                 crate::lfm3::generate_lfm3(
                     m,
                     gpu,

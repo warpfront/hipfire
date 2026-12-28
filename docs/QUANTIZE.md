@@ -217,6 +217,82 @@ the graded MoE recipe or `--tier pro`.
   reads each filter as coefficients, not as a rotated matrix.
 - The 119 norms use F16.
 
+### LFM3-VL-2B (arch 26, vision)
+
+The published `lfm3-vl-2b.mq4p` (`hipfire-models/LFM3-VL-2B`, registry tag
+`lfm3:vl-2b`) uses the recipe `lfm3-vl-2b-mq4p-rtn-symmetric/v1`. The language
+tower uses the LFM3-1.7B text recipe above. The vision tower and the projector
+stay at F16 and F32. These steps make a file that is byte-identical to the
+published file:
+
+1. Download the upstream revision `f0d0e1df7bbbfad5bee7ea013f07ab1e9045645e`:
+
+   ```bash
+   hf download LiquidAI/LFM3-VL-2B \
+     --revision f0d0e1df7bbbfad5bee7ea013f07ab1e9045645e --local-dir ./LFM3-VL-2B
+   ```
+
+2. Add the modification notice and the recipe tag to the input `config.json`:
+
+   ```bash
+   jq '. + {
+     modification_notice: "hipfire converted and quantized the original Liquid AI weights to MQ4P.",
+     hipfire_quant_recipe: "lfm3-vl-2b-mq4p-rtn-symmetric/v1"
+   }' LFM3-VL-2B/config.json > config.json.new
+   mv config.json.new LFM3-VL-2B/config.json
+   ```
+
+3. Quantize:
+
+   ```bash
+   hipfire-quantize --input ./LFM3-VL-2B --output lfm3-vl-2b.mq4p \
+     --format mq4v2 --uniform --mq4v2-symmetric --include-vision
+   ```
+
+The output has 1,457,619,840 bytes and the sha256
+`2f0879311a3aae3c95907474d994784163d3f47093912455c9cc96753cc72310`.
+
+**Where the recipe tag goes.** The quantizer copies the input `config.json` into
+the `config` object of the file metadata. For a vision build, it also adds the
+processor fields to `config.vision_config`. Thus step 2 puts the tag in
+`config.hipfire_quant_recipe` and the notice in `config.modification_notice`.
+The text recipe writes these keys in a different way:
+
+- `model_type` `lfm3` (LFM3-1.7B with exactly the flags of the text recipe):
+  the quantizer checks the layout of the text recipe (153 qt44, 14 Q8 and 119
+  F16 tensors). It refuses to write a file with a different layout. Then it
+  writes `hipfire_quant_recipe` and `modification_notice` as top-level
+  metadata keys.
+- `model_type` `lfm3_vl`: the quantizer does no layout check and writes no tag.
+  Without step 2, the file has no recipe tag and no notice, and its sha256 is
+  different.
+
+The LFM3 loader does not read these keys. The notice is the notice for modified
+files that section 4(b) of the LFM Open License v1.0 requires.
+
+**Tensor counts.** Build `hfq_dump`, then count the tensors of each tower and
+read the recipe tag (CPU only):
+
+```bash
+cargo build --release -p hipfire-quantize --example hfq_dump
+target/release/examples/hfq_dump lfm3-vl-2b.mq4p \
+  | awk '$2 ~ /^qt=/ { split($1, p, "."); print p[2], $2 }' | sort | uniq -c
+target/release/examples/hfq_dump lfm3-vl-2b.mq4p | sed -n 's/^metadata  : //p' \
+  | jq -c '[.config.hipfire_quant_recipe, .hipfire_quant_recipe]'
+# ["lfm3-vl-2b-mq4p-rtn-symmetric/v1",null]
+```
+
+| Name prefix | qt 44 (MQ4G256V2) | qt 3 (Q8F16) | qt 1 (F16) | qt 2 (F32) |
+|---|---:|---:|---:|---:|
+| `model.language_model.` | 153 | 14 | 119 | 0 |
+| `model.vision_tower.` | 0 | 0 | 91 | 41 |
+| `model.multi_modal_projector.` | 0 | 0 | 2 | 4 |
+
+- The 286 language tensors have the names (without `model.language_model.`),
+  types, shapes and group sizes of `lfm3-1.7b.mq4p`. The weights are different.
+- The vision tower has 83 matrices and 8 `spatial_conv` kernels at F16 and 41
+  vectors at F32. The projector has 2 matrices at F16 and 4 vectors at F32.
+
 ### Multi-slot (`serve.multi_slot`) recipe admissibility
 
 The experimental multi-slot engine admits projections PER SITE, not per

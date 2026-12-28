@@ -26,11 +26,16 @@
 //!   as bytes: every live slab, and the snapshots stay unchanged. Negative
 //!   controls (a lane one keep longer, a lane one row late) must differ.
 //! * `--time`: gfx1151 timing of both, lanes x (rows, keep).
+//! * refusal arch (no wave32 lane path): before printing `REFUSED`, both
+//!   execute wrappers are called once on small valid ops and must return the
+//!   typed `lanes_wave32_only` refusal (HIPF-1914, HIPF-1644 S1), pinning
+//!   the `validate_for_gpu -> validate_for_arch` link on the real device.
 //!
 //! `cargo run --release -p hipfire-dispatch --features test-utils,deltanet --example rda_lanes_oracle --
 //!    [--time] [--seed U64]`
 //!
-//! Exit 0 = PASS, 1 = a mismatch or an undetected control.
+//! Exit 0 = PASS or a probed REFUSED, 1 = a mismatch, an undetected control,
+//! or a refusal-probe failure.
 
 use hipfire_dispatch::ops::delta_net::{
     execute_gated_delta, DecayAxis, GatedDeltaOp, GatedDeltaStrides,
@@ -40,6 +45,7 @@ use hipfire_dispatch::pipeline::rda::{
     RdaLanesOp, RdaLayer, RdaLayerState, RdaOp, RdaProjected, RdaRollbackLayer, RdaRollbackOp,
     RdaScratch, RdaSlabLayer, RdaTape, RecLane,
 };
+use hipfire_dispatch::types::DispatchError;
 use rdna_compute::{Gpu, GpuTensor};
 use std::time::Instant;
 
@@ -974,6 +980,106 @@ fn timing(gpu: &mut Gpu, rng: &mut Rng) {
     }
 }
 
+/// HIPF-1914 (HIPF-1644 S1): the refusal branch used to return after the
+/// oracle's own `rda_lanes_supported` check, so neither execute wrapper's
+/// arch gate ran on hardware and a wrapper that dropped the
+/// `validate_for_gpu -> validate_for_arch` link (mutants M7/M8 of the
+/// HIPF-1644 review) survived every gate. This probe calls both wrappers
+/// once on small, geometrically valid ops and asserts the typed
+/// `lanes_wave32_only` refusal, pinning the link on the real device before
+/// the oracle reports REFUSED.
+fn refusal_probe(gpu: &mut Gpu) -> Result<(), String> {
+    let mut rng = Rng(0x5245_4655_5345_44u64);
+    let s = Shape {
+        geom: RdaGeometry {
+            n_heads: 4,
+            ..RdaGeometry::raon()
+        },
+        layers: 1,
+    };
+    let (p, h) = (s.p(), s.geom.n_heads);
+    let rows = 2usize;
+    // Scan op: one in-place lane over both rows of one slab.
+    let slab = upload(gpu, &s.slab_values(&mut rng));
+    let weights = Weights::new(gpu, &mut rng, &s);
+    let scratch = RdaScratch::new(gpu, &s.geom, rows).map_err(|e| format!("scratch: {e}"))?;
+    let planes = Rows {
+        z: upload(gpu, &rng.bf16(rows * p, -2.0, 2.0)),
+        b: upload(gpu, &rng.bf16(rows * h, -2.0, 2.0)),
+        delta: upload(gpu, &rng.bf16(rows * h, -2.0, 2.0)),
+        f: upload(gpu, &rng.bf16(rows * p, -2.0, 2.0)),
+    };
+    let raws = [
+        upload(gpu, &rng.bf16(rows * p, -2.0, 2.0)),
+        upload(gpu, &rng.bf16(rows * p, -2.0, 2.0)),
+        upload(gpu, &rng.bf16(rows * p, -2.0, 2.0)),
+    ];
+    let gated = upload(gpu, &vec![0.0; rows * p]);
+    let lanes = [RecLane {
+        src: &slab,
+        dst: &slab,
+        row0: 0,
+        rows,
+    }];
+    let lanes_op = RdaLanesOp {
+        geom: s.geom,
+        layer: weights.layer(),
+        slab: s.slab_layer(0),
+        lanes: &lanes,
+        x: x_of([&raws[0], &raws[1], &raws[2]], &planes),
+        scratch: &scratch,
+        gated: &gated,
+        rows,
+        tape: None,
+    };
+    // Rollback op: one layer, one lane from a snapshot slab into a live slab.
+    let snap = upload(gpu, &s.slab_values(&mut rng));
+    let live = upload(gpu, &vec![0.0; s.slab_elems()]);
+    let tape_buf = upload(gpu, &vec![0.0; tape_elems(rows, &s)]);
+    let tape = tape_of(&tape_buf, rows, &s);
+    let layers = [RdaRollbackLayer {
+        tape: &tape,
+        slab: s.slab_layer(0),
+    }];
+    let rlanes = [RecLane {
+        src: &snap,
+        dst: &live,
+        row0: 0,
+        rows,
+    }];
+    let rollback_op = RdaRollbackOp {
+        geom: s.geom,
+        layers: &layers,
+        lanes: &rlanes,
+        rows,
+    };
+    // Both ops are geometrically valid, so only the arch gate can refuse
+    // them (the same argument as the CPU test
+    // lanes_refuse_every_non_wave32_arch_before_any_launch).
+    lanes_op
+        .validate()
+        .map_err(|e| format!("lanes op is not valid: {e}"))?;
+    rollback_op
+        .validate()
+        .map_err(|e| format!("rollback op is not valid: {e}"))?;
+    let typed = |what: &str, r: Result<(), DispatchError>| match r {
+        Err(DispatchError::UnsupportedVariant {
+            family: "rda",
+            variant: "lanes_wave32_only",
+            ..
+        }) => Ok(()),
+        other => Err(format!(
+            "{what}: expected the typed lanes_wave32_only refusal, got {other:?}"
+        )),
+    };
+    typed("execute_rda_lanes", execute_rda_lanes(gpu, &lanes_op))?;
+    typed(
+        "execute_rda_rollback",
+        execute_rda_rollback(gpu, &rollback_op),
+    )?;
+    Ok(())
+}
+
 fn main() {
     let mut seed = 0x6b32_7264_615f_6c6eu64;
     let mut time = false;
@@ -990,6 +1096,17 @@ fn main() {
     if !rda_lanes_supported(&gpu.arch_caps) {
         // The lane steps refuse this arch before any launch (HIPF-942); the
         // oracle reports the refusal instead of panicking on the first case.
+        // The probe pins both execute wrappers' arch gate on this device
+        // first (HIPF-1914, HIPF-1644 S1): each must return the typed
+        // lanes_wave32_only refusal for a small valid op, so a wrapper that
+        // skips validate_for_arch fails the run instead of passing silently.
+        if let Err(e) = refusal_probe(&mut gpu) {
+            println!("FAIL rda_lanes_oracle refusal probe: {e}");
+            std::process::exit(1);
+        }
+        println!(
+            "refusal probe: execute_rda_lanes and execute_rda_rollback both returned the typed lanes_wave32_only refusal"
+        );
         println!(
             "REFUSED rda_lanes_oracle: no wave32 lane path on {}",
             gpu.arch

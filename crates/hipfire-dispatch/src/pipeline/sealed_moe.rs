@@ -3260,17 +3260,47 @@ pub(super) fn produce_prefill_route<'a>(
                         super::router_observer::RouterScoresAfterRoute::Sigmoid,
                         false,
                     );
+                    // The sigmoid is elementwise, so one batched launch is
+                    // bitwise the per-row launches of the decode route.
                     gpu.sigmoid_f32(scores)
                         .map_err(|e| DispatchError::Hip(e.to_string()))?;
-                    gpu.moe_topk_renorm_k8_batched(
-                        scores,
-                        topk_indices,
-                        params.topk_weights,
-                        params.n_exp,
-                        normalize,
-                        params.batch_size,
-                    )
-                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    if matches!(
+                        params.prelude.q8_router_policy,
+                        MoeQ8RouterPolicy::RowsExact
+                    ) {
+                        // HIPF-1946 B1: the batched top-k reduces all lanes in
+                        // one tree and selects different experts than the
+                        // singleton kernel on tied scores (a different
+                        // membership, not only a different order). The
+                        // row-exact route runs the singleton kernel per row,
+                        // so the ids and the weights are bitwise the decode
+                        // route, ties included. The policy is opt-in and no
+                        // family binds it yet; the loop runs at any batch
+                        // size so the exact route never takes the batched
+                        // tree.
+                        for row in 0..params.batch_size {
+                            gpu.moe_topk_renorm_k8(
+                                &scores.sub_offset(row * params.n_exp, params.n_exp),
+                                &topk_indices.sub_offset(row * params.k_top, params.k_top),
+                                &params
+                                    .topk_weights
+                                    .sub_offset(row * params.k_top, params.k_top),
+                                params.n_exp,
+                                normalize,
+                            )
+                            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                        }
+                    } else {
+                        gpu.moe_topk_renorm_k8_batched(
+                            scores,
+                            topk_indices,
+                            params.topk_weights,
+                            params.n_exp,
+                            normalize,
+                            params.batch_size,
+                        )
+                        .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                    }
                 }
             }
             #[cfg(not(feature = "deltanet"))]
@@ -4718,6 +4748,38 @@ fn validate_prefill(
     )?;
     match params.prelude.q8_router_policy {
         MoeQ8RouterPolicy::DispatcherEntry => {}
+        MoeQ8RouterPolicy::RowsExact => {
+            if params.prelude.router.dtype != DType::Q8_0 {
+                return Err(DispatchError::UnsupportedVariant {
+                    family: "moe",
+                    variant: "rows-exact-router-q8-only",
+                    arch: "",
+                    quant: "",
+                });
+            }
+            if params.recipe != MoeRecipe::SigmoidRoutedNoShared {
+                return Err(DispatchError::UnsupportedVariant {
+                    family: "moe",
+                    variant: "rows-exact-router-sigmoid-only",
+                    arch: "",
+                    quant: "",
+                });
+            }
+            // HIPF-1946 S2: the sigmoid reads the score view in place. A
+            // score buffer distinct from the logits would read stale scores,
+            // so the row-exact route requires the alias that the decode
+            // route has (North binds the same allocation for both).
+            if params.prelude.router_scores.buf.as_ptr()
+                != params.prelude.router_logits.buf.as_ptr()
+            {
+                return Err(DispatchError::UnsupportedVariant {
+                    family: "moe",
+                    variant: "rows-exact-router-scores-alias",
+                    arch: "",
+                    quant: "",
+                });
+            }
+        }
         MoeQ8RouterPolicy::FreshFp16Wmma { scratch, .. } => {
             if params.prelude.router.dtype != DType::Q8_0 {
                 return Err(invalid(
@@ -9918,6 +9980,69 @@ mod tests {
             big_err.contains("biased sigmoid MoE prefill requires n_exp <= 256"),
             "expected biased n_exp cap error, got: {big_err}"
         );
+    }
+
+    // HIPF-1946 killer: the RowsExact policy moves the unbiased few-row
+    // sigmoid epoch to Path 1; DispatcherEntry keeps it on Path 2; the
+    // RowsExact validation refuses a non-Q8 router, a non-sigmoid recipe and
+    // a score buffer distinct from the logits (typed refusals, HIPF-1946 N1
+    // and S2).
+    #[cfg(feature = "deltanet")]
+    #[test]
+    fn rows_exact_policy_keeps_unbiased_sigmoid_few_row_on_path1() {
+        use crate::families::moe::MoeQ8RouterPolicy;
+        let table = table(8, DType::MQ4G256);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0xB5_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let s = lloyd_prefill_scratch(0xB6_0000, false);
+        let mut base = lloyd_prefill_params(
+            &s,
+            &fixture.routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            DType::MQ4G256,
+            false,
+        );
+        base.dtypes.router = DType::Q8_0;
+        base.dtypes.experts_all_gate_up_mq4 = true;
+        base.recipe = MoeRecipe::SigmoidRoutedNoShared;
+        base.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::Q8_0, 8, 4);
+        base.prelude.router_scores = base.prelude.router_logits;
+        let use_path2 = |p| match seal_prefill(experts, &ctx, p)
+            .expect("unbiased sigmoid prefill seals")
+            .kernel_selection()
+        {
+            MoeKernelSelection::Prefill(sel) => sel.resolution.use_path2,
+            _ => panic!("expected prefill selection"),
+        };
+        assert!(use_path2(base), "unbiased DispatcherEntry keeps Path 2");
+        let mut rx = base;
+        rx.prelude.q8_router_policy = MoeQ8RouterPolicy::RowsExact;
+        assert!(
+            !use_path2(rx),
+            "RowsExact keeps the few-row epoch on Path 1"
+        );
+
+        let mut bad_dtype = rx;
+        bad_dtype.dtypes.router = DType::F32;
+        bad_dtype.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::F32, 8, 4);
+        let e = format!("{:?}", seal_prefill(experts, &ctx, bad_dtype).err());
+        assert!(e.contains("rows-exact-router-q8-only"), "{e}");
+
+        let mut bad_recipe = rx;
+        bad_recipe.recipe = MoeRecipe::SoftmaxRoutedNoShared;
+        bad_recipe.prelude.router_scores = &s.router_scores;
+        let e = format!("{:?}", seal_prefill(experts, &ctx, bad_recipe).err());
+        assert!(e.contains("rows-exact-router-sigmoid-only"), "{e}");
+
+        // HIPF-1946 S2: a score buffer distinct from the logits refuses.
+        let mut bad_alias = rx;
+        bad_alias.prelude.router_scores = &s.router_scores;
+        let e = format!("{:?}", seal_prefill(experts, &ctx, bad_alias).err());
+        assert!(e.contains("rows-exact-router-scores-alias"), "{e}");
     }
     /// Rank-0/root fixtures for the routed-contrib tests: plan-bound table
     /// of 8 experts over 2 ranks at layer 3 with a bound compact cache,

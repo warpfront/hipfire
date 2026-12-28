@@ -43,9 +43,52 @@ pub fn decode_step(
     token_id: u32,
     position: u32,
 ) -> Result<Vec<f32>, String> {
-    decode_step_inner(cfg, weights, state, gpu, token_id, position, None, None)?;
+    decode_step_inner(
+        cfg,
+        weights,
+        state,
+        gpu,
+        Input::Token(token_id),
+        position,
+        None,
+        Head::Legacy,
+    )?;
     gpu.download_f32(&state.logits)
         .map_err(|e| format!("lfm3: download logits: {e:?}"))
+}
+
+/// No host id means the device token is ready. Only the last prompt row needs logits.
+pub fn decode_step_device(
+    cfg: &Lfm3Config,
+    weights: &Lfm3Weights,
+    state: &mut Lfm3State,
+    gpu: &mut Gpu,
+    token_id: Option<u32>,
+    position: u32,
+    logits: Option<&rdna_compute::GpuTensor>,
+) -> Result<(), String> {
+    let input = token_id.map_or(Input::Device, Input::Token);
+    decode_step_inner(
+        cfg,
+        weights,
+        state,
+        gpu,
+        input,
+        position,
+        None,
+        Head::Mesh(logits),
+    )
+}
+
+enum Input<'a> {
+    Token(u32),
+    Device,
+    Embedding(&'a [f32]),
+}
+
+enum Head<'a> {
+    Legacy,
+    Mesh(Option<&'a rdna_compute::GpuTensor>),
 }
 
 /// Decode one position using a PRECOMPUTED embedding instead of a token-id
@@ -61,7 +104,16 @@ pub fn decode_step_with_embed(
     embed: &[f32],
     position: u32,
 ) -> Result<Vec<f32>, String> {
-    decode_step_inner(cfg, weights, state, gpu, 0, position, Some(embed), None)?;
+    decode_step_inner(
+        cfg,
+        weights,
+        state,
+        gpu,
+        Input::Embedding(embed),
+        position,
+        None,
+        Head::Legacy,
+    )?;
     gpu.download_f32(&state.logits)
         .map_err(|e| format!("lfm3: download logits: {e:?}"))
 }
@@ -82,10 +134,10 @@ pub fn decode_step_capture(
         weights,
         state,
         gpu,
-        token_id,
+        Input::Token(token_id),
         position,
-        None,
         Some(capture),
+        Head::Legacy,
     )
 }
 
@@ -94,10 +146,10 @@ fn decode_step_inner(
     weights: &Lfm3Weights,
     state: &mut Lfm3State,
     gpu: &mut Gpu,
-    token_id: u32,
+    input: Input<'_>,
     position: u32,
-    embed: Option<&[f32]>,
     mut capture: Option<&mut [Vec<f32>]>,
+    head: Head<'_>,
 ) -> Result<(), String> {
     let hidden = cfg.hidden_size;
     let head_dim = cfg.head_dim;
@@ -108,30 +160,49 @@ fn decode_step_inner(
     let seq_len = position as usize + 1;
 
     // Device position scalar (i32) for rope / kv-write / attention.
-    gpu.hip
-        .memcpy_htod(&state.pos_buf, &(position as i32).to_ne_bytes())
-        .map_err(|e| format!("lfm3: htod pos: {e:?}"))?;
+    if matches!(head, Head::Mesh(_)) {
+        gpu.write_u32_stream_ordered(&state.pos_buf, position)
+            .map_err(|e| format!("lfm3: async position fill: {e:?}"))?;
+    } else {
+        gpu.hip
+            .memcpy_htod(&state.pos_buf, &(position as i32).to_ne_bytes())
+            .map_err(|e| format!("lfm3: htod pos: {e:?}"))?;
+    }
 
     // Embedding → residual stream h. Normally a Q8 table lookup; a safetensors
     // Dir source widens F16/BF16 to an F32 table (dispatched via embed_format).
     // The VL prefill overrides this with a projected visual embedding.
-    if let Some(e) = embed {
-        let bytes: Vec<u8> = e.iter().flat_map(|&f| f.to_le_bytes()).collect();
-        gpu.hip
-            .memcpy_htod(&state.h.buf, &bytes)
-            .map_err(|e| format!("lfm3: htod embed: {e:?}"))?;
-    } else {
-        // Dispatch on the table's storage format: HFQ ships Q8_0, a safetensors
-        // Dir source is F16/BF16 → widened to an F32 gather table at load.
-        hipfire_runtime::llama::embedding_lookup_dispatch(
-            gpu,
-            weights.embed_format,
-            &weights.embed,
-            &state.h,
-            token_id,
-            hidden,
-        )
-        .map_err(|e| format!("lfm3: embed lookup: {e:?}"))?;
+    match input {
+        Input::Embedding(e) => {
+            let bytes: Vec<u8> = e.iter().flat_map(|&f| f.to_le_bytes()).collect();
+            gpu.hip
+                .memcpy_htod(&state.h.buf, &bytes)
+                .map_err(|e| format!("lfm3: htod embed: {e:?}"))?;
+        }
+        Input::Device => {
+            embedding_lookup_device_token(
+                gpu,
+                weights.embed_format,
+                &weights.embed,
+                &state.h,
+                &state.device_token,
+                hidden,
+            )
+            .map_err(|e| format!("lfm3: device embed lookup: {e:?}"))?;
+        }
+        Input::Token(token_id) => {
+            // Dispatch on the table's storage format: HFQ ships Q8_0, a safetensors
+            // Dir source is F16/BF16 → widened to an F32 gather table at load.
+            hipfire_runtime::llama::embedding_lookup_dispatch(
+                gpu,
+                weights.embed_format,
+                &weights.embed,
+                &state.h,
+                token_id,
+                hidden,
+            )
+            .map_err(|e| format!("lfm3: embed lookup: {e:?}"))?;
+        }
     }
 
     for (l, layer) in weights.layers.iter().enumerate() {
@@ -202,6 +273,11 @@ fn decode_step_inner(
         }
     }
     state.n_tokens = seq_len;
+    let logits = match head {
+        Head::Legacy => &state.logits,
+        Head::Mesh(Some(logits)) => logits,
+        Head::Mesh(None) => return Ok(()),
+    };
 
     // Final RMSNorm + lm_head (tied to embed_tokens).
     gpu.rmsnorm_f32(
@@ -211,9 +287,30 @@ fn decode_step_inner(
         eps,
     )
     .map_err(|e| format!("lfm3: final rmsnorm: {e:?}"))?;
-    weight_gemv(gpu, &weights.lm_head, &state.final_norm_buf, &state.logits)
+    weight_gemv(gpu, &weights.lm_head, &state.final_norm_buf, logits)
         .map_err(|e| format!("lfm3: lm_head: {e}"))?;
     Ok(())
+}
+fn embedding_lookup_device_token(
+    gpu: &mut Gpu,
+    format: hipfire_runtime::llama::EmbeddingFormat,
+    table: &rdna_compute::GpuTensor,
+    output: &rdna_compute::GpuTensor,
+    token_ids: &rdna_compute::GpuTensor,
+    dim: usize,
+) -> rdna_compute::HipResult<()> {
+    use hipfire_runtime::llama::EmbeddingFormat;
+    match format {
+        EmbeddingFormat::F32 => gpu.embedding_lookup_f32_batched(table, output, token_ids, 1, dim),
+        EmbeddingFormat::Q8_0 => gpu.embedding_lookup_q8_batched(table, output, token_ids, 1, dim),
+        EmbeddingFormat::HFQ4G256 => {
+            gpu.embedding_lookup_hfq4g256_batched(table, output, token_ids, 1, dim)
+        }
+        _ => Err(hip_bridge::HipError::new(
+            0,
+            "lfm3: unsupported device-token embedding format",
+        )),
+    }
 }
 
 /// Conv mixer block: in_proj → double-gated depthwise causal conv (K=7) →

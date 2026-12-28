@@ -23,6 +23,7 @@ use hipfire_engine::terminal::{
     ClientTerminalDecision,
 };
 use hipfire_loader::LoadedModel;
+use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::emit_text::{ToolOutputRouter, ToolRouteEvent};
 use hipfire_runtime::tokenizer::TokenTextStream;
 use std::path::Path;
@@ -176,7 +177,10 @@ fn is_turn_close(raw: &[u8]) -> bool {
 
 /// End of stream: the held bytes of a character the cap cut off mid-way,
 /// decoded lossily and routed like any other fragment.
-fn flush_text_stream(stream: &mut TokenTextStream, route: &mut Lfm3ToolRoute) -> Vec<String> {
+pub(crate) fn flush_text_stream(
+    stream: &mut TokenTextStream,
+    route: &mut Lfm3ToolRoute,
+) -> Vec<String> {
     let tail = stream.flush();
     if tail.is_empty() || route.error().is_some() {
         return Vec::new();
@@ -240,6 +244,102 @@ fn finish_lfm3_omni(
     }
 }
 
+/// Render the text prompt used by both the legacy and engine LFM3 routes.
+/// Returns the exact token sequence and whether the rendered tail opens think.
+pub(crate) fn render_lfm3_prompt(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    chat_template: Option<&str>,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    enable_thinking: bool,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> (Vec<u32>, bool) {
+    if let Some(template) = chat_template {
+        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+            tokenizer,
+            template,
+            system: system_prompt,
+            user: prompt,
+            enable_thinking,
+            bos_token: None,
+            reasoning_strength: None,
+            reasoning_effort: None,
+        };
+        let render_result = if tools.is_some() || messages_history.is_some() {
+            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+            let messages_slice = match messages_history {
+                Some(history) => history,
+                None => {
+                    let mut messages = Vec::new();
+                    if let Some(system) = system_prompt {
+                        messages.push(hipfire_runtime::prompt_frame::Message {
+                            role: hipfire_runtime::prompt_frame::Role::System,
+                            content: system.to_string(),
+                            reasoning_content: None,
+                            name: None,
+                            rendered_name: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_plan: String::new(),
+                        });
+                    }
+                    messages.push(hipfire_runtime::prompt_frame::Message {
+                        role: hipfire_runtime::prompt_frame::Role::User,
+                        content: prompt.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                    synthesized = messages;
+                    &synthesized
+                }
+            };
+            frame.render_messages(messages_slice, tools, None)
+        } else {
+            frame.render()
+        };
+        match render_result {
+            Ok(rendered) => {
+                let opened = render_tail_opens_think(&rendered);
+                return (tokenizer.encode(&rendered), opened);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[daemon] jinja render failed in lfm3 path ({error}) — falling back to Plain"
+                );
+            }
+        }
+    }
+    (
+        hipfire_runtime::prompt_frame::ChatFrame {
+            tokenizer,
+            system: system_prompt,
+            user: prompt,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            raw: false,
+        }
+        .build(),
+        false,
+    )
+}
+
+pub(crate) fn text_eos(tokenizer: &hipfire_runtime::tokenizer::Tokenizer, eos: u32) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(4);
+    ids.push(eos);
+    for marker in ["", "</s>", "<|im_end|>"] {
+        if let [id] = tokenizer.encode(marker).as_slice() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+    }
+    ids
+}
+
 pub fn generate_lfm3(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -273,97 +373,20 @@ pub fn generate_lfm3(
     // (render_tail_opens_think on the rendered template; false for Plain).
     // The prompt build emits no events, so it can run before the contract
     // opener (which must stay the first event on the stream).
-    let prompt_build: Option<(Vec<u32>, bool)> = m.tokenizer.as_ref().map(|tokenizer| {
-        // The Jinja opt-out (`prompt.jinja_chat`) was
-        // retired in 0.5.0: chat prompts render through the model template
-        // whenever one is present, as on every other route.
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                frame.render_messages(messages_slice, tools, None)
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => {
-                    let opened = render_tail_opens_think(&rendered);
-                    (tokenizer.encode(&rendered), opened)
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[daemon] jinja render failed in lfm3 path ({e}) — falling back to Plain"
-                    );
-                    (
-                        hipfire_runtime::prompt_frame::ChatFrame {
-                            tokenizer,
-                            system: system_prompt,
-                            user: prompt,
-                            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                            raw: false,
-                        }
-                        .build(),
-                        false,
-                    )
-                }
-            }
-        } else {
-            (
-                hipfire_runtime::prompt_frame::ChatFrame {
-                    tokenizer,
-                    system: system_prompt,
-                    user: prompt,
-                    assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
-                    raw: false,
-                }
-                .build(),
-                false,
-            )
-        }
+    // Prompt rendering is shared with the engine path to keep the vendor
+    // Jinja/tool/history framing byte-identical across the opt-in boundary.
+    let prompt_build = m.tokenizer.as_ref().map(|tokenizer| {
+        render_lfm3_prompt(
+            tokenizer,
+            m.chat_template.as_deref(),
+            prompt,
+            system_prompt,
+            enable_thinking,
+            tools,
+            messages_history,
+        )
     });
-    let (prompt_ids, started_in_think) = prompt_build.unwrap_or((Vec::new(), false));
+    let (prompt_ids, started_in_think) = prompt_build.unwrap_or_default();
     // Contract opener: the CLI serve's StreamContractGate rejects every
     // pre-gen_start event (PreStartEvent → client abort → drain deadlock), so
     // this path MUST emit gen_start before any token/error event. Matches the
@@ -423,22 +446,13 @@ pub fn generate_lfm3(
     // (`<|im_end|>`, ``, rarely `</s>`). Catch any whose literal string
     // round-trips through `encode` to a single id; the rest are caught by the
     // string-level guard in the decode loop below.
-    let stop_toks: Vec<u32> = {
-        let tk = m.tokenizer.as_ref().unwrap();
-        let mut v = vec![eos_tok];
-        for s in ["", "</s>", "<|im_end|>"] {
-            let ids = tk.encode(s);
-            if ids.len() == 1 && !v.contains(&ids[0]) {
-                v.push(ids[0]);
-            }
-        }
-        v
-    };
+    let stop_toks = text_eos(m.tokenizer.as_ref().unwrap(), eos_tok);
 
-    // Cross-conversation reset: LFM3's hybrid conv+GQA state can't be cheaply
-    // rewound to an arbitrary prefix (the conv window chains back to token 0),
-    // so cold-rebuild every turn from position 0 — same as LFM2.5.
-    let _ = m.lfm3_mut().unwrap().state.reset(gpu);
+    // Legacy writes KV from row zero. Retire resident references before those writes.
+    if let Err(error) = m.lfm3_mut().unwrap().reset_session_state(gpu) {
+        emit_error_with_id(stdout, id, format!("lfm3 reset failed: {error}"));
+        return;
+    }
     m.seq_pos = 0;
     m.conversation_tokens.clear();
 
@@ -492,7 +506,13 @@ pub fn generate_lfm3(
     for &tok in &prompt_ids {
         m.conversation_tokens.push(tok);
     }
-    let prefill_ms = t0.elapsed().as_millis();
+    let prefill_elapsed = t0.elapsed();
+    let prefill_ms = prefill_elapsed.as_millis();
+    let prefill_tok_s = if prefill_elapsed.is_zero() {
+        0.0
+    } else {
+        prompt_ids.len() as f64 / prefill_elapsed.as_secs_f64()
+    };
 
     // ── Decode loop. Sample host-side from the running logits vector. ──
     let seed = std::time::SystemTime::now()
@@ -567,6 +587,13 @@ pub fn generate_lfm3(
             break;
         }
         m.conversation_tokens.push(next_tok);
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
         generated_count += 1;
 
         let step = {
@@ -638,6 +665,7 @@ pub fn generate_lfm3(
     } else {
         0.0
     };
+    let decode_tok_s = (tok_s * 100.0).round() / 100.0;
     // Reaching the token cap is the sole non-stop cause besides a tool
     // terminal: the CLI defaults a missing finish_reason to "stop", which
     // mislabeled token-cap truncation as a natural stop.
@@ -663,7 +691,11 @@ pub fn generate_lfm3(
         "type": "done",
         "id": id,
         "tokens": generated_count,
-        "tok_s": (tok_s * 100.0).round() / 100.0,
+        "tok_s": decode_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "prefill_tokens": prompt_ids.len(),
+        "prefill_tok_s": (prefill_tok_s * 100.0).round() / 100.0,
+        "cached_tokens": 0,
         "prefill_ms": prefill_ms,
         "total_ms": total_ms,
         "finish_reason": finish_reason,

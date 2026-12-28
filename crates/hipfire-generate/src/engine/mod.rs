@@ -29,6 +29,7 @@ pub mod glimmer;
 pub mod glimmer_spec;
 pub mod inkling;
 pub mod lfm2;
+pub mod lfm3;
 pub mod maple;
 pub mod mesh;
 pub mod plain;
