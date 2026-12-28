@@ -370,6 +370,7 @@ developer_callsite	*	HIPFIRE_LOAD_TRACE#developer_var_os=is_some
 developer_callsite	*	HIPFIRE_LOAD_WEIGHT_DIGEST#developer_var=ok.filter.map
 developer_callsite	*	HIPFIRE_MAPLE_DUMP_HIDDEN#developer_var=ok
 developer_callsite	*	HIPFIRE_MAPLE_FORCE_FULL_CAUSAL#developer_var=as_deref.==Ok("1")
+developer_callsite	*	HIPFIRE_MAPLE_LANE_BATCHED#developer_var=as_deref.==Ok("0")
 developer_callsite	*	HIPFIRE_MEMSET_DUMP#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_MESH_TRANSPORT#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_MINIMAX_BATCH_PREFILL#developer_var_os=is_none_or

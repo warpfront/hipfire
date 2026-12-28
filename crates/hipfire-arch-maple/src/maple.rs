@@ -814,6 +814,18 @@ pub struct MapleState {
     /// would run the down GEMM of every layer on layer 0's activations —
     /// silently. This buffer is a distinct allocation for that reason.
     pub b_act_f16: GpuTensor, // [max_b × k_top × moe_inter] F16
+
+    // ── batched engine-lane scratch (sized for MAPLE_LANE_MAX_ROWS) ──
+    //
+    // The batched lane forward (HIPF-1297) runs the routed-only decode MoE
+    // over up to MAPLE_LANE_MAX_ROWS rows in one launch per stage; these are
+    // its per-row-slot scratch. Dedicated allocations, not views of the
+    // prefill scratch: a lane epoch interleaves with prefill chunks on the
+    // same state, and sharing would alias live prefill tables.
+    pub lane_gate: GpuTensor, // [MAPLE_LANE_MAX_ROWS × k_top × moe_inter]
+    pub lane_up: GpuTensor,   // [MAPLE_LANE_MAX_ROWS × k_top × moe_inter]
+    pub lane_act: GpuTensor,  // [MAPLE_LANE_MAX_ROWS × k_top × moe_inter] clamped SwiGLU
+    pub lane_down_expanded: GpuTensor, // [MAPLE_LANE_MAX_ROWS × k_top × hidden]
 }
 
 /// Tile size the DECODE attention will actually use, for sizing
@@ -999,6 +1011,26 @@ impl MapleState {
             b_y_down: alloc(gpu, moe_m_total_max * hidden, "b_y_down")?,
             b_act: alloc(gpu, max_b * k * moe_inter, "b_act")?,
             b_act_f16: alloc_f16(gpu, max_b * k * moe_inter, "b_act_f16")?,
+            lane_gate: alloc(
+                gpu,
+                crate::batch::MAPLE_LANE_MAX_ROWS * k * moe_inter,
+                "lane_gate",
+            )?,
+            lane_up: alloc(
+                gpu,
+                crate::batch::MAPLE_LANE_MAX_ROWS * k * moe_inter,
+                "lane_up",
+            )?,
+            lane_act: alloc(
+                gpu,
+                crate::batch::MAPLE_LANE_MAX_ROWS * k * moe_inter,
+                "lane_act",
+            )?,
+            lane_down_expanded: alloc(
+                gpu,
+                crate::batch::MAPLE_LANE_MAX_ROWS * k * hidden,
+                "lane_down_expanded",
+            )?,
         })
     }
 
@@ -1062,6 +1094,10 @@ impl MapleState {
             b_y_down,
             b_act,
             b_act_f16,
+            lane_gate,
+            lane_up,
+            lane_act,
+            lane_down_expanded,
         } = self;
         let _ = kv.free_gpu(gpu);
         let _ = gpu.hip.free(pos_buf);
@@ -1107,6 +1143,10 @@ impl MapleState {
             b_y_down,
             b_act,
             b_act_f16,
+            lane_gate,
+            lane_up,
+            lane_act,
+            lane_down_expanded,
         ] {
             let _ = gpu.free_tensor(t);
         }

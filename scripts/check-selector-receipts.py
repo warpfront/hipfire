@@ -37,6 +37,9 @@ PENDING: set = {
     # The slab-route automatic S1 request floor: the card receipt is the short-prompt sweep
     # (PP=32,64,96,128,256,512, arms A and I of tools/mq3wire-job/s1slab-job.sh).
     ("crates/hipfire-arch-qwen4/src/slowlink_admission.rs", "S1_SLAB_AUTO_MIN_ROWS"),
+    # Maple engine-lane few-row cap: the card receipt is the HIPF-1297 halo lane
+    # bench (maple_lane_bench rows 2..=8, batched vs per-row arms).
+    ("crates/hipfire-arch-maple/src/batch.rs", "MAPLE_LANE_MAX_ROWS"),
 }
 NAME_RE = re.compile(
     r"(^|_)(MIN|MAX)_(N|M|ROWS|TOKENS|BATCH|T)($|_)"

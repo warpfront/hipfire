@@ -504,6 +504,80 @@ impl<'a> LayerRefs<'a> {
     }
 }
 
+/// The decode-shaped `Step::Attend` of [`LayerRefs::attention_steps`], built
+/// directly from one row's buffer views: the batched engine-lane forward
+/// (HIPF-1297) runs the norms and the q/k/v/o projections batched over all
+/// rows and needs only this step per row, on the row's own lane KV. It mirrors
+/// the `Route::Decode` arm of `attention_steps` exactly (windowed Q8 tier,
+/// `batch_size` 1, the `pos_buf` scalar position, no positions tensor);
+/// `maple_lane_parity` guards the two constructions against drift.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lane_attend_step<'a>(
+    cfg: &MapleConfig,
+    layer_idx: usize,
+    kv: &'a KvCache,
+    pos_buf: &'a hip_bridge::DeviceBuffer,
+    q: &'a GpuTensor,
+    k: &'a GpuTensor,
+    v: &'a GpuTensor,
+    attn_out: &'a GpuTensor,
+    flash_partials: &'a GpuTensor,
+    position: usize,
+) -> Result<Step<'a>, String> {
+    let (n_heads, n_kv, head_dim) = (
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    );
+    // Sliding layers clip to the last `sliding_window` keys; full layers are
+    // full causal. Decode never takes the full-causal override (that is a
+    // prefill differential test), matching attention_steps' Decode arm.
+    let window = if cfg.layer_type(layer_idx) == MapleLayerType::Sliding {
+        cfg.sliding_window as i32
+    } else {
+        0
+    };
+    let plan = KvTierPlan::derive(KvTierInputs {
+        pos: position,
+        q8_windowed: true,
+        window,
+        batch_size: 1,
+        ..kv.tier_inputs()
+    })
+    .map_err(|e| format!("kv tier: {e}"))?;
+    Ok(Step::Attend {
+        plan,
+        io: AttnParams {
+            q,
+            k,
+            v,
+            k_cache: &kv.k_gpu[layer_idx],
+            v_cache: &kv.v_gpu[layer_idx],
+            k_scales: None,
+            v_scales: None,
+            pos_buf,
+            pos: position,
+            positions: None,
+            n_heads,
+            n_kv_heads: n_kv,
+            head_dim,
+            physical_cap: kv.physical_cap,
+            batch_size: 1,
+            max_ctx_len: 0,
+            flash_partials: Some(flash_partials),
+            givens_cos: None,
+            givens_sin: None,
+            tree_bias: None,
+            block_start: 0,
+            block_cols: 0,
+            output_gate: None,
+            output_awq_scale: None,
+            output: attn_out,
+            slots: None,
+        },
+    })
+}
+
 /// Final norm of `x` (one row) + untied LM head into `logits`.
 pub(crate) fn head_steps<'a>(
     cfg: &MapleConfig,

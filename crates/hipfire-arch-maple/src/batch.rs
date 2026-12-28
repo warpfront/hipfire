@@ -18,6 +18,12 @@ pub const MAPLE_PREFILL_CHUNK: usize = 256;
 /// silently splitting — splitting is the caller's job.
 pub const MAPLE_PREFILL_MAX_B: usize = 512;
 
+/// Most rows the batched engine-lane forward (HIPF-1297) serves in one epoch:
+/// the few-row route width of the MQ2G256LloydU GEMV and the routed-only
+/// decode MoE (`gemv_mq2g256_lloyd_rows_r<R>`, R = 2..=8). Lane epochs above
+/// this many rows keep the per-row path.
+pub const MAPLE_LANE_MAX_ROWS: usize = 8;
+
 #[inline]
 fn align_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a

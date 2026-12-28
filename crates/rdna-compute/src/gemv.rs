@@ -1709,6 +1709,122 @@ impl Gpu {
         self.gemv_mq2g256_lloyd(a_raw, x_rot, y, m, k)
     }
 
+    /// [`Gpu::gemv_mq2g256_lloyd`] over `rows` (2..=8) activation rows in ONE
+    /// launch: x is `[rows, k]`, y is `[rows, m]`, and each weight row is read
+    /// once per launch. Every output word is bitwise the one-row kernel's for
+    /// the same row (the kernel repeats the one-row per-group expression and
+    /// reduction tree verbatim per activation row). K must be a multiple of
+    /// 256. Maple engine lanes (HIPF-1297).
+    pub fn gemv_mq2g256_lloyd_rows_exact(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.gemv_mq2g256_lloyd_rows_route(a_raw, x, y, m, k, rows, false)
+    }
+
+    /// [`Gpu::gemv_mq2g256_lloyd_rows_exact`] with a fused residual:
+    /// `y[r] += W · x[r]` in place (y is `[rows, m]`, read+write). Bitwise the
+    /// one-row GEMV into scratch followed by `add_inplace_f32`'s single f32
+    /// add — the fallback chain the MQ2G256LloydU o-projection takes today.
+    pub fn gemv_mq2g256_lloyd_rows_residual_exact(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.gemv_mq2g256_lloyd_rows_route(a_raw, x, y, m, k, rows, true)
+    }
+
+    /// Body of the few-row MQ2-Lloyd launchers; `residual` selects the
+    /// fused-residual exports.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_mq2g256_lloyd_rows_route(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        rows: usize,
+        residual: bool,
+    ) -> HipResult<()> {
+        if !(2..=8).contains(&rows) {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "gemv_mq2g256_lloyd_rows needs 2..=8 rows",
+            ));
+        }
+        if k == 0 || !k.is_multiple_of(256) {
+            return Err(hip_bridge::HipError::new(
+                1,
+                "gemv_mq2g256_lloyd_rows needs K % 256 == 0",
+            ));
+        }
+        self.bind_thread()?;
+        let symbol = if residual {
+            format!("gemv_mq2g256_lloyd_rows_residual_r{rows}")
+        } else {
+            format!("gemv_mq2g256_lloyd_rows_r{rows}")
+        };
+        self.ensure_kernel(
+            "gemv_mq2g256_lloyd_rows",
+            kernels::GEMV_MQ2G256_LLOYD_ROWS_SRC,
+            &symbol,
+        )?;
+        let a_ptr = a_raw.buf.as_ptr();
+        let x_ptr = x.buf.as_ptr();
+        let y_ptr = y.buf.as_ptr();
+        let m_val = m as i32;
+        let k_val = k as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &a_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &y_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+        ];
+        let weight_bytes = m * (k / 256) * 72;
+        let bytes = weight_bytes + rows * (k + m) * 4;
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemv",
+            if residual {
+                "gemv_mq2g256_lloyd_rows_residual"
+            } else {
+                "gemv_mq2g256_lloyd_rows"
+            },
+            bytes,
+        );
+        let result = self.launch_maybe_blob(
+            &symbol,
+            [m as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(a_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// MQ3-Lloyd GEMV (3-bit + per-block 8-entry fp16 codebook). K must be a
     /// multiple of 256. gfx1100/1101/1102 use the K4-unrolled + LDS-codebook
     /// variant; other archs fall back to the baseline switch-dispatch path.
@@ -25343,6 +25459,87 @@ impl Gpu {
                 }
                 b.push_i32(m_val);
                 b.push_i32(k_val);
+                b.push_i32(n_experts_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Batched-rows twin of [`Gpu::deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed`]:
+    /// the singleton kernel's body verbatim over a blockIdx.z activation-row
+    /// dimension, grid (m, k_top, batch_size). Every output word is bitwise the
+    /// singleton launch's for the same (row, expert) — unlike the
+    /// `..._batched_k4` variant, whose register-codebook body reorders FMAs.
+    /// `x` is the natural-basis activation for MQ2G256LloydU experts (any
+    /// rotation is the caller's separate launch, as in the singleton).
+    /// Maple engine lanes (HIPF-1297).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed_rows(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        m: usize,
+        k: usize,
+        k_top: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemv_mq2g256_lloyd_moe_gate_up_indexed_rows",
+            kernels::GEMV_MQ2G256_LLOYD_MOE_GATE_UP_INDEXED_ROWS_SRC,
+            "gemv_mq2g256_lloyd_moe_gate_up_indexed_rows",
+        )?;
+        let pp = expert_ptrs.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let xp = x.buf.as_ptr();
+        let ygp = y_gate.buf.as_ptr();
+        let yup = y_up.buf.as_ptr();
+        let m_val = m as i32;
+        let k_val = k as i32;
+        let kt_val = k_top as i32;
+        let n_experts_val = (expert_ptrs.buf.size() / 8) as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &pp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &ygp as *const _ as *mut c_void,
+            &yup as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+            &kt_val as *const _ as *mut c_void,
+            &n_experts_val as *const _ as *mut c_void,
+        ];
+        let mq2_weight_bytes = m * (k / 256) * 72;
+        let bytes = batch_size * (k_top as usize) * (mq2_weight_bytes + k * 4 + m * 4);
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemv",
+            "deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed_rows",
+            bytes,
+        );
+        let result = self.launch_maybe_blob(
+            "gemv_mq2g256_lloyd_moe_gate_up_indexed_rows",
+            [m as u32, k_top as u32, batch_size as u32],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(pp);
+                b.push_ptr(ip);
+                b.push_ptr(xp);
+                b.push_ptr(ygp);
+                b.push_ptr(yup);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b.push_i32(kt_val);
                 b.push_i32(n_experts_val);
                 b
             },

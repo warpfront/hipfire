@@ -90,6 +90,13 @@ pub const GEMV_HFQ2G256_SRC: &str = include_str!("../../../kernels/src/gemv_hfq2
 pub const GEMV_MQ2G256_LLOYD_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq2g256_lloyd.hip");
 
+/// MQ2G256Lloyd few-row GEMV (2..=8 activation rows, one launch, weight read
+/// once per launch): `gemv_mq2g256_lloyd_rows_r<R>` and the fused-residual
+/// `gemv_mq2g256_lloyd_rows_residual_r<R>`. Each output word is bitwise the
+/// one-row `gemv_mq2g256_lloyd`'s. Maple engine lanes (HIPF-1297).
+pub const GEMV_MQ2G256_LLOYD_ROWS_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq2g256_lloyd_rows.hip");
+
 /// MQ3G256Lloyd: 3-bit + per-block 8-entry fp16 codebook (112 B/group).
 pub const GEMV_MQ3G256_LLOYD_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq3g256_lloyd.hip");
@@ -10531,6 +10538,11 @@ pub const REPEAT_INTERLEAVE_QK_BATCHED_SRC: &str =
 /// MoE indexed kernels. X must be FWHT-pre-rotated by the caller.
 pub const GEMV_MQ2G256_LLOYD_MOE_GATE_UP_INDEXED_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq2g256_lloyd_moe_gate_up_indexed.hip");
+/// Batched-rows twin of the indexed MQ2-Lloyd MoE gate_up GEMV: the singleton
+/// kernel's body verbatim over a blockIdx.z activation-row dimension, each
+/// output word bitwise the singleton launch's. Maple engine lanes (HIPF-1297).
+pub const GEMV_MQ2G256_LLOYD_MOE_GATE_UP_INDEXED_ROWS_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq2g256_lloyd_moe_gate_up_indexed_rows.hip");
 pub const GEMV_MQ2G256_LLOYD_MOE_GATE_UP_INDEXED_GFX942_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq2g256_lloyd_moe_gate_up_indexed.gfx942.hip");
 pub const GEMV_MQ2G256_LLOYD_MOE_GATE_UP_INDEXED_MFMA_GFX942_SRC: &str =
