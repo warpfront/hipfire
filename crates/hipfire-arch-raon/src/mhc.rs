@@ -190,6 +190,21 @@ impl RaonMhcWork {
     }
 }
 
+#[cfg(test)]
+impl RaonMhcWork {
+    /// A host-only work set for CPU tests of the step builders (HIPF-2066
+    /// S1). Metadata only; never pass it to a HIP call.
+    pub(crate) fn new_for_test() -> Self {
+        Self {
+            max_rows: 1,
+            selector_out: crate::state::fake_state_tensor(10, 0),
+            pre: crate::state::fake_state_tensor(10, 1),
+            post: crate::state::fake_state_tensor(10, 2),
+            res: crate::state::fake_state_tensor(10, 3),
+        }
+    }
+}
+
 impl RaonMhcSite {
     /// Uploads one site's parameters. Refuses wrong lengths and non-finite values.
     pub fn upload(

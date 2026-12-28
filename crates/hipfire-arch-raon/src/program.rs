@@ -915,6 +915,7 @@ pub(crate) fn ffn_step<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdna_compute::DType;
 
     /// The default row-exact widths (`HIPFIRE_RAON_VERIFY_ROWEXACT` unset): gfx1201 up
     /// to 4 rows, gfx1100 up to 9, every other arch none. Every op of one call takes
@@ -1028,5 +1029,198 @@ mod tests {
             rows: 1,
         }];
         assert!(dispatch_lanes(&lanes, 0, MlaRoute::Decompressed).is_err());
+    }
+
+    /// A host-only MLA weight set for CPU tests of the step builders
+    /// (HIPF-2066 S1). Metadata only; never pass it to a HIP call.
+    fn fake_mla_weights() -> MlaWeights {
+        let fake = crate::state::fake_state_tensor;
+        let weight = |n: usize| WeightTensor {
+            buf: fake(20, n),
+            gpu_dtype: DType::F16,
+            m: 8,
+            k: 8,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        MlaWeights {
+            q_a_proj: weight(0),
+            q_a_norm: fake(20, 1),
+            q_b_proj: weight(2),
+            kv_a_proj: weight(3),
+            kv_a_norm: fake(20, 4),
+            kv_b_proj: weight(5),
+            g_proj: weight(6),
+            o_proj: weight(7),
+        }
+    }
+
+    /// HIPF-2066 S1: the step list of `mla_lane_steps` over unequal lanes.
+    /// The review mutants P9-P11 changed the shared `kv_b` route, the
+    /// `attention_route` call rows and the `decode_exact_max` cap; no test
+    /// linked the builder before, so all three survived. Like
+    /// `rows_route_follows_the_row_exact_width`, this test assumes the
+    /// default row-exact mode (`HIPFIRE_RAON_VERIFY_ROWEXACT` unset):
+    /// gfx1201 verifies 2..=4 rows.
+    #[test]
+    fn mla_lane_steps_packs_unequal_lanes_into_one_total_row_step_list() {
+        let arch = "gfx1201";
+        let cfg = RaonConfig::from_json(&serde_json::json!({"model_type": "raon1_mini"}))
+            .expect("raon config");
+        // Unequal lanes: 1 + 2 rows pack to a total of 3.
+        let s0 = RaonState::new_for_test(0, 64, Some((32, false)));
+        let s1 = RaonState::new_for_test(1, 64, Some((32, true)));
+        let lanes = [
+            MlaLane {
+                row_start: 0,
+                state: &s0,
+                start: 7,
+                rows: 1,
+            },
+            MlaLane {
+                row_start: 1,
+                state: &s1,
+                start: 3,
+                rows: 2,
+            },
+        ];
+        let total = 3;
+        let scratch = RaonPrefillScratch::new_for_test(total);
+        let work = RaonWork::new_for_test(&cfg, total, rows_exact_max(arch));
+        let w = fake_mla_weights();
+        let steps = mla_lane_steps(
+            arch,
+            &cfg,
+            &w,
+            0,
+            &lanes,
+            &scratch,
+            &work,
+            MlaRoute::Decompressed,
+        )
+        .expect("decompressed lane steps");
+
+        // Step kinds, in order: one shared input projection, the q norm,
+        // q_b, the lane cache write, then (decompressed route) the gather,
+        // ONE shared kv_b expansion and the mirror scatter, then the lane
+        // attention, the output gate and o_proj.
+        assert_eq!(steps.len(), 10, "step count");
+        assert!(matches!(steps[0], Step::BoundaryProject(_)));
+        assert!(matches!(
+            steps[1],
+            Step::LatentAttention(LatentAttentionOp::NormRows { .. })
+        ));
+        assert!(matches!(steps[2], Step::BoundaryProject(_)));
+        assert!(matches!(
+            steps[3],
+            Step::LatentAttention(LatentAttentionOp::SplitKvLanes { .. })
+        ));
+        assert!(matches!(
+            steps[4],
+            Step::LatentAttention(LatentAttentionOp::GatherLatentLanes { .. })
+        ));
+        assert!(matches!(steps[5], Step::BoundaryProject(_)));
+        assert!(matches!(
+            steps[6],
+            Step::LatentAttention(LatentAttentionOp::DecompressLanes { .. })
+        ));
+        assert!(matches!(
+            steps[7],
+            Step::LatentAttention(LatentAttentionOp::AttentionLanes { .. })
+        ));
+        assert!(matches!(
+            steps[8],
+            Step::LatentAttention(LatentAttentionOp::Gate { .. })
+        ));
+        assert!(matches!(steps[9], Step::BoundaryProject(_)));
+
+        // Every step runs over the packed TOTAL, not over each lane's rows.
+        for (i, s) in steps.iter().enumerate() {
+            let rows = match s {
+                Step::BoundaryProject(op) => op.rows,
+                Step::LatentAttention(LatentAttentionOp::NormRows { rows, .. })
+                | Step::LatentAttention(LatentAttentionOp::SplitKvLanes { rows, .. })
+                | Step::LatentAttention(LatentAttentionOp::GatherLatentLanes { rows, .. })
+                | Step::LatentAttention(LatentAttentionOp::DecompressLanes { rows, .. })
+                | Step::LatentAttention(LatentAttentionOp::AttentionLanes { rows, .. }) => *rows,
+                Step::LatentAttention(LatentAttentionOp::Gate { elements, .. }) => {
+                    assert_eq!(*elements, total * cfg.n_heads * cfg.v_head, "gate elements");
+                    total
+                }
+                _ => panic!("step {i} has an unexpected kind"),
+            };
+            assert_eq!(rows, total, "step {i} rows");
+        }
+
+        // The lane descriptors ride in the lane ops: each lane keeps its own
+        // packed row start, host position and row count.
+        let Step::LatentAttention(LatentAttentionOp::SplitKvLanes { lanes: dl, .. }) = &steps[3]
+        else {
+            panic!("step 3 is not SplitKvLanes");
+        };
+        assert_eq!(dl.len(), 2);
+        assert_eq!(dl[0].row_start, 0);
+        assert_eq!(dl[1].row_start, 1);
+        assert_eq!(dl[0].cache.host_pos, Some(7));
+        assert_eq!(dl[1].cache.host_pos, Some(3));
+        assert!(matches!(dl[0].range, RowRange::NewRows { count: 1 }));
+        assert!(matches!(dl[1].range, RowRange::NewRows { count: 2 }));
+
+        // The first projection shares ONE input plane over the total rows.
+        let Step::BoundaryProject(first) = &steps[0] else {
+            panic!("step 0 is not the shared input projection");
+        };
+        assert_eq!(first.input.buf.as_ptr(), scratch.branch_in.buf.as_ptr());
+        assert_eq!(first.projections.len(), 3);
+        assert_eq!(first.rows, total);
+        assert_eq!(first.route, rows_route(arch, total));
+
+        // P9: ONE shared kv_b projection over the gathered plane, routed
+        // from the TOTAL (the mutant routed it from 1 row).
+        let Step::BoundaryProject(kv_b) = &steps[5] else {
+            panic!("step 5 is not the kv_b projection");
+        };
+        assert_eq!(kv_b.projections.len(), 1, "one shared kv_b projection");
+        assert_eq!(
+            kv_b.input.buf.as_ptr(),
+            scratch.mla_latent_plane.buf.as_ptr()
+        );
+        assert_eq!(
+            kv_b.projections[0].output.buf.as_ptr(),
+            scratch.mla_kv_tile.buf.as_ptr()
+        );
+        assert_eq!(kv_b.projections[0].round, OutRound::Exact);
+        assert_eq!(kv_b.rows, total);
+        assert_eq!(kv_b.route, rows_route(arch, total));
+
+        // P10/P11: the lane attention takes the route of a 1-row call (the
+        // mutant passed the total) and the device row-exact width as
+        // decode_exact_max (the mutant passed 1).
+        let Step::LatentAttention(LatentAttentionOp::AttentionLanes {
+            route,
+            decode_exact_max,
+            rows,
+            lanes: attn_lanes,
+            ..
+        }) = &steps[7]
+        else {
+            panic!("step 7 is not AttentionLanes");
+        };
+        assert_eq!(*rows, total);
+        assert_eq!(attn_lanes.len(), 2);
+        let want_route = work
+            .mla
+            .attention_route(MlaRoute::Decompressed, 0, 1)
+            .expect("1-row attention route");
+        assert_eq!(
+            std::mem::discriminant(route),
+            std::mem::discriminant(&want_route),
+            "attention_route must be called at 1 row, not at the total"
+        );
+        assert_eq!(*decode_exact_max, rows_exact_max(arch));
+        assert_ne!(*decode_exact_max, 1, "decode_exact_max must not be 1");
     }
 }
