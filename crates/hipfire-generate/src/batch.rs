@@ -9766,6 +9766,15 @@ mod tests {
             &model,
             GenerationRoute::RaonAr
         ));
+        let near_zero_positive = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.0000005
+        });
+        assert!(!engine_lane_request_eligible(
+            &near_zero_positive,
+            &model,
+            GenerationRoute::RaonAr
+        ));
 
         let penalized = serde_json::json!({
             "messages": chat["messages"].clone(),

@@ -112,6 +112,9 @@ pub fn stage_continuous_batch(
     vmm: Option<VmmStagingRequest>,
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
+    let raon_row_budget_refused = m.arch_id == hipfire_arch_raon::ARCH_ID
+        && requested > 1
+        && matches!(vmm, Some(req) if req.row_budget < 2);
     if let Some(req) = vmm {
         if let Some(requested) = vmm_lane_request(m.arch_id, requested, req.row_budget) {
             // Engine-loop families that stage lanes through `ArchModel`
@@ -198,12 +201,19 @@ pub fn stage_continuous_batch(
                 _ => {}
             }
         }
-        eprintln!(
-            "[daemon] VMM continuous batch requested but unsupported (arch_id={} pp={} ep={}) — existing route",
-            m.arch_id,
-            m.pp,
-            m.ep.is_some()
-        );
+        if raon_row_budget_refused {
+            eprintln!(
+                "[daemon] Raon engine lanes refused: requested={requested} row_budget={} — fallback to sequential",
+                req.row_budget
+            );
+        } else {
+            eprintln!(
+                "[daemon] VMM continuous batch requested but unsupported (arch_id={} pp={} ep={}) — existing route",
+                m.arch_id,
+                m.pp,
+                m.ep.is_some()
+            );
+        }
     }
     // ── Continuous batch staging (must be before `loaded` ack) ──
     // Stage Qwen35DecodeBatchState (single-GPU) or
@@ -321,9 +331,10 @@ pub fn stage_continuous_batch(
                     "[daemon] continuous batch requested but glimmer has a DFlash drafter or no bundle — fallback to sequential"
                 ),
             },
-            None => {
+            None if !raon_row_budget_refused => {
                 eprintln!("[daemon] continuous batch requested but not capable (arch_id={} pp={} ep={:?}) — fallback to sequential", m.arch_id, m.pp, m.ep.is_some());
             }
+            None => {}
         }
     } else if requested > 1 && m.pp == 1 && m.ep.is_some() {
         // EP Qwen35 pure expert-parallel batch route: TP=4, 4×gfx1201, batch-only.
@@ -527,7 +538,7 @@ pub fn stage_continuous_batch(
                 );
             }
         }
-    } else if requested > 1 {
+    } else if requested > 1 && !raon_row_budget_refused {
         eprintln!("[daemon] continuous batch requested but not capable (arch_id={} pp={} ep={:?}) — fallback to sequential", m.arch_id, m.pp, m.ep.is_some());
     }
     // Qwen EP peer finalization after every optional batch alloc/cleanup path.
