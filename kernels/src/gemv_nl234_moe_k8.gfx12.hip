@@ -479,6 +479,8 @@ extern "C" __global__ void gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201
     const int sg_shift = ((tid & 15) >> 1) * 4;
 
     float acc = 0.0f;
+    const int quads = groups_per_row >> 2;
+    const int tail = groups_per_row & 3;
     if (tag == 1u) {
         const size_t row_code_bytes  = (size_t)groups_per_row * 128u;
         const size_t row_sub_bytes   = (size_t)groups_per_row * 8u;
@@ -490,7 +492,37 @@ extern "C" __global__ void gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201
         const unsigned char* __restrict__ subs_row   = A + codes_plane_bytes + (size_t)row * row_sub_bytes;
         const unsigned char* __restrict__ supers_row = A + codes_plane_bytes + sub_plane_bytes + (size_t)row * row_super_bytes;
 
-        for (int g = 0; g < groups_per_row; g++) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int q = 0; q < quads; q++) {
+            const int g = q << 2;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(supers_row + (size_t)g * 4u);
+            const uint4 s01 = *reinterpret_cast<const uint4*>(subs_row + (size_t)g * 8u);
+            const uint4 s23 = *reinterpret_cast<const uint4*>(subs_row + (size_t)(g + 2) * 8u);
+            const unsigned int pk0 = codes_row[(size_t)(g + 0) * 32u + tid];
+            const unsigned int pk1 = codes_row[(size_t)(g + 1) * 32u + tid];
+            const unsigned int pk2 = codes_row[(size_t)(g + 2) * 32u + tid];
+            const unsigned int pk3 = codes_row[(size_t)(g + 3) * 32u + tid];
+            const int base0 = g * 256 + tid * 8;
+            const float4 x0a = *reinterpret_cast<const float4*>(x_row + base0);
+            const float4 x0b = *reinterpret_cast<const float4*>(x_row + base0 + 4);
+            const float4 x1a = *reinterpret_cast<const float4*>(x_row + base0 + 256);
+            const float4 x1b = *reinterpret_cast<const float4*>(x_row + base0 + 260);
+            const float4 x2a = *reinterpret_cast<const float4*>(x_row + base0 + 512);
+            const float4 x2b = *reinterpret_cast<const float4*>(x_row + base0 + 516);
+            const float4 x3a = *reinterpret_cast<const float4*>(x_row + base0 + 768);
+            const float4 x3b = *reinterpret_cast<const float4*>(x_row + base0 + 772);
+            const float sc0 = nl234_f16_u32(h4.x, sup_shift) * (float)((((sub_hi ? s01.y : s01.x) >> sg_shift) & 15u) + 1u) * NL234_NL4_INV_NORM;
+            const float sc1 = nl234_f16_u32(h4.y, sup_shift) * (float)((((sub_hi ? s01.w : s01.z) >> sg_shift) & 15u) + 1u) * NL234_NL4_INV_NORM;
+            const float sc2 = nl234_f16_u32(h4.z, sup_shift) * (float)((((sub_hi ? s23.y : s23.x) >> sg_shift) & 15u) + 1u) * NL234_NL4_INV_NORM;
+            const float sc3 = nl234_f16_u32(h4.w, sup_shift) * (float)((((sub_hi ? s23.w : s23.z) >> sg_shift) & 15u) + 1u) * NL234_NL4_INV_NORM;
+            a0 += nl234_dot8_nl4(sc0, pk0, x0a.x, x0a.y, x0a.z, x0a.w, x0b.x, x0b.y, x0b.z, x0b.w);
+            a1 += nl234_dot8_nl4(sc1, pk1, x1a.x, x1a.y, x1a.z, x1a.w, x1b.x, x1b.y, x1b.z, x1b.w);
+            a2 += nl234_dot8_nl4(sc2, pk2, x2a.x, x2a.y, x2a.z, x2a.w, x2b.x, x2b.y, x2b.z, x2b.w);
+            a3 += nl234_dot8_nl4(sc3, pk3, x3a.x, x3a.y, x3a.z, x3a.w, x3b.x, x3b.y, x3b.z, x3b.w);
+        }
+        acc = (a0 + a1) + (a2 + a3);
+        for (int t = 0; t < tail; t++) {
+            const int g = (quads << 2) + t;
             const unsigned int h = *reinterpret_cast<const unsigned int*>(supers_row + (size_t)g * 4u);
             const uint2 sub2 = *reinterpret_cast<const uint2*>(subs_row + (size_t)g * 8u);
             const float sc = nl234_f16_u32(h, sup_shift) * (float)((((sub_hi ? sub2.y : sub2.x) >> sg_shift) & 15u) + 1u) * NL234_NL4_INV_NORM;
@@ -511,7 +543,37 @@ extern "C" __global__ void gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201
         const unsigned char* __restrict__ subs_row   = A + codes_plane_bytes + (size_t)row * row_sub_bytes;
         const unsigned char* __restrict__ supers_row = A + codes_plane_bytes + sub_plane_bytes + (size_t)row * row_super_bytes;
 
-        for (int g = 0; g < groups_per_row; g++) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int q = 0; q < quads; q++) {
+            const int g = q << 2;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(supers_row + (size_t)g * 4u);
+            const uint4 s01 = *reinterpret_cast<const uint4*>(subs_row + (size_t)g * 8u);
+            const uint4 s23 = *reinterpret_cast<const uint4*>(subs_row + (size_t)(g + 2) * 8u);
+            const unsigned int pk0 = (unsigned int)codes_row[(size_t)(g + 0) * 32u + tid];
+            const unsigned int pk1 = (unsigned int)codes_row[(size_t)(g + 1) * 32u + tid];
+            const unsigned int pk2 = (unsigned int)codes_row[(size_t)(g + 2) * 32u + tid];
+            const unsigned int pk3 = (unsigned int)codes_row[(size_t)(g + 3) * 32u + tid];
+            const int base0 = g * 256 + tid * 8;
+            const float4 x0a = *reinterpret_cast<const float4*>(x_row + base0);
+            const float4 x0b = *reinterpret_cast<const float4*>(x_row + base0 + 4);
+            const float4 x1a = *reinterpret_cast<const float4*>(x_row + base0 + 256);
+            const float4 x1b = *reinterpret_cast<const float4*>(x_row + base0 + 260);
+            const float4 x2a = *reinterpret_cast<const float4*>(x_row + base0 + 512);
+            const float4 x2b = *reinterpret_cast<const float4*>(x_row + base0 + 516);
+            const float4 x3a = *reinterpret_cast<const float4*>(x_row + base0 + 768);
+            const float4 x3b = *reinterpret_cast<const float4*>(x_row + base0 + 772);
+            const float sc0 = nl234_f16_u32(h4.x, sup_shift) * (float)((((sub_hi ? s01.y : s01.x) >> sg_shift) & 15u) + 1u) * NL234_NL2_INV_NORM;
+            const float sc1 = nl234_f16_u32(h4.y, sup_shift) * (float)((((sub_hi ? s01.w : s01.z) >> sg_shift) & 15u) + 1u) * NL234_NL2_INV_NORM;
+            const float sc2 = nl234_f16_u32(h4.z, sup_shift) * (float)((((sub_hi ? s23.y : s23.x) >> sg_shift) & 15u) + 1u) * NL234_NL2_INV_NORM;
+            const float sc3 = nl234_f16_u32(h4.w, sup_shift) * (float)((((sub_hi ? s23.w : s23.z) >> sg_shift) & 15u) + 1u) * NL234_NL2_INV_NORM;
+            a0 += nl234_dot8_nl2(sc0, pk0, x0a.x, x0a.y, x0a.z, x0a.w, x0b.x, x0b.y, x0b.z, x0b.w);
+            a1 += nl234_dot8_nl2(sc1, pk1, x1a.x, x1a.y, x1a.z, x1a.w, x1b.x, x1b.y, x1b.z, x1b.w);
+            a2 += nl234_dot8_nl2(sc2, pk2, x2a.x, x2a.y, x2a.z, x2a.w, x2b.x, x2b.y, x2b.z, x2b.w);
+            a3 += nl234_dot8_nl2(sc3, pk3, x3a.x, x3a.y, x3a.z, x3a.w, x3b.x, x3b.y, x3b.z, x3b.w);
+        }
+        acc = (a0 + a1) + (a2 + a3);
+        for (int t = 0; t < tail; t++) {
+            const int g = (quads << 2) + t;
             const unsigned int h = *reinterpret_cast<const unsigned int*>(supers_row + (size_t)g * 4u);
             const uint2 sub2 = *reinterpret_cast<const uint2*>(subs_row + (size_t)g * 8u);
             const float sc = nl234_f16_u32(h, sup_shift) * (float)((((sub_hi ? sub2.y : sub2.x) >> sg_shift) & 15u) + 1u) * NL234_NL2_INV_NORM;
@@ -534,7 +596,37 @@ extern "C" __global__ void gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201
         const int widx = (tid * 3) >> 2;
         const int sh = ((tid * 3) & 3) * 8;
 
-        for (int g = 0; g < groups_per_row; g++) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int q = 0; q < quads; q++) {
+            const int g = q << 2;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(supers_row + (size_t)g * 4u);
+            const uint4 s01 = *reinterpret_cast<const uint4*>(subs_row + (size_t)g * 8u);
+            const uint4 s23 = *reinterpret_cast<const uint4*>(subs_row + (size_t)(g + 2) * 8u);
+            const unsigned int b0 = nl234_load24_lane(reinterpret_cast<const unsigned int*>(codes_row + (size_t)(g + 0) * 96u), widx, sh);
+            const unsigned int b1 = nl234_load24_lane(reinterpret_cast<const unsigned int*>(codes_row + (size_t)(g + 1) * 96u), widx, sh);
+            const unsigned int b2 = nl234_load24_lane(reinterpret_cast<const unsigned int*>(codes_row + (size_t)(g + 2) * 96u), widx, sh);
+            const unsigned int b3 = nl234_load24_lane(reinterpret_cast<const unsigned int*>(codes_row + (size_t)(g + 3) * 96u), widx, sh);
+            const int base0 = g * 256 + tid * 8;
+            const float4 x0a = *reinterpret_cast<const float4*>(x_row + base0);
+            const float4 x0b = *reinterpret_cast<const float4*>(x_row + base0 + 4);
+            const float4 x1a = *reinterpret_cast<const float4*>(x_row + base0 + 256);
+            const float4 x1b = *reinterpret_cast<const float4*>(x_row + base0 + 260);
+            const float4 x2a = *reinterpret_cast<const float4*>(x_row + base0 + 512);
+            const float4 x2b = *reinterpret_cast<const float4*>(x_row + base0 + 516);
+            const float4 x3a = *reinterpret_cast<const float4*>(x_row + base0 + 768);
+            const float4 x3b = *reinterpret_cast<const float4*>(x_row + base0 + 772);
+            const float sc0 = nl234_f16_u32(h4.x, sup_shift) * (float)((((sub_hi ? s01.y : s01.x) >> sg_shift) & 15u) + 1u) * NL234_NL3_INV_NORM;
+            const float sc1 = nl234_f16_u32(h4.y, sup_shift) * (float)((((sub_hi ? s01.w : s01.z) >> sg_shift) & 15u) + 1u) * NL234_NL3_INV_NORM;
+            const float sc2 = nl234_f16_u32(h4.z, sup_shift) * (float)((((sub_hi ? s23.y : s23.x) >> sg_shift) & 15u) + 1u) * NL234_NL3_INV_NORM;
+            const float sc3 = nl234_f16_u32(h4.w, sup_shift) * (float)((((sub_hi ? s23.w : s23.z) >> sg_shift) & 15u) + 1u) * NL234_NL3_INV_NORM;
+            a0 += nl234_dot8_nl3(sc0, b0, x0a.x, x0a.y, x0a.z, x0a.w, x0b.x, x0b.y, x0b.z, x0b.w);
+            a1 += nl234_dot8_nl3(sc1, b1, x1a.x, x1a.y, x1a.z, x1a.w, x1b.x, x1b.y, x1b.z, x1b.w);
+            a2 += nl234_dot8_nl3(sc2, b2, x2a.x, x2a.y, x2a.z, x2a.w, x2b.x, x2b.y, x2b.z, x2b.w);
+            a3 += nl234_dot8_nl3(sc3, b3, x3a.x, x3a.y, x3a.z, x3a.w, x3b.x, x3b.y, x3b.z, x3b.w);
+        }
+        acc = (a0 + a1) + (a2 + a3);
+        for (int t = 0; t < tail; t++) {
+            const int g = (quads << 2) + t;
             const unsigned int h = *reinterpret_cast<const unsigned int*>(supers_row + (size_t)g * 4u);
             const uint2 sub2 = *reinterpret_cast<const uint2*>(subs_row + (size_t)g * 8u);
             const float sc = nl234_f16_u32(h, sup_shift) * (float)((((sub_hi ? sub2.y : sub2.x) >> sg_shift) & 15u) + 1u) * NL234_NL3_INV_NORM;

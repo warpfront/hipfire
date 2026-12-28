@@ -4782,12 +4782,19 @@ fn forward_lanes_scoped(
             DispatchCtx::new(gpu)
         };
         // Row-exact lane MoE (`Moe35bVerifyPlan::BatchedRows`: the qualified gfx1201 35B verify
-        // cell): a non-prefill MoE call of 2..=max_rows rows runs one single-row decode call per
-        // row with the row-independent stages batched (the verify cell's proven route), not the
-        // few-row grouped call, whose gate/up is not the singleton's. One-row calls and every
-        // other load keep `seal_moe_for_layer`.
+        // cell): when row-exactness is requested (`lane_exact` or `serve.batch_exact != off`), a
+        // non-prefill MoE call of 2..=max_rows rows runs one single-row decode call per row with
+        // the row-independent stages batched (the verify cell's proven route), not the few-row
+        // grouped call, whose gate/up is not the singleton's. When `serve.batch_exact = off` and
+        // `!lane_exact`, multi-session serving takes the grouped MoE call (`seal_moe_for_layer`)
+        // for throughput instead of serializing per-row decode MoEs. One-row calls and every other
+        // load keep `seal_moe_for_layer`.
+        let row_exact_moe = fwd.lane_exact
+            || hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off;
         let batched_rows_max = match fwd.moe35b_verify_plan() {
-            Moe35bVerifyPlan::BatchedRows { max_rows } if !prefill && ep_lane.is_none() => {
+            Moe35bVerifyPlan::BatchedRows { max_rows }
+                if !prefill && ep_lane.is_none() && row_exact_moe =>
+            {
                 usize::from(max_rows)
             }
             _ => 0,

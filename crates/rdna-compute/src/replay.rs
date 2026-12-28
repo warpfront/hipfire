@@ -1306,6 +1306,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
             | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
             | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_down_nt2"
     ) {
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
     }
@@ -1335,6 +1339,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2"
     ) {
         return Some(vec![
             read(0),
@@ -1344,6 +1350,21 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(32),
             read(40),
             read(48),
+        ]);
+    }
+    // Multi-projection fused Q8_0 GEMV (`gemv_q8_0_x4` / `gemv_q8_0_fast_x4_r2..r16`):
+    // A0..A3 @0..24, x @32, y0..y3 @40..64, M0..M3 @72..84, K @88 = 92 B (padded 96 B).
+    if kernel == "gemv_q8_0_x4" || kernel.starts_with("gemv_q8_0_fast_x4_r") {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            read(32),
+            write(40),
+            write(48),
+            write(56),
+            write(64),
         ]);
     }
     // PeaceMaker HC8 E4M3/I8 mixer GEMMs (`hc8_wmma_pm_gfx1201`):
@@ -2617,6 +2638,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
             | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
             | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_down_nt2"
     ) {
         return Some(64);
     }
@@ -2647,7 +2672,12 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2"
     ) {
+        return Some(96);
+    }
+    if kernel == "gemv_q8_0_x4" || kernel.starts_with("gemv_q8_0_fast_x4_r") {
         return Some(96);
     }
     // PeaceMaker HC8 E4M3/I8 mixer GEMMs (`hc8_wmma_pm_gfx1201`): 48 B / 56 B.

@@ -736,11 +736,42 @@ fn project_weights_inner(
             let same_input = j == i
                 || (rotated.is_some()
                     && w.k == weight.k
-                    && rotation_basis(w.dtype) == rotation_basis(weight.dtype));
+                    && rotation_basis(w.dtype) == rotation_basis(weight.dtype))
+                || (rotated.is_none()
+                    && weight.dtype == DType::Q8_0
+                    && w.dtype == DType::Q8_0
+                    && w.k == weight.k);
             if !done[j] && same_input {
                 group.push(j);
                 done[j] = true;
             }
+        }
+        // Few-row verify / multi-session decode (2..=`few_row_limit` rows) on gfx1100/gfx1201:
+        // two or more Q8_0 projections sharing the same unrotated `x` (K > 1536, e.g. GDN
+        // in_proj_{qkv,z,a,b} and QSA {q,k,v}_proj) share one bit-exact `gemv_q8_0_fast_x4_r*`
+        // launch. Single-row decode (`rows == 1`) stays on `gemv_q8_0` (20 waves/SIMD, already
+        // overlapped by PM4 Resource wait).
+        let mut q8_x4: SmallVec<[usize; 4]> = group
+            .iter()
+            .copied()
+            .filter(|&j| {
+                rows >= 2
+                    && route <= gpu.few_row_limit()
+                    && projections[j].0.dtype == DType::Q8_0
+                    && projections[j].0.k > 1536
+                    && matches!(gpu.arch.as_str(), "gfx1201" | "gfx1100")
+            })
+            .collect();
+        if q8_x4.len() < 2 {
+            q8_x4.clear();
+        }
+        for chunk in q8_x4.chunks(4) {
+            let part = |n: usize| {
+                let (w, y) = projections[chunk[n.min(chunk.len() - 1)]];
+                (w.buf, y, if n < chunk.len() { w.m } else { 0 })
+            };
+            let parts = [part(0), part(1), part(2), part(3)];
+            hip(gpu.gemv_q8_0_rows_exact_x4(parts, x, weight.k, rows))?;
         }
         // Decode and few-row verify: two or more MQ6 GEMVs of the group share
         // one launch, four at a time; each row is the single-matrix kernel's.
@@ -786,7 +817,7 @@ fn project_weights_inner(
         }
         for &j in group
             .iter()
-            .filter(|j| !mq6.contains(j) && !mq4.contains(j))
+            .filter(|j| !q8_x4.contains(j) && !mq6.contains(j) && !mq4.contains(j))
         {
             let (w, out) = projections[j];
             project_rotated(gpu, w, x, out, rows)?;

@@ -1345,6 +1345,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gemv_q8_0_fast_r16",
             ]
         );
+        add!(
+            "gemv_q8_0_x4",
+            kernels::GEMV_Q8_0_X4_SRC,
+            [
+                "gemv_q8_0_x4",
+                "gemv_q8_0_fast_x4_r2",
+                "gemv_q8_0_fast_x4_r3",
+                "gemv_q8_0_fast_x4_r4",
+                "gemv_q8_0_fast_x4_r5",
+                "gemv_q8_0_fast_x4_r6",
+                "gemv_q8_0_fast_x4_r7",
+                "gemv_q8_0_fast_x4_r8",
+                "gemv_q8_0_fast_x4_r9",
+                "gemv_q8_0_fast_x4_r10",
+                "gemv_q8_0_fast_x4_r11",
+                "gemv_q8_0_fast_x4_r12",
+                "gemv_q8_0_fast_x4_r13",
+                "gemv_q8_0_fast_x4_r14",
+                "gemv_q8_0_fast_x4_r15",
+                "gemv_q8_0_fast_x4_r16",
+            ]
+        );
     }
     if matches!(arch, "gfx1201" | "gfx1100" | "gfx1151") {
         add!(
@@ -3442,6 +3464,18 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2",
                     "qwen4_moe_ep_a8_nl234_nl2_down_nt1",
                     "qwen4_moe_ep_a8_nl234_nl2_down_nt2",
+                ]
+            );
+            add!(
+                "qwen4_moe_ep_a8_nl234_gfx12",
+                kernels::QWEN4_MOE_EP_A8_NL234_SRC,
+                [
+                    "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_nl234_gate_up_nt1",
+                    "qwen4_moe_ep_a8_nl234_gate_up_nt2",
+                    "qwen4_moe_ep_a8_nl234_down_nt1",
+                    "qwen4_moe_ep_a8_nl234_down_nt2",
                 ]
             );
             add!(
@@ -14414,8 +14448,9 @@ mod tests {
             "gemv_mq6sym_i8_gfx1201",
             "gemm_mq6sym_i8_gfx1201",
         ];
-        // Sub-4-bit & non-uniform G=16 routed-expert codecs (W3, W2, NL3, NL4) on gfx1201.
-        const QWEN4_SUB4_ADDED_MODULES: [&str; 8] = [
+        // Sub-4-bit & non-uniform G=16 routed-expert codecs (W3, W2, NL2/3/4, NL34, NL234)
+        // plus fused Q8_0 x4 trunk GEMV on gfx1201.
+        const QWEN4_SUB4_ADDED_MODULES: [&str; 13] = [
             "qwen4_moe_ep_a8_w3_gfx12",
             "gemv_w3_moe_k8_gfx12",
             "qwen4_moe_ep_a8_w2_gfx12",
@@ -14424,6 +14459,11 @@ mod tests {
             "gemv_nl3_moe_k8_gfx12",
             "qwen4_moe_ep_a8_nl4_gfx12",
             "gemv_nl4_moe_k8_gfx12",
+            "gemv_nl34_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl2_gfx12",
+            "qwen4_moe_ep_a8_nl234_gfx12",
+            "gemv_nl234_moe_k8_gfx12",
+            "gemv_q8_0_x4",
         ];
         for module in Q8G_ADDED_MODULES
             .iter()
