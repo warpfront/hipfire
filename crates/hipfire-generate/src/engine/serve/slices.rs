@@ -68,13 +68,15 @@ impl Slices {
         if !peers {
             return layers;
         }
+        // The first slice also stages the prompt. HIPF-1971 measured up to
+        // 17% more time than the preceding six-layer sample at a tile boundary.
+        let margin = if next == 0 { 1.20 } else { 1.10 };
         fitted_slice_end(
             next,
             layers,
             min_cut,
             slice_budget_ms(self.step_ms as f64, self.decode_ms),
-            // Adjacent slices can differ by 10% even at the same width.
-            self.row_layer_ms.map(|ms| ms * rows * 1.10),
+            self.row_layer_ms.map(|ms| ms * rows * margin),
             self.tail_row_ms * rows,
         )
     }
@@ -194,9 +196,10 @@ mod tests {
     #[test]
     fn shared_tile_allows_for_layer_variation_but_fits_the_short_tail() {
         let mut slices = Slices::new(350);
-        // HIPF-1966: six layers took 254 ms, then 291 ms on the next tile.
-        slices.row_layer_ms = Some(254. / (6. * 4096.));
-        slices.decode_ms = 73.5;
+        // HIPF-1971: six layers took 242 ms inside a tile, then 284 ms at restart.
+        slices.row_layer_ms = Some(242. / (6. * 4096.));
+        slices.decode_ms = 74.;
+        assert_eq!(slices.layer_end(true, 4096., 6, 40, 2), 12);
         assert!(slices.layer_end(true, 4096., 0, 40, 2) < 6);
         assert_eq!(slices.layer_end(true, 401., 0, 40, 2), 40);
     }
