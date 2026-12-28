@@ -61,14 +61,14 @@ impl Lfm3Stream {
         }
     }
 
-    fn emit_parts(&mut self, host: &mut Host<'_>, parts: Vec<String>) -> bool {
+    fn emit_parts(&mut self, out: &mut Stdout, id: &str, parts: Vec<String>) -> bool {
         for part in parts {
             if self.stop.matched() {
                 break;
             }
             let visible = self.stop.push(&part);
             if !visible.is_empty() {
-                emit_visible_token(host.out, host.id, visible.as_ref());
+                emit_visible_token(out, id, visible.as_ref());
             }
         }
         self.stop.matched()
@@ -99,7 +99,7 @@ impl Lfm3Stream {
             Ok(parts) => parts,
             Err(()) => return Ok((Verdict::Eos, Vec::new())),
         };
-        if self.emit_parts(host, parts) {
+        if self.emit_parts(host.out, host.id, parts) {
             return Ok((Verdict::Eos, Vec::new()));
         }
 
@@ -116,16 +116,16 @@ impl Lfm3Stream {
         Ok((Verdict::Continue, Vec::new()))
     }
 
-    pub fn finish(&mut self, host: &mut Host<'_>, length: bool) -> Finished {
+    pub fn finish(&mut self, out: &mut Stdout, id: &str, length: bool) -> Finished {
         let mut tools = self.tools.take().expect("LFM3 stream finishes once");
         let tail = crate::lfm3::flush_text_stream(&mut self.text, &mut tools);
-        self.emit_parts(host, tail);
-        self.emit_parts(host, tools.finish());
+        self.emit_parts(out, id, tail);
+        self.emit_parts(out, id, tools.finish());
 
         if !self.stop.matched() && tools.error().is_none() {
             let tail = self.stop.finish();
             if !tail.is_empty() {
-                emit_visible_token(host.out, host.id, &tail);
+                emit_visible_token(out, id, &tail);
             }
         }
         let (finish_reason, calls) = tools.terminal(length).map_err(|detail| {
@@ -134,8 +134,8 @@ impl Lfm3Stream {
                 "validation",
             )
         })?;
-        hipfire_engine::emit::emit_tool_calls_event(host.out, host.id, &calls);
-        let _ = host.out.flush();
+        hipfire_engine::emit::emit_tool_calls_event(out, id, &calls);
+        let _ = out.flush();
         Ok((finish_reason, calls))
     }
 }
@@ -167,7 +167,7 @@ impl Emit for Lfm3Emit<'_> {
 
 impl ProtocolEmit for Lfm3Emit<'_> {
     fn finish(&mut self, length: bool) -> Finished {
-        self.stream.finish(&mut self.host, length)
+        self.stream.finish(self.host.out, self.host.id, length)
     }
 
     fn out(&mut self) -> &mut Stdout {
@@ -255,6 +255,59 @@ pub fn try_run_lfm3_engine(
             false
         }
     }
+}
+
+/// Render a batched LFM3 text request with the same template path as the
+/// singleton route.
+pub fn render_request(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<(Vec<u32>, bool), (String, &'static str)> {
+    if req.max_tokens == 0 {
+        return Err(("max_tokens must be > 0".into(), "validation"));
+    }
+    let tokenizer = m
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| ("tokenizer not loaded".into(), "validation"))?;
+    let msg = &req.original_msg;
+    let prompt = hipfire_runtime::tokenizer::maybe_normalize_prompt(
+        msg.get("prompt")
+            .and_then(|value| value.as_str())
+            .unwrap_or("Hello"),
+    );
+    let history = hipfire_engine::prompt::parse_generate_messages(msg)
+        .map_err(|error| (format!("invalid messages field: {error}"), "validation"))?;
+    Ok(crate::lfm3::render_lfm3_prompt(
+        tokenizer,
+        m.chat_template.as_deref(),
+        &prompt,
+        msg.get("system").and_then(|value| value.as_str()),
+        super::gemma::enable_thinking(req),
+        None, // Requests with tools stay on the singleton route.
+        history.as_deref(),
+    ))
+}
+
+/// Build the LFM3 text lane's EOS and stream policy from its request.
+pub fn lane_wire(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<(Vec<u32>, Lfm3Stream), (String, &'static str)> {
+    let tokenizer = m
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| ("tokenizer not loaded".into(), "validation"))?;
+    let eos_tok = m
+        .lfm3()
+        .map(|bundle| bundle.eos_tok)
+        .ok_or_else(|| ("LFM3 bundle missing on engine lane".into(), "validation"))?;
+    let stop = hipfire_runtime::stop_sequence::parse_stop_field(req.original_msg.get("stop"))
+        .map_err(|error| (error.to_string(), "validation"))?;
+    Ok((
+        crate::lfm3::text_eos(tokenizer, eos_tok),
+        Lfm3Stream::new(&stop, false),
+    ))
 }
 
 #[cfg(test)]
@@ -352,6 +405,76 @@ mod tests {
     }
 
     #[test]
+    fn lane_renderer_uses_the_singleton_lfm3_prompt_contract() {
+        let _lock = crate::ar::generation_test_lock();
+        let id = "lfm3-lane-render";
+        let attempt_id = 98_105;
+        let admission =
+            hipfire_engine::terminal::batch_announce_terminal(id, attempt_id).expect("admission");
+        let tokenizer = test_tokenizer();
+        let template = concat!(
+            "{% for message in messages %}<|im_start|>{{ message.role }}\n",
+            "{{ message.content }}<|im_end|>\n{% endfor %}",
+            "<|im_start|>assistant\n{% if enable_thinking %}<think>{% endif %}"
+        );
+        let model = LoadedModel::skeleton(
+            26,
+            tokenizer,
+            4096,
+            4096,
+            String::new(),
+            Some(template.to_string()),
+            None,
+        );
+        let original_msg = json!({
+            "prompt": "hello",
+            "system": "fallback system",
+            "thinking_enabled": true,
+            "messages": [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "hello"}
+            ]
+        });
+        let req = hipfire_engine::scheduler::BatchPendingRequest {
+            key: hipfire_engine::terminal::AttemptKey::new(id, attempt_id),
+            admission,
+            original_msg: original_msg.clone(),
+            prompt: "hello".to_string(),
+            prompt_tokens: Vec::new(),
+            started_in_think: false,
+            system: Some("fallback system".to_string()),
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            max_think_tokens: 0,
+            max_tokens: 4,
+            client_seed: None,
+            sampling: hipfire_engine::scheduler::BatchSampling {
+                temp: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                repeat_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repeat_window: 0,
+            },
+        };
+        let history =
+            hipfire_engine::prompt::parse_generate_messages(&original_msg).expect("valid messages");
+        let expected = crate::lfm3::render_lfm3_prompt(
+            model.tokenizer.as_ref().expect("tokenizer"),
+            model.chat_template.as_deref(),
+            "hello",
+            Some("fallback system"),
+            true,
+            None,
+            history.as_deref(),
+        );
+        assert_eq!(render_request(&model, &req).expect("lane render"), expected);
+        assert!(expected.1);
+        hipfire_engine::terminal::batch_clear_terminal(id, attempt_id);
+    }
+
+    #[test]
     fn eos_and_stop_tokens_are_not_committed() {
         let tokenizer = test_tokenizer();
         let mut out = std::io::stdout();
@@ -375,7 +498,7 @@ mod tests {
         assert_eq!(stream.emit(&eos, &mut host, 1).unwrap().0, Verdict::Eos);
         assert!(host.conversation.is_empty());
         assert_eq!(*host.seq_pos, 0);
-        assert_eq!(stream.finish(&mut host, false).unwrap().0, "stop");
+        assert_eq!(stream.finish(host.out, host.id, false).unwrap().0, "stop");
     }
 
     #[test]
@@ -398,6 +521,6 @@ mod tests {
         assert_eq!(stream.emit(&[], &mut host, 2).unwrap().0, Verdict::Continue);
         assert_eq!(host.conversation.as_slice(), &[2u32]);
         assert_eq!(*host.seq_pos, 1);
-        assert_eq!(stream.finish(&mut host, false).unwrap().0, "stop");
+        assert_eq!(stream.finish(host.out, host.id, false).unwrap().0, "stop");
     }
 }

@@ -460,6 +460,12 @@ still hold it after its bench returned.
   drift. A follow-up whose earlier turn drifted keeps the HIPF-931
   per-request exemption and still counts against the drift bound.
 
+- `ack_exact` (optional): require the `engine-batch` load to report this
+  boolean in `continuous_batch_exact`. This covers all deterministic
+  request classes the load admits, including seeded samples when enabled.
+  The greedy LFM3 route compares both tokens and performance with
+  `legacy-noslots`. For seeded samples, use `engine-noslots` as the token
+  reference. The legacy LFM3 sampler does not use the request seed.
 - `args`: extra bench arguments, e.g. `--spec mtp` for a spec route.
   `--runs`, `--concurrency`, `--backend`, `--workload` and `-j` are set by the
   harness.

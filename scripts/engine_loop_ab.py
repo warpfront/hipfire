@@ -2484,6 +2484,15 @@ def conc_self_test():
         as_batch(spec_arm("engine"), False), {"ack_exact_greedy": True})["fails"]
     assert "engine-batch: ack_exact_greedy false != load ack true" in batch_verdict(
         as_batch(spec_arm("engine"), True), {"ack_exact_greedy": False})["fails"]
+    seeded = as_batch(spec_arm("engine"), True)
+    seeded["load_ack"]["continuous_batch_exact"] = True
+    assert batch_verdict(seeded, {"ack_exact_greedy": True, "ack_exact": True})["ok"]
+    seeded["load_ack"]["continuous_batch_exact"] = False
+    assert "engine-batch: ack_exact true != load ack false" in batch_verdict(
+        seeded, {"ack_exact_greedy": True, "ack_exact": True})["fails"]
+    del seeded["load_ack"]["continuous_batch_exact"]
+    assert "engine-batch: load ack has no continuous_batch_exact" in batch_verdict(
+        seeded, {"ack_exact_greedy": True, "ack_exact": True})["fails"]
     different_group_acks = as_batch(spec_arm("engine"), False)
     different_group_acks["load_ack_groups"] = [
         {"k": [1], "ack": {"continuous_batch_exact_greedy": False}},
@@ -4661,6 +4670,17 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
         elif type(route_exact) is bool and route_exact != load_ack["continuous_batch_exact_greedy"]:
             fails.append(f"{tag}: ack_exact_greedy {str(route_exact).lower()} != load ack "
                          f"{str(load_ack['continuous_batch_exact_greedy']).lower()}")
+        if "ack_exact" in c:
+            exact = c["ack_exact"]
+            if type(exact) is not bool:
+                fails.append(f"{tag}: route ack_exact is not a bool")
+            elif not isinstance(load_ack, dict) or "continuous_batch_exact" not in load_ack:
+                fails.append(f"{tag}: load ack has no continuous_batch_exact")
+            elif type(load_ack["continuous_batch_exact"]) is not bool:
+                fails.append(f"{tag}: load ack continuous_batch_exact is not a bool")
+            elif exact != load_ack["continuous_batch_exact"]:
+                fails.append(f"{tag}: ack_exact {str(exact).lower()} != load ack "
+                             f"{str(load_ack['continuous_batch_exact']).lower()}")
         groups = a.get("load_ack_groups", [])
         if any(not isinstance(group, dict) or not isinstance(group.get("ack"), dict)
                or type(group["ack"].get("continuous_batch_exact_greedy")) is not bool

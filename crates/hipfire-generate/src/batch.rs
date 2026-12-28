@@ -409,17 +409,18 @@ pub fn is_batch_request_eligible(
 /// Whether the engine driver of `route` renders the exact prompt at lane
 /// assignment (its own template and think handling), so the shared qwen35
 /// render at queue admission must neither run nor reject.
-fn renders_at_assignment(route: GenerationRoute) -> bool {
-    matches!(
-        route,
-        GenerationRoute::Qwen4Ar
-            | GenerationRoute::Gemma4Ar
-            | GenerationRoute::InklingAr
-            | GenerationRoute::MapleAr
-            | GenerationRoute::GlimmerAr
-            | GenerationRoute::RaonAr
-            | GenerationRoute::RaonSpec
-    )
+fn renders_at_assignment(route: GenerationRoute, arch_id: u32) -> bool {
+    (route == GenerationRoute::LfmAr && arch_id == 26)
+        || matches!(
+            route,
+            GenerationRoute::Qwen4Ar
+                | GenerationRoute::Gemma4Ar
+                | GenerationRoute::InklingAr
+                | GenerationRoute::MapleAr
+                | GenerationRoute::GlimmerAr
+                | GenerationRoute::RaonAr
+                | GenerationRoute::RaonSpec
+        )
 }
 
 /// The generation route a batched request would take as a singleton
@@ -689,7 +690,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    let renders_at_assignment = renders_at_assignment(route);
+                    let renders_at_assignment = renders_at_assignment(route, model.arch_id);
                     let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
@@ -3108,11 +3109,13 @@ fn engine_lane_request_eligible(
             | GenerationRoute::Qwen2Ar
             | GenerationRoute::MapleAr
     );
+    let lfm3 = route == GenerationRoute::LfmAr && m.arch_id == 26;
     // Image requests take the scheduler only on a family that opts in, under
     // an explicit `engine` loop as the singleton vision route; that route
     // refuses `min_tokens`, so such a request stays out of the batch.
     let images = engine_lanes_take_images(m, route) && !request_sets_min_tokens(msg);
-    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
+    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja || lfm3, images)
+        || (lfm3 && msg.get("tts").and_then(serde_json::Value::as_bool) == Some(true))
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
         return false;
@@ -9578,13 +9581,15 @@ mod tests {
         );
     }
 
-    /// Engine drivers that render their own prompt skip the qwen35 render at
-    /// queue admission; Maple renders at assignment like Qwen4/Gemma 4/Inkling.
+    /// Drivers that render their own prompt skip the generic render at queue
+    /// admission; LFM2 keeps the shared render, LFM3 renders at lane assignment.
     #[test]
-    fn maple_renders_its_prompt_at_lane_assignment() {
-        assert!(renders_at_assignment(GenerationRoute::MapleAr));
-        assert!(renders_at_assignment(GenerationRoute::GlimmerAr));
-        assert!(!renders_at_assignment(GenerationRoute::QwenAr));
+    fn engine_lanes_render_their_prompts_at_the_right_boundary() {
+        assert!(renders_at_assignment(GenerationRoute::MapleAr, 15));
+        assert!(renders_at_assignment(GenerationRoute::GlimmerAr, 15));
+        assert!(renders_at_assignment(GenerationRoute::LfmAr, 26));
+        assert!(!renders_at_assignment(GenerationRoute::LfmAr, 11));
+        assert!(!renders_at_assignment(GenerationRoute::QwenAr, 6));
     }
 
     /// One tools rule for every batch gate: absent, `null` or an empty array
@@ -9694,6 +9699,7 @@ mod tests {
         ));
     }
 
+    #[test]
     #[test]
     fn raon_dflash_lanes_take_only_greedy_neutral_windows() {
         let sampling = |temp, repeat_penalty, presence_penalty, frequency_penalty| {
@@ -9841,6 +9847,47 @@ mod tests {
             &sampled,
             &make_model(true),
             GenerationRoute::Deepseek4Ar
+        ));
+        let mut lfm3 = make_model(false);
+        lfm3.arch_id = 26;
+        let lfm3_text = serde_json::json!({
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "follow-up"}
+            ]
+        });
+        assert!(engine_lane_request_eligible(
+            &lfm3_text,
+            &lfm3,
+            GenerationRoute::LfmAr
+        ));
+        for unsupported in [
+            serde_json::json!({"temperature": 0.0, "tools": [{"type": "function"}]}),
+            serde_json::json!({"temperature": 0.0, "messages": [{"role": "tool", "content": "result"}]}),
+            serde_json::json!({"temperature": 0.0, "tts": true}),
+            serde_json::json!({"temperature": 0.0, "image": "frame.png"}),
+            serde_json::json!({"temperature": 0.0, "messages": [{"role": "user", "content": [{"type": "text", "text": "audio"}]}]}),
+        ] {
+            assert!(
+                !engine_lane_request_eligible(&unsupported, &lfm3, GenerationRoute::LfmAr),
+                "{unsupported}"
+            );
+        }
+        let sampled = serde_json::json!({"temperature": 0.7});
+        assert!(!engine_lane_request_eligible(
+            &sampled,
+            &lfm3,
+            GenerationRoute::LfmAr
+        ));
+        let mut sampled_lfm3 = make_model(true);
+        sampled_lfm3.arch_id = 26;
+        assert!(engine_lane_request_eligible(
+            &sampled,
+            &sampled_lfm3,
+            GenerationRoute::LfmAr
         ));
     }
     #[test]

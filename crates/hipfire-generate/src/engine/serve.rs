@@ -280,6 +280,11 @@ enum Wire {
         eos: Vec<u32>,
         stream: super::lfm2::Lfm2Stream,
     },
+    /// LFM3 text AR.
+    Lfm3 {
+        eos: Vec<u32>,
+        stream: super::lfm3::Lfm3Stream,
+    },
 }
 
 impl Wire {
@@ -365,6 +370,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Lfm3 { eos, stream } => {
+                let out = stream.emit(eos, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
             Wire::Maple { spec, stream } => {
                 let out = stream.emit(spec, host, token)?;
                 if out.0 != Verdict::Eos {
@@ -405,7 +417,8 @@ impl Wire {
             | Wire::Deepseek4 { .. }
             | Wire::MiniMax { .. }
             | Wire::Glimmer { .. }
-            | Wire::Lfm2 { .. } => None,
+            | Wire::Lfm2 { .. }
+            | Wire::Lfm3 { .. } => None,
         }
     }
 
@@ -418,6 +431,7 @@ impl Wire {
                 stream.finish(out, id, length)
             }
             Wire::Lfm2 { stream, .. } => stream.finish(out, id, length),
+            Wire::Lfm3 { stream, .. } => stream.finish(out, id, length),
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
             Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
@@ -490,7 +504,7 @@ impl Wire {
             Wire::Deepseek4 { .. } => {
                 done["drafter"] = "ar".into();
             }
-            Wire::MiniMax { .. } | Wire::Lfm2 { .. } => {
+            Wire::MiniMax { .. } | Wire::Lfm2 { .. } | Wire::Lfm3 { .. } => {
                 done["tok_s"] = done["decode_tok_s"].clone();
                 done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
             }
@@ -863,6 +877,7 @@ impl Driver {
             GenerationRoute::GlimmerAr => {
                 super::glimmer::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::LfmAr if m.arch_id == 26 => super::lfm3::render_request(m, &req),
             GenerationRoute::LfmAr | GenerationRoute::LfmSpec => {
                 super::lfm2::render_lfm2_request(m, &req)
             }
@@ -877,6 +892,7 @@ impl Driver {
             GenerationRoute::Deepseek4Ar => super::deepseek4::render_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
+
         let (prompt, started_in_think) = match rendered {
             Ok(rendered) => rendered,
             Err((message, class)) => {
@@ -1003,6 +1019,15 @@ impl Driver {
                 eos: state.eos_ids(),
                 stream: PlainStream::new_minimax(started_in_think),
             }
+        } else if request_route == GenerationRoute::LfmAr && m.arch_id == 26 {
+            let (eos, stream) = match super::lfm3::lane_wire(m, &req) {
+                Ok(wire) => wire,
+                Err((message, class)) => {
+                    refuse(sched, stdout, &message, class);
+                    return Ok(());
+                }
+            };
+            Wire::Lfm3 { eos, stream }
         } else if request_route == GenerationRoute::LfmAr {
             let Some(state) = m.state.as_deref() else {
                 refuse(sched, stdout, "LFM2 bundle missing", "validation");

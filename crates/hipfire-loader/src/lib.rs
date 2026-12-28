@@ -999,6 +999,8 @@ pub struct Lfm3Bundle {
     pub(crate) session: Option<hipfire_runtime::session_cache::SessionDriver>,
     pub(crate) token_readback: Option<rdna_compute::sampling::TokenReadback>,
     pub(crate) last_device_token: Option<u32>,
+    pub(crate) lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
+    pub(crate) lane_state: Option<lfm3::lanes::LaneState>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1060,6 +1062,31 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
         Some(self)
     }
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        self.lane_store.as_ref().map(|store| store.sampled())
+    }
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        self.lane_store
+            .as_ref()
+            .map(|store| store.rows_exact(row_budget.min(store.capacity())))
+    }
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut rdna_compute::Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        if !self.is_text_only() {
+            return None;
+        }
+        Some(hipfire_runtime::lane_store::stage_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
     fn free_gpu(self: Box<Self>, gpu: &mut rdna_compute::Gpu) {
         let mut b = *self;
         if let Some(mut session) = b.session.take() {
@@ -1073,6 +1100,10 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
                 std::mem::forget(b);
                 return;
             }
+        }
+        hipfire_runtime::lane_store::LaneStateFamily::free_lane_state(&mut b, gpu);
+        if let Some(store) = b.lane_store {
+            store.free_gpu(gpu);
         }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);
