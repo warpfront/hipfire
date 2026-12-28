@@ -421,4 +421,7 @@ class InstallRevisionTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    # Direct runs bypass the root conftest.py: drop a caller-exported repo (HIPF-1792).
+    for _var in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+        os.environ.pop(_var, None)
     unittest.main()

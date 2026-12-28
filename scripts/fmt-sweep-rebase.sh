@@ -53,6 +53,7 @@
 #   Left as is: crates/peacemaker-npu/src/isa/{gen,sched}.rs (generated), trybuild
 #   compile_fail fixtures (foo.rs with a sibling foo.stderr) and docs/**.
 set -euo pipefail
+unset $(git rev-parse --local-env-vars)  # never act on a caller-exported repo (HIPF-1792)
 
 SWEEP_SUBJECT='style: rustfmt the whole workspace (one-time 0.4.3 sweep)'
 self=$(readlink -f "${BASH_SOURCE[0]}")

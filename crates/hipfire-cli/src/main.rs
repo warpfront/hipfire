@@ -9193,7 +9193,7 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
         unix_timestamp()
     );
     run_checked(
-        Command::new("git")
+        git_cmd()
             .current_dir(&repo)
             .args(["update-ref", &backup_ref, &previous_head]),
         "git update-ref backup",
@@ -9211,7 +9211,7 @@ fn update_command(paths: &Paths, args: UpdateArgs) -> Result<()> {
         let message = format!("hipfire-update-{}", unix_timestamp());
         eprintln!("local modifications detected; stashing as {message}");
         run_checked(
-            Command::new("git").current_dir(&repo).args([
+            git_cmd().current_dir(&repo).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -9507,28 +9507,23 @@ fn restore_update_checkpoint(repo: &Path, checkpoint: &UpdateCheckpoint) -> Resu
     // Failed-target Cargo/source mutations are wiped only after the original
     // user work is already in the update stash, so restore cannot be blocked.
     run_checked(
-        Command::new("git")
-            .current_dir(repo)
-            .args(["reset", "--hard"]),
+        git_cmd().current_dir(repo).args(["reset", "--hard"]),
         "git reset failed target",
     )?;
     run_checked(
-        Command::new("git").current_dir(repo).args(["clean", "-fd"]),
+        git_cmd().current_dir(repo).args(["clean", "-fd"]),
         "git clean failed target",
     )?;
     if let Some(branch) = checkpoint.branch.as_deref() {
         run_checked(
-            Command::new("git").current_dir(repo).args([
-                "checkout",
-                "-B",
-                branch,
-                &checkpoint.head,
-            ]),
+            git_cmd()
+                .current_dir(repo)
+                .args(["checkout", "-B", branch, &checkpoint.head]),
             "git restore previous branch",
         )?;
     } else {
         run_checked(
-            Command::new("git")
+            git_cmd()
                 .current_dir(repo)
                 .args(["checkout", "--detach", &checkpoint.head]),
             "git restore previous commit",
@@ -9543,7 +9538,7 @@ fn restore_update_checkpoint(repo: &Path, checkpoint: &UpdateCheckpoint) -> Resu
 fn reapply_update_stash(repo: &Path, stash_sha: &str) -> Result<()> {
     // Preserve staged index state from the original dirty tree.
     if let Err(err) = run_checked(
-        Command::new("git")
+        git_cmd()
             .current_dir(repo)
             .args(["stash", "apply", "--index", stash_sha]),
         "git stash apply --index",
@@ -9566,9 +9561,7 @@ fn reapply_update_stash(repo: &Path, stash_sha: &str) -> Result<()> {
             };
             if hash == stash_sha || stash_sha.starts_with(hash) || hash.starts_with(stash_sha) {
                 let _ = run_checked(
-                    Command::new("git")
-                        .current_dir(repo)
-                        .args(["stash", "drop", gd]),
+                    git_cmd().current_dir(repo).args(["stash", "drop", gd]),
                     "git stash drop",
                 );
                 break;
@@ -9666,7 +9659,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
             let tracking = format!("refs/remotes/origin/{}", selector.value);
             let refspec = format!("+{remote}:{tracking}");
             run_checked(
-                Command::new("git")
+                git_cmd()
                     .current_dir(repo)
                     .args(["fetch", "origin", &refspec]),
                 "git fetch branch",
@@ -9684,7 +9677,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
                 bail!("origin has no tag '{}'", selector.value);
             }
             run_checked(
-                Command::new("git")
+                git_cmd()
                     .current_dir(repo)
                     .args(["fetch", "--depth", "1", "origin", &remote]),
                 "git fetch tag",
@@ -9698,7 +9691,7 @@ fn fetch_revision(repo: &Path, mut selector: RevisionSelector) -> Result<Resolve
         }
         RevisionKind::Commit => {
             run_checked(
-                Command::new("git").current_dir(repo).args([
+                git_cmd().current_dir(repo).args([
                     "fetch",
                     "--depth",
                     "1",
@@ -9722,7 +9715,7 @@ fn checkout_revision(repo: &Path, resolved: &ResolvedRevision) -> Result<()> {
     if let Some(tracking) = &resolved.tracking_ref {
         refuse_unpushed_branch_commits(repo, &resolved.selector.value, tracking)?;
         run_checked(
-            Command::new("git").current_dir(repo).args([
+            git_cmd().current_dir(repo).args([
                 "checkout",
                 "-B",
                 &resolved.selector.value,
@@ -9732,7 +9725,7 @@ fn checkout_revision(repo: &Path, resolved: &ResolvedRevision) -> Result<()> {
         )
     } else {
         run_checked(
-            Command::new("git")
+            git_cmd()
                 .current_dir(repo)
                 .args(["checkout", "--detach", &resolved.commit]),
             "git checkout pinned revision",
@@ -9771,7 +9764,7 @@ fn refuse_unpushed_branch_commits(repo: &Path, branch: &str, tracking: &str) -> 
 }
 
 fn is_ancestor(repo: &Path, maybe_ancestor: &str, commit: &str) -> Result<bool> {
-    let status = Command::new("git")
+    let status = git_cmd()
         .current_dir(repo)
         .args(["merge-base", "--is-ancestor", maybe_ancestor, commit])
         .status()
@@ -9780,7 +9773,7 @@ fn is_ancestor(repo: &Path, maybe_ancestor: &str, commit: &str) -> Result<bool> 
 }
 
 fn remote_ref_exists(repo: &Path, reference: &str) -> Result<bool> {
-    let output = Command::new("git")
+    let output = git_cmd()
         .current_dir(repo)
         .args(["ls-remote", "--exit-code", "origin", reference])
         .output()
@@ -9810,8 +9803,35 @@ fn sha256_path(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Every git call goes through here so an inherited GIT_DIR, GIT_WORK_TREE or
+/// GIT_COMMON_DIR cannot point the update route (or its tests) at another repo
+/// (HIPF-1792). Keep in sync with `git rev-parse --local-env-vars`.
+pub(crate) fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = git_cmd()
         .current_dir(repo)
         .args(args)
         .output()
@@ -11226,6 +11246,23 @@ fn registry_source(source: RegistrySource) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_cmd_removes_every_git_local_env_var() {
+        let out = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap();
+        let cmd = git_cmd();
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for var in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+            assert!(removed.iter().any(|r| r == var), "git_cmd keeps {var}");
+        }
+    }
 
     #[test]
     fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
@@ -16572,11 +16609,7 @@ effort = "high"
     #[test]
     fn update_fetches_and_checks_out_branch_from_local_origin() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .status()
-                .unwrap();
+            let status = git_cmd().current_dir(repo).args(args).status().unwrap();
             assert!(status.success(), "git {}", args.join(" "));
         }
 
@@ -16645,11 +16678,7 @@ effort = "high"
     #[test]
     fn update_refuses_branch_with_unpushed_commits() {
         fn git(repo: &Path, args: &[&str]) {
-            let status = Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .status()
-                .unwrap();
+            let status = git_cmd().current_dir(repo).args(args).status().unwrap();
             assert!(status.success(), "git {}", args.join(" "));
         }
 
@@ -16731,11 +16760,7 @@ effort = "high"
     }
 
     fn git_test(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let status = git_cmd().current_dir(repo).args(args).status().unwrap();
         assert!(status.success(), "git {}", args.join(" "));
     }
 
@@ -16965,7 +16990,7 @@ effort = "high"
         fs::write(installed.join("scratch.txt"), "untracked-user\n").unwrap();
 
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",
@@ -17207,7 +17232,7 @@ effort = "high"
         let previous_head = git_output(&installed, &["rev-parse", "HEAD"]).unwrap();
         fs::write(installed.join("dirty.txt"), "user-edit\n").unwrap();
         run_checked(
-            Command::new("git").current_dir(&installed).args([
+            git_cmd().current_dir(&installed).args([
                 "stash",
                 "push",
                 "--include-untracked",
