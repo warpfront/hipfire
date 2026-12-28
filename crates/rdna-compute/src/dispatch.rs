@@ -6759,6 +6759,10 @@ impl Gpu {
         )
     }
 
+    fn q8_0_f16_shadow_matches(shadow_elems: usize, capacity_bytes: usize, elems: usize) -> bool {
+        shadow_elems == elems && capacity_bytes >= elems * 2
+    }
+
     /// Model-lifetime F16 shadow of a Q8_0 `[M × K]` weight for the MTP append DET dense GEMM
     /// (`Gpu::gemm_q8_0_xf32_mtp_dense_det_pm`), keyed on the weight's device pointer like
     /// [`Gpu::ensure_bf16_f16_shadow`] (weights are immutable after load; freed with the other
@@ -6774,9 +6778,12 @@ impl Gpu {
     /// and NaN scales give NaN). A model's Q8_0 scales are finite, so only overflow and
     /// underflow of the exponent range can occur. DET numerics, not the incumbent staged GEMV's.
     ///
+    /// The buffer itself may be larger than `M * K * 2` bytes because the pool returns best-fit
+    /// buffers.
+    ///
     /// Errors (nothing allocated or launched) off exact gfx1151, for a non-`Q8_0` tensor, `K` not
     /// a multiple of 64, `M * K * 2` not below 2^31, a packed capacity below `M * K / 32 * 34`
-    /// bytes, or a cached shadow of a different size.
+    /// bytes, or a cached shadow of a different element count.
     pub(crate) fn ensure_q8_0_f16_shadow(
         &mut self,
         weight: &GpuTensor,
@@ -6809,11 +6816,11 @@ impl Gpu {
         }
         let key = weight.buf.as_ptr() as usize;
         if let Some(shadow) = self.fp16_shadow_cache.get(&key) {
-            if shadow.buf.size() != elems * 2 {
+            let shadow_elems = shadow.numel();
+            let capacity_bytes = shadow.buf.size();
+            if !Self::q8_0_f16_shadow_matches(shadow_elems, capacity_bytes, elems) {
                 return Err(err(format!(
-                    "cached shadow is {} bytes, M*K*2 = {}",
-                    shadow.buf.size(),
-                    elems * 2
+                    "cached shadow is {shadow_elems} elements in {capacity_bytes} bytes, M*K = {elems}"
                 )));
             }
             return Ok(shadow.buf.as_ptr());
@@ -12099,6 +12106,39 @@ mod lab_fn_carve_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn q8_0_f16_shadow_ignores_pool_slack() {
+        let elems = 1_638_400;
+        let exact_bytes = elems * 2;
+        let pooled_bytes = 3_612_672;
+
+        assert!(super::Gpu::q8_0_f16_shadow_matches(
+            elems,
+            exact_bytes,
+            elems
+        ));
+        assert!(super::Gpu::q8_0_f16_shadow_matches(
+            elems,
+            pooled_bytes,
+            elems
+        ));
+        assert!(!super::Gpu::q8_0_f16_shadow_matches(
+            elems,
+            pooled_bytes,
+            elems / 2
+        ));
+        assert!(!super::Gpu::q8_0_f16_shadow_matches(
+            elems,
+            pooled_bytes,
+            elems * 2
+        ));
+        assert!(!super::Gpu::q8_0_f16_shadow_matches(
+            elems,
+            exact_bytes - 1,
+            elems
+        ));
+    }
+
     #[test]
     fn host_alias_lookup_error_frees_once_and_propagates_original() {
         let h = 0x1000 as *mut std::ffi::c_void;
