@@ -417,6 +417,8 @@ fn renders_at_assignment(route: GenerationRoute) -> bool {
             | GenerationRoute::InklingAr
             | GenerationRoute::MapleAr
             | GenerationRoute::GlimmerAr
+            | GenerationRoute::RaonAr
+            | GenerationRoute::RaonSpec
     )
 }
 
@@ -7262,64 +7264,34 @@ mod tests {
             None,
             None,
         );
-        model.state = Some(Box::new(StubLaneModel { windows: false }));
-        model.speculator = Some(Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
-            hipfire_runtime::spec_ngram::NgramDrafter::new(1, 4),
-            4,
-            64,
-            false,
-        )));
-
-        let ack = vmm_engine_lane_ack(
-            &serde_json::json!({"type": "loaded"}).to_string(),
-            &mut model,
-            VmmBatchParams {
-                spec: true,
-                nonexact: false,
-                sampled: false,
-                max_batch_tokens: 128,
-                prefill_min_tokens: 1,
-                lane_prefill_step_ms: 0,
-            },
-            4,
-            64,
-        )
-        .expect("staged engine lanes must report an ack");
-        let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
-
-        assert_eq!(ack["continuous_batch_spec_requested"], true);
-        assert_eq!(ack["continuous_batch_spec"], false);
-        assert_eq!(ack["continuous_batch_spec_mode"], "off");
-        assert_eq!(ack["continuous_batch_row_budget"], 64);
-        assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
-        assert_eq!(ack["continuous_batch_exact"], true);
-        assert_eq!(ack["continuous_batch_exact_greedy"], true);
-
-        model.state = Some(Box::new(StubLaneModel { windows: true }));
         model.speculator = Some(Box::new(Dflash2Stub));
-        let ack = vmm_engine_lane_ack(
-            &serde_json::json!({"type": "loaded"}).to_string(),
-            &mut model,
-            VmmBatchParams {
-                spec: true,
-                nonexact: false,
-                sampled: false,
-                max_batch_tokens: 128,
-                prefill_min_tokens: 1,
-                lane_prefill_step_ms: 0,
-            },
-            4,
-            64,
-        )
-        .expect("staged DFlash2 engine lanes must report an ack");
-        let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
+        for (windows, mode) in [(false, "off"), (true, "dflash2")] {
+            model.state = Some(Box::new(StubLaneModel { windows }));
+            let ack = vmm_engine_lane_ack(
+                &serde_json::json!({"type": "loaded"}).to_string(),
+                &mut model,
+                VmmBatchParams {
+                    spec: true,
+                    nonexact: false,
+                    sampled: false,
+                    max_batch_tokens: 128,
+                    prefill_min_tokens: 1,
+                    lane_prefill_step_ms: 0,
+                },
+                4,
+                64,
+            )
+            .expect("staged engine lanes must report an ack");
+            let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
 
-        assert_eq!(ack["continuous_batch_spec"], true);
-        assert_eq!(ack["continuous_batch_spec_mode"], "dflash2");
-        assert_eq!(ack["continuous_batch_exact"], true);
-        assert_eq!(ack["continuous_batch_exact_greedy"], true);
-        assert_eq!(ack["continuous_batch_row_budget"], 64);
-        assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
+            assert_eq!(ack["continuous_batch_spec_requested"], true);
+            assert_eq!(ack["continuous_batch_spec"], windows);
+            assert_eq!(ack["continuous_batch_spec_mode"], mode);
+            assert_eq!(ack["continuous_batch_exact"], true);
+            assert_eq!(ack["continuous_batch_exact_greedy"], true);
+            assert_eq!(ack["continuous_batch_row_budget"], 64);
+            assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
+        }
     }
 
     #[test]

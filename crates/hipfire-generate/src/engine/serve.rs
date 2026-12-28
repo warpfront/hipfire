@@ -1467,7 +1467,9 @@ fn admit_lane_budget(
                 fit_max_tokens_if(fit, n, prompt_len, cap).min(cap.saturating_sub(used))
             }
             // The singleton fits on the prompt alone; admission still checks the trailer.
-            GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
+            GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec => {
+                fit_max_tokens_if(fit, n, prompt_len, physical_cap)
+            }
             _ => fit_max_tokens_if(fit, n, used, cap),
         },
     )
@@ -1584,11 +1586,21 @@ mod caller_tests {
         assert_eq!(resolved.presence_penalty, 0.4);
         assert_eq!(resolved.repeat_window, 96);
 
-        request.original_msg = serde_json::json!({"top_k": null, "presence_penalty": 0.0});
-        let resolved = admission_sampler(GenerationRoute::RaonAr, &request, Some(&defaults), 96)
-            .expect("Raon admission has its loaded bundle defaults");
-        assert_eq!(resolved.top_k, None);
-        assert_eq!(resolved.presence_penalty, 0.0);
+        for control in [
+            serde_json::json!({"top_k": null}),
+            serde_json::json!({"top_p": 0.85}),
+            serde_json::json!({"min_p": 0.1}),
+            serde_json::json!({"repeat_penalty": 1.0}),
+            serde_json::json!({"presence_penalty": 0.0}),
+            serde_json::json!({"frequency_penalty": 0.0}),
+        ] {
+            request.original_msg = control;
+            let resolved =
+                admission_sampler(GenerationRoute::RaonAr, &request, Some(&defaults), 96)
+                    .expect("Raon admission has its loaded bundle defaults");
+            assert_eq!(resolved.top_k, None, "{}", request.original_msg);
+            assert_eq!(resolved.presence_penalty, 0.0, "{}", request.original_msg);
+        }
         assert!(batch_clear_terminal_at_generation(
             &key.id,
             key.attempt_id,
@@ -5040,22 +5052,22 @@ mod tests {
     }
 
     #[test]
-    fn qwen_spec_lane_budget_at_the_fit_margin() {
-        let admit = |prompt_len, ceiling, fit| {
-            admit_lane_budget(
-                GenerationRoute::Qwen4Spec,
-                fit,
-                prompt_len,
-                ceiling,
-                512,
-                512,
-            )
-        };
-        assert_eq!(admit(447, 4096, true), Ok(1));
-        assert_eq!(admit(446, 4096, true), Ok(2));
-        assert_eq!(admit(447, 1, false), Ok(1));
-        assert!(admit(447, 4096, false).is_err());
-        assert!(admit(511, 1, false).is_err());
+    fn spec_lane_budget_at_the_fit_margin() {
+        for route in [GenerationRoute::Qwen4Spec, GenerationRoute::RaonSpec] {
+            let admit = |prompt_len, ceiling, fit| {
+                admit_lane_budget(route, fit, prompt_len, ceiling, 2048, 2048)
+            };
+            for (prompt, budget) in [(1920, 64), (1982, 2), (1983, 1)] {
+                assert_eq!(
+                    admit(prompt, 4096, true),
+                    Ok(budget),
+                    "{route:?} at {prompt}"
+                );
+            }
+            assert_eq!(admit(1983, 1, false), Ok(1));
+            assert!(admit(1983, 4096, false).is_err());
+            assert!(admit(2047, 1, false).is_err());
+        }
     }
 
     struct RetryAtTerminal<'a> {
@@ -5229,6 +5241,7 @@ mod tests {
         extra: serde_json::Value,
         abort: bool,
         eligible: crate::batch::QwenBatchEligibility,
+        route: GenerationRoute,
     ) -> (ContinuousBatchScheduler, BatchGeneration) {
         let key = out.key;
         let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
@@ -5262,7 +5275,7 @@ mod tests {
             eligible,
             model.tokenizer.as_ref().unwrap(),
             None,
-            GenerationRoute::Qwen4Ar,
+            route,
             out,
             &mut inbox,
             true,
@@ -5270,6 +5283,31 @@ mod tests {
         .unwrap()
         .is_none());
         (sched, admission)
+    }
+
+    #[test]
+    fn raon_inbox_keeps_the_prompt_when_messages_are_empty() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("raon-empty-messages", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (mut sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({"prompt": "hello", "messages": [], "temperature": 0.0}),
+            false,
+            |_, _, _, _| true,
+            GenerationRoute::RaonAr,
+        );
+        let request = sched
+            .pending
+            .get(&key)
+            .expect("Raon prompt must reach assignment");
+        assert_eq!(request.prompt, "hello");
+        assert!(
+            request.prompt_tokens.is_empty(),
+            "Raon renders at assignment"
+        );
+        batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        assert!(sched.abort_queued(&key, admission));
     }
 
     #[test]
@@ -5282,6 +5320,7 @@ mod tests {
             serde_json::json!({}),
             true,
             is_vmm_batch_request_eligible,
+            GenerationRoute::Qwen4Ar,
         );
 
         let wire = lines(&out.wire);
@@ -5309,6 +5348,7 @@ mod tests {
             serde_json::json!({"seed": -1}),
             false,
             |_, _, _, _| true,
+            GenerationRoute::Qwen4Ar,
         );
 
         let wire = lines(&out.wire);

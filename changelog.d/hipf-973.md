@@ -4,6 +4,9 @@
   forward across AR requests or greedy DFlash2 windows. Each lane keeps its
   own latent cache, recurrent state and convolution history. Exact requests
   use the singleton path. The default loop stays on legacy.
+- Raon renders queued prompts at assignment, including prompts with an
+  empty `messages` array. DFlash2 fits the same token budget as a single
+  request and checks the trailer separately.
 - After a Raon decode, verify or trim error, the engine synchronizes the
   device without resetting a peer's prompt. A failed drain quarantines
   both the device and the runner.
