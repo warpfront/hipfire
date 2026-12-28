@@ -852,6 +852,15 @@ mod tests {
         }
     }
 
+    /// A device whose synchronize fails.
+    struct Down;
+
+    impl DflashDevice for Down {
+        fn synchronize(&mut self) -> Result<(), String> {
+            Err("lost".into())
+        }
+    }
+
     /// A target that [`Rec`] never reaches.
     struct Bare;
 
@@ -942,10 +951,10 @@ mod tests {
 
     const AR_NEXT: u32 = 77;
 
-    impl DflashWindowOps<Host> for Rec {
+    impl<G> DflashWindowOps<G> for Rec {
         fn prefill(
             &mut self,
-            _: &mut Host,
+            _: &mut G,
             _: &mut dyn SpecTarget,
             _: &[u32],
             _: usize,
@@ -959,7 +968,7 @@ mod tests {
         }
         fn draft(
             &mut self,
-            _: &mut Host,
+            _: &mut G,
             _: &mut dyn SpecTarget,
             seed: u32,
             position: usize,
@@ -973,7 +982,7 @@ mod tests {
         }
         fn verify(
             &mut self,
-            _: &mut Host,
+            _: &mut G,
             _: &mut dyn SpecTarget,
             block: &[u32],
             position: usize,
@@ -995,7 +1004,7 @@ mod tests {
         }
         fn commit_capture(
             &mut self,
-            _: &mut Host,
+            _: &mut G,
             _: &mut dyn SpecTarget,
             keep: usize,
         ) -> Result<(), String> {
@@ -1009,7 +1018,7 @@ mod tests {
         }
         fn ar_step(
             &mut self,
-            _: &mut Host,
+            _: &mut G,
             _: &mut dyn SpecTarget,
             token: u32,
             pick: ArPick,
@@ -1028,7 +1037,11 @@ mod tests {
 
     /// A configured 4-row window over a target at `rows`: drafts `11 12 13`,
     /// greedy picks `11 12 99 5` (two drafts accepted, bonus 99).
-    fn rec_window(rows: usize, guard_on: bool, cfg: SpecRequestConfig) -> DflashWindow<Rec, Host> {
+    fn rec_window<G: DflashDevice>(
+        rows: usize,
+        guard_on: bool,
+        cfg: SpecRequestConfig,
+    ) -> DflashWindow<Rec, G> {
         let ops = Rec {
             calls: Vec::new(),
             rows,
@@ -1043,7 +1056,7 @@ mod tests {
         d
     }
 
-    fn take(d: &mut DflashWindow<Rec, Host>) -> Vec<Call> {
+    fn take<G: DflashDevice>(d: &mut DflashWindow<Rec, G>) -> Vec<Call> {
         std::mem::take(&mut d.ops.calls)
     }
 
@@ -1138,15 +1151,20 @@ mod tests {
         d.run_step(&mut Host, &mut Bare, 4094, 10, 16).unwrap();
         assert_eq!(take(&mut d), ar(ArPick::GREEDY));
 
-        // Unprofitable windows (ratio 5) retire the guard.
+        // Unprofitable windows (ratio 5) retire the guard within the 40 steps
+        // of the legacy test.
         let mut d = rec_window(100, true, cfg);
-        while !d.guard.is_retired() {
+        for _ in 0..40 {
+            if d.guard.is_retired() {
+                break;
+            }
             match d.next_step(100, 4096) {
                 NextStep::Window => d.windowed(1, Some((10_000, 2))),
                 NextStep::Probe => d.guard.observe_probe(1_000),
                 NextStep::Ar { .. } => unreachable!("AR before retirement"),
             }
         }
+        assert!(d.guard.is_retired());
         take(&mut d);
         d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
         assert_eq!(take(&mut d), ar(request));
@@ -1195,6 +1213,88 @@ mod tests {
             }));
         }
         assert_eq!(emits, [reference(SEED), reference(SEED)]);
+
+        // The speculator's request config reaches the chain RNG.
+        let mut d = DflashWindow::new(NoOps, 16, 4096, false);
+        Speculator::configure_request(&mut d, sampled(SEED));
+        assert_eq!(d.chain_rng, SEED);
+    }
+
+    /// A failed guard or probe sync fails the step with its prefix and drops
+    /// the staged capture; a step off the target's rows refuses before any op.
+    #[test]
+    fn step_errors() {
+        // A full window of a guarded request is timed: the guard sync.
+        let mut d = rec_window(100, true, SpecRequestConfig::default());
+        take(&mut d);
+        let e = d.run_step(&mut Down, &mut Bare, 100, 10, 16).unwrap_err();
+        assert_eq!(e, "dflash profit guard sync: lost");
+        assert_eq!(
+            take(&mut d),
+            [
+                Call::CacheRows,
+                Call::Draft {
+                    seed: 10,
+                    position: 100
+                },
+                Call::Verify {
+                    block: vec![10, 11, 12, 13],
+                    position: 100,
+                    logits: false
+                },
+                Call::Commit(3),
+                Call::Rewind(103),
+                Call::CacheRows,
+                Call::Abort,
+            ]
+        );
+
+        // The warmup probe: the probe sync.
+        let mut d = rec_window(100, true, SpecRequestConfig::default());
+        d.windowed(1, Some((10_000, 2)));
+        take(&mut d);
+        let e = d.run_step(&mut Down, &mut Bare, 100, 10, 16).unwrap_err();
+        assert_eq!(e, "dflash profit probe sync: lost");
+        assert_eq!(
+            take(&mut d),
+            [Call::CacheRows, Call::Ar(10, ArPick::GREEDY), Call::Abort]
+        );
+
+        let mut d = rec_window(100, false, SpecRequestConfig::default());
+        take(&mut d);
+        let e = d.run_step(&mut Host, &mut Bare, 101, 10, 16).unwrap_err();
+        assert_eq!(e, "dflash-window: window at 101, target at 100");
+        assert_eq!(take(&mut d), [Call::CacheRows]);
+    }
+
+    /// The guard sees the steps of `run_step`: a full window is timed with its
+    /// kept rows, the next step probes and clears the latch, a window cut by
+    /// the emit cap is not timed, and a new request drops the last window.
+    #[test]
+    fn run_step_feeds_the_guard() {
+        let mut d = rec_window(100, true, SpecRequestConfig::default());
+        d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
+        assert_eq!(d.unobserved.map(|(_, keep)| keep), Some(3));
+        take(&mut d);
+        d.run_step(&mut Host, &mut Bare, 103, 99, 16).unwrap();
+        assert_eq!(
+            take(&mut d),
+            [Call::CacheRows, Call::Ar(99, ArPick::GREEDY)]
+        );
+        assert_eq!(d.guard.pending_probe(), DflashProfitProbeKind::None);
+
+        d.run_step(&mut Host, &mut Bare, 104, AR_NEXT, 3).unwrap();
+        assert_eq!(d.unobserved, None);
+        d.run_step(&mut Host, &mut Bare, 107, 99, 16).unwrap();
+        assert_eq!((d.windows, d.accepted), (3, 6));
+        assert!(d.unobserved.is_some());
+
+        d.configure(SpecRequestConfig::default());
+        assert_eq!((d.windows, d.accepted), (0, 0));
+        d.ops.rows = 100;
+        take(&mut d);
+        d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
+        assert!(matches!(take(&mut d)[1], Call::Draft { .. }));
     }
 
     /// The legacy sequence of a guarded request (HIPF-1373 S1/S2): the
