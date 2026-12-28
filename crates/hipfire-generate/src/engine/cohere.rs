@@ -119,7 +119,7 @@ impl Emit for CohereEmit<'_> {
 }
 
 impl ProtocolEmit for CohereEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
+    fn finish(&mut self, length: bool) -> super::chatml::Finished {
         let summary = self
             .stream
             .take()

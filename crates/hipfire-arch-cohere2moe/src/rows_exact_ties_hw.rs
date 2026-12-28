@@ -4,8 +4,8 @@
 //! HIPF-1999 S3: seal-level row-exactness tie test on gfx1151.
 //!
 //! Seals the real `LayerRefs::ffn_steps` of the Cohere2-MoE program with the
-//! `RowsExact` router policy (through the cfg(test) override in `program.rs`,
-//! the same mechanism the HIPF-1283 family binding will use) and compares the
+//! `RowsExact` router policy (through the route's `row_exact` field, the
+//! served gate the HIPF-1283 family binding uses) and compares the
 //! top-k expert ids and weights, row by row and bitwise, against the per-row
 //! singleton decode seals, on the tied rows of the HIPF-1985 review:
 //!
@@ -66,14 +66,13 @@
 
 use crate::cohere2moe::{Cohere2MoeState, Cohere2MoeWeights, Ffn};
 use crate::config::Cohere2MoeConfig;
-use crate::program::{Bufs, LayerRefs, MoeRow, MoeRows, Route, ROWS_EXACT_POLICY_OVERRIDE};
+use crate::program::{Bufs, LayerRefs, MoeRow, MoeRows, Route};
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::moe::MOE_GROUPED_BLOCK_M;
 use hipfire_dispatch::pipeline::sealed_moe::checked_grouped_m_total_bound;
 use hipfire_dispatch::pipeline::{execute_steps, ProjectLadder};
 use hipfire_runtime::hfq::HfqFile;
 use rdna_compute::{DType, Gpu, GpuTensor};
-use std::sync::atomic::Ordering;
 
 struct Out {
     ids: Vec<i32>,
@@ -153,7 +152,8 @@ fn decode_row(
 }
 
 /// One prefill seal of `n` rows through the real program, with the router
-/// policy selected by `rows_exact` (the cfg(test) override). Returns the
+/// policy selected by `rows_exact` (the route's `row_exact` field, the served
+/// gate). Returns the
 /// top-k output and the post-sigmoid router scores (the score view aliases
 /// the logits allocation, so the buffer holds the scores after the run).
 #[allow(clippy::too_many_arguments)]
@@ -215,7 +215,6 @@ fn prefill(
     gpu.memcpy_htod_auto(&topk_idx.buf, &vec![0xFFu8; n * k_top * 4])
         .map_err(|e| format!("htod: {e:?}"))?;
     put(gpu, &topk_w, &vec![f32::NAN; n * k_top])?;
-    ROWS_EXACT_POLICY_OVERRIDE.store(rows_exact, Ordering::Relaxed);
     let res = (|| -> Result<(), String> {
         let b = Bufs {
             h: &h,
@@ -235,8 +234,11 @@ fn prefill(
                 rows: n,
                 positions: &st.normed, // unread by the FFN steps
                 max_ctx: n,
+                physical_cap: n,
                 ladder: ProjectLadder::GemmQ8Fp16,
+                row_exact: rows_exact,
                 scratch: &x_f16,
+                slots: None,
                 moe: MoeRows {
                     router_logits: &router_logits,
                     topk_indices: &topk_idx,
@@ -262,7 +264,6 @@ fn prefill(
         let steps = refs.ffn_steps(cfg, &ctx, &b, l)?;
         execute_steps(gpu, &ctx, &steps).map_err(|e| format!("prefill ffn: {e:?}"))
     })();
-    ROWS_EXACT_POLICY_OVERRIDE.store(false, Ordering::Relaxed);
     res?;
     let out = Out {
         ids: gpu

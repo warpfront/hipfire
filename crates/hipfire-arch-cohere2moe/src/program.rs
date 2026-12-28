@@ -37,27 +37,6 @@ use hipfire_dispatch::types::RotationPlan;
 use hipfire_runtime::llama::{KvCache, KvCacheExt, WeightTensor};
 use rdna_compute::{DType, GpuTensor};
 
-/// Test-only override that selects the `RowsExact` router policy in the
-/// prefill FFN seal (HIPF-1999 S3: the seal-level tie test in
-/// `rows_exact_ties_hw`; the HIPF-1283 family binding will replace this
-/// override with the served gate). Default off — the served binding stays
-/// `FreshFp16Wmma`.
-#[cfg(test)]
-pub(crate) static ROWS_EXACT_POLICY_OVERRIDE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// The prefill router policy: `FreshFp16Wmma`, unless the cfg(test) override
-/// above selects `RowsExact`.
-fn prefill_router_policy(scratch: &GpuTensor) -> MoeQ8RouterPolicy<'_> {
-    #[cfg(test)]
-    {
-        if ROWS_EXACT_POLICY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-            return MoeQ8RouterPolicy::RowsExact;
-        }
-    }
-    MoeQ8RouterPolicy::FreshFp16Wmma { scratch }
-}
-
 /// Routed-MoE scratch of a prefill chunk (sizes as `forward_batch` allocates).
 pub(crate) struct MoeRows<'a> {
     pub router_logits: &'a GpuTensor,
@@ -102,7 +81,9 @@ pub(crate) enum Route<'a> {
         rows: usize,
         positions: &'a GpuTensor,
         max_ctx: usize,
+        physical_cap: usize,
         ladder: ProjectLadder,
+        row_exact: bool,
         /// Projection ladder scratch, also used by the Q8 router.
         scratch: &'a GpuTensor,
         /// Independent lane KV slots; ordinary prefill uses one sequence.
@@ -259,15 +240,16 @@ impl<'a> LayerRefs<'a> {
         } else {
             0
         };
-        let (pos, positions, batch_size, max_ctx_len, slots) = match b.route {
-            Route::Decode { position, .. } => (position, None, 1, 0, None),
+        let (pos, positions, batch_size, max_ctx_len, physical_cap, slots) = match b.route {
+            Route::Decode { position, .. } => (position, None, 1, 0, b.kv.physical_cap, None),
             Route::Prefill {
                 rows,
                 positions,
                 max_ctx,
+                physical_cap,
                 slots,
                 ..
-            } => (0, Some(positions), rows, max_ctx, slots),
+            } => (0, Some(positions), rows, max_ctx, physical_cap, slots),
         };
         let plan = KvTierPlan::derive(KvTierInputs {
             pos,
@@ -318,7 +300,7 @@ impl<'a> LayerRefs<'a> {
                     n_heads,
                     n_kv_heads: n_kv,
                     head_dim,
-                    physical_cap: b.kv.physical_cap,
+                    physical_cap,
                     batch_size,
                     max_ctx_len,
                     flash_partials: Some(b.flash_partials),
@@ -418,7 +400,11 @@ impl<'a> LayerRefs<'a> {
             )
             .map_err(|e| format!("seal decode: {e:?}"))?,
             Route::Prefill {
-                rows, scratch, moe, ..
+                rows,
+                scratch,
+                row_exact,
+                moe,
+                ..
             } => seal_prefill(
                 bound,
                 ctx,
@@ -437,7 +423,11 @@ impl<'a> LayerRefs<'a> {
                         selection_bias: None,
                         route: PrefillRouteMode::Replicated,
                         shared: None,
-                        q8_router_policy: prefill_router_policy(scratch),
+                        q8_router_policy: if *row_exact {
+                            MoeQ8RouterPolicy::RowsExact
+                        } else {
+                            MoeQ8RouterPolicy::FreshFp16Wmma { scratch }
+                        },
                     },
                     batch_size: *rows,
                     mi: cfg.moe_intermediate_size,
@@ -548,8 +538,11 @@ pub(crate) fn head_rows_steps<'a>(
     logits: &'a GpuTensor,
     scratch: &'a GpuTensor,
     rows: usize,
+    row_exact: bool,
 ) -> [Step<'a>; 2] {
-    let ladder = if weights.lm_head.gpu_dtype == DType::Q8_0 {
+    let ladder = if row_exact {
+        ProjectLadder::Trunk
+    } else if weights.lm_head.gpu_dtype == DType::Q8_0 {
         ProjectLadder::GemmQ8Fp16
     } else {
         ProjectLadder::Gemm
@@ -561,7 +554,7 @@ pub(crate) fn head_rows_steps<'a>(
             input: normed,
             output: logits,
             rows,
-            rotation: Some(scratch),
+            rotation: (!row_exact).then_some(scratch),
             ladder,
             residual: None,
             grouped: None,

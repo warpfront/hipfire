@@ -47,6 +47,8 @@ fn cohere_state_manifest(cfg: &Cohere2MoeConfig) -> Vec<StateEntry> {
 
 struct CohereLanes {
     views: Vec<KvCache>,
+    exact_rows: bool,
+    exact_windows: bool,
     positions: GpuTensor,
     slot_descs: GpuTensor,
     row_slots: GpuTensor,
@@ -520,51 +522,50 @@ fn run_lane_epoch(
     if rows.slots.lane_capacity != state.max_seq || rows.positions.len() != tokens.len() {
         return Err("cohere2moe lane epoch has incompatible positions or capacity".into());
     }
-    match rows.recipe {
-        EpochRecipe::LaneRows => {
-            staged.upload_rows(gpu, rows.positions, rows.row_slot)?;
-            forward::forward_lane_rows(
-                cfg,
-                weights,
-                state,
-                gpu,
-                tokens,
-                rows,
-                &staged.positions.try_sub_offset(0, tokens.len())?,
-                hipfire_dispatch::families::attention::AttnSlots {
-                    slot_descs: &staged.slot_descs,
-                    row_slot: &staged.row_slots.try_sub_offset(0, tokens.len())?,
-                },
-            )
-            .map_err(|e| format!("cohere2moe lane batch: {e}"))
+    let shared = rows.recipe == EpochRecipe::LaneRows || (tokens.len() > 1 && staged.exact_rows);
+    if shared {
+        staged.upload_rows(gpu, rows.positions, rows.row_slot)?;
+        forward::forward_lane_rows(
+            cfg,
+            weights,
+            state,
+            gpu,
+            tokens,
+            rows,
+            &staged.positions.try_sub_offset(0, tokens.len())?,
+            hipfire_dispatch::families::attention::AttnSlots {
+                slot_descs: &staged.slot_descs,
+                row_slot: &staged.row_slots.try_sub_offset(0, tokens.len())?,
+            },
+            staged.exact_rows,
+        )
+        .map_err(|e| format!("cohere2moe lane batch: {e}"))
+    } else {
+        let LaneCapture::Head { output, picks } = rows.capture else {
+            return Err("cohere2moe exact rows need a head capture".into());
+        };
+        let n = tokens.len();
+        if n == 0 || picks.len() < n || rows.positions.len() != n {
+            return Err("cohere2moe exact rows need one pick and position per row".into());
         }
-        EpochRecipe::ExactLaneRows => {
-            let LaneCapture::Head { output, picks } = rows.capture else {
-                return Err("cohere2moe exact rows need a head capture".into());
-            };
-            let n = tokens.len();
-            if n == 0 || picks.len() < n || rows.positions.len() != n {
-                return Err("cohere2moe exact rows need one pick and position per row".into());
-            }
-            let full = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-            if rows.active_mask & full != full {
-                return Err("cohere2moe exact rows are compact: every row is live".into());
-            }
-            hipfire_dispatch::pipeline::singleton::run(
-                tokens,
-                rows.positions,
-                rows.row_slot,
-                |row, lane, token, position| {
-                    let kv = staged
-                        .views
-                        .get_mut(lane)
-                        .ok_or_else(|| format!("cohere2moe lane {lane} is not staged"))?;
-                    step_one(
-                        cfg, weights, state, gpu, kv, token, position, &output, row, picks[row],
-                    )
-                },
-            )
+        let full = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        if rows.active_mask & full != full {
+            return Err("cohere2moe exact rows are compact: every row is live".into());
         }
+        hipfire_dispatch::pipeline::singleton::run(
+            tokens,
+            rows.positions,
+            rows.row_slot,
+            |row, lane, token, position| {
+                let kv = staged
+                    .views
+                    .get_mut(lane)
+                    .ok_or_else(|| format!("cohere2moe lane {lane} is not staged"))?;
+                step_one(
+                    cfg, weights, state, gpu, kv, token, position, &output, row, picks[row],
+                )
+            },
+        )
     }
 }
 
@@ -657,7 +658,7 @@ impl LaneStateFamily for Cohere2MoeBundle {
         gpu: &mut Gpu,
         n: usize,
         slots: &LaneSlots,
-        _exact: LaneRowExact,
+        exact: LaneRowExact,
     ) -> Result<LaneAlloc> {
         if !forward::forward_batch_supported(&self.weights) {
             return Err("cohere2moe engine lanes need batched expert kernels".into());
@@ -694,8 +695,11 @@ impl LaneStateFamily for Cohere2MoeBundle {
                 return Err(format!("cohere2moe lane row slots: {e:?}"));
             }
         };
+        let exact_rows = forward::exact_lane_rows(&self.weights, gpu, MAX_LANE_ROWS);
         self.engine.lanes = Some(CohereLanes {
             views,
+            exact_rows,
+            exact_windows: exact_rows && exact != LaneRowExact::Off,
             positions,
             slot_descs,
             row_slots,
@@ -779,6 +783,13 @@ impl LaneStateFamily for Cohere2MoeBundle {
 
     fn keeps_records(&self) -> bool {
         true
+    }
+
+    fn exact_window_verify(&self) -> bool {
+        self.engine
+            .lanes
+            .as_ref()
+            .is_some_and(|lanes| lanes.exact_windows)
     }
 
     fn turn_start(&self) -> usize {

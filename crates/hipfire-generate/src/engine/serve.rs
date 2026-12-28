@@ -479,7 +479,10 @@ impl Wire {
             Wire::Cohere {
                 stream, tool_calls, ..
             } => {
-                let summary = stream.take().ok_or("Cohere finish after finish")?.finish();
+                let summary = stream
+                    .take()
+                    .ok_or_else(|| ("Cohere finish after finish".into(), "gpu"))?
+                    .finish();
                 render_cohere_events(out, id, &summary.events, 0, tool_calls);
                 let calls = std::mem::take(tool_calls);
                 let finish_reason = if !calls.is_empty() {
@@ -926,13 +929,16 @@ impl Driver {
                 },
             );
         };
-        // A running speculative request holds the load's drafter.
-        let drafter = m.speculator.as_deref().or(self.core.drafter());
-        // An image request decodes AR, as the singleton vision route does.
-        let qwen_inputs = (!hipfire_engine::prompt::wire_has_image(&req.original_msg)
-            && routes_per_request(route)
-            && drafter.is_some())
-        .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        // A running speculative request holds the load's drafter. The borrow
+        // ends here: the render below takes the load mutably.
+        let qwen_inputs = {
+            let drafter = m.speculator.as_deref().or(self.core.drafter());
+            // An image request decodes AR, as the singleton vision route does.
+            (!hipfire_engine::prompt::wire_has_image(&req.original_msg)
+                && routes_per_request(route)
+                && drafter.is_some())
+            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter))
+        };
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         // An image request (eligible only on a family that opts in,
         // `ArchModel::engine_lanes_take_images`): the singleton vision render.
@@ -1005,6 +1011,8 @@ impl Driver {
             self.handoffs.push(handoff);
             return Ok(());
         }
+        // A running speculative request holds the load's drafter.
+        let drafter = m.speculator.as_deref().or(self.core.drafter());
         let fit = req
             .original_msg
             .get("max_tokens_fit")
@@ -5496,6 +5504,7 @@ mod tests {
             GenerationRoute::MiniMaxAr,
             GenerationRoute::LfmAr,
             GenerationRoute::RaonAr,
+            GenerationRoute::CohereAr,
         ] {
             assert!(routes_per_request(route), "{route:?}");
         }

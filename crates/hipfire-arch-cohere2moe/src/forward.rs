@@ -39,11 +39,12 @@ use crate::program::{
     final_norm_rows_step, head_rows_steps, head_steps, lm_head_ref, Bufs, LayerRefs, MoeRow,
     MoeRows, Route,
 };
-use hipfire_dispatch::context::DispatchCtx;
+use hipfire_dispatch::context::{DispatchCtx, DispatchWorkload};
 use hipfire_dispatch::families::attention::AttnSlots;
 use hipfire_dispatch::families::moe::MOE_GROUPED_BLOCK_M;
 use hipfire_dispatch::pipeline::sealed_moe::checked_grouped_m_total_bound;
 use hipfire_dispatch::pipeline::{execute_steps, ProjectLadder};
+use hipfire_runtime::llama::WeightTensor;
 use hipfire_runtime::mesh_family::{EpochRecipe, LaneCapture, LaneRows};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -175,9 +176,15 @@ fn run_layers(
     b: &Bufs<'_>,
     mut probe: impl FnMut(&mut Gpu, usize, &str),
 ) -> Result<(), String> {
+    let (rows, row_exact) = match b.route {
+        Route::Decode { .. } => (1, false),
+        Route::Prefill {
+            rows, row_exact, ..
+        } => (rows, row_exact),
+    };
+    let ctx = dispatch_context(gpu, rows, row_exact);
     for (l, layer) in weights.layers.iter().enumerate() {
         let refs = LayerRefs::new(layer);
-        let ctx = DispatchCtx::new(gpu);
         let attn = refs
             .attention_steps(cfg, b, l)
             .map_err(|e| format!("cohere2moe L{l}: attention: {e}"))?;
@@ -302,12 +309,12 @@ pub fn forward_batch_device(
     tokens: &[u32],
     start_pos: usize,
 ) -> Result<(), String> {
-    forward_rows_device(cfg, weights, state, gpu, tokens, start_pos, None)
+    forward_rows_device(cfg, weights, state, gpu, tokens, start_pos, None, false)
 }
 
 /// Run one shared, independent-lane forward. `positions` and `slots` are the
 /// device-staged row positions and Q8 slot descriptors for `lanes`.
-pub fn forward_lane_rows(
+pub(crate) fn forward_lane_rows(
     cfg: &Cohere2MoeConfig,
     weights: &Cohere2MoeWeights,
     state: &mut Cohere2MoeState,
@@ -316,8 +323,11 @@ pub fn forward_lane_rows(
     lanes: &LaneRows<'_>,
     positions: &GpuTensor,
     slots: AttnSlots<'_>,
+    row_exact: bool,
 ) -> Result<(), String> {
-    validate_lane_rows(cfg, weights, state, tokens, lanes, positions, slots)?;
+    validate_lane_rows(
+        cfg, weights, state, tokens, lanes, positions, slots, row_exact,
+    )?;
     forward_rows_device(
         cfg,
         weights,
@@ -326,7 +336,45 @@ pub fn forward_lane_rows(
         tokens,
         0,
         Some((lanes, positions, slots)),
+        row_exact,
     )
+}
+
+pub(crate) fn exact_lane_rows(weights: &Cohere2MoeWeights, gpu: &Gpu, rows: usize) -> bool {
+    fn q8_trunk(weight: &WeightTensor) -> bool {
+        weight.gpu_dtype == DType::Q8_0 && weight.k > rdna_compute::gemv::Q8_0_DECODE_WIDE_MAX_K
+    }
+
+    (1..=64).contains(&rows)
+        && gpu.arch_caps.is_gfx1151()
+        && (!gpu.qwen4_q8_prefill_wmma || rows <= gpu.few_row_limit())
+        && q8_trunk(&weights.lm_head)
+        && !weights.layers.is_empty()
+        && weights.layers.iter().all(|layer| {
+            [&layer.wq, &layer.wk, &layer.wv, &layer.wo]
+                .into_iter()
+                .all(q8_trunk)
+                && match &layer.ffn {
+                    Ffn::Dense(dense) => [&dense.gate, &dense.up, &dense.down]
+                        .into_iter()
+                        .all(q8_trunk),
+                    Ffn::Moe(moe) => {
+                        q8_trunk(&moe.router)
+                            && !moe.sealed.gate_up_dtypes.is_empty()
+                            && moe.sealed.gate_up_dtypes.len() == moe.sealed.down_dtypes.len()
+                            && moe
+                                .sealed
+                                .gate_up_dtypes
+                                .iter()
+                                .all(|&dtype| dtype == DType::MQ4G256)
+                            && moe
+                                .sealed
+                                .down_dtypes
+                                .iter()
+                                .all(|&dtype| dtype == DType::MQ4G256)
+                    }
+                }
+        })
 }
 
 fn validate_lane_rows(
@@ -337,13 +385,22 @@ fn validate_lane_rows(
     lanes: &LaneRows<'_>,
     positions: &GpuTensor,
     slots: AttnSlots<'_>,
+    row_exact: bool,
 ) -> Result<(), String> {
     let rows = tokens.len();
-    if lanes.recipe != EpochRecipe::LaneRows || rows == 0 || rows > 64 {
+    if !(1..=64).contains(&rows) {
         return Err(format!(
             "cohere2moe forward_lane_rows: recipe {:?}, rows {rows} (expected shared 1..=64)",
             lanes.recipe
         ));
+    }
+    if lanes.recipe == EpochRecipe::ExactLaneRows && !row_exact {
+        return Err("cohere2moe forward_lane_rows: exact rows are not admitted".into());
+    }
+    if lanes.recipe == EpochRecipe::ExactLaneRows
+        && !matches!(lanes.capture, LaneCapture::Head { .. })
+    {
+        return Err("cohere2moe forward_lane_rows: exact rows need a head capture".into());
     }
     let full_mask = if rows == 64 {
         u64::MAX
@@ -424,8 +481,22 @@ fn validate_lane_rows(
             return Err("cohere2moe forward_lane_rows: undersized hidden output".into());
         }
         LaneCapture::Hidden(_) => {}
+        LaneCapture::Own => {
+            return Err("cohere2moe forward_lane_rows: own capture is unsupported".into());
+        }
     }
     Ok(())
+}
+
+fn dispatch_context(gpu: &Gpu, rows: usize, row_exact: bool) -> DispatchCtx {
+    let mut ctx = DispatchCtx::new(gpu);
+    if row_exact {
+        // North shares the verify arithmetic for both AR and n-gram rows.
+        ctx.workload = DispatchWorkload::SpeculativeVerify;
+        ctx.batch_size = rows;
+        ctx.exact_q8_slots = true;
+    }
+    ctx
 }
 
 fn forward_rows_device(
@@ -436,6 +507,7 @@ fn forward_rows_device(
     tokens: &[u32],
     start_pos: usize,
     lanes: Option<(&LaneRows<'_>, &GpuTensor, AttnSlots<'_>)>,
+    row_exact: bool,
 ) -> Result<(), String> {
     let b = tokens.len();
     if b == 0 {
@@ -559,9 +631,16 @@ fn forward_rows_device(
 
     let normdump = lanes.is_none()
         && c2m_normdump_step().is_some_and(|step| step > 0 && (start_pos / step != max_ctx / step));
-    let ladder = ProjectLadder::GemmQ8Fp16;
+    let ladder = if row_exact {
+        ProjectLadder::Trunk
+    } else {
+        ProjectLadder::GemmQ8Fp16
+    };
     let lane_kv = lanes.map(|(lane_rows, _, _)| &lane_rows.slots.arenas[0]);
     let kv = lane_kv.unwrap_or(&state.kv);
+    let physical_cap = lanes.map_or(state.kv.physical_cap, |(lane_rows, ..)| {
+        lane_rows.slots.lane_capacity
+    });
     let slots = lanes.map(|(_, _, slots)| slots);
     let bufs = Bufs {
         h: &x,
@@ -581,7 +660,9 @@ fn forward_rows_device(
             rows: b,
             positions: pos_array,
             max_ctx,
+            physical_cap,
             ladder,
+            row_exact,
             scratch: &x_f16,
             slots,
             moe: MoeRows {
@@ -616,7 +697,7 @@ fn forward_rows_device(
     if let Some((lane_rows, _, _)) = lanes {
         match lane_rows.capture {
             LaneCapture::Hidden(hidden_out) => {
-                let ctx = DispatchCtx::new(gpu);
+                let ctx = dispatch_context(gpu, b, row_exact);
                 let norm = [final_norm_rows_step(cfg, weights, &x, &normed, b)];
                 execute_steps(gpu, &ctx, &norm)
                     .map_err(|e| format!("forward_lane_rows final norm: {e:?}"))?;
@@ -631,8 +712,17 @@ fn forward_rows_device(
                     .map_err(|e| format!("forward_lane_rows hidden copy: {e:?}"))?;
             }
             LaneCapture::Head { output, .. } => {
-                let ctx = DispatchCtx::new(gpu);
-                let head = head_rows_steps(cfg, weights, &x, &normed, output.logits, &x_f16, b);
+                let ctx = dispatch_context(gpu, b, row_exact);
+                let head = head_rows_steps(
+                    cfg,
+                    weights,
+                    &x,
+                    &normed,
+                    output.logits,
+                    &x_f16,
+                    b,
+                    row_exact,
+                );
                 execute_steps(gpu, &ctx, &head)
                     .map_err(|e| format!("forward_lane_rows head: {e:?}"))?;
                 if let Some(top1) = output.top1 {
@@ -640,6 +730,7 @@ fn forward_rows_device(
                         .map_err(|e| format!("forward_lane_rows argmax: {e:?}"))?;
                 }
             }
+            LaneCapture::Own => unreachable!("own capture was refused during lane validation"),
         }
     } else {
         // Final norm + LM head on the LAST row only (prefill seeds decode).
