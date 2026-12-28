@@ -37,6 +37,27 @@ use hipfire_dispatch::types::RotationPlan;
 use hipfire_runtime::llama::{KvCache, KvCacheExt, WeightTensor};
 use rdna_compute::{DType, GpuTensor};
 
+/// Test-only override that selects the `RowsExact` router policy in the
+/// prefill FFN seal (HIPF-1999 S3: the seal-level tie test in
+/// `rows_exact_ties_hw`; the HIPF-1283 family binding will replace this
+/// override with the served gate). Default off — the served binding stays
+/// `FreshFp16Wmma`.
+#[cfg(test)]
+pub(crate) static ROWS_EXACT_POLICY_OVERRIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The prefill router policy: `FreshFp16Wmma`, unless the cfg(test) override
+/// above selects `RowsExact`.
+fn prefill_router_policy(scratch: &GpuTensor) -> MoeQ8RouterPolicy<'_> {
+    #[cfg(test)]
+    {
+        if ROWS_EXACT_POLICY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            return MoeQ8RouterPolicy::RowsExact;
+        }
+    }
+    MoeQ8RouterPolicy::FreshFp16Wmma { scratch }
+}
+
 /// Routed-MoE scratch of a prefill chunk (sizes as `forward_batch` allocates).
 pub(crate) struct MoeRows<'a> {
     pub router_logits: &'a GpuTensor,
@@ -418,7 +439,7 @@ impl<'a> LayerRefs<'a> {
                         selection_bias: None,
                         route: PrefillRouteMode::Replicated,
                         shared: None,
-                        q8_router_policy: MoeQ8RouterPolicy::FreshFp16Wmma { scratch },
+                        q8_router_policy: prefill_router_policy(scratch),
                     },
                     batch_size: *rows,
                     mi: cfg.moe_intermediate_size,

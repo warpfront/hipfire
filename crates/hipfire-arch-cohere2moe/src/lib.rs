@@ -30,6 +30,8 @@ pub mod cohere2moe;
 pub mod config;
 pub mod forward;
 mod program;
+#[cfg(test)]
+mod rows_exact_ties_hw;
 pub mod spec_emit;
 pub mod spec_impl;
 pub use arch::Cohere2Moe;
