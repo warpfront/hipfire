@@ -2033,9 +2033,9 @@ pub fn select_generation_route(i: &GenerationRouteInputs) -> GenerationRoute {
         // speculator built by the carrier must NOT change the route — an
         // arch-15 turn is always plain AR.
         15 => return GenerationRoute::MapleAr,
-        // Raon-1-mini (arch 19). Single-GPU only (no PP/TP/EP, no continuous
-        // batching), so the choice is the AR producer or the DFlash2 spec
-        // route. The shared DFlash2 drafter (`--spec dflash`, opt-in) verifies
+        // Raon-1-mini (arch 19). Single-GPU only (no PP/TP/EP); opt-in engine
+        // lanes use the AR producer and staged DFlash2 windows.
+        // The singleton route uses the shared DFlash2 drafter (`--spec dflash`, opt-in):
         // greedy picks, or sampled rows with the selector-chain nucleus law,
         // and penalizes every verify row with the generated-only history AR's
         // sampler sees (`Speculator::supports_penalties`), so a penalized
@@ -3479,7 +3479,7 @@ pub fn generate(
             // Arch 19 (Raon-1-mini). Single-GPU AR over the shared
             // `generate_ar_with_forward` body (QwenArSemanticProducer: think
             // router, XML tool router, stop matcher, gen_start/terminal
-            // lifecycle). No spec on this arch.
+            // lifecycle). DFlash2 verification uses the RaonSpec route.
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,

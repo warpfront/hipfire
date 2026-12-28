@@ -103,6 +103,52 @@ impl ArchModel for RaonBundle {
         self.eos.clone()
     }
 
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        if !self.weights.band.is_whole() || !gpu.arch_caps.is_gfx1151() {
+            return None;
+        }
+        // A DFlash2 load must not advertise AR-only lanes when batch spec is off.
+        if self.spec.layers().is_some() != drafter.is_some() {
+            return None;
+        }
+        let rows = self.scratch.rows.min(self.work.rows());
+        let n = n.min(rdna_compute::recurrent_lanes::REC_LANES_MAX);
+        let n = if let Some(spec) = drafter.as_ref() {
+            if spec.name() != "dflash2" {
+                return None;
+            }
+            match self.dflash_rollback_mode(gpu) {
+                Ok(crate::rollback::RollbackMode::Recurrence) => {}
+                Ok(crate::rollback::RollbackMode::Replay) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+            // The runtime's shared verify mask covers at most 64 rows.
+            n.min(rows.min(64) / spec.block_size())
+        } else {
+            n.min(rows)
+        };
+        if n < 2 {
+            return None;
+        }
+        Some(hipfire_runtime::lane_store::stage_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Some(self.lanes.store.as_ref()?.sampled())
+    }
+
+    fn engine_lanes_exact(&self, budget: usize) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        Some(self.lanes.store.as_ref()?.rows_exact(budget))
+    }
+
     /// The engine loop's family contract on a one-owner mesh
     /// ([`crate::engine`]); a pipeline band declares none.
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {

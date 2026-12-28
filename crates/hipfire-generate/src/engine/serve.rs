@@ -806,6 +806,9 @@ impl Driver {
             );
         };
         let rendered = match route {
+            GenerationRoute::RaonAr | GenerationRoute::RaonSpec => {
+                crate::raon::render_engine_request(m, &req)
+            }
             GenerationRoute::Gemma4Ar => {
                 super::gemma::render_request(m, &req).map(|ids| (ids, false))
             }
@@ -1044,7 +1047,9 @@ impl Driver {
                 || route == GenerationRoute::QwenAr
                 || matches!(
                     request_route,
-                    GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+                    GenerationRoute::MiniMaxSpec
+                        | GenerationRoute::LfmSpec
+                        | GenerationRoute::RaonSpec
                 )
             {
                 if let Some(tok) = m.tokenizer.as_ref() {
@@ -1065,7 +1070,7 @@ impl Driver {
                         }
                     }
                 }
-            } else {
+            } else if !matches!(route, GenerationRoute::RaonAr | GenerationRoute::RaonSpec) {
                 eos.truncate(1);
             }
             let tools = matches!(
@@ -1097,7 +1102,26 @@ impl Driver {
                 stream: Box::new(stream),
             }
         };
-        let sampler = lane_sampler(route, &req.sampling);
+        let mut sampler = lane_sampler(route, &req.sampling);
+        if route == GenerationRoute::RaonAr {
+            let Some(bundle) = m.raon() else {
+                refuse(
+                    sched,
+                    stdout,
+                    "Raon bundle missing on engine lane route",
+                    "internal",
+                );
+                return Ok(());
+            };
+            let resolved = crate::batch::raon_sampling(
+                &req.sampling,
+                crate::batch::explicit_sampling(&req.original_msg),
+            )
+            .resolve(&bundle.config.generation, budget);
+            sampler.repeat_window = resolved.repeat_window;
+            sampler.presence_penalty = resolved.presence_penalty;
+            sampler.top_k = resolved.top_k;
+        }
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
@@ -1589,7 +1613,8 @@ fn speculative(
         GenerationRoute::Qwen4Spec
         | GenerationRoute::MiniMaxSpec
         | GenerationRoute::LfmSpec
-        | GenerationRoute::QwenDflash => {
+        | GenerationRoute::QwenDflash
+        | GenerationRoute::RaonSpec => {
             if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
                 return Err(Some(reason));
             }
@@ -1597,7 +1622,7 @@ fn speculative(
             let config = crate::qwen::qwen_spec_config(
                 m.arch_id,
                 false,
-                false,
+                route == GenerationRoute::RaonSpec,
                 drafter,
                 gpu_arch,
                 sampler,
@@ -2002,7 +2027,7 @@ fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
 }
 
 /// AR routes whose loaded drafter picks each request's route as the singleton
-/// selector does; Qwen3.5 DFlash and MTP windows since HIPF-1597.
+/// selector does: Qwen3.5 DFlash and MTP windows, and Raon DFlash2.
 fn routes_per_request(route: GenerationRoute) -> bool {
     matches!(
         route,
@@ -2010,6 +2035,7 @@ fn routes_per_request(route: GenerationRoute) -> bool {
             | GenerationRoute::MiniMaxAr
             | GenerationRoute::LfmAr
             | GenerationRoute::QwenAr
+            | GenerationRoute::RaonAr
     )
 }
 
@@ -2958,6 +2984,10 @@ impl Batch for Ctx<'_> {
                 live.sampler.clone(),
                 live.seed,
             )
+            .with_generated_only_penalties(matches!(
+                self.route,
+                GenerationRoute::RaonAr | GenerationRoute::RaonSpec
+            ))
             .with_drafting(plan.drafting(drafter)));
         }
         // After the record move: an unpark's adopt_live clears the limit.
@@ -2982,7 +3012,11 @@ impl Batch for Ctx<'_> {
             live.sampler.clone(),
             live.seed,
         )
-        .with_route(self.route, live.seed))
+        .with_route(self.route, live.seed)
+        .with_generated_only_penalties(matches!(
+            self.route,
+            GenerationRoute::RaonAr | GenerationRoute::RaonSpec
+        )))
     }
 
     fn prefill_slice(
@@ -3433,8 +3467,11 @@ impl Batch for Ctx<'_> {
                 live.budget,
                 live.sampler.clone(),
                 live.seed,
-            );
-            runs.push((run, first));
+            )
+            .with_generated_only_penalties(matches!(
+                self.route,
+                GenerationRoute::RaonAr | GenerationRoute::RaonSpec
+            ));
         }
         Ok(Some(runs))
     }

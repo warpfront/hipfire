@@ -1,0 +1,59 @@
+{
+  "name": "raon-dflash2",
+  "model": "~/.hipfire/models/raon-1-mini-preview.mq4-xts",
+  "load": {
+    "max_seq": 16384,
+    "dflash_mode": "on",
+    "draft": "~/.hipfire/models/raon-1-mini-preview-dflash2.mq4"
+  },
+  "env": {
+    "HIPFIRE_DFLASH_DRAFT": "~/.hipfire/models/raon-1-mini-preview-dflash2.mq4",
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
+    "HIPFIRE_SERVE_BATCH_SPEC": "1"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "chat_system": true,
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless",
+      "multiturn"
+    ],
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "args": [
+      "--num-prompts",
+      "16",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "16384",
+      "--spec",
+      "dflash"
+    ],
+    "ack_exact_greedy": false,
+    "require_overlap": true,
+    "lane_drift": true
+  },
+  "eos_ids": [
+    259202
+  ]
+}

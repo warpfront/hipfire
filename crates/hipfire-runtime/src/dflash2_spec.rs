@@ -40,7 +40,9 @@ use crate::dflash::{
 };
 use crate::dflash::{DflashWeights, DFLASH_BLOCK_MAX};
 use crate::hfq::HfqFile;
+use crate::lane_store::{LaneDrafter, WindowCapture};
 use crate::llama::argmax;
+use crate::mesh_family::LaneWindow;
 use crate::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use crate::spec::{
     accept_greedy_prefix, terminal_prefix_replay, PrefillOutcome, RowPick, SpecAdvance,
@@ -755,6 +757,35 @@ impl Dflash2Speculator {
 impl Speculator for Dflash2Speculator {
     fn drafter_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+
+    fn fork_lane(&mut self, gpu: &mut Gpu) -> Option<Result<Box<dyn LaneDrafter>, String>> {
+        Some(
+            new_draft_scratch(
+                gpu,
+                &self.config,
+                self.block_size,
+                self.ctx_capacity,
+                self.weights.has_mq,
+            )
+            .map(|scratch| {
+                Box::new(Dflash2Lane {
+                    weights: std::sync::Arc::clone(&self.weights),
+                    config: self.config.clone(),
+                    scratch,
+                    verify_scratch: None,
+                    rows: Vec::new(),
+                    base: 0,
+                    tokens: Vec::new(),
+                    window: self.feature_window,
+                    block: self.block_size,
+                    mask_row: self.mask_row.clone(),
+                    lookup_enabled: self.lookup.is_some(),
+                    pending_block: Vec::new(),
+                    pending_eos: None,
+                }) as Box<dyn LaneDrafter>
+            }),
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -1615,12 +1646,17 @@ pub struct Dflash2Lane {
     weights: std::sync::Arc<DflashWeights>,
     config: DflashConfig,
     scratch: DflashScratch,
+    verify_scratch: Option<Box<dyn SpecScratch>>,
     rows: Vec<f32>,
     base: usize,
     tokens: Vec<u32>,
     window: Option<usize>,
     block: usize,
     mask_row: Vec<f32>,
+    lookup_enabled: bool,
+    /// The store commits emitted tokens, so keep the drafted input block for row mapping.
+    pending_block: Vec<u32>,
+    pending_eos: Option<u32>,
 }
 
 // SAFETY: a lane and the speculator it shares its weights with live on the
@@ -1650,7 +1686,7 @@ impl Dflash2Lane {
         seed: u32,
         max_drafts: usize,
     ) -> Result<Vec<u32>, String> {
-        if self.position() != position {
+        if !self.truncate(position) || self.tokens.len() != position {
             return Err(format!(
                 "Dflash2Lane: feature rows end at {}, the window starts at {position}",
                 self.position()
@@ -1660,7 +1696,7 @@ impl Dflash2Lane {
             return Ok(Vec::new());
         }
         // The singleton's block for `max_emit = max_drafts + 1`.
-        let b = self.block.min(max_drafts + 1).max(2);
+        let b = self.block.min(max_drafts.saturating_add(1));
         let drafts_n = b - 1;
         draft_forward_block(
             gpu,
@@ -1735,6 +1771,9 @@ impl Dflash2Lane {
     /// Free the lane's draft scratch (the weights stay with the speculator).
     pub fn free(self, gpu: &mut Gpu) {
         self.scratch.free_gpu(gpu);
+        if let Some(scratch) = self.verify_scratch {
+            scratch.free(gpu);
+        }
         if let Ok(weights) = std::sync::Arc::try_unwrap(self.weights) {
             weights.free_gpu(gpu);
         }
@@ -1742,16 +1781,44 @@ impl Dflash2Lane {
 }
 
 impl Dflash2Speculator {
-    /// Move the greedy request's draft context (its feature rows through
-    /// `position` and its draft scratch) into a lane; the speculator keeps a
-    /// fresh scratch (`spare`'s, a freed lane's, when given) and an empty
-    /// context, as after [`Speculator::reset`].
+    /// Move the greedy request's draft context into a lane. The speculator
+    /// takes the lane's scratch so it can continue with an empty context.
     pub fn take_lane(
         &mut self,
         gpu: &mut Gpu,
         position: usize,
         spare: Option<Dflash2Lane>,
     ) -> Result<Dflash2Lane, String> {
+        self.check_lane_context(position)?;
+        let mut lane = match spare {
+            Some(lane) => lane,
+            None => Dflash2Lane {
+                weights: std::sync::Arc::clone(&self.weights),
+                config: self.config.clone(),
+                scratch: new_draft_scratch(
+                    gpu,
+                    &self.config,
+                    self.block_size,
+                    self.ctx_capacity,
+                    self.weights.has_mq,
+                )?,
+                verify_scratch: None,
+                rows: Vec::new(),
+                base: 0,
+                tokens: Vec::new(),
+                window: self.feature_window,
+                block: self.block_size,
+                mask_row: self.mask_row.clone(),
+                lookup_enabled: self.lookup.is_some(),
+                pending_block: Vec::new(),
+                pending_eos: None,
+            },
+        };
+        self.take_lane_into(position, &mut lane)?;
+        Ok(lane)
+    }
+
+    fn check_lane_context(&self, position: usize) -> Result<(), String> {
         if self.sampled() || self.request.penalties_active() {
             return Err("Dflash2Speculator: only a greedy neutral request drafts in a lane".into());
         }
@@ -1762,50 +1829,239 @@ impl Dflash2Speculator {
                 self.host_tokens.len()
             ));
         }
-        let mut scratch = match spare {
-            Some(spare) => {
-                let mut scratch = spare.scratch;
-                scratch.reset_upload_tracking();
-                scratch
-            }
-            None => new_draft_scratch(
-                gpu,
-                &self.config,
-                self.block_size,
-                self.ctx_capacity,
-                self.weights.has_mq,
-            )?,
-        };
-        std::mem::swap(&mut scratch, &mut self.scratch);
+        Ok(())
+    }
+
+    fn take_lane_into(&mut self, position: usize, lane: &mut Dflash2Lane) -> Result<(), String> {
+        self.check_lane_context(position)?;
+        if lane.row_elems() != self.row_elems() || lane.block != self.block_size {
+            return Err("Dflash2Speculator: spare lane has incompatible draft dimensions".into());
+        }
+        lane.scratch.reset_upload_tracking();
+        std::mem::swap(&mut self.scratch, &mut lane.scratch);
+        lane.weights = std::sync::Arc::clone(&self.weights);
+        lane.config = self.config.clone();
+        lane.rows = std::mem::take(&mut self.target_hidden_host);
+        lane.base = std::mem::take(&mut self.host_base);
+        lane.tokens = std::mem::take(&mut self.host_tokens);
+        lane.window = self.feature_window;
+        lane.block = self.block_size;
+        lane.mask_row.clone_from(&self.mask_row);
+        lane.lookup_enabled = self.lookup.is_some();
+        lane.pending_block.clear();
+        lane.pending_eos = None;
+        if let Some(vs) = lane.verify_scratch.as_mut() {
+            vs.clear();
+        }
         if let Some(vs) = self.verify_scratch.as_mut() {
             vs.clear();
         }
-        Ok(Dflash2Lane {
-            weights: std::sync::Arc::clone(&self.weights),
-            config: self.config.clone(),
-            scratch,
-            rows: std::mem::take(&mut self.target_hidden_host),
-            base: std::mem::take(&mut self.host_base),
-            tokens: std::mem::take(&mut self.host_tokens),
-            window: self.feature_window,
-            block: self.block_size,
-            mask_row: self.mask_row.clone(),
-        })
+        Ok(())
     }
 
     /// The reverse of [`Self::take_lane`]: the lane's context becomes this
-    /// speculator's (a request continues live from its lane record). Returns
-    /// the speculator's own scratch as an empty spare lane.
+    /// speculator's, and the lane receives the speculator's empty scratch.
     pub fn adopt_lane(&mut self, mut lane: Dflash2Lane) -> Dflash2Lane {
+        self.adopt_lane_from(&mut lane);
+        lane
+    }
+
+    fn adopt_lane_from(&mut self, lane: &mut Dflash2Lane) {
         std::mem::swap(&mut self.scratch, &mut lane.scratch);
         self.target_hidden_host = std::mem::take(&mut lane.rows);
         self.host_base = std::mem::take(&mut lane.base);
         self.host_tokens = std::mem::take(&mut lane.tokens);
+        lane.pending_block.clear();
+        lane.pending_eos = None;
         if let Some(vs) = self.verify_scratch.as_mut() {
             vs.clear();
         }
-        lane
     }
+}
+
+fn dflash2_drafter(spec: &mut dyn Speculator) -> Result<&mut Dflash2Speculator, String> {
+    spec.drafter_any_mut()
+        .and_then(|any| any.downcast_mut())
+        .ok_or_else(|| "Dflash2Lane: expected a DFlash2 speculator".into())
+}
+
+impl LaneDrafter for Dflash2Lane {
+    fn park(
+        &mut self,
+        _gpu: &mut Gpu,
+        from: &mut dyn Speculator,
+        _emitted: &[u32],
+        position: usize,
+    ) -> Result<(), String> {
+        let from = dflash2_drafter(from)?;
+        if from.lookup.is_some() {
+            return Err("Dflash2Lane: lookup requests cannot use window lanes".into());
+        }
+        from.take_lane_into(position, self)
+    }
+
+    fn takes(&self, config: &SpecRequestConfig) -> bool {
+        !self.lookup_enabled && config.temp <= 1e-6 && !config.penalties_active()
+    }
+
+    fn unpark(&mut self, _gpu: &mut Gpu, to: &mut dyn Speculator) -> Result<(), String> {
+        dflash2_drafter(to)?.adopt_lane_from(self);
+        Ok(())
+    }
+
+    fn capture(&self) -> WindowCapture {
+        WindowCapture::Hidden {
+            dim: self.row_elems(),
+        }
+    }
+
+    fn max_drafts(&self) -> usize {
+        self.block.saturating_sub(1)
+    }
+
+    fn draft(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.pending_block.clear();
+        self.pending_eos = None;
+        let drafts = Dflash2Lane::draft(self, gpu, target, position, seed, k)?;
+        let mut block = Vec::with_capacity(drafts.len().saturating_add(1));
+        block.push(seed);
+        block.extend(drafts);
+        self.pending_block.extend_from_slice(&block);
+        self.pending_eos = Some(target.eos_token());
+        Ok(block)
+    }
+
+    fn singleton(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<LaneWindow, String> {
+        let block = <Self as LaneDrafter>::draft(self, gpu, target, position, seed, k)?;
+        if self.verify_scratch.is_none() {
+            self.verify_scratch = match target.new_spec_scratch(gpu, self.block) {
+                Ok(scratch) => Some(scratch),
+                Err(error) => {
+                    self.pending_block.clear();
+                    self.pending_eos = None;
+                    return Err(error);
+                }
+            };
+        }
+        let row_elems = self.row_elems();
+        let mut rows = Vec::with_capacity(block.len() * row_elems);
+        let eos = target.eos_token();
+        let verified = (|| {
+            let scratch = self
+                .verify_scratch
+                .as_mut()
+                .ok_or("Dflash2Lane: verify scratch was not allocated")?;
+            let picks =
+                target.verify_block(gpu, &block, position, scratch.as_mut(), Some(&mut rows))?;
+            if picks.len() != block.len() {
+                return Err(format!(
+                    "Dflash2Lane: verify returned {} picks for {} rows",
+                    picks.len(),
+                    block.len()
+                ));
+            }
+            let accept = accept_greedy_prefix(&block[1..], &picks, Some(eos));
+            let input_rows = accept.accepted + 1;
+            let input_elems = input_rows
+                .checked_mul(row_elems)
+                .ok_or("Dflash2Lane: captured feature size overflow")?;
+            if rows.len() < input_elems {
+                return Err(format!(
+                    "Dflash2Lane: target captured {} feature floats, need {input_elems}",
+                    rows.len()
+                ));
+            }
+            target.commit_prefix(gpu, &block, accept.accepted, position, scratch.as_mut())?;
+            Ok((accept, input_rows, input_elems))
+        })();
+        match verified {
+            Ok((accept, input_rows, input_elems)) => {
+                self.pending_block.clear();
+                self.pending_eos = None;
+                Dflash2Lane::commit(self, &rows[..input_elems], &block[..input_rows])?;
+                Ok(LaneWindow {
+                    committed: accept.committed,
+                    accepted: accept.accepted,
+                    ar: false,
+                })
+            }
+            Err(error) => {
+                let rollback = self
+                    .verify_scratch
+                    .as_mut()
+                    .and_then(|scratch| target.abandon_verify(gpu, scratch.as_mut()).err());
+                self.pending_block.clear();
+                self.pending_eos = None;
+                Err(match rollback {
+                    Some(rollback) => format!("{error}; target rollback failed: {rollback}"),
+                    None => error,
+                })
+            }
+        }
+    }
+
+    fn commit(
+        &mut self,
+        gpu: &mut Gpu,
+        committed: &[u32],
+        block_len: usize,
+        hidden: Option<&GpuTensor>,
+    ) -> Result<(), String> {
+        let block = std::mem::take(&mut self.pending_block);
+        let eos = self
+            .pending_eos
+            .take()
+            .ok_or("Dflash2Lane: commit has no pending draft")?;
+        if block.len() != block_len {
+            return Err(format!(
+                "Dflash2Lane: committed block length {block_len}, drafted {} rows",
+                block.len()
+            ));
+        }
+        let input_rows = lane_committed_input_rows(&block, committed, eos)?;
+        let input_elems = input_rows
+            .checked_mul(self.row_elems())
+            .ok_or("Dflash2Lane: captured feature size overflow")?;
+        let hidden = hidden.ok_or("Dflash2Lane: shared verify omitted feature capture")?;
+        let capture = hidden.try_sub_offset(0, input_elems)?;
+        let rows = gpu
+            .download_f32(&capture)
+            .map_err(|error| format!("Dflash2Lane: download verify features: {error}"))?;
+        Dflash2Lane::commit(self, &rows, &block[..input_rows])
+    }
+
+    fn free(self: Box<Self>, gpu: &mut Gpu) {
+        Dflash2Lane::free(*self, gpu);
+    }
+}
+
+fn lane_committed_input_rows(block: &[u32], committed: &[u32], eos: u32) -> Result<usize, String> {
+    if block.is_empty() || committed.is_empty() || committed.len() > block.len() {
+        return Err("Dflash2Lane: invalid committed verify block".into());
+    }
+    let drafts = &block[1..];
+    let accepted_eos = committed.len() <= drafts.len()
+        && committed.last() == Some(&eos)
+        && committed == &drafts[..committed.len()];
+    let rows = committed.len() + usize::from(accepted_eos);
+    if rows > block.len() {
+        return Err("Dflash2Lane: committed input prefix exceeds its draft block".into());
+    }
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3131,5 +3387,22 @@ mod tests {
         assert!(!can_project_capture_on_device(
             false, false, true, true, 64, 64, true
         ));
+    }
+
+    #[test]
+    fn shared_lane_commit_tracks_accepted_input_rows() {
+        assert_eq!(
+            lane_committed_input_rows(&[1, 2, 3], &[2, 4], 3).unwrap(),
+            2
+        );
+        assert_eq!(
+            lane_committed_input_rows(&[1, 2, 3], &[2, 3], 3).unwrap(),
+            3
+        );
+        assert_eq!(
+            lane_committed_input_rows(&[1, 2, 3], &[2, 4], 4).unwrap(),
+            2
+        );
+        assert!(lane_committed_input_rows(&[1, 2, 3], &[], 3).is_err());
     }
 }

@@ -213,6 +213,47 @@ pub fn render_raon_prompt(
     })
 }
 
+/// Render a queued engine-lane request with the same Jinja inputs as Raon AR.
+pub(crate) fn render_engine_request(
+    m: &LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<(Vec<u32>, bool), (String, &'static str)> {
+    if req.max_tokens == 0 {
+        return Err(("max_tokens must be > 0".into(), "validation"));
+    }
+    let tokenizer = m
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| ("tokenizer not loaded".into(), "validation"))?;
+    let template = m.chat_template.as_deref().ok_or_else(|| {
+        (
+            "raon1_mini requires its embedded chat template (re-quantize with the \
+             checkpoint's chat_template.jinja); no ChatML fallback exists for this arch"
+                .into(),
+            "validation",
+        )
+    })?;
+    let history = hipfire_engine::prompt::parse_generate_messages(&req.original_msg)
+        .map_err(|error| (format!("invalid messages field: {error}"), "validation"))?;
+    let tools = req
+        .original_msg
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .filter(|tools| !tools.is_empty())
+        .map(Vec::as_slice);
+    let rendered = render_raon_prompt(
+        tokenizer,
+        template,
+        req.system.as_deref(),
+        &req.prompt,
+        history.as_deref(),
+        tools,
+        crate::engine::gemma::enable_thinking(req),
+    )
+    .map_err(|message| (message, "validation"))?;
+    Ok((rendered.tokens, rendered.started_in_think))
+}
+
 fn raon_error(stdout: &mut impl Write, id: &str, message: &str, class: &str) {
     crate::dense::emit_active_attempt_error(stdout, Some(id), message, class, false, false);
     let _ = stdout.flush();

@@ -53,11 +53,11 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 use crate::bundle::RaonBundle;
 use crate::forward::{forward_rows_verify_tapped, RdaRing};
 use crate::spec_impl::RaonSpecState;
-use crate::state::RaonStateSnapshot;
+use crate::state::{ConvSlabLayout, PersistLayout, RaonStateSnapshot};
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::rda::{
     rda_lanes_supported, RdaGeometry, RdaRollbackLayer, RdaRollbackOp, RdaSlabLayer, RdaStage,
-    RecLane,
+    RdaTape, RecLane,
 };
 use hipfire_dispatch::pipeline::Step;
 
@@ -199,6 +199,137 @@ impl RaonSpecState {
     }
 }
 
+fn validate_lane_rollbacks(
+    kept: &[(usize, usize, usize, usize)],
+    spans: &[(usize, usize, usize)],
+) -> Result<(), String> {
+    for (i, &(lane, row0, block_len, keep)) in kept.iter().enumerate() {
+        if keep > block_len || !spans.contains(&(lane, row0, block_len)) {
+            return Err(format!("Raon rollback: keep {keep} does not match lane {lane} at {row0} for {block_len} rows"));
+        }
+        if kept[..i].iter().any(|previous| previous.0 == lane) {
+            return Err(format!(
+                "raon1_mini rollback: lane {lane} appears more than once"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_rollback(
+    gpu: &mut Gpu,
+    geom: RdaGeometry,
+    tapes: &[RdaTape],
+    layout: ConvSlabLayout,
+    persist: &PersistLayout,
+    lanes: &[RecLane<'_>],
+    rows: usize,
+) -> Result<(), String> {
+    let layers: Vec<_> = tapes
+        .iter()
+        .enumerate()
+        .map(|(ri, tape)| {
+            let conv = layout.conv_off + ri * layout.layer_stride;
+            RdaRollbackLayer {
+                tape,
+                slab: RdaSlabLayer {
+                    state: persist.rda_off + ri * persist.rda_stride,
+                    hist_q: conv,
+                    hist_k: conv + layout.plane_pitch,
+                    hist_v: conv + 2 * layout.plane_pitch,
+                },
+            }
+        })
+        .collect();
+    let program = [Step::Rda(RdaStage::Rollback(RdaRollbackOp {
+        geom,
+        layers: &layers,
+        lanes,
+        rows,
+    }))];
+    let ctx = DispatchCtx::new(gpu);
+    crate::forward::run(gpu, &ctx, &program).map_err(|e| format!("raon1_mini rollback: {e}"))
+}
+
+fn check_rollback_layout(layout: ConvSlabLayout, geom: RdaGeometry) -> Result<(), String> {
+    let hist = geom.conv_kernel - 1;
+    let proj = geom.proj();
+    if layout.cols != proj || layout.hist != hist {
+        return Err(format!(
+            "raon1_mini rollback: conv history is [{}, {}] per plane, RDA needs [{hist}, {proj}]",
+            layout.hist, layout.cols
+        ));
+    }
+    Ok(())
+}
+
+impl RaonBundle {
+    /// Restore each shortened packed lane from its pre-window snapshot.
+    /// Snapshots and the packed tape stay valid for a later shorter trim.
+    pub(crate) fn rollback_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        kept: &[(usize, usize, usize, usize)],
+    ) -> Result<(), String> {
+        let rows = self.lanes.verify_rows;
+        validate_lane_rollbacks(kept, &self.lanes.spans)?;
+        if !kept.iter().any(|&(_, _, block_len, keep)| keep < block_len) {
+            return Ok(());
+        }
+
+        let geom = *self.work.rda_geom();
+        let ring = self
+            .spec
+            .ring()
+            .ok_or("raon1_mini rollback: the packed RDA ring is not allocated")?;
+        ring.check(&geom, self.config.n_rda(), rows)?;
+        let tapes: Vec<_> = (0..self.config.n_rda())
+            .map(|ri| ring.tape(ri, &geom))
+            .collect();
+
+        // All slots have the resident layout. The rollback kernels write the
+        // entire recurrent state and history from the snapshot, not from dst.
+        let layout = self.state.conv_slab_layout()?;
+        check_rollback_layout(layout, geom)?;
+        let lanes: Vec<_> = kept
+            .iter()
+            .filter(|&&(_, _, len, keep)| keep > 0 && keep < len)
+            .map(|&(lane, row0, _, keep)| RecLane {
+                src: self.lanes.snapshots[lane].tensor(),
+                dst: self.lanes.states[lane].persist_tensor(),
+                row0,
+                rows: keep,
+            })
+            .collect();
+        if !lanes.is_empty() {
+            run_rollback(
+                gpu,
+                geom,
+                &tapes,
+                layout,
+                self.state.persist_layout(),
+                &lanes,
+                rows,
+            )?;
+        }
+        for &(lane, _, len, keep) in kept {
+            if keep == len {
+                continue;
+            }
+            let state = &mut self.lanes.states[lane];
+            let snapshot = &self.lanes.snapshots[lane];
+            if keep == 0 {
+                state.restore(gpu, snapshot)?;
+            } else {
+                let end = snapshot.n_tokens() + keep;
+                state.set_n_tokens(gpu, end)?;
+                state.clamp_mirror_valid_rows(end);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RaonBundle {
     /// Override the partial-accept rollback of this bundle (the process default
     /// comes from [`ROLLBACK_ENV`]). Takes effect for the next verify: the ring
@@ -312,64 +443,30 @@ impl RaonBundle {
             ));
         }
         let geom = *self.work.rda_geom();
-        let proj = geom.proj();
-        let hist = geom.conv_kernel - 1;
         let layout = self.state.conv_slab_layout()?;
-        if layout.cols != proj || layout.hist != hist {
-            return Err(format!(
-                "raon1_mini rollback: conv history is [{}, {}] per plane, RDA needs [{hist}, {proj}]",
-                layout.hist, layout.cols
-            ));
-        }
+        check_rollback_layout(layout, geom)?;
 
         self.state.restore(gpu, snapshot)?;
-
         let ring = self.spec.ring().expect("ring ticket implies a ring");
         let tapes: Vec<_> = (0..self.config.n_rda())
             .map(|ri| ring.tape(ri, &geom))
             .collect();
         let persist = *self.state.persist_layout();
-        // Per RDA layer: the recurrence over the kept recorded rows from the
-        // snapshot, and the history rows [0, hist) = padded[keep .. keep + hist]
-        // with padded = snapshot_history ++ raw_inputs. One lane: this slot.
-        let layers: Vec<_> = tapes
-            .iter()
-            .enumerate()
-            .map(|(ri, tape)| {
-                let conv = layout.conv_off + ri * layout.layer_stride;
-                RdaRollbackLayer {
-                    tape,
-                    slab: RdaSlabLayer {
-                        state: persist.rda_off + ri * persist.rda_stride,
-                        hist_q: conv,
-                        hist_k: conv + layout.plane_pitch,
-                        hist_v: conv + 2 * layout.plane_pitch,
-                    },
-                }
-            })
-            .collect();
+        // The one slot uses tape row zero; the shared helper also handles packed lane rows.
         let lanes = [RecLane {
             src: snapshot.tensor(),
             dst: self.state.persist_tensor(),
             row0: 0,
             rows: keep,
         }];
-        let program = [Step::Rda(RdaStage::Rollback(RdaRollbackOp {
-            geom,
-            layers: &layers,
-            lanes: &lanes,
-            rows,
-        }))];
-        let ctx = DispatchCtx::new(gpu);
-        crate::forward::run(gpu, &ctx, &program)
-            .map_err(|e| format!("raon1_mini rollback: {e}"))?;
+        run_rollback(gpu, geom, &tapes, layout, &persist, &lanes, rows)?;
         self.state.set_n_tokens(gpu, position + keep)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RollbackMode;
+    use super::{validate_lane_rollbacks, RollbackMode};
     use rdna_compute::arch_caps::ArchCaps;
     use rdna_compute::feature_flags::FeatureFlags;
     use std::sync::Arc;
@@ -405,5 +502,16 @@ mod tests {
                 "{arch}"
             );
         }
+    }
+
+    #[test]
+    fn packed_lane_rollbacks_validate_ranges_and_reject_duplicate_lanes() {
+        let kept = [(0, 2, 3, 1), (1, 5, 2, 2)];
+        let spans = [(0, 2, 3), (1, 5, 2)];
+        assert!(validate_lane_rollbacks(&kept, &spans).is_ok());
+        assert!(validate_lane_rollbacks(&[(1, 5, 2, 1)], &spans).is_ok());
+        assert!(validate_lane_rollbacks(&[(0, 5, 2, 1)], &spans).is_err());
+        assert!(validate_lane_rollbacks(&[(0, 2, 3, 4)], &spans).is_err());
+        assert!(validate_lane_rollbacks(&[kept[0], kept[0]], &spans).is_err());
     }
 }

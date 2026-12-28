@@ -430,6 +430,33 @@ pub(crate) fn batch_generation_route(
     select_generation_route(&batch_route_inputs(msg, m, drafter))
 }
 
+pub(crate) fn explicit_sampling(msg: &serde_json::Value) -> bool {
+    [
+        "top_p",
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+    ]
+    .iter()
+    .any(|k| msg.get(*k).is_some())
+}
+
+pub(crate) fn raon_sampling(s: &BatchSampling, user_explicit: bool) -> crate::raon::RaonSampling {
+    crate::raon::RaonSampling {
+        temp: s.temp,
+        top_p: s.top_p,
+        top_k: s.top_k,
+        min_p: s.min_p,
+        repeat_penalty: s.repeat_penalty,
+        repeat_window: s.repeat_window,
+        presence_penalty: s.presence_penalty,
+        frequency_penalty: s.frequency_penalty,
+        user_explicit,
+    }
+}
+
 /// The route inputs of a batched request (its resolved sampling) with
 /// `drafter` as the load's speculator (passed explicitly: a speculative
 /// request on the engine holds the load's drafter while it runs).
@@ -439,19 +466,18 @@ pub(crate) fn batch_route_inputs(
     drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
 ) -> GenerationRouteInputs {
     let sampling = resolve_batch_sampling(msg, m);
-    let user_explicit = [
-        "top_p",
-        "top_k",
-        "min_p",
-        "repeat_penalty",
-        "presence_penalty",
-        "frequency_penalty",
-    ]
-    .iter()
-    .any(|k| msg.get(*k).is_some());
+    let user_explicit = explicit_sampling(msg);
     let ngram_can_sample = drafter.map(|s| !s.requires_greedy()).unwrap_or(false);
     let supports_temp_verify = drafter.is_some_and(|s| s.supports_temp_verify());
     let supports_chain_nucleus_verify = drafter.is_some_and(|s| s.supports_chain_nucleus_verify());
+    let nonneutral_penalties = sampling.repeat_penalty != 1.0
+        || sampling.presence_penalty != 0.0
+        || sampling.frequency_penalty != 0.0
+        || (m.arch_id == hipfire_arch_raon::ARCH_ID
+            && m.raon().is_some_and(|bundle| {
+                raon_sampling(&sampling, user_explicit)
+                    .penalized_after_defaults(&bundle.config.generation)
+            }));
     GenerationRouteInputs {
         arch_id: m.arch_id,
         ep: m.ep.is_some(),
@@ -469,9 +495,7 @@ pub(crate) fn batch_route_inputs(
         temp: sampling.temp,
         user_explicit_sampling: user_explicit,
         min_p: sampling.min_p,
-        nonneutral_penalties: sampling.repeat_penalty != 1.0
-            || sampling.presence_penalty != 0.0
-            || sampling.frequency_penalty != 0.0,
+        nonneutral_penalties,
         force_ar_chat: hipfire_config::developer_var("HIPFIRE_DFLASH_CHAT")
             .ok()
             .as_deref()
@@ -3018,8 +3042,7 @@ fn lane_request_shape_ok(
 /// ([`engine_lanes_route`]): lane facts come through `ArchModel`, so an engine
 /// arrival reaches no bundle downcast. DeepSeek4 admits text history without
 /// Jinja and refuses stops and `min_tokens`; Gemma 4 also refuses those
-/// controls. Both routes admit sampled requests only when their lanes are
-/// sampled; Qwen4 uses [`qwen4_lane_sampling_admits`].
+/// controls. Qwen4 and Raon admit sampled AR only when their stores do.
 fn engine_lane_request_eligible(
     msg: &serde_json::Value,
     m: &LoadedModel,
@@ -3043,6 +3066,11 @@ fn engine_lane_request_eligible(
         return false;
     }
     let sampling = resolve_batch_sampling(msg, m);
+    if route == GenerationRoute::RaonAr
+        && batch_generation_route(msg, m, m.speculator.as_deref()) == GenerationRoute::RaonSpec
+    {
+        return raon_dflash_lane_admits(&sampling);
+    }
     if qwen4 {
         return qwen4_lane_sampling_admits(
             msg,
@@ -3054,6 +3082,15 @@ fn engine_lane_request_eligible(
     engine_lane_policy_admits(route, msg, sampling.temp, sampled)
 }
 
+/// Only greedy neutral DFlash2 requests can park on a lane. The generic lane
+/// scheduler keeps other speculative requests on the resident state.
+fn raon_dflash_lane_admits(sampling: &hipfire_engine::scheduler::BatchSampling) -> bool {
+    sampling.temp <= 1e-6
+        && sampling.repeat_penalty == 1.0
+        && sampling.presence_penalty == 0.0
+        && sampling.frequency_penalty == 0.0
+}
+
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
 /// non-Qwen4 engine-lane families (`Deepseek4Ar`, `LlamaAr`, `Qwen2Ar`,
 /// `DotsOcr`, `Gemma4Ar`, `InklingAr`, `MapleAr`, `LfmAr`).
@@ -3063,7 +3100,10 @@ fn engine_lane_policy_admits(
     temp: f32,
     sampled: bool,
 ) -> bool {
-    if matches!(route, GenerationRoute::LlamaAr | GenerationRoute::QwenAr) {
+    if matches!(
+        route,
+        GenerationRoute::LlamaAr | GenerationRoute::QwenAr | GenerationRoute::RaonAr
+    ) {
         return temp <= 0.0 || sampled;
     }
     if route == GenerationRoute::LfmAr {
@@ -3191,11 +3231,10 @@ pub(crate) fn qwen4_sampled_ar_lone_lane(
 
 /// The route whose staged lanes the engine's N-request scheduler serves on
 /// this load (G12): the load's AR route, when the model staged engine lanes
-/// (Qwen4 single-card lanes; Gemma 4 lanes, staged only on the engine loop)
-/// and that route runs on the engine. A lone request enters it too: it
-/// decodes on the resident state, as the singleton does, until a peer
-/// arrives. Native-MTP lanes run the native MTP drafter's windows and Gemma 4
-/// lanes the EAGLE drafter's; DFlash2 requests verify on the resident state.
+/// (Qwen4 single-card lanes; Gemma 4 and Raon lanes only on the engine loop)
+/// and that route runs on the engine. A lone request enters it too: it decodes
+/// on the resident state until a peer arrives. DFlash2 and native-MTP requests
+/// use staged windows when admitted; other speculative requests stay resident.
 pub fn engine_lanes_route(m: &LoadedModel) -> Option<GenerationRoute> {
     engine_lanes_route_with(m, crate::engine::runs_on_engine)
 }
@@ -3425,6 +3464,7 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
+    let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
     let exact = m
         .state
         .as_deref()
@@ -3437,14 +3477,24 @@ pub fn vmm_loaded_ack(
         v["continuous_batch_history_capable"] = serde_json::json!(true);
         v["continuous_batch_slots"] = serde_json::json!(slots);
         v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
-        v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
-        put_exact_ack(&mut v, exact);
-        let windows = m
-            .state
-            .as_deref_mut()
-            .and_then(|s| s.engine_lanes())
-            .is_some_and(|l| l.windows());
-        put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
+        if m.arch_id == hipfire_arch_raon::ARCH_ID {
+            let windows = p.spec
+                && m.speculator
+                    .as_deref()
+                    .is_some_and(|spec| spec.name() == "dflash2");
+            v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
+            if sampled == Some(true) {
+                v["continuous_batch_sampling"] = serde_json::json!("sampled");
+                v["continuous_batch_sampled_modes"] = serde_json::json!(["ar"]);
+            } else {
+                v["continuous_batch_sampling"] = serde_json::json!("greedy_only");
+                v["continuous_batch_sampled_modes"] = serde_json::json!([]);
+            }
+            put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
+        } else {
+            let windows = p.spec && m.speculator.is_some();
+            put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
+        }
         return v.to_string();
     }
     if m.qwen4().is_some() {
@@ -9261,6 +9311,27 @@ mod tests {
             0.7,
             true
         ));
+    }
+
+    #[test]
+    fn raon_dflash_lanes_take_only_greedy_neutral_windows() {
+        let sampling = |temp, repeat_penalty, presence_penalty, frequency_penalty| {
+            hipfire_engine::scheduler::BatchSampling {
+                temp,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                repeat_penalty,
+                presence_penalty,
+                frequency_penalty,
+                repeat_window: 128,
+            }
+        };
+        assert!(raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.0, 0.0)));
+        assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.1, 0.0, 0.0)));
+        assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.1, 0.0)));
+        assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.0, 0.1)));
+        assert!(!raon_dflash_lane_admits(&sampling(0.7, 1.0, 0.0, 0.0)));
     }
 
     #[test]
