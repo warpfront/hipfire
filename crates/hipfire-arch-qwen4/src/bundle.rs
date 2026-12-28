@@ -8628,6 +8628,127 @@ impl Qwen4Bundle {
         }
         result
     }
+
+    /// Return the resident `(gate_up, down)` dtypes for trunk MoE `layer`.
+    pub fn moe_layer_dtypes(
+        &self,
+        layer: usize,
+    ) -> Result<(rdna_compute::DType, rdna_compute::DType), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        Ok((gu.dtype, dn.dtype))
+    }
+
+    /// If layer `layer` uses NL34 mixed per-expert precision, read its 256-bit
+    /// hot-expert mask `[u32; 8]` directly from the first 32 bytes of `experts_gate_up`.
+    pub fn moe_layer_nl34_mask(&self, gpu: &Gpu, layer: usize) -> Result<Option<[u32; 8]>, String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        if !gu.dtype.is_nl34() {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 32];
+        gpu.memcpy_dtoh_auto(&mut hdr, &gu.buf)
+            .map_err(|e| format!("read NL34 header L{layer:02}: {e}"))?;
+        let mut mask = [0u32; 8];
+        for w in 0..8 {
+            mask[w] = u32::from_le_bytes(hdr[w * 4..w * 4 + 4].try_into().unwrap());
+        }
+        Ok(Some(mask))
+    }
+
+    /// Snapshot the resident `(gate_up, down)` raw bytes of trunk MoE `layer` to host RAM.
+    pub fn snapshot_moe_layer_bytes(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        let mut gu_bytes = vec![0u8; gu.buf.size()];
+        gpu.memcpy_dtoh_auto(&mut gu_bytes, &gu.buf)
+            .map_err(|e| e.to_string())?;
+        let mut dn_bytes = vec![0u8; dn.buf.size()];
+        gpu.memcpy_dtoh_auto(&mut dn_bytes, &dn.buf)
+            .map_err(|e| e.to_string())?;
+        Ok((gu_bytes, dn_bytes))
+    }
+
+    /// Overwrite the resident `(gate_up, down)` tensors of trunk MoE `layer` in-place.
+    /// Requires exact byte-length match (same layout & NL34 hot mask), allocating zero extra VRAM.
+    pub fn overwrite_moe_layer_bytes(
+        &mut self,
+        gpu: &Gpu,
+        layer: usize,
+        gu_raw: &[u8],
+        dn_raw: &[u8],
+    ) -> Result<(), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        if gu_raw.len() != gu.buf.size() {
+            return Err(format!(
+                "L{layer:02} gate_up overwrite size {} != resident {}",
+                gu_raw.len(),
+                gu.buf.size()
+            ));
+        }
+        if dn_raw.len() != dn.buf.size() {
+            return Err(format!(
+                "L{layer:02} down overwrite size {} != resident {}",
+                dn_raw.len(),
+                dn.buf.size()
+            ));
+        }
+        gpu.memcpy_htod_auto(&gu.buf, gu_raw)
+            .map_err(|e| format!("L{layer:02} gate_up h2d: {e}"))?;
+        gpu.memcpy_htod_auto(&dn.buf, dn_raw)
+            .map_err(|e| format!("L{layer:02} down h2d: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

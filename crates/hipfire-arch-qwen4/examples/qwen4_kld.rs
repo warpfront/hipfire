@@ -1445,6 +1445,7 @@ fn score(
     tail_split: Option<usize>,
     score_tail: Option<usize>,
     ple_hot: Option<u64>,
+    dump_token_kl: Option<&Path>,
     pin: &HotsetPin,
 ) -> Result<(), String> {
     let reference = KldRef::open(ref_path).map_err(|e| e.to_string())?;
@@ -1514,6 +1515,7 @@ fn score(
         // Digest of every scored logits row: equal digests mean bit-identical numerics.
         let mut digest = Sha256::new();
         let (from, to) = (window.score_from, window.score_to);
+        let mut per_tok_kl: Option<Vec<f32>> = dump_token_kl.map(|_| vec![0.0f32; n_chunk * n_ctx]);
         for c in 0..n_chunk {
             let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
             let rows = if decode {
@@ -1536,7 +1538,11 @@ fn score(
                     residual_logprob: block.residual_logprob,
                     top: block.top.to_vec(),
                 };
-                klds.push(kld_from_block(&block, row).map_err(|e| e.to_string())?);
+                let kl_val = kld_from_block(&block, row).map_err(|e| e.to_string())?;
+                klds.push(kl_val);
+                if let Some(ref mut arr) = per_tok_kl {
+                    arr[c * n_ctx + pos] = kl_val as f32;
+                }
                 chunk_nll += nll_of(row, chunk[pos + 1] as usize).map_err(|e| e.to_string())?;
                 let argmax = row
                     .iter()
@@ -1576,6 +1582,20 @@ fn score(
             );
         }
         kldseq::write(&output, &chunks).map_err(|e| e.to_string())?;
+        if let (Some(path), Some(arr)) = (dump_token_kl, &per_tok_kl) {
+            let mut bytes = Vec::with_capacity(arr.len() * 4);
+            for &v in arr {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(path, &bytes)
+                .map_err(|e| format!("write --dump-token-kl {}: {e}", path.display()))?;
+            eprintln!(
+                "qwen4_kld eval: wrote {} per-token KLD weights ({} bytes) -> {}",
+                arr.len(),
+                bytes.len(),
+                path.display()
+            );
+        }
         if let Some(k) = score_tail {
             let tail = serde_json::json!({
                 "rows": tail_scored,
@@ -3284,6 +3304,8 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut hess_weights, mut hess_split) = (HessianWeights::Both, WindowSplit::All);
     let mut layers_per_pass = 1usize;
     let mut probe_specs: Vec<String> = Vec::new();
+    let mut dump_token_kl: Option<PathBuf> = None;
+    let mut min_gain: f64 = 0.0;
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         let number = |v: String| v.parse::<usize>().map_err(|e| format!("{flag}: {e}"));
@@ -3347,6 +3369,12 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 rows => score_tail = Some(rows),
             },
             "--spec" => probe_specs.push(value()?),
+            "--dump-token-kl" => dump_token_kl = Some(PathBuf::from(value()?)),
+            "--min-gain" => {
+                min_gain = value()?
+                    .parse::<f64>()
+                    .map_err(|e| format!("--min-gain: {e}"))?;
+            }
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
     }
@@ -3394,11 +3422,21 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             tail_split,
             score_tail,
             ple_hot,
+            dump_token_kl.as_deref(),
             &pin,
         ),
         ("rco-probe", Some(model), None, Some(ref_path), Some(output)) => {
             rco_probe(&model, &ref_path, &output, max_chunks, &probe_specs, &pin)
         }
+        ("greedy-gate", Some(model), None, Some(ref_path), Some(output)) => greedy_gate(
+            &model,
+            &ref_path,
+            &output,
+            max_chunks,
+            &probe_specs,
+            min_gain,
+            &pin,
+        ),
         ("s11ref", Some(model), None, Some(ref_path), Some(output)) => {
             let corpus = corpus.ok_or(
                 "s11ref requires --corpus CORPUS.json (prefix tokens are not stored in S11REF)",
@@ -3970,6 +4008,348 @@ fn rco_probe(
         std::fs::write(output, json).map_err(|e| e.to_string())?;
     }
     eprintln!("rco-probe DONE -> {}", output.display());
+    Ok(())
+}
+
+fn load_and_pack_qxc_single_expert(
+    dir: &Path,
+    layer: usize,
+    expert: usize,
+    side: &str,
+    codec_str: &str,
+) -> Result<Vec<u8>, String> {
+    let is_gu = side == "gu";
+    let path = dir.join(format!("L{layer:02}")).join(format!("E{expert:03}.qxc"));
+    if !path.exists() {
+        let (rows, k) = if is_gu { (1024usize, 2048usize) } else { (2048usize, 512usize) };
+        let groups = (rows * k) / 128;
+        let byte_len = match codec_str {
+            "nl3" => groups * 54,
+            "nl4" => groups * 70,
+            _ => return Err(format!("single-expert packer only supports nl3/nl4, got {codec_str}")),
+        };
+        return Ok(vec![0u8; byte_len]);
+    }
+    let buf = std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    if buf.len() < 42 || &buf[0..4] != b"QXC1" {
+        return Err(format!("bad QXC1 magic in {}", path.display()));
+    }
+    let rd_u32 = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let ver = rd_u32(4);
+    if ver != 5 {
+        return Err(format!("expected QXC1 v5 in {}, got v{ver}", path.display()));
+    }
+    let gu_rows = rd_u32(24) as usize;
+    let gu_k = rd_u32(28) as usize;
+    let dn_rows = rd_u32(32) as usize;
+    let dn_k = rd_u32(36) as usize;
+    let (gu_c, dn_c) = (buf[40], buf[41]);
+    let mut off = 42usize;
+    let matrix_len = |rows: usize, k: usize| -> usize {
+        let count = rows * k;
+        let groups = count / 128;
+        groups * 2 + count / 2 + groups * 4
+    };
+    let (rows, k, c) = if is_gu {
+        (gu_rows, gu_k, gu_c)
+    } else {
+        off += matrix_len(gu_rows, gu_k);
+        (dn_rows, dn_k, dn_c)
+    };
+    let count = rows * k;
+    let groups = count / 128;
+    let scales_bytes = &buf[off..off + groups * 2];
+    off += groups * 2;
+    let nibs = &buf[off..off + count / 2];
+    let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
+    match codec_str {
+        "nl3" => {
+            if c != 6 {
+                return Err(format!("expected NL3 codec=6 in {}, got {c}", path.display()));
+            }
+            let codes_bytes = groups * 48;
+            let mut out = vec![0u8; codes_bytes + groups * 4 + groups * 2];
+            let (cp, rest) = out.split_at_mut(codes_bytes);
+            let (subp, sp) = rest.split_at_mut(groups * 4);
+            subp.copy_from_slice(subs);
+            sp.copy_from_slice(scales_bytes);
+            for g in 0..groups {
+                let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
+                if sb == 0 {
+                    subp[g * 4..g * 4 + 4].fill(0);
+                    continue;
+                }
+                let nib = &nibs[g * 64..(g + 1) * 64];
+                let dst = &mut cp[g * 48..(g + 1) * 48];
+                for oct in 0..16 {
+                    let mut cs = [0u32; 8];
+                    for p in 0..4 {
+                        let b = nib[oct * 4 + p];
+                        cs[p * 2] = u32::from(b & 7);
+                        cs[p * 2 + 1] = u32::from((b >> 4) & 7);
+                    }
+                    let v = cs[0]
+                        | (cs[1] << 3)
+                        | (cs[2] << 6)
+                        | (cs[3] << 9)
+                        | (cs[4] << 12)
+                        | (cs[5] << 15)
+                        | (cs[6] << 18)
+                        | (cs[7] << 21);
+                    dst[oct * 3] = (v & 0xFF) as u8;
+                    dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
+                    dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
+                }
+            }
+            Ok(out)
+        }
+        "nl4" => {
+            if c != 7 {
+                return Err(format!("expected NL4 codec=7 in {}, got {c}", path.display()));
+            }
+            let mut out = Vec::with_capacity(count / 2 + groups * 4 + groups * 2);
+            out.extend_from_slice(nibs);
+            out.extend_from_slice(subs);
+            out.extend_from_slice(scales_bytes);
+            Ok(out)
+        }
+        _ => Err(format!("unsupported codec {codec_str}")),
+    }
+}
+
+fn load_and_pack_nl34_side(
+    nl3_dir: &Path,
+    nl4_dir: &Path,
+    layer: usize,
+    n_experts: usize,
+    side: &str,
+    mask: [u32; 8],
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; 256];
+    for w in 0..8 {
+        out[w * 4..w * 4 + 4].copy_from_slice(&mask[w].to_le_bytes());
+    }
+    for e in 0..n_experts {
+        let is_hot = ((mask[e >> 5] >> (e & 31)) & 1) != 0;
+        let mut slab = if is_hot {
+            load_and_pack_qxc_single_expert(nl4_dir, layer, e, side, "nl4")?
+        } else {
+            load_and_pack_qxc_single_expert(nl3_dir, layer, e, side, "nl3")?
+        };
+        out.append(&mut slab);
+    }
+    Ok(out)
+}
+
+/// Live-student sequential greedy layer gating for NL3 / NL4 / NL34 models.
+/// Each `--spec` is `LABEL:NL3_DIR:NL4_DIR` (use `-` for NL4_DIR on pure-NL3 layers).
+/// Overwrites each layer in-place in VRAM with zero extra allocation and commits a
+/// candidate arm permanently onto the live student iff it strictly lowers dev KLD.
+fn greedy_gate(
+    model: &Path,
+    ref_path: &Path,
+    output: &Path,
+    max_chunks: Option<usize>,
+    specs: &[String],
+    min_gain: f64,
+    pin: &HotsetPin,
+) -> Result<(), String> {
+    if specs.is_empty() {
+        return Err("greedy-gate requires at least one --spec LABEL:NL3_DIR:NL4_DIR".into());
+    }
+    let parsed_specs: Vec<(String, PathBuf, Option<PathBuf>)> = specs
+        .iter()
+        .map(|s| {
+            let parts: Vec<&str> = s.splitn(3, ':').collect();
+            if parts.len() != 3 {
+                return Err(format!("bad --spec `{s}`: expected LABEL:NL3_DIR:NL4_DIR"));
+            }
+            let nl4 = if parts[2].is_empty() || parts[2] == "-" {
+                None
+            } else {
+                Some(PathBuf::from(parts[2]))
+            };
+            Ok((parts[0].to_string(), PathBuf::from(parts[1]), nl4))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let reference = KldRef::open(ref_path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(ref_path).map_err(|e| e.to_string())?;
+    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let h = &reference.header;
+    let (n_ctx, window) = (h.n_ctx, h.window);
+    let n_chunk = h.n_chunk.min(max_chunks.unwrap_or(h.n_chunk));
+    let tokens = reference.tokens(&mmap).map_err(|e| e.to_string())?;
+    let (from, to) = (window.score_from, window.score_to);
+
+    let mut ref_blocks: Vec<Vec<TopKBlock>> = Vec::with_capacity(n_chunk);
+    for c in 0..n_chunk {
+        let mut cb = Vec::with_capacity(to - from);
+        for i in 0..(to - from) {
+            let b = reference.block(&mmap, c, i).map_err(|e| e.to_string())?;
+            cb.push(TopKBlock {
+                residual_logprob: b.residual_logprob,
+                top: b.top.to_vec(),
+            });
+        }
+        ref_blocks.push(cb);
+    }
+
+    const KLD_S1_MAX_SEQ: usize = hipfire_arch_qwen4::slowlink_admission::S1_WINDOW_ROWS;
+    let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
+    let mut m = Model::load_for_route(model, max_seq, n_ctx, None, pin, false)?;
+
+    let eval_kld = |m: &mut Model| -> Result<(f64, f64), String> {
+        let (mut kld_sum, mut top1, mut scored) = (0.0f64, 0usize, 0usize);
+        for c in 0..n_chunk {
+            let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+            let mut rows = m.chunk_logits(chunk, Prefill::Whole)?;
+            rows.truncate(to * m.vocab);
+            rows.drain(..from * m.vocab);
+            for (i, block) in ref_blocks[c].iter().enumerate() {
+                let row = &rows[i * m.vocab..(i + 1) * m.vocab];
+                kld_sum += kld_from_block(block, row).map_err(|e| e.to_string())?;
+                let argmax = row
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx as u32);
+                top1 += usize::from(argmax == Some(block.top[0].0));
+                scored += 1;
+            }
+        }
+        Ok((kld_sum / scored as f64, top1 as f64 / scored as f64))
+    };
+
+    let t0 = Instant::now();
+    let (base_kld, base_top1) = eval_kld(&mut m)?;
+    let mut live_kld = base_kld;
+    let mut live_top1 = base_top1;
+    eprintln!(
+        "greedy-gate base ({n_chunk} chunks, {:.1}s): KLD={base_kld:.6} top1={base_top1:.4}",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let n_layers = m.bundle.config.num_hidden_layers;
+    let n_experts = m.bundle.config.num_experts;
+    let mut per_layer = serde_json::Map::new();
+    let mut accepted = 0usize;
+
+    for layer in 0..n_layers {
+        let (gu_dt, dn_dt) = m.bundle.moe_layer_dtypes(layer)?;
+        let mask_opt = m.bundle.moe_layer_nl34_mask(&m.gpu, layer)?;
+        let (orig_gu, orig_dn) = m.bundle.snapshot_moe_layer_bytes(&m.gpu, layer)?;
+
+        let mut best_label = "base".to_string();
+        let mut best_kld = live_kld;
+        let mut best_top1 = live_top1;
+        let mut best_bytes: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut arm_scores = serde_json::Map::new();
+
+        for (label, nl3_dir, nl4_dir_opt) in &parsed_specs {
+            let l_nl3 = nl3_dir.join(format!("L{layer:02}")).join("E000.qxc");
+            if !l_nl3.exists() {
+                continue;
+            }
+            let (cand_gu, cand_dn) = match (gu_dt, dn_dt, mask_opt) {
+                (DType::NL34G256, DType::NL34G128, Some(mask)) => {
+                    let nl4_dir = nl4_dir_opt
+                        .as_deref()
+                        .ok_or_else(|| format!("L{layer:02} is NL34 but spec `{label}` has no NL4_DIR"))?;
+                    if !nl4_dir.join(format!("L{layer:02}")).join("E000.qxc").exists() {
+                        continue;
+                    }
+                    (
+                        load_and_pack_nl34_side(nl3_dir, nl4_dir, layer, n_experts, "gu", mask)?,
+                        load_and_pack_nl34_side(nl3_dir, nl4_dir, layer, n_experts, "dn", mask)?,
+                    )
+                }
+                (DType::NL3G256, DType::NL3G128, None) => (
+                    load_and_pack_qxc_side(nl3_dir, layer, n_experts, "gu", "nl3")?.0,
+                    load_and_pack_qxc_side(nl3_dir, layer, n_experts, "dn", "nl3")?.0,
+                ),
+                (DType::NL4G256, DType::NL4G128, None) => {
+                    let nl4_dir = nl4_dir_opt.as_deref().unwrap_or(nl3_dir.as_path());
+                    (
+                        load_and_pack_qxc_side(nl4_dir, layer, n_experts, "gu", "nl4")?.0,
+                        load_and_pack_qxc_side(nl4_dir, layer, n_experts, "dn", "nl4")?.0,
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "greedy-gate L{layer:02}: unsupported layer dtypes ({gu_dt:?}, {dn_dt:?})"
+                    ));
+                }
+            };
+
+            let ts = Instant::now();
+            m.bundle
+                .overwrite_moe_layer_bytes(&m.gpu, layer, &cand_gu, &cand_dn)?;
+            let (kld, top1) = eval_kld(&mut m)?;
+            let dkld = kld - live_kld;
+            eprintln!(
+                "  L{layer:02} [{label}]: KLD={kld:.6} (dKLD={dkld:+.6} vs live={live_kld:.6}) top1={top1:.4} ({:.2}s)",
+                ts.elapsed().as_secs_f64()
+            );
+            arm_scores.insert(
+                label.clone(),
+                serde_json::json!({"kld": kld, "dkld": dkld, "top1": top1}),
+            );
+            if kld + min_gain < best_kld {
+                best_kld = kld;
+                best_top1 = top1;
+                best_label = label.clone();
+                best_bytes = Some((cand_gu, cand_dn));
+            }
+        }
+
+        if let Some((win_gu, win_dn)) = best_bytes {
+            m.bundle
+                .overwrite_moe_layer_bytes(&m.gpu, layer, &win_gu, &win_dn)?;
+            let delta = best_kld - live_kld;
+            live_kld = best_kld;
+            live_top1 = best_top1;
+            accepted += 1;
+            eprintln!(
+                "  => L{layer:02} COMMIT [{best_label}]: live KLD={live_kld:.6} ({delta:+.6}, total={:+.6})",
+                live_kld - base_kld
+            );
+        } else {
+            m.bundle
+                .overwrite_moe_layer_bytes(&m.gpu, layer, &orig_gu, &orig_dn)?;
+            eprintln!("  => L{layer:02} KEEP [base]: live KLD={live_kld:.6}");
+        }
+
+        per_layer.insert(
+            format!("{layer}"),
+            serde_json::json!({
+                "winner": best_label,
+                "live_kld": live_kld,
+                "live_top1": live_top1,
+                "arms": arm_scores,
+            }),
+        );
+        let out_obj = serde_json::json!({
+            "base_kld": base_kld,
+            "base_top1": base_top1,
+            "final_kld": live_kld,
+            "final_top1": live_top1,
+            "delta_kld": live_kld - base_kld,
+            "n_chunks": n_chunk,
+            "accepted_layers": accepted,
+            "per_layer": per_layer,
+        });
+        std::fs::write(
+            output,
+            serde_json::to_string_pretty(&out_obj).map_err(|e| e.to_string())? + "\n",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    eprintln!(
+        "greedy-gate DONE: {accepted}/{n_layers} layers accepted, live KLD {base_kld:.6} -> {live_kld:.6} ({:+.6}) -> {}",
+        live_kld - base_kld,
+        output.display()
+    );
     Ok(())
 }
 
