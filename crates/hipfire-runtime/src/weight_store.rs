@@ -1157,6 +1157,8 @@ pub(crate) fn source_dtype(dtype: &str) -> Result<DType, String> {
         "NL3G128" => DType::NL3G128,
         "NL4G256" => DType::NL4G256,
         "NL4G128" => DType::NL4G128,
+        "NL34G256" => DType::NL34G256,
+        "NL34G128" => DType::NL34G128,
         "MQ4CG256" => DType::MQ4CG256,
         "MQ6G256V2" => DType::MQ6G256V2,
         "MQ5G256V2" => DType::MQ5G256V2,

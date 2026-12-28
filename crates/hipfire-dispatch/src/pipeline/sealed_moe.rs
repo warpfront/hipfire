@@ -1296,15 +1296,43 @@ struct LiveMoeBinding {
 }
 
 /// The live gate/up and down buffer pointers of `experts`, in order.
+/// For `NL34` mixed-precision experts (recorded on the table's resource dtype),
+/// bit 0 carries the hot-NL4 tag (`1` when the expert's byte capacity exceeds
+/// the cold NL3 slab `m * (k / 128) * 54`).
+fn live_entry_ptr(w: &LiveWeightIdentity, is_nl34: bool) -> usize {
+    let nl3_bytes = w.m.saturating_mul(w.k / 128).saturating_mul(54);
+    let tag = usize::from(is_nl34 && w.buffer.byte_capacity > nl3_bytes);
+    w.buffer.ptr | tag
+}
+
 fn live_entry_ptrs(
+    table: &ExpertTable,
     experts: &[(LiveWeightIdentity, LiveWeightIdentity)],
 ) -> (Box<[usize]>, Box<[usize]>) {
     (
         experts
             .iter()
-            .map(|(gate_up, _)| gate_up.buffer.ptr)
+            .enumerate()
+            .map(|(i, (gate_up, _))| {
+                let is_nl34 = table
+                    .experts
+                    .get(i)
+                    .and_then(|m| m.resources().gate_up())
+                    .is_some_and(|r| r.dtype().is_nl34());
+                live_entry_ptr(gate_up, is_nl34)
+            })
             .collect(),
-        experts.iter().map(|(_, down)| down.buffer.ptr).collect(),
+        experts
+            .iter()
+            .enumerate()
+            .map(|(i, (_, down))| {
+                let is_nl34 = table
+                    .experts
+                    .get(i)
+                    .is_some_and(|m| m.resources().down().dtype().is_nl34());
+                live_entry_ptr(down, is_nl34)
+            })
+            .collect(),
     )
 }
 
@@ -5375,7 +5403,7 @@ fn build_live_binding(
         canonical.push('|');
         canonical.push_str(residency.stable_fingerprint());
     }
-    let (gate_up_entries, down_entries) = live_entry_ptrs(&live_experts);
+    let (gate_up_entries, down_entries) = live_entry_ptrs(table, &live_experts);
     if let Some(tier) = &tier {
         for index in 0..n_experts {
             if tier.gate_up_entries()[index] != gate_up_entries[index]
@@ -5631,7 +5659,7 @@ fn build_compact_live_binding(
         None => canonical.push_str("none;"),
     }
 
-    let (gate_up_entries, down_entries) = live_entry_ptrs(&live_experts);
+    let (gate_up_entries, down_entries) = live_entry_ptrs(table, &live_experts);
     Ok(LiveMoeBinding {
         table_identity: table.identity,
         table_ptr: table.experts.as_ptr() as usize,
@@ -6038,17 +6066,17 @@ fn validate_live_binding(
         // compare instead of a walk over every expert identity. The walk only
         // runs to name the first mismatch.
         if entries.gate_up != &live.gate_up_entries[..] || entries.down != &live.down_entries[..] {
-            for (index, (expected_gate_up, expected_down)) in live.experts.iter().enumerate() {
-                if entries.gate_up[index] != expected_gate_up.buffer.ptr {
+            for index in 0..live.experts.len() {
+                if entries.gate_up[index] != live.gate_up_entries[index] {
                     return Err(invalid(format!(
                         "expert {index} gate/up table entry {:x} does not point at its live tensor {:x}",
-                        entries.gate_up[index], expected_gate_up.buffer.ptr
+                        entries.gate_up[index], live.gate_up_entries[index]
                     )));
                 }
-                if entries.down[index] != expected_down.buffer.ptr {
+                if entries.down[index] != live.down_entries[index] {
                     return Err(invalid(format!(
                         "expert {index} down table entry {:x} does not point at its live tensor {:x}",
-                        entries.down[index], expected_down.buffer.ptr
+                        entries.down[index], live.down_entries[index]
                     )));
                 }
             }

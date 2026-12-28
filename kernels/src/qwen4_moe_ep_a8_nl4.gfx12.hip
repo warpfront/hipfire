@@ -203,7 +203,7 @@ __device__ __forceinline__ void ep8nl4r_body(const ep8nl4_wrow (&wrow)[2],
     }
 }
 
-template <int NT>
+template <int NT, int TAG_FILTER = -1>
 __device__ __forceinline__ void ep8nl4r_moe(const unsigned long long* __restrict__ expert_weight_ptrs,
                                             const int* __restrict__ expert_tile_ids,
                                             const int* __restrict__ sorted_slot_index,
@@ -217,6 +217,12 @@ __device__ __forceinline__ void ep8nl4r_moe(const unsigned long long* __restrict
     if (tile * 16 >= m_total) return;
     const int e = expert_tile_ids[tile];
     if (e < 0 || e >= n_experts) return;
+    const unsigned long long raw_ptr = expert_weight_ptrs[e];
+    if constexpr (TAG_FILTER == 0) {
+        if ((raw_ptr & 1ULL) != 0ULL) return;
+    } else if constexpr (TAG_FILTER == 1) {
+        if ((raw_ptr & 1ULL) == 0ULL) return;
+    }
     if ((tile % NT) != 0 && expert_tile_ids[tile - 1] == e) return;
     const int tiles_total = m_total >> 4;
     int ntv = 1;
@@ -227,7 +233,7 @@ __device__ __forceinline__ void ep8nl4r_moe(const unsigned long long* __restrict
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lr = lane & 15, hi = lane >> 4;
     const int group = blockIdx.x;
     const int rbase = group * 128 + wave * 16;
-    const unsigned char* W = (const unsigned char*)expert_weight_ptrs[e];
+    const unsigned char* W = (const unsigned char*)(raw_ptr & ~1ULL);
     ep8nl4_wrow wrow[2];
     wrow[0] = ep8nl4_wrow_of(W, rbase + lr, M, K);
     wrow[1] = ep8nl4_wrow_of(W, rbase + lr + (M >> 1), M, K);
@@ -343,7 +349,7 @@ __device__ __forceinline__ void ep8nl4_body(const ep8nl4_wrow (&wrow)[DOWN ? 1 :
     }
 }
 
-template <bool DOWN, int NT>
+template <bool DOWN, int NT, int TAG_FILTER = -1>
 __device__ __forceinline__ void ep8nl4_moe(const unsigned long long* __restrict__ expert_weight_ptrs,
                                            const int* __restrict__ expert_tile_ids,
                                            const int* __restrict__ sorted_slot_index,
@@ -354,6 +360,12 @@ __device__ __forceinline__ void ep8nl4_moe(const unsigned long long* __restrict_
     if (tile * 16 >= m_total) return;
     const int e = expert_tile_ids[tile];
     if (e < 0 || e >= n_experts) return;
+    const unsigned long long raw_ptr = expert_weight_ptrs[e];
+    if constexpr (TAG_FILTER == 0) {
+        if ((raw_ptr & 1ULL) != 0ULL) return;
+    } else if constexpr (TAG_FILTER == 1) {
+        if ((raw_ptr & 1ULL) == 0ULL) return;
+    }
     if ((tile % NT) != 0 && expert_tile_ids[tile - 1] == e) return;
     const int tiles_total = m_total >> 4;
     int ntv = 1;
@@ -363,7 +375,7 @@ __device__ __forceinline__ void ep8nl4_moe(const unsigned long long* __restrict_
 
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lr = lane & 15, hi = lane >> 4;
     const int rbase = blockIdx.x * 64 + wave * 16;
-    const unsigned char* W = (const unsigned char*)expert_weight_ptrs[e];
+    const unsigned char* W = (const unsigned char*)(raw_ptr & ~1ULL);
     ep8nl4_wrow wrow[DOWN ? 1 : 2];
     wrow[0] = ep8nl4_wrow_of(W, rbase + lr, M, K);
     if constexpr (!DOWN) wrow[1] = ep8nl4_wrow_of(W, rbase + lr + (M >> 1), M, K);
@@ -384,30 +396,38 @@ __device__ __forceinline__ void ep8nl4_moe(const unsigned long long* __restrict_
     }
 }
 
-#define EP8NL4_ROT_EXPORT(name, nt)                                                                         \
+#define EP8NL4_ROT_EXPORT(name, nt, tagf)                                                                   \
     __launch_bounds__(256, 2) extern "C" __global__ void name(                                              \
         const unsigned long long* __restrict__ expert_weight_ptrs,                                          \
         const int* __restrict__ expert_tile_ids, const int* __restrict__ sorted_slot_index,                 \
         const ep8nl4_block* __restrict__ Xq, ep8nl4_block* __restrict__ Xdown,                              \
         const float* __restrict__ signs1, const float* __restrict__ signs2, int M, int K, int x_row_div,    \
         int m_total, int x_src_rows, int n_experts, int L) {                                                \
-        ep8nl4r_moe<nt>(expert_weight_ptrs, expert_tile_ids, sorted_slot_index, Xq, Xdown, signs1, signs2,  \
-                        M, K, x_row_div, m_total, x_src_rows, n_experts, L);                                \
+        ep8nl4r_moe<nt, tagf>(expert_weight_ptrs, expert_tile_ids, sorted_slot_index, Xq, Xdown, signs1,    \
+                              signs2, M, K, x_row_div, m_total, x_src_rows, n_experts, L);                  \
     }
 
-#define EP8NL4_GEMM_EXPORT(name, down, nt)                                                                  \
+#define EP8NL4_GEMM_EXPORT(name, down, nt, tagf)                                                            \
     __launch_bounds__(128, 2) extern "C" __global__ void name(                                              \
         const unsigned long long* __restrict__ expert_weight_ptrs,                                          \
         const int* __restrict__ expert_tile_ids, const int* __restrict__ sorted_slot_index,                 \
         const ep8nl4_block* __restrict__ Xq, unsigned short* __restrict__ Y, int M, int K, int x_row_div,   \
         int m_total, int x_src_rows, int n_experts) {                                                       \
-        ep8nl4_moe<down, nt>(expert_weight_ptrs, expert_tile_ids, sorted_slot_index, Xq, Y, M, K,           \
-                             x_row_div, m_total, x_src_rows, n_experts);                                    \
+        ep8nl4_moe<down, nt, tagf>(expert_weight_ptrs, expert_tile_ids, sorted_slot_index, Xq, Y, M, K,     \
+                                   x_row_div, m_total, x_src_rows, n_experts);                              \
     }
 
-EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_rot_nt1, 1)
-EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_rot_nt2, 2)
-EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_nt1, false, 1)
-EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_nt2, false, 2)
-EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_down_nt1, true, 1)
-EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_down_nt2, true, 2)
+EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_rot_nt1, 1, -1)
+EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_rot_nt2, 2, -1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_nt1, false, 1, -1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_gate_up_nt2, false, 2, -1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_down_nt1, true, 1, -1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl4_down_nt2, true, 2, -1)
+
+// Per-expert mixed NL34 hot pass (processes only experts with bit-0 == 1, i.e., NL4):
+EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1, 1, 1)
+EP8NL4_ROT_EXPORT(qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2, 2, 1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl34_hot_gate_up_nt1, false, 1, 1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl34_hot_gate_up_nt2, false, 2, 1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl34_hot_down_nt1, true, 1, 1)
+EP8NL4_GEMM_EXPORT(qwen4_moe_ep_a8_nl34_hot_down_nt2, true, 2, 1)

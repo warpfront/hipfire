@@ -819,6 +819,8 @@ const ALL_DTYPES: &[DType] = &[
     DType::NL3G128,
     DType::NL4G256,
     DType::NL4G128,
+    DType::NL34G256,
+    DType::NL34G128,
     DType::GgmlQ4K,
     DType::GgmlQ5K,
     DType::GgmlQ6K,

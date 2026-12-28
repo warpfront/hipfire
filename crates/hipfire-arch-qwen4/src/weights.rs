@@ -160,6 +160,8 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::NL3G128
             | DType::NL4G256
             | DType::NL4G128
+            | DType::NL34G256
+            | DType::NL34G128
     )
 }
 
@@ -356,6 +358,8 @@ fn qwen4_quant_source() -> DTypeConstraint {
         DType::NL3G128,
         DType::NL4G256,
         DType::NL4G128,
+        DType::NL34G256,
+        DType::NL34G128,
     ])
 }
 
@@ -6025,6 +6029,8 @@ mod tests {
             DType::NL3G128,
             DType::NL4G256,
             DType::NL4G128,
+            DType::NL34G256,
+            DType::NL34G128,
         ]);
         let col = ShardPolicy::ColumnShard { axis: 0 };
         let rep = ShardPolicy::Replicate;

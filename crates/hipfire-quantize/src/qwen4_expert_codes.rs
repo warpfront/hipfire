@@ -1121,6 +1121,10 @@ impl LayerCodes {
             .iter()
             .map(|(&expert, rec)| (expert, rec.status, rec.sha256.as_str()))
     }
+
+    pub(crate) fn expert_status(&self, expert: usize) -> Option<RecordStatus> {
+        self.records.get(&expert).map(|record| record.status)
+    }
 }
 
 /// The records of a `--qwen4-expert-codes DIR`, indexed by their receipts.

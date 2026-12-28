@@ -3370,6 +3370,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "qwen4_moe_ep_a8_nl3_gate_up_nt2",
                     "qwen4_moe_ep_a8_nl3_down_nt1",
                     "qwen4_moe_ep_a8_nl3_down_nt2",
+                    "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_nl34_cold_gate_up_nt1",
+                    "qwen4_moe_ep_a8_nl34_cold_gate_up_nt2",
+                    "qwen4_moe_ep_a8_nl34_cold_down_nt1",
+                    "qwen4_moe_ep_a8_nl34_cold_down_nt2",
                 ]
             );
             add!(
@@ -3394,6 +3400,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "qwen4_moe_ep_a8_nl4_gate_up_nt2",
                     "qwen4_moe_ep_a8_nl4_down_nt1",
                     "qwen4_moe_ep_a8_nl4_down_nt2",
+                    "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1",
+                    "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2",
+                    "qwen4_moe_ep_a8_nl34_hot_gate_up_nt1",
+                    "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2",
+                    "qwen4_moe_ep_a8_nl34_hot_down_nt1",
+                    "qwen4_moe_ep_a8_nl34_hot_down_nt2",
                 ]
             );
             add!(
@@ -3406,6 +3418,18 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_nl4g128_moe_ninepath_d4_gfx1201",
                     "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201",
                     "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                ]
+            );
+            add!(
+                "gemv_nl34_moe_k8_gfx12",
+                kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                [
+                    "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201",
+                    "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                    "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                    "gemv_nl34g128_moe_ninepath_d4_gfx1201",
+                    "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201",
+                    "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201",
                 ]
             );
             add!(

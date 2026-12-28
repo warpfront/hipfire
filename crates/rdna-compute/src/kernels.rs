@@ -12840,3 +12840,6 @@ pub const QWEN4_MOE_EP_A8_NL4_SRC: &str = concat!(
 /// Single-row and batched MoE GEMV kernels for `NL4G256` / `NL4G128` (4.375 bpw NL4) on gfx1201.
 pub const GEMV_NL4_MOE_K8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemv_nl4_moe_k8.gfx12.hip");
+/// Single-row and batched MoE GEMV kernels for per-expert mixed `NL34G256` / `NL34G128` on gfx1201.
+pub const GEMV_NL34_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_nl34_moe_k8.gfx12.hip");
