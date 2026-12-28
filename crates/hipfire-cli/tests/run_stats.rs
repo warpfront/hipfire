@@ -135,6 +135,56 @@ fn fake_local_daemon_stats_and_json() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn lfm3_run_call_sites_reach_the_buffered_answer() {
+    let root = root("lfm3-run");
+    let daemon = root.join("daemon.py");
+    write_executable(&daemon, include_str!("../src/serve/fake_daemon.py"));
+    let image = root.join("cat.png");
+    fs::write(&image, b"png").unwrap();
+    let image = image.to_str().unwrap();
+    let lfm3 = "lfm3-orphan-think.mq4";
+    let literal = "Paris</think>Paris\n";
+    for (model, flags, expected) in [
+        (lfm3, &["--no-stream"][..], "Paris\n"),
+        (lfm3, &[], literal),
+        (lfm3, &["--no-stream", "--image", image], literal),
+        ("fixture.mq4", &["--no-stream"], literal),
+    ] {
+        let path = root.join(model);
+        fs::write(&path, b"fixture").unwrap();
+        let output = cli(&root)
+            .env("HIPFIRE_LOCAL", "1")
+            .env("HIPFIRE_DAEMON_BIN", &daemon)
+            .arg("run")
+            .arg(path)
+            .arg("lfm3-orphan")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::str::from_utf8(&output.stdout).unwrap(),
+            expected,
+            "{model} {flags:?}"
+        );
+    }
+    // The CLI can preserve the literal output even if it drops the image.
+    let log = fs::read_to_string(root.join("requests.log")).unwrap();
+    let images = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["type"] == "generate")
+        .map(|mut row| row["image"].take())
+        .collect::<serde_json::Value>();
+    assert_eq!(images, serde_json::json!([null, null, image, null]));
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
