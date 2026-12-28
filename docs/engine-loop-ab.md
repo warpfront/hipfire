@@ -215,6 +215,10 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 | `seeded_sweep` | `--seeds` seeds at T=0.8 | the engine must give as many distinct outputs as legacy (it honours the seed); TVD of the first-8-token mix `<= --tvd-max` (0.35); `cached_tokens`/`prefill_tokens` exact |
 | `isolation` | the `cold` prompt again, after every scenario above | cross-arm like `cold`; within each arm its tokens and ids must equal `cold`'s (state-leak check) |
 
+When a route requires `abort_decode`, each A/B daemon uses a 4096-byte pipe
+and a one-line queue. If the reader stalls, the daemon blocks on output
+instead of decoding the full budget. The trigger and the gate stay the same.
+
 For `abort_decode`, the receipt pairs each event's `recv_ms` with its daemon
 `t_ms` if present. `recv_ms` and `abort_send_ms` start at the generate request.
 If each visible event has one commit, the first commit past half the budget

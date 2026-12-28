@@ -92,13 +92,16 @@ LONG = (
 class Daemon:
     """One daemon process speaking the stdin/stdout JSONL protocol."""
 
-    def __init__(self, binary, env, log_prefix, timeout_s):
+    def __init__(self, binary, env, log_prefix, timeout_s, *, backpressure=False):
         self.timeout_s = timeout_s
         self.log = open(f"{log_prefix}.jsonl", "w")
         self.p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open(f"{log_prefix}.stderr", "w"), env=env,
                                   text=True, bufsize=1)
-        self.q = queue.Queue()
+        # Bound both buffers: a stalled reader must stop decode before the abort window closes.
+        if backpressure:
+            fcntl.fcntl(self.p.stdout, fcntl.F_SETPIPE_SZ, 4096)
+        self.q = queue.Queue(maxsize=1 if backpressure else 0)
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
@@ -274,7 +277,8 @@ def run_arm(args, route, arm, out, eos_n=None):
     """All scenarios on one fresh daemon. Returns {scenario: [result, ...]}.
     eos_n: the eos_budget length to rerun with (default: this arm's own probe)."""
     env = arm_env(route, arm)
-    d = Daemon(args.daemon, env, f"{out}/{route['name']}.{arm}", args.timeout)
+    d = Daemon(args.daemon, env, f"{out}/{route['name']}.{arm}", args.timeout,
+               backpressure="abort_decode" in route.get("require_exercised", ()))
     res = {}
     mt = route.get("max_tokens", 64)
     try:
@@ -1775,7 +1779,7 @@ def chat_date_self_test():
         pass
 
     class Recorder:
-        def __init__(self, _binary, env, _log_prefix, _timeout):
+        def __init__(self, _binary, env, _log_prefix, _timeout, *, backpressure=False):
             dates.append(env.get("HIPFIRE_CHAT_CURRENT_DATE"))
 
         def load(self, *_args, **_kwargs):
