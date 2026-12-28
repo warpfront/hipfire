@@ -1471,13 +1471,16 @@ mod tests {
         };
         let (k, _) = ep_spec_lane_reservation(true, on, "gfx1201");
         assert_eq!(k, Some(3));
-        // K is capped at the EP lane depth (`HIPFIRE_EP_MTP_LANE_K`, default 5).
+        // Flash Next on gfx1151 can verify the seed and seven drafts.
+        let auto = SpecLoadCfg { mtp_k: None, ..on };
+        assert_eq!(ep_spec_lane_reservation(true, auto, "gfx1151").0, Some(7));
+        // A larger explicit depth must still fit the lane ring.
         let wide = SpecLoadCfg {
             mtp_k: Some(63),
             ..on
         };
         let (k, _) = ep_spec_lane_reservation(true, wide, "gfx1201");
-        assert_eq!(k, Some(5));
+        assert_eq!(k, Some(7));
         // `serve.batch_spec` off, MTP not explicit: AR store.
         assert_eq!(
             ep_spec_lane_reservation(false, on, "gfx1201"),
