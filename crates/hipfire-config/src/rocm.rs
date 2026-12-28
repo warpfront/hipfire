@@ -1475,10 +1475,76 @@ fn root_from_compiler(compiler: &Path) -> Option<PathBuf> {
     root_from_tool_path(&selected)
 }
 
-fn paths_same_root(a: &Path, b: &Path) -> bool {
+/// Whether two root paths name the same directory once symlinks resolve.
+pub fn paths_same_root(a: &Path, b: &Path) -> bool {
     let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
     let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
     ca == cb
+}
+
+/// The ROCm root a device compile names with `--rocm-path`, `--hip-path` and
+/// `-I` for `compiler` (a resolved device compiler path).
+///
+/// hipcc builds with the clang, device libraries and headers of the root its
+/// `--rocm-path` names, not its own. A JIT object is keyed by the compiler's
+/// own `--version`, so the root is the compiler's own whenever that root is
+/// complete. When the selected runtime root supplies the same toolchain files
+/// (the same directory, or a symlink farm over it such as `/opt/rocm/core`
+/// or a merged Nix environment), its spelling is kept, so those installs
+/// produce exactly the argv and objects they always did. A compiler prefix
+/// without headers (a split install) falls back to the selected runtime root;
+/// the JIT then records the clang that root supplies. `None` when neither
+/// root is complete.
+pub fn compile_root(compiler: &Path) -> Option<PathBuf> {
+    compile_root_from(
+        root_from_compiler(compiler),
+        root(),
+        is_complete_root,
+        roots_supply_same_toolchain,
+    )
+}
+
+/// Files under a root that decide what a device compile through it builds
+/// with: the clang, the HIP headers and version, and the device libraries.
+const TOOLCHAIN_FILES: &[&str] = &[
+    "lib/llvm/bin/clang",
+    "include/hip/hip_runtime.h",
+    "include/hip/hip_version.h",
+    "share/hip/version",
+    "amdgcn/bitcode/ocml.bc",
+    "lib/llvm/amdgcn/bitcode/ocml.bc",
+];
+
+/// Whether two roots resolve every [`TOOLCHAIN_FILES`] entry to the same file
+/// (or both lack it), so compiles naming either build the same objects.
+fn roots_supply_same_toolchain(a: &Path, b: &Path) -> bool {
+    paths_same_root(a, b)
+        || TOOLCHAIN_FILES.iter().all(|file| {
+            std::fs::canonicalize(a.join(file)).ok() == std::fs::canonicalize(b.join(file)).ok()
+        })
+}
+
+/// Pure form of [`compile_root`]: `own` is the compiler's root, `runtime` the
+/// selected root.
+fn compile_root_from(
+    own: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    complete: impl Fn(&Path) -> bool,
+    same: impl Fn(&Path, &Path) -> bool,
+) -> Option<PathBuf> {
+    let runtime = runtime.filter(|root| complete(root));
+    match own.filter(|root| complete(root)) {
+        Some(own) => Some(match runtime {
+            Some(runtime) if same(&runtime, &own) => runtime,
+            _ => own,
+        }),
+        None => runtime,
+    }
+}
+
+/// Whether `root` is the install root of `compiler` itself.
+pub fn is_compiler_own_root(compiler: &Path, root: &Path) -> bool {
+    root_from_compiler(compiler).is_some_and(|own| paths_same_root(&own, root))
 }
 
 #[cfg(test)]
@@ -1497,6 +1563,76 @@ mod compiler_env_tests {
             compiler_env_root_from(selected, Some(Path::new("/opt/rocm/core-7.14"))),
             None
         );
+    }
+
+    #[test]
+    fn compile_root_prefers_the_compilers_own_complete_root() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let complete = |root: &Path| !root.starts_with("/nix/store/hipcc");
+        let same = |a: &Path, b: &Path| {
+            let canon = |p: &Path| {
+                if p == Path::new("/opt/rocm/core") {
+                    PathBuf::from("/opt/rocm/core-7.16")
+                } else {
+                    p.to_path_buf()
+                }
+            };
+            canon(a) == canon(b)
+        };
+        // Single root behind a symlink: the runtime spelling stays, as before.
+        assert_eq!(
+            compile_root_from(
+                p("/opt/rocm/core-7.16"),
+                p("/opt/rocm/core"),
+                complete,
+                same
+            ),
+            p("/opt/rocm/core")
+        );
+        // Compiler in another complete prefix than the runtime: its own root.
+        assert_eq!(
+            compile_root_from(p("/opt/rocm-7.17"), p("/opt/rocm/core"), complete, same),
+            p("/opt/rocm-7.17")
+        );
+        // Compiler prefix without headers (split layout): the runtime root.
+        assert_eq!(
+            compile_root_from(p("/nix/store/hipcc"), p("/nix/store/clr"), complete, same),
+            p("/nix/store/clr")
+        );
+        assert_eq!(
+            compile_root_from(p("/nix/store/hipcc"), None, complete, same),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_farm_supplies_the_toolchain_of_the_root_it_links() {
+        let base = std::env::temp_dir().join(format!("hipfire-rocm-farm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = |root: &Path, clang: &[u8]| {
+            for file in TOOLCHAIN_FILES {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body: &[u8] = if file.ends_with("clang") { clang } else { b"" };
+                std::fs::write(&path, body).unwrap();
+            }
+        };
+        let real = base.join("clr");
+        install(&real, b"clang a");
+        // A merged environment: real directories whose files link into `clr`.
+        let farm = base.join("env");
+        for file in TOOLCHAIN_FILES {
+            let path = farm.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(real.join(file), &path).unwrap();
+        }
+        // Another install with byte-equal files is still another install.
+        let copy = base.join("copy");
+        install(&copy, b"clang a");
+        assert!(roots_supply_same_toolchain(&farm, &real));
+        assert!(!roots_supply_same_toolchain(&copy, &real));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

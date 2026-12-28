@@ -511,6 +511,10 @@ pub struct KernelCompiler {
     /// ROCM_PATH handed to the spawned compiler so it can find its own LLVM.
     /// None when the environment already sets it.
     rocm_env_root: Option<std::path::PathBuf>,
+    /// ROCm root every compile names with `--rocm-path`/`--hip-path`/`-I`
+    /// ([`hipfire_config::rocm::compile_root`]); hipcc builds with this
+    /// root's clang, so `toolchain_id` describes it.
+    device_root: Option<std::path::PathBuf>,
     /// Override scheduler profile applied to all kernels when set via
     /// `HIPFIRE_SCHED_PROFILE`. `None` selects the per-kernel table.
     sched_profile_override: Option<SchedulerProfile>,
@@ -525,8 +529,12 @@ struct DeviceCompilerProbe {
     hipcc_bin: PathBuf,
     /// ROCM_PATH handed to the spawned compiler so it can find its own LLVM.
     rocm_env_root: Option<PathBuf>,
+    /// Root passed to every compile; see [`KernelCompiler::device_root`].
+    device_root: Option<PathBuf>,
     has_hipcc: bool,
-    /// `hipcc --version` first line; empty when no compiler ran.
+    /// `hipcc --version` first line, plus the rooted compiler's identity when
+    /// `device_root` is not the compiler's own root and changes it (see
+    /// [`toolchain_identity`]); empty when no compiler ran.
     toolchain_id: String,
     /// `HIPFIRE_NO_DEVICE_COMPILER` forced the compiler absent.
     disabled: bool,
@@ -549,6 +557,12 @@ fn probe_device_compiler() -> DeviceCompilerProbe {
     // selected compiler's installation root unless the operator already
     // set one that matches.
     let rocm_env_root = hipfire_config::rocm::compiler_env_root(&hipcc_bin);
+    // The root named in every compile's argv. hipcc builds with the clang of
+    // the root its `--rocm-path` names, not its own, so this is the
+    // compiler's own root whenever that is complete.
+    let device_root = resolved_hipcc
+        .as_deref()
+        .and_then(hipfire_config::rocm::compile_root);
 
     // HIPFIRE_NO_DEVICE_COMPILER=1 makes the engine behave as if no device
     // compiler exists, so pre-compiled blobs are used verbatim instead of
@@ -579,22 +593,218 @@ fn probe_device_compiler() -> DeviceCompilerProbe {
         .as_ref()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let toolchain_id = hipcc_out
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
+    let version_of = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let toolchain_id = match &hipcc_out {
+        Some(plain) if has_hipcc => {
+            // A root other than the compiler's own (a split install whose
+            // compiler prefix has no headers) can swap the clang behind the
+            // same version line; probe the version as the compiles run it.
+            // Before compiles named the compiler's own root they named the
+            // selected runtime root when it was complete (and no root
+            // otherwise, so hipcc used its own). Where that root differs from
+            // today's, an existing cache holds objects another clang built
+            // under this version line.
+            let legacy_root =
+                hipfire_config::rocm::root().filter(|r| hipfire_config::rocm::is_complete_root(r));
+            let moved = matches!(
+                (&legacy_root, &device_root),
+                (Some(old), Some(new)) if !hipfire_config::rocm::paths_same_root(old, new)
+            );
+            let rooted = device_root
+                .as_deref()
+                .filter(|root| {
+                    moved || !hipfire_config::rocm::is_compiler_own_root(&hipcc_bin, root)
+                })
+                .map(|root| {
+                    let mut probe = Command::new(&hipcc_bin);
+                    probe
+                        .args(KernelCompiler::rocm_root_flags(root))
+                        .arg("--version");
+                    if let Some(env_root) = &rocm_env_root {
+                        probe.env("ROCM_PATH", env_root);
+                    }
+                    probe
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| version_of(&o))
+                        .unwrap_or_else(|| format!("unprobed --rocm-path={}", root.display()))
+                });
+            // hipcc builds with the clang `HIP_CLANG_PATH` names and clang links
+            // the device libraries `HIP_DEVICE_LIB_PATH` names, whatever root the
+            // flags name; the version line names neither. Name them when they are
+            // another compiler or library set than the compile root's own.
+            let plain_text = version_of(plain);
+            let env_dir = |var: &str| {
+                std::env::var_os(var)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
+            let used_clang = plain_text
                 .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .nth(1)
+                .unwrap_or("");
+            let clang_swapped = device_root
+                .as_deref()
+                .zip(env_dir("HIP_CLANG_PATH"))
+                .is_some_and(|(root, dir)| {
+                    env_clang_differs(root, &dir, used_clang, clang_version_line)
+                });
+            let device_libs = device_root
+                .as_deref()
+                .zip(env_dir("HIP_DEVICE_LIB_PATH"))
+                .and_then(|(root, dir)| env_device_libs_differ(root, &dir, bitcode_digest));
+            let identity = toolchain_identity(
+                &plain_text,
+                rooted
+                    .as_deref()
+                    .or(clang_swapped.then_some(plain_text.as_str())),
+                moved || clang_swapped,
+            );
+            match device_libs {
+                Some(digest) => format!("{identity} (device libraries {digest})"),
+                None => identity,
+            }
+        }
+        Some(plain) => version_of(plain)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        None => String::new(),
+    };
     DeviceCompilerProbe {
         hipcc_bin,
         rocm_env_root,
+        device_root,
         has_hipcc,
         toolchain_id,
         disabled,
+    }
+}
+
+/// Where hipcc finds clang under a ROCm root when `HIP_CLANG_PATH` is unset.
+const ROOT_CLANGS: &[&str] = &["lib/llvm/bin/clang", "llvm/bin/clang"];
+
+/// Where clang finds the device libraries under a ROCm root when
+/// `HIP_DEVICE_LIB_PATH` is unset.
+const ROOT_DEVICE_LIBS: &[&str] = &["amdgcn/bitcode", "lib/llvm/amdgcn/bitcode"];
+
+/// Whether `HIP_CLANG_PATH` (`clang_dir`) makes hipcc build with another
+/// compiler than the clang the compile root `root` supplies. `used` is the
+/// clang line hipcc reports with the environment applied; `version_line` runs
+/// `<clang> --version`. A root without a clang of its own has nothing to swap
+/// (such installs, Nix among them, name their clang only through the
+/// variable), and another file reporting the same build (a wrapper) is the
+/// same compiler.
+fn env_clang_differs(
+    root: &Path,
+    clang_dir: &Path,
+    used: &str,
+    version_line: impl Fn(&Path) -> Option<String>,
+) -> bool {
+    let Some(own) = ROOT_CLANGS
+        .iter()
+        .find_map(|clang| std::fs::canonicalize(root.join(clang)).ok())
+    else {
+        return false;
+    };
+    if std::fs::canonicalize(clang_dir.join("clang")).is_ok_and(|named| named == own) {
+        return false;
+    }
+    version_line(&own).is_none_or(|line| line.trim() != used.trim())
+}
+
+/// The first line of `<clang> --version`.
+fn clang_version_line(clang: &Path) -> Option<String> {
+    let output = Command::new(clang).arg("--version").output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    })
+}
+
+/// The digest of the device libraries `HIP_DEVICE_LIB_PATH` (`lib_dir`) names
+/// when they differ from the ones the compile root `root` supplies, by
+/// `digest` (or `unreadable <dir>`); `None` when they are the same directory or
+/// the same files, or the root has none of its own.
+fn env_device_libs_differ(
+    root: &Path,
+    lib_dir: &Path,
+    digest: impl Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    let own = ROOT_DEVICE_LIBS
+        .iter()
+        .find_map(|dir| std::fs::canonicalize(root.join(dir)).ok())?;
+    if std::fs::canonicalize(lib_dir).is_ok_and(|named| named == own) {
+        return None;
+    }
+    let named = digest(lib_dir);
+    if named.is_some() && named == digest(&own) {
+        return None;
+    }
+    Some(named.unwrap_or_else(|| format!("unreadable {}", lib_dir.display())))
+}
+
+/// SHA-256 over the sorted names and contents of the `.bc` files in `dir`;
+/// `None` when it cannot be read or holds none.
+fn bitcode_digest(dir: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bc"))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    for file in &files {
+        hasher.update(file.file_name()?.as_encoded_bytes());
+        hasher.update([0]);
+        hasher.update(std::fs::read(file).ok()?);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// JIT toolchain identity from `hipcc --version` (`plain`) and, when the
+/// compiles name a root other than the compiler's own, `hipcc --version` run
+/// with that root's flags (`rooted`). `moved`: the compiles name another root
+/// than the selected runtime root, which is what they named before they
+/// followed the compiler.
+///
+/// Only the first two lines (HIP version, clang version) are compared:
+/// install paths further down differ between equal compilers.
+///
+/// The identity stays the plain first line, which every single-root install
+/// and every existing cache and exactness row is keyed by, unless the rooted
+/// run reports a different compiler (hipcc builds with another clang than the
+/// version line names) or the root moved (an existing cache may hold objects
+/// another clang built under this version line). Then the rooted lines are
+/// appended, so those objects get their own key and no version-line claim
+/// matches them.
+fn toolchain_identity(plain: &str, rooted: Option<&str>, moved: bool) -> String {
+    let head = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let first = plain.lines().next().unwrap_or("").trim();
+    match rooted.map(head) {
+        Some(rooted) if moved || rooted != head(plain) => {
+            format!("{first} (compiles with {rooted})")
+        }
+        _ => first.to_string(),
     }
 }
 
@@ -678,6 +888,7 @@ impl KernelCompiler {
         let DeviceCompilerProbe {
             hipcc_bin,
             rocm_env_root,
+            device_root,
             has_hipcc,
             toolchain_id,
             ..
@@ -715,6 +926,7 @@ impl KernelCompiler {
             has_hipcc,
             hipcc_bin,
             rocm_env_root,
+            device_root,
             extra_flags,
             gfx1151_cumode_modules,
             toolchain_id,
@@ -1378,8 +1590,13 @@ impl KernelCompiler {
             let obj = scratch.join(format!("{PROBE_STEM}.hsaco"));
             std::fs::write(&src, PROBE_SOURCE)
                 .map_err(|e| format!("cannot write {}: {e}", src.display()))?;
-            let passthrough =
-                Self::hipcc_passthrough(PROBE_STEM, PROBE_SOURCE, &self.extra_flags, &[]);
+            let passthrough = Self::hipcc_passthrough(
+                self.device_root.as_deref(),
+                PROBE_STEM,
+                PROBE_SOURCE,
+                &self.extra_flags,
+                &[],
+            );
             let args = Self::direct_hipcc_args(&self.arch, &src, &obj, passthrough);
             let run = |leading: &[&str], tail: &[String]| -> Result<std::process::Output, String> {
                 let mut cmd = Command::new(&self.hipcc_bin);
@@ -1480,6 +1697,7 @@ impl KernelCompiler {
         obj_path: &Path,
     ) -> Vec<String> {
         let passthrough = Self::hipcc_passthrough(
+            self.device_root.as_deref(),
             module,
             source,
             &self.extra_flags,
@@ -1500,6 +1718,12 @@ impl KernelCompiler {
         self.rocm_env_root.as_deref()
     }
 
+    /// ROCm root every compile names with `--rocm-path`/`--hip-path`/`-I`;
+    /// hipcc builds with this root's clang and headers.
+    pub fn device_root(&self) -> Option<&Path> {
+        self.device_root.as_deref()
+    }
+
     /// Compile `source` exactly as the JIT does, but write the source to
     /// `src_path` and the object to `obj_path` instead of the unique cache
     /// temporaries. hipcc names the `__hip_cuid_*` marker after the input
@@ -1517,6 +1741,7 @@ impl KernelCompiler {
         Self::hipcc_compile_to(
             &self.hipcc_bin,
             self.rocm_env_root.as_deref(),
+            self.device_root.as_deref(),
             &self.arch,
             src_path,
             obj_path,
@@ -1735,6 +1960,7 @@ impl KernelCompiler {
         Self::hipcc_compile_publish(
             &self.hipcc_bin,
             self.rocm_env_root.as_deref(),
+            self.device_root.as_deref(),
             &self.arch,
             &self.cache_dir,
             name,
@@ -1773,6 +1999,7 @@ impl KernelCompiler {
         Self::hipcc_compile_publish(
             &self.hipcc_bin,
             self.rocm_env_root.as_deref(),
+            self.device_root.as_deref(),
             &self.arch,
             &self.cache_dir,
             name,
@@ -1906,6 +2133,7 @@ impl KernelCompiler {
 
     /// Build hipcc passthrough flags (include paths, extras, module, per-kernel).
     fn hipcc_passthrough(
+        device_root: Option<&Path>,
         name: &str,
         source: &str,
         extra_flags: &str,
@@ -1918,9 +2146,10 @@ impl KernelCompiler {
         // fails with "file not found". Add well-known candidates as -I flags;
         // existence-checked so wrong paths on other distros don't leak in.
         //
-        // The include path comes from the same selected root as hipcc and the
-        // runtime. Do not separately prepend ambient HIP_PATH or /opt/rocm:
-        // either could belong to another side-by-side ROCm version.
+        // The include path comes from the same root as the compile flags
+        // (`device_root`, see `hipfire_config::rocm::compile_root`). Do not
+        // separately prepend ambient HIP_PATH or /opt/rocm: either could
+        // belong to another side-by-side ROCm version.
         //
         // Tell the device compiler where ROCm is rather than relying on its
         // self-relative probe. That probe needs marker files (`bin/.hipVersion`
@@ -1930,15 +2159,15 @@ impl KernelCompiler {
         // `/usr/include/math.h` instead of the HIP runtime wrapper. Only a
         // complete root is passed, so a shim directory can never be handed to
         // clang as authoritative; on a conventional install this resolves to
-        // the same path clang would have found by itself.
-        let selected_root = hipfire_config::rocm::root();
-        if let Some(root) = selected_root.as_ref() {
-            if hipfire_config::rocm::is_complete_root(root) {
-                passthrough.extend(Self::rocm_root_flags(root));
-            }
+        // the same path clang would have found by itself. hipcc builds with
+        // the clang under the root named here, so it is the compiler's own
+        // root whenever that is complete: the cache key's version line then
+        // names the compiler that built the object.
+        if let Some(root) = device_root {
+            passthrough.extend(Self::rocm_root_flags(root));
         }
         if let Some(candidate) =
-            selected_root.map(|root| root.join("include").to_string_lossy().into_owned())
+            device_root.map(|root| root.join("include").to_string_lossy().into_owned())
         {
             if Path::new(&candidate).join("hip/hip_runtime.h").exists() {
                 // Windows hipcc (hipcc.bat) re-tokenises its argv on the inner
@@ -1987,6 +2216,7 @@ impl KernelCompiler {
     fn hipcc_compile_to(
         hipcc_bin: &Path,
         rocm_env_root: Option<&Path>,
+        device_root: Option<&Path>,
         arch: &str,
         src_path: &Path,
         obj_path: &Path,
@@ -1999,7 +2229,8 @@ impl KernelCompiler {
             hip_bridge::HipError::new(0, &format!("failed to write kernel source: {e}"))
         })?;
 
-        let passthrough = Self::hipcc_passthrough(name, source, extra_flags, module_flags);
+        let passthrough =
+            Self::hipcc_passthrough(device_root, name, source, extra_flags, module_flags);
         let args = Self::direct_hipcc_args(arch, src_path, obj_path, passthrough);
 
         let mut cmd = Command::new(hipcc_bin);
@@ -2024,7 +2255,9 @@ impl KernelCompiler {
             // ROCm root it searched nor the component that would supply it, so
             // spell both out rather than leaving the user to guess.
             let hint = if stderr.contains("hip/hip_runtime.h") {
-                let root = hipfire_config::rocm::root();
+                let root = device_root
+                    .map(Path::to_path_buf)
+                    .or_else(hipfire_config::rocm::root);
                 let guidance = hipfire_config::rocm::install_guidance()
                     .into_iter()
                     .map(|line| format!("\n  {line}"))
@@ -2063,6 +2296,7 @@ impl KernelCompiler {
     fn hipcc_compile_publish(
         hipcc_bin: &Path,
         rocm_env_root: Option<&Path>,
+        device_root: Option<&Path>,
         arch: &str,
         cache_dir: &Path,
         name: &str,
@@ -2095,6 +2329,7 @@ impl KernelCompiler {
         let compile_result = Self::hipcc_compile_to(
             hipcc_bin,
             rocm_env_root,
+            device_root,
             arch,
             &src_path,
             &tmp_obj,
@@ -2344,6 +2579,7 @@ impl KernelCompiler {
             let cache_dir = self.cache_dir.clone();
             let hipcc_bin = self.hipcc_bin.clone();
             let rocm_env_root = self.rocm_env_root.clone();
+            let device_root = self.device_root.clone();
             let extra_flags = self.extra_flags.clone();
             let handle = thread::Builder::new()
                 .name("hipfire-jit".to_owned())
@@ -2359,6 +2595,7 @@ impl KernelCompiler {
                             Self::hipcc_compile_publish(
                                 &hipcc_bin,
                                 rocm_env_root.as_deref(),
+                                device_root.as_deref(),
                                 &arch,
                                 &cache_dir,
                                 &module.name,
@@ -2477,6 +2714,7 @@ mod tests {
             toolchain_id: toolchain_id.to_string(),
             hipcc_bin: PathBuf::from("hipcc"),
             rocm_env_root: None,
+            device_root: None,
             sched_profile_override: None,
             exactness_inputs: std::sync::OnceLock::new(),
         }
@@ -3010,6 +3248,108 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hip_clang_path_counts_only_when_it_swaps_the_roots_compiler() {
+        let root = temp_root("env_clang");
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
+        };
+        let rocm = root.join("rocm");
+        let own = rocm.join("lib/llvm/bin/clang");
+        write(&own);
+        let other_dir = root.join("other/bin");
+        write(&other_dir.join("clang"));
+        let own_canon = std::fs::canonicalize(&own).unwrap();
+        // `own_line` for the root's clang, `other_line` for any other file.
+        let lines = |own_line: &'static str, other_line: &'static str| {
+            let own_canon = own_canon.clone();
+            move |clang: &Path| {
+                let canon = std::fs::canonicalize(clang).ok()?;
+                let line = if canon == own_canon {
+                    own_line
+                } else {
+                    other_line
+                };
+                Some(line.to_owned())
+            }
+        };
+        let d6 = "AMD clang version 24.0.0git (llvm-project.git d6f6cb6)";
+        let bd = "AMD clang version 24.0.0git (llvm-project.git bdc3584)";
+        // The root's own clang named through the variable: nothing swapped.
+        assert!(!env_clang_differs(
+            &rocm,
+            &rocm.join("lib/llvm/bin"),
+            bd,
+            lines(bd, d6)
+        ));
+        // Another file of the same build (a wrapper): the same compiler.
+        assert!(!env_clang_differs(&rocm, &other_dir, bd, lines(bd, bd)));
+        // Another build: hipcc compiles with it, not with the root's clang.
+        assert!(env_clang_differs(&rocm, &other_dir, d6, lines(bd, d6)));
+        // The root's clang cannot be run: count it as swapped.
+        assert!(env_clang_differs(&rocm, &other_dir, d6, |_: &Path| None));
+        // A root without a clang of its own (a Nix clr): the variable is its only clang.
+        let bare = root.join("clr");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!env_clang_differs(&bare, &other_dir, d6, lines(bd, d6)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hip_device_lib_path_counts_only_when_its_libraries_differ() {
+        let root = temp_root("env_devlibs");
+        let lib = |dir: &str, body: &str| {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("ocml.bc"), body).unwrap();
+            path
+        };
+        let rocm = root.join("rocm");
+        let own = lib("rocm/amdgcn/bitcode", "16");
+        let copy = lib("copy", "16");
+        let other = lib("other", "17");
+        assert_eq!(env_device_libs_differ(&rocm, &own, bitcode_digest), None);
+        assert_eq!(env_device_libs_differ(&rocm, &copy, bitcode_digest), None);
+        assert_eq!(
+            env_device_libs_differ(&rocm, &other, bitcode_digest),
+            bitcode_digest(&other)
+        );
+        assert!(
+            env_device_libs_differ(&rocm, &root.join("missing"), bitcode_digest)
+                .is_some_and(|digest| digest.starts_with("unreadable"))
+        );
+        // A root without device libraries of its own: nothing to differ from.
+        assert_eq!(
+            env_device_libs_differ(&root.join("clr"), &other, bitcode_digest),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toolchain_identity_names_the_clang_a_foreign_root_supplies() {
+        // Measured outputs: 7.17's hipcc alone, and with 7.16's root flags.
+        let own = "HIP version: 7.17.26434-0000000\n\
+                   AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc3584)\n\
+                   InstalledDir: /a/lib/llvm/bin\n";
+        let foreign = "HIP version: 7.17.26434-0000000\n\
+                       AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb6)\n\
+                       InstalledDir: /b/lib/llvm/bin\n";
+        let plain = "HIP version: 7.17.26434-0000000";
+        // Single root, or a root that supplies the same compiler: the key every
+        // existing cache and exactness row uses.
+        assert_eq!(toolchain_identity(own, None, false), plain);
+        let relocated = own.replace("/a/", "/c/");
+        assert_eq!(toolchain_identity(own, Some(&relocated), false), plain);
+        // Another clang behind the same version line gets its own identity.
+        let split = toolchain_identity(own, Some(foreign), false);
+        assert!(split.starts_with(plain) && split != plain && split.contains("d6f6cb6"));
+        // Compiles that used to name another root: a new key even for the same clang.
+        let moved = toolchain_identity(own, Some(&relocated), true);
+        assert!(moved.starts_with(plain) && moved != plain && moved.contains("bdc3584"));
     }
 
     #[test]

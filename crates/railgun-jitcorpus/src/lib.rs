@@ -1142,7 +1142,7 @@ pub fn build(inventory: &Inventory, opts: &BuildOptions) -> Result<PathBuf> {
     let mut records = Vec::new();
     let mut rejected = Vec::new();
     let mut all_headers = BTreeSet::new();
-    let mut toolchain: Option<(String, Option<PathBuf>, String)> = None;
+    let mut toolchain: Option<(String, Option<PathBuf>, String, Option<PathBuf>)> = None;
     for arch in &opts.archs {
         let plan = plan(inventory, arch)?;
         let compiler = KernelCompiler::new(arch, plan.extra_flags.clone())
@@ -1161,11 +1161,18 @@ pub fn build(inventory: &Inventory, opts: &BuildOptions) -> Result<PathBuf> {
         )[0]
         .clone();
         match &toolchain {
-            Some((t, _, _)) if *t != id => {
+            Some((t, _, _, _)) if *t != id => {
                 return Err(format!("{arch}: toolchain {id} differs from {t}"))
             }
             Some(_) => {}
-            None => toolchain = Some((id, compiler.rocm_env_root().map(Path::to_path_buf), hipcc)),
+            None => {
+                toolchain = Some((
+                    id,
+                    compiler.rocm_env_root().map(Path::to_path_buf),
+                    hipcc,
+                    compiler.device_root().map(Path::to_path_buf),
+                ))
+            }
         }
         let dir = build_dir.join(arch);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1278,12 +1285,18 @@ pub fn build(inventory: &Inventory, opts: &BuildOptions) -> Result<PathBuf> {
             &mut rejected,
         )?;
     }
-    let (id, rocm_env_root, hipcc) = toolchain.ok_or("no arch selected")?;
+    let (id, rocm_env_root, hipcc, device_root) = toolchain.ok_or("no arch selected")?;
     let version = run(&hipcc, &["--version".into()], rocm_env_root.as_deref())?;
-    let clang_root = rocm_env_root
-        .clone()
-        .or_else(hipfire_config::rocm::root)
-        .ok_or("no ROCm root")?;
+    // The clang the compiles run is the one under the root their argv names.
+    let clang_root = device_root.ok_or_else(|| {
+        format!(
+            "no complete ROCm root for the device compiles: neither the install of {hipcc} nor \
+             the selected runtime root ({}) has include/hip/hip_runtime.h",
+            hipfire_config::rocm::root()
+                .map(|root| root.display().to_string())
+                .unwrap_or_else(|| "none resolved".to_owned())
+        )
+    })?;
     let clang = std::fs::canonicalize(clang_root.join("lib/llvm/bin/clang"))
         .map_err(|e| format!("clang: {e}"))?;
     let clang_sha256 =
