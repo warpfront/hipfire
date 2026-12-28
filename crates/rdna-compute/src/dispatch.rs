@@ -6915,6 +6915,31 @@ impl Gpu {
         Ok(ptr)
     }
 
+    /// Rebuild an existing BF16->F16 shadow in place after `weight` was overwritten in place
+    /// (diagnostic / greedy-gate tool only). No-op if not cached.
+    pub fn refresh_bf16_f16_shadow(
+        &mut self,
+        weight: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let key = weight.buf.as_ptr() as usize;
+        let dst = if let Some(state) = self.shadow_borrow.as_ref() {
+            let need = m
+                .checked_mul(k)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| HipError::new(0, "refresh_bf16_f16_shadow: shadow too large"))?;
+            state.f16_lookup(key, need).ok().map(|p| p as *mut c_void)
+        } else {
+            self.fp16_shadow_cache.get(&key).map(|s| s.buf.as_ptr())
+        };
+        if let Some(dst_ptr) = dst {
+            self.launch_bf16_to_f16(weight.buf.as_ptr(), dst_ptr, m * k)?;
+        }
+        Ok(())
+    }
+
     /// Launch `convert_bf16_to_f16` over `n` elements from `src` into `dst` on the current
     /// stream (the lazy shadow builder and the borrowed-region rebuild share it).
     fn launch_bf16_to_f16(

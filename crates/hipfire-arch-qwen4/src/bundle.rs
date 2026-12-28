@@ -8750,6 +8750,110 @@ impl Qwen4Bundle {
         Ok(())
     }
 
+    /// Snapshot the resident BF16 `(gate, up, down, gate_scalar)` raw bytes of trunk MoE
+    /// `layer`'s `shared_expert` to host RAM.
+    pub fn snapshot_shared_expert_bytes(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let download = |tref: &crate::weights::TensorRef, name: &str| -> Result<Vec<u8>, String> {
+            let t = self.weights.resident(tref).map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; t.buf.size()];
+            gpu.memcpy_dtoh_auto(&mut raw, &t.buf)
+                .map_err(|e| format!("L{layer:02} shared {name} d2h: {e}"))?;
+            Ok(raw)
+        };
+        Ok((
+            download(&moe_w.shared_gate, "gate")?,
+            download(&moe_w.shared_up, "up")?,
+            download(&moe_w.shared_down, "down")?,
+            download(&moe_w.shared_gate_scalar, "gate_scalar")?,
+        ))
+    }
+
+    /// Overwrite the resident BF16 `shared_expert` tensors of trunk MoE `layer` in-place
+    /// and refresh any cached INT8 (`shared_i8`) and F16 (`fp16_shadow_cache`) shadows in-place.
+    /// Allocates zero extra VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn overwrite_shared_expert_bytes(
+        &mut self,
+        gpu: &mut Gpu,
+        layer: usize,
+        gate_raw: &[u8],
+        up_raw: &[u8],
+        down_raw: &[u8],
+        scalar_raw: &[u8],
+    ) -> Result<(), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gate = self
+            .weights
+            .resident(&moe_w.shared_gate)
+            .map_err(|e| e.to_string())?;
+        let up = self
+            .weights
+            .resident(&moe_w.shared_up)
+            .map_err(|e| e.to_string())?;
+        let down = self
+            .weights
+            .resident(&moe_w.shared_down)
+            .map_err(|e| e.to_string())?;
+        let scalar = self
+            .weights
+            .resident(&moe_w.shared_gate_scalar)
+            .map_err(|e| e.to_string())?;
+        for (name, raw, t) in [
+            ("gate", gate_raw, gate),
+            ("up", up_raw, up),
+            ("down", down_raw, down),
+            ("gate_scalar", scalar_raw, scalar),
+        ] {
+            if raw.len() != t.buf.size() {
+                return Err(format!(
+                    "L{layer:02} shared {name} overwrite size {} != resident {}",
+                    raw.len(),
+                    t.buf.size()
+                ));
+            }
+            gpu.memcpy_htod_auto(&t.buf, raw)
+                .map_err(|e| format!("L{layer:02} shared {name} h2d: {e}"))?;
+        }
+        let shared_inter = self.config.shared_expert_intermediate_size;
+        let hidden = self.config.hidden_size;
+        if gpu.qwen4_shared_i8_enabled() {
+            let sw = rdna_compute::shared_i8::SharedI8Weights {
+                gate,
+                up,
+                down,
+                intermediate: shared_inter,
+                hidden,
+                down_rows: hidden,
+            };
+            gpu.refresh_shared_i8_shadow(&sw)
+                .map_err(|e| format!("L{layer:02} refresh_shared_i8_shadow: {e}"))?;
+        }
+        gpu.refresh_bf16_f16_shadow(gate, shared_inter, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(gate): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(up, shared_inter, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(up): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(down, hidden, shared_inter)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(down): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(scalar, 1, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(scalar): {e}"))?;
+        Ok(())
+    }
+
     /// Download the final residual streams `[rows, branches * hidden]` left in
     /// `execution.scratch.streams` after `forward_chunk`, returning packed BF16 `u16`s.
     pub fn download_final_streams_bf16(&self, gpu: &Gpu, rows: usize) -> Result<Vec<u16>, String> {

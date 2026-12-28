@@ -3437,6 +3437,17 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             min_gain,
             &pin,
         ),
+        ("greedy-gate-shared", Some(model), None, Some(ref_path), Some(output)) => {
+            greedy_gate_shared(
+                &model,
+                &ref_path,
+                &output,
+                max_chunks,
+                &probe_specs,
+                min_gain,
+                &pin,
+            )
+        }
         ("dump-final-streams", Some(model), None, Some(ref_path), Some(output)) => {
             dump_final_streams(&model, &ref_path, &output, max_chunks, &pin)
         }
@@ -4375,6 +4386,200 @@ fn greedy_gate(
     }
     eprintln!(
         "greedy-gate DONE: {accepted}/{n_layers} layers accepted, live KLD {base_kld:.6} -> {live_kld:.6} ({:+.6}) -> {}",
+        live_kld - base_kld,
+        output.display()
+    );
+    Ok(())
+}
+
+/// Sequential live-student greedy gate over BF16 `shared_expert` compensation arms.
+/// Each `--spec LABEL:DIR` points to a root directory containing `L{layer:02}/` with
+/// any subset of `{gate_proj,up_proj,down_proj,shared_expert_gate}.bf16` (omitted files
+/// keep the layer's original tensor). Refreshes INT8 and F16 shadows in-place on every swap
+/// and commits the winning arm permanently onto the live student iff it lowers dev KLD by
+/// more than `min_gain`.
+fn greedy_gate_shared(
+    model: &Path,
+    ref_path: &Path,
+    output: &Path,
+    max_chunks: Option<usize>,
+    specs: &[String],
+    min_gain: f64,
+    pin: &HotsetPin,
+) -> Result<(), String> {
+    if specs.is_empty() {
+        return Err("greedy-gate-shared requires at least one --spec LABEL:DIR".into());
+    }
+    let parsed_specs: Vec<(String, PathBuf)> = specs
+        .iter()
+        .map(|s| {
+            let (label, dir) = s
+                .split_once(':')
+                .ok_or_else(|| format!("bad --spec `{s}`: expected LABEL:DIR"))?;
+            Ok((label.to_string(), PathBuf::from(dir)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let reference = KldRef::open(ref_path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(ref_path).map_err(|e| e.to_string())?;
+    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let h = &reference.header;
+    let (n_ctx, window) = (h.n_ctx, h.window);
+    let n_chunk = h.n_chunk.min(max_chunks.unwrap_or(h.n_chunk));
+    let tokens = reference.tokens(&mmap).map_err(|e| e.to_string())?;
+    let (from, to) = (window.score_from, window.score_to);
+
+    let mut ref_blocks: Vec<Vec<TopKBlock>> = Vec::with_capacity(n_chunk);
+    for c in 0..n_chunk {
+        let mut cb = Vec::with_capacity(to - from);
+        for i in 0..(to - from) {
+            let b = reference.block(&mmap, c, i).map_err(|e| e.to_string())?;
+            cb.push(TopKBlock {
+                residual_logprob: b.residual_logprob,
+                top: b.top.to_vec(),
+            });
+        }
+        ref_blocks.push(cb);
+    }
+
+    const KLD_S1_MAX_SEQ: usize = hipfire_arch_qwen4::slowlink_admission::S1_WINDOW_ROWS;
+    let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
+    let mut m = Model::load_for_route(model, max_seq, n_ctx, None, pin, false)?;
+
+    let eval_kld = |m: &mut Model| -> Result<(f64, f64), String> {
+        let (mut kld_sum, mut top1, mut scored) = (0.0f64, 0usize, 0usize);
+        for c in 0..n_chunk {
+            let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+            let mut rows = m.chunk_logits(chunk, Prefill::Whole)?;
+            rows.truncate(to * m.vocab);
+            rows.drain(..from * m.vocab);
+            for (i, block) in ref_blocks[c].iter().enumerate() {
+                let row = &rows[i * m.vocab..(i + 1) * m.vocab];
+                kld_sum += kld_from_block(block, row).map_err(|e| e.to_string())?;
+                let argmax = row
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx as u32);
+                top1 += usize::from(argmax == Some(block.top[0].0));
+                scored += 1;
+            }
+        }
+        Ok((kld_sum / scored as f64, top1 as f64 / scored as f64))
+    };
+
+    let t0 = Instant::now();
+    let (base_kld, base_top1) = eval_kld(&mut m)?;
+    let mut live_kld = base_kld;
+    let mut live_top1 = base_top1;
+    eprintln!(
+        "greedy-gate-shared base ({n_chunk} chunks, {:.1}s): KLD={base_kld:.6} top1={base_top1:.4}",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let n_layers = m.bundle.config.num_hidden_layers;
+    let mut per_layer = serde_json::Map::new();
+    let mut accepted = 0usize;
+
+    for layer in 0..n_layers {
+        let (orig_g, orig_u, orig_d, orig_s) =
+            m.bundle.snapshot_shared_expert_bytes(&m.gpu, layer)?;
+
+        let mut best_label = "base".to_string();
+        let mut best_kld = live_kld;
+        let mut best_top1 = live_top1;
+        let mut best_bytes: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+        let mut arm_scores = serde_json::Map::new();
+
+        for (label, root_dir) in &parsed_specs {
+            let ldir = root_dir.join(format!("L{layer:02}"));
+            if !ldir.is_dir() {
+                continue;
+            }
+            let load_or = |fname: &str, orig: &[u8]| -> Result<(Vec<u8>, bool), String> {
+                let p = ldir.join(fname);
+                if p.exists() {
+                    let b = std::fs::read(&p)
+                        .map_err(|e| format!("read {}: {e}", p.display()))?;
+                    Ok((b, true))
+                } else {
+                    Ok((orig.to_vec(), false))
+                }
+            };
+            let (cg, hg) = load_or("gate_proj.bf16", &orig_g)?;
+            let (cu, hu) = load_or("up_proj.bf16", &orig_u)?;
+            let (cd, hd) = load_or("down_proj.bf16", &orig_d)?;
+            let (cs, hs) = load_or("shared_expert_gate.bf16", &orig_s)?;
+            if !(hg || hu || hd || hs) {
+                continue;
+            }
+
+            let ts = Instant::now();
+            m.bundle
+                .overwrite_shared_expert_bytes(&mut m.gpu, layer, &cg, &cu, &cd, &cs)?;
+            let (kld, top1) = eval_kld(&mut m)?;
+            let dkld = kld - live_kld;
+            eprintln!(
+                "  L{layer:02} [{label}]: KLD={kld:.6} (dKLD={dkld:+.6} vs live={live_kld:.6}) top1={top1:.4} ({:.2}s)",
+                ts.elapsed().as_secs_f64()
+            );
+            arm_scores.insert(
+                label.clone(),
+                serde_json::json!({"kld": kld, "dkld": dkld, "top1": top1}),
+            );
+            if kld + min_gain < best_kld {
+                best_kld = kld;
+                best_top1 = top1;
+                best_label = label.clone();
+                best_bytes = Some((cg, cu, cd, cs));
+            }
+        }
+
+        if let Some((wg, wu, wd, ws)) = best_bytes {
+            m.bundle
+                .overwrite_shared_expert_bytes(&mut m.gpu, layer, &wg, &wu, &wd, &ws)?;
+            let delta = best_kld - live_kld;
+            live_kld = best_kld;
+            live_top1 = best_top1;
+            accepted += 1;
+            eprintln!(
+                "  => L{layer:02} COMMIT [{best_label}]: live KLD={live_kld:.6} ({delta:+.6}, total={:+.6})",
+                live_kld - base_kld
+            );
+        } else {
+            m.bundle.overwrite_shared_expert_bytes(
+                &mut m.gpu, layer, &orig_g, &orig_u, &orig_d, &orig_s,
+            )?;
+            eprintln!("  => L{layer:02} KEEP [base]: live KLD={live_kld:.6}");
+        }
+
+        per_layer.insert(
+            format!("{layer}"),
+            serde_json::json!({
+                "winner": best_label,
+                "live_kld": live_kld,
+                "live_top1": live_top1,
+                "arms": arm_scores,
+            }),
+        );
+        let out_obj = serde_json::json!({
+            "base_kld": base_kld,
+            "base_top1": base_top1,
+            "final_kld": live_kld,
+            "final_top1": live_top1,
+            "delta_kld": live_kld - base_kld,
+            "n_chunks": n_chunk,
+            "accepted_layers": accepted,
+            "per_layer": per_layer,
+        });
+        std::fs::write(
+            output,
+            serde_json::to_string_pretty(&out_obj).map_err(|e| e.to_string())? + "\n",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    eprintln!(
+        "greedy-gate-shared DONE: {accepted}/{n_layers} layers accepted, live KLD {base_kld:.6} -> {live_kld:.6} ({:+.6}) -> {}",
         live_kld - base_kld,
         output.display()
     );
