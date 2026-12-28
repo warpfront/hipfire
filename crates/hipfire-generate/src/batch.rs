@@ -3660,15 +3660,16 @@ pub fn batch_request_eligible_for_route(
 
 /// Daemon, at an image request: whether it joins the engine scheduler
 /// instead of the singleton vision route. Only a family whose lanes take
-/// image requests admits one ([`engine_lane_request_eligible`]), as an
-/// engine lane route, so this is [`batch_request_eligible_for_route`] of
-/// that route: the daemon's batch admission below then admits it too.
+/// image requests admits one ([`engine_lane_request_eligible`]), on an engine
+/// lane route, where a lone request enters the scheduler too (as a text
+/// request does, [`qwen4_lone_request_takes_lane_for`]): a request that
+/// waited for a queued peer would run its whole turn on the singleton route
+/// and the next arrival would find none either.
 pub fn image_joins_batch(
     msg: &serde_json::Value,
     m: &LoadedModel,
     vmm_batch: Option<VmmBatchParams>,
     continuous_batch_size: usize,
-    inbox: &mut DaemonInbox,
 ) -> bool {
     vmm_route_active(vmm_batch, m)
         && is_vmm_batch_request_eligible(
@@ -3677,7 +3678,6 @@ pub fn image_joins_batch(
             continuous_batch_size,
             parse_serve_continuous_batch(msg),
         )
-        && inbox.has_pending_batch_generate()
 }
 
 /// gfx942 single-device fn-lanes (P2): an eligible request that finds no peer queued waits up to
