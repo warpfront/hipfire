@@ -27,6 +27,9 @@ rdna-compute = { path = "../rdna-compute" }
 half.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+hip-bridge = { path = "../hip-bridge", features = ["test-resource-tracking"] }
+
 # GPU validation probe (see the module doc): loads only the vision tower out of
 # a checkpoint dir and encodes one image.
 [[example]]

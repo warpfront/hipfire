@@ -1030,6 +1030,7 @@ pub fn preflight_slot(
         // the daemon's own gate (`&& vl_path.is_some()` after the
         // vision-mode ladder resolves the sidecar) owns the residency truth.
         is_vl: vl_path.is_some(),
+        accepts_vision_sidecar: true,
         audio: true,
         video: true,
         vl_path,

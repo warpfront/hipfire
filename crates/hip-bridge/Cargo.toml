@@ -10,6 +10,8 @@ description = "Safe Rust FFI to AMD HIP/HSA runtime via dlopen"
 lab = []
 # Strict preallocated eager-HIP launch-event measurement; absent from production.
 kernel-timing = []
+# Opt-in handle accounting for GPU rollback tests. Never enabled by normal builds.
+test-resource-tracking = []
 
 [dependencies]
 hipfire-config = { path = "../hipfire-config" }

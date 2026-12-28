@@ -445,6 +445,8 @@ pub struct SlotModelPreflight {
     pub tokenizer: crate::tokenizer::Tokenizer,
     /// A vision tower will be resident.
     pub is_vl: bool,
+    /// This carrier can load an explicit vision sidecar supplied during admission.
+    pub accepts_vision_sidecar: bool,
     /// An audio tower will be resident (arch 18's `.vl` pack carries it next
     /// to the vision tower; every other arch answers `false`). Capability,
     /// not discovery: the load's sidecar gate turns it into residency.

@@ -14,14 +14,14 @@
 //! (`benchmarks/vision/comparison-2026-05-23.md`).
 //!
 //! Usage:
-//!   cargo run --release -p hipfire-arch-qwen35-embed --example vision_smoke -- \
-//!       <model_dir> <image.png>
+//!   cargo run --release -p hipfire-arch-qwen35-embed --features lab --example vision_smoke -- \
+//!       <model_dir> <image.png> [output.f32 [timed_repeats [vision_mode]]]
 
 use hipfire_arch_qwen35_embed::config::{config_from_metadata, parse_config};
 use hipfire_arch_qwen35_embed::vision::{encode_image, load_vision_weights};
 use hipfire_runtime::loader_api::ModelSource;
-use hipfire_runtime::model_source::ModelSource as _;
 use rdna_compute::Gpu;
+use std::time::Instant;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
@@ -57,7 +57,12 @@ fn main() -> Result<(), String> {
     let mut gpu = Gpu::init().map_err(|e| format!("gpu: {e:?}"))?;
     println!("gpu: {}", gpu.arch);
 
-    let weights = load_vision_weights(&mut gpu, &src, &cfg)?;
+    let mode = args
+        .get(5)
+        .map(String::as_str)
+        .unwrap_or_else(|| hipfire_config::vision_mode_default());
+    let weights = load_vision_weights(&mut gpu, &src, &cfg, mode)?;
+    println!("tower residency: {:?}", weights.residency());
     let (f, t) = gpu.hip.get_vram_info().unwrap_or((0, 0));
     println!(
         "tower weights loaded; VRAM {} MB free / {} MB",
@@ -78,10 +83,37 @@ fn main() -> Result<(), String> {
         "image -> {n} merged tokens ({}x{} patch grid, {}x{} merged), out_hidden {out_h}, absmax {absmax:.4}, nonfinite {bad}",
         grid_w, grid_h, grid_w / sms, grid_h / sms
     );
-    weights.free_gpu(&mut gpu);
-    if n == 0 || bad > 0 {
+    if n == 0 || bad > 0 || absmax == 0.0 {
         return Err("vision smoke FAILED".into());
     }
+    if let Some(path) = args.get(3) {
+        let raw: Vec<_> = merged.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(path, raw).map_err(|e| format!("{path}: {e}"))?;
+    }
+    let repeats = args
+        .get(4)
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|e| format!("timed_repeats: {e}"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    for i in 0..repeats {
+        let start = Instant::now();
+        let (out, rh, rw) = encode_image(&mut gpu, &weights, &cfg, &bytes)?;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if (rh, rw) != (grid_h, grid_w)
+            || out.len() != merged.len()
+            || !out
+                .iter()
+                .zip(&merged)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return Err(format!("vision repeat {i} differs from the first encode"));
+        }
+        println!("repeat {i}: {ms:.3} ms, bit_exact=true");
+    }
+    weights.free_gpu(&mut gpu);
     println!("vision smoke PASSED");
     Ok(())
 }

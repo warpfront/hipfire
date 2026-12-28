@@ -1470,6 +1470,21 @@ fn main() {
                     let _ = stdout.flush();
                     continue;
                 }
+                // Both slot transitions below can retire the active owner before
+                // ordinary source admission. Refuse a missing required tower first.
+                let (vision_mode, vision_path, gated_off) = resolve_vision_ladder(&msg);
+                if slot_backend.is_some() || (experimental_multi_slot && model.is_some()) {
+                    let path = msg.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Err(e) = hipfire_loader::admission::check_inline_vision_replacement(
+                        path,
+                        &vision_mode,
+                        vision_path.as_deref(),
+                    ) {
+                        emit_uncorrelated_error(&mut stdout, None, &e, "validation", false, false);
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                }
                 if experimental_multi_slot {
                     // Experimental slot backend is an alternate model owner, not a batch-mode switch.
                     // Validate mutually exclusive knobs before any GPU work.
@@ -1649,12 +1664,8 @@ fn main() {
                     } else {
                         ResidentKvDiag::for_slot(slot_kv_requested)
                     };
-                    // Vision tower: the SAME ladder the ordinary arm applies
-                    // (`vision_mode=off` is a hard override). The slot engine
-                    // discovers the `.vl` sibling itself, so it has to be told
-                    // the mode — otherwise the documented text-only default
-                    // still pays the tower's ~1 GB on this route.
-                    let (slot_vision_mode, slot_vision, _) = resolve_vision_ladder(&msg);
+                    // Pass the resolved mode even when no sidecar is supplied:
+                    // the engine discovers .vl siblings itself unless mode is off.
                     match slots::SlotBackend::load(
                         path,
                         n_slots,
@@ -1669,8 +1680,8 @@ fn main() {
                         &slot_params.multi_slot_paged_backend,
                         slot_params.dflash_draft,
                         slot_params.dflash_required,
-                        &slot_vision_mode,
-                        slot_vision,
+                        &vision_mode,
+                        vision_path,
                         slot_params.max_batch_tokens,
                     ) {
                         Ok(backend) => {
@@ -1936,18 +1947,6 @@ fn main() {
                     }
                     raw_draft
                 };
-                // Vision-tower sidecars use the same override ladder as the
-                // DFlash draft: non-empty `HIPFIRE_VISION_SIDECAR` wins over
-                // `params.vision`; explicitly EMPTY opts out; unset uses the
-                // request as sent. Admission and the carrier validate tower
-                // data and choose the architecture's supported residency.
-                //
-                // `vision_mode=off` skips even an explicit sidecar, so direct
-                // daemon clients receive the same allocation opt-out as CLI
-                // clients. Both load arms use `resolve_vision_ladder`, which
-                // takes an omitted mode from `hipfire_config::vision_mode_default()`.
-                let (vision_mode, vision_path, gated_off) = resolve_vision_ladder(&msg);
-                vision_gated_off = gated_off;
                 // Gemma 4 EAGLE drafter (arch-22 `gemma4_unified_assistant`).
                 // Deliberately a SEPARATE param from `params.draft` (the
                 // qwen3.5 DFlash knob) so a DFlash .hfq can never be routed
@@ -2411,6 +2410,7 @@ fn main() {
                     rdna_compute::load_phases::ns_since(open_admission_started),
                     0,
                 );
+                vision_gated_off = gated_off;
                 // The continuous-batch request staged after this load, so a
                 // Qwen4 expert-parallel load reserves the lane store's bytes
                 // before it splits the experts: the native-MTP lane store

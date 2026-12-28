@@ -1171,6 +1171,29 @@ impl UnitPlan {
         }
         Ok(Self::new(parts))
     }
+
+    fn from_f16_loader(
+        specs: Vec<PartSpec>,
+        load: &mut impl FnMut(&str) -> HipResult<Vec<u8>>,
+    ) -> HipResult<Self> {
+        let mut parts = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let bytes = load(&spec.name)?;
+            let expected = spec.rows * spec.cols * F16_BYTES;
+            if bytes.len() != expected {
+                return Err(HipError::new(
+                    1,
+                    &format!(
+                        "{}: converted F16 payload is {} bytes, expected {expected}",
+                        spec.name,
+                        bytes.len(),
+                    ),
+                ));
+            }
+            parts.push((spec, HostSrc::Owned(bytes)));
+        }
+        Ok(Self::new(parts))
+    }
 }
 
 /// Offsets of consecutive regions, each [`STAGE_ALIGN`]-aligned, and the end
@@ -1547,6 +1570,28 @@ impl TowerStream {
             .into_iter()
             .map(|specs| UnitPlan::open(hfq, specs))
             .collect::<HipResult<Vec<_>>>()?;
+        Self::from_units(units, gpu)
+    }
+
+    /// Stage a tower whose source needs its own conversion to packed F16.
+    /// `load` receives the canonical `model.visual.*` name and must return
+    /// little-endian F16 bytes with no row padding, numerically identical to
+    /// that source's resident upload. Converted matrices stay in host RAM;
+    /// device residency is still bounded by the same two staging slots.
+    pub fn from_f16_loader(
+        config: &VisionConfig,
+        gpu: &mut Gpu,
+        fc2_ld: usize,
+        mut load: impl FnMut(&str) -> HipResult<Vec<u8>>,
+    ) -> HipResult<Self> {
+        let units = unit_specs(config, fc2_ld)
+            .into_iter()
+            .map(|specs| UnitPlan::from_f16_loader(specs, &mut load))
+            .collect::<HipResult<Vec<_>>>()?;
+        Self::from_units(units, gpu)
+    }
+
+    fn from_units(units: Vec<UnitPlan>, gpu: &mut Gpu) -> HipResult<Self> {
         let slot_bytes = units
             .iter()
             .map(|u| u.bytes)
@@ -2312,6 +2357,61 @@ mod tests {
         );
         assert_eq!(dtypes(&specs[28]), [DType::Raw]);
         assert_eq!(dtypes(&unit_specs(&cfg, 4304)[0])[3], DType::Raw);
+    }
+
+    #[test]
+    fn converted_host_source_checks_extent_and_preserves_packed_bytes() {
+        let packed = packed_rows(2, 6);
+        let plan = UnitPlan::from_f16_loader(vec![part_spec("converted", 2, 6, 8)], &mut |name| {
+            assert_eq!(name, "converted");
+            Ok(packed.clone())
+        })
+        .unwrap();
+        let mut dst = vec![0xAA; plan.bytes];
+        fill_unit(&plan, &mut dst).unwrap();
+        for row in 0..2 {
+            assert_eq!(
+                &dst[row * 16..row * 16 + 12],
+                &packed[row * 12..row * 12 + 12]
+            );
+            assert_eq!(&dst[row * 16 + 12..row * 16 + 16], &[0; 4]);
+        }
+        for len in [0, packed.len() - 1, packed.len() + 1] {
+            let err = UnitPlan::from_f16_loader(vec![part_spec("bad", 2, 6, 8)], &mut |_| {
+                Ok(vec![0; len])
+            })
+            .err()
+            .unwrap();
+            assert!(err.message.contains("bad"));
+            assert!(err.message.contains("expected 24"));
+        }
+        let err = UnitPlan::from_f16_loader(vec![part_spec("missing", 2, 6, 8)], &mut |_| {
+            Err(HipError::new(1, "missing source"))
+        })
+        .err()
+        .unwrap();
+        assert!(err.message.contains("missing source"));
+    }
+
+    #[test]
+    fn embedding_tower_staging_is_bounded_by_the_merger_not_depth() {
+        let mut cfg = config_27b();
+        cfg.hidden_size = 768;
+        cfg.mlp_dim = 3072;
+        cfg.num_layers = 12;
+        cfg.out_hidden_size = 1024;
+        let specs = unit_specs(&cfg, cfg.mlp_dim);
+        let bytes: Vec<usize> = specs
+            .iter()
+            .map(|unit| {
+                stage_offsets(&unit.iter().map(PartSpec::region_bytes).collect::<Vec<_>>()).1
+            })
+            .collect();
+        assert_eq!(specs.len(), 14);
+        assert_eq!(bytes.iter().max().copied(), Some(18 << 20));
+        assert_eq!(bytes.iter().sum::<usize>(), 186 << 20);
+        assert_eq!(specs[0][3].pitch, cfg.mlp_dim);
+        assert_eq!(specs[0][3].dtype, DType::Raw);
     }
 
     #[test]

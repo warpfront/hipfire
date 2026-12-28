@@ -31,27 +31,35 @@ impl GdnEncodeState {
         let s_elems =
             cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         let conv_elems = (cfg.gdn_key_dim() * 2 + cfg.gdn_value_dim()) * (cfg.conv_kernel_dim - 1);
-        let mut s_matrices = Vec::with_capacity(n_linear);
-        let mut conv_states = Vec::with_capacity(n_linear);
-        for _ in 0..n_linear {
-            let s = gpu
-                .alloc_tensor(&[s_elems], DType::F32)
-                .map_err(|e| format!("qwen35-embed: alloc S matrix: {e:?}"))?;
-            gpu.zero_f32(&s)
-                .map_err(|e| format!("qwen35-embed: zero S matrix: {e:?}"))?;
-            let c = gpu
-                .alloc_tensor(&[conv_elems], DType::F32)
-                .map_err(|e| format!("qwen35-embed: alloc conv ring: {e:?}"))?;
-            gpu.zero_f32(&c)
-                .map_err(|e| format!("qwen35-embed: zero conv ring: {e:?}"))?;
-            s_matrices.push(s);
-            conv_states.push(c);
-        }
-        Ok(Self {
-            s_matrices,
-            conv_states,
+        let mut state = Self {
+            s_matrices: Vec::with_capacity(n_linear),
+            conv_states: Vec::with_capacity(n_linear),
             n_linear_layers: n_linear,
-        })
+        };
+        let initialized = (|| {
+            for _ in 0..n_linear {
+                let s = gpu
+                    .alloc_tensor(&[s_elems], DType::F32)
+                    .map_err(|e| format!("qwen35-embed: alloc S matrix: {e:?}"))?;
+                let initialized = gpu.zero_f32(&s);
+                state.s_matrices.push(s);
+                initialized.map_err(|e| format!("qwen35-embed: zero S matrix: {e:?}"))?;
+                let c = gpu
+                    .alloc_tensor(&[conv_elems], DType::F32)
+                    .map_err(|e| format!("qwen35-embed: alloc conv ring: {e:?}"))?;
+                let initialized = gpu.zero_f32(&c);
+                state.conv_states.push(c);
+                initialized.map_err(|e| format!("qwen35-embed: zero conv ring: {e:?}"))?;
+            }
+            Ok(())
+        })();
+        match initialized {
+            Ok(()) => Ok(state),
+            Err(error) => {
+                state.free_gpu(gpu);
+                Err(error)
+            }
+        }
     }
 
     pub fn free_gpu(self, gpu: &mut Gpu) {

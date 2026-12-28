@@ -363,6 +363,18 @@ pub trait Carrier: Send + Sync {
         Err(format!("{}: no multi-slot engine", self.name()))
     }
 
+    /// Read-only admission for a carrier that only accepts inline vision
+    /// weights. Both model owners use this before retiring a live model.
+    /// None leaves discovery to the existing family and sidecar probes.
+    fn admit_inline_vision(
+        &self,
+        _src: &ModelSource,
+        _mode: &str,
+        _sidecar: Option<&str>,
+    ) -> Option<Result<bool, String>> {
+        None
+    }
+
     /// Slot-mode admission preflight for one of this carrier's checkpoints
     /// that the daemon's own (qwen35-HFQ-shaped) preflight cannot open — arch
     /// 17's encoder reads its geometry and tokenizer from HF/dir metadata, and
