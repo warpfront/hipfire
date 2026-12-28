@@ -850,6 +850,23 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
+        // An Inkling-2 request on a draft-attached load that may reach the
+        // last context row goes to the singleton before lane fitting: the
+        // singleton serves the whole budget (legacy) or refuses, and a lane
+        // would cut the budget by its trailer row.
+        if route == GenerationRoute::InklingAr
+            && !crate::dense::inkling_engine_turn_fits(
+                drafter.is_some(),
+                prompt.len(),
+                req.max_tokens,
+                inkling_capacity(m),
+            )
+        {
+            drop(_scope);
+            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            self.handoffs.push(handoff);
+            return Ok(());
+        }
         let qwen_inputs = (routes_per_request(route) && drafter.is_some())
             .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
@@ -1409,10 +1426,12 @@ fn admit_lane_budget(
         max_tokens,
         max_seq,
         |n, used, cap| match route {
-            // Gemma 4 emits two fewer tokens than legacy at the cap; Inkling-2
-            // fits as its engine singleton does (`context_fit`).
-            GenerationRoute::Gemma4Ar | GenerationRoute::InklingAr => {
-                n.min(cap.saturating_sub(used))
+            // Gemma 4 emits two fewer tokens than legacy at the cap.
+            GenerationRoute::Gemma4Ar => n.min(cap.saturating_sub(used)),
+            // Inkling-2 fits as its singleton does: `max_tokens_fit` on the
+            // prompt, then the engine's context fit (`context_fit`).
+            GenerationRoute::InklingAr => {
+                fit_max_tokens_if(fit, n, prompt_len, cap).min(cap.saturating_sub(used))
             }
             // The singleton fits on the prompt alone; admission still checks the trailer.
             GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
@@ -1449,6 +1468,14 @@ fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> boo
         .saturating_add(max_tokens)
         .saturating_add(crate::common::FIT_MAX_TOKENS_MARGIN)
         >= max_seq
+}
+
+/// The context capacity of an Inkling-2 load: its GPU state's rows.
+fn inkling_capacity(m: &LoadedModel) -> usize {
+    m.inkling2()
+        .and_then(|bundle| bundle.gpu_state.as_ref().map(|state| state.max_seq))
+        .unwrap_or(m.max_seq)
+        .min(m.max_seq)
 }
 
 /// Greedy n-gram-only gate for speculative routes that have no sampled or
@@ -1525,12 +1552,7 @@ fn speculative(
         ) {
             return Err(Some(reason.to_owned()));
         }
-        let capacity = m
-            .inkling2()
-            .and_then(|bundle| bundle.gpu_state.as_ref().map(|state| state.max_seq))
-            .unwrap_or(m.max_seq)
-            .min(m.max_seq);
-        if !crate::dense::inkling_spec_engine_fits(prompt_len, budget, capacity) {
+        if !crate::dense::inkling_spec_engine_fits(prompt_len, budget, inkling_capacity(m)) {
             return Err(Some(
                 "the speculative request may reach the last context row".into(),
             ));
@@ -5683,5 +5705,52 @@ mod tests {
                 .as_deref(),
             Some("the speculative request may reach the last context row")
         );
+    }
+
+    /// The composed lane admission of an Inkling-2 request on a draft-attached
+    /// load serves exactly what the singleton serves: a request that may reach
+    /// the last row goes to the singleton (legacy serves the whole budget or
+    /// refuses), every other request keeps its whole budget in a lane.
+    #[test]
+    fn inkling_lane_admission_serves_the_singleton_budget() {
+        let cap = 4096;
+        for fit in [false, true] {
+            for (prompt, requested) in [
+                (4000, 95),
+                (4000, 96),
+                (4000, 97),
+                (4095, 1),
+                (4095, 2),
+                (3000, 96),
+                (1, 4094),
+                (1, 4095),
+            ] {
+                // The singleton: fit, refuse, then the engine or legacy.
+                let budget = crate::common::fit_max_tokens_if(fit, requested, prompt, cap);
+                let refused = crate::dense::inkling_context_refusal(prompt, budget, cap).is_some();
+                let engine = crate::dense::inkling_engine_turn_fits(true, prompt, budget, cap);
+                let handoff = !crate::dense::inkling_engine_turn_fits(true, prompt, requested, cap);
+                let case = format!("fit={fit} {prompt}/{requested}");
+                if handoff {
+                    // The singleton decides; nothing a lane does matters.
+                    assert!(refused || !engine || requested > budget, "{case}");
+                    continue;
+                }
+                assert!(!refused && engine, "{case}");
+                assert_eq!(
+                    admit_lane_budget(GenerationRoute::InklingAr, fit, prompt, requested, cap, cap),
+                    Ok(budget),
+                    "{case}"
+                );
+            }
+        }
+        // The cases the review named all go to the singleton.
+        for (prompt, requested) in [(4000, 96), (4095, 1), (4000, 97)] {
+            assert!(!crate::dense::inkling_engine_turn_fits(
+                true, prompt, requested, cap
+            ));
+        }
+        // A load without a drafter keeps its AR lanes (the HIPF-574 context fit).
+        assert!(crate::dense::inkling_engine_turn_fits(false, 4095, 1, cap));
     }
 }

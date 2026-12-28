@@ -131,14 +131,14 @@ pub fn stage_continuous_batch(
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();
                 let qwen35 = m.qwen35().is_some();
-                let inkling2 = m.inkling2().is_some();
                 let drafter = speculator
                     .as_deref_mut()
                     // Qwen3.5 forks attached DFlash/MTP drafters into window
                     // lanes, so pass its drafter through even when req.spec is
-                    // false. Inkling-2 too: a drafter that forks no window lane
-                    // refuses the lanes, and the load stays sequential.
-                    .filter(|_| req.spec || qwen35 || inkling2)
+                    // false. Other families (Inkling-2) window only with
+                    // `serve.batch_spec`; without it their lanes run AR rows and
+                    // a speculative request verifies on the resident state.
+                    .filter(|_| req.spec || qwen35)
                     .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
                 let staged = m.state.as_deref_mut().and_then(|state| {
                     state.stage_engine_lanes(gpu, requested, req.sampled, drafter)

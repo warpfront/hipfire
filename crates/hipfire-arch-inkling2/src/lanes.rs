@@ -16,15 +16,17 @@
 //! lane's state swapped into the resident state, so a one-row lane step is the
 //! resident row of the same state (C1 == CN).
 //!
-//! **Window rows.** A load with a DFlash 2 or DSpark drafter stages window
-//! lanes: each lane holds a fork of the drafter's context
-//! ([`hipfire_runtime::dspark_core::CommittedWindowDrafter`]) and a journal
-//! arena ([`VerifyWindow::for_lane`]). One window epoch verifies the
-//! `[seed, drafts..]` blocks of all lanes in one exact forward
+//! **Window rows.** A load with a DFlash 2 or DSpark drafter (and
+//! `serve.batch_spec`) stages window lanes: each lane holds a fork of the
+//! drafter's context ([`hipfire_runtime::dspark_core::CommittedWindowDrafter`])
+//! and a journal arena ([`VerifyWindow::for_lane`]). Every window epoch goes
+//! to [`LaneStateFamily::verify_window_lanes`]. With `serve.batch_exact = off`
+//! and 2+ lanes, all blocks run as one window forward
 //! ([`forward_window_lanes`]): each row is bitwise the row of that lane's
-//! singleton window, and each lane keeps its accepted prefix from its journal.
-//! The verify is exact at any lane count and in every `serve.batch_exact`
-//! mode ([`LaneStateFamily::exact_window_verify`]).
+//! singleton window, but a block the singleton walks by C1 rows (every DSpark
+//! learned block, every one-row block) drifts, as on gfx1151 the window is not
+//! C1 (HIPF-2014). Otherwise each lane verifies as its singleton does, exactly.
+//! Each lane keeps its accepted prefix from its journal or its walk.
 //!
 //! A lane is never a conversation record: decode rows are not prefill rows
 //! ([`crate::session`]), so a finished lane is freed.
@@ -549,6 +551,11 @@ impl LaneStateFamily for Inkling2Bundle {
         Ok(())
     }
 
+    /// `true` routes every window epoch, a lone lane included, to
+    /// [`LaneStateFamily::verify_window_lanes`] (which picks a shared window
+    /// or the singleton's verify for each lane). It does not mean every verify
+    /// row is exact: [`Inkling2Bundle::engine_lanes_exact`] acks the shared
+    /// `off` window as not exact.
     fn exact_window_verify(&self) -> bool {
         true
     }

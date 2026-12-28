@@ -6679,7 +6679,11 @@ pub fn generate_lfm2moe(
 /// budgeted token, the last included, so positions `0..prompt + max_tokens`
 /// must fit the load's admitted `capacity` (the GPU state's `max_seq`; the
 /// forward runs every position below it, full-attention τ included).
-fn inkling_context_refusal(prompt: usize, max_tokens: usize, capacity: usize) -> Option<String> {
+pub(crate) fn inkling_context_refusal(
+    prompt: usize,
+    max_tokens: usize,
+    capacity: usize,
+) -> Option<String> {
     // saturating_add: an adversarially huge max_tokens must not wrap usize
     // and slip under the capacity.
     let needed = prompt.saturating_add(max_tokens);
@@ -6728,6 +6732,21 @@ mod inkling_context_refusal_tests {
 /// which serves the whole budget.
 pub(crate) fn inkling_spec_engine_fits(prompt: usize, max_tokens: usize, capacity: usize) -> bool {
     prompt.saturating_add(max_tokens).saturating_add(1) <= capacity
+}
+
+/// Whether an Inkling-2 turn runs on the engine without losing its last row.
+/// A draft-attached load keeps a request that may reach the last row on the
+/// legacy loop, speculative or AR (a penalized greedy turn): the engine keeps
+/// a trailer row, legacy serves the whole budget, as before the drafter's
+/// turns moved to the engine. A load without a drafter runs every AR turn on
+/// the engine (its context fit, HIPF-574).
+pub(crate) fn inkling_engine_turn_fits(
+    drafter: bool,
+    prompt: usize,
+    max_tokens: usize,
+    capacity: usize,
+) -> bool {
+    !drafter || inkling_spec_engine_fits(prompt, max_tokens, capacity)
 }
 
 #[cfg(test)]
@@ -7093,15 +7112,19 @@ pub fn generate_inkling(
     // batch route.
     let on_engine = crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr);
     if on_engine
-        && spec
-        && !inkling_spec_engine_fits(prompt_ids.len(), max_tokens, cap.min(m.max_seq))
+        && !inkling_engine_turn_fits(
+            m.speculator.is_some(),
+            prompt_ids.len(),
+            max_tokens,
+            cap.min(m.max_seq),
+        )
     {
         // The engine keeps a trailer row past the fitted budget; legacy serves
         // the whole budget the admission above granted.
         crate::engine::fell_back(
             id,
             crate::engine::Fallback::EngineToLegacy,
-            "the speculative request may reach the last context row",
+            "the request may reach the last context row",
         );
     } else if on_engine {
         let protocol = crate::engine::inkling::InklingWire {

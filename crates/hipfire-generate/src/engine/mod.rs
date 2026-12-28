@@ -480,6 +480,8 @@ fn capabilities(
                 | GenerationRoute::LfmSpec
                 | GenerationRoute::DotsOcr
                 | GenerationRoute::GlimmerSpec
+                // An Inkling-2 request verifies inside its AR route.
+                | GenerationRoute::InklingAr
         ) {
             Ok(())
         } else {

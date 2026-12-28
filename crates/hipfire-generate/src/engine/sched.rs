@@ -958,6 +958,14 @@ impl Scheduler {
         }
         self.cursor = (self.cursor + take) % lanes.len();
         if !windows.is_empty() {
+            // Reserve every seed before sharing the remaining rows among drafts
+            // (`serve.max_batch_tokens` counts verify rows; same rule as #1525).
+            let spare = b.row_budget().saturating_sub(rows.len() + windows.len());
+            let share = spare / windows.len();
+            let extra = spare % windows.len();
+            for (i, (_, drafts)) in windows.iter_mut().enumerate() {
+                *drafts = (*drafts).min(share + usize::from(i < extra));
+            }
             self.window_epoch(b, &windows, ended);
         }
         if rows.is_empty() {
@@ -1245,6 +1253,7 @@ mod tests {
         rows: usize,
         /// [`Batch::row_budget`].
         row_budget: usize,
+        verify_widths: Vec<Vec<usize>>,
         /// Enable `prefill_with_lanes` in `Fake`.
         mixed_enabled: bool,
         /// Enable adaptive `prompt_row_budget` (`active_lanes <= 1 || queued > 0 => MAX`).
@@ -1717,7 +1726,8 @@ mod tests {
         fn step_windows(&mut self, rows: &[(usize, usize)]) -> Result<Vec<Vec<u32>>, String> {
             self.calls
                 .push(Call::Windows(rows.iter().map(|r| r.0).collect()));
-            Ok(rows
+            let mut widths = Vec::new();
+            let windows = rows
                 .iter()
                 .map(|&(idx, drafts)| {
                     assert!(self.in_lane.contains_key(&idx));
@@ -1731,6 +1741,7 @@ mod tests {
                     let state = self.state.get_mut(&idx).unwrap();
                     state.push(self.seeds[&idx]);
                     let n = (drafts + 1).min(3);
+                    widths.push(n);
                     let mut committed = Vec::new();
                     for i in 0..n {
                         committed.push(pick(state));
@@ -1742,7 +1753,9 @@ mod tests {
                     self.last_window.insert(idx, committed.clone());
                     committed
                 })
-                .collect())
+                .collect();
+            self.verify_widths.push(widths);
+            Ok(windows)
         }
 
         /// The lane keeps the seed and the window's first `kept - 1` tokens
@@ -2392,6 +2405,44 @@ mod tests {
             .iter()
             .filter(|e| e.idx != 2)
             .all(|e| e.drafting.is_none()));
+    }
+
+    #[test]
+    fn window_seeds_and_drafts_share_the_row_budget() {
+        for (budget, widths) in [(2, [1, 1]), (3, [2, 1]), (4, [2, 2]), (6, [3, 3])] {
+            let mut b = fake(&[vec![1, 2], vec![3, 4]], 2, 2);
+            b.row_budget = budget;
+            b.sampled.clear();
+            b.spec = vec![0, 1];
+            b.windows = true;
+            let mut s = Scheduler::default();
+            s.admit(0);
+            s.admit(1);
+            run_all(&mut s, &mut b);
+            assert!(b.verify_widths.iter().any(|w| w == &widths));
+            assert!(b
+                .verify_widths
+                .iter()
+                .all(|w| w.iter().sum::<usize>() <= budget));
+        }
+    }
+
+    /// Four window lanes under a two-row budget: two lanes per epoch (the
+    /// backend caps `lane_rows` at the budget), each verifying its seed only.
+    #[test]
+    fn four_window_lanes_keep_a_two_row_budget() {
+        let mut b = fake(&[vec![1, 2], vec![3, 4], vec![5, 6], vec![7, 8]], 4, 2);
+        b.row_budget = 2;
+        b.sampled.clear();
+        b.spec = vec![0, 1, 2, 3];
+        b.windows = true;
+        let mut s = Scheduler::default();
+        for idx in 0..4 {
+            s.admit(idx);
+        }
+        run_all(&mut s, &mut b);
+        assert!(!b.verify_widths.is_empty());
+        assert!(b.verify_widths.iter().all(|w| w.iter().sum::<usize>() <= 2));
     }
 
     #[test]
