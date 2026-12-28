@@ -143,22 +143,30 @@ routed experts, as well as asymmetric `gate_up` vs `down` bit widths via `--bits
   extension (`0 = 4-bit`, `1 = W6`, `2 = W5`).
 * **Asymmetric AWQ alpha scoring:** when `down_bits != bits`, alpha selection minimizes the
   combined gate/up + down unfolded objective weighted by relative bit-width sensitivity rather
-  than down-only, and records `method.down_bits`, `method.awq_score`, and both matrix formats
-  in `L{LL}.receipt.json`.
+  than down-only, and records `method.down_bits`, `method.awq`, `method.awq_score`, and both
+  matrix formats in `L{LL}.receipt.json`.
 * **`--reuse-gate-up DIR`:** reuses `alpha` and solved `gate_up` codes from an existing
-  record directory and re-solves only `down_proj` at `--down-bits`. Refuses if `--awq-groups`
-  was set on the prior run or current run (per-group `sd` is not stored in `QXC1`), if the
-  prior layer receipt's `capture.train_receipt_sha256` disagrees with the current `--capture`,
-  or if the prior `gate_up` bit width disagrees with `--bits`.
+  record directory (rebuilding `sd` from the stored `f32` `alpha` and train Hessian) and
+  re-solves only `down_proj` at `--down-bits` (recording `0/0` for the unchanged `gate_up`
+  objectives and `test: null` in the reuse report). Refuses if `--awq-groups` was set on the
+  prior run or current run (per-group `sd` is not stored in `QXC1`), if `--force` is used with
+  `--out` pointing to the same directory as `--reuse-gate-up`, if the prior layer receipt's
+  `capture.train_receipt_sha256` disagrees with the current `--capture`, or if the prior
+  `gate_up` bit width disagrees with `--bits`.
 * **RCO layer maps & per-grid code directories:** `hipfire-quantize --qwen4-flash-next`
   accepts `--qwen4-layer-map FILE` (`<layers>: <gate_up> <down> [codes_dir]`),
   `--qwen4-grid-codes <grid>[_gu|_down]=<dir>`, and `--qwen4-expert-down-grid symmetric|w5|w6`.
-  Provenance in `hipfire_qwen4_expert_calibration` aggregates all selected record sets.
+  Loading layers whose `gate_up` and `down` bit widths differ requires the asymmetric expert
+  runtime dispatch in PR #1456 (the `#1449` runtime refuses mismatched pairs at load).
+  Provenance in `hipfire_qwen4_expert_calibration` counts each selected record once and hashes
+  `(layer, matrix, expert, record_sha256)`.
 * **1-pass MoE activation capture (`--hess-weights acts`):** `qwen4_kld hessian` can capture
   per-layer F16 routed hidden inputs, top-k IDs, and router weights (`L{LL}.acts`, magic `Q4AC`,
-  plus `L{LL}.json` written last). Capture refuses existing `.acts` or `.json` files, writes
-  atomically via `.partial`, and requires ~1.015 GiB host RAM per layer (~40.6 GiB for all 40
-  layers of 35B-A3B over 131K tokens in one pass).
+  plus `L{LL}.json` written last), using `--layers-per-pass 40` to capture all 40 layers in
+  one forward pass. Capture acquires an exclusive per-layer lock, refuses existing `.acts` or
+  `.json` files and empty splits, validates routing and finite/F16 values, writes atomically
+  via `.partial`, and produces ~0.507 GiB payload per layer (~20.29 GiB payload across all 40
+  layers of 35B-A3B for 131,072 tokens, or ~40.6 GiB payload for 262,144 tokens).
 
 ## Reproducing the published `qwen4-35b-a3b.mq4-xts`
 

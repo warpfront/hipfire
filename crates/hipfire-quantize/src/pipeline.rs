@@ -1170,12 +1170,14 @@ pub(crate) fn run() {
             eprintln!("error: --qwen4-flash-next --vision-only requires production component mode");
             std::process::exit(2);
         }
-        if args.qwen4_expert_codes.is_some()
+        if (args.qwen4_expert_codes.is_some()
+            || args.qwen4_layer_map.is_some()
+            || !args.qwen4_grid_codes.is_empty())
             && args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
         {
             eprintln!(
-                "error: --qwen4-expert-codes packs symmetric experts; \
-                 --qwen4-expert-grid asymmetric contradicts it"
+                "error: --qwen4-expert-codes, --qwen4-layer-map, and --qwen4-grid-codes pack \
+                 symmetric experts; --qwen4-expert-grid asymmetric contradicts them"
             );
             std::process::exit(2);
         }

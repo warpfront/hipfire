@@ -128,6 +128,9 @@ pub(crate) struct QuantizeArgs {
     pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
     /// With `--qwen4-flash-next`: optional separate grid for `down_proj` (defaults to
     /// `--qwen4-expert-grid`), enabling asymmetric `(gate_up, down)` expert pairs.
+    /// Note: loading layers where `down` differs in width from `gate_up` requires the
+    /// asymmetric expert runtime dispatch in PR #1456 (earlier runtimes refuse mixed-width
+    /// layers at load time).
     #[arg(
         long,
         value_enum,
@@ -139,6 +142,8 @@ pub(crate) struct QuantizeArgs {
     /// Per-layer `(gate_up, down)` routed-expert grid map file for RCO-style mixed precision.
     /// Each non-empty non-`#` line has `<layer_or_range>: <gate_up_grid> <down_grid> [codes_dir]`
     /// where each grid is one of `mq4`, `w5`, `w6` (e.g. `0-15: mq4 w5`, `38: w5 w6`).
+    /// Note: layers where `gate_up_grid != down_grid` require the asymmetric runtime dispatch
+    /// in PR #1456 (earlier runtimes refuse mixed-width layers at load time).
     #[arg(
         long,
         value_name = "FILE",

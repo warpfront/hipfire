@@ -700,18 +700,29 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         assert_eq!(decoded, record);
     }
 
-    // Positive --reuse-gate-up check: preserves gate_up bytes verbatim and solves down at new width.
+    // Positive --reuse-gate-up check: preserves gate_up bytes verbatim, solves down at new width,
+    // and proves down actually applies the prior non-zero AWQ fold (not sd = 1.0).
     let prior_cfg = SolverConfig {
-        alphas: DEFAULT_ALPHAS.to_vec(),
+        alphas: vec![0.5],
         awq_groups: false,
         bits: 5,
         down_bits: 5,
     };
     let (prior, _) = solve_expert(0, 0, &w, &train, None, &prior_cfg).unwrap();
+    assert_eq!(prior.alpha, 0.5);
     let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6).unwrap();
     assert_eq!(reused.gate_up, prior.gate_up);
+    assert_eq!(reused.alpha, 0.5);
     assert_eq!(reused.down.bit_width().unwrap(), 6);
     assert!(reuse_report.train.unwrap().down.final_ < reuse_report.train.unwrap().down.rtn);
+    // Mutant guard: solving down with alpha=0 (sd=1) must produce different down codes.
+    let mut prior_unfolded = prior.clone();
+    prior_unfolded.alpha = 0.0;
+    let (reused_unfolded, _) = solve_down_reusing_gate_up(&prior_unfolded, &w, &train, 6).unwrap();
+    assert_ne!(
+        reused.down, reused_unfolded.down,
+        "reuse_gate_up must apply prior.alpha fold to down_proj (not sd = 1)"
+    );
 
     // Validation guards on prior receipt: awq_groups, capture SHA mismatch, and gate_up bits mismatch.
     let dir =

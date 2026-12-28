@@ -39,8 +39,8 @@
 //!                    (I2 sampled restore twin: cold vs live-restored turn-2 logits and RNG draws)
 //!   qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR \
 //!                    --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] \
-//!                    [--hess-weights p2|unit|both] [--hess-split all|even|odd] \
-//!                    [--layers-per-pass 1]
+//!                    [--hess-weights p2|unit|both|acts] [--hess-split all|even|odd] \
+//!                    [--layers-per-pass N]
 //!                    (routed-expert Hessian capture for GPTQ3 requantization, on the GPU inside
 //!                    the production chunk forward; format and memory in
 //!                    `hipfire_arch_qwen4::hessian_capture`; `--tokens` is a little-endian u32 id
@@ -199,7 +199,7 @@ fn verified_hot_store(
     Ok(hot)
 }
 
-const USAGE: &str = "usage:\n  qwen4_kld ref    --model TEACHER.hfq --slice TEXT --output REF.kldref [--n-ctx 512] [--top-k 256] [--max-chunks N]\n  qwen4_kld import --logits TEACHER.logits --ref TEMPLATE.kldref --teacher ID_FILE --output REF.kldref [--top-k 256]\n  qwen4_kld eval   --model CANDIDATE.hfq --ref REF.kldref --output OUT.kldseq [--max-chunks N] [--decode | --append-rows R[,R...] | --tail-split K] [--score-tail K] [--ple-hot BYTES]\n  qwen4_kld s11ref --model CANDIDATE.hfq --ref REF.s11ref --corpus CORPUS.json --output OUT.npy [--decode] [--ple-hot BYTES] [--sequence-range START:END]\n  qwen4_kld speed --model MODEL.hfq --prompt-file PROMPT.txt --output OUT.json [--product-prompt] [--decode-tokens 128] [--speed-warmup 8] [--reps 2] [--max-prompt N]\n  qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] [--hess-weights p2|unit|both] [--hess-split all|even|odd] [--layers-per-pass 1]\n  ref/eval/s11ref/speed: [--hot-budget-mib N] [--hotset SIDECAR] (hotset requires a nonzero budget; fixed CPU/PCIe partition)\n  eval --decode/s11ref --decode/speed: [--untiered d2|pcie] (no hot set; same placement env in both arms, resolved placement recorded in OUTPUT.d2.json; d2: HIPFIRE_QWEN4_D2_DEFAULT=1 with HIPFIRE_OFFLOAD_EXEC unset; pcie: HIPFIRE_OFFLOAD_EXEC=pcie)";
+const USAGE: &str = "usage:\n  qwen4_kld ref    --model TEACHER.hfq --slice TEXT --output REF.kldref [--n-ctx 512] [--top-k 256] [--max-chunks N]\n  qwen4_kld import --logits TEACHER.logits --ref TEMPLATE.kldref --teacher ID_FILE --output REF.kldref [--top-k 256]\n  qwen4_kld eval   --model CANDIDATE.hfq --ref REF.kldref --output OUT.kldseq [--max-chunks N] [--decode | --append-rows R[,R...] | --tail-split K] [--score-tail K] [--ple-hot BYTES]\n  qwen4_kld s11ref --model CANDIDATE.hfq --ref REF.s11ref --corpus CORPUS.json --output OUT.npy [--decode] [--ple-hot BYTES] [--sequence-range START:END]\n  qwen4_kld speed --model MODEL.hfq --prompt-file PROMPT.txt --output OUT.json [--product-prompt] [--decode-tokens 128] [--speed-warmup 8] [--reps 2] [--max-prompt N]\n  qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] [--hess-weights p2|unit|both|acts] [--hess-split all|even|odd] [--layers-per-pass N]\n  ref/eval/s11ref/speed: [--hot-budget-mib N] [--hotset SIDECAR] (hotset requires a nonzero budget; fixed CPU/PCIe partition)\n  eval --decode/s11ref --decode/speed: [--untiered d2|pcie] (no hot set; same placement env in both arms, resolved placement recorded in OUTPUT.d2.json; d2: HIPFIRE_QWEN4_D2_DEFAULT=1 with HIPFIRE_OFFLOAD_EXEC unset; pcie: HIPFIRE_OFFLOAD_EXEC=pcie)";
 
 /// How a chunk is prefilled from a fresh state.
 #[derive(Clone, Copy)]
@@ -2335,6 +2335,13 @@ fn hessian(
     m.bundle
         .set_hessian_capture(Some(capture.clone()))
         .map_err(|e| e.to_string())?;
+    let active_windows = (0..n_chunk).filter(|&w| args.split.accumulates(w)).count();
+    if active_windows == 0 {
+        return Err(format!(
+            "--hess-split {} selects 0 windows from {n_chunk} chunk(s); increase --max-chunks or use --hess-split all",
+            args.split.name()
+        ));
+    }
     let started = Instant::now();
     let result = (|| -> Result<(), String> {
         for (index, pass) in passes.iter().enumerate() {

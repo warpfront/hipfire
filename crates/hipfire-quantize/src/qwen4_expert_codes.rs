@@ -47,6 +47,8 @@ pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 pub(crate) const RECORD_VERSION_W6: u32 = 2;
 pub(crate) const RECORD_VERSION_W5: u32 = 3;
+/// Mixed `(gate_up, down)` codec-tag record format. Version 4 is intentionally skipped
+/// (reserved for the sub-4-bit TQ3 trellis record format in downstream PR #1456).
 pub(crate) const RECORD_VERSION_MIXED: u32 = 5;
 
 const CODEC_NIBBLES: u8 = 0;
@@ -734,6 +736,12 @@ impl LayerCodes {
 
     pub(crate) fn first_expert(&self) -> Option<usize> {
         self.records.keys().next().copied()
+    }
+
+    pub(crate) fn record_entries(&self) -> impl Iterator<Item = (usize, RecordStatus, &str)> {
+        self.records
+            .iter()
+            .map(|(&expert, rec)| (expert, rec.status, rec.sha256.as_str()))
     }
 }
 

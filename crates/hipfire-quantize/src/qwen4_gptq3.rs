@@ -13,7 +13,9 @@
 //! 1. **AWQ fold on the routed hidden.** `sd = awq_scales(Σ p² h², alpha)` is
 //!    folded into the up rows (`/ sd`) and the down columns (`* sd`), so no
 //!    input-side sidecar exists. `alpha` is chosen per expert from a grid on
-//!    the *train* Hessian.
+//!    the *train* Hessian (down-only quadratic form when `down_bits == bits`,
+//!    combined bit-width-weighted gate/up + down objective when
+//!    `down_bits != bits`, or reused from `--reuse-gate-up`).
 //! 2. **Hessian GPTQ** per matrix: symmetric grid from the rotated weights,
 //!    descending-diagonal permutation, damping `1.0 * mean(diag H)`, 128-column
 //!    blocks with the lazy trailing update, in f64.
@@ -157,8 +159,9 @@ struct SolveArgs {
     /// solved jointly under one AWQ fold and encoded in `QXC1` v5.
     #[arg(long)]
     down_bits: Option<u8>,
-    /// Reuse already-solved `gate_up` codes and AWQ `alpha` from an existing codes directory
-    /// (`DIR/L{LL}/E{EEE}.qxc`) and solve only `down_proj` under that exact fold.
+    /// Reuse already-solved `gate_up` codes and stored `f32` AWQ `alpha` from an existing codes
+    /// directory (`DIR/L{LL}/E{EEE}.qxc`), rebuilding `sd` from that `alpha` and the train
+    /// Hessian (within 1 ulp of the original fold) and solving only `down_proj`.
     #[arg(long, value_name = "DIR")]
     reuse_gate_up: Option<PathBuf>,
 }
@@ -1470,7 +1473,9 @@ struct LayerContext<'a> {
     reuse_gate_up: Option<&'a Path>,
 }
 
-/// Re-solve only `down_proj` under an existing record's `alpha` and `gate_up` codes.
+/// Re-solve only `down_proj` under an existing record's stored `f32` `alpha` and `gate_up` codes.
+/// Because `gate_up` is copied verbatim and not re-evaluated, the returned report records `0.0`
+/// for `gate_up` objectives and `test: None`.
 fn solve_down_reusing_gate_up(
     prior: &ExpertRecord,
     weights: &ExpertWeights<'_>,
@@ -1707,6 +1712,17 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     let layer = args.layer;
     let train = open_capture(&args.capture, layer)?;
     if let Some(reuse_dir) = args.reuse_gate_up.as_deref() {
+        let same_dir = match (fs::canonicalize(&args.out), fs::canonicalize(reuse_dir)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => args.out == reuse_dir,
+        };
+        if same_dir {
+            return Err(format!(
+                "--out ({}) must not be the same directory as --reuse-gate-up ({})",
+                args.out.display(),
+                reuse_dir.display()
+            ));
+        }
         validate_reuse_layer_receipt(
             reuse_dir,
             layer,
@@ -1952,6 +1968,13 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     } else {
         "train down quadratic form"
     };
+    let awq_desc = if args.reuse_gate_up.is_some() {
+        "reused alpha and gate_up from --reuse-gate-up; sd rebuilt from stored f32 alpha for down"
+    } else if down_bits != args.bits {
+        "fold into up rows and down columns, alpha searched on the combined gate_up + down unfolded objective"
+    } else {
+        "fold into up rows and down columns, alpha searched on the train down quadratic form"
+    };
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
         "calibration": CALIBRATION,
@@ -1967,7 +1990,7 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             "bits": args.bits,
             "down_bits": down_bits,
             "reuse_gate_up": args.reuse_gate_up.is_some(),
-            "awq": "fold into up rows and down columns, alpha searched on the train down quadratic form",
+            "awq": awq_desc,
             "awq_score": awq_score,
             "gptq": {"damping": DAMP_FRACTION, "order": "descending diagonal", "block": GPTQ_BLOCK},
             "scale_refit_rounds_max": MAX_REFIT_ROUNDS,

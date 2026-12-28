@@ -311,7 +311,16 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
     let text = fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
     let mut map = BTreeMap::new();
     for (idx, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Only treat `#` as a trailing comment when preceded by whitespace so `#` inside a
+        // directory path is preserved.
+        let line = match trimmed.find(" #").or_else(|| trimmed.find("\t#")) {
+            Some(pos) => trimmed[..pos].trim(),
+            None => trimmed,
+        };
         if line.is_empty() {
             continue;
         }
@@ -346,6 +355,7 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
             codes_dir,
         };
         const MAX_LAYER_INDEX: usize = 1024;
+        let mut added = 0usize;
         for tok in lhs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((a, b)) = tok.split_once('-') {
                 let lo: usize = a
@@ -361,7 +371,13 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
                     ));
                 }
                 for l in lo..=hi {
-                    map.insert(l, entry.clone());
+                    if map.insert(l, entry.clone()).is_some() {
+                        return Err(format!(
+                            "line {}: duplicate layer {l} in layer map",
+                            idx + 1
+                        ));
+                    }
+                    added += 1;
                 }
             } else {
                 let l: usize = tok
@@ -373,9 +389,21 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
                         idx + 1
                     ));
                 }
-                map.insert(l, entry.clone());
+                if map.insert(l, entry.clone()).is_some() {
+                    return Err(format!(
+                        "line {}: duplicate layer {l} in layer map",
+                        idx + 1
+                    ));
+                }
+                added += 1;
             }
         }
+        if added == 0 {
+            return Err(format!("line {}: empty layer list before `:`", idx + 1));
+        }
+    }
+    if map.is_empty() {
+        return Err("layer map defines no layers".to_string());
     }
     Ok(map)
 }
@@ -643,6 +671,15 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         Qwen4Error::Invalid("Qwen4 input is missing required config.json".to_string())
     })?;
     if options.mode == Qwen4Mode::CompactFixture {
+        if options.layer_map.is_some()
+            || !options.grid_codes.is_empty()
+            || options.down_grid.is_some()
+        {
+            return Err(Qwen4Error::Invalid(
+                "--qwen4-layer-map, --qwen4-grid-codes, and --qwen4-expert-down-grid are not supported in compact-fixture mode"
+                    .to_string(),
+            ));
+        }
         let tensors = load_inventory(&source)?;
         return write_compact_artifact(options, &source, tensors, &config_value);
     }
@@ -5047,17 +5084,6 @@ struct ExpertCalibration<'a> {
     counted: ExpertCodesSummary,
 }
 
-fn record_matches_dtype(m: &crate::qwen4_expert_codes::MatrixCodes, dtype: DType) -> bool {
-    match dtype {
-        DType::W6G256 | DType::W6G128 => m.hi2.len() == (m.rows * m.k) / 4,
-        DType::W5G256 | DType::W5G128 => m.hi2.len() == (m.rows * m.k) / 8,
-        DType::MQ4G256V2 | DType::MQ4G128V2 => {
-            m.hi2.is_empty() && m.nibbles.len() == (m.rows * m.k) / 2
-        }
-        _ => false,
-    }
-}
-
 impl ExpertCalibration<'_> {
     /// Fails when streaming produced other counts than the metadata recorded.
     fn finish(self) -> Result<ExpertCodesSummary, Qwen4Error> {
@@ -5092,6 +5118,17 @@ fn plan_expert_calibration<'a>(
     }
     let mut expected = ExpertCodesSummary::default();
     let mut planned_layers = BTreeSet::new();
+    // Track selected `(layer -> (experts, gate_up_set, down_set))` to verify AWQ fold
+    // compatibility across `(gate_up, down)` and compute exact selected-record provenance.
+    let mut layer_pair_sets: BTreeMap<
+        usize,
+        (usize, Option<&'a ExpertCodeSet>, Option<&'a ExpertCodeSet>),
+    > = BTreeMap::new();
+    let mut selected_hash_lines: Vec<String> = Vec::new();
+    let mut selected_unique_records: BTreeMap<
+        (usize, usize, String),
+        crate::qwen4_expert_codes::RecordStatus,
+    > = BTreeMap::new();
     let has_mq4_trunk = entries.iter().any(|e| {
         trunk_expert_layer(&e.name).is_some()
             && matches!(
@@ -5136,8 +5173,13 @@ fn plan_expert_calibration<'a>(
             DType::W6G256 | DType::W6G128 => 6,
             _ => unreachable!("validated above"),
         };
-        let layer = match trunk_expert_layer(&entry.name) {
-            Some((layer, _)) => {
+        let trunk_layer = trunk_expert_layer(&entry.name).map(|(l, _)| l);
+        let resolved: Option<(
+            usize,
+            &'a ExpertCodeSet,
+            &'a crate::qwen4_expert_codes::LayerCodes,
+        )> = match trunk_layer {
+            Some(layer) => {
                 let from_override = layer_paths
                     .get(&layer)
                     .and_then(|p| layer_sets.get(p))
@@ -5149,7 +5191,7 @@ fn plan_expert_calibration<'a>(
                             .layer_matrix_bits(layer, matrix)
                             .map_err(Qwen4Error::Invalid)?;
                         match rec_bits {
-                            Some(b) if b == expected_bits => Some((layer, codes)),
+                            Some(b) if b == expected_bits => Some((layer, s, codes)),
                             Some(4)
                                 if from_override.is_none()
                                     && expected_bits > 4
@@ -5161,11 +5203,11 @@ fn plan_expert_calibration<'a>(
                             Some(b) => {
                                 return Err(Qwen4Error::Invalid(format!(
                                     "{} expects {expected_bits}-bit expert records ({dtype:?}), \
-                                     but layer {layer} records are {b}-bit",
+                                         but layer {layer} records are {b}-bit",
                                     entry.name
                                 )));
                             }
-                            None => Some((layer, codes)),
+                            None => Some((layer, s, codes)),
                         }
                     } else {
                         None
@@ -5176,8 +5218,18 @@ fn plan_expert_calibration<'a>(
             }
             None => None,
         };
-        match layer {
-            Some((layer, codes)) => {
+        if let Some(l) = trunk_layer {
+            let slot = layer_pair_sets
+                .entry(l)
+                .or_insert((experts as usize, None, None));
+            let picked = resolved.map(|(_, s, _)| s);
+            match matrix {
+                ExpertMatrix::GateUp => slot.1 = picked,
+                ExpertMatrix::Down => slot.2 = picked,
+            }
+        }
+        match resolved {
+            Some((layer, _, codes)) => {
                 let dims = match matrix {
                     ExpertMatrix::GateUp => codes.gate_up,
                     ExpertMatrix::Down => codes.down,
@@ -5194,8 +5246,69 @@ fn plan_expert_calibration<'a>(
                 expected.measured_matrices += measured;
                 expected.rtn_fallback_matrices += rtn;
                 expected.no_record_matrices += experts as usize - codes.record_count();
+                let mtag = match matrix {
+                    ExpertMatrix::GateUp => "gate_up",
+                    ExpertMatrix::Down => "down",
+                };
+                for (exp, status, digest) in codes.record_entries() {
+                    selected_hash_lines.push(format!("L{layer:02}.{mtag}.E{exp:03}\t{digest}\n"));
+                    selected_unique_records
+                        .entry((layer, exp, digest.to_string()))
+                        .or_insert(status);
+                }
             }
             None => expected.no_record_matrices += experts as usize,
+        }
+    }
+    // Blocker 1: refuse mixing two AWQ folds within one expert (`gate_up` and `down` must come
+    // from the same record or from two records with identical `alpha` and `gate_up` codes; never
+    // combine a folded record on one matrix with uncalibrated RTN fallback on the other).
+    for (layer, (n_experts, gu_opt, dn_opt)) in &layer_pair_sets {
+        match (gu_opt, dn_opt) {
+            (Some(gu), Some(dn)) if std::ptr::eq(*gu, *dn) => {}
+            (Some(gu), Some(dn)) => {
+                for e in 0..*n_experts {
+                    let g = gu.load(*layer, e).map_err(Qwen4Error::Invalid)?;
+                    let d = dn.load(*layer, e).map_err(Qwen4Error::Invalid)?;
+                    match (g, d) {
+                        (None, None) => {}
+                        (Some(_), None) | (None, Some(_)) => {
+                            return Err(Qwen4Error::Invalid(format!(
+                                "layer {layer} expert {e}: gate_up and down come from different \
+                                 code sets and only one has a record (mixing an AWQ-folded record \
+                                 with RTN fallback corrupts expert weights)"
+                            )));
+                        }
+                        (Some(gr), Some(dr)) => {
+                            if gr.alpha.to_bits() != dr.alpha.to_bits() || gr.gate_up != dr.gate_up
+                            {
+                                return Err(Qwen4Error::Invalid(format!(
+                                    "layer {layer} expert {e}: gate_up and down come from \
+                                     different AWQ folds (alpha {} vs {}, gate_up codes equal={}); \
+                                     solve down with --reuse-gate-up or bind both matrices to the \
+                                     same code set",
+                                    gr.alpha,
+                                    dr.alpha,
+                                    gr.gate_up == dr.gate_up
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            (Some(present), None) | (None, Some(present)) => {
+                if present
+                    .layer(*layer)
+                    .is_some_and(|codes| codes.record_count() > 0)
+                {
+                    return Err(Qwen4Error::Invalid(format!(
+                        "layer {layer}: only one of gate_up / down resolved to calibrated expert \
+                         records while the other fell back to RTN (would mix an AWQ fold with \
+                         unfolded RTN weights)"
+                    )));
+                }
+            }
+            (None, None) => {}
         }
     }
     let has_wide = entries.iter().any(|e| {
@@ -5239,34 +5352,18 @@ fn plan_expert_calibration<'a>(
             }),
         }
     } else {
-        // Aggregate provenance across every selected record source (`set`, `grid_sets`,
-        // `layer_sets`) so layer-map / per-grid packs never claim `rtn-sym` with 0 records.
-        let mut source_hashes: Vec<String> = Vec::new();
-        let mut total_records = 0usize;
-        let mut measured_records = 0usize;
-        let mut rtn_fallback_records = 0usize;
-        let mut all_layers = BTreeSet::new();
-        let mut add_source = |label: String, s: &ExpertCodeSet| {
-            source_hashes.push(format!("{label}\t{}\n", s.record_set_sha256()));
-            total_records += s.total_records();
-            measured_records += s.measured_records();
-            rtn_fallback_records += s.rtn_fallback_records();
-            for (l, _) in s.layers() {
-                all_layers.insert(l);
-            }
-        };
-        if let Some(s) = set {
-            add_source("default".to_string(), s);
-        }
-        for ((is_down, grid), s) in grid_sets {
-            let stage = if *is_down { "down" } else { "gate_up" };
-            add_source(format!("grid:{grid:?}:{stage}"), s);
-        }
-        for (path, s) in layer_sets {
-            add_source(format!("layer_dir:{}", path.display()), s);
-        }
-        source_hashes.sort();
-        let combined_sha = crate::qwen4_expert_codes::sha256_hex(source_hashes.concat().as_bytes());
+        // Content-addressed provenance over the exact selected `(layer, matrix, expert, digest)`
+        // records (no path names, no unselected layers, no duplicate counting of bare `w5=DIR`).
+        selected_hash_lines.sort();
+        let combined_sha =
+            crate::qwen4_expert_codes::sha256_hex(selected_hash_lines.concat().as_bytes());
+        let total_records = selected_unique_records.len();
+        let measured_records = selected_unique_records
+            .values()
+            .filter(|&&s| s == crate::qwen4_expert_codes::RecordStatus::Measured)
+            .count();
+        let rtn_fallback_records = total_records - measured_records;
+        let selected_layers: Vec<usize> = planned_layers.iter().copied().collect();
         json!({
             "calibration": if expected.from_records() > 0 { EXPERT_CALIBRATION } else { EXPERT_RTN_SYM_CALIBRATION },
             "grid": "symmetric",
@@ -5274,7 +5371,7 @@ fn plan_expert_calibration<'a>(
             "records": total_records,
             "measured_records": measured_records,
             "rtn_fallback_records": rtn_fallback_records,
-            "layers": all_layers.into_iter().collect::<Vec<_>>(),
+            "layers": selected_layers,
             "planned_layers": planned_layers.into_iter().collect::<Vec<_>>(),
             "expert_matrices_from_records": expected.from_records(),
             "expert_matrices_without_record": expected.no_record_matrices,
@@ -9088,13 +9185,186 @@ mod tests {
         assert_eq!(cal_meta["records"], 2);
         assert_eq!(cal_meta["expert_matrices_from_records"], 4);
 
-        // 5. parse_layer_map_file must reject reversed ranges (`15-0`) and oversized bounds.
+        // 5. parse_layer_map_file must reject reversed ranges (`15-0`), oversized bounds,
+        // empty ranges (`: mq4 w5`), duplicate layer keys, and preserve `#` inside paths.
         let bad_rev = dir.join("bad_rev.map");
         std::fs::write(&bad_rev, "15-0: w6 w6\n").unwrap();
         assert!(parse_layer_map_file(&bad_rev).is_err());
         let bad_huge = dir.join("bad_huge.map");
         std::fs::write(&bad_huge, "0-999999999: w6 w6\n").unwrap();
         assert!(parse_layer_map_file(&bad_huge).is_err());
+        let bad_empty = dir.join("bad_empty.map");
+        std::fs::write(&bad_empty, ": mq4 w5\n").unwrap();
+        assert!(parse_layer_map_file(&bad_empty).is_err());
+        let bad_dup = dir.join("bad_dup.map");
+        std::fs::write(&bad_dup, "0-1: mq4 mq4\n1: w5 w5\n").unwrap();
+        assert!(parse_layer_map_file(&bad_dup).is_err());
+        let ok_hash_path = dir.join("ok_hash.map");
+        std::fs::write(&ok_hash_path, "0: w6 w6 /tmp/dir#1 # trailing comment\n").unwrap();
+        let parsed = parse_layer_map_file(&ok_hash_path).unwrap();
+        assert_eq!(
+            parsed[&0].codes_dir.as_deref(),
+            Some(Path::new("/tmp/dir#1"))
+        );
+
+        // 6. Blocker 1: mixing two AWQ folds across gate_up and down must be refused; matching
+        // alpha + gate_up codes across distinct directories is accepted; bare grid provenance
+        // counts each selected record once and hashes content (not paths).
+        let make_set_with_alpha = |name: &str, alpha: f32, down_code: u8| -> ExpertCodeSet {
+            let sub = dir.join(name);
+            let ldir = sub.join("L00");
+            std::fs::create_dir_all(&ldir).unwrap();
+            let mut recs = Vec::new();
+            for e in 0..2u32 {
+                let gu = MatrixCodes::from_codes(
+                    2,
+                    256,
+                    vec![0x3c00; (2 * 256) / 128],
+                    &vec![7u8; 2 * 256],
+                )
+                .unwrap();
+                let dn = MatrixCodes::from_codes(
+                    2,
+                    256,
+                    vec![0x3c00; (2 * 256) / 128],
+                    &vec![down_code; 2 * 256],
+                )
+                .unwrap();
+                let rec = ExpertRecord {
+                    layer: 0,
+                    expert: e,
+                    status: RecordStatus::Measured,
+                    alpha,
+                    gate_up: gu,
+                    down: dn,
+                };
+                let bytes = rec.encode();
+                let fname = format!("E{e:03}.qxc");
+                std::fs::write(ldir.join(&fname), &bytes).unwrap();
+                recs.push(json!({
+                    "expert": e,
+                    "status": "measured",
+                    "file": fname,
+                    "sha256": sha256_hex(&bytes),
+                }));
+            }
+            let receipt = json!({
+                "schema": RECEIPT_SCHEMA,
+                "calibration": CALIBRATION,
+                "layer": 0,
+                "experts": 2,
+                "gate_up": {"rows": 2, "k": 256},
+                "down": {"rows": 2, "k": 256},
+                "records": recs,
+            });
+            std::fs::write(
+                sub.join("L00.receipt.json"),
+                serde_json::to_vec_pretty(&receipt).unwrap(),
+            )
+            .unwrap();
+            ExpertCodeSet::open(&sub).unwrap()
+        };
+        let mq4_entries = vec![
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                DType::MQ4G256V2,
+            ),
+            make_entry(
+                "model.language_model.layers.0.mlp.experts.down_proj",
+                DType::MQ4G128V2,
+            ),
+        ];
+        let set_a = make_set_with_alpha("fold_a", 0.25, 5);
+        let set_b_diff_alpha = make_set_with_alpha("fold_b", 0.50, 6);
+        let set_c_same_fold = make_set_with_alpha("fold_c", 0.25, 6);
+        let mut grid_mismatch = BTreeMap::new();
+        grid_mismatch.insert((false, LayerGrid::Mq4), set_a);
+        grid_mismatch.insert((true, LayerGrid::Mq4), set_b_diff_alpha);
+        let err = plan_expert_calibration(
+            None,
+            &grid_mismatch,
+            &empty_paths,
+            &empty_layer_sets,
+            true,
+            &mq4_entries,
+            "{}".to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("different AWQ folds"),
+            "unexpected error: {err}"
+        );
+        // Same alpha + identical gate_up codes across distinct sets is allowed.
+        let mut grid_match = BTreeMap::new();
+        grid_match.insert(
+            (false, LayerGrid::Mq4),
+            make_set_with_alpha("fold_a2", 0.25, 5),
+        );
+        grid_match.insert((true, LayerGrid::Mq4), set_c_same_fold);
+        assert!(plan_expert_calibration(
+            None,
+            &grid_match,
+            &empty_paths,
+            &empty_layer_sets,
+            true,
+            &mq4_entries,
+            "{}".to_string(),
+        )
+        .is_ok());
+        // Bare grid binding (`mq4=DIR` inserted under both false and true) must count 2 records
+        // once (not 4) and produce a path-independent content hash.
+        let mut grid_bare = BTreeMap::new();
+        grid_bare.insert(
+            (false, LayerGrid::Mq4),
+            make_set_with_alpha("bare1", 0.25, 5),
+        );
+        grid_bare.insert(
+            (true, LayerGrid::Mq4),
+            make_set_with_alpha("bare2", 0.25, 5),
+        );
+        let (meta_bare, _) = plan_expert_calibration(
+            None,
+            &grid_bare,
+            &empty_paths,
+            &empty_layer_sets,
+            true,
+            &mq4_entries,
+            "{}".to_string(),
+        )
+        .unwrap();
+        let meta_bare_v: Value = serde_json::from_str(&meta_bare).unwrap();
+        assert_eq!(meta_bare_v[EXPERT_CALIBRATION_KEY]["records"], 2);
+        assert_eq!(meta_bare_v[EXPERT_CALIBRATION_KEY]["measured_records"], 2);
+        let sha1 = meta_bare_v[EXPERT_CALIBRATION_KEY]["record_set_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut grid_bare_diff_content = BTreeMap::new();
+        grid_bare_diff_content.insert(
+            (false, LayerGrid::Mq4),
+            make_set_with_alpha("bare3", 0.25, 6),
+        );
+        grid_bare_diff_content.insert(
+            (true, LayerGrid::Mq4),
+            make_set_with_alpha("bare4", 0.25, 6),
+        );
+        let (meta_bare2, _) = plan_expert_calibration(
+            None,
+            &grid_bare_diff_content,
+            &empty_paths,
+            &empty_layer_sets,
+            true,
+            &mq4_entries,
+            "{}".to_string(),
+        )
+        .unwrap();
+        let meta_bare2_v: Value = serde_json::from_str(&meta_bare2).unwrap();
+        assert_ne!(
+            sha1,
+            meta_bare2_v[EXPERT_CALIBRATION_KEY]["record_set_sha256"]
+                .as_str()
+                .unwrap()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

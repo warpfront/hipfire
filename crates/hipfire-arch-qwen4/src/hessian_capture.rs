@@ -964,9 +964,25 @@ impl HessianCapture {
             ));
         }
         if weights_cfg.acts() {
+            // Run the same route validation (finite weights, bounds) as the Hessian path.
+            let _ = sort_route(&ids, &weights, rows, top_k, experts)?;
             let x_f32 = read_f32(gpu, hc_mixed, rows * hidden)?;
-            acc.acts_x_f16
-                .extend(x_f32.into_iter().map(f32_to_f16_bits));
+            let mut f16_buf = Vec::with_capacity(x_f32.len());
+            for (idx, v) in x_f32.into_iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "layer {layer}: non-finite activation {v} at flat index {idx} in acts capture"
+                    ));
+                }
+                let bits = f32_to_f16_bits(v);
+                if (bits & 0x7c00) == 0x7c00 {
+                    return Err(format!(
+                        "layer {layer}: activation {v} overflows F16 at flat index {idx} in acts capture"
+                    ));
+                }
+                f16_buf.push(bits);
+            }
+            acc.acts_x_f16.extend(f16_buf);
             acc.acts_ids.extend(ids.iter().map(|&id| id as u16));
             acc.acts_weights.extend_from_slice(&weights);
             acc.tokens_accumulated += rows as u64;
@@ -1124,6 +1140,29 @@ pub fn layer_acts_name(layer: usize) -> String {
     format!("L{layer:02}.acts")
 }
 
+struct LayerLockGuard(PathBuf);
+
+impl Drop for LayerLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_layer_lock(out_dir: &Path, layer: usize) -> Result<LayerLockGuard, String> {
+    let lock_path = out_dir.join(format!("L{layer:02}.lock"));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "layer {layer} capture lock {} busy or unwritable (concurrent writer?): {e}",
+                lock_path.display()
+            )
+        })?;
+    Ok(LayerLockGuard(lock_path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_layer_acts(
     out_dir: &Path,
@@ -1136,6 +1175,12 @@ fn write_layer_acts(
     run: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     use std::io::Write;
+    if acc.tokens_accumulated == 0 {
+        return Err(format!(
+            "layer {layer}: refusing to publish empty acts capture (0 tokens accumulated; check --hess-split and --max-chunks)"
+        ));
+    }
+    let _lock = acquire_layer_lock(out_dir, layer)?;
     let file_name = layer_acts_name(layer);
     let path = out_dir.join(&file_name);
     let json_name = layer_json_name(layer);
@@ -1148,7 +1193,7 @@ fn write_layer_acts(
         ));
     }
     let tmp_path = out_dir.join(format!("{file_name}.partial"));
-    {
+    let write_res = (|| -> Result<(), String> {
         let mut f = std::io::BufWriter::new(
             std::fs::File::create(&tmp_path)
                 .map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
@@ -1175,9 +1220,16 @@ fn write_layer_acts(
             f.write_all(&w.to_le_bytes()).map_err(|e| e.to_string())?;
         }
         f.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    std::fs::rename(&tmp_path, &path)
-        .map_err(|e| format!("rename {} to {}: {e}", tmp_path.display(), path.display()))?;
+    std::fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename {} to {}: {e}", tmp_path.display(), path.display())
+    })?;
     let receipt = serde_json::json!({
         "layer": layer,
         "weights": cfg.weights.name(),
@@ -1200,6 +1252,7 @@ fn write_layer_acts(
     std::fs::write(&json_tmp, json_bytes)
         .map_err(|e| format!("write {}: {e}", json_tmp.display()))?;
     std::fs::rename(&json_tmp, &json_path).map_err(|e| {
+        let _ = std::fs::remove_file(&json_tmp);
         format!(
             "rename {} to {}: {e}",
             json_tmp.display(),
@@ -2081,6 +2134,83 @@ mod tests {
         std::fs::remove_file(dir.join(layer_json_name(0))).unwrap();
         acc.tokens_accumulated = 1;
         assert!(write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).is_err());
+        // Empty capture (0 tokens) is refused even on a fresh layer.
+        let mut empty_acc = acc;
+        empty_acc.tokens_accumulated = 0;
+        assert!(write_layer_acts(&dir, 1, &empty_acc, &geo, &cfg, 0, 1, &run).is_err());
+        assert!(!dir.join(layer_acts_name(1)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_layer_acts_concurrent_writers_barrier_no_corruption() {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-acts-concurrent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo = HessianGeometry {
+            hidden: 8,
+            moe_intermediate: 4,
+            experts: 4,
+            top_k: 2,
+            num_layers: 2,
+            max_rows: 4,
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for (split, fill_bits) in [
+            (WindowSplit::Even, 0x3c00u16),
+            (WindowSplit::Odd, 0x4000u16),
+        ] {
+            let dir_c = dir.clone();
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let cfg = HessianCaptureConfig {
+                    weights: HessianWeights::Acts,
+                    split,
+                    window_tokens: 2,
+                };
+                let acc = LayerAcc {
+                    gate_unit: None,
+                    gate_p2: None,
+                    down_unit: None,
+                    down_p2: None,
+                    acts_x_f16: vec![fill_bits; 2 * 8],
+                    acts_ids: vec![0u16, 1, 2, 3],
+                    acts_weights: vec![0.5f32; 4],
+                    tokens_accumulated: 2,
+                    stats: RouteStats::new(4),
+                    windows_accumulated: 1,
+                    rows_this_window: 0,
+                };
+                let run = serde_json::json!({"split": split.name()});
+                bar_c.wait();
+                write_layer_acts(&dir_c, 0, &acc, &geo, &cfg, 1, 1, &run)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let err_count = results.iter().filter(|r| r.is_err()).count();
+        assert_eq!(ok_count, 1, "exactly one concurrent writer must win");
+        assert_eq!(err_count, 1, "the second concurrent writer must fail");
+        assert!(!dir.join("L00.lock").exists());
+        assert!(!dir.join("L00.acts.partial").exists());
+        let acts_bytes = std::fs::read(dir.join(layer_acts_name(0))).unwrap();
+        assert_eq!(acts_bytes.len() as u64, geo.layer_acts_bytes(2));
+        assert_eq!(&acts_bytes[0..4], b"Q4AC");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(layer_json_name(0))).unwrap()).unwrap();
+        let expected_fill: u16 = if receipt["split"] == "even" {
+            0x3c00
+        } else {
+            0x4000
+        };
+        for chunk in acts_bytes[28..28 + 2 * 8 * 2].chunks_exact(2) {
+            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), expected_fill);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
