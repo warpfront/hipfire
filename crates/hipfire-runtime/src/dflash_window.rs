@@ -4,25 +4,31 @@
 //! The shared DFlash window policy for a family whose drafter and capture
 //! stay in its arch crate.
 //!
-//! [`DflashWindow`] is the [`Speculator`]; the family supplies only typed
-//! operations ([`DflashWindowOps`]): the prefill with capture, the draft
-//! forward, the verify with capture, the commit of the kept capture rows, the
-//! rewind and the capture-aware AR step. The policy here owns the rest:
+//! [`DflashWindowPolicy`] sequences one window over a family's typed window
+//! operations ([`DflashWindowSteps`]): the draft forward, the verify with
+//! capture, the commit of the kept capture rows and the rewind. It owns:
 //!
 //! - the window sequence: draft `[seed, MASK…]`, verify `[seed, drafts]`,
 //!   accept, commit the kept rows and rewind past them;
-//! - the accept rule: the greedy prefix, or `ChainSampled`
-//!   ([`naive_sample_chain`]) seeded with the request seed;
-//! - the emit cap: a window past the remaining budget still verifies its
-//!   whole block (the drafter's width is fixed) and keeps only the rows of
-//!   what it emits;
-//! - the producer floor ([`FloorControl::Producer`]): the request-local
-//!   profit guard ([`DflashProfitGuard`]) observes each full window at the
-//!   next step, asks for its AR probe and retires the request to AR steps; a
-//!   window that would cross the cache decodes one greedy AR step instead.
+//! - the accept rule ([`WindowPick`]): the greedy prefix, `ChainSampled`
+//!   ([`naive_sample_chain`]) seeded with the request seed, or the family's
+//!   own sampled accept (Qwen3.5 `q`-rejection);
+//! - the verify width and emit cap ([`EmitCap`]): verify the whole block and
+//!   keep the emitted rows, or verify only `min(adaptive block, max_emit)`
+//!   rows with the trailing-τ block controller ([`DflashAdaptiveBlock`]).
 //!
-//! Muse Glimmer's arch-23 drafter is the first family on it.
+//! The floor stays with the speculator. [`DflashWindow`] is the
+//! [`Speculator`] of a family that has nothing else
+//! ([`DflashWindowOps`]: prefill with capture, capture-aware AR step); it
+//! adds the producer floor ([`FloorControl::Producer`]): the request-local
+//! profit guard ([`DflashProfitGuard`]) observes each full window at the
+//! next step, asks for its AR probe and retires the request to AR steps; a
+//! window that would cross the cache decodes one greedy AR step instead.
+//! Muse Glimmer's arch-23 drafter is on it. Qwen3.5's `DflashSpeculator`
+//! keeps its driver floor ([`FloorControl::Driver`]) and its prompt-end,
+//! checkpoint and lane surface, and runs its windows on the policy.
 
+use crate::dflash_adaptive_block::DflashAdaptiveBlock;
 use crate::spec::{
     accept_greedy_prefix, FloorControl, PrefillOutcome, SpecGrammar, SpecRequestConfig, SpecStep,
     SpecTarget, Speculator,
@@ -62,27 +68,14 @@ impl DflashDevice for Gpu {
     }
 }
 
-/// The typed operations of a DFlash window family. Each operation reaches its
-/// own model through `target` (a downcast) and leaves sequencing to
-/// [`DflashWindow`].
-pub trait DflashWindowOps<G = Gpu> {
-    /// Prefill `tokens` at `start` with the drafter's capture: continue the
-    /// live state at `start` on a `cache_hit`, else start cold. Returns the
-    /// last row's logits. On an error the operation undoes its own staging.
-    fn prefill(
-        &mut self,
-        gpu: &mut G,
-        target: &mut dyn SpecTarget,
-        tokens: &[u32],
-        start: usize,
-        cache_hit: bool,
-    ) -> Result<Vec<f32>, String>;
-
-    /// The target's committed rows and its cache rows (`max_seq`).
-    fn cache_rows(&mut self, target: &mut dyn SpecTarget) -> Result<(usize, usize), String>;
-
-    /// Draft `block - 1` tokens after `seed` at `position` over the captured
-    /// target rows.
+/// The window operations of a DFlash family, which [`DflashWindowPolicy`]
+/// sequences. Each operation reaches its own model through `target` (a
+/// downcast).
+pub trait DflashWindowSteps<G = Gpu> {
+    /// Draft after `seed` at `position` over the captured target rows: the
+    /// verify block's tokens after the seed. `block` is the planned verify
+    /// width; the drafter writes `block - 1` tokens unless the family
+    /// changes the width itself (a lookup splice).
     fn draft(
         &mut self,
         gpu: &mut G,
@@ -115,6 +108,45 @@ pub trait DflashWindowOps<G = Gpu> {
     /// Rewind the target and its capture to `position` rows.
     fn rewind(&mut self, target: &mut dyn SpecTarget, position: usize) -> Result<(), String>;
 
+    /// The family's own accept of a sampled window ([`WindowPick::Family`])
+    /// over the state its draft and verify staged: the accepted drafts (at
+    /// most `max_accept`) and the bonus.
+    fn accept_sampled(
+        &mut self,
+        _gpu: &mut G,
+        _target: &mut dyn SpecTarget,
+        _block: &[u32],
+        _max_accept: usize,
+    ) -> Result<(usize, u32), String> {
+        Err("dflash-window: this family has no own sampled accept".into())
+    }
+
+    /// The accepted count of the last window measures the drafter, so the
+    /// adaptive block learns from it. A family returns false for a window
+    /// whose rows came from elsewhere (a lookup copy).
+    fn feeds_adaptive_block(&self) -> bool {
+        true
+    }
+}
+
+/// The operations of a family whose whole speculator is [`DflashWindow`]:
+/// its window steps, the prefill with capture and the capture-aware AR step.
+pub trait DflashWindowOps<G = Gpu>: DflashWindowSteps<G> {
+    /// Prefill `tokens` at `start` with the drafter's capture: continue the
+    /// live state at `start` on a `cache_hit`, else start cold. Returns the
+    /// last row's logits. On an error the operation undoes its own staging.
+    fn prefill(
+        &mut self,
+        gpu: &mut G,
+        target: &mut dyn SpecTarget,
+        tokens: &[u32],
+        start: usize,
+        cache_hit: bool,
+    ) -> Result<Vec<f32>, String>;
+
+    /// The target's committed rows and its cache rows (`max_seq`).
+    fn cache_rows(&mut self, target: &mut dyn SpecTarget) -> Result<(usize, usize), String>;
+
     /// Decode `token` at the cursor with the drafter's capture; the target's
     /// next token under `pick`.
     fn ar_step(
@@ -132,10 +164,174 @@ pub trait DflashWindowOps<G = Gpu> {
     fn configure_request(&mut self, _cfg: &SpecRequestConfig) {}
 }
 
+/// How a window picks its accepted drafts and its bonus.
+pub enum WindowPick<'a> {
+    /// The greedy prefix of the target's picks.
+    Greedy,
+    /// `ChainSampled` over the verify's row logits ([`naive_sample_chain`]).
+    Chain {
+        cfg: &'a SpecRequestConfig,
+        rng: &'a mut u64,
+    },
+    /// The family's own sampled accept ([`DflashWindowSteps::accept_sampled`]).
+    Family,
+}
+
+/// The verify width and the emit cap of a family's windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitCap {
+    /// Verify the whole block (the drafter's width is fixed) and keep only
+    /// the rows of what the window emits. The drafts are the proposed rows.
+    WholeBlock,
+    /// Verify `min(adaptive block, max_emit)` rows (at least 2) and accept at
+    /// most `max_emit - 1` drafts. Every verify row, the seed included, is a
+    /// proposed row: the Qwen3.5 driver floor prices those rows.
+    Verify,
+}
+
+/// The greedy prefix of `picks` over `drafts`, at most `max_accept` drafts,
+/// and the target's pick after it (the bonus).
+pub fn accept_greedy_capped(drafts: &[u32], picks: &[u32], max_accept: usize) -> (usize, u32) {
+    let a = accept_greedy_prefix(drafts, picks, None)
+        .accepted
+        .min(max_accept);
+    (a, picks[a.min(picks.len() - 1)])
+}
+
+/// The window sequence of one load (see the module docs).
+pub struct DflashWindowPolicy {
+    block: usize,
+    cap: EmitCap,
+    adaptive: DflashAdaptiveBlock,
+}
+
+impl DflashWindowPolicy {
+    /// Windows of at most `block` rows under `cap`; `adaptive`: the
+    /// trailing-τ controller shrinks the [`EmitCap::Verify`] width.
+    pub fn new(block: usize, cap: EmitCap, adaptive: bool) -> Self {
+        Self {
+            block,
+            cap,
+            adaptive: DflashAdaptiveBlock::new(block, adaptive),
+        }
+    }
+
+    pub fn adaptive(&self) -> &DflashAdaptiveBlock {
+        &self.adaptive
+    }
+
+    pub fn adaptive_mut(&mut self) -> &mut DflashAdaptiveBlock {
+        &mut self.adaptive
+    }
+
+    /// The verify width of a window at `cur_pos` with `max_emit` tokens left,
+    /// and its most accepted drafts.
+    fn plan(&self, cur_pos: usize, max_emit: usize) -> (usize, usize) {
+        match self.cap {
+            EmitCap::WholeBlock => (self.block, usize::MAX),
+            EmitCap::Verify => {
+                let adaptive = self
+                    .adaptive
+                    .effective_at(cur_pos)
+                    .max(2)
+                    .min(self.block.max(2));
+                (adaptive.min(max_emit.max(2)), max_emit.saturating_sub(1))
+            }
+        }
+    }
+
+    /// One speculative window on `seed` at `cur_pos`, at most `max_emit`
+    /// tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn window<G, S: DflashWindowSteps<G> + ?Sized>(
+        &mut self,
+        steps: &mut S,
+        gpu: &mut G,
+        target: &mut dyn SpecTarget,
+        cur_pos: usize,
+        seed: u32,
+        max_emit: usize,
+        pick: WindowPick<'_>,
+    ) -> Result<SpecStep, String> {
+        let (width, max_accept) = self.plan(cur_pos, max_emit);
+        let drafts = steps.draft(gpu, target, seed, cur_pos, width)?;
+        let mut verify_block = Vec::with_capacity(drafts.len() + 1);
+        verify_block.push(seed);
+        verify_block.extend_from_slice(&drafts);
+        let (accept, bonus) = match pick {
+            WindowPick::Greedy => {
+                let picks = steps.verify(gpu, target, &verify_block, cur_pos, None)?;
+                accept_greedy_capped(&drafts, &picks, max_accept)
+            }
+            WindowPick::Chain { cfg, rng } => {
+                let mut logits = Vec::new();
+                steps.verify(gpu, target, &verify_block, cur_pos, Some(&mut logits))?;
+                naive_sample_chain(
+                    &logits,
+                    &drafts,
+                    logits.len() / verify_block.len(),
+                    cfg.temp,
+                    cfg.top_p,
+                    cfg.top_k_cut(),
+                    rng,
+                )
+            }
+            WindowPick::Family => {
+                steps.verify(gpu, target, &verify_block, cur_pos, None)?;
+                steps.accept_sampled(gpu, target, &verify_block, max_accept)?
+            }
+        };
+        let mut emit: Vec<u32> = drafts[..accept].to_vec();
+        emit.push(bonus);
+        emit.truncate(max_emit);
+        let keep = emit.len();
+        steps.commit_capture(gpu, target, keep)?;
+        steps.rewind(target, cur_pos + keep)?;
+        if steps.feeds_adaptive_block() {
+            self.observe_adaptive(accept, cur_pos);
+        }
+        let proposed = match self.cap {
+            EmitCap::WholeBlock => drafts.len(),
+            EmitCap::Verify => verify_block.len(),
+        };
+        let next_seed = *emit.last().expect("a window emits its bonus");
+        Ok(SpecStep::new(emit, next_seed, proposed, accept))
+    }
+
+    /// Feed a window's accepted drafts into the trailing-τ controller for the
+    /// next window's width, and log a width change.
+    fn observe_adaptive(&mut self, accepted: usize, position: usize) {
+        let prev = self.adaptive.effective();
+        let next = self.adaptive.observe(accepted);
+        if next != prev {
+            // Log with the gate state: below ADAPTIVE_CTX_GATE the internal
+            // width follows τ̂ while effective_at() keeps returning the full
+            // block, so a serve.log reader must not mistake a logged
+            // "shrink" for an applied proposal width (this run's verify
+            // width is the `applied` column).
+            let applied = self.adaptive.effective_at(position);
+            eprintln!(
+                "[dflash] adaptive_b {}: internal {} -> {} (tau_hat {:.2} over last 8, full {}; applied {}, ctx {position}){}",
+                if next < prev { "shrink" } else { "recover" },
+                prev,
+                next,
+                self.adaptive.tau_hat().unwrap_or(0.0),
+                self.adaptive.full(),
+                applied,
+                if applied != next {
+                    " — gated below 2k ctx: internal follow only, verify holds full"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
+}
+
 /// The DFlash window speculator of one load (see the module docs).
 pub struct DflashWindow<F: DflashWindowOps<G>, G = Gpu> {
     ops: F,
-    block: usize,
+    policy: DflashWindowPolicy,
     ctx_capacity: usize,
     /// The profit guard runs for this load's requests.
     guard_on: bool,
@@ -160,7 +356,7 @@ impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
     pub fn new(ops: F, block: usize, ctx_capacity: usize, guard_on: bool) -> Self {
         Self {
             ops,
-            block,
+            policy: DflashWindowPolicy::new(block, EmitCap::WholeBlock, false),
             ctx_capacity,
             guard_on,
             cfg: SpecRequestConfig::default(),
@@ -199,7 +395,7 @@ impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
     }
 
     /// One speculative window on `seed` at `cur_pos`, at most `max_emit`
-    /// tokens.
+    /// tokens, timed for the guard when it is eligible.
     fn window(
         &mut self,
         gpu: &mut G,
@@ -209,45 +405,31 @@ impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
         max_emit: usize,
     ) -> Result<SpecStep, String> {
         let t0 = Instant::now();
-        let drafts = self.ops.draft(gpu, target, seed, cur_pos, self.block)?;
-        let mut verify_block = Vec::with_capacity(self.block);
-        verify_block.push(seed);
-        verify_block.extend_from_slice(&drafts);
-        let (accept, bonus) = if self.greedy() {
-            let picks = self.ops.verify(gpu, target, &verify_block, cur_pos, None)?;
-            let a = accept_greedy_prefix(&drafts, &picks, None).accepted;
-            (a, picks[a.min(picks.len() - 1)])
+        let pick = if self.greedy() {
+            WindowPick::Greedy
         } else {
-            let mut logits = Vec::new();
-            self.ops
-                .verify(gpu, target, &verify_block, cur_pos, Some(&mut logits))?;
-            naive_sample_chain(
-                &logits,
-                &drafts,
-                logits.len() / verify_block.len(),
-                self.cfg.temp,
-                self.cfg.top_p,
-                self.cfg.top_k_cut(),
-                &mut self.chain_rng,
-            )
+            WindowPick::Chain {
+                cfg: &self.cfg,
+                rng: &mut self.chain_rng,
+            }
         };
-        let mut emit: Vec<u32> = drafts[..accept].to_vec();
-        emit.push(bonus);
-        let full = emit.len() <= max_emit;
-        emit.truncate(max_emit);
-        let keep = emit.len();
-        self.ops.commit_capture(gpu, target, keep)?;
-        self.ops.rewind(target, cur_pos + keep)?;
+        let step = self
+            .policy
+            .window(&mut self.ops, gpu, target, cur_pos, seed, max_emit, pick)?;
+        // `full`: the emit cap kept every accepted draft and the bonus.
+        let full = step.accepted < max_emit;
         let (rows, max_seq) = self.ops.cache_rows(target)?;
-        let eligible = full && emit.len() < max_emit && rows < max_seq;
+        let eligible = full && step.emit.len() < max_emit && rows < max_seq;
         let timed = eligible && self.guard.enabled() && !self.guard.is_retired();
         if timed {
             gpu.synchronize()
                 .map_err(|e| format!("dflash profit guard sync: {e}"))?;
         }
-        self.windowed(accept, timed.then(|| (t0.elapsed().as_nanos(), keep)));
-        let next_seed = *emit.last().expect("a window emits its bonus");
-        Ok(SpecStep::new(emit, next_seed, drafts.len(), accept))
+        self.windowed(
+            step.accepted,
+            timed.then(|| (t0.elapsed().as_nanos(), step.emit.len())),
+        );
+        Ok(step)
     }
 
     /// A verified window kept `accept` drafts; `timed`: its synchronized
@@ -269,7 +451,7 @@ impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
                 return NextStep::Probe;
             }
         }
-        let past_cap = position + self.block > max_seq;
+        let past_cap = position + self.policy.block > max_seq;
         if past_cap || self.guard.is_retired() {
             NextStep::Ar { greedy: past_cap }
         } else {
@@ -449,7 +631,7 @@ impl<F: DflashWindowOps + 'static> Speculator for DflashWindow<F> {
     }
 
     fn block_size(&self) -> usize {
-        self.block
+        self.policy.block
     }
 
     fn ctx_capacity(&self) -> usize {
@@ -786,20 +968,7 @@ mod tests {
     /// Operations the step-policy test never reaches.
     struct NoOps;
 
-    impl DflashWindowOps for NoOps {
-        fn prefill(
-            &mut self,
-            _: &mut Gpu,
-            _: &mut dyn SpecTarget,
-            _: &[u32],
-            _: usize,
-            _: bool,
-        ) -> Result<Vec<f32>, String> {
-            unreachable!()
-        }
-        fn cache_rows(&mut self, _: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
-            unreachable!()
-        }
+    impl DflashWindowSteps for NoOps {
         fn draft(
             &mut self,
             _: &mut Gpu,
@@ -829,6 +998,22 @@ mod tests {
             unreachable!()
         }
         fn rewind(&mut self, _: &mut dyn SpecTarget, _: usize) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    impl DflashWindowOps for NoOps {
+        fn prefill(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: usize,
+            _: bool,
+        ) -> Result<Vec<f32>, String> {
+            unreachable!()
+        }
+        fn cache_rows(&mut self, _: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
             unreachable!()
         }
         fn ar_step(
@@ -951,21 +1136,7 @@ mod tests {
 
     const AR_NEXT: u32 = 77;
 
-    impl<G> DflashWindowOps<G> for Rec {
-        fn prefill(
-            &mut self,
-            _: &mut G,
-            _: &mut dyn SpecTarget,
-            _: &[u32],
-            _: usize,
-            _: bool,
-        ) -> Result<Vec<f32>, String> {
-            unreachable!()
-        }
-        fn cache_rows(&mut self, _: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
-            self.calls.push(Call::CacheRows);
-            Ok((self.rows, 4096))
-        }
+    impl<G> DflashWindowSteps<G> for Rec {
         fn draft(
             &mut self,
             _: &mut G,
@@ -1015,6 +1186,23 @@ mod tests {
             self.calls.push(Call::Rewind(position));
             self.rows = position;
             Ok(())
+        }
+    }
+
+    impl<G> DflashWindowOps<G> for Rec {
+        fn prefill(
+            &mut self,
+            _: &mut G,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: usize,
+            _: bool,
+        ) -> Result<Vec<f32>, String> {
+            unreachable!()
+        }
+        fn cache_rows(&mut self, _: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
+            self.calls.push(Call::CacheRows);
+            Ok((self.rows, 4096))
         }
         fn ar_step(
             &mut self,
@@ -1295,6 +1483,31 @@ mod tests {
         take(&mut d);
         d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
         assert!(matches!(take(&mut d)[1], Call::Draft { .. }));
+    }
+
+    /// The Qwen3.5 emit cap: the verify width follows the adaptive block and
+    /// the budget (never under 2 rows), and the accept never emits past the
+    /// budget; the whole block ignores both.
+    #[test]
+    fn verify_cap_bounds_width_and_accept() {
+        let mut p = DflashWindowPolicy::new(16, EmitCap::Verify, true);
+        assert_eq!(p.plan(4096, 64), (16, 63));
+        assert_eq!(p.plan(4096, 5), (5, 4));
+        assert_eq!(p.plan(4096, 1), (2, 0));
+        for _ in 0..8 {
+            p.adaptive_mut().observe(1);
+        }
+        assert_eq!(p.plan(4096, 64), (3, 63)); // tau 1 + headroom 2
+        assert_eq!(p.plan(100, 64), (16, 63)); // below the context gate
+        let whole = DflashWindowPolicy::new(16, EmitCap::WholeBlock, false);
+        assert_eq!(whole.plan(4096, 1), (16, usize::MAX));
+
+        // Drafts 7 8 9 all match: a budget of 2 keeps one draft and re-picks
+        // the bonus at the cut.
+        let picks = [7, 8, 9, 4];
+        assert_eq!(accept_greedy_capped(&[7, 8, 9], &picks, usize::MAX), (3, 4));
+        assert_eq!(accept_greedy_capped(&[7, 8, 9], &picks, 1), (1, 8));
+        assert_eq!(accept_greedy_capped(&[7, 5, 9], &picks, usize::MAX), (1, 8));
     }
 
     /// The legacy sequence of a guarded request (HIPF-1373 S1/S2): the

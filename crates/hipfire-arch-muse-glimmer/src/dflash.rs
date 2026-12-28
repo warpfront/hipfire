@@ -13,7 +13,7 @@
 //! capture, the commit of the kept capture rows and the rewind.
 
 use crate::bundle::MuseGlimmerBundle;
-use hipfire_runtime::dflash_window::{ArPick, DflashWindow, DflashWindowOps};
+use hipfire_runtime::dflash_window::{ArPick, DflashWindow, DflashWindowOps, DflashWindowSteps};
 use hipfire_runtime::spec::{SpecRequestConfig, SpecTarget};
 use rdna_compute::Gpu;
 
@@ -266,6 +266,49 @@ fn verify(
     }
 }
 
+impl DflashWindowSteps for GlimmerDflashOps {
+    fn draft(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        seed: u32,
+        position: usize,
+        block: usize,
+    ) -> Result<Vec<u32>, String> {
+        draft(gpu, bundle(target)?, seed, position, block)
+    }
+
+    fn verify(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        block: &[u32],
+        position: usize,
+        logits: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<u32>, String> {
+        verify(gpu, bundle(target)?, block, position, logits)
+    }
+
+    /// Host capture keeps its rows through the rewind; the device log
+    /// commits the kept rows of its stage.
+    fn commit_capture(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        keep: usize,
+    ) -> Result<(), String> {
+        let b = bundle(target)?;
+        if b.device_hidden_capture_enabled() {
+            crate::forward::commit_device_verify_capture(&mut b.state, gpu, keep)?;
+        }
+        Ok(())
+    }
+
+    fn rewind(&mut self, target: &mut dyn SpecTarget, position: usize) -> Result<(), String> {
+        bundle(target)?.rewind_session_to(position)
+    }
+}
+
 impl DflashWindowOps for GlimmerDflashOps {
     /// Continue the live state at `start` or start cold, and prefill with
     /// the drafter's capture.
@@ -311,47 +354,6 @@ impl DflashWindowOps for GlimmerDflashOps {
     fn cache_rows(&mut self, target: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
         let b = bundle(target)?;
         Ok((b.state.n_tokens, b.state.max_seq))
-    }
-
-    fn draft(
-        &mut self,
-        gpu: &mut Gpu,
-        target: &mut dyn SpecTarget,
-        seed: u32,
-        position: usize,
-        block: usize,
-    ) -> Result<Vec<u32>, String> {
-        draft(gpu, bundle(target)?, seed, position, block)
-    }
-
-    fn verify(
-        &mut self,
-        gpu: &mut Gpu,
-        target: &mut dyn SpecTarget,
-        block: &[u32],
-        position: usize,
-        logits: Option<&mut Vec<f32>>,
-    ) -> Result<Vec<u32>, String> {
-        verify(gpu, bundle(target)?, block, position, logits)
-    }
-
-    /// Host capture keeps its rows through the rewind; the device log
-    /// commits the kept rows of its stage.
-    fn commit_capture(
-        &mut self,
-        gpu: &mut Gpu,
-        target: &mut dyn SpecTarget,
-        keep: usize,
-    ) -> Result<(), String> {
-        let b = bundle(target)?;
-        if b.device_hidden_capture_enabled() {
-            crate::forward::commit_device_verify_capture(&mut b.state, gpu, keep)?;
-        }
-        Ok(())
-    }
-
-    fn rewind(&mut self, target: &mut dyn SpecTarget, position: usize) -> Result<(), String> {
-        bundle(target)?.rewind_session_to(position)
     }
 
     fn ar_step(
