@@ -24,6 +24,7 @@ use crate::spec::Speculator;
 use hipfire_config::LaneRowExact;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
+pub mod packed;
 mod windows;
 use windows::WindowPool;
 pub use windows::{shares_verify, LaneDrafter, WindowCapture};

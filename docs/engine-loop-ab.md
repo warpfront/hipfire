@@ -473,6 +473,10 @@ still hold it after its bench returned.
   with `legacy-noslots` at k=1,2,3,4. The DFlash2 route keeps the singleton
   proposal width. Compare window counts and tau per request, not just
   the mean tau. The exact modes use singleton kernels for exact rows.
+  `HIPFIRE_QWEN4_LANE_ROW_EXACT` controls the shared lane store, including
+  Raon. For the seeded check, omit top-k, top-p, min-p and penalty controls
+  so that the request uses the model defaults. An accepted EOS ends the
+  window. The target and the drafter keep the input rows before EOS.
   The `auto` policy still selects legacy for Raon.
 
   A route with no lanes serializes its k>1 requests on both

@@ -14,6 +14,24 @@ use rdna_compute::Gpu;
 use crate::bundle::RaonBundle;
 use crate::mesh::RaonMeshModel;
 
+fn lane_count(
+    requested: usize,
+    rows: usize,
+    armed: bool,
+    draft: Option<(&str, usize)>,
+) -> Option<usize> {
+    let capacity = match (armed, draft) {
+        (false, None) => rows,
+        // The shared verify mask must cover a full window from each lane.
+        (true, Some(("dflash2", block))) => rows.min(64).checked_div(block)?,
+        _ => return None,
+    };
+    let n = requested
+        .min(capacity)
+        .min(rdna_compute::recurrent_lanes::REC_LANES_MAX);
+    (n >= 2).then_some(n)
+}
+
 impl ArchModel for RaonBundle {
     fn dim(&self) -> usize {
         self.config.hidden
@@ -113,28 +131,20 @@ impl ArchModel for RaonBundle {
         if !self.weights.band.is_whole() || !gpu.arch_caps.is_gfx1151() {
             return None;
         }
-        // A DFlash2 load must not advertise AR-only lanes when batch spec is off.
-        if self.spec.layers().is_some() != drafter.is_some() {
-            return None;
-        }
-        let rows = self.scratch.rows.min(self.work.rows());
-        let n = n.min(rdna_compute::recurrent_lanes::REC_LANES_MAX);
-        let n = if let Some(spec) = drafter.as_ref() {
-            if spec.name() != "dflash2" {
-                return None;
-            }
+        let n = lane_count(
+            n,
+            self.scratch.rows.min(self.work.rows()),
+            self.spec.layers().is_some(),
+            drafter
+                .as_ref()
+                .map(|spec| (spec.name(), spec.block_size())),
+        )?;
+        if drafter.is_some() {
             match self.dflash_rollback_mode(gpu) {
                 Ok(crate::rollback::RollbackMode::Recurrence) => {}
                 Ok(crate::rollback::RollbackMode::Replay) => return None,
                 Err(e) => return Some(Err(e)),
             }
-            // The runtime's shared verify mask covers at most 64 rows.
-            n.min(rows.min(64) / spec.block_size())
-        } else {
-            n.min(rows)
-        };
-        if n < 2 {
-            return None;
         }
         Some(hipfire_runtime::lane_store::stage_lanes(
             self, gpu, n, sampled, drafter,
@@ -233,5 +243,25 @@ impl ArchModel for RaonMeshModel {
 
     fn free_gpu_mesh(self: Box<Self>, _gpu: &mut Gpu, gpus: &mut Gpus) -> Result<(), String> {
         (*self).free(gpus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lane_count;
+
+    #[test]
+    fn raon_stages_only_complete_windows_that_fit_the_epoch() {
+        let draft = Some(("dflash2", 16));
+        assert_eq!(lane_count(8, 512, true, draft), Some(4));
+        assert_eq!(lane_count(8, 47, true, draft), Some(2));
+        assert_eq!(lane_count(8, 31, true, draft), None);
+        assert_eq!(lane_count(3, 512, true, draft), Some(3));
+        assert_eq!(lane_count(1, 512, false, None), None);
+        assert_eq!(lane_count(32, 512, false, None), Some(16));
+        assert_eq!(lane_count(8, 3, false, None), Some(3));
+        assert_eq!(lane_count(4, 512, true, None), None);
+        assert_eq!(lane_count(4, 512, false, draft), None);
+        assert_eq!(lane_count(4, 512, true, Some(("mtp", 4))), None);
     }
 }

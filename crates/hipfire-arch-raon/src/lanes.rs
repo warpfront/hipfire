@@ -8,14 +8,12 @@ use crate::forward::{forward_lanes, readout_logits, DflashCapture};
 use crate::state::{RaonState, RaonStateSnapshot};
 use crate::RaonBundle;
 use hipfire_config::LaneRowExact;
+use hipfire_runtime::lane_store::packed::{self, PackedTarget};
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
-use hipfire_runtime::mesh_family::{
-    EpochRecipe, LaneCapture, LaneRows, LaneSlots, LaneTransferError,
-};
+use hipfire_runtime::mesh_family::{LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::SpecTarget;
-use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
-use rdna_compute::{DType, Gpu};
+use rdna_compute::{Gpu, GpuTensor};
 
 #[derive(Default)]
 pub(crate) struct RaonLanes {
@@ -143,47 +141,7 @@ impl LaneStateFamily for RaonBundle {
         rows: &LaneRows<'_>,
         picks: &mut Vec<u32>,
     ) -> Result<(), String> {
-        let LaneCapture::Hidden(dst) = rows.capture else {
-            return Err("Raon DFlash2 requires feature capture".into());
-        };
-        self.bind_spans(rows, tokens.len())?;
-        let n = tokens.len();
-        self.ensure_head_buffers(gpu, n)?;
-        self.ensure_rda_ring(gpu, n)?;
-        for &(lane, _, _) in &self.lanes.spans {
-            self.lanes.states[lane].snapshot_into(gpu, &mut self.lanes.snapshots[lane])?;
-        }
-        let layers = self.spec.layers().ok_or("Raon DFlash2 capture not armed")?;
-        let capture = DflashCapture {
-            layers,
-            dst,
-            row0: 0,
-        };
-        forward_lanes(
-            gpu,
-            &self.config,
-            &self.weights,
-            &mut self.scratch,
-            &mut self.work,
-            &mut self.lanes.states,
-            &self.lanes.spans,
-            tokens,
-            Some(capture),
-            self.spec.ring(),
-        )?;
-        self.lanes.verify_rows = n;
-        let (logits, _) = self.spec.verify_head().expect("head just sized");
-        readout_logits(
-            &self.config,
-            &self.weights,
-            &mut self.scratch,
-            &mut self.work,
-            gpu,
-            0,
-            n,
-            &logits.try_sub_offset(0, n * self.config.vocab)?,
-        )?;
-        *picks = self.verify_picks(gpu, n, false)?;
+        *picks = packed::verify(self, gpu, tokens, rows)?;
         Ok(())
     }
 
@@ -214,8 +172,8 @@ impl LaneStateFamily for RaonBundle {
     }
 }
 
-impl RaonBundle {
-    fn bind_spans(&mut self, rows: &LaneRows<'_>, n: usize) -> Result<(), String> {
+impl PackedTarget for RaonBundle {
+    fn bind_rows(&mut self, rows: &LaneRows<'_>, n: usize) -> Result<(), String> {
         let slots = rows.row_slot.ok_or("Raon requires compact lane rows")?;
         if slots.len() != n || rows.positions.len() != n {
             return Err("Raon needs one lane and position per token".into());
@@ -225,82 +183,80 @@ impl RaonBundle {
         })
     }
 
-    pub(crate) fn decode_lanes(
+    fn verify_buffers(&mut self, gpu: &mut Gpu, n: usize) -> Result<GpuTensor, String> {
+        self.ensure_head_buffers(gpu, n)?;
+        self.ensure_rda_ring(gpu, n)?;
+        let (logits, _) = self.spec.verify_head().expect("head just sized");
+        logits.try_sub_offset(0, n * self.config.vocab)
+    }
+
+    fn forward(
         &mut self,
         gpu: &mut Gpu,
         tokens: &[u32],
-        rows: &LaneRows<'_>,
+        hidden: Option<&GpuTensor>,
     ) -> Result<(), String> {
-        let LaneCapture::Head { output, .. } = rows.capture else {
-            return Err("Raon AR lanes require a head".into());
+        let capture = match hidden {
+            Some(dst) => Some(DflashCapture {
+                layers: self.spec.layers().ok_or("Raon DFlash2 capture not armed")?,
+                dst,
+                row0: 0,
+            }),
+            None => None,
         };
-        let n = tokens.len();
-        let vocab = self.config.vocab;
-        let logits = output.logits.try_sub_offset(0, n * vocab)?;
-        if rows.recipe == EpochRecipe::ExactLaneRows {
-            hipfire_dispatch::pipeline::singleton::run(
-                tokens,
-                rows.positions,
-                rows.row_slot,
-                |row, lane, token, pos| {
-                    let slot = self
-                        .lanes
-                        .states
-                        .get_mut(lane)
-                        .ok_or("Raon lane not staged")?;
-                    if slot.n_tokens() != pos {
-                        return Err("Raon exact lane position mismatch".into());
-                    }
-                    std::mem::swap(&mut self.state, slot);
-                    let result = self.decode_step(gpu, token);
-                    std::mem::swap(&mut self.state, &mut self.lanes.states[lane]);
-                    result?;
-                    let dst = logits.try_sub_offset(row * vocab, vocab)?;
-                    gpu.memcpy_dtod_auto(&dst.buf, &self.logits().buf, vocab * 4)
-                        .map_err(|e| format!("Raon lane logits: {e:?}"))
-                },
-            )?;
-        } else {
-            self.bind_spans(rows, n)?;
-            forward_lanes(
-                gpu,
-                &self.config,
-                &self.weights,
-                &mut self.scratch,
-                &mut self.work,
-                &mut self.lanes.states,
-                &self.lanes.spans,
-                tokens,
-                None,
-                None,
-            )?;
-            readout_logits(
-                &self.config,
-                &self.weights,
-                &mut self.scratch,
-                &mut self.work,
-                gpu,
-                0,
-                n,
-                &logits,
-            )?;
-        }
-        if let Some(top1) = output.top1 {
-            let mut indices = top1.try_sub_offset(0, n)?;
-            indices.dtype = DType::Raw;
-            indices.shape = vec![n * 4];
-            argmax_f32(
-                gpu,
-                &ArgmaxF32 {
-                    logits: &logits,
-                    indices: &indices,
-                    rows: n,
-                    vocab,
-                },
-            )
-            .map_err(|e| format!("Raon lane argmax: {e:?}"))?;
-        }
+        forward_lanes(
+            gpu,
+            &self.config,
+            &self.weights,
+            &mut self.scratch,
+            &mut self.work,
+            &mut self.lanes.states,
+            &self.lanes.spans,
+            tokens,
+            capture,
+            hidden.and_then(|_| self.spec.ring()),
+        )?;
+        self.lanes.verify_rows = if hidden.is_some() { tokens.len() } else { 0 };
         Ok(())
+    }
+
+    fn readout(&mut self, gpu: &mut Gpu, n: usize, logits: &GpuTensor) -> Result<(), String> {
+        readout_logits(
+            &self.config,
+            &self.weights,
+            &mut self.scratch,
+            &mut self.work,
+            gpu,
+            0,
+            n,
+            logits,
+        )
+    }
+
+    fn picks(&mut self, gpu: &mut Gpu, n: usize) -> Result<Vec<u32>, String> {
+        self.verify_picks(gpu, n, false)
+    }
+
+    fn singleton(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: usize,
+        token: u32,
+        position: usize,
+    ) -> Result<&GpuTensor, String> {
+        let slot = self
+            .lanes
+            .states
+            .get_mut(lane)
+            .ok_or("Raon lane not staged")?;
+        if slot.n_tokens() != position {
+            return Err("Raon exact lane position mismatch".into());
+        }
+        std::mem::swap(&mut self.state, slot);
+        let result = self.decode_step(gpu, token);
+        std::mem::swap(&mut self.state, &mut self.lanes.states[lane]);
+        result?;
+        Ok(self.logits())
     }
 }
 
@@ -333,7 +289,10 @@ fn bind_spans(
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod span_tests {
     #[test]
     fn unequal_windows_use_local_positions_and_packed_tape_offsets() {
         let mut spans = Vec::new();

@@ -231,7 +231,12 @@ impl MeshStepBindings for RaonEngineBindings<'_> {
         }
         self.ran = true;
         if let Some(rows) = &self.lanes {
-            return self.bundle.decode_lanes(gpu, self.tokens, rows);
+            return hipfire_runtime::lane_store::packed::decode(
+                self.bundle,
+                gpu,
+                self.tokens,
+                rows,
+            );
         }
         match (epoch.route, self.tokens) {
             (MeshRoute::Decode, &[token]) => self.bundle.decode_step(gpu, token)?,

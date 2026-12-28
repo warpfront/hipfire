@@ -3467,11 +3467,8 @@ impl Batch for Ctx<'_> {
                 live.budget,
                 live.sampler.clone(),
                 live.seed,
-            )
-            .with_generated_only_penalties(matches!(
-                self.route,
-                GenerationRoute::RaonAr | GenerationRoute::RaonSpec
-            ));
+            );
+            runs.push((run, first));
         }
         Ok(Some(runs))
     }
@@ -4315,6 +4312,8 @@ mod tests {
             GenerationRoute::Qwen4Ar,
             GenerationRoute::Gemma4Ar,
             GenerationRoute::LlamaAr,
+            GenerationRoute::RaonAr,
+            GenerationRoute::RaonSpec,
         ] {
             assert_eq!(view(lane_sampler(route, &s)), full, "{route:?}");
         }
@@ -4795,12 +4794,13 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_ar_routes_per_request_with_its_drafter() {
+    fn ar_routes_per_request_with_its_drafter() {
         for route in [
             GenerationRoute::QwenAr,
             GenerationRoute::Qwen4Ar,
             GenerationRoute::MiniMaxAr,
             GenerationRoute::LfmAr,
+            GenerationRoute::RaonAr,
         ] {
             assert!(routes_per_request(route), "{route:?}");
         }
@@ -6265,5 +6265,50 @@ mod tests {
         }
         // A load without a drafter keeps its AR lanes (the HIPF-574 context fit).
         assert!(crate::dense::inkling_engine_turn_fits(false, 4095, 1, cap));
+    }
+
+    #[test]
+    fn raon_spec_request_uses_generated_only_penalties() {
+        let model = LoadedModel::skeleton(
+            hipfire_arch_raon::ARCH_ID,
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let sampler = SamplerConfig {
+            temperature: 0.7,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            repeat_window: 64,
+            presence_penalty: 0.25,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: Some(17),
+            min_p: Some(0.05),
+        };
+        let drafter = NoDrafter;
+        let spec = speculative(
+            &model,
+            GenerationRoute::RaonSpec,
+            None,
+            &sampler,
+            7,
+            8,
+            16,
+            false,
+            false,
+            "gfx1151",
+            Some(&drafter),
+            0.0,
+        )
+        .expect("Raon speculative route");
+
+        assert_eq!(spec.config.top_k, Some(17));
+        assert_eq!(spec.config.presence_penalty, 0.25);
+        assert!(spec.config.penalty_generated_only);
     }
 }

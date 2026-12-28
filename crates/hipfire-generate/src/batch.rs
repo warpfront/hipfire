@@ -3375,13 +3375,22 @@ fn put_exact_ack(v: &mut serde_json::Value, ack: hipfire_runtime::batch_exact::E
     v["continuous_batch_nonexact"] = serde_json::json!(!ack.exact);
 }
 
-/// `continuous_batch_spec` and `continuous_batch_spec_mode` of an engine-lanes
-/// load ack: the drafter's name when the lanes run its windows.
-fn put_window_spec_ack(
+/// Report the staged capacity and window mode, not the requested values.
+fn put_engine_lane_ack(
     v: &mut serde_json::Value,
+    exact: hipfire_runtime::batch_exact::ExactAck,
     windows: bool,
     drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+    slots: usize,
+    row_budget: usize,
+    requested: usize,
 ) {
+    v["continuous_batch_route"] = serde_json::json!("engine-lanes");
+    v["continuous_batch_history_capable"] = serde_json::json!(true);
+    v["continuous_batch_slots"] = serde_json::json!(slots);
+    v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
+    v["continuous_batch_row_budget_requested"] = serde_json::json!(requested);
+    put_exact_ack(v, exact);
     v["continuous_batch_spec"] = serde_json::json!(windows);
     v["continuous_batch_spec_mode"] = drafter
         .filter(|_| windows)
@@ -3464,7 +3473,6 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
     let exact = m
         .state
         .as_deref()
@@ -3473,27 +3481,30 @@ pub fn vmm_loaded_ack(
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
             return ack;
         };
-        v["continuous_batch_route"] = serde_json::json!("engine-lanes");
-        v["continuous_batch_history_capable"] = serde_json::json!(true);
-        v["continuous_batch_slots"] = serde_json::json!(slots);
-        v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
+        let windows = m
+            .state
+            .as_deref_mut()
+            .and_then(|s| s.engine_lanes())
+            .is_some_and(|l| l.windows());
+        put_engine_lane_ack(
+            &mut v,
+            exact,
+            windows,
+            m.speculator.as_deref(),
+            slots,
+            row_budget,
+            p.max_batch_tokens,
+        );
         if m.arch_id == hipfire_arch_raon::ARCH_ID {
-            let windows = p.spec
-                && m.speculator
-                    .as_deref()
-                    .is_some_and(|spec| spec.name() == "dflash2");
+            let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
             v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
-            if sampled == Some(true) {
+            if !windows && sampled == Some(true) {
                 v["continuous_batch_sampling"] = serde_json::json!("sampled");
                 v["continuous_batch_sampled_modes"] = serde_json::json!(["ar"]);
             } else {
                 v["continuous_batch_sampling"] = serde_json::json!("greedy_only");
                 v["continuous_batch_sampled_modes"] = serde_json::json!([]);
             }
-            put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
-        } else {
-            let windows = p.spec && m.speculator.is_some();
-            put_window_spec_ack(&mut v, windows, m.speculator.as_deref());
         }
         return v.to_string();
     }
@@ -7071,7 +7082,16 @@ mod tests {
             (true, None, "off"),
         ] {
             let mut v = serde_json::json!({"type": "loaded"});
-            put_window_spec_ack(&mut v, windows, drafter);
+            let exact = hipfire_runtime::batch_exact::ExactAck {
+                exact: false,
+                exact_greedy: true,
+            };
+            put_engine_lane_ack(&mut v, exact, windows, drafter, 4, 64, 128);
+            assert_eq!(v["continuous_batch_exact_greedy"], true);
+            assert_eq!(v["continuous_batch_exact"], false);
+            assert_eq!(v["continuous_batch_nonexact"], true);
+            assert_eq!(v["continuous_batch_row_budget"], 64);
+            assert_eq!(v["continuous_batch_row_budget_requested"], 128);
             assert_eq!(v["continuous_batch_spec"], windows);
             assert_eq!(v["continuous_batch_spec_mode"], mode);
         }
@@ -9334,9 +9354,8 @@ mod tests {
         assert!(!raon_dflash_lane_admits(&sampling(0.7, 1.0, 0.0, 0.0)));
     }
 
-    #[test]
-    fn deepseek4_engine_lanes_admit_history_and_only_staged_sampling() {
-        struct StubLanesModel(bool);
+    fn lane_model(arch_id: u32, key: &'static str, sampled: bool) -> LoadedModel {
+        struct StubLanesModel(bool, &'static str);
         impl hipfire_runtime::arch_model::ArchModel for StubLanesModel {
             fn dim(&self) -> usize {
                 64
@@ -9348,7 +9367,7 @@ mod tests {
                 16
             }
             fn arch_key(&self) -> &'static str {
-                "deepseek4"
+                self.1
             }
             fn eos_ids(&self) -> Vec<u32> {
                 vec![1]
@@ -9365,23 +9384,31 @@ mod tests {
             fn free_gpu(self: Box<Self>, _gpu: &mut rdna_compute::Gpu) {}
         }
 
-        fn make_model(sampled: bool) -> LoadedModel {
-            let mut model = LoadedModel::skeleton(
-                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
-                hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
-                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
-                )
-                .expect("test tokenizer"),
-                4096,
-                4096,
-                String::new(),
-                None,
-                None,
-            );
-            model.state = Some(Box::new(StubLanesModel(sampled)));
-            model
-        }
+        let mut model = LoadedModel::skeleton(
+            arch_id,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        model.state = Some(Box::new(StubLanesModel(sampled, key)));
+        model
+    }
 
+    #[test]
+    fn deepseek4_engine_lanes_admit_history_and_only_staged_sampling() {
+        let make_model = |sampled| {
+            lane_model(
+                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
+                "deepseek4",
+                sampled,
+            )
+        };
         let model = make_model(false);
         let history = serde_json::json!({
             "temperature": 0.0,
@@ -9451,5 +9478,170 @@ mod tests {
             &make_model(true),
             GenerationRoute::Deepseek4Ar
         ));
+    }
+    #[test]
+    fn raon_engine_lanes_keep_only_greedy_neutral_dflash_windows() {
+        struct Dflash2Stub;
+        impl hipfire_runtime::spec::Speculator for Dflash2Stub {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<hipfire_runtime::spec::PrefillOutcome, String> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<hipfire_runtime::spec::SpecStep, String> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn block_size(&self) -> usize {
+                4
+            }
+            fn ctx_capacity(&self) -> usize {
+                1 << 20
+            }
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+            fn name(&self) -> &'static str {
+                "dflash2"
+            }
+            fn supports_temp_verify(&self) -> bool {
+                true
+            }
+            fn supports_chain_nucleus_verify(&self) -> bool {
+                true
+            }
+            fn supports_penalties(&self) -> bool {
+                true
+            }
+        }
+
+        let make_model = |sampled, with_drafter| {
+            let mut model = lane_model(hipfire_arch_raon::ARCH_ID, "raon1_mini", sampled);
+            if with_drafter {
+                model.speculator = Some(Box::new(Dflash2Stub));
+            }
+            model
+        };
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+        let model = make_model(true, true);
+
+        let neutral = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.0
+        });
+        assert_eq!(
+            batch_generation_route(&neutral, &model, model.speculator.as_deref()),
+            GenerationRoute::RaonSpec
+        );
+        assert!(engine_lane_request_eligible(
+            &neutral,
+            &model,
+            GenerationRoute::RaonAr
+        ));
+
+        let sampled = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.7
+        });
+        assert!(!engine_lane_request_eligible(
+            &sampled,
+            &model,
+            GenerationRoute::RaonAr
+        ));
+
+        let penalized = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.0,
+            "presence_penalty": 0.25
+        });
+        assert!(!engine_lane_request_eligible(
+            &penalized,
+            &model,
+            GenerationRoute::RaonAr
+        ));
+
+        let top_k = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.7,
+            "top_k": 7
+        });
+        let route = batch_route_inputs(&top_k, &model, model.speculator.as_deref());
+        assert!(route.user_explicit_sampling);
+
+        let ar_model = make_model(false, false);
+        let stopped = serde_json::json!({
+            "messages": chat["messages"].clone(),
+            "temperature": 0.0,
+            "stop": "END"
+        });
+        assert!(engine_lane_request_eligible(
+            &stopped,
+            &ar_model,
+            GenerationRoute::RaonAr
+        ));
+    }
+
+    #[test]
+    fn raon_sampling_uses_card_defaults_only_for_unset_sampled_controls() {
+        let sampling = BatchSampling {
+            temp: 0.7,
+            top_p: 1.0,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_window: 32,
+        };
+        let defaults = hipfire_arch_raon::GenerationDefaults {
+            do_sample: true,
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 7,
+            presence_penalty: 0.5,
+        };
+        let resolved = raon_sampling(&sampling, false).resolve(&defaults, 96);
+        assert_eq!(
+            (
+                resolved.top_k,
+                resolved.presence_penalty,
+                resolved.repeat_window
+            ),
+            (Some(7), 0.5, 96)
+        );
+
+        let explicit = BatchSampling {
+            top_k: Some(11),
+            presence_penalty: 0.25,
+            ..sampling
+        };
+        let resolved = raon_sampling(&explicit, true).resolve(&defaults, 96);
+        assert_eq!(
+            (
+                resolved.top_k,
+                resolved.presence_penalty,
+                resolved.repeat_window
+            ),
+            (Some(11), 0.25, 96)
+        );
+        assert!(explicit_sampling(&serde_json::json!({"top_k": 11})));
     }
 }
