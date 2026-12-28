@@ -205,8 +205,29 @@ pub struct LaneRows<'a> {
     pub active_mask: u64,
 }
 
+/// Plain resident forward that preserves one tile across peer epochs.
+pub trait SlicedPrompt: MeshFamily {
+    /// First legal layer cut and reserved stash bytes, or `None` for a whole tile.
+    fn slice_layout(&self, rows: usize) -> Option<(usize, usize)>;
+
+    /// Restore the previous slice, run the layer range and save any unfinished tile.
+    fn resident_prefill_slice(
+        &mut self,
+        gpu: &mut rdna_compute::Gpu,
+        tokens: &[u32],
+        layers: std::ops::Range<usize>,
+        stash: &GpuTensor,
+        logits: Option<&GpuTensor>,
+    ) -> Result<()>;
+}
+
 /// What a model family supplies to the engine loop.
 pub trait MeshFamily {
+    /// A single-owner resident prompt may yield at layer boundaries.
+    fn sliced_prompt(&mut self, _gpu: &rdna_compute::Gpu) -> Option<&mut dyn SlicedPrompt> {
+        None
+    }
+
     /// Typed step program of one output mode: trunk only, with the LM head,
     /// or with the head and its device argmax.
     fn step_graph(&self, head: bool, top1: bool) -> Result<StepGraph>;
@@ -636,11 +657,13 @@ pub struct MeshRequest {
 }
 
 impl MeshRequest {
-    pub(crate) fn logits(&self) -> &GpuTensor {
+    /// Output for a resident forward outside the mesh program.
+    pub fn logits(&self) -> &GpuTensor {
         &self.logits
     }
 
-    pub(crate) fn read_logits(&self, gpus: &mut Gpus) -> Result<Vec<f32>> {
+    /// Read the final row after the resident forward has drained.
+    pub fn read_logits(&self, gpus: &mut Gpus) -> Result<Vec<f32>> {
         gpus.devices[self.owner]
             .download_f32(&self.logits)
             .map_err(|e| e.to_string())

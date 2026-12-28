@@ -17,13 +17,16 @@
 //! request that finished in a lane keeps that lane as its conversation's
 //! record once committed ([`LaneRecord`]); a cancel frees it.
 
+mod slices;
+
+use self::slices::Slices;
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
 use super::glimmer::{GlimmerStream, GlimmerWire};
 use super::inkling::{InklingStream, InklingWire};
 use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
-use super::sched::{Batch, Ended, Place, Scheduler};
+use super::sched::{Batch, Ended, Place, PromptSlice, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
@@ -95,9 +98,11 @@ pub fn drive(
         poisoned: false,
         handoffs: Vec::new(),
         sep_prefill_tick: None,
+        slices: Slices::new(params.lane_prefill_step_ms),
     };
     let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
+        let result = result.and(driver.slices.release(&mut gpus.devices[0]));
         if let Err(error) = &result {
             driver.fail_all(sched, m, runner, gpus, stdout, error);
         }
@@ -481,13 +486,34 @@ struct Driver {
     route: GenerationRoute,
     /// The device's arch (a drafter's n-gram takeover is per GPU).
     gpu_arch: String,
-    /// A rollback was not attested: the resident state must never serve again.
+    /// A rollback or drain failed: the scheduler must never serve again.
     poisoned: bool,
     /// Requests handed to the singleton at assignment, in assignment order;
     /// published to the inbox front when the batch drains ([`publish_handoffs`]).
     handoffs: Vec<DaemonMsg>,
     /// Total separate prompt rows and the first start time in this tick.
     sep_prefill_tick: Option<(usize, Instant)>,
+    slices: Slices,
+}
+
+pub(super) fn check_epoch(
+    quarantine: Option<&str>,
+    transfer_failure: Option<String>,
+    poisoned: &mut bool,
+) -> Result<(), String> {
+    if let Some(error) = transfer_failure.or_else(|| quarantine.map(str::to_owned)) {
+        *poisoned = true;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A direct forward has no mesh ticket. A failed drain must stop every
+/// route on the lent device, not only the current load.
+pub(super) fn failed_drain(runner: &mut MeshRunner, gpus: &mut Gpus, reason: String) -> String {
+    gpus.devices[0].quarantine_retained_replay_owners(&reason);
+    runner.quarantine(gpus, reason.clone());
+    reason
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -511,6 +537,7 @@ struct Ctx<'a> {
     /// State moved and its reset did not complete. Stop before the next epoch.
     transfer_failure: Option<String>,
     sep_prefill_tick: &'a mut Option<(usize, Instant)>,
+    slices: &'a mut Slices,
 }
 
 static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -622,12 +649,15 @@ impl Driver {
                 gpus,
                 stdout,
                 &mut self.sep_prefill_tick,
+                &mut self.slices,
             )?;
             ended.extend(self.core.prompts(&mut ctx));
-            if let Some(error) = ctx.transfer_failure {
-                self.poisoned = true;
-                return Err(error);
-            }
+            // Stop before arrivals or a peer's next token on a failed drain.
+            check_epoch(
+                ctx.runner.quarantined(),
+                ctx.transfer_failure,
+                &mut self.poisoned,
+            )?;
             if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
                 break;
             }
@@ -642,8 +672,14 @@ impl Driver {
             gpus,
             stdout,
             &mut self.sep_prefill_tick,
+            &mut self.slices,
         )?;
         ended.extend(self.core.lanes_step(&mut ctx));
+        check_epoch(
+            ctx.runner.quarantined(),
+            ctx.transfer_failure.take(),
+            &mut self.poisoned,
+        )?;
         let mut attested = Ok(());
         for ended in ended.drain(..) {
             attested = attested.and(ctx.settle(&mut self.core, ended));
@@ -2373,6 +2409,7 @@ impl<'a> Ctx<'a> {
         gpus: &'a mut Gpus,
         stdout: &'a mut Stdout,
         sep_prefill_tick: &'a mut Option<(usize, Instant)>,
+        slices: &'a mut Slices,
     ) -> Result<Self, String> {
         let LoadedModel {
             state,
@@ -2404,6 +2441,7 @@ impl<'a> Ctx<'a> {
             ),
             transfer_failure: None,
             sep_prefill_tick,
+            slices,
         })
     }
 
@@ -2481,6 +2519,13 @@ impl<'a> Ctx<'a> {
             .expect("an ended request is admitted");
         live.publish_fallback();
         let released = match place {
+            // Partial layers changed recurrent state but not the prompt position.
+            // Never park that state as a reusable prefix.
+            Place::Resident if self.slices.has_partial_tile() => {
+                self.state.session_commit_live_mesh(self.gpus, &[]);
+                self.rollback(live.request)
+                    .and(self.slices.release(&mut self.gpus.devices[0]))
+            }
             Place::Resident if matches!(end, End::Aborted) => {
                 let history = match &self.sched.lanes[idx] {
                     BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
@@ -2774,6 +2819,31 @@ impl Batch for Ctx<'_> {
             live.seed,
         )
         .with_route(self.route, live.seed))
+    }
+
+    fn prefill_slice(
+        &mut self,
+        idx: usize,
+        rows: Range<usize>,
+        peers: bool,
+    ) -> Result<PromptSlice, String> {
+        if self.route != GenerationRoute::Qwen4Ar || !self.slices.active(peers) {
+            return Ok(PromptSlice::Whole);
+        }
+        let Some(bundle) = self
+            .state
+            .mesh_family()
+            .and_then(|f| f.sliced_prompt(&self.gpus.devices[0]))
+        else {
+            return if self.slices.has_partial_tile() {
+                Err("resident slice lost its forward".into())
+            } else {
+                Ok(PromptSlice::Whole)
+            };
+        };
+        let live = self.lives[idx].as_mut().ok_or("missing resident prompt")?;
+        self.slices
+            .run(bundle, self.runner, self.gpus, live, rows, peers)
     }
 
     fn prefill(
@@ -3307,14 +3377,18 @@ impl Batch for Ctx<'_> {
             .ok_or("the load staged no engine lanes")?
             .step_lanes(gpus, &tagged)
             .inspect_err(|_| {
-                // G9 has no mesh ticket. A partial forward must drain before slot reuse.
-                if self.route == GenerationRoute::Deepseek4Ar {
+                if matches!(
+                    self.route,
+                    GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+                ) {
                     if let Err(error) = gpus.devices[0].hip.device_synchronize() {
-                        self.runner
-                            .quarantine(gpus, format!("G9 lane drain: {error:?}"));
+                        failed_drain(self.runner, gpus, format!("lane drain: {error:?}"));
                     }
                 }
             })?;
+        if self.route == GenerationRoute::Qwen4Ar && self.slices.step_ms != 0 {
+            self.slices.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
         if let Some((pre_rows, pre_t0)) = self.sep_prefill_tick.take() {
             let (grid_step, _) = prompt_bounds(self.state, self.max_batch_tokens);
             self.sched.prompt_budget.observe_prefill(
@@ -4573,6 +4647,7 @@ mod tests {
             poisoned: false,
             handoffs: Vec::new(),
             sep_prefill_tick: None,
+            slices: Slices::default(),
         }
     }
 

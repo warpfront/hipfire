@@ -78,6 +78,17 @@ pub enum Place {
     Lane,
 }
 
+/// An AR prompt slice's disposition on the resident state.
+#[derive(Debug, PartialEq)]
+pub enum PromptSlice {
+    /// Leave the whole prompt epoch to the standard request step.
+    Whole,
+    /// The prompt is still in flight; keep the resident request in place.
+    Pending,
+    /// A completed prompt forward, applied like a normal prefill result.
+    Complete(usize, Option<Vec<f32>>),
+}
+
 /// The model and wire side of the scheduled requests, addressed by the
 /// caller's request index.
 pub trait Batch {
@@ -97,6 +108,17 @@ pub trait Batch {
     fn prompt_grid_step(&mut self) -> usize {
         1
     }
+    /// Optionally run an AR resident prompt slice. `peers` reports whether
+    /// lanes were active at the start of this resident epoch.
+    fn prefill_slice(
+        &mut self,
+        _idx: usize,
+        _rows: Range<usize>,
+        _peers: bool,
+    ) -> Result<PromptSlice, String> {
+        Ok(PromptSlice::Whole)
+    }
+
     /// Whether [`Self::prefill_with_lanes`] may run on this backend.
     fn supports_mixed_prefill_lanes(&mut self) -> bool {
         false
@@ -609,7 +631,7 @@ impl Scheduler {
                 && has_lanes
                 && !self.lanes_ran_this_tick
                 && b.supports_mixed_prefill_lanes(),
-            prompt_range,
+            prompt_range.as_ref(),
         ) {
             let live_lanes: Vec<usize> = self.lanes().collect();
             let all_ready_ar = !live_lanes.is_empty()
@@ -681,6 +703,35 @@ impl Scheduler {
                 }
             }
         }
+        let mut ran_slice = false;
+        if !ran_mixed && is_ar_prefill {
+            let rows = prompt_range
+                .as_ref()
+                .expect("an AR prefill has prompt rows");
+            let rows = rows.start..rows.end.min(rows.start.saturating_add(cap));
+            let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+            match b.prefill_slice(idx, rows, has_lanes) {
+                Ok(PromptSlice::Whole) => {}
+                Ok(PromptSlice::Pending) => return false,
+                Ok(PromptSlice::Complete(end, logits)) => {
+                    if logits.is_some() {
+                        b.commit_prompt(idx);
+                    }
+                    if let Err(error) = self.run_mut(idx).apply_prefill(end, logits, b.history(idx))
+                    {
+                        ended.push(self.end(idx, Exit::Failed(error)));
+                        return false;
+                    }
+                    ran_slice = true;
+                }
+                Err(error) => {
+                    // A partial tile changed device state. Only rollback may discard it.
+                    ended.push(self.end(idx, Exit::Failed(error)));
+                    return false;
+                }
+            }
+        }
+
         let lanes = self.lanes().count();
         let others = lanes > 0 || !self.queue.is_empty();
         let parks = others && lanes < b.lane_capacity() && b.lane_takes(idx);
@@ -695,7 +746,7 @@ impl Scheduler {
         let run = self.run_mut(idx);
         // A parking request at its boundary moves without an epoch; every
         // other resident request runs one.
-        if !ran_mixed && !(parks && boundary(&run.next_work())) {
+        if !ran_mixed && !ran_slice && !(parks && boundary(&run.next_work())) {
             let mut one = One {
                 b,
                 idx,
@@ -1242,6 +1293,13 @@ mod tests {
         abort_during_joint: Option<usize>,
         /// Each resident prompt epoch's `(idx, rows asked)`.
         asks: Vec<(usize, usize)>,
+        /// Target request and number of pending results for the slice test.
+        slice_pending: Option<(usize, usize)>,
+        /// `(idx, rows, peers)` passed to `prefill_slice`.
+        slice_calls: Vec<(usize, Range<usize>, bool)>,
+        /// `prefill_slice` of this request fails.
+        slice_fails: Option<usize>,
+
         /// [`Batch::joins`] calls.
         joins_asked: usize,
         calls: Vec<Call>,
@@ -1437,6 +1495,30 @@ mod tests {
                 one_hot(pick(state))
             };
             Ok((end, (end == self.prompts[&idx].len()).then_some(row)))
+        }
+
+        fn prefill_slice(
+            &mut self,
+            idx: usize,
+            rows: Range<usize>,
+            peers: bool,
+        ) -> Result<PromptSlice, String> {
+            self.slice_calls.push((idx, rows.clone(), peers));
+            if self.slice_fails == Some(idx) {
+                return Err("slice failed".into());
+            }
+            let Some((waiting, left)) = self.slice_pending.as_mut() else {
+                return Ok(PromptSlice::Whole);
+            };
+            if *waiting != idx {
+                return Ok(PromptSlice::Whole);
+            }
+            if *left > 0 {
+                *left -= 1;
+                return Ok(PromptSlice::Pending);
+            }
+            self.prefill(idx, rows)
+                .map(|(end, logits)| PromptSlice::Complete(end, logits))
         }
 
         fn prompt_row_budget(&mut self, active_lanes: usize, queued_prompts: usize) -> usize {
@@ -1773,6 +1855,165 @@ mod tests {
             }
         }
         panic!("the scheduler did not drain");
+    }
+
+    fn pending_slice_setup(prompts: &[Vec<u32>]) -> (Scheduler, Fake) {
+        let mut b = fake(prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.slice_pending = Some((1, 1));
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        (s, b)
+    }
+
+    #[test]
+    fn pending_prompt_slice_yields_then_finishes_after_its_peer_leaves() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut reference = fake(&prompts, 2, 1);
+        reference.eos = u32::MAX;
+        let mut alone = Scheduler::default();
+        alone.admit(1);
+        run_all(&mut alone, &mut reference);
+        let expected = reference.emitted[&1].clone();
+
+        let (mut s, mut b) = pending_slice_setup(&prompts);
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+        assert!(!b.history.contains_key(&1), "Pending does not commit");
+        assert!(
+            b.calls.iter().any(|call| matches!(call, Call::Lanes(_))),
+            "Pending yields to the peer lane epoch"
+        );
+
+        b.aborted.insert(0, true);
+        let ended = s.tick(&mut b);
+        assert!(ended.iter().any(|e| e.idx == 0 && e.exit == Exit::Aborted));
+        let slice_calls: Vec<_> = b
+            .slice_calls
+            .iter()
+            .filter(|(idx, _, _)| *idx == 1)
+            .take(2)
+            .map(|(_, rows, peers)| (rows.clone(), *peers))
+            .collect();
+        assert_eq!(slice_calls, vec![(0..5, true), (0..5, false)]);
+
+        run_all(&mut s, &mut b);
+        assert_eq!(b.emitted[&1], expected);
+    }
+
+    #[test]
+    fn pending_prompt_slice_can_be_aborted_without_committing() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let (mut s, mut b) = pending_slice_setup(&prompts);
+        b.aborted.insert(1, true);
+
+        let ended = s.tick(&mut b);
+        assert!(ended
+            .iter()
+            .any(|e| { e.idx == 1 && e.place == Place::Resident && e.exit == Exit::Aborted }));
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+        assert!(!b.history.contains_key(&1));
+        assert_eq!(
+            b.slice_calls.iter().filter(|(idx, _, _)| *idx == 1).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn slice_rows_obey_the_tick_cap_and_a_complete_tile_is_the_epoch() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut b = fake(&prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.prompt_budget_override = Some(2);
+        b.slice_pending = Some((1, 0));
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        let calls: Vec<_> = b.slice_calls.iter().filter(|c| c.0 == 1).collect();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].1.len() <= 2,
+            "slice rows obey the cap: {:?}",
+            calls[0].1
+        );
+        assert_eq!(
+            b.state[&1].len(),
+            calls[0].1.len(),
+            "one tile per resident epoch"
+        );
+    }
+
+    #[test]
+    fn a_failed_slice_fails_the_request_without_a_whole_epoch() {
+        let prompts = vec![vec![2], vec![3, 4, 5, 6, 7]];
+        let mut b = fake(&prompts, 2, 1);
+        b.eos = u32::MAX;
+        b.slice_fails = Some(1);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        let ended = s.tick(&mut b);
+        assert!(ended.iter().any(|e| e.idx == 1
+            && e.place == Place::Resident
+            && matches!(e.exit, Exit::Failed(_))));
+        assert_eq!(b.state[&1], Vec::<u32>::new());
+    }
+
+    #[test]
+    fn failed_slice_drain_stops_a_live_peer() {
+        use crate::engine::serve::check_epoch;
+
+        let (mut s, mut b) = pending_slice_setup(&[vec![2], vec![3, 4, 5, 6, 7]]);
+        b.calls.clear();
+        b.slice_fails = Some(1);
+        let ended = s.prompts(&mut b);
+        assert!(matches!(
+            ended.as_slice(),
+            [Ended {
+                idx: 1,
+                exit: Exit::Failed(_),
+                ..
+            }]
+        ));
+        assert_eq!(s.lanes().count(), 1);
+        let mut poisoned = false;
+        let result = check_epoch(Some("slice sync failed"), None, &mut poisoned)
+            .map(|()| s.lanes_step(&mut b));
+        assert!(result.is_err() && poisoned);
+        assert!(!b
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::Emit(_) | Call::Lanes(_) | Call::Park(_))));
+        assert!(!b.history.contains_key(&1));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU; quarantines the device for the rest of the process"]
+    fn failed_slice_drain_refuses_device_reuse() {
+        use crate::engine::serve::failed_drain;
+        use hipfire_runtime::{device_mesh::DeviceMesh, mesh_family::MeshRunner, multi_gpu::Gpus};
+        use rdna_compute::{DType, Gpu};
+
+        let mut gpu = Gpu::init().unwrap();
+        let mesh = DeviceMesh::single().unwrap();
+        let mut runner = MeshRunner::new(mesh.clone()).unwrap();
+        let drained = Gpus::lend_single(&mut gpu, &mesh, 1, |gpus| {
+            failed_drain(&mut runner, gpus, "injected slice sync failure".into());
+            runner.settle(gpus)
+        });
+        assert!(runner
+            .quarantined()
+            .unwrap()
+            .contains("process restart required"));
+        assert!(runner.records.is_empty());
+        assert!(drained.is_err());
+        assert!(gpu
+            .quarantined()
+            .unwrap()
+            .contains("injected slice sync failure"));
+        assert!(gpu.zeros(&[1], DType::F32).is_err());
     }
 
     /// Each request's tokens served alone.
