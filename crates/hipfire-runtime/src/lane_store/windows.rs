@@ -1102,14 +1102,37 @@ mod tests {
             resident: 7,
         };
         for (position, window) in [(8, true), (6, true), (8, false)] {
-            let parked = park_index(&family, 22, position, window);
+            let parked = park_index(&family, 22, position, window, 0);
             assert!(
                 matches!(parked, Err(Refused(_))),
                 "position {position}, window {window}"
             );
         }
         for window in [true, false] {
-            assert!(matches!(park_index(&family, 22, 7, window), Ok(1)));
+            assert!(matches!(park_index(&family, 22, 7, window, 0), Ok(1)));
+        }
+    }
+
+    /// A park refuses before the transfer (HIPF-2074), so the owners stay
+    /// intact: a lane of 64 rows takes 7 committed rows and 57 more, not 58.
+    #[test]
+    fn park_refuses_a_request_the_lane_cannot_hold_to_its_end() {
+        use crate::lane_store::park_index;
+        use crate::mesh_family::LaneTransferError::Refused;
+        let family = family::StoreFamily {
+            store: Some(window_store(&[Some(11), None], true)),
+            resident: 7,
+        };
+        for window in [false, true] {
+            assert!(
+                matches!(park_index(&family, 22, 7, window, 57), Ok(1)),
+                "exactly full, window {window}"
+            );
+            let parked = park_index(&family, 22, 7, window, 58);
+            assert!(
+                matches!(&parked, Err(Refused(m)) if m.contains("lane capacity 64")),
+                "one row over, window {window}: {parked:?}"
+            );
         }
     }
 }
