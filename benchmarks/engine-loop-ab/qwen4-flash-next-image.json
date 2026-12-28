@@ -1,0 +1,34 @@
+{
+  "name": "qwen4-flash-next-image",
+  "eos_ids": [248046, 248044],
+  "model": "~/.hipfire/models/qwen3.8-flash-next-base.mq2-xts-4500",
+  "load": {
+    "max_seq": 16384,
+    "mtp_mode": "off"
+  },
+  "env": {
+    "HIPFIRE_DETERMINISTIC": "1",
+    "HIPFIRE_PLE_FORMAT": "q4",
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "greedy"
+  },
+  "max_tokens": 96,
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": ["stateless"],
+    "runs": 3,
+    "arms": [
+      ["legacy", "noslots"],
+      ["legacy", "batch"]
+    ],
+    "ref": ["legacy", "noslots"],
+    "gate_arms": [["legacy", "batch"]],
+    "require_overlap": true,
+    "require_lane_exec": true,
+    "image": "../vision/images/doge_napping.png",
+    "load": {
+      "vision": "~/mesh-validation/HIPF-1607/prometheus-opus/fixtures/qwen3.8-flash-next-vision.hfq",
+      "vision_mode": "resident"
+    },
+    "args": ["--num-prompts", "8", "--max-tokens", "96", "--max-seq", "16384", "--spec", "off"]
+  }
+}

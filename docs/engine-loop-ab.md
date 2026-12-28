@@ -516,6 +516,28 @@ still hold it after its bench returned.
   EAGLE route is `benchmarks/engine-loop-ab/gemma4-26b-eagle.json`. Its
   top-level `load.drafter` (a leading `~` is expanded) loads the drafter for
   the A/B and `--batch` daemons too.
+- `image` (HIPF-2050): the path of an image. The bench sends text only, so the
+  wire tap adds it as the top-level `image` of every `generate` request. A
+  leading `~` is expanded. A relative path starts at the route file. Add the
+  vision sidecar in `load` (`{"vision": "<path>.hfq", "vision_mode":
+  "resident"}`). The capture fails when a `generate` request on `<wire>.in`
+  has another `image`. The receipt lists the sha256 of the image and of
+  `load.vision` under `conc_fixtures`, and the EVIDENCE.md row adds both to
+  the fixture cell. Use `workloads: ["stateless"]`: a follow-up turn would
+  send the image again. The route
+  `benchmarks/engine-loop-ab/qwen4-flash-next-image.json` is the Qwen4
+  Flash-Next image lane gate (HIPF-1625).
+- `gate_arms`: `[loop, backend]` pairs of legacy arms that the engine-arm
+  gates judge: C1 == CN, tokens == `ref`, cache, `require_overlap` and
+  `require_lane_exec`. Without the key, only an engine arm gets these gates.
+  A legacy arm gets only the shared checks: every request finishes, the loop
+  stamp and the population. Use the key for lanes on the legacy loop. The
+  HIPF-1625 promotion of a Qwen4 image turn is wired there, and the engine
+  loop does not admit an image request into a lane.
+- `require_lane_exec`: each k>1 cell of a gated `batch` arm has at least one
+  request whose `done.continuous_batch.executed` is true. Tokens that equal
+  `ref` prove nothing when every request ran as a singleton. The receipt
+  lists the count of each cell as `lane_exec`.
 - `spec`: the `done.spec` every request of every arm must report, with at least
   one window (`rounds` > 0) and no `done.fallback` other than
   `lane_to_resident` (that one keeps running windows on the resident state).
