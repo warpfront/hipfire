@@ -667,7 +667,8 @@ pub(super) mod tests {
     }
 
     /// Engine lanes whose unpark fails with a transfer error: the move left
-    /// state unattested.
+    /// state unattested. A CPU test's fake `ReuseGpus::unpark` never calls
+    /// it; only the real `Gpus` route of the GPU test reaches the error.
     pub(in crate::engine) struct UnparkFailsLanes;
 
     impl hipfire_runtime::mesh_family::MeshLanes for UnparkFailsLanes {

@@ -162,7 +162,7 @@ fn prepare_reuse(
             apply_media_prep(
                 prepare_prefill_media(
                     model,
-                    &mut gpus.devices[0],
+                    super::serve::ReuseGpus::lead(gpus),
                     stdout,
                     mm.expanded,
                     mm.payloads,
@@ -1280,7 +1280,7 @@ mod tests {
     }
 
     // The live planner wiring (HIPF-1838 S1): the drafter reaches the planner,
-    // its checkpoint reaches the caller, and the device leaves eager mode first.
+    // its checkpoint reaches the caller, and `resume_eager` runs first.
     #[test]
     fn text_reuse_plans_with_the_drafter_and_keeps_its_checkpoint() {
         use crate::engine::spec::tests::ReuseModel;
@@ -1299,7 +1299,7 @@ mod tests {
         assert!(media.prefill_media.is_none());
     }
 
-    // HIPF-1920 O4/O5: the record moves after the device left eager mode,
+    // HIPF-1920 O4/O5: the record moves after `resume_eager`,
     // and the request's drafter takes its draft state.
     #[test]
     fn continued_record_unparks_after_resume_eager_with_the_drafter() {
@@ -1377,7 +1377,7 @@ mod tests {
             &mut model,
             &mut runner,
             &mut gpus,
-            None,
+            Some(&mut super::super::spec::NoDrafter),
             &expanded.tokens,
             Some(MultimodalInput {
                 expanded: &expanded,
@@ -1386,7 +1386,7 @@ mod tests {
             &mut std::io::stdout(),
             |_, _, _, identity, drafter| {
                 assert_eq!(identity, Some(&expanded.media));
-                assert!(drafter.is_none());
+                assert!(drafter.is_some());
                 2
             },
             |_, _, _, estimate, _| {
