@@ -465,6 +465,13 @@ impl ArchCaps {
     pub fn supports_dflash_f16_residual_fusions(&self) -> bool {
         self.is_gfx1100 || self.is_gfx1201
     }
+    /// Few-row exact Q8_0 4-projection fused GEMV (`gemv_q8_0_fast_x4_r*`)
+    /// sharing one unrotated `x` load across up to 4 projections (GDN
+    /// `in_proj_{qkv,z,a,b}` and QSA `{q,k,v}_proj`). Exact gfx1100 and
+    /// exact gfx1201 only.
+    pub fn supports_q8_0_rows_exact_x4(&self) -> bool {
+        self.is_gfx1100 || self.is_gfx1201
+    }
     /// DFlash exact-F16 projection producer/consumer admission.
     ///
     /// The producer is wave32 portable. The consumers select distinct gfx11

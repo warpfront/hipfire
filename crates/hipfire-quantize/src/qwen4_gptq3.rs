@@ -953,19 +953,19 @@ fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> Result
 // ─── Non-Uniform Gaussian Lloyd-Max + G=16 u4_shift (`NL2` / `NL3` / `NL4`) ──
 
 const NL2_I8: [i8; 4] = [-127, -38, 38, 127];
-const NL2_NORM: [f32; 4] = [-127.0 / 127.0, -38.0 / 127.0, 38.0 / 127.0, 127.0 / 127.0];
+const NL2_NORM: [f32; 4] = [-1.0, -38.0 / 127.0, 38.0 / 127.0, 1.0];
 const NL2_MIDS: [f32; 3] = [-82.5 / 127.0, 0.0, 82.5 / 127.0];
 
 const NL3_I8: [i8; 8] = [-125, -78, -44, -14, 14, 44, 78, 125];
 const NL3_NORM: [f32; 8] = [
-    -125.0 / 125.0,
+    -1.0,
     -78.0 / 125.0,
     -44.0 / 125.0,
     -14.0 / 125.0,
     14.0 / 125.0,
     44.0 / 125.0,
     78.0 / 125.0,
-    125.0 / 125.0,
+    1.0,
 ];
 const NL3_MIDS: [f32; 7] = [
     -101.5 / 125.0,
@@ -986,7 +986,7 @@ const NL4_MAG_NORM: [f32; 8] = [
     58.0 / 127.0,
     75.0 / 127.0,
     96.0 / 127.0,
-    127.0 / 127.0,
+    1.0,
 ];
 const NL4_MAG_MIDS: [f32; 7] = [
     12.0 / 127.0,
@@ -1071,11 +1071,12 @@ fn nl_grid_fit(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u32
             if amax == 0.0 || !amax.is_finite() {
                 continue;
             }
-            let mut s = amax * match bits {
-                2 => 0.80,
-                3 => 0.90,
-                _ => 0.95,
-            };
+            let mut s = amax
+                * match bits {
+                    2 => 0.80,
+                    3 => 0.90,
+                    _ => 0.95,
+                };
             for _ in 0..3 {
                 let inv = 1.0 / s.max(1e-30);
                 let (mut num, mut den) = (0.0f32, 0.0f32);
@@ -1339,7 +1340,8 @@ fn refit_scales_nl(
                 let mut den = 0.0f64;
                 for i in 0..16 {
                     num += resid_h[r * GROUP + base + i] * cs[i];
-                    let hrow = &block_h.data[(base + i) * GROUP + base..(base + i) * GROUP + base + 16];
+                    let hrow =
+                        &block_h.data[(base + i) * GROUP + base..(base + i) * GROUP + base + 16];
                     let mut hc = 0.0f64;
                     for j in 0..16 {
                         hc += hrow[j] * cs[j];
@@ -1422,8 +1424,7 @@ fn gptq3_matrix_nl(
     let mut score = objective(&nl_dequant(&scales_f32(&scales), &subs, &codes, bits));
     let mut accepted = 0;
     for round in 1..=MAX_REFIT_ROUNDS {
-        let (prop_scales, prop_subs) =
-            refit_scales_nl(w, &codes, &scales, &subs, rows, k, h, bits);
+        let (prop_scales, prop_subs) = refit_scales_nl(w, &codes, &scales, &subs, rows, k, h, bits);
         let cand_codes = gptq_solve_nl(
             w,
             rows,

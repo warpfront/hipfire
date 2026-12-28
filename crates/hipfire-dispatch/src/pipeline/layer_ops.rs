@@ -759,7 +759,7 @@ fn project_weights_inner(
                     && route <= gpu.few_row_limit()
                     && projections[j].0.dtype == DType::Q8_0
                     && projections[j].0.k > 1536
-                    && matches!(gpu.arch.as_str(), "gfx1201" | "gfx1100")
+                    && gpu.arch_caps.supports_q8_0_rows_exact_x4()
             })
             .collect();
         if q8_x4.len() < 2 {

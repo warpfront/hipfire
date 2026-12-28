@@ -436,7 +436,13 @@ fn nl34_is_hot(mask: &[u32; 8], expert: usize) -> bool {
     ((mask[expert >> 5] >> (expert & 31)) & 1) != 0
 }
 
-fn nl34_data_len(experts: u64, rows: u64, k: u64, group_size: u64, mask: &[u32; 8]) -> Result<u64, Qwen4Error> {
+fn nl34_data_len(
+    experts: u64,
+    rows: u64,
+    k: u64,
+    group_size: u64,
+    mask: &[u32; 8],
+) -> Result<u64, Qwen4Error> {
     if experts == 0 || experts > 256 || k == 0 || k % group_size != 0 {
         return Err(Qwen4Error::Invalid(format!(
             "NL34 invalid geometry E={experts} R={rows} K={k} (group_size={group_size})"
@@ -455,9 +461,10 @@ fn nl34_data_len(experts: u64, rows: u64, k: u64, group_size: u64, mask: &[u32; 
         .and_then(|v| v.checked_mul(NL4G128_GROUP_BYTES))
         .ok_or_else(|| Qwen4Error::Invalid("NL34 NL4 expert size overflows".to_string()))?;
     NL34_HEADER_BYTES
-        .checked_add(cold.checked_mul(nl3_exp).ok_or_else(|| {
-            Qwen4Error::Invalid("NL34 cold bytes overflow".to_string())
-        })?)
+        .checked_add(
+            cold.checked_mul(nl3_exp)
+                .ok_or_else(|| Qwen4Error::Invalid("NL34 cold bytes overflow".to_string()))?,
+        )
         .and_then(|v| v.checked_add(hot.checked_mul(nl4_exp)?))
         .ok_or_else(|| Qwen4Error::Invalid("NL34 total bytes overflow".to_string()))
 }
@@ -4712,7 +4719,13 @@ fn plan_entries(
                             })?;
                         let experts_dim = tensor.shape[0];
                         let per_expert_rows = tensor.shape[1];
-                        nl34_data_len(experts_dim, per_expert_rows, k, u64::from(group_size), &mask)?
+                        nl34_data_len(
+                            experts_dim,
+                            per_expert_rows,
+                            k,
+                            u64::from(group_size),
+                            &mask,
+                        )?
                     } else if matches!(dtype, DType::NL234G256 | DType::NL234G128) {
                         let lm_entry = trunk_expert_layer(&tensor.name)
                             .and_then(|(layer, _)| layer_map.and_then(|lm| lm.get(&layer)))
@@ -5771,9 +5784,14 @@ fn plan_expert_calibration<'a>(
             };
             let check_nl34_side = |opt_set: Option<&'a ExpertCodeSet>,
                                    want_codec: crate::qwen4_expert_codes::MatrixCodec|
-             -> Result<Option<&'a crate::qwen4_expert_codes::LayerCodes>, Qwen4Error> {
+             -> Result<
+                Option<&'a crate::qwen4_expert_codes::LayerCodes>,
+                Qwen4Error,
+            > {
                 let Some(s) = opt_set else { return Ok(None) };
-                let Some(codes) = s.layer(layer) else { return Ok(None) };
+                let Some(codes) = s.layer(layer) else {
+                    return Ok(None);
+                };
                 let dims = match matrix {
                     ExpertMatrix::GateUp => codes.gate_up,
                     ExpertMatrix::Down => codes.down,
@@ -5784,11 +5802,16 @@ fn plan_expert_calibration<'a>(
                         want_codec.name(), codes.experts, dims.0, dims.1
                     )));
                 }
-                if let Some(c) = s.layer_matrix_codec(layer, matrix).map_err(Qwen4Error::Invalid)? {
+                if let Some(c) = s
+                    .layer_matrix_codec(layer, matrix)
+                    .map_err(Qwen4Error::Invalid)?
+                {
                     if c != want_codec {
                         return Err(Qwen4Error::Invalid(format!(
                             "{}: NL34/NL234 expected {} records for layer {layer}, got {}",
-                            entry.name, want_codec.name(), c.name()
+                            entry.name,
+                            want_codec.name(),
+                            c.name()
                         )));
                     }
                 }
@@ -6167,12 +6190,20 @@ fn stream_calibrated_experts(
         };
         let nl2_len = rows * (k / 128) * NL2G128_GROUP_BYTES;
         let nl3_len = quantized_data_len_for_dtype(
-            if matrix == ExpertMatrix::GateUp { DType::NL3G256 } else { DType::NL3G128 },
+            if matrix == ExpertMatrix::GateUp {
+                DType::NL3G256
+            } else {
+                DType::NL3G128
+            },
             rows,
             k,
         )?;
         let nl4_len = quantized_data_len_for_dtype(
-            if matrix == ExpertMatrix::GateUp { DType::NL4G256 } else { DType::NL4G128 },
+            if matrix == ExpertMatrix::GateUp {
+                DType::NL4G256
+            } else {
+                DType::NL4G128
+            },
             rows,
             k,
         )?;
@@ -6232,7 +6263,9 @@ fn stream_calibrated_experts(
                         2 => solved.pack_nl2(),
                         _ => solved.pack_nl3(),
                     }
-                    .map_err(|error| invalid(format!("expert {expert} NL34/NL234 record: {error}")))?
+                    .map_err(|error| {
+                        invalid(format!("expert {expert} NL34/NL234 record: {error}"))
+                    })?
                 }
                 None => {
                     raw.resize(expert_bytes as usize, 0);
@@ -6253,8 +6286,9 @@ fn stream_calibrated_experts(
                     }
                     match tier_tag {
                         1 => {
-                            let (scales, subs, codes) =
-                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 4);
+                            let (scales, subs, codes) = crate::qwen4_gptq3::nl_grid_fit_pub(
+                                &values, rows_usize, k_usize, 4,
+                            );
                             crate::qwen4_expert_codes::MatrixCodes::from_codes_nl4(
                                 rows_usize, k_usize, scales, &subs, &codes,
                             )
@@ -6262,8 +6296,9 @@ fn stream_calibrated_experts(
                             .map_err(|error| invalid(format!("expert {expert} NL4 RTN: {error}")))?
                         }
                         2 => {
-                            let (scales, subs, codes) =
-                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 2);
+                            let (scales, subs, codes) = crate::qwen4_gptq3::nl_grid_fit_pub(
+                                &values, rows_usize, k_usize, 2,
+                            );
                             crate::qwen4_expert_codes::MatrixCodes::from_codes_nl2(
                                 rows_usize, k_usize, scales, &subs, &codes,
                             )
@@ -6271,8 +6306,9 @@ fn stream_calibrated_experts(
                             .map_err(|error| invalid(format!("expert {expert} NL2 RTN: {error}")))?
                         }
                         _ => {
-                            let (scales, subs, codes) =
-                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 3);
+                            let (scales, subs, codes) = crate::qwen4_gptq3::nl_grid_fit_pub(
+                                &values, rows_usize, k_usize, 3,
+                            );
                             crate::qwen4_expert_codes::MatrixCodes::from_codes_nl3(
                                 rows_usize, k_usize, scales, &subs, &codes,
                             )
@@ -6300,7 +6336,15 @@ fn stream_calibrated_experts(
         return Ok(());
     }
     let (matrix, is_w2, is_w3, is_w6, is_w5, is_nl3, is_nl4) = match dtype {
-        DType::MQ4G256V2 => (ExpertMatrix::GateUp, false, false, false, false, false, false),
+        DType::MQ4G256V2 => (
+            ExpertMatrix::GateUp,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
         DType::MQ4G128V2 => (ExpertMatrix::Down, false, false, false, false, false, false),
         DType::W2G256 => (ExpertMatrix::GateUp, true, false, false, false, false, false),
         DType::W2G128 => (ExpertMatrix::Down, true, false, false, false, false, false),
@@ -9996,6 +10040,30 @@ mod tests {
                 MatrixCodec::W6 => {
                     MatrixCodes::from_codes_w6(rows, k, scales.clone(), &vec![32u8; count]).unwrap()
                 }
+                MatrixCodec::Nl2 => MatrixCodes::from_codes_nl2(
+                    rows,
+                    k,
+                    scales.clone(),
+                    &vec![0x8888_8888u32; count / 128],
+                    &vec![2u8; count],
+                )
+                .unwrap(),
+                MatrixCodec::Nl3 => MatrixCodes::from_codes_nl3(
+                    rows,
+                    k,
+                    scales.clone(),
+                    &vec![0x8888_8888u32; count / 128],
+                    &vec![4u8; count],
+                )
+                .unwrap(),
+                MatrixCodec::Nl4 => MatrixCodes::from_codes_nl4(
+                    rows,
+                    k,
+                    scales.clone(),
+                    &vec![0x8888_8888u32; count / 128],
+                    &vec![8u8; count],
+                )
+                .unwrap(),
             };
             let list: &[usize] = if sparse_only_e1 { &[1] } else { &[0, 1] };
             let mut recs = Vec::new();
@@ -10131,7 +10199,9 @@ mod tests {
                 &empty_grid,
                 &empty_paths,
                 &empty_nl4_paths,
+                &empty_nl2_paths,
                 &empty_masks,
+                &empty_cold_masks,
                 &empty_layer_sets,
                 true,
                 &mq4_entries,
@@ -10170,7 +10240,9 @@ mod tests {
                 &empty_grid,
                 &empty_paths,
                 &empty_nl4_paths,
+                &empty_nl2_paths,
                 &empty_masks,
+                &empty_cold_masks,
                 &empty_layer_sets,
                 true,
                 &entries,
@@ -10362,6 +10434,10 @@ mod tests {
             None,
             &grid_mismatch,
             &empty_paths,
+            &empty_nl4_paths,
+            &empty_nl2_paths,
+            &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &mq4_entries,
@@ -10384,6 +10460,10 @@ mod tests {
             None,
             &grid_match,
             &empty_paths,
+            &empty_nl4_paths,
+            &empty_nl2_paths,
+            &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &mq4_entries,
@@ -10406,6 +10486,10 @@ mod tests {
             None,
             &grid_bare,
             &empty_paths,
+            &empty_nl4_paths,
+            &empty_nl2_paths,
+            &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &mq4_entries,
@@ -10433,6 +10517,10 @@ mod tests {
             None,
             &grid_bare_diff_content,
             &empty_paths,
+            &empty_nl4_paths,
+            &empty_nl2_paths,
+            &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &mq4_entries,

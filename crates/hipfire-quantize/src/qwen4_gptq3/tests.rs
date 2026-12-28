@@ -205,7 +205,9 @@ fn solve_improves_train_and_held_out_objectives_and_keeps_a_valid_grid() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: true,
         bits: 4,
+        nl: false,
         down_bits: 4,
+        down_nl: false,
     };
     let (record, report) = solve_expert(
         4,
@@ -291,7 +293,7 @@ fn scale_refit_only_lowers_the_objective_it_is_accepted_on() {
     let mut h = hessians.gate_up.clone();
     Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS).rotate_symmetric(&mut h);
     let solved = gptq3_matrix(&rotated, rows, HIDDEN, &h, 4).unwrap();
-    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4);
+    let rtn = rtn_objective(&rotated, rows, HIDDEN, &h, 4, false);
     let q = dequant(&scales_f32(&solved.scales), &solved.codes);
     let final_ = trace_form(&weighted_error(&rotated, &q, rows, None), rows, &h);
     assert!(final_ < rtn, "gptq {final_} !< rtn {rtn}");
@@ -427,7 +429,9 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         experts: None,
         force: false,
         bits: 4,
+        nl: false,
         down_bits: None,
+        down_nl: false,
         reuse_gate_up: None,
     };
     // A partial run writes no receipt; the rest resumes into the same layer.
@@ -553,7 +557,9 @@ fn args_clone(args: &SolveArgs) -> SolveArgs {
         experts: args.experts.clone(),
         force: args.force,
         bits: args.bits,
+        nl: args.nl,
         down_bits: args.down_bits,
+        down_nl: args.down_nl,
         reuse_gate_up: args.reuse_gate_up.clone(),
     }
 }
@@ -569,7 +575,9 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
             alphas: DEFAULT_ALPHAS.to_vec(),
             awq_groups: false,
             bits,
+            nl: false,
             down_bits: bits,
+            down_nl: false,
         };
         let (record, report) = solve_expert(
             0,
@@ -610,7 +618,7 @@ fn w5_and_w6_solve_improve_objective_and_pack_planar_wire_bytes() {
 fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
     use crate::qwen4_expert_codes::MatrixCodec;
     assert_eq!(
-        receipt_format_and_grid(4, 4).unwrap(),
+        receipt_format_and_grid(4, false, 4, false).unwrap(),
         (
             "MQ4G256V2",
             "MQ4G128V2",
@@ -619,7 +627,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(5, 5).unwrap(),
+        receipt_format_and_grid(5, false, 5, false).unwrap(),
         (
             "W5G256",
             "W5G128",
@@ -628,7 +636,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(6, 6).unwrap(),
+        receipt_format_and_grid(6, false, 6, false).unwrap(),
         (
             "W6G256",
             "W6G128",
@@ -637,7 +645,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(3, 4).unwrap(),
+        receipt_format_and_grid(3, false, 4, false).unwrap(),
         (
             "W3G256",
             "MQ4G128V2",
@@ -646,7 +654,7 @@ fn receipt_format_and_resume_width_check_guard_against_mixed_bits() {
         )
     );
     assert_eq!(
-        receipt_format_and_grid(2, 4).unwrap(),
+        receipt_format_and_grid(2, false, 4, false).unwrap(),
         (
             "W2G256",
             "MQ4G128V2",
@@ -702,7 +710,9 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
             alphas: DEFAULT_ALPHAS.to_vec(),
             awq_groups: false,
             bits: gu_bits,
+            nl: false,
             down_bits,
+            down_nl: false,
         };
         let (record, report) = solve_expert(0, 2, &w, &train, None, &config).unwrap();
         let obj = report.train.expect("train objective present");
@@ -723,11 +733,13 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         alphas: vec![0.5],
         awq_groups: false,
         bits: 5,
+        nl: false,
         down_bits: 5,
+        down_nl: false,
     };
     let (prior, _) = solve_expert(0, 0, &w, &train, None, &prior_cfg).unwrap();
     assert_eq!(prior.alpha, 0.5);
-    let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6).unwrap();
+    let (reused, reuse_report) = solve_down_reusing_gate_up(&prior, &w, &train, 6, false).unwrap();
     assert_eq!(reused.gate_up, prior.gate_up);
     assert_eq!(reused.alpha, 0.5);
     assert_eq!(reused.down.codec(), MatrixCodec::W6);
@@ -735,7 +747,8 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
     // Mutant guard: solving down with alpha=0 (sd=1) must produce different down codes.
     let mut prior_unfolded = prior.clone();
     prior_unfolded.alpha = 0.0;
-    let (reused_unfolded, _) = solve_down_reusing_gate_up(&prior_unfolded, &w, &train, 6).unwrap();
+    let (reused_unfolded, _) =
+        solve_down_reusing_gate_up(&prior_unfolded, &w, &train, 6, false).unwrap();
     assert_ne!(
         reused.down, reused_unfolded.down,
         "reuse_gate_up must apply prior.alpha fold to down_proj (not sd = 1)"
@@ -768,15 +781,15 @@ fn asymmetric_w4_w5_w6_pairs_qxc1_v5_roundtrip_and_reuse_gate_up_guards() {
         .unwrap();
     };
     write_receipt(false, "sha-aaa", 5);
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_ok());
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, true).is_err());
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false).is_err());
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, false).is_ok());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, true).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-bbb", 5, false, false).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 4, false, false).is_err());
     write_receipt(false, "sha-aaa", 3);
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 3, false).is_ok());
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 2, false).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 3, false, false).is_ok());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 2, false, false).is_err());
     write_receipt(true, "sha-aaa", 5);
-    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false).is_err());
+    assert!(validate_reuse_layer_receipt(&dir, 0, "sha-aaa", 5, false, false).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -790,7 +803,9 @@ fn w3_solve_improves_objective_and_packs_to_exact_mq_i4_wire_bytes() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: false,
         bits: 3,
+        nl: false,
         down_bits: 3,
+        down_nl: false,
     };
     let (record, report) = solve_expert(
         0,
@@ -842,7 +857,9 @@ fn asymmetric_w2_gate_up_mq4_down_solve_and_pack_roundtrip() {
         alphas: DEFAULT_ALPHAS.to_vec(),
         awq_groups: false,
         bits: 2,
+        nl: false,
         down_bits: 4,
+        down_nl: false,
     };
     let (record, report) = solve_expert(
         0,
