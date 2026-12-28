@@ -73,7 +73,8 @@ impl Slices {
             layers,
             min_cut,
             slice_budget_ms(self.step_ms as f64, self.decode_ms),
-            self.row_layer_ms.map(|ms| ms * rows),
+            // Adjacent slices can differ by 10% even at the same width.
+            self.row_layer_ms.map(|ms| ms * rows * 1.10),
             self.tail_row_ms * rows,
         )
     }
@@ -108,7 +109,7 @@ impl Slices {
         };
         let end = self.layer_end(peers, n, next, layers, min_cut);
         if next == 0 && end == layers {
-            return Ok(PromptSlice::Whole);
+            return Ok(PromptSlice::Fits(tile.len()));
         }
         runner.settle(gpus)?;
         let gpu = &mut gpus.devices[0];
@@ -189,6 +190,16 @@ impl Slices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_tile_allows_for_layer_variation_but_fits_the_short_tail() {
+        let mut slices = Slices::new(350);
+        // HIPF-1966: six layers took 254 ms, then 291 ms on the next tile.
+        slices.row_layer_ms = Some(254. / (6. * 4096.));
+        slices.decode_ms = 73.5;
+        assert!(slices.layer_end(true, 4096., 0, 40, 2) < 6);
+        assert_eq!(slices.layer_end(true, 401., 0, 40, 2), 40);
+    }
 
     #[test]
     fn shared_tile_spends_the_remaining_budget_then_finishes_when_peers_leave() {
