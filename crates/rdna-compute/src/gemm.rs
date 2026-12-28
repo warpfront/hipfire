@@ -2152,6 +2152,15 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
 /// dequantized weight tile. `bits` is the MagnumQuant width (2/3/4/5/6).
 /// Capture and replay callers deliberately bypass this policy because those
 /// paths own a fixed launch contract.
+/// HIPF-1670 A/B (default off): exact gfx1151 MQ4V2 launches of 17..=32 rows
+/// take the new BT2 batch tiles (one weight pass, no wasted compute tiles)
+/// instead of the base one-tile kernel. Developer flag
+/// `HIPFIRE_MQ4V2_GFX1151_BT2=1`; the production policy is byte-identical
+/// when the flag is off. Read once.
+static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_ok_and(|v| v.trim() == "1")
+});
+
 fn mqv2_prefill_batch_tile(
     arch: &str,
     bits: u8,
@@ -36244,12 +36253,13 @@ impl Gpu {
         batch_tile: usize,
     ) -> HipResult<()> {
         let func_name = match batch_tile {
+            2 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt2",
             4 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt4",
             12 => "gemm_qkvza_mq4g256v2_wmma_gfx11_bt12",
             _ => {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    "gemm_qkvza_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 4 or 12",
+                    "gemm_qkvza_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 2, 4 or 12",
                 ));
             }
         };
@@ -36984,12 +36994,13 @@ impl Gpu {
         batch_tile: usize,
     ) -> HipResult<()> {
         let func_name = match batch_tile {
+            2 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt2",
             4 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt4",
             12 => "gemm_qkv_mq4g256v2_wmma_gfx11_bt12",
             _ => {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    "gemm_qkv_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 4 or 12",
+                    "gemm_qkv_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 2, 4 or 12",
                 ));
             }
         };
@@ -38797,12 +38808,13 @@ impl Gpu {
         batch_tile: usize,
     ) -> HipResult<()> {
         let func_name = match batch_tile {
+            2 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt2",
             6 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt6",
             12 => "gemm_gate_up_mq4g256v2_wmma_gfx11_bt12",
             _ => {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    "gemm_gate_up_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 6 or 12",
+                    "gemm_gate_up_mq4g256v2_wmma_gfx1151_bt: batch_tile must be 2, 6 or 12",
                 ));
             }
         };
@@ -40217,6 +40229,12 @@ impl Gpu {
         if self.arch == "gfx1150" && !self.flags.mq4v2_gfx1150_bt {
             return None;
         }
+        if self.arch_caps.is_gfx1151() && bits == 4 && *MQ4V2_GFX1151_BT2 {
+            let rows = self.route_rows(batch_size);
+            if (17..=32).contains(&rows) {
+                return Some(2);
+            }
+        }
         mqv2_prefill_batch_tile(
             self.arch.as_str(),
             bits,
@@ -41180,13 +41198,14 @@ impl Gpu {
         x_f16: Option<*mut c_void>,
     ) -> HipResult<()> {
         let func_name = match batch_tile {
+            2 => "gemm_mq4g256v2_residual_wmma_gfx11_bt2",
             4 => "gemm_mq4g256v2_residual_wmma_gfx11_bt4",
             6 => "gemm_mq4g256v2_residual_wmma_gfx11_bt6",
             8 => "gemm_mq4g256v2_residual_wmma_gfx11_bt8",
             _ => {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    "gemm_mq4g256v2_residual_wmma_gfx1151_bt: batch_tile must be 4,6,8",
+                    "gemm_mq4g256v2_residual_wmma_gfx1151_bt: batch_tile must be 2,4,6,8",
                 ));
             }
         };

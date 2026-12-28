@@ -7527,6 +7527,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_qkvza_mq4g256v2_wmma_gfx11_bt",
             kernels::GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_qkvza_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_qkvza_mq4g256v2_wmma_gfx11_bt4",
                 "gemm_qkvza_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7535,6 +7536,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_qkv_mq4g256v2_wmma_gfx11_bt",
             kernels::GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_qkv_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_qkv_mq4g256v2_wmma_gfx11_bt4",
                 "gemm_qkv_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7543,6 +7545,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_gate_up_mq4g256v2_wmma_gfx11_bt",
             kernels::GEMM_GATE_UP_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_gate_up_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_gate_up_mq4g256v2_wmma_gfx11_bt6",
                 "gemm_gate_up_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7551,6 +7554,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_mq4g256v2_residual_wmma_gfx11_bt",
             kernels::GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX11_BT_SRC,
             [
+                "gemm_mq4g256v2_residual_wmma_gfx11_bt2",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt4",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt6",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt8"
@@ -7758,6 +7762,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_qkvza_mq4g256v2_wmma_gfx1151_bt",
             kernels::GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_qkvza_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_qkvza_mq4g256v2_wmma_gfx11_bt4",
                 "gemm_qkvza_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7766,6 +7771,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_qkv_mq4g256v2_wmma_gfx1151_bt",
             kernels::GEMM_QKV_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_qkv_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_qkv_mq4g256v2_wmma_gfx11_bt4",
                 "gemm_qkv_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7774,6 +7780,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_gate_up_mq4g256v2_wmma_gfx1151_bt",
             kernels::GEMM_GATE_UP_MQ4G256V2_WMMA_GFX11_BT_SRC,
             [
+                "gemm_gate_up_mq4g256v2_wmma_gfx11_bt2",
                 "gemm_gate_up_mq4g256v2_wmma_gfx11_bt6",
                 "gemm_gate_up_mq4g256v2_wmma_gfx11_bt12"
             ]
@@ -7782,6 +7789,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemm_mq4g256v2_residual_wmma_gfx1151_bt",
             kernels::GEMM_MQ4G256V2_RESIDUAL_WMMA_GFX11_BT_SRC,
             [
+                "gemm_mq4g256v2_residual_wmma_gfx11_bt2",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt4",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt6",
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt8"

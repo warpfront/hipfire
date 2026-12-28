@@ -15,7 +15,7 @@
 // Preserves three weight/output routing regions (Q/K/V) and overwrite semantics.
 //
 // Grid: [ceil((q_m+k_m+v_m)/16), ceil(N/(16*B))]. Block: [32]. LDS: 0.
-// Instantiated: bt4 / bt12 (64 / 192 batch columns). Production gfx1100 path
+// Instantiated: bt2/bt4/bt12 (bt2: HIPF-1670 A/B, HIPFIRE_MQ4V2_GFX1151_BT2=1; rest production policy)
 // selects BT4 for batch 96..191 and BT12 for batch >=192.
 // Exact gfx1100 launch_bounds(32, 2) — no gfx1151 admission branch.
 // Output: acc[j] = C[2*j + (tid>>4)][tid & 15].
@@ -166,5 +166,6 @@ extern "C" __launch_bounds__(32, 2) __global__ void gemm_qkv_mq4g256v2_wmma_gfx1
     } \
 }
 
+GEN_QKV_BT(2)
 GEN_QKV_BT(4)
 GEN_QKV_BT(12)

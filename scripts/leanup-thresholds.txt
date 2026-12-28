@@ -111,7 +111,14 @@ daemon_lines                <= 5850
 # the branch's measurement runs invoked it bare. Resolved at merge prep:
 # `tmp_lloyd_gfx11_t0` gated behind `lab` (run with `--features lab`), ceiling
 # restored to 68. Lowering a ceiling is routine (no trade).
-ungated_examples            <= 68
+# RATCHET-RAISE 68 -> 69 (HIPF-1670): `rdna-compute/test_mq4v2_bt2_verify_rows_gfx1151`,
+# the active bit-parity gate for the gfx1151 BT2 verify-row A/B admission
+# (base vs bt2 at N={17,32,48,63}, all four MQ4V2 projection families, plus
+# singleton equality on rows 0..16; HIPFIRE_MQ4V2_GFX1151_BT2=1 A/B flag).
+# Same class as the existing ungated test_mq4v2_*_bt_gfx1151 harnesses, not
+# an archived probe; the trade is one more example type-checked in default
+# --all-targets builds.
+ungated_examples            <= 69
 
 # --- layering, derived from the Cargo graph (scripts/check-layering.py) ---
 # An arch crate must not depend on anything above the arch band. The band is
