@@ -1118,7 +1118,7 @@ impl Qwen35VmmStore {
 /// (draft / shared verify / per-lane accept), summed and printed to stderr
 /// every 64 verify steps. Instrumentation only (adds device syncs).
 static PHASES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_CB_PHASES").is_ok_and(|v| v.trim() == "1")
+    hipfire_config::developer_var("HIPFIRE_CB_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "2"))
 });
 static PHASE_NS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];

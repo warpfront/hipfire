@@ -1038,6 +1038,75 @@ fn capture_layer_rows(
 /// [`verify_dense_math`]: the `*VerifyExact` keys route to the FP8 verify
 /// GEMMs at every row count); otherwise at most 63 rows keep
 /// [`DenseBatchMath::Product`] exactly as before.
+/// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
+/// multi-chunk trunk forward — LA input projection, GDN stages, LA output
+/// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
+/// copy timed in `dflash_cb_verify`. Same host-side sync-timer style as the
+/// =1 draft/verify/accept split (which =2 also enables); instrumentation only,
+/// it adds device syncs. Printed from `dflash_cb_verify` every 16 calls.
+pub(crate) static TRUNK_PHASES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    hipfire_config::developer_var("HIPFIRE_CB_PHASES").is_ok_and(|v| v.trim() == "2")
+});
+
+pub(crate) const TRUNK_PHASE_SAVE: usize = 0;
+pub(crate) const TRUNK_PHASE_LA_PROJ_IN: usize = 1;
+pub(crate) const TRUNK_PHASE_LA_GDN: usize = 2;
+pub(crate) const TRUNK_PHASE_LA_OUT: usize = 3;
+pub(crate) const TRUNK_PHASE_FA: usize = 4;
+pub(crate) const TRUNK_PHASE_LOGITS: usize = 5;
+const TRUNK_PHASE_N: usize = 6;
+
+static TRUNK_PHASE_NS: [std::sync::atomic::AtomicU64; TRUNK_PHASE_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; TRUNK_PHASE_N];
+static TRUNK_PHASE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn trunk_phase_start(gpu: &Gpu) -> Option<std::time::Instant> {
+    if !*TRUNK_PHASES_ON {
+        return None;
+    }
+    let _ = gpu.hip.device_synchronize();
+    Some(std::time::Instant::now())
+}
+
+pub(crate) fn trunk_phase_end(gpu: &Gpu, i: usize, t0: Option<std::time::Instant>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(t0) = t0 else { return };
+    let _ = gpu.hip.device_synchronize();
+    TRUNK_PHASE_NS[i].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// Print the accumulated per-component totals every 16 `dflash_cb_verify`
+/// calls. Host-side only; the device syncs happen in the timers above.
+pub(crate) fn trunk_phases_print() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !*TRUNK_PHASES_ON {
+        return;
+    }
+    let n = TRUNK_PHASE_CALLS.fetch_add(1, Relaxed) + 1;
+    if n % 16 != 0 {
+        return;
+    }
+    let ms = |i: usize| TRUNK_PHASE_NS[i].swap(0, Relaxed) as f64 / 1e6;
+    let (save, proj_in, gdn, out, fa, logits) = (
+        ms(TRUNK_PHASE_SAVE),
+        ms(TRUNK_PHASE_LA_PROJ_IN),
+        ms(TRUNK_PHASE_LA_GDN),
+        ms(TRUNK_PHASE_LA_OUT),
+        ms(TRUNK_PHASE_FA),
+        ms(TRUNK_PHASE_LOGITS),
+    );
+    let per = 16.0;
+    eprintln!(
+        "[trunk-phases] over {n} verify calls: save {save:.1} la_proj_in {proj_in:.1} la_gdn {gdn:.1} la_out {out:.1} fa {fa:.1} logits {logits:.1} ms | per call save {:.2} la_proj_in {:.2} la_gdn {:.2} la_out {:.2} fa {:.2} logits {:.2} ms",
+        save / per,
+        proj_in / per,
+        gdn / per,
+        out / per,
+        fa / per,
+        logits / per,
+    );
+}
+
 pub fn forward_prefill_batch_multi(
     gpu: &mut Gpu,
     weights: &Qwen35Weights,
@@ -1357,6 +1426,7 @@ pub fn forward_prefill_batch_multi(
         match (&weights.layers[layer_idx], config.layer_types[layer_idx]) {
             (LayerWeights::DeltaNet(layer), LayerType::LinearAttention) => {
                 // batch_chunk_delta_net_attn, non chunk-scan arm (n < 64).
+                let tp = trunk_phase_start(gpu);
                 if split_proj {
                     for (r, view) in reqs.iter().zip(&views) {
                         batch_chunk_delta_net_input_projection(
@@ -1386,6 +1456,8 @@ pub fn forward_prefill_batch_multi(
                         math,
                     )?;
                 }
+                trunk_phase_end(gpu, TRUNK_PHASE_LA_PROJ_IN, tp);
+                let tp = trunk_phase_start(gpu);
                 if lane_gdn {
                     // Lane-batched pre-GDN + recurrence: one launch per stage
                     // for all requests. Byte-identical to the per-request loop
@@ -1564,6 +1636,8 @@ pub fn forward_prefill_batch_multi(
                     gpu.tape_copy_batched(&tape_copies)?;
                     tape_copies.clear();
                 }
+                trunk_phase_end(gpu, TRUNK_PHASE_LA_GDN, tp);
+                let tp = trunk_phase_start(gpu);
                 if split_proj
                     || any_lane_s4(gpu, reqs, layer.wo.gpu_dtype)
                     || any_lane_s4(gpu, reqs, layer.w_down.gpu_dtype)
@@ -1627,8 +1701,10 @@ pub fn forward_prefill_batch_multi(
                 }
                 capture_layer_rows(gpu, reqs, &views, layer_idx)?;
                 delta_layer_idx += 1;
+                trunk_phase_end(gpu, TRUNK_PHASE_LA_OUT, tp);
             }
             (LayerWeights::FullAttn(layer), LayerType::FullAttention) => {
+                let tp = trunk_phase_start(gpu);
                 // batch_chunk_full_attn_attn with the per-request flags each
                 // request's own singleton chunk computes (all n < 64).
                 if split_proj {
@@ -1885,10 +1961,12 @@ pub fn forward_prefill_batch_multi(
                 }
                 capture_layer_rows(gpu, reqs, &views, layer_idx)?;
                 kv_layer_idx += 1;
+                trunk_phase_end(gpu, TRUNK_PHASE_FA, tp);
             }
             _ => return refuse("layer type mismatch"),
         }
     }
+    let tp = trunk_phase_start(gpu);
     batch_chunk_final_logits(
         gpu,
         weights,
@@ -1903,6 +1981,7 @@ pub fn forward_prefill_batch_multi(
         true,
         &ctx,
     )?;
+    trunk_phase_end(gpu, TRUNK_PHASE_LOGITS, tp);
     // The singleton chunk loop's per-chunk ring finish: scatter this
     // request's staged rows to its ring head and advance by its row count.
     for r in reqs.iter_mut() {

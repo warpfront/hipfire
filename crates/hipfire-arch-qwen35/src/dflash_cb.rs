@@ -50,8 +50,9 @@ use crate::dflash_spec::{
 use crate::qwen35::prefill::fp8_verify_open;
 use crate::qwen35::prefill::multi::{
     dflash_iu4_verify_admitted, forward_prefill_batch_multi, lane_gdn_batch_ready,
-    multi_chunk_pack_cap, multi_chunk_scratch_rows, pack_whole_lanes, MultiChunkRequest,
-    MultiChunkScratch, MULTI_CHUNK_MAX_LANE_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS,
+    multi_chunk_pack_cap, multi_chunk_scratch_rows, pack_whole_lanes, trunk_phase_end,
+    trunk_phase_start, trunk_phases_print, MultiChunkRequest, MultiChunkScratch,
+    MULTI_CHUNK_MAX_LANE_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS, TRUNK_PHASE_SAVE,
 };
 use crate::qwen35::{self, DeltaNetState, DflashFusionCtx};
 use crate::qwen35::{Qwen35Config, Qwen35Weights};
@@ -1060,9 +1061,11 @@ pub fn dflash_cb_verify(
                 gpu.hip.stream_synchronize(stream)?;
             }
         } else {
+            let tp = trunk_phase_start(gpu);
             for lane in lanes[range.clone()].iter_mut() {
                 lane.state.df.target_snap.save_from(lane.dn_state, gpu)?;
             }
+            trunk_phase_end(gpu, TRUNK_PHASE_SAVE, tp);
         }
         // PM FP8 verify scope (`HIPFIRE_CB_VERIFY_FP8`): trunk + head run the one
         // E4M3 verify arithmetic at every row count, so this batched chunk equals
@@ -1327,6 +1330,7 @@ pub fn dflash_cb_verify(
         gpu.fp8_verify_exit(prev);
         heads?;
     }
+    trunk_phases_print();
     Ok(())
 }
 
