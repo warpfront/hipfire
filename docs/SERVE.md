@@ -1315,6 +1315,63 @@ card (EP rank order; PP input band to output band); the scalar `fn_lanes_*`
 receipt is the root's (rank 0, or the output band), and
 `continuous_batch_promotion` is `true` only on a single card.
 
+## ROCm versions and the Qwen4-35B-A3B fast paths
+
+Two 35B fast paths are exact only under the compilers they were tested with:
+sampled requests with native MTP, and, on Strix Halo, lanes that share
+stages across concurrent requests. hipfire checks the compiler that built the
+GPU kernels at load. If that compiler was not tested, the 35B still runs and
+gives correct output, but on a slower safe path: sampled requests run without
+MTP, and lane stages run once per request.
+
+| Card | Full speed under | Safe path under |
+|---|---|---|
+| R9700 (gfx1201) | ROCm 10.1, ROCm 10.2.0, ROCm 7.2.0, ROCm 7.2.1 | any other ROCm |
+| Strix Halo (gfx1151) | ROCm 10.1, ROCm 10.2.0 | any other ROCm, including 7.2.0 and 7.2.1 |
+| RX 7900 XTX (gfx1100) | no such check: the 35B runs the same route under every ROCm | — |
+
+Greedy MTP stays on in every case. On the safe path it may not match the
+output with MTP off token for token.
+
+To see which path a load took, look for these lines in the load log. A tested
+compiler logs `cell qualified: true`:
+
+```
+  qwen4 35B verify plan: <plan> (cell qualified: true)
+```
+
+An untested compiler logs `cell qualified: false`, then the reason:
+
+```
+  qwen4 35B row-exact verify cell refused (device-code toolchain): <reason>; sampled requests run AR and greedy native MTP verifies grouped rows (not AR-identical). ...
+  qwen4 native MTP sampled: off for the 35B-A3B profile because this load's device-code toolchain is not the one its exactness cell was qualified under (sampled requests run AR; greedy MTP stays on and verifies grouped rows, not AR-identical)
+```
+
+With lanes on, a Halo load also logs:
+
+```
+  qwen4 lanes: the shared lane stages run per lane because their row-twin proofs do not cover this device-code toolchain: <reason>. ...
+```
+
+`<reason>` names what differs. Usually it is the compiler version
+(`the hipcc kernels come from the local compiler ..., which is not a toolchain
+this was qualified under (...)`).
+
+The check covers more than the version number. It also covers the files the
+compiler reads: its headers and device libraries, and where they are
+installed. A tested ROCm version installed in a non-standard location can
+therefore be refused. Tested installs are ROCm 10.1 and 10.2.0 at
+`/opt/rocm/core`, and ROCm 7.2.x at `/opt/rocm-7.2.x` behind `/opt/rocm`.
+Such a refusal reads `the hipcc compile environment (...) digests to ...,
+which is not an environment this was qualified under`. Custom compile flags
+(`HIPFIRE_HIPCC_EXTRA_FLAGS`, `HIPFIRE_SCHED_PROFILE`,
+`HIPFIRE_GFX1151_CUMODE_MODULES`) are also refused. See
+[CONFIG.md](CONFIG.md) for what the check records. Without a local compiler,
+hipfire checks its release kernel pack instead, which is built with ROCm 10.1.
+
+ROCm 10.2.0 also needs a current build. Older builds could load some small
+weights as zeros without an error (#1409).
+
 ## Multi-process notes
 
 - One listener per bind; second serve on the same host/port exits.
