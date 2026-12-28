@@ -2106,6 +2106,19 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
+// Only a shorter mark triggers a rewind. At equality the retry adopts the
+// lane state, so the swap must preserve it just as for an unmarked prefix.
+fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
+    match lanes.mark_for(ran) {
+        Some(mark) if mark < ran.len() => return Some(mark),
+        None if lanes.free_lanes() == 0 => return None,
+        _ => {}
+    }
+    ran.len()
+        .is_multiple_of(lanes.cancelled_prompt_grid()?)
+        .then_some(ran.len())
+}
+
 /// A resident request the client cancelled, its state drained after `ran`
 /// (its prompt's rows so far, or its whole turn): the state (a speculative
 /// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
@@ -2127,15 +2140,8 @@ fn park_cancelled(
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Option<Result<(), String>> {
-    // What the lane keeps after the park: the prompt up to its mark, or
-    // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let mark = lanes.mark_for(ran);
-    let keep = mark.unwrap_or(ran.len());
-    if !lanes.keeps_records()
-        || ran.is_empty()
-        || keep >= prompt.len()
-        || (mark.is_none() && lanes.free_lanes() == 0)
-    {
+    let keep = cancelled_keep(lanes, ran)?;
+    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
     match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
@@ -4330,6 +4336,47 @@ mod tests {
     /// Keeps the default `MeshLanes::windows_take`.
     struct TakingLanes;
     window_lanes!(TakingLanes {});
+
+    #[test]
+    fn cancelled_prompt_keeps_rewinds_and_complete_tiles_only() {
+        let tokens = [0; 8192];
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(mark, grid), &tokens[..n]);
+        assert_eq!(cancelled_keep(&TakingLanes, &tokens[..542]), Some(542));
+        for ran in [8, 10, 380, 542, 1855, 3000, 4095, 4097] {
+            assert_eq!(keep(None, Some(16), ran), None, "partial tile at {ran}");
+        }
+        for ran in [16, 544, 4096, 8192] {
+            assert_eq!(keep(None, Some(16), ran), Some(ran));
+        }
+        assert_eq!(keep(None, Some(512), 544), None);
+        assert_eq!(keep(None, Some(512), 1024), Some(1024));
+        assert_eq!(keep(None, None, 4096), None);
+        assert_eq!(keep(Some(51), Some(16), 4096), Some(51));
+        assert_eq!(keep(Some(51), None, 542), Some(51));
+    }
+
+    struct CancelLanes(Option<usize>, Option<usize>);
+    window_lanes!(CancelLanes {
+        fn mark_for(&self, _: &[u32]) -> Option<usize> {
+            self.0
+        }
+        fn cancelled_prompt_grid(&self) -> Option<usize> {
+            self.1
+        }
+    });
+
+    #[test]
+    fn equal_mark_needs_the_seal_grid() {
+        let tokens = [0; 2048];
+        let keep = |mark, grid, n| cancelled_keep(&CancelLanes(Some(mark), grid), &tokens[..n]);
+        assert_eq!(keep(1792, Some(512), 1792), None);
+        assert_eq!(keep(1357, Some(16), 1357), None);
+        assert_eq!(keep(1792, None, 1792), None);
+        assert_eq!(keep(2048, Some(512), 2048), Some(2048));
+        assert_eq!(keep(1792, Some(16), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(1), 1792), Some(1792));
+        assert_eq!(keep(1792, Some(512), 2000), Some(1792));
+    }
 
     /// Its drafter declines every request.
     struct DecliningLanes;

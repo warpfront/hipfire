@@ -492,6 +492,11 @@ pub trait MeshLanes {
     fn mark_for(&self, _ran: &[u32]) -> Option<usize> {
         None
     }
+    /// Positions where a parked prompt can resume without a rewind.
+    /// `None` requires a rewind; the default permits every row.
+    fn cancelled_prompt_grid(&self) -> Option<usize> {
+        Some(1)
+    }
     /// Whether a finished conversation's lane is kept as its record
     /// ([`LaneRecord`]): a family whose decoded rows a cold turn would not
     /// reproduce frees the lane instead.
