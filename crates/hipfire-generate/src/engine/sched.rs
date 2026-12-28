@@ -708,7 +708,14 @@ impl Scheduler {
             let rows = prompt_range
                 .as_ref()
                 .expect("an AR prefill has prompt rows");
-            let rows = rows.start..rows.end.min(rows.start.saturating_add(cap));
+            // A sliced tile yields by layer. Only whole forwards need the
+            // adaptive row cap. Keep the remaining budget after earlier prompts.
+            let tile_cap = if has_lanes && !later {
+                row_budget.max(1)
+            } else {
+                cap
+            };
+            let rows = rows.start..rows.end.min(rows.start.saturating_add(tile_cap));
             let _phase = hipfire_runtime::prefill_progress::prompt_phase();
             match b.prefill_slice(idx, rows, has_lanes) {
                 Ok(PromptSlice::Whole) => {}
@@ -1883,6 +1890,34 @@ mod tests {
         s.admit(1);
         assert!(s.tick(&mut b).is_empty());
         (s, b)
+    }
+
+    #[test]
+    fn sliced_join_uses_operator_rows_but_whole_fallback_keeps_the_dynamic_cap() {
+        let prompts = vec![vec![1], vec![2], (10..20).collect()];
+        for sliced in [true, false] {
+            let mut b = fake(&prompts, 3, 3);
+            b.joint = true;
+            b.eos = u32::MAX;
+            b.row_budget = 8;
+            b.prompt_budget_override = Some(2);
+            b.slice_pending = sliced.then_some((2, 1));
+            let mut s = Scheduler::default();
+            s.admit(0);
+            s.admit(1);
+            s.tick(&mut b);
+            b.calls.clear();
+            s.admit(2);
+            s.tick(&mut b);
+
+            assert!(b.calls.contains(&Call::Lanes(vec![0, 1])));
+            if sliced {
+                assert!(b.slice_calls.contains(&(2, 0..8, true)));
+                assert!(b.state[&2].is_empty());
+            } else {
+                assert_eq!(b.state[&2], [10, 11]);
+            }
+        }
     }
 
     #[test]
