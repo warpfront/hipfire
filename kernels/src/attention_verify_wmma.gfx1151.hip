@@ -43,7 +43,13 @@
 // hipcc -O3 flags): Q f16(q); K, V f16(f16scale * code); S f16(acc * scale)
 // or f16 -inf where kt + c > position; softmax per row as the reference's
 // Phase B; keys at or past the row group's live length read as +0 (buffer
-// range) exactly like the reference's zero fill.
+// range) exactly like the reference's zero fill. The P.V step reproduces the
+// reference's Phase C sign split: a row whose key tile holds a causally
+// masked key takes V split by sign (V- first, then V+), so every masked
+// (+0) product is a uniform zero; a row with all 16 keys valid takes the
+// plain WMMA. gfx11 WMMA rounds mixed +0/-0 zero products differently, so
+// the twin must take the same path per row or the output differs by ulps
+// (HIPF-2011).
 #include <hip/hip_runtime.h>
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
@@ -305,9 +311,13 @@ using vw_svec = _Float16 __attribute__((ext_vector_type(SPLIT ? 8 : 16)));
 // v_permlanex16 (row 1 continues row 0's partial sum from +0 in key order),
 // and P is exchanged the same way. Otherwise both rows run the reference's
 // whole per-row step.
+// cpos[j] / cvalid bit j give the position and the validity of the pair at
+// C row 2j + half_id (pair wave * 16 + 2j + half_id); kt is the key tile's
+// first key. They drive the reference's Phase C rowfull test below.
 template <int DCW, bool SPLIT>
 __device__ __forceinline__ void vw_step(const vw_svec<SPLIT>& sv, bool my_ok, int half, int half_id, float& m,
-                                        float& l, vw_float8 (&o)[DCW], const _Float16* __restrict__ v_lds, int vo) {
+                                        float& l, vw_float8 (&o)[DCW], const _Float16* __restrict__ v_lds, int vo,
+                                        const int (&cpos)[8], unsigned cvalid, int kt) {
     vw_half16 p;
     float a;
     if constexpr (SPLIT) {
@@ -378,6 +388,22 @@ __device__ __forceinline__ void vw_step(const vw_svec<SPLIT>& sv, bool my_ok, in
     float aj[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) aj[j] = __shfl(a, 2 * j + half_id);
+    // The reference's Phase C rowfull test, per C row 2j + half_id: the row
+    // takes the plain WMMA when all 16 keys of this tile are at or before
+    // its position, else the sign-split two-pass P.V. The wave ballot is the
+    // reference's any_masked at a per-wave scope; the per-row select below is
+    // what the reference computes, so the scope only changes how often the
+    // split passes run, never the result.
+    unsigned rowfull = 0;
+    bool my_any = false;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const bool valid_j = (cvalid >> j) & 1;
+        const bool rf = valid_j && (kt + (VW_NT - 1) <= cpos[j]);
+        rowfull |= (unsigned)rf << j;
+        my_any |= valid_j && !rf;
+    }
+    const bool wave_any = __builtin_amdgcn_ballot_w32(my_any) != 0;
 #pragma unroll
     for (int dc = 0; dc < DCW; ++dc) {
 #pragma unroll
@@ -386,7 +412,35 @@ __device__ __forceinline__ void vw_step(const vw_svec<SPLIT>& sv, bool my_ok, in
         const vw_half8 b0 = *(const vw_half8*)vb;
         const vw_half8 b1 = *(const vw_half8*)(vb + 8);
         const vw_half16 b = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        o[dc] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, b, o[dc]);
+        const vw_float8 one = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, b, o[dc]);
+        if (wave_any) {
+            // The reference's sign split of the V fragment: V- first (negative
+            // entries kept, positive entries replaced by -0), then V+ (positive
+            // entries kept, negative entries replaced by +0). Every masked
+            // (+0) product is then a uniform zero in each pass. Build the
+            // splits through a union of raw bits, the reference's own pattern.
+            // This clang miscompiles `__builtin_bit_cast(T, vec[i])` as a load
+            // of element 0 (see vw_qk), which would give all 16 elements the
+            // sign of element 0 and degenerate the split to the plain pass.
+            union {
+                unsigned short h[16];
+                vw_half16 v;
+            } u, vp, vn;
+            u.v = b;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const unsigned short bits = u.h[e];
+                const bool sg = (bits >> 15) != 0;
+                vp.h[e] = sg ? (unsigned short)0 : bits;
+                vn.h[e] = sg ? bits : (unsigned short)0x8000u;
+            }
+            vw_float8 sp = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, vn.v, o[dc]);
+            sp = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, vp.v, sp);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[dc][j] = ((rowfull >> j) & 1) ? one[j] : sp[j];
+        } else {
+            o[dc] = one;
+        }
     }
 }
 
@@ -428,6 +482,19 @@ __device__ __forceinline__ void vw_pv(const unsigned char* __restrict__ v_cache,
     const bool my_ok = active && vw_pair(g, wave * VW_MT + half, my_hl, my_r);
     const _Float16* s_in = s_scr + vw_s_base(rg, kv, n_kv_heads, active ? wave : 0, t_stride) + half * VW_NT
                          + (SPLIT ? 8 * half_id : 0);
+
+    // Positions and validity of this fragment's C rows (pair wave * 16 +
+    // 2j + half_id), for the reference's rowfull test in vw_step. Invalid
+    // pairs read no position.
+    int cpos[8];
+    unsigned cvalid = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int hj, rj;
+        const bool okj = vw_pair(g, wave * VW_MT + 2 * j + half_id, hj, rj);
+        cvalid |= (unsigned)okj << j;
+        cpos[j] = okj ? positions[g.q_base + rj] : 0;
+    }
 
     // This thread's V chunk: key v_kr of the tile, dims v_d .. v_d+7 (threads
     // past VUNITS load a duplicate and never stage it).
@@ -483,7 +550,9 @@ __device__ __forceinline__ void vw_pv(const unsigned char* __restrict__ v_cache,
         for (int k = 0; k < PD; ++k) {
             const int vo = stage(rf[k], t0 + k);
             VW_LDS_BARRIER();
-            if (active) vw_step<DCW, SPLIT>(rf[k].s, my_ok, half, half_id, m, l, o, v_lds, vo);
+            if (active)
+                vw_step<DCW, SPLIT>(rf[k].s, my_ok, half, half_id, m, l, o, v_lds, vo, cpos, cvalid,
+                                    (t0 + k) * VW_NT);
             issue(rf[k], t0 + k + PD);
         }
     }
@@ -493,7 +562,9 @@ __device__ __forceinline__ void vw_pv(const unsigned char* __restrict__ v_cache,
         if (t0 + k < n_tiles) {
             const int vo = stage(rf[k], t0 + k);
             VW_LDS_BARRIER();
-            if (active) vw_step<DCW, SPLIT>(rf[k].s, my_ok, half, half_id, m, l, o, v_lds, vo);
+            if (active)
+                vw_step<DCW, SPLIT>(rf[k].s, my_ok, half, half_id, m, l, o, v_lds, vo, cpos, cvalid,
+                                    (t0 + k) * VW_NT);
         }
     }
 
