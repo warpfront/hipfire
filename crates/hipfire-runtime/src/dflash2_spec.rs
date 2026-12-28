@@ -1733,17 +1733,15 @@ impl Dflash2Lane {
     /// rows, in order.
     pub fn commit(&mut self, rows: &[f32], tokens: &[u32]) -> Result<(), String> {
         let row_elems = self.row_elems();
-        let elems = tokens.len() * row_elems;
-        if rows.len() < elems {
-            return Err(format!(
-                "Dflash2Lane: {} feature floats, the commit of {} tokens needs {elems}",
-                rows.len(),
-                tokens.len()
-            ));
-        }
-        self.base += append_lane_features(&mut self.rows, &rows[..elems], row_elems, self.window);
-        self.tokens.extend_from_slice(tokens);
-        Ok(())
+        commit_lane_context(
+            &mut self.rows,
+            &mut self.base,
+            &mut self.tokens,
+            rows,
+            tokens,
+            row_elems,
+            self.window,
+        )
     }
 
     /// Whether the context holds every row through committed position `end`.
@@ -1985,26 +1983,14 @@ impl LaneDrafter for Dflash2Lane {
                     block.len()
                 ));
             }
-            let accept = accept_greedy_prefix(&block[1..], &picks, Some(eos));
-            let inputs = lane_committed_inputs(&block, &accept.committed)?;
-            let input_elems = inputs
-                .len()
-                .checked_mul(row_elems)
-                .ok_or("Dflash2Lane: captured feature size overflow")?;
-            if rows.len() < input_elems {
-                return Err(format!(
-                    "Dflash2Lane: target captured {} feature floats, need {input_elems}",
-                    rows.len()
-                ));
-            }
-            // The store counts the emitted EOS, but the target must not consume it as input.
-            target.commit_prefix(gpu, &block, inputs.len() - 1, position, scratch.as_mut())?;
-            Ok((accept, inputs, input_elems))
+            commit_verified(&block, &picks, eos, &rows, row_elems, |accept_len| {
+                target.commit_prefix(gpu, &block, accept_len, position, scratch.as_mut())
+            })
         })();
         match verified {
-            Ok((accept, inputs, input_elems)) => {
+            Ok((accept, inputs)) => {
                 self.pending_block.clear();
-                Dflash2Lane::commit(self, &rows[..input_elems], inputs)?;
+                Dflash2Lane::commit(self, &rows, inputs)?;
                 Ok(LaneWindow {
                     committed: accept.committed,
                     accepted: accept.accepted,
@@ -2055,6 +2041,53 @@ impl LaneDrafter for Dflash2Lane {
     fn free(self: Box<Self>, gpu: &mut Gpu) {
         Dflash2Lane::free(*self, gpu);
     }
+}
+
+fn commit_verified<'a>(
+    block: &'a [u32],
+    picks: &[u32],
+    eos: u32,
+    rows: &[f32],
+    row_elems: usize,
+    commit_prefix: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(crate::spec::GreedyAccept, &'a [u32]), String> {
+    let accept = accept_greedy_prefix(&block[1..], picks, Some(eos));
+    let inputs = lane_committed_inputs(block, &accept.committed)?;
+    let input_elems = inputs
+        .len()
+        .checked_mul(row_elems)
+        .ok_or("Dflash2Lane: captured feature size overflow")?;
+    if rows.len() < input_elems {
+        return Err(format!(
+            "Dflash2Lane: target captured {} feature floats, need {input_elems}",
+            rows.len()
+        ));
+    }
+    // The store counts the emitted EOS, but the target must not consume it as input.
+    commit_prefix(inputs.len() - 1)?;
+    Ok((accept, inputs))
+}
+
+fn commit_lane_context(
+    rows: &mut Vec<f32>,
+    base: &mut usize,
+    tokens: &mut Vec<u32>,
+    captured: &[f32],
+    inputs: &[u32],
+    row_elems: usize,
+    window: Option<usize>,
+) -> Result<(), String> {
+    let elems = inputs.len() * row_elems;
+    if captured.len() < elems {
+        return Err(format!(
+            "Dflash2Lane: {} feature floats, the commit of {} tokens needs {elems}",
+            captured.len(),
+            inputs.len()
+        ));
+    }
+    *base += append_lane_features(rows, &captured[..elems], row_elems, window);
+    tokens.extend_from_slice(inputs);
+    Ok(())
 }
 
 fn lane_committed_inputs<'a>(block: &'a [u32], committed: &[u32]) -> Result<&'a [u32], String> {
@@ -3442,6 +3475,25 @@ mod tests {
         assert!(lane_committed_inputs(&[], &[1]).is_err());
         assert!(lane_committed_inputs(&[1, 2], &[]).is_err());
         assert!(lane_committed_inputs(&[1], &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn accepted_eos_commits_only_the_seed_to_target_and_drafter() {
+        let block = [3, 9, 6];
+        let mut target_end = 15;
+        let (accept, inputs) =
+            commit_verified(&block, &[9, 6, 8], 9, &[30.0, 90.0, 60.0], 1, |count| {
+                target_end += count + 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(accept.committed, [9]);
+        assert_eq!(target_end, 16);
+
+        let (mut rows, mut base, mut tokens) = (Vec::new(), 15, Vec::new());
+        commit_lane_context(&mut rows, &mut base, &mut tokens, &[30.0], inputs, 1, None).unwrap();
+        assert_eq!(tokens, [3]);
+        assert_eq!(base + rows.len(), 16);
     }
 
     #[test]

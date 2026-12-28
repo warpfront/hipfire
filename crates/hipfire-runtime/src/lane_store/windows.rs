@@ -1006,10 +1006,14 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(windows[0].committed, [9]);
         assert_eq!(windows[0].accepted, 1);
         assert_eq!(kept, [(0, 0, 3, 1)]);
         assert_eq!(store.lanes[0].position, 16);
         assert_eq!(store.lanes[0].seed, 9);
+        let last = pool.last_windows[0].as_ref().unwrap();
+        assert_eq!(last.block, [3, 9, 6]);
+        assert_eq!(last.committed, [9]);
     }
 
     #[test]

@@ -4,14 +4,16 @@
 use crate::bundle::RaonBundle;
 use crate::load_raon_bundle;
 use crate::rollback::RollbackMode;
-use crate::state::{RaonState, RaonStateSnapshot};
-use hipfire_config::LaneRowExact;
+use crate::state::RaonState;
 use hipfire_runtime::kv_backend::KvBackend;
-use hipfire_runtime::lane_store::{packed, LaneStateFamily};
+use hipfire_runtime::lane_store::{packed, stage_lanes, LaneStateFamily};
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource, SpecLoadCfg};
-use hipfire_runtime::mesh_family::{EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows};
+use hipfire_runtime::mesh_family::{
+    EpochHead, EpochRecipe, LaneCapture, LanePick, LaneRows, MeshLanes,
+};
+use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::{SpecScratch, SpecTarget};
-use rdna_compute::{DType, Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu};
 
 const MAX_SEQ: usize = 64;
 
@@ -32,6 +34,7 @@ struct StateImage {
 
 struct OracleWindow {
     all_logits: Vec<f32>,
+    features: Vec<f32>,
     state: StateImage,
 }
 
@@ -76,6 +79,10 @@ fn token_span(vocab: usize, seed: usize, len: usize) -> Vec<u32> {
 }
 
 fn state_image(gpu: &Gpu, state: &RaonState) -> StateImage {
+    state_with_mirror(gpu, state, None)
+}
+
+fn state_with_mirror(gpu: &Gpu, state: &RaonState, mirror: Option<MirrorImage>) -> StateImage {
     let slab = state
         .download_persist(gpu)
         .expect("synchronize and download slab");
@@ -89,10 +96,18 @@ fn state_image(gpu: &Gpu, state: &RaonState) -> StateImage {
             gpu.download_raw_bytes(&live).expect("download latent KV")
         })
         .collect();
+    StateImage {
+        position: state.n_tokens(),
+        slab,
+        latent,
+        mirror: mirror.unwrap_or_else(|| mirror_prefix(gpu, state, state.mirror_valid_rows())),
+    }
+}
+
+fn mirror_prefix(gpu: &Gpu, state: &RaonState, valid_rows: usize) -> MirrorImage {
     let mirror = state
         .expanded_mirror()
         .expect("real Raon fixture must build the expanded mirror");
-    let valid_rows = state.mirror_valid_rows();
     assert!(
         valid_rows <= mirror.rows,
         "mirror watermark exceeds backing"
@@ -109,15 +124,10 @@ fn state_image(gpu: &Gpu, state: &RaonState) -> StateImage {
             gpu.download_raw_bytes(&live).expect("download live mirror")
         })
         .collect();
-    StateImage {
-        position: state.n_tokens(),
-        slab,
-        latent,
-        mirror: MirrorImage {
-            q8: mirror.q8,
-            valid_rows,
-            planes,
-        },
+    MirrorImage {
+        q8: mirror.q8,
+        valid_rows,
+        planes,
     }
 }
 
@@ -171,24 +181,57 @@ fn singleton_window(
         .prefill(gpu, prompt)
         .expect("prefill singleton oracle");
     let position = bundle.state.n_tokens();
+    let mut features = Vec::new();
     let all_logits = bundle
-        .verify_block_logits(gpu, block, position, scratch, None)
+        .verify_block_logits(gpu, block, position, scratch, Some(&mut features))
         .expect("singleton verify");
+    // Singleton restore invalidates the whole suffix. Packed rollback retains
+    // the verified prefix, so take its expected bytes before the restore.
+    let valid = bundle.state.mirror_valid_rows().min(position + keep);
+    let mirror = mirror_prefix(gpu, &bundle.state, valid);
     bundle
         .commit_prefix(gpu, block, keep - 1, position, scratch)
         .expect("singleton verify rollback");
+    let restored = if keep < block.len() {
+        valid.min(position)
+    } else {
+        valid
+    };
+    assert_eq!(
+        bundle.state.mirror_valid_rows(),
+        restored,
+        "singleton watermark"
+    );
     OracleWindow {
         all_logits,
-        state: state_image(gpu, &bundle.state),
+        features,
+        state: state_with_mirror(gpu, &bundle.state, Some(mirror)),
     }
 }
 
-fn stage_prompt(bundle: &mut RaonBundle, gpu: &mut Gpu, lane: usize, prompt: &[u32]) {
+fn stage_prompt(bundle: &mut RaonBundle, gpus: &mut Gpus, tag: u64, prompt: &[u32]) {
+    let gpu = &mut gpus.devices[0];
     bundle.state.reset(gpu).expect("reset lane staging state");
     bundle
         .prefill(gpu, prompt)
         .expect("prefill lane staging state");
-    std::mem::swap(&mut bundle.state, &mut bundle.lanes.states[lane]);
+    bundle
+        .park(gpus, tag, prompt, &[], 0, 4)
+        .expect("park prompt");
+    assert_eq!(bundle.state.n_tokens(), 0, "dirty resident after park");
+    assert_eq!(bundle.state.mirror_valid_rows(), 0);
+    assert!(bundle
+        .state
+        .download_persist(&gpus.devices[0])
+        .unwrap()
+        .iter()
+        .all(|&b| b == 0));
+}
+
+fn singleton_next(bundle: &mut RaonBundle, gpu: &mut Gpu, token: u32) -> (Vec<f32>, StateImage) {
+    bundle.decode_step(gpu, token).expect("singleton AR decode");
+    let logits = bundle.download_logits(gpu).expect("singleton AR logits");
+    (logits, state_image(gpu, &bundle.state))
 }
 
 fn exact_decode_matches_singleton(
@@ -197,36 +240,8 @@ fn exact_decode_matches_singleton(
     slots: &hipfire_runtime::mesh_family::LaneSlots,
     positions: [usize; 2],
     tokens: [u32; 2],
+    expected: [(Vec<f32>, StateImage); 2],
 ) {
-    let mut snapshots: Vec<(RaonStateSnapshot, usize)> = (0..2)
-        .map(|lane| {
-            let state = &bundle.lanes.states[lane];
-            let mut snapshot = state.snapshot_alloc(gpu).expect("allocate decode snapshot");
-            state
-                .snapshot_into(gpu, &mut snapshot)
-                .expect("save decode state");
-            (snapshot, state.mirror_valid_rows())
-        })
-        .collect();
-
-    let mut expected = Vec::with_capacity(2);
-    for lane in 0..2 {
-        std::mem::swap(&mut bundle.state, &mut bundle.lanes.states[lane]);
-        bundle
-            .decode_step(gpu, tokens[lane])
-            .expect("singleton AR decode");
-        let logits = bundle.download_logits(gpu).expect("singleton AR logits");
-        std::mem::swap(&mut bundle.state, &mut bundle.lanes.states[lane]);
-        let state = state_image(gpu, &bundle.lanes.states[lane]);
-        expected.push((logits, state));
-    }
-
-    for (lane, (snapshot, mirror_valid_rows)) in snapshots.iter().enumerate() {
-        let state = &mut bundle.lanes.states[lane];
-        state.restore(gpu, snapshot).expect("restore decode state");
-        state.set_mirror_valid_rows(*mirror_valid_rows);
-    }
-
     let vocab = bundle.config.vocab;
     let output = gpu
         .zeros(&[2 * vocab], DType::F32)
@@ -262,9 +277,6 @@ fn exact_decode_matches_singleton(
         );
     }
     gpu.free_tensor(output).expect("free exact decode head");
-    for (snapshot, _) in snapshots.drain(..) {
-        snapshot.free_gpu(gpu).expect("free decode snapshot");
-    }
 }
 
 /// Shared verify, unequal keeps and a second stop trim against real singleton
@@ -295,6 +307,7 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
         crate::projection::rows_exact(&gpu.arch, block0.len() + block1.len()),
         "set HIPFIRE_RAON_VERIFY_ROWEXACT=1 to compare the same projection kernels"
     );
+    let decode_tokens = [token_span(vocab, 307, 1)[0], token_span(vocab, 401, 1)[0]];
     let oracle0 = singleton_window(
         &mut bundle,
         &mut gpu,
@@ -303,6 +316,7 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
         &block0,
         3,
     );
+    let next0 = singleton_next(&mut bundle, &mut gpu, decode_tokens[0]);
     let oracle1 = singleton_window(
         &mut bundle,
         &mut gpu,
@@ -319,13 +333,16 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
         &block1,
         1,
     );
+    let next1 = singleton_next(&mut bundle, &mut gpu, decode_tokens[1]);
 
     let slots = bundle.lane_slots(&mut gpu, 2).expect("allocate lane slots");
-    bundle
-        .alloc_lane_state(&mut gpu, 2, &slots, LaneRowExact::Off)
-        .expect("allocate independent lane states");
-    stage_prompt(&mut bundle, &mut gpu, 0, &prefix0);
-    stage_prompt(&mut bundle, &mut gpu, 1, &prefix1);
+    stage_lanes(&mut bundle, &mut gpu, 2, false, None).expect("stage lanes");
+    let mut gpus = Gpus::single(gpu, bundle.config.n_layers);
+    stage_prompt(&mut bundle, &mut gpus, 1, &prefix1);
+    bundle.free_lane(1);
+    stage_prompt(&mut bundle, &mut gpus, 2, &prefix0);
+    stage_prompt(&mut bundle, &mut gpus, 3, &prefix1);
+    let mut gpu = gpus.devices.remove(0);
 
     let tokens: Vec<u32> = block0.iter().chain(&block1).copied().collect();
     let positions: Vec<usize> = (0..block0.len())
@@ -351,6 +368,12 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
     bundle
         .verify_lanes(&mut gpu, &tokens, &rows, &mut picks)
         .expect("production packed verify_lanes");
+    let captured = gpu
+        .download_f32_stream_ordered(&hidden)
+        .expect("download packed features");
+    let (first, second) = captured.split_at(block0.len() * extract_width);
+    assert_logits_eq(first, &oracle0.features, "lane 0 features");
+    assert_logits_eq(second, &oracle1.features, "lane 1 features");
 
     let (verify_logits, _) = bundle.spec.verify_head().expect("packed verify head");
     let verify_logits = gpu
@@ -403,13 +426,13 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
         bundle.lanes.states[0].n_tokens(),
         bundle.lanes.states[1].n_tokens(),
     ];
-    let decode_tokens = [token_span(vocab, 307, 1)[0], token_span(vocab, 401, 1)[0]];
     exact_decode_matches_singleton(
         &mut bundle,
         &mut gpu,
         &slots,
         decode_positions,
         decode_tokens,
+        [next0, next1],
     );
     gpu.free_tensor(hidden)
         .expect("free packed feature capture");

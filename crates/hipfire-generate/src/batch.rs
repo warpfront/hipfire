@@ -3456,6 +3456,48 @@ fn qwen4_ep_ack(ack: String, m: &LoadedModel) -> String {
     v.to_string()
 }
 
+fn vmm_engine_lane_ack(
+    ack: &str,
+    m: &mut LoadedModel,
+    p: VmmBatchParams,
+    slots: usize,
+    row_budget: usize,
+) -> Option<String> {
+    let exact = m
+        .state
+        .as_deref()
+        .and_then(|s| s.engine_lanes_exact(row_budget))?;
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(ack) else {
+        return Some(ack.to_owned());
+    };
+    let windows = m
+        .state
+        .as_deref_mut()
+        .and_then(|s| s.engine_lanes())
+        .is_some_and(|l| l.windows());
+    put_engine_lane_ack(
+        &mut v,
+        exact,
+        windows,
+        m.speculator.as_deref(),
+        slots,
+        row_budget,
+        p.max_batch_tokens,
+    );
+    if m.arch_id == hipfire_arch_raon::ARCH_ID {
+        let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
+        v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
+        if !windows && sampled == Some(true) {
+            v["continuous_batch_sampling"] = serde_json::json!("sampled");
+            v["continuous_batch_sampled_modes"] = serde_json::json!(["ar"]);
+        } else {
+            v["continuous_batch_sampling"] = serde_json::json!("greedy_only");
+            v["continuous_batch_sampled_modes"] = serde_json::json!([]);
+        }
+    }
+    Some(v.to_string())
+}
+
 /// Daemon load ack: on the VMM batch route (`vmm_batch` Some) append the
 /// actual per-request owner receipt. Absent on every other route, so the
 /// flag-off ack is returned unchanged. A Qwen4 model reports the `fn-lanes`
@@ -3473,40 +3515,8 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    let exact = m
-        .state
-        .as_deref()
-        .and_then(|s| s.engine_lanes_exact(row_budget));
-    if let Some(exact) = exact {
-        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
-            return ack;
-        };
-        let windows = m
-            .state
-            .as_deref_mut()
-            .and_then(|s| s.engine_lanes())
-            .is_some_and(|l| l.windows());
-        put_engine_lane_ack(
-            &mut v,
-            exact,
-            windows,
-            m.speculator.as_deref(),
-            slots,
-            row_budget,
-            p.max_batch_tokens,
-        );
-        if m.arch_id == hipfire_arch_raon::ARCH_ID {
-            let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
-            v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
-            if !windows && sampled == Some(true) {
-                v["continuous_batch_sampling"] = serde_json::json!("sampled");
-                v["continuous_batch_sampled_modes"] = serde_json::json!(["ar"]);
-            } else {
-                v["continuous_batch_sampling"] = serde_json::json!("greedy_only");
-                v["continuous_batch_sampled_modes"] = serde_json::json!([]);
-            }
-        }
-        return v.to_string();
+    if let Some(ack) = vmm_engine_lane_ack(&ack, m, p, slots, row_budget) {
+        return ack;
     }
     if m.qwen4().is_some() {
         if !qwen4_lanes_staged(m) {
@@ -7095,6 +7105,139 @@ mod tests {
             assert_eq!(v["continuous_batch_spec"], windows);
             assert_eq!(v["continuous_batch_spec_mode"], mode);
         }
+    }
+
+    #[test]
+    fn vmm_loaded_ack_reports_staged_engine_lane_values() {
+        use hipfire_runtime::mesh_family::{DecodeOut, LanePick, LaneTransferError, MeshLanes};
+        use hipfire_runtime::multi_gpu::Gpus;
+        use hipfire_runtime::spec::Speculator;
+
+        struct StubLaneModel;
+        impl MeshLanes for StubLaneModel {
+            fn lane_capacity(&self) -> usize {
+                4
+            }
+            fn free_lanes(&self) -> usize {
+                4
+            }
+            fn lane_rows(&self) -> usize {
+                4
+            }
+            fn park(
+                &mut self,
+                _: &mut Gpus,
+                _: u64,
+                _: &[u32],
+                _: &[u32],
+                _: u32,
+                _: usize,
+            ) -> Result<(), LaneTransferError> {
+                unreachable!()
+            }
+            fn unpark(
+                &mut self,
+                _: &mut Gpus,
+                _: u64,
+                _: &[u32],
+                _: Option<&mut dyn Speculator>,
+            ) -> Result<(), LaneTransferError> {
+                unreachable!()
+            }
+            fn step_lanes(
+                &mut self,
+                _: &mut Gpus,
+                _: &[(u64, u32, LanePick)],
+            ) -> Result<Vec<DecodeOut>, String> {
+                unreachable!()
+            }
+            fn free_lane(&mut self, _: u64) {}
+            fn windows(&self) -> bool {
+                false
+            }
+        }
+        impl hipfire_runtime::arch_model::ArchModel for StubLaneModel {
+            fn dim(&self) -> usize {
+                64
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "raon1_mini"
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn engine_lanes_exact(
+                &self,
+                _: usize,
+            ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+                Some(hipfire_runtime::batch_exact::ExactAck {
+                    exact: true,
+                    exact_greedy: true,
+                })
+            }
+            fn engine_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+                Some(self)
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+                None
+            }
+            fn reset_session_state(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        let mut model = LoadedModel::skeleton(
+            hipfire_arch_raon::ARCH_ID,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        model.state = Some(Box::new(StubLaneModel));
+        model.speculator = Some(Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
+            hipfire_runtime::spec_ngram::NgramDrafter::new(1, 4),
+            4,
+            64,
+            false,
+        )));
+
+        let ack = vmm_engine_lane_ack(
+            &serde_json::json!({"type": "loaded"}).to_string(),
+            &mut model,
+            VmmBatchParams {
+                spec: true,
+                nonexact: false,
+                sampled: false,
+                max_batch_tokens: 128,
+                prefill_min_tokens: 1,
+                lane_prefill_step_ms: 0,
+            },
+            4,
+            64,
+        )
+        .expect("staged engine lanes must report an ack");
+        let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
+
+        assert_eq!(ack["continuous_batch_spec_requested"], true);
+        assert_eq!(ack["continuous_batch_spec"], false);
+        assert_eq!(ack["continuous_batch_spec_mode"], "off");
+        assert_eq!(ack["continuous_batch_row_budget"], 64);
+        assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
     }
 
     #[test]
