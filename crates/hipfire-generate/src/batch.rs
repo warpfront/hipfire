@@ -3087,7 +3087,7 @@ fn engine_lane_request_eligible(
 /// Only greedy neutral DFlash2 requests can park on a lane. The generic lane
 /// scheduler keeps other speculative requests on the resident state.
 fn raon_dflash_lane_admits(sampling: &hipfire_engine::scheduler::BatchSampling) -> bool {
-    sampling.temp <= 1e-6
+    sampling.temp <= 0.0
         && sampling.repeat_penalty == 1.0
         && sampling.presence_penalty == 0.0
         && sampling.frequency_penalty == 0.0
@@ -9545,6 +9545,9 @@ mod tests {
             }
         };
         assert!(raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.0, 0.0)));
+        assert!(!raon_dflash_lane_admits(&sampling(
+            0.0000005, 1.0, 0.0, 0.0
+        )));
         assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.1, 0.0, 0.0)));
         assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.1, 0.0)));
         assert!(!raon_dflash_lane_admits(&sampling(0.0, 1.0, 0.0, 0.1)));

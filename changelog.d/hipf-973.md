@@ -4,6 +4,8 @@
   forward across AR requests or greedy DFlash2 windows. Each lane keeps its
   own latent cache, recurrent state and convolution history. Exact requests
   use the singleton path. The default loop stays on legacy.
+- Raon stages at most `max_batch_tokens` lanes. A budget below two
+  keeps requests on the single-request path.
 - Raon renders queued prompts at assignment, including prompts with an
   empty `messages` array. DFlash2 fits the same token budget as a single
   request and checks the trailer separately.

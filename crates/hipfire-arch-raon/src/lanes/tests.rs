@@ -290,11 +290,7 @@ fn exact_decode_matches_singleton(
     gpu.free_tensor(output).expect("free exact decode head");
 }
 
-/// Shared verify, unequal keeps and a second stop trim against real singleton
-/// verifies. Use the same Raon Mini fixture as the engine comparison routes.
-#[test]
-#[ignore = "requires gfx1151, HIPFIRE_RAON_VERIFY_ROWEXACT=1 and the Raon Mini fixture"]
-fn packed_verify_rollback_and_stop_trim_match_singleton() {
+fn verify_fixture() -> (Gpu, RaonBundle, Box<dyn SpecScratch>) {
     let model = format!(
         "{}/.hipfire/models/raon-1-mini-preview.mq4-xts",
         std::env::var("HOME").expect("HOME")
@@ -304,10 +300,67 @@ fn packed_verify_rollback_and_stop_trim_match_singleton() {
     let mut bundle = load_fixture(&mut gpu, &model);
     bundle.set_dflash_extract_layers(vec![0]);
     bundle.set_dflash_rollback_mode(RollbackMode::Recurrence);
-    let mut scratch = bundle
+    let scratch = bundle
         .new_spec_scratch(&mut gpu, 4)
         .expect("allocate singleton verify scratch");
+    (gpu, bundle, scratch)
+}
 
+#[test]
+#[ignore = "requires gfx1151, default Raon projections and the Raon Mini fixture"]
+fn exact_stop_trim_matches_singleton_commit_prefix() {
+    let (mut gpu, mut bundle, mut scratch) = verify_fixture();
+    let prompt = token_span(bundle.config.vocab, 61, 19);
+    let block = token_span(bundle.config.vocab, 211, 4);
+    assert!(
+        !crate::projection::rows_exact(&gpu.arch, block.len()),
+        "unset HIPFIRE_RAON_VERIFY_ROWEXACT for the four-row prefill path"
+    );
+    let oracle = singleton_window(&mut bundle, &mut gpu, scratch.as_mut(), &prompt, &block, 1);
+    let next = 401;
+    let (logits, state) = singleton_next(&mut bundle, &mut gpu, next);
+
+    stage_lanes(&mut bundle, &mut gpu, 2, false, None).unwrap();
+    let mut gpus = Gpus::single(gpu, bundle.config.n_layers);
+    stage_prompt(&mut bundle, &mut gpus, 1, &prompt);
+    let gpu = &mut gpus.devices[0];
+    let start = prompt.len();
+    bundle.prepare_window_lane(gpu, 0).unwrap();
+    let target = bundle.swap_window_lane(0, start);
+    let mut features = Vec::new();
+    let verified = target
+        .verify_block_logits(gpu, &block, start, scratch.as_mut(), Some(&mut features))
+        .unwrap();
+    target
+        .commit_prefix(gpu, &block, block.len() - 1, start, scratch.as_mut())
+        .unwrap();
+    bundle.swap_window_lane(0, 0);
+    bundle.finish_window_lane(gpu, 0).unwrap();
+    assert_logits_eq(&verified, &oracle.all_logits, "exact window");
+    assert_logits_eq(&features, &oracle.features, "exact features");
+
+    bundle
+        .trim_singleton_window_lane(gpu, 0, start, &block[..1])
+        .unwrap();
+    assert_state_eq(
+        state_image(gpu, &bundle.lanes.states[0]),
+        &oracle.state,
+        "exact stop trim",
+    );
+    bundle.swap_window_lane(0, start + 1);
+    let (actual_logits, actual_state) = singleton_next(&mut bundle, gpu, next);
+    assert_logits_eq(&actual_logits, &logits, "decode after exact trim");
+    assert_state_eq(actual_state, &state, "decode after exact trim");
+    scratch.free(gpu);
+    bundle.free_all(gpu);
+}
+
+/// Shared verify, unequal keeps and a second stop trim against real singleton
+/// verifies. Use the same Raon Mini fixture as the engine comparison routes.
+#[test]
+#[ignore = "requires gfx1151, HIPFIRE_RAON_VERIFY_ROWEXACT=1 and the Raon Mini fixture"]
+fn packed_verify_rollback_and_stop_trim_match_singleton() {
+    let (mut gpu, mut bundle, mut scratch) = verify_fixture();
     let vocab = bundle.config.vocab;
     let prefix0 = token_span(vocab, 17, 11);
     let prefix1 = token_span(vocab, 61, 19);

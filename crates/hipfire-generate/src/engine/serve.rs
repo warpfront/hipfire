@@ -5064,6 +5064,10 @@ mod tests {
                     "{route:?} at {prompt}"
                 );
             }
+            assert_eq!(
+                admit_lane_budget(route, true, 1983, 4096, 4096, 2048),
+                Ok(1)
+            );
             assert_eq!(admit(1983, 1, false), Ok(1));
             assert!(admit(1983, 4096, false).is_err());
             assert!(admit(2047, 1, false).is_err());
@@ -5306,6 +5310,21 @@ mod tests {
             request.prompt_tokens.is_empty(),
             "Raon renders at assignment"
         );
+        let tokenizer = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"h":0,"e":1,"l":2,"o":3},"merges":[]}}"#,
+        )
+        .unwrap();
+        let model = LoadedModel::skeleton(
+            hipfire_arch_raon::ARCH_ID,
+            tokenizer,
+            128,
+            128,
+            String::new(),
+            Some("{{ messages[-1].content }}".into()),
+            None,
+        );
+        let (tokens, _) = crate::raon::render_engine_request(&model, request).unwrap();
+        assert_eq!(tokens, [0, 1, 2, 2, 3]);
         batch_apply_terminal_control("abort", &key.id, key.attempt_id);
         assert!(sched.abort_queued(&key, admission));
     }

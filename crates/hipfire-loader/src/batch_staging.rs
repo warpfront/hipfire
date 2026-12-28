@@ -64,6 +64,16 @@ pub struct VmmStagingRequest {
     pub sampled: bool,
 }
 
+// Raon must fit every live lane in one epoch, including DFlash2 windows.
+fn vmm_lane_request(arch_id: u32, requested: usize, row_budget: usize) -> Option<usize> {
+    let slots = if arch_id == hipfire_arch_raon::ARCH_ID {
+        requested.min(row_budget)
+    } else {
+        requested
+    };
+    (slots >= 2).then_some(slots)
+}
+
 /// True when embedding and lm_head formats admit the batched decode kernels.
 pub fn qwen_batch_weight_formats_supported(
     weights: &hipfire_arch_qwen35::qwen35::Qwen35Weights,
@@ -103,7 +113,7 @@ pub fn stage_continuous_batch(
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
-        if requested > 1 {
+        if let Some(requested) = vmm_lane_request(m.arch_id, requested, req.row_budget) {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
             // single-device DS4).
@@ -1293,6 +1303,21 @@ mod tests {
         qwen4_lane_capacity_refusal,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
+
+    #[test]
+    fn raon_stages_only_lanes_that_fit_one_epoch() {
+        let slots = |requested, budget| {
+            super::vmm_lane_request(hipfire_arch_raon::ARCH_ID, requested, budget)
+        };
+        assert_eq!(slots(2, 1), None);
+        assert_eq!(slots(2, 2), Some(2));
+        assert_eq!(slots(4, 2), Some(2));
+        assert_eq!(slots(2, 4), Some(2));
+        assert_eq!(
+            super::vmm_lane_request(hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID, 4, 2),
+            Some(4)
+        );
+    }
 
     /// Lane counts past the store capacity (64) are refused up front with the cause named;
     /// 32 and 64 (the gfx942 stock-FP8 serve widths) pass.

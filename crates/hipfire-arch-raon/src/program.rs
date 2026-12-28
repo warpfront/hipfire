@@ -317,21 +317,14 @@ pub(crate) fn advance_step(s: &RaonState, rows: usize) -> Step<'_> {
     })
 }
 
-/// RDA layer `ri`: projections of `scratch.branch_in` (BF16-rounded), the RDA
-/// core, then the `o` projection into `scratch.branch_out`. With a `tape` the
-/// raw q/k/v projections and the prepare outputs land in its planes (same
-/// launches, different pointers).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rda_steps<'a>(
+fn rda_projection_steps<'a>(
     w: &'a RdaWeights,
-    ri: usize,
-    s: &'a RaonState,
     scratch: &'a RaonPrefillScratch,
-    work: &'a RaonWork,
+    work: &RaonWork,
     rows: usize,
     route: RowsRoute,
     tape: Option<&'a RdaTape>,
-) -> Vec<Step<'a>> {
+) -> (RdaProjected<'a>, [Step<'a>; 3], OutRound) {
     let x = &scratch.branch_in;
     let b = OutRound::Bf16;
     let (q_raw, k_raw, v_raw) = match tape {
@@ -346,7 +339,7 @@ pub(crate) fn rda_steps<'a>(
         Some(plane) => ProjectShare::F16 { plane, tier: f16 },
         None => ProjectShare::Own,
     };
-    vec![
+    let projections = [
         // One A8 quantization of `x` serves q/k/v/g (same tier, same input).
         project(
             x,
@@ -380,6 +373,62 @@ pub(crate) fn rda_steps<'a>(
             b,
             f16,
         ),
+    ];
+    (
+        RdaProjected {
+            q_raw,
+            k_raw,
+            v_raw,
+            z: &scratch.rda_z,
+            b: &scratch.rda_b,
+            delta: &scratch.rda_delta,
+            f: &scratch.rda_f,
+        },
+        projections,
+        b,
+    )
+}
+
+fn rda_o_projection<'a>(
+    w: &'a RdaWeights,
+    scratch: &'a RaonPrefillScratch,
+    work: &RaonWork,
+    rows: usize,
+    route: RowsRoute,
+    round: OutRound,
+) -> Step<'a> {
+    project_one(
+        &w.o_proj,
+        &scratch.rda_gated,
+        &scratch.branch_out,
+        rows,
+        route,
+        round,
+        work.site_tiers.get(RaonPrecisionSite::RdaO),
+    )
+}
+
+/// RDA layer `ri`: projections of `scratch.branch_in` (BF16-rounded), the RDA
+/// core, then the `o` projection into `scratch.branch_out`. With a `tape` the
+/// raw q/k/v projections and the prepare outputs land in its planes (same
+/// launches, different pointers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rda_steps<'a>(
+    w: &'a RdaWeights,
+    ri: usize,
+    s: &'a RaonState,
+    scratch: &'a RaonPrefillScratch,
+    work: &'a RaonWork,
+    rows: usize,
+    route: RowsRoute,
+    tape: Option<&'a RdaTape>,
+) -> Vec<Step<'a>> {
+    let (projected, [qkvg, bwf, f_b], b) =
+        rda_projection_steps(w, scratch, work, rows, route, tape);
+    vec![
+        qkvg,
+        bwf,
+        f_b,
         Step::Rda(RdaStage::Layer(RdaOp {
             geom: work.rda_geom,
             layer: RdaLayer {
@@ -398,31 +447,16 @@ pub(crate) fn rda_steps<'a>(
                 slot: 0,
                 state_slot_stride: work.rda_geom.state_elems(),
             },
-            x: RdaProjected {
-                q_raw,
-                k_raw,
-                v_raw,
-                z: &scratch.rda_z,
-                b: &scratch.rda_b,
-                delta: &scratch.rda_delta,
-                f: &scratch.rda_f,
-            },
+            x: projected,
             scratch: &work.rda,
             gated: &scratch.rda_gated,
             rows,
             tape,
         })),
-        project_one(
-            &w.o_proj,
-            &scratch.rda_gated,
-            &scratch.branch_out,
-            rows,
-            route,
-            b,
-            work.site_tiers.get(RaonPrecisionSite::RdaO),
-        ),
+        rda_o_projection(w, scratch, work, rows, route, b),
     ]
 }
+
 /// One RDA layer over packed rows from multiple slots. The projections share
 /// the same packed planes; the recurrence and convolution histories use each
 /// lane's persistent slab.
@@ -437,51 +471,12 @@ pub(crate) fn rda_lane_steps<'a>(
     route: RowsRoute,
     tape: Option<&'a RdaTape>,
 ) -> Vec<Step<'a>> {
-    let x = &scratch.branch_in;
-    let b = OutRound::Bf16;
-    let (q_raw, k_raw, v_raw) = match tape {
-        Some(t) => (&t.q_raw, &t.k_raw, &t.v_raw),
-        None => (&scratch.rda_q_raw, &scratch.rda_k_raw, &scratch.rda_v_raw),
-    };
-    let qkvg = work.site_tiers.get(RaonPrecisionSite::RdaQkvg);
-    let f16 = PrefillActTier::F16;
-    let bwf_share = match scratch.x_rot.as_f16_view(rows * w.b_proj.k) {
-        Some(plane) => ProjectShare::F16 { plane, tier: f16 },
-        None => ProjectShare::Own,
-    };
+    let (projected, [qkvg, bwf, f_b], b) =
+        rda_projection_steps(w, scratch, work, rows, route, tape);
     vec![
-        project(
-            x,
-            rows,
-            route,
-            ProjectShare::A8 { tier: qkvg },
-            vec![
-                out(&w.q_proj, q_raw, b, qkvg),
-                out(&w.k_proj, k_raw, b, qkvg),
-                out(&w.v_proj, v_raw, b, qkvg),
-                out(&w.g_proj, &scratch.rda_z, b, qkvg),
-            ],
-        ),
-        project(
-            x,
-            rows,
-            route,
-            bwf_share,
-            vec![
-                out(&w.b_proj, &scratch.rda_b, b, f16),
-                out(&w.rda_w_proj, &scratch.rda_delta, b, f16),
-                out(&w.f_a_proj, &scratch.rda_f_lat, b, f16),
-            ],
-        ),
-        project_one(
-            &w.f_b_proj,
-            &scratch.rda_f_lat,
-            &scratch.rda_f,
-            rows,
-            route,
-            b,
-            f16,
-        ),
+        qkvg,
+        bwf,
+        f_b,
         Step::Rda(RdaStage::Lanes(RdaLanesOp {
             geom: work.rda_geom,
             layer: RdaLayer {
@@ -494,29 +489,13 @@ pub(crate) fn rda_lane_steps<'a>(
             },
             slab,
             lanes,
-            x: RdaProjected {
-                q_raw,
-                k_raw,
-                v_raw,
-                z: &scratch.rda_z,
-                b: &scratch.rda_b,
-                delta: &scratch.rda_delta,
-                f: &scratch.rda_f,
-            },
+            x: projected,
             scratch: &work.rda,
             gated: &scratch.rda_gated,
             rows,
             tape,
         })),
-        project_one(
-            &w.o_proj,
-            &scratch.rda_gated,
-            &scratch.branch_out,
-            rows,
-            route,
-            b,
-            work.site_tiers.get(RaonPrecisionSite::RdaO),
-        ),
+        rda_o_projection(w, scratch, work, rows, route, b),
     ]
 }
 
