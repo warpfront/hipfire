@@ -64,10 +64,20 @@ pub struct VmmStagingRequest {
     pub sampled: bool,
 }
 
-// Raon must fit every live lane in one epoch, including DFlash2 windows.
-fn vmm_lane_request(arch_id: u32, requested: usize, row_budget: usize) -> Option<usize> {
+fn vmm_lane_request(
+    arch_id: u32,
+    requested: usize,
+    row_budget: usize,
+    exact: hipfire_config::LaneRowExact,
+    window_block: Option<usize>,
+) -> Option<usize> {
     let slots = if arch_id == hipfire_arch_raon::ARCH_ID {
-        requested.min(row_budget)
+        // Shorter Raon verifies can change tokens. Exact lanes need the singleton block.
+        let rows = match exact {
+            hipfire_config::LaneRowExact::Off => 1,
+            _ => window_block.unwrap_or(1),
+        };
+        requested.min(row_budget.checked_div(rows)?)
     } else {
         requested
     };
@@ -112,11 +122,18 @@ pub fn stage_continuous_batch(
     vmm: Option<VmmStagingRequest>,
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
-    let raon_row_budget_refused = m.arch_id == hipfire_arch_raon::ARCH_ID
-        && requested > 1
-        && matches!(vmm, Some(req) if req.row_budget < 2);
     if let Some(req) = vmm {
-        if let Some(requested) = vmm_lane_request(m.arch_id, requested, req.row_budget) {
+        let (exact, window_block) = if m.arch_id == hipfire_arch_raon::ARCH_ID && req.spec {
+            (
+                hipfire_config::qwen4_lane_row_exact(),
+                m.speculator.as_ref().map(|spec| spec.block_size()),
+            )
+        } else {
+            (hipfire_config::LaneRowExact::Off, None)
+        };
+        if let Some(requested) =
+            vmm_lane_request(m.arch_id, requested, req.row_budget, exact, window_block)
+        {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
             // single-device DS4).
@@ -201,19 +218,19 @@ pub fn stage_continuous_batch(
                 _ => {}
             }
         }
-        if raon_row_budget_refused {
+        if m.arch_id == hipfire_arch_raon::ARCH_ID && requested > 1 {
             eprintln!(
-                "[daemon] Raon engine lanes refused: requested={requested} row_budget={} — fallback to sequential",
+                "[daemon] Raon engine lanes refused: requested={requested} row_budget={} exact={exact:?} block={window_block:?} — fallback to sequential",
                 req.row_budget
             );
-        } else {
-            eprintln!(
-                "[daemon] VMM continuous batch requested but unsupported (arch_id={} pp={} ep={}) — existing route",
-                m.arch_id,
-                m.pp,
-                m.ep.is_some()
-            );
+            return Ok(out);
         }
+        eprintln!(
+            "[daemon] VMM continuous batch requested but unsupported (arch_id={} pp={} ep={}) — existing route",
+            m.arch_id,
+            m.pp,
+            m.ep.is_some()
+        );
     }
     // ── Continuous batch staging (must be before `loaded` ack) ──
     // Stage Qwen35DecodeBatchState (single-GPU) or
@@ -331,10 +348,9 @@ pub fn stage_continuous_batch(
                     "[daemon] continuous batch requested but glimmer has a DFlash drafter or no bundle — fallback to sequential"
                 ),
             },
-            None if !raon_row_budget_refused => {
+            None => {
                 eprintln!("[daemon] continuous batch requested but not capable (arch_id={} pp={} ep={:?}) — fallback to sequential", m.arch_id, m.pp, m.ep.is_some());
             }
-            None => {}
         }
     } else if requested > 1 && m.pp == 1 && m.ep.is_some() {
         // EP Qwen35 pure expert-parallel batch route: TP=4, 4×gfx1201, batch-only.
@@ -538,7 +554,7 @@ pub fn stage_continuous_batch(
                 );
             }
         }
-    } else if requested > 1 && !raon_row_budget_refused {
+    } else if requested > 1 {
         eprintln!("[daemon] continuous batch requested but not capable (arch_id={} pp={} ep={:?}) — fallback to sequential", m.arch_id, m.pp, m.ep.is_some());
     }
     // Qwen EP peer finalization after every optional batch alloc/cleanup path.
@@ -1317,15 +1333,29 @@ mod tests {
 
     #[test]
     fn raon_stages_only_lanes_that_fit_one_epoch() {
-        let slots = |requested, budget| {
-            super::vmm_lane_request(hipfire_arch_raon::ARCH_ID, requested, budget)
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        let slots = |requested, budget, mode, block| {
+            super::vmm_lane_request(hipfire_arch_raon::ARCH_ID, requested, budget, mode, block)
         };
-        assert_eq!(slots(2, 1), None);
-        assert_eq!(slots(2, 2), Some(2));
-        assert_eq!(slots(4, 2), Some(2));
-        assert_eq!(slots(2, 4), Some(2));
+        assert_eq!(slots(2, 1, Off, None), None);
+        assert_eq!(slots(2, 2, Greedy, None), Some(2));
+        assert_eq!(slots(4, 2, Off, Some(5)), Some(2));
+        assert_eq!(slots(2, 4, Off, None), Some(2));
+        for mode in [Greedy, GreedySeeded] {
+            assert_eq!(slots(2, 2, mode, Some(5)), None);
+            assert_eq!(slots(3, 3, mode, Some(5)), None);
+            assert_eq!(slots(2, 9, mode, Some(5)), None);
+            assert_eq!(slots(4, 10, mode, Some(5)), Some(2));
+            assert_eq!(slots(4, 12, mode, Some(3)), Some(4));
+        }
         assert_eq!(
-            super::vmm_lane_request(hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID, 4, 2),
+            super::vmm_lane_request(
+                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
+                4,
+                2,
+                Greedy,
+                None
+            ),
             Some(4)
         );
     }

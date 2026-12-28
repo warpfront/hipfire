@@ -187,12 +187,15 @@ fn singleton_window(
         .expect("singleton verify");
     // Singleton restore invalidates the whole suffix. Packed rollback retains
     // the verified prefix, so take its expected bytes before the restore.
+    let mode = bundle
+        .dflash_rollback_mode(gpu)
+        .expect("singleton rollback mode");
     let valid = bundle.state.mirror_valid_rows().min(position + keep);
     let mirror = mirror_prefix(gpu, &bundle.state, valid);
     bundle
         .commit_prefix(gpu, block, keep - 1, position, scratch)
         .expect("singleton verify rollback");
-    let restored = if keep < block.len() {
+    let restored = if mode == RollbackMode::Recurrence && keep < block.len() {
         valid.min(position)
     } else {
         valid
@@ -316,7 +319,9 @@ fn exact_stop_trim_matches_singleton_commit_prefix() {
         !crate::projection::rows_exact(&gpu.arch, block.len()),
         "unset HIPFIRE_RAON_VERIFY_ROWEXACT for the four-row prefill path"
     );
+    bundle.set_dflash_rollback_mode(RollbackMode::Replay);
     let oracle = singleton_window(&mut bundle, &mut gpu, scratch.as_mut(), &prompt, &block, 1);
+    bundle.set_dflash_rollback_mode(RollbackMode::Recurrence);
     let next = 401;
     let (logits, state) = singleton_next(&mut bundle, &mut gpu, next);
 
