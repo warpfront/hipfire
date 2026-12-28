@@ -1357,18 +1357,15 @@ impl SharedWeightLease {
     }
 }
 
-/// #1136: refuse a Qwen3.5/3.6 (HFQ arch 5|6) load on a wave64 GCN/CDNA GPU
-/// (`gfx9*`) when a weight's format has no GEMV for that arch in the dispatch
-/// registry (`KernelKey::dtype_arch_predicate`). Without this the load succeeds
-/// and the first forward fails with `no implementation for Gemv*` (MQ3G256V2
-/// qt49 / MQ4G256V2 qt44 / MQ3G256 qt17 are wave32-only). Pure on the arch
-/// string and the header (no GPU), so admission can refuse before teardown.
+/// Refuse Qwen3.5/3.6 and LFM3 weights that lack a wave64 GEMV (#1136).
+/// Check the header against the dispatch registry before admission tears
+/// down the active model. This check needs no GPU.
 pub fn wave64_gemv_refusal<'a>(
     arch_id: u32,
     gpu_arch: &str,
     tensors: impl IntoIterator<Item = (&'a str, u8)>,
 ) -> Option<String> {
-    if !(matches!(arch_id, 5 | 6) && gpu_arch.starts_with("gfx9")) {
+    if !(matches!(arch_id, 5 | 6 | 26) && gpu_arch.starts_with("gfx9")) {
         return None;
     }
     let caps = rdna_compute::arch_caps::ArchCaps::new(
@@ -1390,6 +1387,11 @@ pub fn wave64_gemv_refusal<'a>(
     }
     let (name, qt) = first?;
     let list = bad.into_iter().collect::<Vec<_>>().join(", ");
+    if arch_id == 26 {
+        return Some(format!(
+            "LFM3 on {gpu_arch}: no wave64 GEMV for {list} (first: `{name}`, quant_type {qt}). Load a Q8 build instead."
+        ));
+    }
     Some(format!(
         "Qwen3.5/3.6 on {gpu_arch}: this model stores weights as {list} (first: `{name}`, quant_type {qt}), which has no GEMV for wave64 GCN/CDNA GPUs, so decode would fail at the first token. Load an MQ4G256, HFQ4G256 or Q8_0 build of the model instead (for Qwen3.8-27B the `.mq4r` tier) (#1136)"
     ))
@@ -1787,6 +1789,16 @@ mod tests {
             gpu,
             names.iter().map(|n| n.as_str()).zip(qts.iter().copied()),
         )
+    }
+
+    #[test]
+    fn wave64_gemv_refusal_lfm3() {
+        let refusal = w64(26, "gfx906", &[3, 1, 44]).expect("LFM3 MQ4P needs wave32");
+        for detail in ["LFM3", "gfx906", "MQ4G256V2", "t2", "quant_type 44"] {
+            assert!(refusal.contains(detail), "{refusal}");
+        }
+        assert_eq!(w64(26, "gfx906", &[3, 1]), None);
+        assert_eq!(w64(26, "gfx1151", &[3, 1, 44]), None);
     }
 
     #[test]

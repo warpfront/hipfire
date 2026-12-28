@@ -3626,8 +3626,7 @@ pub fn admit_source_with_options(
     if let Some(refusal) = flux_arch_refusal(arch_id, gpu_arch) {
         return Err(refusal);
     }
-    // #1136: a Qwen3.5/3.6 weight format with no wave64 GEMV is refused here,
-    // before topology and any allocation, instead of failing the first forward.
+    // Refuse unsupported wave64 formats before we unload the active model.
     if let ModelSource::Hfq(hfq) = &source {
         if let Some(refusal) = hipfire_arch_qwen35::carrier::wave64_gemv_refusal(
             arch_id,
