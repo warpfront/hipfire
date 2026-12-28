@@ -548,6 +548,17 @@ struct PeerWait<'a> {
     received: Option<DaemonMsg>,
 }
 
+impl PeerWait<'_> {
+    fn requeue(self, inbox: &mut DaemonInbox) -> bool {
+        if let Some(msg) = self.received {
+            inbox.push_front(msg);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn cold_ar(state: &dyn ArchModel, records: &[LaneRecord], prompt: &[u32]) -> bool {
     continued_record(records, prompt).is_none() && state.session_plan(prompt, SessionRoute::Ar) == 0
 }
@@ -598,8 +609,7 @@ impl Driver {
                     .received
                     .or_else(|| inbox.recv_timeout(Duration::from_millis(1)).ok());
             }
-            if let Some(msg) = peer.received {
-                inbox.push_front(msg);
+            if peer.requeue(inbox) {
                 self.arrivals(sched, m, stdout, inbox, None)?;
             }
             if sched.active_count() == 0 && sched.inbox.is_empty() {
@@ -5216,7 +5226,8 @@ mod tests {
                             }
                             Some("gen_start") if self.received_at_start.is_none() => {
                                 // The one-slot channel has room only after the peer wait.
-                                let probe = DaemonMsg::ParseError("probe".into());
+                                let probe =
+                                    DaemonMsg::Regular(serde_json::json!({"type": "unload"}));
                                 self.received_at_start = Some(self.tx.try_send(probe).is_ok());
                             }
                             _ => {}
@@ -5318,14 +5329,21 @@ mod tests {
                     Some(waits),
                     "warm={warm} queued={queued}"
                 );
-                assert_eq!(peer.received.is_some(), waits);
                 if waits {
-                    assert!(matches!(inbox.try_recv(), Ok(DaemonMsg::ParseError(_))));
-                    inbox.push_front(peer.received.unwrap());
+                    // A later barrier must not block the peer that arrived first.
+                    let later = inbox.try_recv().unwrap();
+                    inbox.push_front(later);
+                }
+                assert_eq!(peer.requeue(&mut inbox), waits);
+                if waits {
                     driver
                         .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
                         .unwrap();
                     assert_eq!(driver.lives[1].as_ref().unwrap().key.id, "third");
+                    assert!(matches!(
+                        inbox.try_recv(),
+                        Ok(DaemonMsg::Regular(msg)) if msg["type"] == "unload"
+                    ));
                 } else {
                     let DaemonMsg::RegularWithAdmission(_, admission) = inbox.try_recv().unwrap()
                     else {
