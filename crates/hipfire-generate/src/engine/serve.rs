@@ -2106,8 +2106,8 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
-// Only a shorter mark triggers a rewind. At equality the retry adopts the
-// lane state, so the swap must preserve it just as for an unmarked prefix.
+// Only a shorter mark triggers a rewind. An equal mark needs the same grid
+// as an unmarked prefix, but only the unmarked prefix needs a free lane.
 fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
     match lanes.mark_for(ran) {
         Some(mark) if mark < ran.len() => return Some(mark),
@@ -4287,6 +4287,9 @@ mod tests {
     /// Window lanes whose hooks never run; `$extra` holds their overrides.
     macro_rules! window_lanes {
         ($name:ident { $($extra:tt)* }) => {
+            window_lanes!($name, 2, { $($extra)* });
+        };
+        ($name:ident, $free:literal, { $($extra:tt)* }) => {
             impl MeshLanes for $name {
                 $($extra)*
                 fn windows(&self) -> bool {
@@ -4296,7 +4299,7 @@ mod tests {
                     2
                 }
                 fn free_lanes(&self) -> usize {
-                    2
+                    $free
                 }
                 fn lane_rows(&self) -> usize {
                     2
@@ -4376,6 +4379,24 @@ mod tests {
         assert_eq!(keep(1792, Some(16), 1792), Some(1792));
         assert_eq!(keep(1792, Some(1), 1792), Some(1792));
         assert_eq!(keep(1792, Some(512), 2000), Some(1792));
+    }
+
+    #[test]
+    fn full_lanes_refuse_unmarked_prefixes_only() {
+        struct FullLanes(Option<usize>);
+        window_lanes!(FullLanes, 0, {
+            fn mark_for(&self, _: &[u32]) -> Option<usize> {
+                self.0
+            }
+            fn cancelled_prompt_grid(&self) -> Option<usize> {
+                Some(16)
+            }
+        });
+        let tokens = [0; 4096];
+        assert_eq!(cancelled_keep(&FullLanes(None), &tokens), None);
+        assert_eq!(cancelled_keep(&FullLanes(Some(51)), &tokens), Some(51));
+        assert_eq!(cancelled_keep(&FullLanes(Some(4096)), &tokens), Some(4096));
+        assert_eq!(cancelled_keep(&FullLanes(Some(4095)), &tokens), Some(4095));
     }
 
     /// Its drafter declines every request.
