@@ -19,6 +19,10 @@ use hipfire_runtime::session_cache::{
     stride_boundaries, RowStream, SessionCache, SessionDriver, SessionRoute, SessionState,
     SnapshotParts, StateLayout, StatePart,
 };
+use hipfire_runtime::vision::{
+    ImagePayload, MediaIdentity, PrefillMedia, VisionEncodeError, VisionEncoder, VisionGeometry,
+    VisionPlaceholderSpec,
+};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{Gpu, GpuTensor};
@@ -142,13 +146,18 @@ fn step_graph(cfg: &crate::lfm3::config::Lfm3Config, head: bool, top1: bool) -> 
 }
 
 impl Lfm3Bundle {
-    pub(crate) fn is_text_only(&self) -> bool {
-        self.vision_config.is_none()
-            && self.vision_weights.is_none()
-            && self.audio_config.is_none()
+    pub(crate) fn supports_engine(&self) -> bool {
+        self.audio_config.is_none()
             && self.audio_weights.is_none()
             && self.depth_config.is_none()
             && self.depth_weights.is_none()
+            && self.vision_config.is_some() == self.vision_weights.is_some()
+    }
+
+    pub(crate) fn release_pending_media(&mut self, gpu: &mut Gpu) {
+        if let Some(media) = self.pending_media.take() {
+            media.free_gpu(gpu);
+        }
     }
 
     pub(crate) fn attach_session_cache(&mut self, cache: SessionCache) {
@@ -170,6 +179,45 @@ impl Lfm3Bundle {
     }
 }
 
+impl VisionEncoder for Lfm3Bundle {
+    fn spec(&self) -> VisionPlaceholderSpec {
+        let config = self
+            .vision_config
+            .as_ref()
+            .expect("vision_encoder() declares an encoder only with vision config");
+        hipfire_arch_lfm3_vl::lfm3_vl::vision_placeholder_spec(config)
+    }
+
+    fn probe(&self, payload: &ImagePayload) -> std::result::Result<VisionGeometry, String> {
+        let config = self
+            .vision_config
+            .as_ref()
+            .ok_or("model has no vision encoder")?;
+        hipfire_arch_lfm3_vl::lfm3_vl::vision_probe(config, payload)
+    }
+
+    fn encode(
+        &self,
+        gpu: &mut Gpu,
+        payload: &ImagePayload,
+        _sole_image: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> std::result::Result<Option<GpuTensor>, VisionEncodeError> {
+        let (Some(config), Some(weights)) = (&self.vision_config, &self.vision_weights) else {
+            return Err(VisionEncodeError::Device(
+                "model has no vision encoder".into(),
+            ));
+        };
+        hipfire_arch_lfm3_vl::lfm3_vl::vision_encode_payload(gpu, config, weights, payload, abort)
+    }
+
+    fn spatial_merge_size(&self) -> usize {
+        self.vision_config
+            .as_ref()
+            .map_or(2, |config| config.spatial_merge_size)
+    }
+}
+
 pub(crate) fn reset_after_abort(bundle: &mut Lfm3Bundle, gpu: &mut Gpu) -> Result<()> {
     if let Some(readback) = bundle.token_readback.as_mut() {
         readback
@@ -180,14 +228,16 @@ pub(crate) fn reset_after_abort(bundle: &mut Lfm3Bundle, gpu: &mut Gpu) -> Resul
         session.abort(gpu);
     }
     bundle.last_device_token = None;
+    bundle.prompt_media = MediaIdentity::empty();
     bundle.state.reset(gpu)?;
     bundle.state.kv.compact_offset = 0;
+    bundle.release_pending_media(gpu);
     Ok(())
 }
 
 impl SessionState for Lfm3Bundle {
     fn snapshot_scope(&self, route: SessionRoute) -> Option<String> {
-        (route == SessionRoute::Ar && self.is_text_only() && self.state.kv.quant_q8).then(|| {
+        (route == SessionRoute::Ar && self.supports_engine() && self.state.kv.quant_q8).then(|| {
             format!(
                 "lfm3/q8/conv{}/seq{}",
                 self.config.conv_kernel_size, self.state.max_seq
@@ -315,8 +365,8 @@ impl MeshFamily for Lfm3Bundle {
     }
 
     fn admit(&self, gpus: &Gpus) -> Result<()> {
-        if !self.is_text_only() {
-            return Err("the LFM3 engine loop supports text-only LFM3 loads".into());
+        if !self.supports_engine() {
+            return Err("the LFM3 engine loop supports text and vision loads".into());
         }
         match gpus.devices.len() {
             1 => Ok(()),
@@ -331,26 +381,68 @@ impl MeshFamily for Lfm3Bundle {
     }
 
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
+        self.begin_multimodal_prompt(gpus, prompt, reused, None)
+    }
+
+    fn begin_multimodal_prompt(
+        &mut self,
+        gpus: &mut Gpus,
+        prompt: &[u32],
+        reused: usize,
+        media: Option<PrefillMedia>,
+    ) -> Result<()> {
+        let gpu = device(gpus)?;
+        self.release_pending_media(gpu);
         if prompt.is_empty() || reused >= prompt.len() {
+            if let Some(media) = media {
+                media.free_gpu(gpu);
+            }
             return Err(format!(
                 "lfm3 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
                 prompt.len()
             ));
         }
-        let gpu = device(gpus)?;
+        let identity = media
+            .as_ref()
+            .map_or_else(MediaIdentity::empty, |media| media.identity.clone());
+        if !identity.is_empty() && (self.vision_config.is_none() || self.vision_weights.is_none()) {
+            if let Some(media) = media {
+                media.free_gpu(gpu);
+            }
+            return Err("lfm3 prefill media requires an LFM3-VL tower".into());
+        }
+        if self.prompt_media.max_matching_prefix(&identity, reused) != reused {
+            if let Some(media) = media {
+                media.free_gpu(gpu);
+            }
+            return Err("lfm3 prefill media identity does not cover the reused prefix".into());
+        }
+        let keyed = identity.key_tokens(prompt);
+        self.prompt_media = identity;
         self.last_device_token = None;
-        match self.with_session(|session, bundle| {
-            session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
+        let result = match self.with_session(|session, bundle| {
+            session.begin(gpu, bundle, &keyed, SessionRoute::Ar, reused, false)
         }) {
             Some(result) => result.map(drop),
-            None if reused == 0 => {
-                self.state.reset(gpu)?;
+            None if reused == 0 => self.state.reset(gpu).map(|()| {
                 self.state.kv.compact_offset = 0;
-                Ok(())
-            }
+            }),
             None => Err(format!(
                 "lfm3 session cache is not attached; cannot reuse {reused} tokens"
             )),
+        };
+        match result {
+            Ok(()) => {
+                self.pending_media = media;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(media) = media {
+                    media.free_gpu(gpu);
+                }
+                self.prompt_media = MediaIdentity::empty();
+                Err(error)
+            }
         }
     }
 
@@ -364,12 +456,21 @@ impl MeshFamily for Lfm3Bundle {
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
-        if self.session().and_then(SessionDriver::next_boundary) != Some(end) {
+        let boundary = self.session().and_then(SessionDriver::next_boundary) == Some(end);
+        if end < prompt.len() && !boundary {
             return Ok(());
         }
         let gpu = device(gpus)?;
-        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
-            .unwrap_or(Ok(()))
+        if end >= prompt.len() {
+            self.release_pending_media(gpu);
+        }
+        if boundary {
+            let keyed = self.prompt_media.key_tokens(&prompt[..end]);
+            self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &keyed))
+                .unwrap_or(Ok(()))
+        } else {
+            Ok(())
+        }
     }
 
     fn prompt_epoch_drains(&self, end: usize) -> bool {
@@ -513,15 +614,58 @@ impl MeshStepBindings for Lfm3MeshBindings<'_> {
             readback = Some(pending);
         }
 
-        let forward = crate::lfm3::forward::decode_step_device(
-            &self.bundle.config,
-            &self.bundle.weights,
-            &mut self.bundle.state,
-            gpu,
-            self.device_token.is_none().then_some(self.tokens[0]),
-            position,
-            self.head.map(|head| head.logits),
-        );
+        let spliced = if let Some(media) = self.bundle.pending_media.as_ref() {
+            let pos = epoch.start_position;
+            if let Some(span) = media
+                .plan
+                .spans()
+                .iter()
+                .find(|span| span.slot_start <= pos && pos < span.slot_start + span.len)
+            {
+                let visual = media
+                    .visual_embeds
+                    .as_ref()
+                    .ok_or("lfm3 mesh visual splice has no embedding rows")?;
+                let copy = [hipfire_runtime::vision::RowCopy {
+                    dst_row: 0,
+                    emb_row: span.emb_row_start + pos - span.slot_start,
+                    rows: 1,
+                }];
+                hipfire_dispatch::vision::splice_visual_rows(
+                    gpu,
+                    &self.bundle.state.h,
+                    visual,
+                    &copy,
+                    self.bundle.config.hidden_size,
+                )
+                .map_err(|e| format!("lfm3 mesh visual splice: {e:?}"))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let forward = if spliced {
+            crate::lfm3::forward::decode_step_device_preembedded(
+                &self.bundle.config,
+                &self.bundle.weights,
+                &mut self.bundle.state,
+                gpu,
+                position,
+                self.head.map(|head| head.logits),
+            )
+        } else {
+            crate::lfm3::forward::decode_step_device(
+                &self.bundle.config,
+                &self.bundle.weights,
+                &mut self.bundle.state,
+                gpu,
+                self.device_token.is_none().then_some(self.tokens[0]),
+                position,
+                self.head.map(|head| head.logits),
+            )
+        };
         if let Err(error) = forward {
             return Err(retire_readback_after_error(&mut readback, &gpu.hip, error));
         }

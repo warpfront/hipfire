@@ -2975,7 +2975,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_VLLM_CHECKOUT` | crates/hipfire-arch-qwen4/reference_oracle/upstream.py | harness |
 | `HIPFIRE_VL_DUMP_DIR` | benchmarks/vision/dump_qwen35_tower_reference.py, crates/hipfire-arch-qwen35-vl/examples/vl_tower_dump.rs | developer |
 | `HIPFIRE_VL_FILE` | crates/hipfire-arch-embeddinggemma2/examples/vision_parity.rs, crates/hipfire-arch-embeddinggemma2/src/carrier.rs | developer |
-| `HIPFIRE_VL_MAX_PIXELS` | crates/hipfire-arch-qwen35-vl/src/image.rs, crates/hipfire-arch-qwen35-vl/src/qwen35_vl.rs | developer |
+| `HIPFIRE_VL_MAX_PIXELS` | crates/hipfire-arch-lfm3-vl/src/lfm3_vl.rs, crates/hipfire-arch-qwen35-vl/src/image.rs | developer |
 | `HIPFIRE_VL_PREFILL` | crates/hipfire-arch-qwen35/src/engine.rs, crates/hipfire-arch-qwen35/src/qwen35/vl_prefill.rs | developer |
 | `HIPFIRE_VL_SEQUENTIAL` | crates/hipfire-arch-qwen35/src/serve_engine.rs, crates/hipfire-runtime/src/scheduler.rs | developer |
 | `HIPFIRE_VMM_ACCESS_DEVICE` | crates/hip-bridge/examples/vmm_arena_smoke.rs | harness |

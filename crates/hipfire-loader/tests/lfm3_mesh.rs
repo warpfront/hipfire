@@ -3,6 +3,9 @@
 use hipfire_arch_lfm3::{forward, lfm3::Lfm3State};
 use hipfire_runtime::mesh_family::{DecodeOut, MeshFamily, MeshRunner};
 use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::vision::{
+    EmbedSplicePlan, ImageFingerprint, MediaIdentity, MediaSlot, PrefillMedia, SpliceSpan,
+};
 use rdna_compute::Gpu;
 use sha2::{Digest, Sha256};
 
@@ -23,9 +26,19 @@ fn state_digest(gpu: &Gpu, state: &Lfm3State) -> [u8; 32] {
 #[test]
 #[ignore = "requires gfx1151 and LFM3_MODEL pointing to lfm3-1.7b.mq4p"]
 fn lfm3_mesh_matches_legacy() -> Result<(), String> {
+    compare_rows("LFM3_MODEL", false)
+}
+
+#[test]
+#[ignore = "requires gfx1151 and LFM3_VL_MODEL pointing to lfm3-vl-2b.mq4p"]
+fn lfm3_visual_row_matches_legacy() -> Result<(), String> {
+    compare_rows("LFM3_VL_MODEL", true)
+}
+
+fn compare_rows(model_var: &str, visual: bool) -> Result<(), String> {
     let mut gpu = Gpu::init().unwrap();
     let mut model = hipfire_loader::load_model(
-        &std::env::var("LFM3_MODEL").unwrap(),
+        &std::env::var(model_var).unwrap(),
         512,
         None,
         None,
@@ -40,19 +53,53 @@ fn lfm3_mesh_matches_legacy() -> Result<(), String> {
     let mut gpus = Gpus::single(gpu, m.config.num_hidden_layers);
     let mut runner = MeshRunner::new(gpus.mesh.clone())?;
     let request = runner.begin(m, &mut gpus)?;
-    let prompt = [1];
-    m.begin_prompt(&mut gpus, &prompt, 0)?;
+    let mut prompt = [1];
+    let embedding = if visual {
+        prompt[0] = m.vision_config.as_ref().unwrap().image_token_id;
+        let dim = m.config.hidden_size;
+        let row: Vec<_> = (0..dim).map(|i| (i % 31) as f32 / 64.0 - 0.25).collect();
+        let span = SpliceSpan {
+            slot_start: 0,
+            len: 1,
+            emb_row_start: 0,
+        };
+        let media = PrefillMedia {
+            plan: EmbedSplicePlan::new(vec![span], 0, 1, None)?,
+            visual_embeds: Some(gpus.devices[0].upload_f32(&row, &[1, dim]).unwrap()),
+            identity: MediaIdentity::new(vec![MediaSlot {
+                fingerprint: ImageFingerprint::from_bytes(b"visual row"),
+                slot_start: 0,
+                len: 1,
+            }]),
+        };
+        m.begin_multimodal_prompt(&mut gpus, &prompt, 0, Some(media))?;
+        Some(row)
+    } else {
+        m.begin_prompt(&mut gpus, &prompt, 0)?;
+        None
+    };
     let mut token = prompt[0];
     let mut digest = Sha256::new();
     for pos in 0..16 {
-        let expected = forward::decode_step(
-            &m.config,
-            &m.weights,
-            &mut reference,
-            &mut gpus.devices[0],
-            token,
-            pos,
-        )?;
+        let expected = if let Some(row) = embedding.as_ref().filter(|_| pos == 0) {
+            forward::decode_step_with_embed(
+                &m.config,
+                &m.weights,
+                &mut reference,
+                &mut gpus.devices[0],
+                row,
+                pos,
+            )?
+        } else {
+            forward::decode_step(
+                &m.config,
+                &m.weights,
+                &mut reference,
+                &mut gpus.devices[0],
+                token,
+                pos,
+            )?
+        };
         let actual = if pos == 0 {
             runner
                 .prompt_epoch(&request, m, &mut gpus, &prompt, 1)?

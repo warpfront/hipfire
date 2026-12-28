@@ -171,7 +171,7 @@ impl Lfm3ToolRoute {
 }
 
 /// Turn-close guard of the VL and audio routes, on one token's own bytes.
-fn is_turn_close(raw: &[u8]) -> bool {
+pub(crate) fn is_turn_close(raw: &[u8]) -> bool {
     std::str::from_utf8(raw).is_ok_and(|s| matches!(s.trim(), "</s>" | "<|im_end|>"))
 }
 
@@ -266,41 +266,9 @@ pub(crate) fn render_lfm3_prompt(
             reasoning_strength: None,
             reasoning_effort: None,
         };
-        let render_result = if tools.is_some() || messages_history.is_some() {
-            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-            let messages_slice = match messages_history {
-                Some(history) => history,
-                None => {
-                    let mut messages = Vec::new();
-                    if let Some(system) = system_prompt {
-                        messages.push(hipfire_runtime::prompt_frame::Message {
-                            role: hipfire_runtime::prompt_frame::Role::System,
-                            content: system.to_string(),
-                            reasoning_content: None,
-                            name: None,
-                            rendered_name: None,
-                            tool_calls: Vec::new(),
-                            tool_call_id: None,
-                            tool_plan: String::new(),
-                        });
-                    }
-                    messages.push(hipfire_runtime::prompt_frame::Message {
-                        role: hipfire_runtime::prompt_frame::Role::User,
-                        content: prompt.to_string(),
-                        reasoning_content: None,
-                        name: None,
-                        rendered_name: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_plan: String::new(),
-                    });
-                    synthesized = messages;
-                    &synthesized
-                }
-            };
-            frame.render_messages(messages_slice, tools, None)
-        } else {
-            frame.render()
+        let render_result = match messages_history {
+            Some(history) => frame.render_messages(history, tools, None),
+            None => frame.render_with_tools(tools),
         };
         match render_result {
             Ok(rendered) => {
@@ -721,26 +689,6 @@ pub fn generate_lfm3(
     }
 }
 
-/// Default LFM3-VL pixel cap: 1 MP (4,096 patches, 1,024 visual tokens).
-/// The vision tower's attention is O(patches^2) and runs as one
-/// uninterruptible call; on gfx1151 fivetide measured 20.4 s for 3,072
-/// patches and 711 s for 14,840, so HF's 16.7 MP `longest_edge` lets one
-/// photo hold the daemon for hours. Images under the cap keep HF's grid.
-const LFM3_VL_DEFAULT_MAX_PIXELS: usize = 1_048_576;
-
-/// The LFM3-VL pixel cap for this request: `HIPFIRE_VL_MAX_PIXELS` (developer
-/// tier, also `developer.vl_max_pixels` in the config file) when set,
-/// otherwise [`LFM3_VL_DEFAULT_MAX_PIXELS`]; kept inside HF's
-/// `[shortest_edge, longest_edge]` budget.
-fn lfm3_vl_max_pixels() -> usize {
-    hipfire_config::developer_var("HIPFIRE_VL_MAX_PIXELS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(LFM3_VL_DEFAULT_MAX_PIXELS)
-        .clamp(image::LFM3_VL_MIN_PIXELS, image::LFM3_VL_MAX_PIXELS)
-}
-
 pub fn generate_lfm3_vl(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -771,10 +719,7 @@ pub fn generate_lfm3_vl(
     // default-on reasoning. `max_think_tokens` stays an independent cap.
     let enable_thinking = !matches!(params.assistant_prefix, AssistantPrefix::ClosedThink);
 
-    // Contract opener (see generate_lfm3): gen_start must precede every other
-    // event or the CLI serve's StreamContractGate rejects the stream. The VL
-    // Jinja frame below renders with enable_thinking: true, so the stream
-    // starts inside <think>.
+    let route = crate::ar::GenerationRoute::LfmAr;
     emit_gen_start(
         stdout,
         id,
@@ -793,6 +738,39 @@ pub fn generate_lfm3_vl(
         let _ = stdout.flush();
         return;
     }
+    if m.pp <= 1 && m.ep.is_none() && crate::engine::runs_on_engine_explicit(route) {
+        let eos_tok = m.lfm3().unwrap().eos_tok;
+        let eos = text_eos(m.tokenizer.as_ref().unwrap(), eos_tok);
+        let protocol = |started_in_think| -> Box<dyn crate::engine::chatml::WireProtocol + '_> {
+            Box::new(crate::engine::lfm3::Lfm3Wire {
+                eos: &eos,
+                stop: &[],
+                tools: tools.is_some_and(|tools| !tools.is_empty()),
+                started_in_think,
+                turn_close: crate::engine::lfm3::Lfm3TurnClose::Vision,
+            })
+        };
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig {
+                temperature: temp,
+                top_p,
+                ..hipfire_runtime::sampler::SamplerConfig::greedy()
+            },
+            max_tokens,
+            seed: params.seed,
+            opened: true,
+            context_fit: false,
+            spec: None,
+            generated_only_penalties: false,
+        };
+        match crate::engine::vision::run_vision(m, gpu, stdout, route, params, &protocol, request) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
+
     let vision_config = m.lfm3_vision_config().unwrap();
     let image_pad_id = vision_config.image_token_id;
     let vision_start_id = vision_config.vision_start_token_id;
@@ -812,7 +790,7 @@ pub fn generate_lfm3_vl(
     // preprocessor's Qwen defaults silently changed the patch grid for
     // out-of-overlap images. The upper bound is the operator cap
     // (`lfm3_vl_max_pixels`), which bounds the tower's cost.
-    let max_pixels = lfm3_vl_max_pixels();
+    let max_pixels = hipfire_arch_lfm3_vl::lfm3_vl_max_pixels();
     let (pixels, img_h, img_w) = match image_source {
         ImageSource::Path(path) => {
             eprintln!("[lfm3-vl] preprocessing image: path: {}", path);
@@ -965,60 +943,23 @@ pub fn generate_lfm3_vl(
             reasoning_strength: None,
             reasoning_effort: None,
         };
-        // A tools request renders the WHOLE conversation (the vendor template
-        // needs `tools` plus any prior `tool_calls` / `tool` turns on the
-        // message array); a plain turn keeps the single-prompt `render()` it
-        // has always used, so non-tool VL output is byte-identical.
-        let rendered = if tools.is_some_and(|t| !t.is_empty()) || messages_history.is_some() {
+        let rendered = if let Some(history) = messages_history {
             // The gateway marks each image's position with `IMAGE_SLOT`; this
             // route renders one image and splices it before the live user text
             // (anchored below), so the markers are dropped from the history.
-            let unslotted: Option<Vec<hipfire_runtime::prompt_frame::Message>> = messages_history
-                .map(|h| {
-                    h.iter()
-                        .map(|msg| {
-                            let mut msg = msg.clone();
-                            msg.content = msg
-                                .content
-                                .replace(hipfire_runtime::prompt_frame::IMAGE_SLOT, "");
-                            msg
-                        })
-                        .collect()
-                });
-            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-            let messages_slice: &[hipfire_runtime::prompt_frame::Message] = match &unslotted {
-                Some(h) => h,
-                None => {
-                    let mut v = Vec::new();
-                    if let Some(sys) = system_prompt {
-                        v.push(hipfire_runtime::prompt_frame::Message {
-                            role: hipfire_runtime::prompt_frame::Role::System,
-                            content: sys.to_string(),
-                            reasoning_content: None,
-                            name: None,
-                            rendered_name: None,
-                            tool_calls: Vec::new(),
-                            tool_call_id: None,
-                            tool_plan: String::new(),
-                        });
-                    }
-                    v.push(hipfire_runtime::prompt_frame::Message {
-                        role: hipfire_runtime::prompt_frame::Role::User,
-                        content: prompt.to_string(),
-                        reasoning_content: None,
-                        name: None,
-                        rendered_name: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_plan: String::new(),
-                    });
-                    synthesized = v;
-                    &synthesized
-                }
-            };
-            frame.render_messages(messages_slice, tools, None)
+            let unslotted: Vec<_> = history
+                .iter()
+                .map(|msg| {
+                    let mut msg = msg.clone();
+                    msg.content = msg
+                        .content
+                        .replace(hipfire_runtime::prompt_frame::IMAGE_SLOT, "");
+                    msg
+                })
+                .collect();
+            frame.render_messages(&unslotted, tools, None)
         } else {
-            frame.render()
+            frame.render_with_tools(tools.filter(|t| !t.is_empty()))
         };
         match rendered {
             Ok(rendered) => {
@@ -1229,6 +1170,14 @@ pub fn generate_lfm3_vl(
             Err(()) => break,
         }
         m.conversation_tokens.push(next_tok);
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            generated_count,
+            t0.elapsed().as_millis() as u64,
+        );
+
         generated_count += 1;
 
         let step = {

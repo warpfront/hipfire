@@ -999,6 +999,8 @@ pub struct Lfm3Bundle {
     pub(crate) session: Option<hipfire_runtime::session_cache::SessionDriver>,
     pub(crate) token_readback: Option<rdna_compute::sampling::TokenReadback>,
     pub(crate) last_device_token: Option<u32>,
+    pub(crate) prompt_media: hipfire_runtime::vision::MediaIdentity,
+    pub(crate) pending_media: Option<hipfire_runtime::vision::PrefillMedia>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1019,11 +1021,15 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         // `KvCache` directly, so there is nothing to hand back.
         None
     }
+    fn vision_encoder(&self) -> Option<&dyn hipfire_runtime::vision::VisionEncoder> {
+        (self.vision_config.is_some() && self.vision_weights.is_some())
+            .then_some(self as &dyn hipfire_runtime::vision::VisionEncoder)
+    }
     fn reset_session_state(&mut self, gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
         crate::lfm3_mesh::reset_after_abort(self, gpu)
     }
     fn session_cache_attached(&self) -> bool {
-        self.session.is_some() && self.state.kv.quant_q8 && self.is_text_only()
+        self.session.is_some() && self.state.kv.quant_q8 && self.supports_engine()
     }
     fn session_plan_capped(
         &self,
@@ -1031,10 +1037,24 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         route: hipfire_runtime::session_cache::SessionRoute,
         cap: usize,
     ) -> usize {
-        let cap = cap.min(prompt.len().saturating_sub(1));
+        self.session_plan_media_capped(prompt, route, None, cap)
+    }
+    fn session_plan_media_capped(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        media: Option<&hipfire_runtime::vision::MediaIdentity>,
+        cap: usize,
+    ) -> usize {
+        let empty = hipfire_runtime::vision::MediaIdentity::empty();
+        let media = media.unwrap_or(&empty);
+        let cap = self
+            .prompt_media
+            .max_matching_prefix(media, cap.min(prompt.len().saturating_sub(1)));
+        let keyed = media.key_tokens(prompt);
         self.session
             .as_ref()
-            .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+            .map_or(0, |session| session.plan_capped(self, &keyed, route, cap))
     }
     fn session_plan_is_live(
         &self,
@@ -1042,9 +1062,10 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         route: hipfire_runtime::session_cache::SessionRoute,
         reused: usize,
     ) -> bool {
+        let keyed = self.prompt_media.key_tokens(prompt);
         self.session
             .as_ref()
-            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+            .is_some_and(|session| session.plan_is_live(self, &keyed, route, reused))
     }
     fn session_commit(&mut self) {
         if let Some(session) = self.session.as_mut() {
@@ -1052,8 +1073,12 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         }
     }
     fn session_commit_live(&mut self, consumed: &[u32]) {
+        if consumed.is_empty() {
+            self.prompt_media = hipfire_runtime::vision::MediaIdentity::empty();
+        }
         if let Some(mut session) = self.session.take() {
-            session.commit_live(self, consumed);
+            let keyed = self.prompt_media.key_tokens(consumed);
+            session.commit_live(self, &keyed);
             self.session = Some(session);
         }
     }
@@ -1074,6 +1099,7 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
                 return;
             }
         }
+        b.release_pending_media(gpu);
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);
         if let Some(w) = b.vision_weights {

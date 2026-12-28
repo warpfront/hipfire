@@ -15,15 +15,10 @@
 //!   - `lfm3_vl` — vision tower (config, weights, GPU forward) + projector.
 //!   - `arch`    — `Architecture` trait impl for the vision bring-up triple.
 //!
-//! Image preprocessing (smart-resize + patch extraction) is byte-identical to
-//! Qwen3.5-VL's (same patch_size=16 / spatial_merge_size=2 / temporal=2 /
-//! `pixel/127.5 - 1` normalization / merge-grouped patchify), so the daemon
-//! reuses `hipfire_arch_qwen35_vl::image` for the CPU preprocessing pipeline
-//! and feeds the extracted patches to [`lfm3_vl::vision_forward`].
-//!
-//! Forward dispatch is static (not trait-routed), matching the project
-//! convention: `daemon.rs` calls `lfm3_vl::vision_forward` and
-//! `lfm3::forward::decode_step` / `decode_step_with_embed` directly.
+//! Vision preprocessing uses the shared runtime resize and merge-grouped patch
+//! helpers while retaining LFM3-VL's legacy pixel-normalization arithmetic.
+//! The crate exposes the legacy host-returning `vision_forward` API and the
+//! device-resident helpers used by the shared `VisionEncoder` implementation.
 
 #[cfg(feature = "deltanet")]
 pub mod arch;
@@ -34,6 +29,7 @@ pub mod lfm3_vl;
 pub use arch::Lfm3Vl;
 #[cfg(feature = "deltanet")]
 pub use lfm3_vl::{
-    load_vision_weights, vision_config_from_hfq, vision_forward, ProjectorConfig, VisionConfig,
-    VisionWeights,
+    lfm3_vl_max_pixels, load_vision_weights, vision_config_from_hfq, vision_encode_payload,
+    vision_forward, vision_placeholder_spec, vision_probe, ProjectorConfig, VisionConfig,
+    VisionWeights, LFM3_VL_DEFAULT_MAX_PIXELS, LFM3_VL_MAX_PIXELS, LFM3_VL_MIN_PIXELS,
 };

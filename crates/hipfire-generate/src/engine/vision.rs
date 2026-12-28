@@ -152,6 +152,15 @@ pub fn render_vision_prompt(
         .tokenizer
         .as_ref()
         .ok_or_else(|| "tokenizer not loaded".to_string())?;
+    let lfm3 = m.lfm3_vision_config().is_some();
+    let enable_thinking = if lfm3 {
+        !matches!(
+            params.assistant_prefix,
+            hipfire_runtime::prompt_frame::AssistantPrefix::ClosedThink
+        )
+    } else {
+        params.enable_thinking
+    };
     let mut geometries = Vec::with_capacity(payloads.len());
     let mut fingerprints = Vec::with_capacity(payloads.len());
     for payload in payloads {
@@ -163,75 +172,15 @@ pub fn render_vision_prompt(
     {
         return Ok((expanded, false));
     }
-
-    // Standard Jinja / ChatFrame prompt rendering with IMAGE_SLOT expansion.
-    let rendered = if let Some(template) = m.chat_template.as_ref() {
-        let user_with_slots = if params.messages_history.is_none()
-            && !params.prompt.contains(IMAGE_SLOT)
-        {
-            let mut s =
-                String::with_capacity(IMAGE_SLOT.len_utf8() * payloads.len() + params.prompt.len());
-            for _ in 0..payloads.len() {
-                s.push(IMAGE_SLOT);
-            }
-            s.push_str(params.prompt);
-            s
-        } else {
-            params.prompt.to_owned()
-        };
-        let frame = JinjaChatFrame {
-            tokenizer,
-            template,
-            system: params.system_prompt,
-            user: &user_with_slots,
-            enable_thinking: params.enable_thinking,
-            bos_token: None,
-            reasoning_strength: None,
-            reasoning_effort: params.reasoning_effort,
-        };
-        if let Some(msgs) = params.messages_history {
-            frame.render_messages(msgs, params.tools, None)?
-        } else {
-            frame.render()?
-        }
-    } else {
-        // No Jinja template: assemble raw prompt text with leading IMAGE_SLOT
-        // markers when the caller omitted explicit slots.
-        let mut rendered = String::new();
-        if let Some(sys) = params.system_prompt {
-            if !sys.is_empty() {
-                rendered.push_str(sys);
-                rendered.push('\n');
-            }
-        }
-        if !params.prompt.contains(IMAGE_SLOT) {
-            for _ in 0..payloads.len() {
-                rendered.push(IMAGE_SLOT);
-            }
-        }
-        rendered.push_str(params.prompt);
-        rendered
-    };
-    let primed_think =
-        m.chat_template.is_some() && hipfire_engine::emit::render_tail_opens_think(&rendered);
-
-    // A tokenizer with `add_bos` prepends BOS to each `encode`; only the text
-    // before the first slot may carry it (LFM2-VL), as a single encode would.
-    let bos = tokenizer.encode("");
-    let mut template_tokens = Vec::new();
-    for (i, chunk) in rendered.split(IMAGE_SLOT).enumerate() {
-        if i > 0 {
-            template_tokens.push(IMAGE_SLOT_SENTINEL);
-        }
-        if !chunk.is_empty() {
-            let ids = tokenizer.encode(chunk);
-            let ids = match ids.strip_prefix(&bos[..]) {
-                Some(rest) if i > 0 => rest,
-                _ => &ids[..],
-            };
-            template_tokens.extend_from_slice(ids);
-        }
-    }
+    let (rendered, primed_think) = render_vision_template(
+        tokenizer,
+        m.chat_template.as_deref(),
+        params,
+        payloads.len(),
+        enable_thinking,
+        if lfm3 { None } else { params.reasoning_effort },
+    )?;
+    let template_tokens = tokenize_vision_template(tokenizer, &rendered, lfm3);
     expand_placeholders_with_tokenizer(
         tokenizer,
         &template_tokens,
@@ -241,6 +190,94 @@ pub fn render_vision_prompt(
         &fingerprints,
     )
     .map(|expanded| (expanded, primed_think))
+}
+fn tokenize_vision_template(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    rendered: &str,
+    newline_after_frame: bool,
+) -> Vec<u32> {
+    let bos = tokenizer.encode("");
+    let newline = newline_after_frame.then(|| tokenizer.encode("\n"));
+    let mut tokens = Vec::new();
+    for (i, chunk) in rendered.split(IMAGE_SLOT).enumerate() {
+        if i > 0 {
+            tokens.push(IMAGE_SLOT_SENTINEL);
+            if let Some(newline) = newline.as_deref() {
+                let newline = newline.strip_prefix(&bos[..]).unwrap_or(newline);
+                tokens.extend_from_slice(newline);
+            }
+        }
+        if !chunk.is_empty() {
+            let ids = tokenizer.encode(chunk);
+            let ids = match ids.strip_prefix(&bos[..]) {
+                Some(rest) if i > 0 => rest,
+                _ => &ids[..],
+            };
+            tokens.extend_from_slice(ids);
+        }
+    }
+    tokens
+}
+
+fn render_vision_template(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    template: Option<&str>,
+    params: &GenerateVLParams<'_>,
+    image_count: usize,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(String, bool), String> {
+    let rendered = if let Some(template) = template {
+        let slotted;
+        let user_with_slots = if params.messages_history.is_none()
+            && !params.prompt.contains(IMAGE_SLOT)
+        {
+            let mut s =
+                String::with_capacity(IMAGE_SLOT.len_utf8() * image_count + params.prompt.len());
+            for _ in 0..image_count {
+                s.push(IMAGE_SLOT);
+            }
+            s.push_str(params.prompt);
+            slotted = s;
+            &slotted
+        } else {
+            params.prompt
+        };
+        let frame = JinjaChatFrame {
+            tokenizer,
+            template,
+            system: params.system_prompt,
+            user: user_with_slots,
+            enable_thinking,
+            bos_token: None,
+            reasoning_strength: None,
+            reasoning_effort,
+        };
+        match params.messages_history {
+            Some(messages) => frame.render_messages(messages, params.tools, None)?,
+            None => frame.render_with_tools(params.tools.filter(|tools| !tools.is_empty()))?,
+        }
+    } else {
+        // No Jinja template: assemble raw prompt text with leading IMAGE_SLOT
+        // markers when the caller omitted explicit slots.
+        let mut rendered = String::new();
+        if let Some(system) = params.system_prompt {
+            if !system.is_empty() {
+                rendered.push_str(system);
+                rendered.push('\n');
+            }
+        }
+        if !params.prompt.contains(IMAGE_SLOT) {
+            for _ in 0..image_count {
+                rendered.push(IMAGE_SLOT);
+            }
+        }
+        rendered.push_str(params.prompt);
+        rendered
+    };
+    let primed_think =
+        template.is_some() && hipfire_engine::emit::render_tail_opens_think(&rendered);
+    Ok((rendered, primed_think))
 }
 
 /// Build the splice-span list for only the `unencoded` images, remapping
@@ -502,6 +539,107 @@ mod tests {
         let two = [WireImageSource::Base64("a"), WireImageSource::Base64("b")];
         let err = decode_image_payloads(&two, 1).unwrap_err();
         assert!(err.contains("one image per request"));
+    }
+
+    fn test_tokenizer() -> hipfire_runtime::tokenizer::Tokenizer {
+        let json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {"<unk>": 0, "\n": 1, "plain": 2},
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "special": true},
+                {"id": 11, "content": "<|im_end|>", "special": true}
+            ]
+        });
+        hipfire_runtime::tokenizer::Tokenizer::from_hf_json(&json.to_string())
+            .expect("test tokenizer")
+    }
+
+    fn test_message(
+        role: hipfire_runtime::prompt_frame::Role,
+        content: &str,
+    ) -> hipfire_runtime::prompt_frame::Message {
+        hipfire_runtime::prompt_frame::Message {
+            role,
+            content: content.to_owned(),
+            reasoning_content: None,
+            name: None,
+            rendered_name: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_plan: String::new(),
+        }
+    }
+
+    fn test_params<'a>(
+        prompt: &'a str,
+        messages_history: Option<&'a [hipfire_runtime::prompt_frame::Message]>,
+        tools: Option<&'a [serde_json::Value]>,
+    ) -> GenerateVLParams<'a> {
+        GenerateVLParams {
+            id: "vision-render",
+            prompt,
+            system_prompt: None,
+            image_sources: vec![crate::vision::ImageSource::Path("image.png")],
+            messages_history,
+            enable_thinking: true,
+            reasoning_effort: None,
+            temp: 0.0,
+            top_p: 1.0,
+            max_tokens: 8,
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+            max_think_tokens: 0,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            seed: 1,
+            tools,
+        }
+    }
+
+    #[test]
+    fn vision_prompt_renders_tools_for_plain_prompts_and_preserves_history_slot() {
+        let tokenizer = test_tokenizer();
+        let template = concat!(
+            "{% for message in messages %}{{ message.role }}:{{ message.content }}|{% endfor %}",
+            "{% if tools %}TOOLS_MARKER{% endif %}",
+            "{% if enable_thinking %}<think>{% endif %}"
+        );
+        let tools = [serde_json::json!({"type":"function","function":{"name":"weather"}})];
+        let plain = test_params("plain prompt", None, Some(&tools));
+        let (rendered, started) =
+            render_vision_template(&tokenizer, Some(template), &plain, 1, true, None).unwrap();
+        assert!(rendered.contains("TOOLS_MARKER"));
+        assert!(rendered.contains(&format!("{IMAGE_SLOT}plain prompt")));
+        assert!(started);
+
+        let history = [test_message(
+            hipfire_runtime::prompt_frame::Role::User,
+            &format!("before{IMAGE_SLOT}after"),
+        )];
+        let with_history = test_params("after", Some(&history), Some(&tools));
+        let (rendered, _) =
+            render_vision_template(&tokenizer, Some(template), &with_history, 1, true, None)
+                .unwrap();
+        assert_eq!(rendered.matches(IMAGE_SLOT).count(), 1);
+        assert!(rendered.contains(&format!("before{IMAGE_SLOT}after")));
+        assert!(rendered.contains("TOOLS_MARKER"));
+
+        let unmarked = test_params("plain prompt", None, None);
+        let (rendered, _) =
+            render_vision_template(&tokenizer, None, &unmarked, 1, true, None).unwrap();
+        assert_eq!(rendered, format!("{IMAGE_SLOT}plain prompt"));
+    }
+
+    #[test]
+    fn lfm3_frame_keeps_a_newline_after_placeholder_expansion() {
+        let tokenizer = test_tokenizer();
+        let tokens = tokenize_vision_template(&tokenizer, &format!("{IMAGE_SLOT}plain"), true);
+        assert_eq!(&tokens[..2], &[IMAGE_SLOT_SENTINEL, 1]);
+        let tokens = tokenize_vision_template(&tokenizer, &format!("{IMAGE_SLOT}plain"), false);
+        assert_eq!(tokens[0], IMAGE_SLOT_SENTINEL);
+        assert_ne!(tokens.get(1), Some(&1));
     }
 
     #[test]

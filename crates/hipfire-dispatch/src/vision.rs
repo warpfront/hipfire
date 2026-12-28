@@ -163,8 +163,38 @@ pub fn vit_linear_f16(
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
+    let use_wmma = gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12();
+    vit_linear_f16_impl(gpu, w, x, bias, out_dim, in_dim, n, use_wmma)
+}
+
+/// F16 ViT linear with the scalar GEMM and transpose path on every GPU.
+///
+/// Use this when a family must keep the numeric path of its legacy ViT
+/// projections instead of dispatching to WMMA.
+pub fn vit_linear_f16_scalar(
+    gpu: &mut Gpu,
+    w: &GpuTensor,
+    x: &GpuTensor,
+    bias: Option<&GpuTensor>,
+    out_dim: usize,
+    in_dim: usize,
+    n: usize,
+) -> HipResult<GpuTensor> {
+    vit_linear_f16_impl(gpu, w, x, bias, out_dim, in_dim, n, false)
+}
+
+fn vit_linear_f16_impl(
+    gpu: &mut Gpu,
+    w: &GpuTensor,
+    x: &GpuTensor,
+    bias: Option<&GpuTensor>,
+    out_dim: usize,
+    in_dim: usize,
+    n: usize,
+    use_wmma: bool,
+) -> HipResult<GpuTensor> {
     let y = gpu.alloc_tensor(&[n, out_dim], DType::F32)?;
-    let res = if gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12() {
+    let res = if use_wmma {
         gpu.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)
     } else {
         let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;

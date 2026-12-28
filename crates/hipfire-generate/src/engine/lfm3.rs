@@ -14,13 +14,20 @@ use hipfire_runtime::stop_sequence::StopMatcher;
 use hipfire_runtime::tokenizer::TokenTextStream;
 use std::io::{Stdout, Write};
 
-/// LFM3 text's legacy-contract wire behavior: the template owns think
-/// framing, tools use the vendor XML router, and stops apply only to prose.
+/// LFM3's legacy-contract wire behavior: the template owns think framing,
+/// tools use the vendor XML router, and stops apply only to prose.
 pub struct Lfm3Wire<'a> {
     pub eos: &'a [u32],
     pub stop: &'a [String],
     pub tools: bool,
     pub started_in_think: bool,
+    pub turn_close: Lfm3TurnClose,
+}
+
+#[derive(Clone, Copy)]
+pub enum Lfm3TurnClose {
+    Text,
+    Vision,
 }
 
 impl WireProtocol for Lfm3Wire<'_> {
@@ -32,7 +39,7 @@ impl WireProtocol for Lfm3Wire<'_> {
         Box::new(Lfm3Emit {
             host,
             eos: self.eos,
-            stream: Lfm3Stream::new(self.stop, self.tools),
+            stream: Lfm3Stream::with_turn_close(self.stop, self.tools, self.turn_close),
         })
     }
 
@@ -49,15 +56,28 @@ pub struct Lfm3Stream {
     stop: StopMatcher,
     tools: Option<Lfm3ToolRoute>,
     generated: usize,
+    turn_close: Lfm3TurnClose,
 }
 
 impl Lfm3Stream {
     pub fn new(stop: &[String], tools: bool) -> Self {
+        Self::with_turn_close(stop, tools, Lfm3TurnClose::Text)
+    }
+
+    fn with_turn_close(stop: &[String], tools: bool, turn_close: Lfm3TurnClose) -> Self {
         Self {
             text: TokenTextStream::new(),
             stop: StopMatcher::new(stop),
             tools: Some(Lfm3ToolRoute::new(tools)),
             generated: 0,
+            turn_close,
+        }
+    }
+
+    fn is_turn_close(&self, raw: &[u8]) -> bool {
+        match self.turn_close {
+            Lfm3TurnClose::Text => raw.is_empty() || raw == b"</s>" || raw == b"<|im_end|>",
+            Lfm3TurnClose::Vision => crate::lfm3::is_turn_close(raw),
         }
     }
 
@@ -85,7 +105,7 @@ impl Lfm3Stream {
             return Ok((Verdict::Eos, Vec::new()));
         }
         let raw = host.tokenizer.decode_bytes(&[token]);
-        if matches!(raw.as_slice(), b"" | b"</s>" | b"<|im_end|>") {
+        if self.is_turn_close(&raw) {
             return Ok((Verdict::Eos, Vec::new()));
         }
 
@@ -225,6 +245,7 @@ pub fn try_run_lfm3_engine(
         stop,
         tools: tools.is_some_and(|tools| !tools.is_empty()),
         started_in_think,
+        turn_close: Lfm3TurnClose::Text,
     };
     let request = super::run::Request {
         sampler: SamplerConfig {
@@ -277,6 +298,17 @@ mod tests {
             ]
         });
         Tokenizer::from_hf_json(&tokenizer.to_string()).expect("test tokenizer")
+    }
+
+    #[test]
+    fn lfm3_vision_turn_close_keeps_legacy_empty_token_behavior() {
+        let text = Lfm3Stream::with_turn_close(&[], false, Lfm3TurnClose::Text);
+        let vision = Lfm3Stream::with_turn_close(&[], false, Lfm3TurnClose::Vision);
+        assert!(text.is_turn_close(b""));
+        assert!(!vision.is_turn_close(b""));
+        assert!(vision.is_turn_close(b" </s>\n"));
+        assert!(vision.is_turn_close(b"<|im_end|>"));
+        assert!(!text.is_turn_close(b" </s>\n"));
     }
 
     #[test]
