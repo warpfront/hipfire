@@ -253,7 +253,8 @@ The output has 1,457,619,840 bytes and the sha256
 `2f0879311a3aae3c95907474d994784163d3f47093912455c9cc96753cc72310`.
 
 **Where the recipe tag goes.** The quantizer copies the input `config.json` into
-the `config` object of the file metadata. Thus step 2 puts the tag in
+the `config` object of the file metadata. For a vision build, it also adds the
+processor fields to `config.vision_config`. Thus step 2 puts the tag in
 `config.hipfire_quant_recipe` and the notice in `config.modification_notice`.
 The text recipe writes these keys in a different way:
 
