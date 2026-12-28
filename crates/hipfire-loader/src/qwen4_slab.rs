@@ -266,7 +266,7 @@ pub(crate) fn qwen4_routed_payload<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hipfire_arch_qwen4::expert_arena::ExpertArenaPlan;
     use hipfire_arch_qwen4::expert_slab_table::build_expert_slab_table;
@@ -280,7 +280,7 @@ mod tests {
 
     /// The all-MQ3-I4 version-1 index: every trunk expert, back to back from
     /// 4096, in canonical order (the table builder's own layout).
-    fn all_w3_plan() -> Arc<ExpertArenaPlan> {
+    pub(crate) fn all_w3_plan() -> Arc<ExpertArenaPlan> {
         let format = ExpertFormat::Mq3I4;
         let mut tensors = Vec::new();
         let mut cursor = 4096usize;
