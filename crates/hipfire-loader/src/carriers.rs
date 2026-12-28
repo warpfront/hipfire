@@ -20861,6 +20861,18 @@ impl Carrier for Lfm3Carrier {
     fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
         dir_diag(&src);
         let meta = resolve_source_meta(&src, ctx.path)?;
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) if hipfire_runtime::config::get().engine_loop == Some(true) => {
+                Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                    hfq,
+                    &meta.tokenizer,
+                    meta.chat_template.as_deref(),
+                    "lfm3",
+                    ctx.gpu.device_id,
+                ))
+            }
+            _ => None,
+        };
 
         use hipfire_arch_lfm3 as lfm3;
         use hipfire_arch_lfm3_audio::lfm3_audio;
@@ -20940,6 +20952,7 @@ impl Carrier for Lfm3Carrier {
 
         let state = lfm3::lfm3::Lfm3State::new_with_max_seq(ctx.gpu, &config, ctx.max_seq)
             .map_err(|e| format!("lfm3: Lfm3State::new_with_max_seq failed: {e}"))?;
+        let mesh_state = crate::lfm3_mesh::state_manifest(&config);
         let eos_tok = resolve_eos_tok(&meta.tokenizer, &["<|im_end|>", "</s>", ""]);
         // Phase 1 is AR-only: LFM3 does not yet impl `SpecTarget`, so
         // `build_speculator` returns None unless HIPFIRE_NGRAM_DRAFT is set.
@@ -20960,19 +20973,33 @@ impl Carrier for Lfm3Carrier {
             }
             s
         });
+        let mut bundle = crate::Lfm3Bundle {
+            config,
+            weights,
+            state,
+            eos_tok,
+            vision_config,
+            vision_weights,
+            audio_config,
+            audio_weights,
+            depth_config,
+            depth_weights,
+            mesh_state,
+            session: None,
+            token_readback: None,
+            last_device_token: None,
+        };
+        let session_budget = hipfire_config::memory::session_cache_bytes();
+        if session_budget > 0 && bundle.is_text_only() && bundle.state.kv.quant_q8 {
+            if let Some(domain) = session_domain {
+                bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                    domain,
+                    session_budget,
+                ));
+            }
+        }
         Ok(LoadedModel {
-            state: Some(Box::new(crate::Lfm3Bundle {
-                config,
-                weights,
-                state,
-                eos_tok,
-                vision_config,
-                vision_weights,
-                audio_config,
-                audio_weights,
-                depth_config,
-                depth_weights,
-            })),
+            state: Some(Box::new(bundle)),
             speculator,
             ..LoadedModel::skeleton(
                 meta.arch_id,

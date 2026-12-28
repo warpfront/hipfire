@@ -411,6 +411,23 @@ struct Job<'a> {
     multimodal: Option<MultimodalInput<'a>>,
 }
 
+fn settle_after_drain(
+    exit: Exit,
+    drained: Result<(), String>,
+    aborted: impl FnOnce() -> bool,
+) -> Exit {
+    let exit = match (exit, drained) {
+        (Exit::Finished(_) | Exit::Aborted, Err(error)) => {
+            Exit::Failed(format!("drain failed: {error}"))
+        }
+        (exit, _) => exit,
+    };
+    match exit {
+        Exit::Finished(_) if aborted() => Exit::Aborted,
+        exit => exit,
+    }
+}
+
 impl Job<'_> {
     fn serve(self, m: &mut LoadedModel, runner: &mut MeshRunner, gpus: &mut Gpus) -> Outcome {
         if self.request.spec.is_some() {
@@ -613,15 +630,10 @@ impl Job<'_> {
                     (exit, forwards.prompt_done)
                 }
             };
-        // A finished or aborted request is acknowledged only once its last
-        // epochs drained (greedy decode and the prompt leave them in flight);
-        // a failed drain is a device failure, not a client cancel.
-        let exit = match (exit, runner.end(mesh_request, gpus)) {
-            (Exit::Finished(_) | Exit::Aborted, Err(error)) => {
-                Exit::Failed(format!("drain failed: {error}"))
-            }
-            (exit, _) => exit,
-        };
+        // A finish or cancel is acknowledged only once its last epochs drain.
+        // A failed drain is a device failure; after a clean drain, a late
+        // cancel wins before route-specific finish validation.
+        let exit = settle_after_drain(exit, runner.end(mesh_request, gpus), || emitter.aborted());
         let finish = match exit {
             Exit::Finished(finish) => finish,
             Exit::Aborted => {
@@ -1564,5 +1576,31 @@ mod tests {
             (wire["class"].as_str(), wire["retryable"].as_bool()),
             (Some("validation"), Some(false))
         );
+    }
+
+    #[test]
+    fn cancellation_after_drain_precedes_finish_errors_but_not_drain_faults() {
+        let mut checked_abort = false;
+        let exit = settle_after_drain(Exit::Finished(Finish::Stop), Ok(()), || {
+            checked_abort = true;
+            true
+        });
+        assert_eq!(exit, Exit::Aborted);
+        assert!(checked_abort);
+
+        let mut checked_abort = false;
+        let exit = settle_after_drain(
+            Exit::Finished(Finish::Stop),
+            Err("synchronize failed".into()),
+            || {
+                checked_abort = true;
+                true
+            },
+        );
+        assert_eq!(
+            exit,
+            Exit::Failed("drain failed: synchronize failed".into())
+        );
+        assert!(!checked_abort);
     }
 }

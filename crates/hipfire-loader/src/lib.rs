@@ -8,6 +8,7 @@ pub mod admission;
 pub mod batch_staging;
 pub mod bench_topology;
 mod carriers;
+mod lfm3_mesh;
 pub use carriers::*;
 pub mod decide;
 /// GGUF as a native model source (CPU side): parse, name map, per-tensor
@@ -994,6 +995,10 @@ pub struct Lfm3Bundle {
     /// Omni depth decoder + codebook embedding (None unless present).
     pub depth_config: Option<lfm3_omni::DepthConfig>,
     pub depth_weights: Option<lfm3_omni::DepthWeights>,
+    pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    pub(crate) session: Option<hipfire_runtime::session_cache::SessionDriver>,
+    pub(crate) token_readback: Option<rdna_compute::sampling::TokenReadback>,
+    pub(crate) last_device_token: Option<u32>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1015,13 +1020,60 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         None
     }
     fn reset_session_state(&mut self, gpu: &mut rdna_compute::Gpu) -> Result<(), String> {
-        // Drops the hybrid conv + attention KV/conv state for a new session.
-        self.state.reset(gpu)
+        crate::lfm3_mesh::reset_after_abort(self, gpu)
+    }
+    fn session_cache_attached(&self) -> bool {
+        self.session.is_some() && self.state.kv.quant_q8 && self.is_text_only()
+    }
+    fn session_plan_capped(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        cap: usize,
+    ) -> usize {
+        let cap = cap.min(prompt.len().saturating_sub(1));
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+    }
+    fn session_plan_is_live(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        reused: usize,
+    ) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+    }
+    fn session_commit(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.commit();
+        }
+    }
+    fn session_commit_live(&mut self, consumed: &[u32]) {
+        if let Some(mut session) = self.session.take() {
+            session.commit_live(self, consumed);
+            self.session = Some(session);
+        }
+    }
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        Some(self)
     }
     fn free_gpu(self: Box<Self>, gpu: &mut rdna_compute::Gpu) {
-        // State/weights first, then any tower weights. Every side is mandatory:
-        // freeing only one leaks the towers over repeated load cycles.
-        let b = *self;
+        let mut b = *self;
+        if let Some(mut session) = b.session.take() {
+            session.clear(gpu);
+        }
+        if let Some(readback) = b.token_readback.take() {
+            if let Err(error) = readback.free(&gpu.hip) {
+                eprintln!(
+                    "lfm3: token readback cleanup failed; retaining model buffers: {error:?}"
+                );
+                std::mem::forget(b);
+                return;
+            }
+        }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);
         if let Some(w) = b.vision_weights {
