@@ -29,6 +29,7 @@ use crate::spec::{
 };
 use crate::spec_sampling::naive_sample_chain;
 use rdna_compute::Gpu;
+use std::marker::PhantomData;
 use std::time::Instant;
 
 /// The pick of a capture-aware AR step.
@@ -48,16 +49,29 @@ impl ArPick {
     };
 }
 
+/// The device of a [`DflashWindow`]: the GPU, or a host fake in the policy
+/// tests (a `Gpu` needs a HIP device).
+pub trait DflashDevice {
+    /// Wait for the device's queued work.
+    fn synchronize(&mut self) -> Result<(), String>;
+}
+
+impl DflashDevice for Gpu {
+    fn synchronize(&mut self) -> Result<(), String> {
+        self.hip.device_synchronize().map_err(|e| format!("{e:?}"))
+    }
+}
+
 /// The typed operations of a DFlash window family. Each operation reaches its
 /// own model through `target` (a downcast) and leaves sequencing to
 /// [`DflashWindow`].
-pub trait DflashWindowOps {
+pub trait DflashWindowOps<G = Gpu> {
     /// Prefill `tokens` at `start` with the drafter's capture: continue the
     /// live state at `start` on a `cache_hit`, else start cold. Returns the
     /// last row's logits. On an error the operation undoes its own staging.
     fn prefill(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         tokens: &[u32],
         start: usize,
@@ -71,7 +85,7 @@ pub trait DflashWindowOps {
     /// target rows.
     fn draft(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         seed: u32,
         position: usize,
@@ -83,7 +97,7 @@ pub trait DflashWindowOps {
     /// (`block.len() × vocab`).
     fn verify(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         block: &[u32],
         position: usize,
@@ -93,7 +107,7 @@ pub trait DflashWindowOps {
     /// Commit the first `keep` capture rows of the last verify.
     fn commit_capture(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         keep: usize,
     ) -> Result<(), String>;
@@ -105,7 +119,7 @@ pub trait DflashWindowOps {
     /// next token under `pick`.
     fn ar_step(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         token: u32,
         pick: ArPick,
@@ -119,7 +133,7 @@ pub trait DflashWindowOps {
 }
 
 /// The DFlash window speculator of one load (see the module docs).
-pub struct DflashWindow<F: DflashWindowOps> {
+pub struct DflashWindow<F: DflashWindowOps<G>, G = Gpu> {
     ops: F,
     block: usize,
     ctx_capacity: usize,
@@ -137,9 +151,10 @@ pub struct DflashWindow<F: DflashWindowOps> {
     /// steps (probe, retired, past the cache) are not windows.
     windows: usize,
     accepted: usize,
+    device: PhantomData<fn(&mut G)>,
 }
 
-impl<F: DflashWindowOps> DflashWindow<F> {
+impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
     /// The speculator of a load whose drafter writes `block`-row windows over
     /// a target of `ctx_capacity` rows; `guard_on`: the profit guard runs.
     pub fn new(ops: F, block: usize, ctx_capacity: usize, guard_on: bool) -> Self {
@@ -154,6 +169,7 @@ impl<F: DflashWindowOps> DflashWindow<F> {
             unobserved: None,
             windows: 0,
             accepted: 0,
+            device: PhantomData,
         }
     }
 
@@ -165,7 +181,7 @@ impl<F: DflashWindowOps> DflashWindow<F> {
     /// mode, else the request's sampling.
     fn ar_step(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         token: u32,
         greedy: bool,
@@ -186,7 +202,7 @@ impl<F: DflashWindowOps> DflashWindow<F> {
     /// tokens.
     fn window(
         &mut self,
-        gpu: &mut Gpu,
+        gpu: &mut G,
         target: &mut dyn SpecTarget,
         cur_pos: usize,
         seed: u32,
@@ -226,9 +242,8 @@ impl<F: DflashWindowOps> DflashWindow<F> {
         let eligible = full && emit.len() < max_emit && rows < max_seq;
         let timed = eligible && self.guard.enabled() && !self.guard.is_retired();
         if timed {
-            gpu.hip
-                .device_synchronize()
-                .map_err(|e| format!("dflash profit guard sync: {e:?}"))?;
+            gpu.synchronize()
+                .map_err(|e| format!("dflash profit guard sync: {e}"))?;
         }
         self.windowed(accept, timed.then(|| (t0.elapsed().as_nanos(), keep)));
         let next_seed = *emit.last().expect("a window emits its bonus");
@@ -262,9 +277,52 @@ impl<F: DflashWindowOps> DflashWindow<F> {
         }
     }
 
+    /// The request's sampling, its seeded RNGs, a fresh profit guard and
+    /// window count.
+    fn configure(&mut self, cfg: SpecRequestConfig) {
+        self.cfg = cfg;
+        self.chain_rng = cfg.rng_seed;
+        self.ops.configure_request(&cfg);
+        self.guard = DflashProfitGuard::new(self.guard_on);
+        self.unobserved = None;
+        self.windows = 0;
+        self.accepted = 0;
+    }
+
     /// The request ended: its last window is never observed.
     fn end_request(&mut self) {
         self.unobserved = None;
+    }
+
+    /// [`Speculator::step`] on any [`DflashDevice`].
+    fn run_step(
+        &mut self,
+        gpu: &mut G,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        max_emit: usize,
+    ) -> Result<SpecStep, String> {
+        let max_seq = self.at(target, position, "window")?;
+        let result = match self.next_step(position, max_seq) {
+            NextStep::Probe => {
+                let t_probe = Instant::now();
+                self.ar_step(gpu, target, seed, true).and_then(|next| {
+                    gpu.synchronize()
+                        .map_err(|e| format!("dflash profit probe sync: {e}"))?;
+                    self.guard.observe_probe(t_probe.elapsed().as_nanos());
+                    Ok(SpecStep::new([next], next, 0, 0))
+                })
+            }
+            NextStep::Ar { greedy } => self
+                .ar_step(gpu, target, seed, greedy)
+                .map(|next| SpecStep::new([next], next, 0, 0)),
+            NextStep::Window => self.window(gpu, target, position, seed, max_emit),
+        };
+        if result.is_err() {
+            self.ops.abort_step(target);
+        }
+        result
     }
 
     /// The target is at `position` rows.
@@ -345,27 +403,7 @@ impl<F: DflashWindowOps + 'static> Speculator for DflashWindow<F> {
         _temp: f32,
         max_emit: usize,
     ) -> Result<SpecStep, String> {
-        let max_seq = self.at(target, position, "window")?;
-        let result = match self.next_step(position, max_seq) {
-            NextStep::Probe => {
-                let t_probe = Instant::now();
-                self.ar_step(gpu, target, seed, true).and_then(|next| {
-                    gpu.hip
-                        .device_synchronize()
-                        .map_err(|e| format!("dflash profit probe sync: {e:?}"))?;
-                    self.guard.observe_probe(t_probe.elapsed().as_nanos());
-                    Ok(SpecStep::new([next], next, 0, 0))
-                })
-            }
-            NextStep::Ar { greedy } => self
-                .ar_step(gpu, target, seed, greedy)
-                .map(|next| SpecStep::new([next], next, 0, 0)),
-            NextStep::Window => self.window(gpu, target, position, seed, max_emit),
-        };
-        if result.is_err() {
-            self.ops.abort_step(target);
-        }
-        result
+        self.run_step(gpu, target, position, seed, max_emit)
     }
 
     /// Forced tokens and the terminal flush run through the capture-aware
@@ -433,16 +471,8 @@ impl<F: DflashWindowOps + 'static> Speculator for DflashWindow<F> {
         true
     }
 
-    /// The request's sampling, its seeded RNGs, a fresh profit guard and
-    /// window count.
     fn configure_request(&mut self, cfg: SpecRequestConfig) {
-        self.cfg = cfg;
-        self.chain_rng = cfg.rng_seed;
-        self.ops.configure_request(&cfg);
-        self.guard = DflashProfitGuard::new(self.guard_on);
-        self.unobserved = None;
-        self.windows = 0;
-        self.accepted = 0;
+        self.configure(cfg);
     }
 
     /// `cycles` and `tau` (with the free bonus token) over the verified
@@ -811,6 +841,360 @@ mod tests {
             unreachable!()
         }
         fn abort_step(&mut self, _: &mut dyn SpecTarget) {}
+    }
+
+    /// A host device: the step tests run without a GPU.
+    struct Host;
+
+    impl DflashDevice for Host {
+        fn synchronize(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A target that [`Rec`] never reaches.
+    struct Bare;
+
+    impl SpecTarget for Bare {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn reset_recurrent(&mut self, _: &mut Gpu) -> Result<(), String> {
+            unreachable!()
+        }
+        fn new_spec_scratch(
+            &mut self,
+            _: &mut Gpu,
+            _: usize,
+        ) -> Result<Box<dyn crate::spec::SpecScratch>, String> {
+            unreachable!()
+        }
+        fn spec_advance(
+            &mut self,
+            _: &mut Gpu,
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: &dyn Fn() -> bool,
+            _: Option<&mut Vec<f32>>,
+        ) -> Result<crate::spec::SpecAdvance, String> {
+            unreachable!()
+        }
+        fn verify_block(
+            &mut self,
+            _: &mut Gpu,
+            _: &[u32],
+            _: usize,
+            _: &mut dyn crate::spec::SpecScratch,
+            _: Option<&mut Vec<f32>>,
+        ) -> Result<Vec<u32>, String> {
+            unreachable!()
+        }
+        fn commit_prefix(
+            &mut self,
+            _: &mut Gpu,
+            _: &[u32],
+            _: usize,
+            _: usize,
+            _: &mut dyn crate::spec::SpecScratch,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn eos_token(&self) -> u32 {
+            0
+        }
+        fn ctx_capacity(&self) -> usize {
+            0
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Call {
+        CacheRows,
+        Draft {
+            seed: u32,
+            position: usize,
+        },
+        Verify {
+            block: Vec<u32>,
+            position: usize,
+            logits: bool,
+        },
+        Commit(usize),
+        Rewind(usize),
+        Ar(u32, ArPick),
+        Abort,
+        Configure(u64),
+    }
+
+    /// Operations that record each call over a host count of target rows.
+    struct Rec {
+        calls: Vec<Call>,
+        rows: usize,
+        drafts: Vec<u32>,
+        /// The greedy verify's picks.
+        picks: Vec<u32>,
+        /// The sampled verify's logits.
+        logits: Vec<f32>,
+        fail_draft: bool,
+        fail_verify: bool,
+    }
+
+    const AR_NEXT: u32 = 77;
+
+    impl DflashWindowOps<Host> for Rec {
+        fn prefill(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: usize,
+            _: bool,
+        ) -> Result<Vec<f32>, String> {
+            unreachable!()
+        }
+        fn cache_rows(&mut self, _: &mut dyn SpecTarget) -> Result<(usize, usize), String> {
+            self.calls.push(Call::CacheRows);
+            Ok((self.rows, 4096))
+        }
+        fn draft(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            seed: u32,
+            position: usize,
+            _: usize,
+        ) -> Result<Vec<u32>, String> {
+            self.calls.push(Call::Draft { seed, position });
+            if self.fail_draft {
+                return Err("draft".into());
+            }
+            Ok(self.drafts.clone())
+        }
+        fn verify(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            block: &[u32],
+            position: usize,
+            logits: Option<&mut Vec<f32>>,
+        ) -> Result<Vec<u32>, String> {
+            self.calls.push(Call::Verify {
+                block: block.to_vec(),
+                position,
+                logits: logits.is_some(),
+            });
+            if self.fail_verify {
+                return Err("verify".into());
+            }
+            self.rows = position + block.len();
+            if let Some(out) = logits {
+                out.clone_from(&self.logits);
+            }
+            Ok(self.picks.clone())
+        }
+        fn commit_capture(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            keep: usize,
+        ) -> Result<(), String> {
+            self.calls.push(Call::Commit(keep));
+            Ok(())
+        }
+        fn rewind(&mut self, _: &mut dyn SpecTarget, position: usize) -> Result<(), String> {
+            self.calls.push(Call::Rewind(position));
+            self.rows = position;
+            Ok(())
+        }
+        fn ar_step(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            token: u32,
+            pick: ArPick,
+        ) -> Result<u32, String> {
+            self.calls.push(Call::Ar(token, pick));
+            self.rows += 1;
+            Ok(AR_NEXT)
+        }
+        fn abort_step(&mut self, _: &mut dyn SpecTarget) {
+            self.calls.push(Call::Abort);
+        }
+        fn configure_request(&mut self, cfg: &SpecRequestConfig) {
+            self.calls.push(Call::Configure(cfg.rng_seed));
+        }
+    }
+
+    /// A configured 4-row window over a target at `rows`: drafts `11 12 13`,
+    /// greedy picks `11 12 99 5` (two drafts accepted, bonus 99).
+    fn rec_window(rows: usize, guard_on: bool, cfg: SpecRequestConfig) -> DflashWindow<Rec, Host> {
+        let ops = Rec {
+            calls: Vec::new(),
+            rows,
+            drafts: vec![11, 12, 13],
+            picks: vec![11, 12, 99, 5],
+            logits: Vec::new(),
+            fail_draft: false,
+            fail_verify: false,
+        };
+        let mut d = DflashWindow::new(ops, 4, 4096, guard_on);
+        d.configure(cfg);
+        d
+    }
+
+    fn take(d: &mut DflashWindow<Rec, Host>) -> Vec<Call> {
+        std::mem::take(&mut d.ops.calls)
+    }
+
+    fn sampled(seed: u64) -> SpecRequestConfig {
+        SpecRequestConfig {
+            temp: 0.7,
+            top_p: 0.9,
+            top_k: Some(40),
+            rng_seed: seed,
+            ..SpecRequestConfig::default()
+        }
+    }
+
+    /// A window drafts, verifies, commits the kept capture rows, rewinds past
+    /// them and reads the cache; the emit cap shrinks only the kept rows.
+    #[test]
+    fn window_runs_draft_verify_commit_rewind() {
+        let cfg = SpecRequestConfig {
+            rng_seed: 5,
+            ..SpecRequestConfig::default()
+        };
+        let mut d = rec_window(100, false, cfg);
+        assert_eq!(take(&mut d), [Call::Configure(5)]);
+
+        let step = d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
+        assert_eq!(step.emit.as_slice(), [11, 12, 99]);
+        assert_eq!(
+            take(&mut d),
+            [
+                Call::CacheRows,
+                Call::Draft {
+                    seed: 10,
+                    position: 100
+                },
+                Call::Verify {
+                    block: vec![10, 11, 12, 13],
+                    position: 100,
+                    logits: false
+                },
+                Call::Commit(3),
+                Call::Rewind(103),
+                Call::CacheRows,
+            ]
+        );
+
+        let step = d.run_step(&mut Host, &mut Bare, 103, 99, 2).unwrap();
+        assert_eq!(step.emit.as_slice(), [11, 12]);
+        assert_eq!(
+            &take(&mut d)[3..],
+            [Call::Commit(2), Call::Rewind(105), Call::CacheRows]
+        );
+    }
+
+    /// A failed draft or verify drops the staged capture one time.
+    #[test]
+    fn failed_step_aborts_once() {
+        for fail_verify in [false, true] {
+            let mut d = rec_window(100, false, SpecRequestConfig::default());
+            d.ops.fail_draft = !fail_verify;
+            d.ops.fail_verify = fail_verify;
+            take(&mut d);
+            assert!(d.run_step(&mut Host, &mut Bare, 100, 10, 16).is_err());
+            let calls = take(&mut d);
+            assert_eq!(calls.iter().filter(|&c| *c == Call::Abort).count(), 1);
+            assert_eq!(calls.last(), Some(&Call::Abort));
+        }
+    }
+
+    /// A sampled request's probe and its step past the cache pick greedily;
+    /// its steps after the guard retires use the request's sampling.
+    #[test]
+    fn sampled_request_ar_picks() {
+        let cfg = sampled(7);
+        let request = ArPick {
+            temp: 0.7,
+            top_p: 0.9,
+            top_k: Some(40),
+        };
+        let ar = |pick| vec![Call::CacheRows, Call::Ar(10, pick)];
+
+        // The warmup probe after the first full window.
+        let mut d = rec_window(100, true, cfg);
+        d.windowed(1, Some((10_000, 2)));
+        take(&mut d);
+        let step = d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
+        assert_eq!(step.emit.as_slice(), [AR_NEXT]);
+        assert_eq!(take(&mut d), ar(ArPick::GREEDY));
+
+        // A window at 4094 would cross the 4096-row cache.
+        let mut d = rec_window(4094, false, cfg);
+        take(&mut d);
+        d.run_step(&mut Host, &mut Bare, 4094, 10, 16).unwrap();
+        assert_eq!(take(&mut d), ar(ArPick::GREEDY));
+
+        // Unprofitable windows (ratio 5) retire the guard.
+        let mut d = rec_window(100, true, cfg);
+        while !d.guard.is_retired() {
+            match d.next_step(100, 4096) {
+                NextStep::Window => d.windowed(1, Some((10_000, 2))),
+                NextStep::Probe => d.guard.observe_probe(1_000),
+                NextStep::Ar { .. } => unreachable!("AR before retirement"),
+            }
+        }
+        take(&mut d);
+        d.run_step(&mut Host, &mut Bare, 100, 10, 16).unwrap();
+        assert_eq!(take(&mut d), ar(request));
+    }
+
+    /// The chain accept draws from the request seed: two requests with the
+    /// same seed accept the same tokens as a fresh `naive_sample_chain`.
+    #[test]
+    fn chain_accept_is_seeded_per_request() {
+        const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+        let drafts = [1u32, 2, 3];
+        #[rustfmt::skip]
+        let logits = vec![
+            0.0, 1.5, 0.0, 0.0,
+            0.0, 0.0, 1.5, 0.0,
+            0.0, 0.0, 0.0, 1.5,
+            0.5, 0.0, 0.3, 0.1,
+        ];
+        let reference = |mut rng: u64| {
+            let (a, bonus) = naive_sample_chain(&logits, &drafts, 4, 0.7, 0.9, 40, &mut rng);
+            let mut emit = drafts[..a].to_vec();
+            emit.push(bonus);
+            emit
+        };
+        // The fixture tells the request seed from an unseeded RNG.
+        assert_ne!(reference(SEED), reference(0));
+
+        let mut d = rec_window(100, false, sampled(SEED));
+        d.ops.drafts = drafts.to_vec();
+        d.ops.logits = logits.clone();
+        let mut emits = Vec::new();
+        for _ in 0..2 {
+            d.ops.rows = 100;
+            d.configure(sampled(SEED));
+            take(&mut d);
+            emits.push(
+                d.run_step(&mut Host, &mut Bare, 100, 10, 16)
+                    .unwrap()
+                    .emit
+                    .to_vec(),
+            );
+            assert!(take(&mut d).contains(&Call::Verify {
+                block: vec![10, 1, 2, 3],
+                position: 100,
+                logits: true
+            }));
+        }
+        assert_eq!(emits, [reference(SEED), reference(SEED)]);
     }
 
     /// The legacy sequence of a guarded request (HIPF-1373 S1/S2): the
