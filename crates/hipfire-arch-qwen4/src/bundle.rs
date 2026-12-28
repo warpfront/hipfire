@@ -8749,6 +8749,73 @@ impl Qwen4Bundle {
             .map_err(|e| format!("L{layer:02} down h2d: {e}"))?;
         Ok(())
     }
+
+    /// Download the final residual streams `[rows, branches * hidden]` left in
+    /// `execution.scratch.streams` after `forward_chunk`, returning packed BF16 `u16`s.
+    pub fn download_final_streams_bf16(&self, gpu: &Gpu, rows: usize) -> Result<Vec<u16>, String> {
+        let exec = self
+            .execution
+            .as_ref()
+            .ok_or_else(|| "Qwen4Bundle execution is not initialized".to_string())?;
+        let wide = self.config.hidden_size * self.config.hc_count;
+        let elems = rows * wide;
+        let bf16_state = gpu.qwen4_bf16_streams(rows);
+        if bf16_state {
+            let mut raw = vec![0u8; elems * 2];
+            gpu.memcpy_dtoh_auto(&mut raw, &exec.scratch.streams.buf)
+                .map_err(|e| format!("download bf16 streams: {e}"))?;
+            let out: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Ok(out)
+        } else {
+            let mut raw = vec![0u8; elems * 4];
+            gpu.memcpy_dtoh_auto(&mut raw, &exec.scratch.streams.buf)
+                .map_err(|e| format!("download f32 streams: {e}"))?;
+            let out: Vec<u16> = raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let rounded = bits.wrapping_add(0x7FFF).wrapping_add((bits >> 16) & 1);
+                    (rounded >> 16) as u16
+                })
+                .collect();
+            Ok(out)
+        }
+    }
+
+    /// Dump resident `final_hyper` (`hc_norm`, `input_mix_down`, `input_mix_up`) and
+    /// `lm_head` raw device bytes into `out_dir` for external pure-HIP KL tuning.
+    pub fn dump_final_hyper_and_lm_head(
+        &self,
+        gpu: &Gpu,
+        out_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let roots = &self.weights.root;
+        let items: &[(&str, &crate::weights::TensorRef)] = &[
+            ("hc_norm.bf16", &roots.final_hyper.hc_norm),
+            ("w_down.bf16", &roots.final_hyper.input_mix_down),
+            ("w_up.bf16", &roots.final_hyper.input_mix_up),
+            ("lm_head.raw", &roots.lm_head),
+        ];
+        for (fname, tref) in items {
+            let t = self.weights.resident(tref).map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; t.buf.size()];
+            gpu.memcpy_dtoh_auto(&mut raw, &t.buf)
+                .map_err(|e| format!("download {fname}: {e}"))?;
+            std::fs::write(out_dir.join(fname), &raw)
+                .map_err(|e| format!("write {fname}: {e}"))?;
+            eprintln!(
+                "  dumped {fname}: dtype={:?} shape={:?} bytes={}",
+                t.dtype,
+                t.shape,
+                raw.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

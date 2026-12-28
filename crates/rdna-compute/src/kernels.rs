@@ -12843,3 +12843,13 @@ pub const GEMV_NL4_MOE_K8_GFX12_SRC: &str =
 /// Single-row and batched MoE GEMV kernels for per-expert mixed `NL34G256` / `NL34G128` on gfx1201.
 pub const GEMV_NL34_MOE_K8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/gemv_nl34_moe_k8.gfx12.hip");
+/// Grouped A8 MoE WMMA kernels for `NL2` experts inside `NL234G256` / `NL234G128` (2.375 bpw) on gfx1201.
+pub const QWEN4_MOE_EP_A8_NL2_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    "\n",
+    include_str!("../../../kernels/src/qwen4_moe_ep_a8_nl2.gfx12.hip")
+);
+/// Single-row and batched MoE GEMV kernels for 3-tier mixed `NL234G256` / `NL234G128` on gfx1201.
+pub const GEMV_NL234_MOE_K8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/gemv_nl234_moe_k8.gfx12.hip");

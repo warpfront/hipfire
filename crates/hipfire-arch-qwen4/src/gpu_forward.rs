@@ -6424,7 +6424,9 @@ impl Qwen4MoeLayerRuntime {
             || gate_up_dtype.is_nl4()
             || down_dtype.is_nl4()
             || gate_up_dtype.is_nl34()
-            || down_dtype.is_nl34();
+            || down_dtype.is_nl34()
+            || gate_up_dtype.is_nl234()
+            || down_dtype.is_nl234();
         if let Err(reason) = qwen4_wide_experts_arch_ok(gpu.arch_caps.is_gfx1201(), is_non_mq4) {
             return Err(invalid(format!(
                 "layer {layer_label} routed experts ({gate_up_dtype:?}/{down_dtype:?}): \
@@ -6455,47 +6457,71 @@ impl Qwen4MoeLayerRuntime {
                                rows: usize,
                                k: usize,
                                side_name: &str|
-         -> Result<Option<(Vec<usize>, Vec<usize>, Vec<bool>)>, Qwen4GpuForwardError> {
-            if !src.dtype.is_nl34() {
+         -> Result<Option<(Vec<usize>, Vec<usize>, Vec<u8>)>, Qwen4GpuForwardError> {
+            let is_234 = src.dtype.is_nl234();
+            if !src.dtype.is_nl34() && !is_234 {
                 return Ok(None);
             }
             if config.num_experts > 256 || k % 128 != 0 {
                 return Err(invalid(format!(
-                    "layer {layer_label} NL34 {side_name}: unsupported geometry E={} K={k}",
+                    "layer {layer_label} NL34/NL234 {side_name}: unsupported geometry E={} K={k}",
                     config.num_experts
                 )));
             }
-            let mut hdr = [0u8; 32];
+            let mut hdr = [0u8; 64];
             gpu.hip.memcpy_dtoh(&mut hdr, &src.buf)?;
+            let nl2_bytes = rows * (k / 128) * 38;
             let nl3_bytes = rows * (k / 128) * 54;
             let nl4_bytes = rows * (k / 128) * 70;
             let mut offsets = Vec::with_capacity(config.num_experts);
             let mut sizes = Vec::with_capacity(config.num_experts);
-            let mut is_nl4 = Vec::with_capacity(config.num_experts);
+            let mut tags = Vec::with_capacity(config.num_experts);
             let mut cur = 256usize;
             for e in 0..config.num_experts {
-                let word = u32::from_le_bytes([
+                let w_hot = u32::from_le_bytes([
                     hdr[(e >> 5) * 4],
                     hdr[(e >> 5) * 4 + 1],
                     hdr[(e >> 5) * 4 + 2],
                     hdr[(e >> 5) * 4 + 3],
                 ]);
-                let hot = ((word >> (e & 31)) & 1) != 0;
-                let sz = if hot { nl4_bytes } else { nl3_bytes };
+                let w_cold = if is_234 {
+                    u32::from_le_bytes([
+                        hdr[32 + (e >> 5) * 4],
+                        hdr[32 + (e >> 5) * 4 + 1],
+                        hdr[32 + (e >> 5) * 4 + 2],
+                        hdr[32 + (e >> 5) * 4 + 3],
+                    ])
+                } else {
+                    0u32
+                };
+                let hot = ((w_hot >> (e & 31)) & 1) != 0;
+                let cold = ((w_cold >> (e & 31)) & 1) != 0;
+                if hot && cold {
+                    return Err(invalid(format!(
+                        "layer {layer_label} NL234 {side_name} expert {e}: both nl4 and nl2 mask bits set"
+                    )));
+                }
+                let (tag, sz) = if hot {
+                    (1u8, nl4_bytes)
+                } else if cold {
+                    (2u8, nl2_bytes)
+                } else {
+                    (0u8, nl3_bytes)
+                };
                 offsets.push(cur);
                 sizes.push(sz);
-                is_nl4.push(hot);
+                tags.push(tag);
                 cur = cur.checked_add(sz).ok_or_else(|| {
-                    invalid(format!("layer {layer_label} NL34 {side_name}: offset overflow"))
+                    invalid(format!("layer {layer_label} NL34/NL234 {side_name}: offset overflow"))
                 })?;
             }
             if cur > src.buf.size() {
                 return Err(invalid(format!(
-                    "layer {layer_label} NL34 {side_name}: packed bytes {} < required {cur}",
+                    "layer {layer_label} NL34/NL234 {side_name}: packed bytes {} < required {cur}",
                     src.buf.size()
                 )));
             }
-            Ok(Some((offsets, sizes, is_nl4)))
+            Ok(Some((offsets, sizes, tags)))
         };
         let nl34_gu = nl34_parse_side(gate_up_source, gate_up_rows, config.hidden_size, "gate/up")?;
         let nl34_dn = nl34_parse_side(
@@ -6506,14 +6532,14 @@ impl Qwen4MoeLayerRuntime {
         )?;
         let gate_up_row_stride = if planar {
             config.hidden_size / 2
-        } else if gate_up_dtype.is_nl34() {
+        } else if gate_up_dtype.is_nl34() || gate_up_dtype.is_nl234() {
             row_stride(DType::NL3G256, config.hidden_size)
         } else {
             row_stride(gate_up_dtype, config.hidden_size)
         };
         let down_row_stride = if planar {
             config.moe_intermediate_size / 2
-        } else if down_dtype.is_nl34() {
+        } else if down_dtype.is_nl34() || down_dtype.is_nl234() {
             row_stride(DType::NL3G128, config.moe_intermediate_size)
         } else {
             row_stride(down_dtype, config.moe_intermediate_size)
@@ -6571,6 +6597,7 @@ impl Qwen4MoeLayerRuntime {
         let expected_down_bytes = checked_bytes(source_experts, down_expert_bytes)?;
         if tier_layer.is_none()
             && unit_arenas.is_none()
+            && !gate_up_resource_dtype.is_nl234()
             && gate_up_source.buf.size() < expected_gate_up_bytes
         {
             return Err(invalid(format!(
@@ -6582,6 +6609,7 @@ impl Qwen4MoeLayerRuntime {
         }
         if tier_layer.is_none()
             && unit_arenas.is_none()
+            && !down_resource_dtype.is_nl234()
             && down_source.buf.size() < expected_down_bytes
         {
             return Err(invalid(format!(
@@ -6695,6 +6723,17 @@ impl Qwen4MoeLayerRuntime {
                     down_ptr,
                 })
                 .collect(),
+            None if nl34_gu.is_some() && nl34_dn.is_some() => {
+                let (ref gu_offs, _, _) = nl34_gu.as_ref().unwrap();
+                let (ref dn_offs, _, _) = nl34_dn.as_ref().unwrap();
+                (0..config.num_experts)
+                    .map(|e| Qwen4ExpertEntry {
+                        origin: Qwen4ExpertOrigin::Local,
+                        gate_up_ptr: local.gate_up_base + gu_offs[e],
+                        down_ptr: local.down_base + dn_offs[e],
+                    })
+                    .collect()
+            }
             None => qwen4_expert_table_entries(
                 &layout,
                 local,
@@ -6911,16 +6950,24 @@ impl Qwen4MoeLayerRuntime {
             experts.push(Qwen4ExpertView { gate_up, down });
 
             let gu_res_name = match &nl34_gu {
-                Some((_, _, hot)) => format!(
+                Some((_, _, tags)) => format!(
                     "{gate_up_source_name}#{}",
-                    if hot[expert] { "nl4" } else { "nl3" }
+                    match tags[expert] {
+                        1 => "nl4",
+                        2 => "nl2",
+                        _ => "nl3",
+                    }
                 ),
                 None => gate_up_source_name.to_string(),
             };
             let dn_res_name = match &nl34_dn {
-                Some((_, _, hot)) => format!(
+                Some((_, _, tags)) => format!(
                     "{down_source_name}#{}",
-                    if hot[expert] { "nl4" } else { "nl3" }
+                    match tags[expert] {
+                        1 => "nl4",
+                        2 => "nl2",
+                        _ => "nl3",
+                    }
                 ),
                 None => down_source_name.to_string(),
             };
@@ -6966,7 +7013,7 @@ impl Qwen4MoeLayerRuntime {
             .enumerate()
             .map(|(e, expert)| {
                 let ptr = expert.gate_up.tensor.buf.as_ptr() as usize;
-                let tag = nl34_gu.as_ref().map_or(0usize, |(_, _, hot)| usize::from(hot[e]));
+                let tag = nl34_gu.as_ref().map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
                 ptr | tag
             })
             .collect::<Vec<_>>();
@@ -6975,7 +7022,7 @@ impl Qwen4MoeLayerRuntime {
             .enumerate()
             .map(|(e, expert)| {
                 let ptr = expert.down.tensor.buf.as_ptr() as usize;
-                let tag = nl34_dn.as_ref().map_or(0usize, |(_, _, hot)| usize::from(hot[e]));
+                let tag = nl34_dn.as_ref().map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
                 ptr | tag
             })
             .collect::<Vec<_>>();
@@ -7943,7 +7990,8 @@ impl Qwen4MoeLayerRuntime {
             || self.resource_gate_up_dtype.is_w2()
             || self.resource_gate_up_dtype.is_nl3()
             || self.resource_gate_up_dtype.is_nl4()
-            || self.resource_gate_up_dtype.is_nl34();
+            || self.resource_gate_up_dtype.is_nl34()
+            || self.resource_gate_up_dtype.is_nl234();
         let dn_auto_sym = self.resource_down_dtype.is_mq4_planar()
             || self.resource_down_dtype.is_w3()
             || self.resource_down_dtype.is_w6()
@@ -7951,7 +7999,8 @@ impl Qwen4MoeLayerRuntime {
             || self.resource_down_dtype.is_w2()
             || self.resource_down_dtype.is_nl3()
             || self.resource_down_dtype.is_nl4()
-            || self.resource_down_dtype.is_nl34();
+            || self.resource_down_dtype.is_nl34()
+            || self.resource_down_dtype.is_nl234();
         if gu_auto_sym && dn_auto_sym {
             // DESIGN F1 (planar), W2, W3, W5, and W6 are symmetric by construction
             // and do not carry QT44/QT53 zero-point headers.
@@ -14596,6 +14645,7 @@ impl Qwen4GpuForward {
                 let mut gu_nl3 = 0usize;
                 let mut gu_nl4 = 0usize;
                 let mut gu_nl34 = 0usize;
+                let mut gu_nl234 = 0usize;
                 let mut gu_mq4 = 0usize;
                 let mut dn_w3 = 0usize;
                 let mut dn_w5 = 0usize;
@@ -14604,6 +14654,7 @@ impl Qwen4GpuForward {
                 let mut dn_nl3 = 0usize;
                 let mut dn_nl4 = 0usize;
                 let mut dn_nl34 = 0usize;
+                let mut dn_nl234 = 0usize;
                 let mut dn_mq4 = 0usize;
                 for layer_ref in &bundle.weights.layer_refs {
                     if let Some(moe_w) = layer_ref.ffn.moe() {
@@ -14619,6 +14670,7 @@ impl Qwen4GpuForward {
                                 DType::NL3G256 => gu_nl3 += 1,
                                 DType::NL4G256 => gu_nl4 += 1,
                                 DType::NL34G256 => gu_nl34 += 1,
+                                DType::NL234G256 => gu_nl234 += 1,
                                 d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
                                 {
                                     return Err(invalid(format!(
@@ -14636,6 +14688,7 @@ impl Qwen4GpuForward {
                                 DType::NL3G128 => dn_nl3 += 1,
                                 DType::NL4G128 => dn_nl4 += 1,
                                 DType::NL34G128 => dn_nl34 += 1,
+                                DType::NL234G128 => dn_nl234 += 1,
                                 d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
                                 {
                                     return Err(invalid(format!(
@@ -14652,12 +14705,36 @@ impl Qwen4GpuForward {
                 has_w5_layers = gu_w5 > 0 || dn_w5 > 0;
                 has_w6_layers = gu_w6 > 0 || dn_w6 > 0;
                 has_w2_layers = gu_w2 > 0 || dn_w2 > 0;
-                has_nl3_layers = gu_nl3 > 0 || dn_nl3 > 0 || gu_nl34 > 0 || dn_nl34 > 0;
-                has_nl4_layers = gu_nl4 > 0 || dn_nl4 > 0 || gu_nl34 > 0 || dn_nl34 > 0;
-                let gu_total =
-                    gu_w3 + gu_w5 + gu_w6 + gu_w2 + gu_nl3 + gu_nl4 + gu_nl34 + gu_mq4;
-                let dn_total =
-                    dn_w3 + dn_w5 + dn_w6 + dn_w2 + dn_nl3 + dn_nl4 + dn_nl34 + dn_mq4;
+                has_nl3_layers = gu_nl3 > 0
+                    || dn_nl3 > 0
+                    || gu_nl34 > 0
+                    || dn_nl34 > 0
+                    || gu_nl234 > 0
+                    || dn_nl234 > 0;
+                has_nl4_layers = gu_nl4 > 0
+                    || dn_nl4 > 0
+                    || gu_nl34 > 0
+                    || dn_nl34 > 0
+                    || gu_nl234 > 0
+                    || dn_nl234 > 0;
+                let gu_total = gu_w3
+                    + gu_w5
+                    + gu_w6
+                    + gu_w2
+                    + gu_nl3
+                    + gu_nl4
+                    + gu_nl34
+                    + gu_nl234
+                    + gu_mq4;
+                let dn_total = dn_w3
+                    + dn_w5
+                    + dn_w6
+                    + dn_w2
+                    + dn_nl3
+                    + dn_nl4
+                    + dn_nl34
+                    + dn_nl234
+                    + dn_mq4;
                 let uniform_gu_w3 = gu_w3 > 0 && gu_w3 == gu_total;
                 let uniform_gu_w5 = gu_w5 > 0 && gu_w5 == gu_total;
                 let uniform_gu_w6 = gu_w6 > 0 && gu_w6 == gu_total;
@@ -14665,6 +14742,7 @@ impl Qwen4GpuForward {
                 let uniform_gu_nl3 = gu_nl3 > 0 && gu_nl3 == gu_total;
                 let uniform_gu_nl4 = gu_nl4 > 0 && gu_nl4 == gu_total;
                 let uniform_gu_nl34 = gu_nl34 > 0 && gu_nl34 == gu_total;
+                let uniform_gu_nl234 = gu_nl234 > 0 && gu_nl234 == gu_total;
                 let uniform_dn_w3 = dn_w3 > 0 && dn_w3 == dn_total;
                 let uniform_dn_w5 = dn_w5 > 0 && dn_w5 == dn_total;
                 let uniform_dn_w6 = dn_w6 > 0 && dn_w6 == dn_total;
@@ -14672,6 +14750,7 @@ impl Qwen4GpuForward {
                 let uniform_dn_nl3 = dn_nl3 > 0 && dn_nl3 == dn_total;
                 let uniform_dn_nl4 = dn_nl4 > 0 && dn_nl4 == dn_total;
                 let uniform_dn_nl34 = dn_nl34 > 0 && dn_nl34 == dn_total;
+                let uniform_dn_nl234 = dn_nl234 > 0 && dn_nl234 == dn_total;
                 let any_mq4 = gu_mq4 > 0 || dn_mq4 > 0;
                 let planar = if !any_mq4 {
                     false
@@ -14695,6 +14774,8 @@ impl Qwen4GpuForward {
                     rdna_compute::Qwen4ExpertLayout::Nl4
                 } else if uniform_gu_nl34 {
                     rdna_compute::Qwen4ExpertLayout::Nl34
+                } else if uniform_gu_nl234 {
+                    rdna_compute::Qwen4ExpertLayout::Nl234
                 } else if planar && gu_mq4 > 0 {
                     rdna_compute::Qwen4ExpertLayout::Mq4Planar
                 } else {
@@ -14714,6 +14795,8 @@ impl Qwen4GpuForward {
                     rdna_compute::Qwen4ExpertLayout::Nl4
                 } else if uniform_dn_nl34 {
                     rdna_compute::Qwen4ExpertLayout::Nl34
+                } else if uniform_dn_nl234 {
+                    rdna_compute::Qwen4ExpertLayout::Nl234
                 } else if planar && dn_mq4 > 0 {
                     rdna_compute::Qwen4ExpertLayout::Mq4Planar
                 } else {
@@ -14728,6 +14811,7 @@ impl Qwen4GpuForward {
                     || gu_nl3 != dn_nl3
                     || gu_nl4 != dn_nl4
                     || gu_nl34 != dn_nl34
+                    || gu_nl234 != dn_nl234
                     || gu_mq4 != dn_mq4
                     || [
                         gu_w3 > 0,
@@ -14737,6 +14821,7 @@ impl Qwen4GpuForward {
                         gu_nl3 > 0,
                         gu_nl4 > 0,
                         gu_nl34 > 0,
+                        gu_nl234 > 0,
                         gu_mq4 > 0,
                     ]
                     .into_iter()
@@ -14745,7 +14830,7 @@ impl Qwen4GpuForward {
                         > 1;
                 if mixed_or_asym {
                     eprintln!(
-                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, W2={gu_w2}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}, NL3={gu_nl3}, NL4={gu_nl4}, NL34={gu_nl34}) down(MQ4={dn_mq4}, W2={dn_w2}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}, NL3={dn_nl3}, NL4={dn_nl4}, NL34={dn_nl34}) planar={planar}"
+                        "  qwen4 hybrid/asymmetric routed experts: gate_up(MQ4={gu_mq4}, W2={gu_w2}, W3={gu_w3}, W5={gu_w5}, W6={gu_w6}, NL3={gu_nl3}, NL4={gu_nl4}, NL34={gu_nl34}, NL234={gu_nl234}) down(MQ4={dn_mq4}, W2={dn_w2}, W3={dn_w3}, W5={dn_w5}, W6={dn_w6}, NL3={dn_nl3}, NL4={dn_nl4}, NL34={dn_nl34}, NL234={dn_nl234}) planar={planar}"
                     );
                 }
                 QWEN4_EXPERT_STAGE_PLANAR.store(planar, std::sync::atomic::Ordering::Relaxed);

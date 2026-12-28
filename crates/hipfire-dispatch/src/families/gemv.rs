@@ -812,6 +812,8 @@ mod residual_coverage_tests {
             NL4G128,
             NL34G256,
             NL34G128,
+            NL234G256,
+            NL234G128,
             GgmlQ4K,
             GgmlQ5K,
             GgmlQ6K,

@@ -950,7 +950,11 @@ fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> Result
     })
 }
 
-// ─── Non-Uniform Gaussian Lloyd-Max + G=16 u4_shift (`NL3` / `NL4`) ────────
+// ─── Non-Uniform Gaussian Lloyd-Max + G=16 u4_shift (`NL2` / `NL3` / `NL4`) ──
+
+const NL2_I8: [i8; 4] = [-127, -38, 38, 127];
+const NL2_NORM: [f32; 4] = [-127.0 / 127.0, -38.0 / 127.0, 38.0 / 127.0, 127.0 / 127.0];
+const NL2_MIDS: [f32; 3] = [-82.5 / 127.0, 0.0, 82.5 / 127.0];
 
 const NL3_I8: [i8; 8] = [-125, -78, -44, -14, 14, 44, 78, 125];
 const NL3_NORM: [f32; 8] = [
@@ -996,7 +1000,9 @@ const NL4_MAG_MIDS: [f32; 7] = [
 
 #[inline]
 fn nl_centroid(code: u8, bits: u8) -> f32 {
-    if bits == 3 {
+    if bits == 2 {
+        NL2_NORM[(code & 3) as usize]
+    } else if bits == 3 {
         NL3_NORM[(code & 7) as usize]
     } else {
         let mag = NL4_MAG_NORM[(code & 7) as usize];
@@ -1010,7 +1016,13 @@ fn nl_centroid(code: u8, bits: u8) -> f32 {
 
 #[inline]
 fn nl_snap(x_norm: f32, bits: u8) -> (u8, f32) {
-    if bits == 3 {
+    if bits == 2 {
+        let mut idx = 0usize;
+        while idx < 3 && x_norm > NL2_MIDS[idx] {
+            idx += 1;
+        }
+        (idx as u8, NL2_NORM[idx])
+    } else if bits == 3 {
         let mut idx = 0usize;
         while idx < 7 && x_norm > NL3_MIDS[idx] {
             idx += 1;
@@ -1059,7 +1071,11 @@ fn nl_grid_fit(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u32
             if amax == 0.0 || !amax.is_finite() {
                 continue;
             }
-            let mut s = amax * if bits == 3 { 0.90 } else { 0.95 };
+            let mut s = amax * match bits {
+                2 => 0.80,
+                3 => 0.90,
+                _ => 0.95,
+            };
             for _ in 0..3 {
                 let inv = 1.0 / s.max(1e-30);
                 let (mut num, mut den) = (0.0f32, 0.0f32);
@@ -1170,7 +1186,11 @@ fn nl_dequant(scales: &[f32], subs: &[u32], codes: &[u8], bits: u8) -> Vec<f32> 
             let mul = d_base * f32::from(((sub_u4 >> (4 * sg)) & 15) as u8 + 1);
             let sc = &gc[sg * 16..(sg + 1) * 16];
             let so = &mut go[sg * 16..(sg + 1) * 16];
-            if bits == 3 {
+            if bits == 2 {
+                for (dst, &c) in so.iter_mut().zip(sc) {
+                    *dst = mul * f32::from(NL2_I8[(c & 3) as usize]);
+                }
+            } else if bits == 3 {
                 for (dst, &c) in so.iter_mut().zip(sc) {
                     *dst = mul * f32::from(NL3_I8[(c & 7) as usize]);
                 }
@@ -1653,10 +1673,10 @@ pub(crate) fn rtn_record_with_modes(
     );
     let gate_up = if gu_nl {
         let (sc, su, co) = nl_grid_fit(&gate, gate_rows, weights.hidden, gu_bits);
-        if gu_bits == 3 {
-            MatrixCodes::from_codes_nl3(gate_rows, weights.hidden, sc, &su, &co)?
-        } else {
-            MatrixCodes::from_codes_nl4(gate_rows, weights.hidden, sc, &su, &co)?
+        match gu_bits {
+            2 => MatrixCodes::from_codes_nl2(gate_rows, weights.hidden, sc, &su, &co)?,
+            3 => MatrixCodes::from_codes_nl3(gate_rows, weights.hidden, sc, &su, &co)?,
+            _ => MatrixCodes::from_codes_nl4(gate_rows, weights.hidden, sc, &su, &co)?,
         }
     } else {
         let (gate_scales, gate_codes) =
@@ -1665,10 +1685,10 @@ pub(crate) fn rtn_record_with_modes(
     };
     let down_packed = if dn_nl {
         let (sc, su, co) = nl_grid_fit(&down, weights.hidden, weights.inter, dn_bits);
-        if dn_bits == 3 {
-            MatrixCodes::from_codes_nl3(weights.hidden, weights.inter, sc, &su, &co)?
-        } else {
-            MatrixCodes::from_codes_nl4(weights.hidden, weights.inter, sc, &su, &co)?
+        match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(weights.hidden, weights.inter, sc, &su, &co)?,
+            3 => MatrixCodes::from_codes_nl3(weights.hidden, weights.inter, sc, &su, &co)?,
+            _ => MatrixCodes::from_codes_nl4(weights.hidden, weights.inter, sc, &su, &co)?,
         }
     } else {
         let (down_scales, down_codes) =
@@ -1887,10 +1907,10 @@ pub(crate) fn solve_expert(
     let (gate_codes_packed, gate_final, gate_refit_rounds) = if gu_nl {
         let s = gptq3_matrix_nl(&gate_rotated, gate_rows, hidden, &gate_h, gu_bits)?;
         let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, gu_bits);
-        let mc = if gu_bits == 3 {
-            MatrixCodes::from_codes_nl3(gate_rows, hidden, s.scales, &s.subs, &s.codes)?
-        } else {
-            MatrixCodes::from_codes_nl4(gate_rows, hidden, s.scales, &s.subs, &s.codes)?
+        let mc = match gu_bits {
+            2 => MatrixCodes::from_codes_nl2(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
         };
         (mc, dq, s.refit_rounds)
     } else {
@@ -1915,10 +1935,10 @@ pub(crate) fn solve_expert(
     let (down_codes_packed, down_final, down_refit_rounds) = if dn_nl {
         let s = gptq3_matrix_nl(&down_rotated, hidden, inter, &down_h, dn_bits)?;
         let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, dn_bits);
-        let mc = if dn_bits == 3 {
-            MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?
-        } else {
-            MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?
+        let mc = match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?,
         };
         (mc, dq, s.refit_rounds)
     } else {
@@ -2261,10 +2281,10 @@ fn solve_down_reusing_gate_up(
     let (down_codes_packed, down_final, down_refit_rounds) = if dn_nl {
         let s = gptq3_matrix_nl(&down_rotated, hidden, inter, &down_h, dn_bits)?;
         let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, dn_bits);
-        let mc = if dn_bits == 3 {
-            MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?
-        } else {
-            MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?
+        let mc = match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?,
         };
         (mc, dq, s.refit_rounds)
     } else {
@@ -2506,9 +2526,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             args.bits
         ));
     }
-    if args.nl && !matches!(args.bits, 3 | 4) {
+    if args.nl && !matches!(args.bits, 2 | 3 | 4) {
         return Err(format!(
-            "--nl requires --bits 3 or 4, got bits={}",
+            "--nl requires --bits 2, 3, or 4, got bits={}",
             args.bits
         ));
     }
@@ -2523,9 +2543,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     } else {
         args.nl || args.down_nl
     };
-    if down_nl && !matches!(down_bits, 3 | 4) {
+    if down_nl && !matches!(down_bits, 2 | 3 | 4) {
         return Err(format!(
-            "--down-nl requires --down-bits 3 or 4, got down_bits={down_bits}"
+            "--down-nl requires --down-bits 2, 3, or 4, got down_bits={down_bits}"
         ));
     }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
@@ -2875,6 +2895,7 @@ fn receipt_format_and_grid(
         crate::qwen4_expert_codes::MatrixCodec::Mq4 => ("MQ4G256V2", "z = f16(-8 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W5 => ("W5G256", "z = f16(-16 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W6 => ("W6G256", "z = f16(-32 s)"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl2 => ("NL2G256", "2.375-bit NL2 G=16 planar"),
         crate::qwen4_expert_codes::MatrixCodec::Nl3 => ("NL3G256", "3.375-bit NL3 G=16 planar"),
         crate::qwen4_expert_codes::MatrixCodec::Nl4 => ("NL4G256", "4.375-bit NL4 G=16 planar"),
     };
@@ -2884,6 +2905,7 @@ fn receipt_format_and_grid(
         crate::qwen4_expert_codes::MatrixCodec::Mq4 => ("MQ4G128V2", "z = f16(-8 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W5 => ("W5G128", "z = f16(-16 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W6 => ("W6G128", "z = f16(-32 s)"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl2 => ("NL2G128", "2.375-bit NL2 G=16 planar"),
         crate::qwen4_expert_codes::MatrixCodec::Nl3 => ("NL3G128", "3.375-bit NL3 G=16 planar"),
         crate::qwen4_expert_codes::MatrixCodec::Nl4 => ("NL4G128", "4.375-bit NL4 G=16 planar"),
     };
@@ -2900,6 +2922,7 @@ fn receipt_format_and_grid(
             }
             crate::qwen4_expert_codes::MatrixCodec::W3
             | crate::qwen4_expert_codes::MatrixCodec::W2
+            | crate::qwen4_expert_codes::MatrixCodec::Nl2
             | crate::qwen4_expert_codes::MatrixCodec::Nl3
             | crate::qwen4_expert_codes::MatrixCodec::Nl4 => {
                 crate::qwen4_expert_codes::RECORD_VERSION_MIXED

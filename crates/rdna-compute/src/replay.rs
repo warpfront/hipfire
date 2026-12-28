@@ -1140,6 +1140,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201"
             | "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             // Batched Path1 sisters: same pointer set/modes; K_TOP scalar
@@ -1152,6 +1154,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed_batched"
             | "gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100"
     ) {
@@ -1167,6 +1171,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201"
     ) {
         return Some(vec![read(0), read(8), read(16), write(24)]);
     }
@@ -1199,6 +1205,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_nl34g128_moe_ninepath_d4_gfx1201"
             | "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"
     ) {
@@ -1294,6 +1302,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2"
             | "qwen4_moe_ep_a8_nl34_hot_down_nt1"
             | "qwen4_moe_ep_a8_nl34_hot_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
     ) {
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
     }
@@ -1321,6 +1333,8 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
     ) {
         return Some(vec![
             read(0),
@@ -2458,6 +2472,8 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201"
             | "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             | "gemv_mq4g256v2_moe_ninepath_d4"
@@ -2486,6 +2502,8 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_nl34g128_moe_ninepath_d4_gfx1201"
             | "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"
     ) {
@@ -2525,9 +2543,11 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201"
-            | "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed_batched"
             | "gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100"
             | "gemm_mq4g256v2_moe_grouped_wmma_k2"
@@ -2593,6 +2613,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2"
             | "qwen4_moe_ep_a8_nl34_hot_down_nt1"
             | "qwen4_moe_ep_a8_nl34_hot_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
     ) {
         return Some(64);
     }
@@ -2621,6 +2645,8 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
     ) {
         return Some(96);
     }

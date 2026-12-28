@@ -104,6 +104,8 @@
 71  NL4G128      arch-loaded  Qwen4 routed-expert down 4.375 bpw non-linear Gaussian Lloyd-Max 4-bit G=16 u4-subscale codec (70 B/128 weights, R128 FWHT); owned by qwen4 expert load path
 72  NL34G256     arch-loaded  Qwen4 per-expert mixed NL3/NL4 routed-expert gate/up (256 B header with 256-bit is_nl4 mask + per-expert tight NL3/NL4 slabs; bit-0 pointer tag, R256 FWHT)
 73  NL34G128     arch-loaded  Qwen4 per-expert mixed NL3/NL4 routed-expert down (256 B header with 256-bit is_nl4 mask + per-expert tight NL3/NL4 slabs; bit-0 pointer tag, R128 FWHT)
+74  NL234G256    arch-loaded  Qwen4 per-expert 3-tier mixed NL2/NL3/NL4 routed-expert gate/up (256 B header with [u32 nl4_mask[8]; u32 nl2_mask[8]; 192B pad] + tight per-expert NL2/NL3/NL4 slabs; 2-bit pointer tag 0=NL3/1=NL4/2=NL2, R256 FWHT)
+75  NL234G128    arch-loaded  Qwen4 per-expert 3-tier mixed NL2/NL3/NL4 routed-expert down (256 B header with [u32 nl4_mask[8]; u32 nl2_mask[8]; 192B pad] + tight per-expert NL2/NL3/NL4 slabs; 2-bit pointer tag 0=NL3/1=NL4/2=NL2, R128 FWHT)
 131 MQ3I4G128R256  arch-loaded  MQ3-I4 gate/up: planar 3-bit codes + per-128 f16 scales (R256 FWHT); typed-qwen4 expert-slab only (shipped in qwen3.8-flash-next-base.mq3-xts); the qwen4 expert arena admits it (gfx1100 decode-only, gfx1151, gfx1201); codec in hipfire-runtime/src/mq_i4.rs; qt=130 is the compact-Hessian record id
 132 MQ3I4G128R128  arch-loaded  MQ3-I4 down: planar 3-bit codes + per-128 f16 scales (R128 FWHT); typed-qwen4 expert-slab only; admitted with qt=131 as the (131,132) expert pair
 133 MQ2I4G128R256  arch-loaded  MQ2-I4 gate/up: planar 2-bit codes + per-128 f16 scales (R256 FWHT); typed-qwen4 expert-slab only; no GPU kernels yet and the loader refuses it

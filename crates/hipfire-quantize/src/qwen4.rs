@@ -144,6 +144,14 @@ const NL34G128_GROUP_SIZE: u64 = 128;
 const NL34G256_QUANT_TYPE: u8 = 72;
 const NL34G128_QUANT_TYPE: u8 = 73;
 const NL34_HEADER_BYTES: u64 = 256;
+/// NL234G256 (qt=74) / NL234G128 (qt=75): per-expert 3-tier mixed NL2/NL3/NL4 with 256 B header
+/// (`[u32 nl4_mask[8] LE; u32 nl2_mask[8] LE; 192 B zeros]`) + tight NL2 (38 B/128), NL3 (54 B/128),
+/// or NL4 (70 B/128) slabs.
+const NL2G128_GROUP_BYTES: u64 = 38;
+const NL234G256_GROUP_SIZE: u64 = 256;
+const NL234G128_GROUP_SIZE: u64 = 128;
+const NL234G256_QUANT_TYPE: u8 = 74;
+const NL234G128_QUANT_TYPE: u8 = 75;
 /// MQ6G256V2 (qt=47) shares the aligned-K 256 group with MQ4G256V2 but carries
 /// four more bits per weight (200 B/group instead of 136 B/group).
 const MQ6G256V2_GROUP_SIZE: u64 = 256;
@@ -299,6 +307,8 @@ fn qwen4_quantized_dtype(dtype: DType) -> bool {
             | DType::NL4G128
             | DType::NL34G256
             | DType::NL34G128
+            | DType::NL234G256
+            | DType::NL234G128
     )
 }
 
@@ -308,6 +318,7 @@ pub(crate) enum LayerGrid {
     W3,
     Nl3,
     Nl34,
+    Nl234,
     Mq4,
     Nl4,
     W5,
@@ -321,12 +332,13 @@ impl LayerGrid {
             "w3" => Ok(Self::W3),
             "nl3" => Ok(Self::Nl3),
             "nl34" => Ok(Self::Nl34),
+            "nl234" => Ok(Self::Nl234),
             "mq4" | "symmetric" | "w4" => Ok(Self::Mq4),
             "nl4" => Ok(Self::Nl4),
             "w5" => Ok(Self::W5),
             "w6" => Ok(Self::W6),
             other => Err(format!(
-                "unknown layer grid `{other}` (expected w2, w3, nl3, nl34, mq4, nl4, w5, or w6)"
+                "unknown layer grid `{other}` (expected w2, w3, nl3, nl34, nl234, mq4, nl4, w5, or w6)"
             )),
         }
     }
@@ -341,6 +353,8 @@ impl LayerGrid {
             (Self::Nl3, ExpertKind::Down) => DType::NL3G128,
             (Self::Nl34, ExpertKind::GateUp) => DType::NL34G256,
             (Self::Nl34, ExpertKind::Down) => DType::NL34G128,
+            (Self::Nl234, ExpertKind::GateUp) => DType::NL234G256,
+            (Self::Nl234, ExpertKind::Down) => DType::NL234G128,
             (Self::Mq4, ExpertKind::GateUp) => DType::MQ4G256V2,
             (Self::Mq4, ExpertKind::Down) => DType::MQ4G128V2,
             (Self::Nl4, ExpertKind::GateUp) => DType::NL4G256,
@@ -362,6 +376,8 @@ impl LayerGrid {
             DType::NL3G128 => Some((true, Self::Nl3)),
             DType::NL34G256 => Some((false, Self::Nl34)),
             DType::NL34G128 => Some((true, Self::Nl34)),
+            DType::NL234G256 => Some((false, Self::Nl234)),
+            DType::NL234G128 => Some((true, Self::Nl234)),
             DType::MQ4G256V2 => Some((false, Self::Mq4)),
             DType::MQ4G128V2 => Some((true, Self::Mq4)),
             DType::NL4G256 => Some((false, Self::Nl4)),
@@ -446,13 +462,64 @@ fn nl34_data_len(experts: u64, rows: u64, k: u64, group_size: u64, mask: &[u32; 
         .ok_or_else(|| Qwen4Error::Invalid("NL34 total bytes overflow".to_string()))
 }
 
+fn parse_nl34_cold_mask(spec: &str) -> Result<[u32; 8], String> {
+    if let Some(rest) = spec.strip_prefix("cold=") {
+        parse_nl34_hot_mask(&format!("hot={rest}"))
+    } else {
+        parse_nl34_hot_mask(spec)
+    }
+}
+
+fn nl234_data_len(
+    experts: u64,
+    rows: u64,
+    k: u64,
+    group_size: u64,
+    hot_mask: &[u32; 8],
+    cold_mask: &[u32; 8],
+) -> Result<u64, Qwen4Error> {
+    if experts == 0 || experts > 256 || k == 0 || k % group_size != 0 {
+        return Err(Qwen4Error::Invalid(format!(
+            "NL234 invalid geometry E={experts} R={rows} K={k} (group_size={group_size})"
+        )));
+    }
+    let mut n_hot = 0u64;
+    let mut n_cold = 0u64;
+    for e in 0..experts as usize {
+        let h = nl34_is_hot(hot_mask, e);
+        let c = nl34_is_hot(cold_mask, e);
+        if h && c {
+            return Err(Qwen4Error::Invalid(format!(
+                "NL234 expert {e} is marked both hot (NL4) and cold (NL2)"
+            )));
+        }
+        if h {
+            n_hot += 1;
+        } else if c {
+            n_cold += 1;
+        }
+    }
+    let n_mid = experts - n_hot - n_cold;
+    let groups = rows
+        .checked_mul(k / 128)
+        .ok_or_else(|| Qwen4Error::Invalid("NL234 groups overflow".to_string()))?;
+    let nl2_exp = groups * NL2G128_GROUP_BYTES;
+    let nl3_exp = groups * NL3G128_GROUP_BYTES;
+    let nl4_exp = groups * NL4G128_GROUP_BYTES;
+    NL34_HEADER_BYTES
+        .checked_add(n_cold * nl2_exp + n_mid * nl3_exp + n_hot * nl4_exp)
+        .ok_or_else(|| Qwen4Error::Invalid("NL234 total bytes overflow".to_string()))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LayerMapEntry {
     pub(crate) gate_up: LayerGrid,
     pub(crate) down: LayerGrid,
     pub(crate) codes_dir: Option<PathBuf>,
     pub(crate) nl4_codes_dir: Option<PathBuf>,
+    pub(crate) nl2_codes_dir: Option<PathBuf>,
     pub(crate) hot_mask: Option<[u32; 8]>,
+    pub(crate) cold_mask: Option<[u32; 8]>,
 }
 
 pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerMapEntry>, String> {
@@ -474,55 +541,106 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
         }
         let (lhs, rhs) = line.split_once(':').ok_or_else(|| {
             format!(
-                "line {}: expected `<layer>: <gate_up> <down> [codes_dir [nl4_codes_dir mask]]`",
+                "line {}: expected `<layer>: <gate_up> <down> [codes_dir [nl4_codes_dir [nl2_codes_dir] mask...]]`",
                 idx + 1
             )
         })?;
         let parts: Vec<&str> = rhs.split_whitespace().collect();
-        let (gu, dn, codes_dir, nl4_codes_dir, hot_mask) = match parts.as_slice() {
-            [both] => {
-                let g = LayerGrid::parse(both)?;
-                (g, g, None, None, None)
-            }
-            [gu, dn] => (LayerGrid::parse(gu)?, LayerGrid::parse(dn)?, None, None, None),
-            [gu, dn, dir] => (
-                LayerGrid::parse(gu)?,
-                LayerGrid::parse(dn)?,
-                Some(PathBuf::from(dir)),
-                None,
-                None,
-            ),
-            [gu, dn, nl3_dir, nl4_dir, mask_spec] => {
-                let nl3_p = if *nl3_dir == "-" {
-                    None
-                } else {
-                    Some(PathBuf::from(nl3_dir))
-                };
-                let nl4_p = if *nl4_dir == "-" {
-                    None
-                } else {
-                    Some(PathBuf::from(nl4_dir))
-                };
-                let mask = parse_nl34_hot_mask(mask_spec)
-                    .map_err(|e| format!("line {}: {e}", idx + 1))?;
-                (
+        let (gu, dn, codes_dir, nl4_codes_dir, nl2_codes_dir, hot_mask, cold_mask) =
+            match parts.as_slice() {
+                [both] => {
+                    let g = LayerGrid::parse(both)?;
+                    (g, g, None, None, None, None, None)
+                }
+                [gu, dn] => (
                     LayerGrid::parse(gu)?,
                     LayerGrid::parse(dn)?,
-                    nl3_p,
-                    nl4_p,
-                    Some(mask),
-                )
-            }
-            _ => {
-                return Err(format!(
-                    "line {}: expected 1, 2, 3, or 5 tokens after `:`",
-                    idx + 1
-                ))
-            }
-        };
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                [gu, dn, dir] => (
+                    LayerGrid::parse(gu)?,
+                    LayerGrid::parse(dn)?,
+                    Some(PathBuf::from(dir)),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                [gu, dn, nl3_dir, nl4_dir, mask_spec] => {
+                    let nl3_p = if *nl3_dir == "-" {
+                        None
+                    } else {
+                        Some(PathBuf::from(nl3_dir))
+                    };
+                    let nl4_p = if *nl4_dir == "-" {
+                        None
+                    } else {
+                        Some(PathBuf::from(nl4_dir))
+                    };
+                    let mask = parse_nl34_hot_mask(mask_spec)
+                        .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                    (
+                        LayerGrid::parse(gu)?,
+                        LayerGrid::parse(dn)?,
+                        nl3_p,
+                        nl4_p,
+                        None,
+                        Some(mask),
+                        None,
+                    )
+                }
+                [gu, dn, nl3_dir, nl4_dir, nl2_dir, hot_spec, cold_spec] => {
+                    let opt_p = |s: &str| {
+                        if s == "-" {
+                            None
+                        } else {
+                            Some(PathBuf::from(s))
+                        }
+                    };
+                    let hmask = parse_nl34_hot_mask(hot_spec)
+                        .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                    let cmask = parse_nl34_cold_mask(cold_spec)
+                        .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                    for w in 0..8 {
+                        if (hmask[w] & cmask[w]) != 0 {
+                            return Err(format!(
+                                "line {}: NL234 hot and cold masks overlap in word {w}",
+                                idx + 1
+                            ));
+                        }
+                    }
+                    (
+                        LayerGrid::parse(gu)?,
+                        LayerGrid::parse(dn)?,
+                        opt_p(nl3_dir),
+                        opt_p(nl4_dir),
+                        opt_p(nl2_dir),
+                        Some(hmask),
+                        Some(cmask),
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "line {}: expected 1, 2, 3, 5, or 7 tokens after `:`",
+                        idx + 1
+                    ))
+                }
+            };
         if (gu == LayerGrid::Nl34 || dn == LayerGrid::Nl34) && hot_mask.is_none() {
             return Err(format!(
                 "line {}: `nl34` requires `<nl3_dir|-> <nl4_dir|-> <hot=...|64-hex>`",
+                idx + 1
+            ));
+        }
+        if (gu == LayerGrid::Nl234 || dn == LayerGrid::Nl234)
+            && (hot_mask.is_none() || cold_mask.is_none())
+        {
+            return Err(format!(
+                "line {}: `nl234` requires `<nl3_dir|-> <nl4_dir|-> <nl2_dir|-> <hot=...> <cold=...>`",
                 idx + 1
             ));
         }
@@ -531,7 +649,9 @@ pub(crate) fn parse_layer_map_file(path: &Path) -> Result<BTreeMap<usize, LayerM
             down: dn,
             codes_dir,
             nl4_codes_dir,
+            nl2_codes_dir,
             hot_mask,
+            cold_mask,
         };
         const MAX_LAYER_INDEX: usize = 1024;
         let mut added = 0usize;
@@ -883,7 +1003,9 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     let mut layer_code_sets_by_path: BTreeMap<PathBuf, ExpertCodeSet> = BTreeMap::new();
     let mut layer_code_paths: BTreeMap<usize, PathBuf> = BTreeMap::new();
     let mut layer_nl4_paths: BTreeMap<usize, PathBuf> = BTreeMap::new();
+    let mut layer_nl2_paths: BTreeMap<usize, PathBuf> = BTreeMap::new();
     let mut layer_hot_masks: BTreeMap<usize, [u32; 8]> = BTreeMap::new();
+    let mut layer_cold_masks: BTreeMap<usize, [u32; 8]> = BTreeMap::new();
     if let Some(lm) = &options.layer_map {
         for (&layer, entry) in lm {
             if let Some(dir) = &entry.codes_dir {
@@ -900,8 +1022,18 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
                 }
                 layer_nl4_paths.insert(layer, dir.clone());
             }
+            if let Some(dir) = &entry.nl2_codes_dir {
+                if !layer_code_sets_by_path.contains_key(dir) {
+                    let opened = ExpertCodeSet::open(dir).map_err(Qwen4Error::Invalid)?;
+                    layer_code_sets_by_path.insert(dir.clone(), opened);
+                }
+                layer_nl2_paths.insert(layer, dir.clone());
+            }
             if let Some(mask) = entry.hot_mask {
                 layer_hot_masks.insert(layer, mask);
+            }
+            if let Some(mask) = entry.cold_mask {
+                layer_cold_masks.insert(layer, mask);
             }
         }
     }
@@ -971,7 +1103,9 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         &grid_code_sets,
         &layer_code_paths,
         &layer_nl4_paths,
+        &layer_nl2_paths,
         &layer_hot_masks,
+        &layer_cold_masks,
         &layer_code_sets_by_path,
         options.symmetric_experts,
         &plan.entries,
@@ -1094,7 +1228,9 @@ fn write_compact_artifact(
     let empty_grid_sets = BTreeMap::new();
     let empty_layer_paths = BTreeMap::new();
     let empty_layer_nl4_paths = BTreeMap::new();
+    let empty_layer_nl2_paths = BTreeMap::new();
     let empty_layer_hot_masks = BTreeMap::new();
+    let empty_layer_cold_masks = BTreeMap::new();
     let empty_layer_sets = BTreeMap::new();
     let (metadata_json, mut calibration) = plan_expert_calibration(
         expert_codes.as_ref(),
@@ -1102,7 +1238,9 @@ fn write_compact_artifact(
         &empty_grid_sets,
         &empty_layer_paths,
         &empty_layer_nl4_paths,
+        &empty_layer_nl2_paths,
         &empty_layer_hot_masks,
+        &empty_layer_cold_masks,
         &empty_layer_sets,
         options.symmetric_experts,
         &plan.entries,
@@ -4004,6 +4142,8 @@ fn matrix_quant_type(dtype: DType) -> Result<(u8, u32), Qwen4Error> {
         DType::NL4G128 => Ok((NL4G128_QUANT_TYPE, NL4G128_GROUP_SIZE as u32)),
         DType::NL34G256 => Ok((NL34G256_QUANT_TYPE, NL34G256_GROUP_SIZE as u32)),
         DType::NL34G128 => Ok((NL34G128_QUANT_TYPE, NL34G128_GROUP_SIZE as u32)),
+        DType::NL234G256 => Ok((NL234G256_QUANT_TYPE, NL234G256_GROUP_SIZE as u32)),
+        DType::NL234G128 => Ok((NL234G128_QUANT_TYPE, NL234G128_GROUP_SIZE as u32)),
         other => Err(Qwen4Error::Invalid(format!(
             "Qwen4 matrix quant dtype {other:?} has no wire tag; add it to matrix_quant_type"
         ))),
@@ -4573,6 +4713,37 @@ fn plan_entries(
                         let experts_dim = tensor.shape[0];
                         let per_expert_rows = tensor.shape[1];
                         nl34_data_len(experts_dim, per_expert_rows, k, u64::from(group_size), &mask)?
+                    } else if matches!(dtype, DType::NL234G256 | DType::NL234G128) {
+                        let lm_entry = trunk_expert_layer(&tensor.name)
+                            .and_then(|(layer, _)| layer_map.and_then(|lm| lm.get(&layer)))
+                            .ok_or_else(|| {
+                                Qwen4Error::Invalid(format!(
+                                    "{}: NL234 dtype requires a layer-map entry",
+                                    tensor.name
+                                ))
+                            })?;
+                        let hmask = lm_entry.hot_mask.ok_or_else(|| {
+                            Qwen4Error::Invalid(format!(
+                                "{}: NL234 dtype requires a hot mask",
+                                tensor.name
+                            ))
+                        })?;
+                        let cmask = lm_entry.cold_mask.ok_or_else(|| {
+                            Qwen4Error::Invalid(format!(
+                                "{}: NL234 dtype requires a cold mask",
+                                tensor.name
+                            ))
+                        })?;
+                        let experts_dim = tensor.shape[0];
+                        let per_expert_rows = tensor.shape[1];
+                        nl234_data_len(
+                            experts_dim,
+                            per_expert_rows,
+                            k,
+                            u64::from(group_size),
+                            &hmask,
+                            &cmask,
+                        )?
                     } else {
                         quantized_data_len_for_dtype(dtype, rows, k)?
                     };
@@ -4865,6 +5036,8 @@ fn plan_matrix_recipe(plan: &EntryPlan) -> Value {
             NL4G128_QUANT_TYPE => "NL4G128",
             NL34G256_QUANT_TYPE => "NL34G256",
             NL34G128_QUANT_TYPE => "NL34G128",
+            NL234G256_QUANT_TYPE => "NL234G256",
+            NL234G128_QUANT_TYPE => "NL234G128",
             Q8F16_QUANT_TYPE => "Q8F16",
             _ => "unknown",
         };
@@ -4901,6 +5074,8 @@ fn build_metadata(
             NL4G128_QUANT_TYPE => ("NL4G128", NL4G128_GROUP_SIZE),
             NL34G256_QUANT_TYPE => ("NL34G256", NL34G256_GROUP_SIZE),
             NL34G128_QUANT_TYPE => ("NL34G128", NL34G128_GROUP_SIZE),
+            NL234G256_QUANT_TYPE => ("NL234G256", NL234G256_GROUP_SIZE),
+            NL234G128_QUANT_TYPE => ("NL234G128", NL234G128_GROUP_SIZE),
             W6G256_QUANT_TYPE => ("W6G256", W6G256_GROUP_SIZE),
             W6G128_QUANT_TYPE => ("W6G128", W6G128_GROUP_SIZE),
             W5G256_QUANT_TYPE => ("W5G256", W5G256_GROUP_SIZE),
@@ -5434,10 +5609,14 @@ struct ExpertCalibration<'a> {
     grid_sets: &'a BTreeMap<(bool, LayerGrid), ExpertCodeSet>,
     /// Per-layer coherent code-directory overrides from `--qwen4-layer-map`.
     layer_paths: &'a BTreeMap<usize, PathBuf>,
-    /// Per-layer NL4 hot-expert code-directory overrides for `NL34` layers.
+    /// Per-layer NL4 hot-expert code-directory overrides for `NL34`/`NL234` layers.
     layer_nl4_paths: &'a BTreeMap<usize, PathBuf>,
-    /// Per-layer 256-bit hot-expert mask for `NL34` layers (`bit e == 1` => NL4, `0` => NL3).
+    /// Per-layer NL2 cold-expert code-directory overrides for `NL234` layers.
+    layer_nl2_paths: &'a BTreeMap<usize, PathBuf>,
+    /// Per-layer 256-bit hot-expert mask for `NL34`/`NL234` layers (`bit e == 1` => NL4).
     layer_hot_masks: &'a BTreeMap<usize, [u32; 8]>,
+    /// Per-layer 256-bit cold-expert mask for `NL234` layers (`bit e == 1` => NL2).
+    layer_cold_masks: &'a BTreeMap<usize, [u32; 8]>,
     layer_sets: &'a BTreeMap<PathBuf, ExpertCodeSet>,
     expected: ExpertCodesSummary,
     counted: ExpertCodesSummary,
@@ -5469,7 +5648,9 @@ fn plan_expert_calibration<'a>(
     grid_sets: &'a BTreeMap<(bool, LayerGrid), ExpertCodeSet>,
     layer_paths: &'a BTreeMap<usize, PathBuf>,
     layer_nl4_paths: &'a BTreeMap<usize, PathBuf>,
+    layer_nl2_paths: &'a BTreeMap<usize, PathBuf>,
     layer_hot_masks: &'a BTreeMap<usize, [u32; 8]>,
+    layer_cold_masks: &'a BTreeMap<usize, [u32; 8]>,
     layer_sets: &'a BTreeMap<PathBuf, ExpertCodeSet>,
     symmetric_rtn: bool,
     entries: &[PlannedEntry],
@@ -5480,7 +5661,9 @@ fn plan_expert_calibration<'a>(
         && grid_sets.is_empty()
         && layer_paths.is_empty()
         && layer_nl4_paths.is_empty()
+        && layer_nl2_paths.is_empty()
         && layer_hot_masks.is_empty()
+        && layer_cold_masks.is_empty()
         && !symmetric_rtn
     {
         return Ok((metadata_json, None));
@@ -5534,6 +5717,7 @@ fn plan_expert_calibration<'a>(
                         | DType::NL3G256
                         | DType::NL4G256
                         | DType::NL34G256
+                        | DType::NL234G256
                 )
             }
             ExpertMatrix::Down => {
@@ -5547,28 +5731,44 @@ fn plan_expert_calibration<'a>(
                         | DType::NL3G128
                         | DType::NL4G128
                         | DType::NL34G128
+                        | DType::NL234G128
                 )
             }
         };
         if !production_ok {
             return Err(Qwen4Error::Invalid(format!(
-                "{} is planned as {dtype:?}; --qwen4-expert-codes packs MQ4/W2/W3/W5/W6/NL3/NL4/NL34 routed experts",
+                "{} is planned as {dtype:?}; --qwen4-expert-codes packs MQ4/W2/W3/W5/W6/NL3/NL4/NL34/NL234 routed experts",
                 entry.name
             )));
         }
-        if matches!(dtype, DType::NL34G256 | DType::NL34G128) {
+        if matches!(
+            dtype,
+            DType::NL34G256 | DType::NL34G128 | DType::NL234G256 | DType::NL234G128
+        ) {
+            let is_234 = matches!(dtype, DType::NL234G256 | DType::NL234G128);
             let Some((layer, _)) = trunk_expert_layer(&entry.name) else {
                 return Err(Qwen4Error::Invalid(format!(
-                    "{}: NL34 is only supported on trunk routed experts",
+                    "{}: NL34/NL234 is only supported on trunk routed experts",
                     entry.name
                 )));
             };
             let mask = layer_hot_masks.get(&layer).ok_or_else(|| {
                 Qwen4Error::Invalid(format!(
-                    "{}: NL34 layer {layer} missing hot mask",
+                    "{}: NL34/NL234 layer {layer} missing hot mask",
                     entry.name
                 ))
             })?;
+            let zero_mask = [0u32; 8];
+            let cold_mask = if is_234 {
+                layer_cold_masks.get(&layer).ok_or_else(|| {
+                    Qwen4Error::Invalid(format!(
+                        "{}: NL234 layer {layer} missing cold mask",
+                        entry.name
+                    ))
+                })?
+            } else {
+                &zero_mask
+            };
             let check_nl34_side = |opt_set: Option<&'a ExpertCodeSet>,
                                    want_codec: crate::qwen4_expert_codes::MatrixCodec|
              -> Result<Option<&'a crate::qwen4_expert_codes::LayerCodes>, Qwen4Error> {
@@ -5580,14 +5780,14 @@ fn plan_expert_calibration<'a>(
                 };
                 if codes.experts as u64 != experts || (dims.0 as u64, dims.1 as u64) != (rows, k) {
                     return Err(Qwen4Error::Invalid(format!(
-                        "NL34 {} records of layer {layer} describe {} experts of {}x{}, expected {experts}x{rows}x{k}",
+                        "NL34/NL234 {} records of layer {layer} describe {} experts of {}x{}, expected {experts}x{rows}x{k}",
                         want_codec.name(), codes.experts, dims.0, dims.1
                     )));
                 }
                 if let Some(c) = s.layer_matrix_codec(layer, matrix).map_err(Qwen4Error::Invalid)? {
                     if c != want_codec {
                         return Err(Qwen4Error::Invalid(format!(
-                            "{}: NL34 expected {} records for layer {layer}, got {}",
+                            "{}: NL34/NL234 expected {} records for layer {layer}, got {}",
                             entry.name, want_codec.name(), c.name()
                         )));
                     }
@@ -5596,13 +5796,25 @@ fn plan_expert_calibration<'a>(
             };
             let nl3_set = layer_paths.get(&layer).and_then(|p| layer_sets.get(p));
             let nl4_set = layer_nl4_paths.get(&layer).and_then(|p| layer_sets.get(p));
+            let nl2_set = if is_234 {
+                layer_nl2_paths.get(&layer).and_then(|p| layer_sets.get(p))
+            } else {
+                None
+            };
             let nl3_codes = check_nl34_side(nl3_set, crate::qwen4_expert_codes::MatrixCodec::Nl3)?;
             let nl4_codes = check_nl34_side(nl4_set, crate::qwen4_expert_codes::MatrixCodec::Nl4)?;
-            if nl3_codes.is_some() || nl4_codes.is_some() {
+            let nl2_codes = check_nl34_side(nl2_set, crate::qwen4_expert_codes::MatrixCodec::Nl2)?;
+            if nl3_codes.is_some() || nl4_codes.is_some() || nl2_codes.is_some() {
                 planned_layers.insert(layer);
             }
             for e in 0..experts as usize {
-                let codes = if nl34_is_hot(mask, e) { nl4_codes } else { nl3_codes };
+                let codes = if nl34_is_hot(mask, e) {
+                    nl4_codes
+                } else if nl34_is_hot(cold_mask, e) {
+                    nl2_codes
+                } else {
+                    nl3_codes
+                };
                 match codes.and_then(|c| c.expert_status(e)) {
                     Some(RecordStatus::Measured) => expected.measured_matrices += 1,
                     Some(RecordStatus::RtnFallback) => expected.rtn_fallback_matrices += 1,
@@ -5881,7 +6093,9 @@ fn plan_expert_calibration<'a>(
             grid_sets,
             layer_paths,
             layer_nl4_paths,
+            layer_nl2_paths,
             layer_hot_masks,
+            layer_cold_masks,
             layer_sets,
             expected,
             counted: ExpertCodesSummary::default(),
@@ -5910,19 +6124,31 @@ fn stream_calibrated_experts(
         )));
     };
     let invalid = |message: String| Qwen4Error::Invalid(format!("{}: {message}", entry.name));
-    if matches!(dtype, DType::NL34G256 | DType::NL34G128) {
-        let matrix = if dtype == DType::NL34G256 {
+    if matches!(
+        dtype,
+        DType::NL34G256 | DType::NL34G128 | DType::NL234G256 | DType::NL234G128
+    ) {
+        let is_234 = matches!(dtype, DType::NL234G256 | DType::NL234G128);
+        let matrix = if matches!(dtype, DType::NL34G256 | DType::NL234G256) {
             ExpertMatrix::GateUp
         } else {
             ExpertMatrix::Down
         };
         let layer = trunk_expert_layer(&entry.name)
             .map(|(l, _)| l)
-            .ok_or_else(|| invalid("NL34 requires trunk expert tensor".to_string()))?;
+            .ok_or_else(|| invalid("NL34/NL234 requires trunk expert tensor".to_string()))?;
         let mask = *calibration
             .layer_hot_masks
             .get(&layer)
-            .ok_or_else(|| invalid(format!("NL34 layer {layer} missing hot mask")))?;
+            .ok_or_else(|| invalid(format!("NL34/NL234 layer {layer} missing hot mask")))?;
+        let cold_mask = if is_234 {
+            *calibration
+                .layer_cold_masks
+                .get(&layer)
+                .ok_or_else(|| invalid(format!("NL234 layer {layer} missing cold mask")))?
+        } else {
+            [0u32; 8]
+        };
         let nl3_set = calibration
             .layer_paths
             .get(&layer)
@@ -5931,6 +6157,15 @@ fn stream_calibrated_experts(
             .layer_nl4_paths
             .get(&layer)
             .and_then(|p| calibration.layer_sets.get(p));
+        let nl2_set = if is_234 {
+            calibration
+                .layer_nl2_paths
+                .get(&layer)
+                .and_then(|p| calibration.layer_sets.get(p))
+        } else {
+            None
+        };
+        let nl2_len = rows * (k / 128) * NL2G128_GROUP_BYTES;
         let nl3_len = quantized_data_len_for_dtype(
             if matrix == ExpertMatrix::GateUp { DType::NL3G256 } else { DType::NL3G128 },
             rows,
@@ -5950,6 +6185,11 @@ fn stream_calibrated_experts(
         for w in 0..8 {
             hdr[4 * w..4 * w + 4].copy_from_slice(&mask[w].to_le_bytes());
         }
+        if is_234 {
+            for w in 0..8 {
+                hdr[32 + 4 * w..32 + 4 * w + 4].copy_from_slice(&cold_mask[w].to_le_bytes());
+            }
+        }
         writer
             .write_all(&hdr)
             .map_err(|error| Qwen4Error::io(format!("write {} header", entry.name), error))?;
@@ -5957,8 +6197,14 @@ fn stream_calibrated_experts(
         let mut values = Vec::new();
         for expert in 0..experts {
             let is_hot = nl34_is_hot(&mask, expert as usize);
-            let active_set = if is_hot { nl4_set } else { nl3_set };
-            let want_len = if is_hot { nl4_len } else { nl3_len };
+            let is_cold = is_234 && nl34_is_hot(&cold_mask, expert as usize);
+            let (active_set, want_len, tier_tag) = if is_hot {
+                (nl4_set, nl4_len, 1u8)
+            } else if is_cold {
+                (nl2_set, nl2_len, 2u8)
+            } else {
+                (nl3_set, nl3_len, 0u8)
+            };
             let record = match active_set {
                 Some(s) if s.layer(layer).is_some() => s
                     .load(layer, expert as usize)
@@ -5981,12 +6227,12 @@ fn stream_calibrated_experts(
                         RecordStatus::Measured => calibration.counted.measured_matrices += 1,
                         RecordStatus::RtnFallback => calibration.counted.rtn_fallback_matrices += 1,
                     }
-                    if is_hot {
-                        solved.pack_nl4()
-                    } else {
-                        solved.pack_nl3()
+                    match tier_tag {
+                        1 => solved.pack_nl4(),
+                        2 => solved.pack_nl2(),
+                        _ => solved.pack_nl3(),
                     }
-                    .map_err(|error| invalid(format!("expert {expert} NL34 record: {error}")))?
+                    .map_err(|error| invalid(format!("expert {expert} NL34/NL234 record: {error}")))?
                 }
                 None => {
                     raw.resize(expert_bytes as usize, 0);
@@ -6005,28 +6251,40 @@ fn stream_calibrated_experts(
                             }
                         }
                     }
-                    if is_hot {
-                        let (scales, subs, codes) =
-                            crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 4);
-                        crate::qwen4_expert_codes::MatrixCodes::from_codes_nl4(
-                            rows_usize, k_usize, scales, &subs, &codes,
-                        )
-                        .and_then(|m| m.pack_nl4())
-                        .map_err(|error| invalid(format!("expert {expert} NL4 RTN: {error}")))?
-                    } else {
-                        let (scales, subs, codes) =
-                            crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 3);
-                        crate::qwen4_expert_codes::MatrixCodes::from_codes_nl3(
-                            rows_usize, k_usize, scales, &subs, &codes,
-                        )
-                        .and_then(|m| m.pack_nl3())
-                        .map_err(|error| invalid(format!("expert {expert} NL3 RTN: {error}")))?
+                    match tier_tag {
+                        1 => {
+                            let (scales, subs, codes) =
+                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 4);
+                            crate::qwen4_expert_codes::MatrixCodes::from_codes_nl4(
+                                rows_usize, k_usize, scales, &subs, &codes,
+                            )
+                            .and_then(|m| m.pack_nl4())
+                            .map_err(|error| invalid(format!("expert {expert} NL4 RTN: {error}")))?
+                        }
+                        2 => {
+                            let (scales, subs, codes) =
+                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 2);
+                            crate::qwen4_expert_codes::MatrixCodes::from_codes_nl2(
+                                rows_usize, k_usize, scales, &subs, &codes,
+                            )
+                            .and_then(|m| m.pack_nl2())
+                            .map_err(|error| invalid(format!("expert {expert} NL2 RTN: {error}")))?
+                        }
+                        _ => {
+                            let (scales, subs, codes) =
+                                crate::qwen4_gptq3::nl_grid_fit_pub(&values, rows_usize, k_usize, 3);
+                            crate::qwen4_expert_codes::MatrixCodes::from_codes_nl3(
+                                rows_usize, k_usize, scales, &subs, &codes,
+                            )
+                            .and_then(|m| m.pack_nl3())
+                            .map_err(|error| invalid(format!("expert {expert} NL3 RTN: {error}")))?
+                        }
                     }
                 }
             };
             if packed.len() as u64 != want_len {
                 return Err(invalid(format!(
-                    "NL34 expert {expert} (hot={is_hot}) packed to {} bytes, expected {want_len}",
+                    "NL34/NL234 expert {expert} (tier={tier_tag}) packed to {} bytes, expected {want_len}",
                     packed.len()
                 )));
             }
@@ -6765,6 +7023,8 @@ impl Qwen4ReopenPlan {
                     | NL4G128_QUANT_TYPE
                     | NL34G256_QUANT_TYPE
                     | NL34G128_QUANT_TYPE
+                    | NL234G256_QUANT_TYPE
+                    | NL234G128_QUANT_TYPE
                     | QWEN4_I64_QUANT_TYPE
             ) {
                 return Err(Qwen4Error::Invalid(format!(
@@ -7021,31 +7281,33 @@ fn validate_non_i64_output_entry_len(
         NL4G128_QUANT_TYPE => {
             validate_quantized_output_len(name, shape, data_len, DType::NL4G128)?;
         }
-        NL34G256_QUANT_TYPE | NL34G128_QUANT_TYPE => {
-            let group_size = if quant_type == NL34G256_QUANT_TYPE {
+        NL34G256_QUANT_TYPE | NL34G128_QUANT_TYPE | NL234G256_QUANT_TYPE | NL234G128_QUANT_TYPE => {
+            let is_234 = matches!(quant_type, NL234G256_QUANT_TYPE | NL234G128_QUANT_TYPE);
+            let group_size = if matches!(quant_type, NL34G256_QUANT_TYPE | NL234G256_QUANT_TYPE) {
                 NL34G256_GROUP_SIZE
             } else {
                 NL34G128_GROUP_SIZE
             };
             let &[e, r, k] = shape else {
                 return Err(Qwen4Error::Invalid(format!(
-                    "{name} NL34 output requires 3D [E, R, K] shape, got {shape:?}"
+                    "{name} NL34/NL234 output requires 3D [E, R, K] shape, got {shape:?}"
                 )));
             };
             let (e, r, k) = (u64::from(e), u64::from(r), u64::from(k));
             if e == 0 || e > 256 || r == 0 || k == 0 || k % group_size != 0 {
                 return Err(Qwen4Error::Invalid(format!(
-                    "{name} NL34 invalid shape [{e}, {r}, {k}]"
+                    "{name} NL34/NL234 invalid shape [{e}, {r}, {k}]"
                 )));
             }
+            let nl2_exp = r * (k / 128) * NL2G128_GROUP_BYTES;
             let nl3_exp = r * (k / 128) * NL3G128_GROUP_BYTES;
             let nl4_exp = r * (k / 128) * NL4G128_GROUP_BYTES;
             let diff = nl4_exp - nl3_exp;
-            let min_len = NL34_HEADER_BYTES + e * nl3_exp;
+            let min_len = NL34_HEADER_BYTES + e * if is_234 { nl2_exp } else { nl3_exp };
             let max_len = NL34_HEADER_BYTES + e * nl4_exp;
             if data_len < min_len || data_len > max_len || (data_len - min_len) % diff != 0 {
                 return Err(Qwen4Error::Invalid(format!(
-                    "{name} NL34 payload is {data_len} bytes, outside valid range [{min_len}, {max_len}] step {diff}"
+                    "{name} NL34/NL234 payload is {data_len} bytes, outside valid range [{min_len}, {max_len}] step {diff}"
                 )));
             }
         }
@@ -9810,7 +10072,9 @@ mod tests {
         let empty_grid = BTreeMap::new();
         let empty_paths = BTreeMap::new();
         let empty_nl4_paths = BTreeMap::new();
+        let empty_nl2_paths = BTreeMap::new();
         let empty_masks = BTreeMap::new();
+        let empty_cold_masks = BTreeMap::new();
         let empty_layer_sets = BTreeMap::new();
 
         // 1. Corrupt E000 SHA must propagate an error (not turn into silent RTN fallback).
@@ -9832,7 +10096,9 @@ mod tests {
             &empty_grid,
             &empty_paths,
             &empty_nl4_paths,
+            &empty_nl2_paths,
             &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &w6_entries,
@@ -9948,7 +10214,9 @@ mod tests {
             &empty_grid,
             &layer_paths,
             &empty_nl4_paths,
+            &empty_nl2_paths,
             &empty_masks,
+            &empty_cold_masks,
             &layer_sets,
             true,
             &w6_entries,
@@ -9978,7 +10246,9 @@ mod tests {
             &empty_grid,
             &empty_paths,
             &empty_nl4_paths,
+            &empty_nl2_paths,
             &empty_masks,
+            &empty_cold_masks,
             &empty_layer_sets,
             true,
             &w3_entries,

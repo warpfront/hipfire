@@ -249,9 +249,9 @@ __device__ __forceinline__ void ep8nl3r_moe(const unsigned long long* __restrict
     if (e < 0 || e >= n_experts) return;
     const unsigned long long raw_ptr = expert_weight_ptrs[e];
     if constexpr (TAG_FILTER == 0) {
-        if ((raw_ptr & 1ULL) != 0ULL) return;
+        if ((raw_ptr & 3ULL) != 0ULL) return;
     } else if constexpr (TAG_FILTER == 1) {
-        if ((raw_ptr & 1ULL) == 0ULL) return;
+        if ((raw_ptr & 3ULL) != 1ULL) return;
     }
     if ((tile % NT) != 0 && expert_tile_ids[tile - 1] == e) return;
     const int tiles_total = m_total >> 4;
@@ -263,7 +263,7 @@ __device__ __forceinline__ void ep8nl3r_moe(const unsigned long long* __restrict
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lr = lane & 15, hi = lane >> 4;
     const int group = blockIdx.x;
     const int rbase = group * 128 + wave * 16;
-    const unsigned char* W = (const unsigned char*)(raw_ptr & ~1ULL);
+    const unsigned char* W = (const unsigned char*)(raw_ptr & ~3ULL);
     ep8nl3_wrow wrow[2];
     wrow[0] = ep8nl3_wrow_of(W, rbase + lr, M, K);
     wrow[1] = ep8nl3_wrow_of(W, rbase + lr + (M >> 1), M, K);
@@ -404,9 +404,9 @@ __device__ __forceinline__ void ep8nl3_moe(const unsigned long long* __restrict_
     if (e < 0 || e >= n_experts) return;
     const unsigned long long raw_ptr = expert_weight_ptrs[e];
     if constexpr (TAG_FILTER == 0) {
-        if ((raw_ptr & 1ULL) != 0ULL) return;
+        if ((raw_ptr & 3ULL) != 0ULL) return;
     } else if constexpr (TAG_FILTER == 1) {
-        if ((raw_ptr & 1ULL) == 0ULL) return;
+        if ((raw_ptr & 3ULL) != 1ULL) return;
     }
     if ((tile % NT) != 0 && expert_tile_ids[tile - 1] == e) return;
     const int tiles_total = m_total >> 4;
@@ -417,7 +417,7 @@ __device__ __forceinline__ void ep8nl3_moe(const unsigned long long* __restrict_
 
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lr = lane & 15, hi = lane >> 4;
     const int rbase = blockIdx.x * 64 + wave * 16;
-    const unsigned char* W = (const unsigned char*)(raw_ptr & ~1ULL);
+    const unsigned char* W = (const unsigned char*)(raw_ptr & ~3ULL);
     ep8nl3_wrow wrow[DOWN ? 1 : 2];
     wrow[0] = ep8nl3_wrow_of(W, rbase + lr, M, K);
     if constexpr (!DOWN) wrow[1] = ep8nl3_wrow_of(W, rbase + lr + (M >> 1), M, K);

@@ -3437,6 +3437,10 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             min_gain,
             &pin,
         ),
+        ("dump-final-streams", Some(model), None, Some(ref_path), Some(output)) => {
+            dump_final_streams(&model, &ref_path, &output, max_chunks, &pin)
+        }
+        ("patch-hfq", Some(model), None, None, None) => patch_hfq_tensors(&model, &probe_specs),
         ("s11ref", Some(model), None, Some(ref_path), Some(output)) => {
             let corpus = corpus.ok_or(
                 "s11ref requires --corpus CORPUS.json (prefix tokens are not stored in S11REF)",
@@ -3585,10 +3589,20 @@ fn load_and_pack_qxc_side(
         (false, "nl3") => DType::NL3G128,
         (true, "nl4") => DType::NL4G256,
         (false, "nl4") => DType::NL4G128,
+        (true, "nl2") => DType::NL234G256,
+        (false, "nl2") => DType::NL234G128,
         _ => return Err(format!("unknown side/codec {side}/{codec_str}")),
     };
     let ldir = dir.join(format!("L{layer:02}"));
     let mut all_out: Vec<u8> = Vec::new();
+    if codec_str == "nl2" {
+        let mut hdr = [0u8; 256];
+        // hot_mask (bytes 0..32) = 0; cold_mask (bytes 32..64) = all 1s for 0..n_experts.
+        for e in 0..n_experts {
+            hdr[32 + (e >> 3)] |= 1u8 << (e & 7);
+        }
+        all_out.extend_from_slice(&hdr);
+    }
     for e in 0..n_experts {
         let path = ldir.join(format!("E{e:03}.qxc"));
         if !path.exists() {
@@ -3605,6 +3619,7 @@ fn load_and_pack_qxc_side(
                 "w6" => count / 2 + count / 4 + groups * 2,
                 "nl3" => groups * 48 + groups * 4 + groups * 2,
                 "nl4" => groups * 64 + groups * 4 + groups * 2,
+                "nl2" => groups * 32 + groups * 4 + groups * 2,
                 _ => unreachable!(),
             };
             all_out.resize(all_out.len() + byte_len, 0u8);
@@ -3634,6 +3649,7 @@ fn load_and_pack_qxc_side(
                 2 => groups * 2 + count / 2 + count / 8,
                 1 => groups * 2 + count / 2 + count / 4,
                 6 | 7 => groups * 2 + count / 2 + groups * 4,
+                8 => groups * 2 + count / 4 + groups * 4,
                 _ => groups * 2 + count / 2,
             }
         };
@@ -3801,6 +3817,18 @@ fn load_and_pack_qxc_side(
                 let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
                 let mut out = Vec::with_capacity(count / 2 + groups * 4 + groups * 2);
                 out.extend_from_slice(nibs);
+                out.extend_from_slice(subs);
+                out.extend_from_slice(scales_bytes);
+                out
+            }
+            "nl2" => {
+                if c != 8 {
+                    return Err(format!("expected NL2 codec=8 in {}, got {c}", path.display()));
+                }
+                let codes = &buf[off..off + count / 4];
+                let subs = &buf[off + count / 4..off + count / 4 + groups * 4];
+                let mut out = Vec::with_capacity(count / 4 + groups * 4 + groups * 2);
+                out.extend_from_slice(codes);
                 out.extend_from_slice(subs);
                 out.extend_from_slice(scales_bytes);
                 out
@@ -4350,6 +4378,169 @@ fn greedy_gate(
         live_kld - base_kld,
         output.display()
     );
+    Ok(())
+}
+
+/// Dump final residual streams `[N_scored, wide]` (BF16), compact teacher top-K
+/// targets `teacher.bin`, and resident `final_hyper` + `lm_head` weights into
+/// `output` directory for external pure-HIP end-to-end KL tuning.
+fn dump_final_streams(
+    model: &Path,
+    ref_path: &Path,
+    output: &Path,
+    max_chunks: Option<usize>,
+    pin: &HotsetPin,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let reference = KldRef::open(ref_path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(ref_path).map_err(|e| e.to_string())?;
+    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let h = &reference.header;
+    let (n_ctx, window) = (h.n_ctx, h.window);
+    let n_chunk = h.n_chunk.min(max_chunks.unwrap_or(h.n_chunk));
+    let tokens = reference.tokens(&mmap).map_err(|e| e.to_string())?;
+    let (from, to) = (window.score_from, window.score_to);
+    let scored_per_chunk = to - from;
+    let total_scored = n_chunk * scored_per_chunk;
+
+    const KLD_S1_MAX_SEQ: usize = hipfire_arch_qwen4::slowlink_admission::S1_WINDOW_ROWS;
+    let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
+    let mut m = Model::load_for_route(model, max_seq, n_ctx, None, pin, false)?;
+    std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
+    if !output.join("lm_head.raw").exists() {
+        m.bundle.dump_final_hyper_and_lm_head(&m.gpu, output)?;
+    }
+
+    let wide = m.bundle.config.hidden_size * m.bundle.config.hc_count;
+    let mut streams_f = std::io::BufWriter::new(
+        std::fs::File::create(output.join("streams.bf16")).map_err(|e| e.to_string())?,
+    );
+    let mut teacher_f = std::io::BufWriter::new(
+        std::fs::File::create(output.join("teacher.bin")).map_err(|e| e.to_string())?,
+    );
+
+    let (mut kld_sum, mut top1, mut scored) = (0.0f64, 0usize, 0usize);
+    let t0 = Instant::now();
+    for c in 0..n_chunk {
+        let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+        let mut rows = m.chunk_logits(chunk, Prefill::Whole)?;
+        let chunk_streams = m.bundle.download_final_streams_bf16(&m.gpu, chunk.len())?;
+        // Write scored rows [from..to)
+        let s_slice = &chunk_streams[from * wide..to * wide];
+        let s_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(s_slice.as_ptr() as *const u8, s_slice.len() * 2)
+        };
+        streams_f.write_all(s_bytes).map_err(|e| e.to_string())?;
+
+        rows.truncate(to * m.vocab);
+        rows.drain(..from * m.vocab);
+        for i in 0..scored_per_chunk {
+            let b = reference.block(&mmap, c, i).map_err(|e| e.to_string())?;
+            let tb = TopKBlock {
+                residual_logprob: b.residual_logprob,
+                top: b.top.to_vec(),
+            };
+            let row = &rows[i * m.vocab..(i + 1) * m.vocab];
+            kld_sum += kld_from_block(&tb, row).map_err(|e| e.to_string())?;
+            let argmax = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(idx, _)| idx as u32);
+            top1 += usize::from(argmax == Some(b.top[0].0));
+            scored += 1;
+
+            // teacher.bin record: f32 res_logp, u32 k, [u32 id; 256], [f32 logp; 256]
+            let res_f32 = b.residual_logprob as f32;
+            teacher_f.write_all(&res_f32.to_le_bytes()).map_err(|e| e.to_string())?;
+            let mut ids = [0u32; 256];
+            let mut lps = [-1e30f32; 256];
+            let kk = b.top.len().min(256);
+            for j in 0..kk {
+                ids[j] = b.top[j].0;
+                lps[j] = b.top[j].1;
+            }
+            for x in &ids {
+                teacher_f.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+            for x in &lps {
+                teacher_f.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+        if (c + 1) % 32 == 0 || c + 1 == n_chunk {
+            eprintln!(
+                "dump-final-streams: {}/{n_chunk} chunks ({scored}/{total_scored} tok) KLD={:.6} top1={:.4} ({:.1}s)",
+                c + 1,
+                kld_sum / scored as f64,
+                top1 as f64 / scored as f64,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    streams_f.flush().map_err(|e| e.to_string())?;
+    teacher_f.flush().map_err(|e| e.to_string())?;
+    let meta = serde_json::json!({
+        "n_tokens": scored,
+        "n_chunks": n_chunk,
+        "wide": wide,
+        "hidden": m.bundle.config.hidden_size,
+        "branches": m.bundle.config.hc_count,
+        "low_rank": m.bundle.config.hc_lowrank,
+        "vocab": m.vocab,
+        "base_kld": kld_sum / scored as f64,
+        "base_top1": top1 as f64 / scored as f64,
+    });
+    std::fs::write(
+        output.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap() + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Patch raw tensor payloads in-place inside an existing HFQ container.
+/// Each `--spec` is `TENSOR_NAME:RAW_FILE_PATH` (exact byte length verified).
+fn patch_hfq_tensors(model: &Path, specs: &[String]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    if specs.is_empty() {
+        return Err("patch-hfq requires at least one --spec TENSOR_NAME:RAW_FILE".into());
+    }
+    let hfq = hipfire_runtime::hfq::HfqFile::open(model)
+        .map_err(|e| format!("open {}: {e}", model.display()))?;
+    let mut patches: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    for spec in specs {
+        let (tname, fpath) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("bad --spec `{spec}`: expected TENSOR_NAME:RAW_FILE"))?;
+        let info = hfq
+            .tensor_infos()
+            .iter()
+            .find(|t| t.name == tname)
+            .ok_or_else(|| format!("tensor `{tname}` not found in {}", model.display()))?;
+        let data = std::fs::read(fpath).map_err(|e| format!("read {fpath}: {e}"))?;
+        if data.len() != info.data_size {
+            return Err(format!(
+                "tensor `{tname}` size mismatch: patch {} != hfq {}",
+                data.len(),
+                info.data_size
+            ));
+        }
+        patches.push((tname.to_string(), info.data_offset as u64, data));
+    }
+    drop(hfq);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(model)
+        .map_err(|e| format!("open rw {}: {e}", model.display()))?;
+    for (tname, off, data) in patches {
+        f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        f.write_all(&data).map_err(|e| e.to_string())?;
+        eprintln!("patch-hfq: wrote `{tname}` ({} bytes at offset {off})", data.len());
+    }
+    f.sync_all().map_err(|e| e.to_string())?;
     Ok(())
 }
 

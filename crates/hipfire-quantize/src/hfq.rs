@@ -87,6 +87,8 @@ impl QuantType {
             71 => Some(Self::NL4G128),
             72 => Some(Self::NL34G256),
             73 => Some(Self::NL34G128),
+            74 => Some(Self::NL234G256),
+            75 => Some(Self::NL234G128),
             131 => Some(Self::MQ3I4G128R256),
             132 => Some(Self::MQ3I4G128R128),
             133 => Some(Self::MQ2I4G128R256),
@@ -299,6 +301,10 @@ pub(crate) enum QuantType {
     NL34G256 = 72,
     /// NL34-G128 (qt=73): FWHT-128 per-expert mixed NL3/NL4 (256B mask header + tight per-expert NL3/NL4 slabs).
     NL34G128 = 73,
+    /// NL234-G256 (qt=74): FWHT-256 per-expert 3-tier mixed NL2/NL3/NL4 (256B mask header + tight NL2/NL3/NL4 slabs).
+    NL234G256 = 74,
+    /// NL234-G128 (qt=75): FWHT-128 per-expert 3-tier mixed NL2/NL3/NL4 (256B mask header + tight NL2/NL3/NL4 slabs).
+    NL234G128 = 75,
     /// MQ3-I4 gate/up (qt=131, DESIGN F1/F2): W3 grid ±{1,3,5,7} (3-bit planar
     /// codes) + per-128 f16 scales, R256 FWHT (seeds 42/1042). Tensor bytes are
     /// `[codes plane M*K*3/8][scales plane M*K/128 f16]`. Typed-qwen4 expert

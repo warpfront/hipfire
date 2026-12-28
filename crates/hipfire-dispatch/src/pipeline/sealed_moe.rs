@@ -1296,12 +1296,23 @@ struct LiveMoeBinding {
 }
 
 /// The live gate/up and down buffer pointers of `experts`, in order.
-/// For `NL34` mixed-precision experts (recorded on the table's resource dtype),
-/// bit 0 carries the hot-NL4 tag (`1` when the expert's byte capacity exceeds
-/// the cold NL3 slab `m * (k / 128) * 54`).
-fn live_entry_ptr(w: &LiveWeightIdentity, is_nl34: bool) -> usize {
+/// For `NL34` / `NL234` mixed-precision experts (recorded on the table's resource dtype),
+/// bits `[1:0]` carry the codec tag (`0` = NL3 54 B/128, `1` = NL4 70 B/128, `2` = NL2 38 B/128).
+fn live_entry_ptr(w: &LiveWeightIdentity, is_nl34: bool, is_nl234: bool) -> usize {
     let nl3_bytes = w.m.saturating_mul(w.k / 128).saturating_mul(54);
-    let tag = usize::from(is_nl34 && w.buffer.byte_capacity > nl3_bytes);
+    let tag = if is_nl234 {
+        if w.buffer.byte_capacity > nl3_bytes {
+            1usize
+        } else if w.buffer.byte_capacity < nl3_bytes {
+            2usize
+        } else {
+            0usize
+        }
+    } else if is_nl34 && w.buffer.byte_capacity > nl3_bytes {
+        1usize
+    } else {
+        0usize
+    };
     w.buffer.ptr | tag
 }
 
@@ -1314,23 +1325,28 @@ fn live_entry_ptrs(
             .iter()
             .enumerate()
             .map(|(i, (gate_up, _))| {
-                let is_nl34 = table
+                let dt = table
                     .experts
                     .get(i)
                     .and_then(|m| m.resources().gate_up())
-                    .is_some_and(|r| r.dtype().is_nl34());
-                live_entry_ptr(gate_up, is_nl34)
+                    .map(|r| r.dtype());
+                live_entry_ptr(
+                    gate_up,
+                    dt.is_some_and(DType::is_nl34),
+                    dt.is_some_and(DType::is_nl234),
+                )
             })
             .collect(),
         experts
             .iter()
             .enumerate()
             .map(|(i, (_, down))| {
-                let is_nl34 = table
-                    .experts
-                    .get(i)
-                    .is_some_and(|m| m.resources().down().dtype().is_nl34());
-                live_entry_ptr(down, is_nl34)
+                let dt = table.experts.get(i).map(|m| m.resources().down().dtype());
+                live_entry_ptr(
+                    down,
+                    dt.is_some_and(DType::is_nl34),
+                    dt.is_some_and(DType::is_nl234),
+                )
             })
             .collect(),
     )
@@ -6301,8 +6317,13 @@ fn validate_resource_header(
         }
     }
     let rows = checked_product(&shape[..shape.len() - 1], "expert source row count")?;
+    let min_row_stride = if dtype.is_nl234() {
+        (shape.last().copied().unwrap_or(0) / 128) * 38
+    } else {
+        row_stride
+    };
     let minimum = rows
-        .checked_mul(row_stride)
+        .checked_mul(min_row_stride)
         .ok_or_else(|| invalid(format!("expert source '{source_name}' row range overflows")))?;
     if encoded_bytes < minimum {
         return Err(invalid(format!(

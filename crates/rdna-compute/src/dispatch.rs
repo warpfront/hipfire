@@ -1079,6 +1079,10 @@ pub enum DType {
     NL34G256,
     /// NL34-G128 (qt=73): per-expert mixed NL3/NL4 down (256 B mask header + variable per-expert slabs).
     NL34G128,
+    /// NL234-G256 (qt=74): per-expert 3-tier mixed NL2/NL3/NL4 gate/up (256 B dual-mask header + tight slabs).
+    NL234G256,
+    /// NL234-G128 (qt=75): per-expert 3-tier mixed NL2/NL3/NL4 down (256 B dual-mask header + tight slabs).
+    NL234G128,
 }
 
 impl DType {
@@ -1162,7 +1166,9 @@ impl DType {
             | DType::NL4G256
             | DType::NL4G128
             | DType::NL34G256
-            | DType::NL34G128 => 1, // byte-level
+            | DType::NL34G128
+            | DType::NL234G256
+            | DType::NL234G128 => 1, // byte-level
         }
     }
 
@@ -1301,6 +1307,11 @@ impl DType {
         matches!(self, DType::NL34G256 | DType::NL34G128)
     }
 
+    /// Whether this is a per-expert 3-tier mixed NL2/NL3/NL4 format (`NL234G256` qt=74, `NL234G128` qt=75).
+    pub fn is_nl234(self) -> bool {
+        matches!(self, DType::NL234G256 | DType::NL234G128)
+    }
+
     /// The shipped-layout dtype a drop-zero planar dtype was repacked from
     /// (`MQ4G256V2P` -> `MQ4G256V2`, `MQ4G128V2P` -> `MQ4G128V2`); every other
     /// dtype is returned unchanged. Route resolution reads the canonical
@@ -1314,7 +1325,8 @@ impl DType {
             | DType::W2G256
             | DType::NL3G256
             | DType::NL4G256
-            | DType::NL34G256 => DType::MQ4G256V2,
+            | DType::NL34G256
+            | DType::NL234G256 => DType::MQ4G256V2,
             DType::MQ4G128V2P
             | DType::W6G128
             | DType::W5G128
@@ -1322,7 +1334,8 @@ impl DType {
             | DType::W2G128
             | DType::NL3G128
             | DType::NL4G128
-            | DType::NL34G128 => DType::MQ4G128V2,
+            | DType::NL34G128
+            | DType::NL234G128 => DType::MQ4G128V2,
             other => other,
         }
     }
@@ -1871,6 +1884,8 @@ pub enum Qwen4ExpertLayout {
     Nl4,
     /// Per-expert mixed NL3/NL4 `NL34G256` / `NL34G128` (qt72/qt73; bit-0 pointer tag = is_nl4).
     Nl34,
+    /// Per-expert 3-tier mixed NL2/NL3/NL4 `NL234G256` / `NL234G128` (qt74/qt75; bits [1:0] = 0:NL3, 1:NL4, 2:NL2).
+    Nl234,
 }
 
 impl Qwen4ExpertLayout {
@@ -1885,11 +1900,12 @@ impl Qwen4ExpertLayout {
             DType::NL3G256 | DType::NL3G128 => Self::Nl3,
             DType::NL4G256 | DType::NL4G128 => Self::Nl4,
             DType::NL34G256 | DType::NL34G128 => Self::Nl34,
+            DType::NL234G256 | DType::NL234G128 => Self::Nl234,
             _ => Self::Mq4,
         }
     }
 
-    /// Whether this layout uses a non-MQ4 codec (`W2`, `W3`, `W5`, `W6`, `NL3`, `NL4`, or `NL34`).
+    /// Whether this layout uses a non-MQ4 codec (`W2`, `W3`, `W5`, `W6`, `NL3`, `NL4`, `NL34`, or `NL234`).
     pub const fn is_non_mq4(self) -> bool {
         matches!(
             self,
@@ -1900,6 +1916,7 @@ impl Qwen4ExpertLayout {
                 | Self::Nl3
                 | Self::Nl4
                 | Self::Nl34
+                | Self::Nl234
         )
     }
 }
