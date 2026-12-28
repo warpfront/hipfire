@@ -3000,7 +3000,7 @@ pub fn is_vmm_batch_request_eligible(
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !lane_request_shape_ok(msg, m, false, false) {
+    if !staged || !lane_request_shape_ok(msg, m, false, false, false) {
         return false;
     }
     // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
@@ -3055,12 +3055,15 @@ pub(crate) fn request_tools_batchable(msg: &serde_json::Value) -> bool {
 
 /// The request checks every lane route shares: a text chat without tools,
 /// images (unless `images`), logprobs, budget alerts or an invalid stop, on
-/// a load without adaptive KV.
+/// a load without adaptive KV. `allow_image` lifts only the image refusal:
+/// the Qwen4 promotion permit uses it for an image turn whose fn-lane route
+/// carries the mRoPE state (HIPF-1625). Lane admission still passes false.
 fn lane_request_shape_ok(
     msg: &serde_json::Value,
     m: &LoadedModel,
     multi_turn_without_jinja: bool,
     images: bool,
+    allow_image: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg) && !images;
     let has_tools = !request_tools_batchable(msg);
@@ -3078,7 +3081,7 @@ fn lane_request_shape_ok(
         .unwrap_or(false);
     shape_ok
         && !has_tools
-        && !has_image
+        && (allow_image || !has_image)
         && stop_ok
         && !logprobs
         && m.kv_adaptive.is_none()
@@ -3128,7 +3131,7 @@ fn engine_lane_request_eligible_with(
         .is_some_and(|s| s.engine_lanes_take_images())
         && explicit
         && !request_sets_min_tokens(msg);
-    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
+    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images, false)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
         return false;
@@ -3829,12 +3832,22 @@ pub fn arm_promotion(
     // admission; a running singleton's RNG/sampler state is not imported.
     // A singleton promoted into a lane keeps no `min_tokens` count: such a
     // request stays on the singleton for its whole run.
+    // A Qwen4 image turn may promote: the fn-lane route carries its mRoPE
+    // state (HIPF-1625), so the image refusal of lane admission does not
+    // apply to the promotion permit. Every other shape check still applies,
+    // and admission of a new image request into a lane stays closed.
+    let image_promotion = serve_continuous_batch
+        && continuous_batch_size > 1
+        && hipfire_engine::prompt::wire_has_image(msg)
+        && m.qwen4().is_some_and(|b| b.lanes().is_some())
+        && lane_request_shape_ok(msg, m, false, false, true);
     let permit = (armed
         && !request_sets_min_tokens(msg)
         && m.qwen4().is_none_or(|b| {
             b.lanes().is_some() && qwen4_lane_promotion_supported(b.lane_topology())
         })
-        && is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
+        && (is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
+            || image_promotion)
         && (sampling.temp <= 0.0
             || (m.qwen4().is_none()
                 && vmm_sampled_lane(msg, m, &sampling) == Some(VmmLaneDecode::Ar))))
@@ -9641,7 +9654,7 @@ mod tests {
             let m = msg(tools.clone());
             assert_eq!(request_tools_batchable(&m), batches, "{tools:?}");
             assert_eq!(
-                lane_request_shape_ok(&m, &model, true, false),
+                lane_request_shape_ok(&m, &model, true, false, false),
                 batches,
                 "{tools:?}"
             );
