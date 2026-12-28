@@ -825,15 +825,52 @@ pub fn glimmer_lm_head_picks(
     logits_scratch: &GpuTensor,
     logits_batch: &GpuTensor,
     argmax_batch: &GpuTensor,
-    mut logits_out: Option<&mut Vec<f32>>,
+    logits_out: Option<&mut Vec<f32>>,
 ) -> Result<Vec<u32>, String> {
+    glimmer_lm_head_device(
+        gpu,
+        cfg,
+        weights,
+        hidden_batch,
+        batch,
+        logits_scratch,
+        logits_batch,
+        argmax_batch,
+        logits_out,
+    )?;
+    if batch == 0 {
+        return Ok(Vec::new());
+    }
+    let mut host_idx = vec![0i32; batch];
+    let bytes: &mut [u8] =
+        unsafe { std::slice::from_raw_parts_mut(host_idx.as_mut_ptr() as *mut u8, batch * 4) };
+    gpu.hip
+        .memcpy_dtoh(bytes, &argmax_batch.sub_offset(0, batch).buf)
+        .map_err(|e| format!("glimmer lm_head_picks argmax dtoh: {e:?}"))?;
+    Ok(host_idx.into_iter().map(|v| v as u32).collect())
+}
+
+/// The device part of [`glimmer_lm_head_picks`]: the picks stay in
+/// `argmax_batch[..batch]` (the engine lane store reads them back itself).
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_lm_head_device(
+    gpu: &mut Gpu,
+    cfg: &GlimmerConfig,
+    weights: &GlimmerWeights,
+    hidden_batch: &GpuTensor,
+    batch: usize,
+    logits_scratch: &GpuTensor,
+    logits_batch: &GpuTensor,
+    argmax_batch: &GpuTensor,
+    mut logits_out: Option<&mut Vec<f32>>,
+) -> Result<(), String> {
     let dim = cfg.dim;
     let vocab = cfg.vocab_size;
     if batch == 0 {
         if let Some(sink) = logits_out.as_mut() {
             sink.clear();
         }
-        return Ok(Vec::new());
+        return Ok(());
     }
     if batch > GLIMMER_MAX_SPEC_BLOCK {
         return Err(format!(
@@ -903,13 +940,7 @@ pub fn glimmer_lm_head_picks(
                 .map_err(|e| format!("glimmer lm_head_picks argmax row {i}: {e:?}"))?;
         }
     }
-    let mut host_idx = vec![0i32; batch];
-    let bytes: &mut [u8] =
-        unsafe { std::slice::from_raw_parts_mut(host_idx.as_mut_ptr() as *mut u8, batch * 4) };
-    gpu.hip
-        .memcpy_dtoh(bytes, &argmax_view.buf)
-        .map_err(|e| format!("glimmer lm_head_picks argmax dtoh: {e:?}"))?;
-    Ok(host_idx.into_iter().map(|v| v as u32).collect())
+    Ok(())
 }
 
 /// Apply Muse Glimmer's raw untied `lm_head` projection over `batch`
