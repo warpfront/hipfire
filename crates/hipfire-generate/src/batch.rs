@@ -7113,7 +7113,61 @@ mod tests {
         use hipfire_runtime::multi_gpu::Gpus;
         use hipfire_runtime::spec::Speculator;
 
-        struct StubLaneModel;
+        struct StubLaneModel {
+            windows: bool,
+        }
+
+        struct Dflash2Stub;
+        impl Speculator for Dflash2Stub {
+            fn prefill(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: &[u32],
+                _: &[u32],
+                _: usize,
+                _: bool,
+                _: Option<usize>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<hipfire_runtime::spec::PrefillOutcome, String> {
+                unreachable!()
+            }
+            fn step(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                _: &mut dyn hipfire_runtime::spec::SpecTarget,
+                _: usize,
+                _: u32,
+                _: &[u32],
+                _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+                _: f32,
+                _: usize,
+            ) -> Result<hipfire_runtime::spec::SpecStep, String> {
+                unreachable!()
+            }
+            fn reset(&mut self, _: &mut rdna_compute::Gpu) -> Result<(), String> {
+                Ok(())
+            }
+            fn block_size(&self) -> usize {
+                4
+            }
+            fn ctx_capacity(&self) -> usize {
+                1 << 20
+            }
+            fn free(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+            fn name(&self) -> &'static str {
+                "dflash2"
+            }
+            fn supports_temp_verify(&self) -> bool {
+                true
+            }
+            fn supports_chain_nucleus_verify(&self) -> bool {
+                true
+            }
+            fn supports_penalties(&self) -> bool {
+                true
+            }
+        }
         impl MeshLanes for StubLaneModel {
             fn lane_capacity(&self) -> usize {
                 4
@@ -7153,7 +7207,7 @@ mod tests {
             }
             fn free_lane(&mut self, _: u64) {}
             fn windows(&self) -> bool {
-                false
+                self.windows
             }
         }
         impl hipfire_runtime::arch_model::ArchModel for StubLaneModel {
@@ -7208,7 +7262,7 @@ mod tests {
             None,
             None,
         );
-        model.state = Some(Box::new(StubLaneModel));
+        model.state = Some(Box::new(StubLaneModel { windows: false }));
         model.speculator = Some(Box::new(hipfire_runtime::spec_ngram::ChainSpeculator::new(
             hipfire_runtime::spec_ngram::NgramDrafter::new(1, 4),
             4,
@@ -7236,6 +7290,34 @@ mod tests {
         assert_eq!(ack["continuous_batch_spec_requested"], true);
         assert_eq!(ack["continuous_batch_spec"], false);
         assert_eq!(ack["continuous_batch_spec_mode"], "off");
+        assert_eq!(ack["continuous_batch_row_budget"], 64);
+        assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
+        assert_eq!(ack["continuous_batch_exact"], true);
+        assert_eq!(ack["continuous_batch_exact_greedy"], true);
+
+        model.state = Some(Box::new(StubLaneModel { windows: true }));
+        model.speculator = Some(Box::new(Dflash2Stub));
+        let ack = vmm_engine_lane_ack(
+            &serde_json::json!({"type": "loaded"}).to_string(),
+            &mut model,
+            VmmBatchParams {
+                spec: true,
+                nonexact: false,
+                sampled: false,
+                max_batch_tokens: 128,
+                prefill_min_tokens: 1,
+                lane_prefill_step_ms: 0,
+            },
+            4,
+            64,
+        )
+        .expect("staged DFlash2 engine lanes must report an ack");
+        let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
+
+        assert_eq!(ack["continuous_batch_spec"], true);
+        assert_eq!(ack["continuous_batch_spec_mode"], "dflash2");
+        assert_eq!(ack["continuous_batch_exact"], true);
+        assert_eq!(ack["continuous_batch_exact_greedy"], true);
         assert_eq!(ack["continuous_batch_row_budget"], 64);
         assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
     }

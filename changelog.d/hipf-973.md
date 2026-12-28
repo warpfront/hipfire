@@ -4,7 +4,8 @@
   forward across AR requests or greedy DFlash2 windows. Each lane keeps its
   own latent cache, recurrent state and convolution history. Exact requests
   use the singleton path. The default loop stays on legacy.
-- After a Raon decode, verify or trim error, the engine drains submitted
-  work before slot reuse. A failed drain quarantines the runner.
+- After a Raon decode, verify or trim error, the engine synchronizes the
+  device without resetting a peer's prompt. A failed drain quarantines
+  both the device and the runner.
 - Raon and Qwen4 now discard DFlash2 feature rows past a stop before
   the next draft on that lane.

@@ -22,6 +22,10 @@ pub(crate) struct RaonLanes {
     pub snapshots: Vec<RaonStateSnapshot>,
     pub verify_rows: usize,
     pub spans: Vec<(usize, usize, usize)>,
+    #[cfg(test)]
+    singleton_calls: Vec<usize>,
+    #[cfg(test)]
+    packed_forward_calls: usize,
 }
 
 impl RaonLanes {
@@ -196,6 +200,10 @@ impl PackedTarget for RaonBundle {
         tokens: &[u32],
         hidden: Option<&GpuTensor>,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.lanes.packed_forward_calls += 1;
+        }
         let capture = match hidden {
             Some(dst) => Some(DflashCapture {
                 layers: self.spec.layers().ok_or("Raon DFlash2 capture not armed")?,
@@ -244,6 +252,8 @@ impl PackedTarget for RaonBundle {
         token: u32,
         position: usize,
     ) -> Result<&GpuTensor, String> {
+        #[cfg(test)]
+        self.lanes.singleton_calls.push(lane);
         let slot = self
             .lanes
             .states

@@ -243,6 +243,8 @@ fn exact_decode_matches_singleton(
     expected: [(Vec<f32>, StateImage); 2],
 ) {
     let vocab = bundle.config.vocab;
+    bundle.lanes.singleton_calls.clear();
+    bundle.lanes.packed_forward_calls = 0;
     let output = gpu
         .zeros(&[2 * vocab], DType::F32)
         .expect("allocate exact decode head");
@@ -263,6 +265,15 @@ fn exact_decode_matches_singleton(
         active_mask: 0b11,
     };
     packed::decode(bundle, gpu, &tokens, &rows).expect("exact packed AR decode");
+    assert_eq!(
+        bundle.lanes.singleton_calls.as_slice(),
+        decode_row_slots.as_slice(),
+        "exact decode must call singleton once for each expected lane",
+    );
+    assert_eq!(
+        bundle.lanes.packed_forward_calls, 0,
+        "exact decode must not use the packed forward path",
+    );
     let logits = gpu
         .download_f32(&output)
         .expect("download exact decode logits");
