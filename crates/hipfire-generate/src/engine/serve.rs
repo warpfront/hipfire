@@ -66,7 +66,7 @@ pub fn drive(
     sched: &mut ContinuousBatchScheduler,
     gpu: &mut rdna_compute::Gpu,
     m: &mut LoadedModel,
-    max_batch_tokens: usize,
+    params: Option<VmmBatchParams>,
     route: GenerationRoute,
     stdout: &mut Stdout,
     inbox: &mut DaemonInbox,
@@ -84,13 +84,13 @@ pub fn drive(
             route == GenerationRoute::Qwen4Ar
                 && m.speculator.as_ref().is_some_and(|d| d.name() == "mtp"),
         ),
-        max_batch_tokens,
+        max_batch_tokens: params.map_or(sched.max_batch, |p| p.max_batch_tokens),
         route,
         gpu_arch: gpu.arch.clone(),
         poisoned: false,
         handoffs: Vec::new(),
         sep_prefill_tick: None,
-        slices: Slices::new(params.lane_prefill_step_ms),
+        slices: Slices::new(params.map_or(0, |p| p.lane_prefill_step_ms)),
     };
     let result = super::run::on_load_mesh(m, gpu, n_layers, |m, runner, gpus| {
         let result = driver.serve(sched, m, runner, gpus, stdout, inbox);

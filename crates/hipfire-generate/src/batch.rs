@@ -3855,8 +3855,7 @@ pub fn drive_staged_continuous_batch(
     inbox: &mut DaemonInbox,
 ) -> Result<(), BatchDriveError> {
     if let Some(route) = engine_lanes_route(m) {
-        let rows = vmm_batch.map_or(sched.max_batch, |params| params.max_batch_tokens);
-        return crate::engine::serve::drive(sched, gpu, m, rows, route, stdout, inbox);
+        return crate::engine::serve::drive(sched, gpu, m, vmm_batch, route, stdout, inbox);
     }
     if m.qwen4().is_some() {
         return match vmm_batch {
