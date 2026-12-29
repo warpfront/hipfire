@@ -1381,6 +1381,21 @@ pub trait Speculator {
         None
     }
 
+    /// Swap the committed draft context of the resident request with `lane`'s
+    /// ([`crate::dspark_core::CommittedWindowDrafter`]). `Some(position)`: a
+    /// park; the resident context must hold `position` rows, and the resident
+    /// starts its next request on `lane`'s context, reset first. `None`: the
+    /// swap back of a refused park. Every check runs before the swap. Default:
+    /// this speculator has no committed context.
+    fn swap_committed_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+        _lane: &mut crate::dspark_core::CommittedLane,
+        _position: Option<usize>,
+    ) -> Result<(), String> {
+        Err("this speculator has no committed draft context".into())
+    }
+
     /// The raw target logit row (full vocabulary, before penalties and
     /// truncation) that produced token `index` of the most recent emission:
     /// index 0 is the prefill's first token right after [`Self::prefill`],
@@ -2004,6 +2019,16 @@ pub trait MtpDrafter {
     ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
         None
     }
+
+    /// [`Speculator::swap_committed_lane`] of this drafter.
+    fn mtp_swap_committed_lane(
+        &mut self,
+        _gpu: &mut Gpu,
+        _lane: &mut crate::dspark_core::CommittedLane,
+        _position: Option<usize>,
+    ) -> Result<(), String> {
+        Err("this drafter has no committed draft context".into())
+    }
 }
 
 /// Generic adapter driving any [`MtpDrafter`] through the [`Speculator`]
@@ -2224,6 +2249,15 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         gpu: &mut Gpu,
     ) -> Option<Result<Box<dyn crate::lane_store::LaneDrafter>, String>> {
         self.arch.mtp_fork_lane(gpu)
+    }
+
+    fn swap_committed_lane(
+        &mut self,
+        gpu: &mut Gpu,
+        lane: &mut crate::dspark_core::CommittedLane,
+        position: Option<usize>,
+    ) -> Result<(), String> {
+        self.arch.mtp_swap_committed_lane(gpu, lane, position)
     }
 
     fn requires_greedy(&self) -> bool {

@@ -260,6 +260,16 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
         }
     }
 
+    /// A target over a forward whose state already holds `position` committed
+    /// rows: an engine batch lends the target for one call at a time
+    /// ([`ArchModel::with_spec_target`]), so each loan resumes the request.
+    pub fn at(fwd: F, position: usize) -> Self {
+        Self {
+            position,
+            ..Self::new(fwd)
+        }
+    }
+
     pub fn forward(&mut self) -> &mut F {
         &mut self.fwd
     }
@@ -782,7 +792,7 @@ pub struct BundleTapForward<B = Box<Inkling2Bundle>> {
 
 /// The exact-window sites of the copy lane: every site on its N-row tile
 /// (each bit-equal to the one-row C1 site, `B3-REPORT`).
-const COPY_WINDOW_SITES: WindowSites = WindowSites {
+pub(crate) const COPY_WINDOW_SITES: WindowSites = WindowSites {
     dense: true,
     experts: true,
     head: true,
@@ -898,6 +908,28 @@ impl<B: DerefMut<Target = Inkling2Bundle>> BundleTapForward<B> {
     }
 }
 
+/// One tapped committed row: the served decode, or the eager one with engine
+/// lanes staged, so a resident row and a lane row are the same C1 (as the AR
+/// lanes decode, [`crate::mesh_family`]).
+fn tapped_row(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token: u32,
+    position: usize,
+    logits: &mut Vec<f32>,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    if bundle
+        .gpu_state
+        .as_ref()
+        .is_some_and(|gs| gs.lanes.is_some())
+    {
+        *logits = crate::gpu_prefill::forward_decode_gpu_taps(bundle, gpu, token, position, taps)?;
+        return Ok(());
+    }
+    forward_plain_ar_gpu_taps(bundle, gpu, token, position, logits, taps)
+}
+
 impl<B: DerefMut<Target = Inkling2Bundle>> InklingTapForward for BundleTapForward<B> {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         &mut *self.bundle
@@ -912,7 +944,7 @@ impl<B: DerefMut<Target = Inkling2Bundle>> InklingTapForward for BundleTapForwar
     ) -> Result<u32, String> {
         self.close_window()?;
         let mut logits = Vec::new();
-        forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, &mut logits, taps)?;
+        tapped_row(&mut self.bundle, gpu, token, position, &mut logits, taps)?;
         Ok(hipfire_runtime::llama::argmax(&logits))
     }
 
@@ -970,7 +1002,7 @@ impl<B: DerefMut<Target = Inkling2Bundle>> InklingTapForward for BundleTapForwar
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
         self.close_window()?;
-        forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, logits, taps)
+        tapped_row(&mut self.bundle, gpu, token, position, logits, taps)
     }
 
     fn take_last_logits(&mut self) -> Option<Vec<f32>> {

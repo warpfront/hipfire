@@ -44,15 +44,17 @@ use crate::dspark_body::{
 use crate::dspark_weights::InklingDsparkTargetIdentity;
 use crate::gpu::Inkling2GpuWeights;
 use hipfire_runtime::dflash::{
-    draft_forward_based, propose_candidates_device_penalized_traced, ring_segments,
+    draft_forward_based, propose_candidates_selector_traced_with_vocab, ring_segments,
     selector_readback_device, DflashConfig, DflashScratch, DflashWeights, ProposalBlock,
-    SelectorScoring, SelectorTrace,
+    SelectorLogits, SelectorScoring, SelectorTrace,
 };
 use hipfire_runtime::dspark_core::{DraftPick, DraftResult, DsparkCommittedBody, DsparkTapSchema};
 use hipfire_runtime::hfq::HfqFile;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use serde_json::Value;
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Manifest schema this producer binds.
 pub const MANIFEST_SCHEMA: &str = "spec2-dflash2-identity/1";
@@ -422,10 +424,16 @@ fn alloc_head_tensors(
     built
 }
 
-pub struct InklingDflash2Producer {
+pub struct InklingDflash2SharedWeights {
     manifest: InklingDflash2Manifest,
     config: DflashConfig,
     weights: DflashWeights,
+    window: usize,
+    position_capacity: usize,
+}
+
+pub struct InklingDflash2State {
+    shared: Arc<InklingDflash2SharedWeights>,
     scratch: DflashScratch,
     head: PackedTargetHead,
     /// `[K_MAX, HIDDEN]` mask rows (identical), copied under the seed row.
@@ -434,11 +442,35 @@ pub struct InklingDflash2Producer {
     logits: GpuTensor,
     /// `[K_MAX, PADDED_VOCAB]`, allocated by the padded-vocab control only.
     logits_padded: Option<GpuTensor>,
-    window: usize,
-    position_capacity: usize,
     committed: usize,
     /// `0, 1, 2, …` grown on demand: the K positions of a window are a prefix.
     pos_host: Vec<i32>,
+}
+
+impl Deref for InklingDflash2State {
+    type Target = InklingDflash2SharedWeights;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+pub struct InklingDflash2Producer {
+    state: InklingDflash2State,
+}
+
+impl Deref for InklingDflash2Producer {
+    type Target = InklingDflash2State;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for InklingDflash2Producer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 impl InklingDflash2Producer {
@@ -447,9 +479,8 @@ impl InklingDflash2Producer {
     /// ([`InklingDsparkTargetIdentity::from_trunk`] of the same trunk file).
     ///
     /// # Safety
-    /// The producer borrows `trunk`'s unembed, `embed_norm` and host embedding
-    /// bytes ([`PackedTargetHead::bind`]): [`Self::free`] it before the trunk
-    /// and do not move or drop the trunk's weights while it lives.
+    /// The producer borrows the trunk's unembed, `embed_norm` and host
+    /// embedding: free it and all lane forks before the trunk and keep it unmoved.
     pub unsafe fn bind(
         gpu: &mut Gpu,
         manifest: &InklingDflash2Manifest,
@@ -505,21 +536,27 @@ impl InklingDflash2Producer {
             }
         };
         Ok(Self {
-            manifest: manifest.clone(),
-            config,
-            weights,
-            scratch,
-            head,
-            mask_rows,
-            logits,
-            logits_padded: None,
-            window,
-            position_capacity: opts.position_capacity,
-            committed: 0,
-            pos_host: Vec::new(),
+            state: InklingDflash2State {
+                shared: Arc::new(InklingDflash2SharedWeights {
+                    manifest: manifest.clone(),
+                    config,
+                    weights,
+                    window,
+                    position_capacity: opts.position_capacity,
+                }),
+                scratch,
+                head,
+                mask_rows,
+                logits,
+                logits_padded: None,
+                committed: 0,
+                pos_host: Vec::new(),
+            },
         })
     }
+}
 
+impl InklingDflash2State {
     /// Committed rows ingested; the next seed sits at this position.
     pub fn committed_len(&self) -> usize {
         self.committed
@@ -784,8 +821,8 @@ impl InklingDflash2Producer {
         let t1 = if phased { Some(mark(gpu)?) } else { None };
         draft_forward_based(
             gpu,
-            &self.weights,
-            &self.config,
+            &self.shared.weights,
+            &self.shared.config,
             None,
             None,
             0,
@@ -956,32 +993,28 @@ impl InklingDflash2Producer {
 
         // ── 4. Top-16, correction, cap, draw.
         let t3 = if phased { Some(mark(gpu)?) } else { None };
-        let saved_vocab = self.weights.selector_valid_vocab;
-        if padded {
-            self.weights.selector_valid_vocab = None;
-        }
         let mut trace = SelectorTrace::default();
         let logits_t = if padded {
             self.logits_padded.as_ref().unwrap()
         } else {
             &self.logits
         };
-        let proposal = propose_candidates_device_penalized_traced(
+        let proposal = propose_candidates_selector_traced_with_vocab(
             gpu,
             &self.weights,
             &self.scratch,
             &hidden_rows,
-            logits_t,
+            SelectorLogits::Dense(logits_t),
             K_MAX,
             seed,
             temperature,
             uniforms,
+            logit_vocab,
             None,
             &mut |_| Ok(()),
             tracing.then_some(&mut trace),
-        );
-        self.weights.selector_valid_vocab = saved_vocab;
-        let proposal = proposal.map_err(hip("selector"))?;
+        )
+        .map_err(hip("selector"))?;
         if let Some(st) = stages {
             st.selector = trace;
         }
@@ -1067,11 +1100,98 @@ impl InklingDflash2Producer {
             choose,
         )
     }
+}
+
+impl InklingDflash2Producer {
+    fn fork_lane(&self, gpu: &mut Gpu) -> Result<Self, String> {
+        Ok(Self {
+            state: InklingDflash2State::fork(gpu, &self.state)?,
+        })
+    }
 
     /// Release the producer's device state (not the trunk's).
     pub fn free(self, gpu: &mut Gpu) {
+        self.state.free(gpu);
+    }
+}
+
+impl InklingDflash2State {
+    fn fork(gpu: &mut Gpu, source: &Self) -> Result<Self, String> {
+        let scratch = DflashScratch::new_windowed(
+            gpu,
+            &source.config,
+            BLOCK,
+            source.window,
+            source.window,
+            source.position_capacity,
+            source.weights.has_mq,
+        )
+        .map_err(hip("fork scratch"))?;
+        let head = match source.head.fork(gpu) {
+            Ok(head) => head,
+            Err(e) => {
+                scratch.free_gpu(gpu);
+                return Err(e);
+            }
+        };
+        let mask_rows = match gpu.alloc_tensor(&[K_MAX * HIDDEN], DType::F32) {
+            Ok(t) => t,
+            Err(e) => {
+                Box::new(head).free(gpu);
+                scratch.free_gpu(gpu);
+                return Err(hip("fork mask rows")(e));
+            }
+        };
+        if let Err(e) = gpu.memcpy_dtod_at_ordered_async(
+            &mask_rows.buf,
+            0,
+            &source.mask_rows.buf,
+            0,
+            K_MAX * HIDDEN * 4,
+        ) {
+            let _ = gpu.free_tensor(mask_rows);
+            Box::new(head).free(gpu);
+            scratch.free_gpu(gpu);
+            return Err(hip("fork mask rows")(e));
+        }
+        let logits = match gpu.alloc_tensor(&[K_MAX * VOCAB], DType::F32) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.free_tensor(mask_rows);
+                Box::new(head).free(gpu);
+                scratch.free_gpu(gpu);
+                return Err(hip("fork logits")(e));
+            }
+        };
+        let logits_padded = if source.logits_padded.is_some() {
+            match gpu.alloc_tensor(&[K_MAX * PADDED_VOCAB], DType::F32) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    let _ = gpu.free_tensor(mask_rows);
+                    let _ = gpu.free_tensor(logits);
+                    Box::new(head).free(gpu);
+                    scratch.free_gpu(gpu);
+                    return Err(hip("fork padded logits")(e));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            shared: Arc::clone(&source.shared),
+            scratch,
+            head,
+            mask_rows,
+            logits,
+            logits_padded,
+            committed: 0,
+            pos_host: Vec::new(),
+        })
+    }
+
+    fn free(self, gpu: &mut Gpu) {
         let Self {
-            weights,
+            shared,
             scratch,
             head,
             mask_rows,
@@ -1080,13 +1200,13 @@ impl InklingDflash2Producer {
             ..
         } = self;
         for t in [mask_rows, logits].into_iter().chain(logits_padded) {
-            if t.buf.size() > 0 {
-                let _ = gpu.free_tensor(t);
-            }
+            let _ = gpu.free_tensor(t);
         }
         Box::new(head).free(gpu);
         scratch.free_gpu(gpu);
-        weights.free_gpu(gpu);
+        if let Ok(shared) = Arc::try_unwrap(shared) {
+            shared.weights.free_gpu(gpu);
+        }
     }
 }
 
@@ -1208,9 +1328,8 @@ impl InklingDflash2Body {
 /// build the committed body.
 ///
 /// # Safety
-/// As [`InklingDflash2Producer::bind`]: the body borrows the trunk's unembed,
-/// embed norm and host embedding, so it must be freed before the trunk and
-/// the trunk's weights must not move or drop while it lives.
+/// As [`InklingDflash2Producer::bind`], the trunk must outlive the body and all
+/// lane forks, and its weights must not move.
 pub unsafe fn load_dflash2_body(
     gpu: &mut Gpu,
     manifest: &InklingDflash2Manifest,
@@ -1236,6 +1355,15 @@ pub unsafe fn load_dflash2_body(
 impl DsparkCommittedBody for InklingDflash2Body {
     fn tap_schema(&self) -> &DsparkTapSchema {
         &self.schema
+    }
+    fn fork_lane(&self, gpu: &mut Gpu) -> Option<Result<Box<dyn DsparkCommittedBody>, String>> {
+        Some(self.producer.fork_lane(gpu).map(|producer| {
+            Box::new(Self {
+                producer,
+                schema: self.schema.clone(),
+                row: vec![f32::NEG_INFINITY; VOCAB],
+            }) as Box<dyn DsparkCommittedBody>
+        }))
     }
 
     fn block_size(&self) -> usize {

@@ -753,7 +753,8 @@ pub(super) fn dense_single(
 /// or Q8 `[rows][row bytes]`): `window_attn8` = Partial8 (key `t < P` from
 /// the untouched live ring, `P <= t <= p_i` from the stage) then Merge_store8
 /// (merge over `s_i` splits and the live store of every row's K/V), two
-/// ordered dispatches whatever `n` is, positions from the staged `pos[N]`.
+/// ordered dispatches whatever `n` is, positions from the staged `pos[N]`
+/// (`P + i`; a window lane passes its rows' slice of the shared positions).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attn_rows(
     gpu: &mut Gpu,
@@ -762,6 +763,7 @@ pub(super) fn attn_rows(
     gs: &Inkling2GpuState,
     ar: &mut Arena,
     w: &WindowCtx<'_>,
+    pos: &GpuTensor,
     visit: usize,
     p: usize,
     n: usize,
@@ -815,7 +817,7 @@ pub(super) fn attn_rows(
             rel: ar.get(r),
             table: &layer.rel_table,
             sink: ar.get(sinks),
-            pos: &w.pos,
+            pos,
             k_cache: &gs.k_cache[visit],
             v_cache: &gs.v_cache[visit],
             stage_k: ar.get(staged.0),
@@ -1246,6 +1248,7 @@ fn run_window(
             taps: blk_taps.as_ref(),
             win: Some(&wctx),
             lanes: None,
+            lane_win: None,
             device_head: None,
         };
         drive_block(gpu, &ctx, gs, ids, &mut o, want, trace)
@@ -1253,4 +1256,446 @@ fn run_window(
     o.free(gpu);
     let _ = gpu.free_tensor(wctx.pos);
     Ok(r?.into_iter().map(|(_, l)| l).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Engine window lanes
+// ---------------------------------------------------------------------------
+
+/// The lanes of one shared window forward ([`forward_window_lanes`]): lane
+/// `l` (state `l` of [`Gs::Lanes`]) holds block rows `segs[l].0..+segs[l].1`.
+pub(crate) struct LaneWindowSet<'a> {
+    segs: Vec<(usize, usize)>,
+    journals: Vec<WindowJournal<'a>>,
+    /// `[0..max rows)` i32 stage-row indices of the Q8 stage writers.
+    q8_rows: Option<GpuTensor>,
+}
+
+/// One lane of a shared window: rows `ids` (`[seed, drafts..]`) at the
+/// lane's committed position, its open journal, and the `[ids.len(),
+/// TAP_ROW]` F32 destination of the rows' DSpark taps.
+pub(crate) struct WindowLane<'a> {
+    pub(crate) state: &'a mut Inkling2GpuState,
+    pub(crate) ids: &'a [u32],
+    pub(crate) journal: WindowJournal<'a>,
+    pub(crate) taps: &'a GpuTensor,
+}
+
+/// Non-owning view of `rows` positions from `row0` of the window's `pos[N]`.
+fn pos_rows(pos: &GpuTensor, row0: usize, rows: usize) -> GpuTensor {
+    GpuTensor {
+        buf: pos.buf.byte_view(row0 * 4, rows * 4),
+        shape: vec![rows * 4],
+        dtype: DType::Raw,
+    }
+}
+
+/// Push a view of rows `row0..row0 + rows` of the `[N, width]` arena tensor `t`.
+fn rows_of(ar: &mut Arena, t: T, row0: usize, rows: usize, width: usize) -> Result<T, String> {
+    let v = view(ar.get(t), row0 * width, &[rows * width])?;
+    Ok(ar.push(v))
+}
+
+/// The attention epilogue and `window_attn8` of every window lane on its own
+/// state: the single window's sites over each lane's row segment, so each row
+/// is bitwise the row of that lane's singleton window. `t` holds the visit's
+/// `[q, rel, k_raw, v_raw, sinks, attn_heads]` rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attn_lanes(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    layer: &Inkling2GpuLayer,
+    states: &[&mut Inkling2GpuState],
+    lw: &LaneWindowSet<'_>,
+    ar: &mut Arena,
+    visit: usize,
+    swa: bool,
+    t: [T; 6],
+    dyn_kv: Option<(T, T, usize)>,
+) -> Result<(), String> {
+    let cfg = c.cfg;
+    let w = c.win.ok_or("inkling2 window lanes: no window context")?;
+    let [q, r, k_raw, v_raw, sinks, attn_heads] = t;
+    let (nh, nkv, hd) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+    let (ekv, eattn, erel) = (nkv * hd, nh * hd, nh * cfg.n_rel);
+    for (l, lgs) in states.iter().enumerate() {
+        let (row0, rows) = lw.segs[l];
+        let p = lgs.seq_pos;
+        let ring = lgs.visit_rows[visit];
+        if !swa && p + rows > ring {
+            return Err(format!(
+                "inkling2 window lanes: visit {visit} KV overflow at pos {} (rows {ring})",
+                p + rows - 1
+            ));
+        }
+        check_pre_block_tags(lgs, visit, swa, p)?;
+        let kv_q8 = lgs.kv_codec.is_q8();
+        let (ks, vs) = if kv_q8 {
+            (
+                ar.alloc(gpu, &[rows * INKLING2_Q8_ROW_BYTES], DType::Raw, "k_stage")?,
+                ar.alloc(gpu, &[rows * INKLING2_Q8_ROW_BYTES], DType::Raw, "v_stage")?,
+            )
+        } else {
+            (
+                ar.alloc(gpu, &[nkv * rows * hd], DType::F16, "k_stage")?,
+                ar.alloc(gpu, &[nkv * rows * hd], DType::F16, "v_stage")?,
+            )
+        };
+        let kv_f32 = if kv_q8 {
+            Some((
+                ar.f32(gpu, rows * ekv, "k_conv")?,
+                ar.f32(gpu, rows * ekv, "vc")?,
+            ))
+        } else {
+            None
+        };
+        let kv16 = (!kv_q8).then(|| {
+            let at = |t: T, h: usize| {
+                ar.get(t).buf.as_ptr().wrapping_byte_add(h * rows * hd * 2) as *const c_void
+            };
+            FzKv16 {
+                k: std::array::from_fn(|h| if h < nkv { at(ks, h) } else { std::ptr::null() }),
+                v: std::array::from_fn(|h| if h < nkv { at(vs, h) } else { std::ptr::null() }),
+                row_ld: hd,
+            }
+        });
+        let qs = rows_of(ar, q, row0, rows, eattn)?;
+        let rs = rows_of(ar, r, row0, rows, erel)?;
+        let ks_raw = rows_of(ar, k_raw, row0, rows, ekv)?;
+        let vs_raw = rows_of(ar, v_raw, row0, rows, ekv)?;
+        let sinks_s = rows_of(ar, sinks, row0, rows, nh)?;
+        let heads_s = rows_of(ar, attn_heads, row0, rows, eattn)?;
+        let dyn_s = match dyn_kv {
+            Some((dk, dv, dw)) => Some((
+                rows_of(ar, dk, row0, rows, dw)?,
+                rows_of(ar, dv, row0, rows, dw)?,
+                dw,
+            )),
+            None => None,
+        };
+        let post = Inkling2FzAttnPost {
+            q: ar.get(qs),
+            q_scale: &layer.q_clip,
+            qk_clip: cfg.qk_clip,
+            rel: ar.get(rs),
+            rel_scale: &layer.rel_clip,
+            rel_clip: cfg.rel_clip,
+            k_raw: ar.get(ks_raw),
+            v_raw: ar.get(vs_raw),
+            k_sw: &layer.k_conv,
+            v_sw: &layer.v_conv,
+            dyn_kv: dyn_s.map(|(dk, dv, dw)| (ar.get(dk), ar.get(dv), dw)),
+            conv_scale: if swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 },
+            state: &lgs.conv[visit],
+            state_stride: INKLING2_CONV_WIDTH,
+            k_off: 0,
+            v_off: ekv,
+            state_update: rows == 1,
+            v_eps: cfg.rms_norm_eps,
+            k_f32: kv_f32.map(|(k, _)| ar.get(k)),
+            v_f32: kv_f32.map(|(_, v)| ar.get(v)),
+            kv16,
+            rows,
+            nh,
+            nkv,
+            tau: lgs.tau_operand(swa),
+            pos0: p,
+        };
+        hip(
+            gpu.inkling2_fz_attn_post(&post),
+            "window lane attention epilogue",
+        )?;
+        if let Some((k32, v32)) = kv_f32 {
+            let idx = lw
+                .q8_rows
+                .as_ref()
+                .ok_or("inkling2 window lanes: Q8 KV without stage-row indices")?;
+            for (src, dst) in [(k32, ks), (v32, vs)] {
+                hip(
+                    gpu.kv_cache_write_q8_0_batched(ar.get(dst), ar.get(src), idx, nkv, hd, rows),
+                    "window lane kv q8 stage write",
+                )?;
+            }
+        }
+        let pos = pos_rows(&w.pos, row0, rows);
+        attn_rows(
+            gpu,
+            cfg,
+            layer,
+            lgs,
+            ar,
+            w,
+            &pos,
+            visit,
+            p,
+            rows,
+            qs,
+            rs,
+            sinks_s,
+            (ks, vs),
+            heads_s,
+        )?;
+    }
+    Ok(())
+}
+
+/// One post conv + residual of every window lane over its row segment and its
+/// conv history: `src = (rows, static taps, history column)`. A one-row lane
+/// shifts its history in the launch, as a one-row window does.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn conv_res_lanes(
+    gpu: &mut Gpu,
+    states: &[&mut Inkling2GpuState],
+    lw: &LaneWindowSet<'_>,
+    ar: &Arena,
+    visit: usize,
+    src: (T, &GpuTensor, usize),
+    e: usize,
+    res: Option<&GpuTensor>,
+    out: T,
+    what: &str,
+) -> Result<(), String> {
+    let (cur, static_w, col_off) = src;
+    for (l, lgs) in states.iter().enumerate() {
+        let (row0, rows) = lw.segs[l];
+        let cur_s = view(ar.get(cur), row0 * e, &[rows * e])?;
+        let res_s = res.map(|t| view(t, row0 * e, &[rows * e])).transpose()?;
+        let out_s = view(ar.get(out), row0 * e, &[rows * e])?;
+        hip(
+            gpu.inkling2_fz_conv_res(
+                &cur_s,
+                static_w,
+                &lgs.conv[visit],
+                INKLING2_CONV_WIDTH,
+                col_off,
+                e,
+                1.0 / 5.0f32.sqrt(),
+                res_s.as_ref(),
+                &out_s,
+                rows,
+                rows == 1,
+            ),
+            what,
+        )?;
+    }
+    Ok(())
+}
+
+/// Advance the four conv histories of every multi-row window lane once every
+/// conv has read the old ones, and journal the lane's intermediate histories
+/// (the raw rows into its `Raw8` bank, or its `Snapshots`).
+pub(super) fn conv_history_lanes(
+    gpu: &mut Gpu,
+    states: &[&mut Inkling2GpuState],
+    lw: &LaneWindowSet<'_>,
+    ar: &Arena,
+    visit: usize,
+    streams: [(T, usize, usize); 4],
+) -> Result<(), String> {
+    for (l, lgs) in states.iter().enumerate() {
+        let (row0, rows) = lw.segs[l];
+        if rows == 1 {
+            continue;
+        }
+        let views = streams
+            .iter()
+            .map(|&(t, _, width)| view(ar.get(t), row0 * width, &[rows * width]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let seg: Vec<(&GpuTensor, usize, usize)> = views
+            .iter()
+            .zip(&streams)
+            .map(|(v, &(_, col, width))| (v, col, width))
+            .collect();
+        hip(
+            gpu.inkling2_fz_conv_state(&seg, &lgs.conv[visit], INKLING2_CONV_WIDTH, rows),
+            "window lane conv history",
+        )?;
+        let j = &lw.journals[l];
+        if !j.raw8 {
+            journal_conv(gpu, j, visit, &seg, rows)?;
+            continue;
+        }
+        if rows > RAW8_ROWS {
+            return Err(format!(
+                "inkling2 window lanes: {rows} rows exceed the Raw8 payload ({RAW8_ROWS})"
+            ));
+        }
+        for (stream, v) in views.iter().enumerate() {
+            let off = raw8_stream_offset_bytes(j.n_visit, j.conv_bytes, visit, stream);
+            hip(
+                gpu.memcpy_dtod_at_auto(&j.bank.buf, off, &v.buf, 0, v.buf.size()),
+                "window lane raw8 rows",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Run every lane's rows as one exact window: one forward over all rows (the
+/// row-batched glue and the exact N-row tiles read each weight once), with
+/// each lane's attention, conv and journal on its own state. Each row is
+/// bitwise the row of that lane's singleton window, so each lane's state,
+/// taps and greedy picks are those of its singleton window. `head` receives
+/// every row's pick in lane order. Each lane's cursors advance by its rows;
+/// the lane's journal ([`crate::spec_target::verify_window::VerifyWindow::lane_ran`])
+/// takes them back to the entry prefix. On an error the rows may have run in
+/// part: the caller undoes each lane from its journal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_window_lanes(
+    cfg: &Inkling2Config,
+    gw: &Inkling2GpuWeights,
+    scratch: &PrefillScratch,
+    routes: PrefillRoutes,
+    gpu: &mut Gpu,
+    lanes: &mut [WindowLane<'_>],
+    head: &WindowHeadBuf,
+) -> Result<(), String> {
+    let n: usize = lanes.iter().map(|l| l.ids.len()).sum();
+    if lanes.is_empty() || lanes.iter().any(|l| l.ids.is_empty()) {
+        return Err("inkling2 window lanes: an empty lane block".into());
+    }
+    if n > scratch.rows || n > head.rows() {
+        return Err(format!(
+            "inkling2 window lanes: {n} rows exceed the prefill scratch ({}) or the head ({})",
+            scratch.rows,
+            head.rows()
+        ));
+    }
+    if !blocked_prefill_arch(&gpu.arch_caps) || gw.layers.iter().any(|l| l.xts.is_none()) {
+        return Err(format!(
+            "inkling2 window lanes: the exact window does not run on {} or this layout",
+            gpu.arch
+        ));
+    }
+    let codec = lanes[0].state.kv_codec;
+    let mut segs = Vec::with_capacity(lanes.len());
+    let mut ids = Vec::with_capacity(n);
+    let mut pos_bytes = Vec::with_capacity(n * 4);
+    for lane in lanes.iter() {
+        let gs = &*lane.state;
+        gs.check_decode_health()?;
+        if gs.kv_codec != codec {
+            return Err("inkling2 window lanes: mixed KV codecs in one window".into());
+        }
+        let p = gs.seq_pos;
+        if p + lane.ids.len() > gs.max_seq {
+            return Err(format!(
+                "inkling2 window lanes: rows {p}..{} exceed the {}-row cache",
+                p + lane.ids.len(),
+                gs.max_seq
+            ));
+        }
+        if lane
+            .ids
+            .iter()
+            .any(|&t| t as usize >= cfg.unpadded_vocab_size)
+        {
+            return Err("inkling2 window lanes: token outside vocabulary".into());
+        }
+        if lane.taps.dtype != DType::F32 || lane.taps.buf.size() < lane.ids.len() * TAP_ROW * 4 {
+            return Err("inkling2 window lanes: a lane's tap destination is short".into());
+        }
+        segs.push((ids.len(), lane.ids.len()));
+        ids.extend_from_slice(lane.ids);
+        for i in 0..lane.ids.len() {
+            let at = u32::try_from(p + i)
+                .map_err(|_| format!("inkling2 window lanes: position {} exceeds u32", p + i))?;
+            pos_bytes.extend_from_slice(&at.to_le_bytes());
+        }
+    }
+    ensure_kernels(gpu)?;
+    ensure_pf_kernels(gpu)?;
+    let pos = upload_pooled_raw(gpu, &pos_bytes, "window lanes pos")?;
+    let q8_rows = if codec.is_q8() {
+        let widest = segs.iter().map(|s| s.1).max().unwrap_or(0);
+        let idx: Vec<u8> = (0..widest as i32).flat_map(i32::to_le_bytes).collect();
+        match upload_pooled_raw(gpu, &idx, "window lanes q8 rows") {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let _ = gpu.free_tensor(pos);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let taps = match gpu.alloc_tensor(&[n * TAP_ROW], DType::F32) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = gpu.free_tensor(pos);
+            if let Some(t) = q8_rows {
+                let _ = gpu.free_tensor(t);
+            }
+            return Err(format!("inkling2 window lanes: alloc taps: {e:?}"));
+        }
+    };
+    let wctx = WindowCtx {
+        sites: crate::spec_target::COPY_WINDOW_SITES,
+        dense: WindowDense::PmTile,
+        pos,
+        journal: None,
+        head: WindowHead::Picks(head),
+        frozen: None,
+    };
+    let lws = LaneWindowSet {
+        segs,
+        journals: lanes.iter().map(|l| l.journal).collect(),
+        q8_rows,
+    };
+    let saved = pin_dense_route(gpu, routes.dense);
+    let ordinary = gpu.ordinary_prefill_enter();
+    let mut o = Owned::default();
+    let r = {
+        let ctx = BlockCtx {
+            cfg,
+            gw,
+            scratch,
+            mode: PrefillMode::BLOCKED,
+            routes,
+            rows: n,
+            p: 0,
+            row_maps: None,
+            frozen: None,
+            taps: Some(&taps),
+            win: Some(&wctx),
+            lanes: None,
+            lane_win: Some(&lws),
+            device_head: None,
+        };
+        let mut states: Vec<&mut Inkling2GpuState> =
+            lanes.iter_mut().map(|l| &mut *l.state).collect();
+        let mut g = Gs::Lanes(&mut states);
+        drive_trunk(gpu, &ctx, &mut g, &ids, &mut o, None)
+            .and_then(|()| tap_final(gpu, &ctx, &o, HeadRows::From(0), &taps))
+            .and_then(|()| super::head_rows(gpu, &ctx, &o, HeadRows::From(0)).map(drop))
+    };
+    gpu.ordinary_prefill_exit(ordinary);
+    gpu.flags = saved;
+    o.free(gpu);
+    let copied = r.and_then(|()| {
+        for (lane, &(row0, rows)) in lanes.iter().zip(&lws.segs) {
+            hip(
+                gpu.memcpy_dtod_at_auto(
+                    &lane.taps.buf,
+                    0,
+                    &taps.buf,
+                    row0 * TAP_ROW * 4,
+                    rows * TAP_ROW * 4,
+                ),
+                "window lane taps",
+            )?;
+        }
+        Ok(())
+    });
+    let _ = gpu.free_tensor(taps);
+    let _ = gpu.free_tensor(wctx.pos);
+    if let Some(t) = lws.q8_rows {
+        let _ = gpu.free_tensor(t);
+    }
+    copied?;
+    for lane in lanes.iter_mut() {
+        let (p, rows) = (lane.state.seq_pos, lane.ids.len());
+        lane.state.commit_step_rows(p, rows);
+    }
+    Ok(())
 }

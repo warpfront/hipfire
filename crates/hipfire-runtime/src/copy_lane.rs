@@ -119,6 +119,17 @@ impl CopyLane {
         self.max_candidates
     }
 
+    /// A lane of the same triple and width with no request open (an engine
+    /// window lane's own copy lane).
+    pub fn fork(&self) -> Self {
+        Self {
+            config: self.config,
+            max_candidates: self.max_candidates,
+            ctx: None,
+            stats: CopyLaneStats::default(),
+        }
+    }
+
     /// Request boundary: a fresh index over the request's FULL canonical
     /// `prompt` (the previous request's tables are dropped, not reused), the
     /// counters back to zero.

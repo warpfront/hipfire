@@ -28,7 +28,9 @@ use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::mesh_family::{adaptive_prompt_limit, EpochHead, EpochInput, MeshFamily};
+use hipfire_runtime::mesh_family::{
+    adaptive_prompt_limit, EpochHead, EpochInput, LaneRows, MeshFamily,
+};
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
     BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
@@ -249,6 +251,7 @@ impl MeshFamily for Inkling2Bundle {
             bundle: self,
             tokens: input.tokens,
             head: input.head,
+            lanes: input.lanes,
             logits: &mut logits,
             prepared: None,
             ran: false,
@@ -261,7 +264,7 @@ impl MeshFamily for Inkling2Bundle {
 
     /// The staged engine lanes (`serve.vmm_batch` on the engine loop).
     fn mesh_lanes(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshLanes> {
-        self.engine_lanes_sampled()
+        hipfire_runtime::lane_store::LaneStateFamily::lane_store(self)
             .is_some()
             .then_some(self as &mut dyn hipfire_runtime::mesh_family::MeshLanes)
     }
@@ -274,6 +277,9 @@ struct Inkling2MeshBindings<'a> {
     bundle: &'a mut Inkling2Bundle,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
+    /// A lane epoch of the staged lanes ([`crate::lanes`]); the resident
+    /// position is kept.
+    lanes: Option<LaneRows<'a>>,
     /// The host logits row the legacy forwards return (reused per epoch).
     logits: &'a mut Vec<f32>,
     prepared: Option<ForwardEpoch>,
@@ -294,17 +300,39 @@ impl MeshStepBindings for Inkling2MeshBindings<'_> {
         self.prepared = None;
         let rows = epoch.actual_rows;
         let gs = self.bundle.require_gpu_state()?;
-        if rows == 0
-            || epoch.route_rows != rows
-            || self.tokens.len() != rows
-            || epoch.route == MeshRoute::Verify
-            || (epoch.route == MeshRoute::Decode && rows != 1)
-            || epoch.start_position != gs.seq_pos
-            || epoch.start_position + rows > gs.max_seq
-        {
+        let valid = match &self.lanes {
+            Some(lanes) => {
+                rows > 0
+                    && epoch.route == MeshRoute::Decode
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && lanes.positions.len() == rows
+                    && lanes.row_slot.is_some_and(|slots| slots.len() == rows)
+                    && lanes
+                        .positions
+                        .iter()
+                        .all(|&position| position < gs.max_seq)
+                    && self.head.is_none()
+                    && gs.lanes.is_some()
+            }
+            None => {
+                rows > 0
+                    && epoch.route_rows == rows
+                    && self.tokens.len() == rows
+                    && epoch.route != MeshRoute::Verify
+                    && (epoch.route != MeshRoute::Decode || rows == 1)
+                    && epoch.start_position == gs.seq_pos
+                    && epoch.start_position + rows <= gs.max_seq
+            }
+        };
+        if !valid {
             return Err(format!(
-                "invalid Inkling-2 mesh epoch: {:?} of {rows} rows at {} (state at {}, capacity {})",
-                epoch.route, epoch.start_position, gs.seq_pos, gs.max_seq
+                "invalid Inkling-2 mesh epoch: {:?} of {rows} rows at {} (state at {}, capacity {}, lanes {})",
+                epoch.route,
+                epoch.start_position,
+                gs.seq_pos,
+                gs.max_seq,
+                self.lanes.is_some()
             ));
         }
         let vocab = self.bundle.config.unpadded_vocab_size;
@@ -328,6 +356,9 @@ impl MeshStepBindings for Inkling2MeshBindings<'_> {
             return Err("the Inkling-2 trunk runs once, on owner 0".into());
         }
         self.ran = true;
+        if let Some(rows) = &self.lanes {
+            return crate::lanes::run_lane_epoch(self.bundle, gpu, self.tokens, rows);
+        }
         let position = epoch.start_position;
         if let Some(head) = self.head {
             match (epoch.route, self.tokens) {
