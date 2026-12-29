@@ -454,11 +454,14 @@ pub const GFX1151_MOE35B_HIP717_LANE_RECEIPT: &str =
 /// controls were detected, on both GDN states. The native-MTP window runs of the L1 and
 /// Qualify717 receipts could not run on halo: native-MTP lane stores are refused there (the
 /// row-exact verify cell is not qualified for this toolchain). These rows therefore bind
-/// AR-shaped steps only; a multi-row store (native-MTP or external-verify windows) keeps
-/// every stage per lane while the cell is refused for the load's toolchain
-/// (`Qwen4LaneStore::new`).
+/// AR-shaped steps only, on the F32 and Q8 GDN states: a multi-row store (native-MTP lanes
+/// or external-verify windows) or another state format keeps every stage they admitted per
+/// lane, whatever the cell table says for the load's toolchain
+/// ([`apply_receipt_store_scope`], called from `Qwen4LaneStore::new`). The receipt evidences
+/// lanes 1..=8 of `MAX_LANES` (64) — the oracle ran the lane counts 1, 2, 4 and 8 — the same
+/// scope as the 7.16/7.17 rows.
 pub const GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT: &str =
-    "QualifyHalo723 fn_lane_oracle a+c 2026-12-27 gfx1151 qwen4-35b-a3b mq4-xts hip7.2.53211-9999-nixpkgs q8+f32 gdn lanes1-8 ar-shape-only";
+    "QualifyHalo723 fn_lane_oracle production+g0+controls 2026-12-27 gfx1151 qwen4-35b-a3b mq4-xts hip7.2.53211-9999-nixpkgs q8+f32 gdn lanes1,2,4,8 ar-shape-only";
 
 /// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B single-device rows:
 /// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
@@ -520,8 +523,9 @@ const fn moe35b_hip717(stage: StageName, route: StageRoute) -> RowTwinProof {
 }
 
 /// One gfx1151 35B single-device row of the halo nixpkgs HIP 7.2.53211-9999 receipt
-/// (HIPF-1902). AR-shaped steps only; multi-row stores stay per lane while the row-exact
-/// verify cell is refused for the load's toolchain.
+/// (HIPF-1902). AR-shaped steps only, on the F32 and Q8 GDN states: multi-row stores and
+/// other state formats keep every stage these rows admitted per lane
+/// ([`apply_receipt_store_scope`]).
 const fn moe35b_nixpkgs(stage: StageName, route: StageRoute) -> RowTwinProof {
     with_toolchains(
         proof_for(
@@ -967,7 +971,8 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
     ),
     // The halo nixpkgs HIP 7.2.53211-9999 rows (HIPF-1902): the same 13 stages the HIP 7.17
     // receipt covers, evidenced by the AR lane oracle on both GDN states. Multi-row stores
-    // keep every stage per lane while the row-exact verify cell is refused (lane.rs).
+    // and other state formats keep every stage they admitted per lane
+    // (apply_receipt_store_scope, called from lane.rs).
     moe35b_nixpkgs(StageName::Embed, StageRoute::Any),
     moe35b_nixpkgs(StageName::PleRows, StageRoute::Any),
     moe35b_nixpkgs(StageName::HcRead, StageRoute::Any),
@@ -1484,6 +1489,11 @@ pub struct LanePolicyResolution {
     /// Why proof rows were refused for the load's device-code toolchain (the first refusal
     /// of a stage whose every row was refused for it); `None` when no row was.
     pub toolchain_refusal: Option<String>,
+    /// The receipts behind every stage that stays shared, per stage, in first-use order per
+    /// stage. A stage admitted vacuously (the band owns no route instance of it) lists none.
+    /// The store scope rule ([`apply_receipt_store_scope`]) reads this to demote exactly the
+    /// stages an out-of-scope receipt admitted.
+    pub stage_receipts: Vec<(StageName, Vec<&'static str>)>,
 }
 
 /// [`resolve_with_proofs_under`] for a load whose hipcc objects come from the release
@@ -1665,11 +1675,13 @@ fn resolve_with_proofs_under(
         }
     }
     let mut receipts: Vec<&'static str> = Vec::new();
-    for (stage, stage_receipts) in &admitted {
+    let mut stage_receipts: Vec<(StageName, Vec<&'static str>)> = Vec::new();
+    for (stage, rs) in &admitted {
         if policy.share(*stage) != StageShare::OnceAllRows {
             continue;
         }
-        for receipt in stage_receipts {
+        stage_receipts.push((*stage, rs.clone()));
+        for receipt in rs {
             if !receipts.contains(receipt) {
                 receipts.push(receipt);
             }
@@ -1680,7 +1692,87 @@ fn resolve_with_proofs_under(
         receipts,
         per_lane,
         toolchain_refusal,
+        stage_receipts,
     }
+}
+
+/// Receipts whose rows evidence AR-shaped steps only, on the F32 and Q8 GDN states. Every
+/// other 35B receipt ran native-MTP window lanes as well as AR lanes, so only these receipts
+/// scope a store out: their rows admit F32 and Q8 AR stores and never a multi-row store or
+/// another state format, whatever the row-exact verify cell table says for the load's
+/// toolchain.
+pub const AR_SHAPE_ONLY_RECEIPTS: &[&str] = &[GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT];
+
+/// Apply the store scope of the proof receipts to a resolved stage policy. A shared stage
+/// stays shared only where at least one receipt that admitted it covers the store. The
+/// AR-shape-only receipts ([`AR_SHAPE_ONLY_RECEIPTS`]) cover F32 and Q8 AR stores and never
+/// a multi-row store (`multi_row`: native-MTP lanes with a spec, or external-verify windows
+/// with external rows) or another GDN state format; a stage they admitted alone goes per
+/// lane with a reason in `per_lane`. The ar-shape-only receipts are also dropped from every
+/// stage's evidence (`stage_receipts`) and `receipts` is recomputed from what still backs
+/// each shared stage, so the evidence string never cites a proof the policy does not run on
+/// this store. A stage also admitted under a covering receipt keeps its share, and a
+/// vacuously admitted stage (no route instance, no receipt) is left alone. Pure: it reads
+/// and writes only `resolution`.
+pub fn apply_receipt_store_scope(
+    resolution: &mut LanePolicyResolution,
+    multi_row: bool,
+    gdn_format: rdna_compute::tensor_ops::GdnStateFormat,
+) -> Result<(), String> {
+    use rdna_compute::tensor_ops::GdnStateFormat;
+    let format_covered = matches!(gdn_format, GdnStateFormat::F32 | GdnStateFormat::Q8);
+    if !multi_row && format_covered {
+        return Ok(());
+    }
+    let scope = if multi_row {
+        "a multi-row store (native-MTP lanes or external-verify windows)".to_string()
+    } else {
+        format!(
+            "GDN state format {} (the ar-shape-only receipts ran f32 and q8 only)",
+            gdn_format.name()
+        )
+    };
+    let evidence_of = AR_SHAPE_ONLY_RECEIPTS
+        .iter()
+        .map(|r| r.split_whitespace().next().unwrap_or(r))
+        .collect::<Vec<_>>()
+        .join(",");
+    let demote: Vec<StageName> = resolution
+        .stage_receipts
+        .iter()
+        .filter(|(stage, rs)| {
+            resolution.policy.share(*stage) == StageShare::OnceAllRows
+                && !rs.is_empty()
+                && rs.iter().all(|r| AR_SHAPE_ONLY_RECEIPTS.contains(r))
+        })
+        .map(|(stage, _)| *stage)
+        .collect();
+    for stage in demote {
+        resolution.policy = resolution.policy.with(stage, StageShare::PerLane)?;
+        resolution.per_lane.push((
+            stage,
+            format!("{scope} outside the ar-shape-only evidence of {evidence_of}"),
+        ));
+    }
+    // The ar-shape-only receipts do not cover this store: drop them from every stage's
+    // evidence and recompute the evidence string from what still backs each shared stage,
+    // so it never cites a proof the policy does not run on this store.
+    for (_, rs) in resolution.stage_receipts.iter_mut() {
+        rs.retain(|r| !AR_SHAPE_ONLY_RECEIPTS.contains(r));
+    }
+    let mut receipts: Vec<&'static str> = Vec::new();
+    for (stage, rs) in &resolution.stage_receipts {
+        if resolution.policy.share(*stage) != StageShare::OnceAllRows {
+            continue;
+        }
+        for receipt in rs.iter() {
+            if !receipts.contains(receipt) {
+                receipts.push(receipt);
+            }
+        }
+    }
+    resolution.receipts = receipts;
+    Ok(())
 }
 
 /// One share per [`StageName`], indexed in [`StageName::ALL`] order.
@@ -10155,5 +10247,149 @@ mod tests {
                 .expect_err("synthetic profile refused");
             assert!(err.contains(synthetic.id()), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod store_scope_tests {
+    use super::*;
+    use rdna_compute::tensor_ops::GdnStateFormat;
+
+    const NIXPKGS: &str = GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT;
+    const COVERING: &str = GFX1151_MOE35B_HIP717_LANE_RECEIPT;
+
+    /// A resolved policy with the given stages shared under the given receipts, as
+    /// `resolve_with_proofs_under` leaves it.
+    fn resolution(shared: &[(StageName, &'static [&'static str])]) -> LanePolicyResolution {
+        let mut policy = LaneStagePolicy::all_per_lane();
+        let mut receipts: Vec<&'static str> = Vec::new();
+        let mut stage_receipts: Vec<(StageName, Vec<&'static str>)> = Vec::new();
+        for (stage, rs) in shared {
+            policy = policy.with(*stage, StageShare::OnceAllRows).unwrap();
+            stage_receipts.push((*stage, rs.to_vec()));
+            for r in rs.iter() {
+                if !receipts.contains(r) {
+                    receipts.push(r);
+                }
+            }
+        }
+        LanePolicyResolution {
+            policy,
+            receipts,
+            per_lane: Vec::new(),
+            toolchain_refusal: None,
+            stage_receipts,
+        }
+    }
+
+    fn shared_stages(r: &LanePolicyResolution) -> Vec<StageName> {
+        StageName::ALL
+            .iter()
+            .filter(|s| r.policy.share(**s) == StageShare::OnceAllRows)
+            .copied()
+            .collect()
+    }
+
+    /// The stages the halo nixpkgs load resolves as shared (a subset of the 13 rows).
+    fn nixpkgs_stages() -> [(StageName, &'static [&'static str]); 3] {
+        [
+            (StageName::Embed, &[NIXPKGS][..]),
+            (StageName::Moe, &[NIXPKGS][..]),
+            (StageName::Head, &[NIXPKGS][..]),
+        ]
+    }
+
+    #[test]
+    fn ar_shape_only_rows_admit_f32_and_q8_ar_stores() {
+        for format in [GdnStateFormat::F32, GdnStateFormat::Q8] {
+            let mut r = resolution(&nixpkgs_stages());
+            apply_receipt_store_scope(&mut r, false, format).unwrap();
+            assert_eq!(shared_stages(&r).len(), 3, "{format:?}");
+            assert_eq!(r.receipts, [NIXPKGS], "{format:?}");
+            assert!(r.per_lane.is_empty(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn q8_ef_ar_stores_keep_ar_shape_only_stages_per_lane() {
+        let mut r = resolution(&nixpkgs_stages());
+        apply_receipt_store_scope(&mut r, false, GdnStateFormat::Q8Ef).unwrap();
+        assert!(shared_stages(&r).is_empty());
+        assert!(
+            r.receipts.is_empty(),
+            "the evidence string must not cite the receipt: {:?}",
+            r.receipts
+        );
+        assert_eq!(r.per_lane.len(), 3);
+        assert!(
+            r.per_lane
+                .iter()
+                .all(|(_, why)| why.contains("q8_ef") && why.contains("QualifyHalo723")),
+            "{:?}",
+            r.per_lane
+        );
+    }
+
+    #[test]
+    fn multi_row_stores_keep_ar_shape_only_stages_per_lane_on_every_format() {
+        for format in [
+            GdnStateFormat::F32,
+            GdnStateFormat::Q8,
+            GdnStateFormat::Q8Ef,
+        ] {
+            let mut r = resolution(&nixpkgs_stages());
+            apply_receipt_store_scope(&mut r, true, format).unwrap();
+            assert!(shared_stages(&r).is_empty(), "{format:?}");
+            assert!(r.receipts.is_empty(), "{format:?}: {:?}", r.receipts);
+            assert_eq!(r.per_lane.len(), 3, "{format:?}");
+            assert!(
+                r.per_lane.iter().all(|(_, why)| why.contains("multi-row")),
+                "{format:?}: {:?}",
+                r.per_lane
+            );
+        }
+    }
+
+    #[test]
+    fn stages_also_admitted_under_a_covering_receipt_keep_their_share() {
+        // MoE admitted under the nixpkgs receipt and the HIP 7.17 receipt, which ran
+        // native-MTP window lanes: a multi-row store keeps it shared, and the evidence
+        // string drops the ar-shape-only receipt but keeps the covering one.
+        let stages = [
+            (StageName::Embed, &[NIXPKGS][..]),
+            (StageName::Moe, &[NIXPKGS, COVERING][..]),
+        ];
+        let mut r = resolution(&stages);
+        apply_receipt_store_scope(&mut r, true, GdnStateFormat::F32).unwrap();
+        assert_eq!(shared_stages(&r), [StageName::Moe]);
+        assert_eq!(r.receipts, [COVERING]);
+        assert_eq!(r.per_lane.len(), 1);
+        assert_eq!(r.per_lane[0].0, StageName::Embed);
+    }
+
+    #[test]
+    fn covering_only_and_vacuous_stages_are_left_alone() {
+        let stages = [
+            (StageName::Head, &[COVERING][..]),
+            (StageName::Argmax, &[][..]),
+        ];
+        let mut r = resolution(&stages);
+        apply_receipt_store_scope(&mut r, true, GdnStateFormat::Q8Ef).unwrap();
+        assert_eq!(shared_stages(&r).len(), 2);
+        assert!(r.per_lane.is_empty());
+        assert_eq!(r.receipts, [COVERING]);
+    }
+
+    #[test]
+    fn in_scope_and_empty_resolutions_are_a_no_op() {
+        let mut r = resolution(&nixpkgs_stages());
+        apply_receipt_store_scope(&mut r, false, GdnStateFormat::F32).unwrap();
+        let before = r.clone();
+        apply_receipt_store_scope(&mut r, false, GdnStateFormat::Q8).unwrap();
+        assert_eq!(r, before);
+        let mut empty = resolution(&[]);
+        apply_receipt_store_scope(&mut empty, true, GdnStateFormat::Q8Ef).unwrap();
+        assert!(empty.per_lane.is_empty());
+        assert!(empty.receipts.is_empty());
     }
 }

@@ -2489,6 +2489,24 @@ pub struct Qwen4LaneStore {
     pub(crate) handback_lone_steps: usize,
 }
 
+/// The receipt store scope rule applied to a resolved policy, from the store's raw shape:
+/// native-MTP lanes (`spec`) or external-verify windows (`external_rows` > 0) make the store
+/// multi-row, and the GDN state format scopes the ar-shape-only receipts
+/// ([`crate::gpu_forward_lanes::apply_receipt_store_scope`]). Pure: no GPU, no bundle, so
+/// the store-policy tests drive it directly.
+fn apply_store_scope(
+    resolution: &mut crate::gpu_forward_lanes::LanePolicyResolution,
+    spec: Option<&LaneSpecConfig>,
+    external_rows: usize,
+    gdn_format: crate::GdnStateFormat,
+) -> Result<(), String> {
+    crate::gpu_forward_lanes::apply_receipt_store_scope(
+        resolution,
+        spec.is_some() || external_rows > 0,
+        gdn_format,
+    )
+}
+
 impl Qwen4LaneStore {
     /// A store for `max_lanes` lanes and its step output buffers. On the exact gfx942
     /// single device every slot's state is allocated here ([`Self::preallocate_payloads`]);
@@ -2599,31 +2617,18 @@ impl Qwen4LaneStore {
                         "the 35B verify plan has no row-exact few-row MoE route".to_string(),
                     ));
                 }
-                // A multi-row store (native-MTP lanes or external-verify windows) shares
-                // stages only under a toolchain the row-exact verify cell is qualified for:
-                // the window shape's row evidence is the native-MTP lane oracle, and native-
-                // MTP stores are refused outright under a refused cell (below). A load whose
-                // cell is refused for its device-code toolchain therefore keeps every stage
-                // per lane in these stores, whatever the lane rows admit; AR-only stores
-                // resolve against the rows normally.
-                if (spec.is_some() || external_rows > 0)
-                    && bundle.moe35b_cell_toolchain_refusal().is_some()
-                {
-                    for stage in StageName::ALL {
-                        if resolution.policy.share(stage) != StageShare::PerLane {
-                            resolution.policy =
-                                resolution.policy.with(stage, StageShare::PerLane)?;
-                            resolution.per_lane.push((
-                                stage,
-                                "multi-row store under a toolchain the row-exact verify cell \
-                                 is refused for; the window shape's evidence is the native-MTP \
-                                 lane oracle, which that cell gates"
-                                    .to_string(),
-                            ));
-                        }
-                    }
-                    resolution.receipts.clear();
-                }
+                // The ar-shape-only receipts (the halo nixpkgs rows, HIPF-1902) admit F32
+                // and Q8 AR stores only: a multi-row store (native-MTP lanes or
+                // external-verify windows) or another GDN state format keeps every stage
+                // they admitted per lane, whatever the row-exact verify cell table says for
+                // the load's toolchain. Stages also admitted under a covering receipt keep
+                // their share, so stores on other toolchains keep their pre-HIPF-1902 routes.
+                apply_store_scope(
+                    &mut resolution,
+                    spec.as_ref(),
+                    external_rows,
+                    bundle.state.gdn_format(),
+                )?;
                 let evidence = resolution.receipts.join(",");
                 eprintln!(
                     "{}",
@@ -5859,5 +5864,86 @@ mod lane_sampling_tests {
             .unwrap();
         let host = table.get(&epoch(2)).unwrap().host();
         assert_eq!((host.sampling, host.rng), (None, 0));
+    }
+}
+
+#[cfg(test)]
+mod store_scope_tests {
+    use super::*;
+    use crate::gpu_forward_lanes::{LanePolicyResolution, GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT};
+
+    const NIXPKGS: &str = GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT;
+
+    /// A resolution as the halo nixpkgs load leaves it: three stages shared under the
+    /// ar-shape-only receipt alone.
+    fn resolution() -> LanePolicyResolution {
+        let mut policy = LaneStagePolicy::all_per_lane();
+        for stage in [StageName::Embed, StageName::Moe, StageName::Head] {
+            policy = policy.with(stage, StageShare::OnceAllRows).unwrap();
+        }
+        LanePolicyResolution {
+            policy,
+            receipts: vec![NIXPKGS],
+            per_lane: Vec::new(),
+            toolchain_refusal: None,
+            stage_receipts: vec![
+                (StageName::Embed, vec![NIXPKGS]),
+                (StageName::Moe, vec![NIXPKGS]),
+                (StageName::Head, vec![NIXPKGS]),
+            ],
+        }
+    }
+
+    fn shared(r: &LanePolicyResolution) -> usize {
+        StageName::ALL
+            .iter()
+            .filter(|s| r.policy.share(**s) == StageShare::OnceAllRows)
+            .count()
+    }
+
+    /// The final store policy over the whole shape matrix: F32, Q8 and q8_ef GDN states
+    /// against AR-only stores, native-MTP lanes (spec) and DFlash2 external-verify windows
+    /// (external_rows). The ar-shape-only rows admit F32 and Q8 AR stores and nothing else.
+    #[test]
+    fn store_shape_matrix_scopes_the_ar_shape_only_rows() {
+        let spec = LaneSpecConfig {
+            k: 3,
+            end_of_turn: None,
+            spec_lanes: None,
+        };
+        let formats = [
+            crate::GdnStateFormat::F32,
+            crate::GdnStateFormat::Q8,
+            crate::GdnStateFormat::Q8Ef,
+        ];
+        // AR-only stores on the evidenced formats keep the shared stages and the receipt.
+        for format in [crate::GdnStateFormat::F32, crate::GdnStateFormat::Q8] {
+            let mut r = resolution();
+            apply_store_scope(&mut r, None, 0, format).unwrap();
+            assert_eq!(shared(&r), 3, "{format:?}");
+            assert_eq!(r.receipts, [NIXPKGS], "{format:?}");
+            assert!(r.per_lane.is_empty(), "{format:?}");
+        }
+        // A q8_ef AR store is outside the receipt's evidence (it ran f32 and q8 only).
+        let mut r = resolution();
+        apply_store_scope(&mut r, None, 0, crate::GdnStateFormat::Q8Ef).unwrap();
+        assert_eq!(shared(&r), 0);
+        assert!(r.receipts.is_empty(), "{:?}", r.receipts);
+        assert_eq!(r.per_lane.len(), 3);
+        // Native-MTP lanes (spec) are multi-row on every format.
+        for format in formats {
+            let mut r = resolution();
+            apply_store_scope(&mut r, Some(&spec), 0, format).unwrap();
+            assert_eq!(shared(&r), 0, "spec {format:?}");
+            assert!(r.receipts.is_empty(), "spec {format:?}");
+        }
+        // DFlash2 external-verify windows (external_rows, no spec) are multi-row too.
+        for format in formats {
+            let mut r = resolution();
+            apply_store_scope(&mut r, None, 4, format).unwrap();
+            assert_eq!(shared(&r), 0, "external_rows {format:?}");
+            assert!(r.receipts.is_empty(), "external_rows {format:?}");
+            assert_eq!(r.per_lane.len(), 3, "external_rows {format:?}");
+        }
     }
 }

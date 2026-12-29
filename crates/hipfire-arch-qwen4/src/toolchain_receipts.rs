@@ -555,12 +555,14 @@ mod tests {
         ));
     }
 
-    /// Halo's nixpkgs HIP 7.2.53211-9999 is admitted only by its own bound (the HIPF-1902
-    /// lane rows): not by the 7.16 or 7.17 bounds, not by the env-only rows, not on gfx1201;
-    /// its own gate/up objects are required, and the classic ROCm 7.2.1 line
+    /// Halo's nixpkgs HIP 7.2.53211-9999 is admitted by its own bound (the HIPF-1902
+    /// lane rows) and, since HIPF-1879, by the object-bound gfx1151 cell toolchains
+    /// through their `GFX1151_72N` entry, which binds this same identity (the row-exact
+    /// verify cell): not by the 7.16 or 7.17 bounds, not by the env-only rows, not on
+    /// gfx1201; its own gate/up objects are required, and the classic ROCm 7.2.1 line
     /// ([`HIP_7_2_53211`]) is a different identity that admits nothing here.
     #[test]
-    fn nixpkgs_72113_is_admitted_only_by_its_own_bound() {
+    fn nixpkgs_7_2_53211_is_admitted_only_by_its_own_bound() {
         let nix = ExactnessToolchain::matching(&GFX1151_NIXPKGS);
         assert_eq!(nix.admitted_by(GFX1151_NIXPKGS_BOUND), Ok(()));
         assert!(nix.admitted_by(GFX1151_HIP717_BOUND).is_err());
@@ -568,19 +570,30 @@ mod tests {
         assert!(nix
             .admitted_by(release_toolchains("gfx1151", false))
             .is_err());
-        assert!(nix
-            .admitted_by(release_toolchains("gfx1151", true))
-            .is_err());
+        // HIPF-1879's GFX1151_72N cell entry binds this same identity, so the
+        // object-bound gfx1151 cells admit it (rebase resolution of the
+        // HIPF-1902/HIPF-1879 semantic conflict; the env-only rows, the 7.16/7.17
+        // bounds and the gfx1201 refusals below still hold).
+        assert_eq!(nix.admitted_by(release_toolchains("gfx1151", true)), Ok(()));
         for bind in [false, true] {
             assert!(nix
                 .admitted_by(release_toolchains("gfx1201", bind))
                 .is_err());
         }
         // The classic ROCm 7.2.1 line is not this compiler, even under the same version
-        // number: it is refused by the nixpkgs bound on the version line alone.
-        let classic = ExactnessToolchain::local_compiler(HIP_7_2_53211, true)
+        // number: with the nixpkgs environment and objects it is refused on the version
+        // line alone.
+        let mut classic = ExactnessToolchain::local_compiler(HIP_7_2_53211, true)
             .with_compile_inputs(Ok(GFX1151_INPUTS_NIXPKGS[0].to_owned()));
+        for object in GFX1151_PAIR_NIXPKGS {
+            classic = classic.with_object(object.module, Ok(object.text_sha256.to_owned()));
+        }
         assert!(classic.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
+        // Another compile environment under the nixpkgs line, with the receipts' objects,
+        // shares nothing.
+        let other_env =
+            ExactnessToolchain::matching(&GFX1151_NIXPKGS).with_compile_inputs(Ok("0".repeat(64)));
+        assert!(other_env.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
         // A moved gate/up object under the nixpkgs line shares nothing.
         let object = GFX1151_PAIR_NIXPKGS[0];
         let moved = nix.with_object(object.module, Ok("0".repeat(64)));
