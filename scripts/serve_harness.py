@@ -1200,6 +1200,8 @@ def _startup_path_proof_failures(cfg, txt):
             or "glimmer DFlash drafter loaded:" in txt
             # Qwen4 DFlash2 logs its own wording.
             or "qwen4 DFlash2 speculator:" in txt
+            # Raon (raon1_mini) DFlash2 logs its own wording.
+            or "raon1_mini DFlash2 speculator:" in txt
         )
         skipped = "dflash_mode=off — skipping draft load" in txt
         failed = (
@@ -1224,7 +1226,8 @@ def _startup_path_proof_failures(cfg, txt):
             failures.append(
                 "dflash=on requested but serve log lacks "
                 "'DFlash draft loaded:' / 'DFlash generic speculator loaded' / "
-                "'glimmer DFlash drafter loaded:' / 'qwen4 DFlash2 speculator:' proof"
+                "'glimmer DFlash drafter loaded:' / 'qwen4 DFlash2 speculator:' / "
+                "'raon1_mini DFlash2 speculator:' proof"
             )
     return failures
 
@@ -1342,6 +1345,13 @@ def _self_test_serve_path_proofs():
         cur = _serve_log_text(path, offset)
         load_fails = _startup_path_proof_failures(cfg_df, cur)
         check(not load_fails, f"current draft-load startup must pass, got {load_fails!r}")
+        # Raon logs its own DFlash2 load line (HIPF-2088).
+        raon_fails = _startup_path_proof_failures(
+            cfg_df,
+            "  raon1_mini DFlash2 speculator: /m/raon-1-mini-preview-dflash2.mq4 "
+            "(block 16, target layers [1, 6, 11, 16, 21], 4 stream(s) per layer)\n",
+        )
+        check(not raon_fails, f"Raon DFlash2 load line must pass, got {raon_fails!r}")
         req_fails = _dflash_request_proof_failures(cfg_df, rows=[], log_txt=cur)
         check(req_fails, f"draft-load without execution must fail, got {req_fails!r}")
         # Rows without tau/cycles/dflash also fail even if draft loaded.
