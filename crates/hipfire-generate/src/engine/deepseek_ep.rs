@@ -17,9 +17,11 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 /// Separate per-lane cache state over the existing homogeneous EP weight ranks.
 pub(super) struct DeepseekEpLanes {
     inner: Option<EpArch>,
+    // Keep each lane's ranks contiguous for the singleton EP forward.
     rank_states: Vec<Vec<DeepseekV4State>>,
     pbs: Vec<PrefillBatchScratch>,
     routed_partials: Vec<GpuTensor>,
+    host_logits: Vec<f32>,
     slots: DirectSlots,
     max_seq: usize,
     lane_errors: Vec<Option<String>>,
@@ -50,10 +52,10 @@ impl DeepseekEpLanes {
                 ..
             } => {
                 let rank_states_result = (|| {
-                    let mut rank_states = Vec::with_capacity(templates.len());
-                    for template in templates {
-                        let mut lanes = Vec::with_capacity(requested);
-                        for _ in 0..requested {
+                    let mut rank_states = Vec::with_capacity(requested);
+                    for _ in 0..requested {
+                        let mut ranks = Vec::with_capacity(templates.len());
+                        for template in templates {
                             let mut state = DeepseekV4State::new(config)?;
                             state.compressor_capacity = template.compressor_capacity;
                             state.compressor_cache_placement = template.compressor_cache_placement;
@@ -63,9 +65,9 @@ impl DeepseekEpLanes {
                                 template.compressor_cache_access_devices;
                             state.compressor_cache_access_count =
                                 template.compressor_cache_access_count;
-                            lanes.push(state);
+                            ranks.push(state);
                         }
-                        rank_states.push(lanes);
+                        rank_states.push(ranks);
                     }
                     Ok(rank_states)
                 })();
@@ -148,6 +150,7 @@ impl DeepseekEpLanes {
             rank_states,
             pbs,
             routed_partials,
+            host_logits: Vec::new(),
             slots: DirectSlots::new(requested, max_seq),
             max_seq,
             lane_errors: vec![None; requested],
@@ -304,14 +307,15 @@ impl DeepseekEpLanes {
         if self.inner.is_none() {
             return Err("Deepseek4 EP lane pool is detached".into());
         }
-        if gpus.devices.len() != self.rank_states.len()
-            || self.pbs.len() != self.rank_states.len()
-            || self.routed_partials.len() != self.rank_states.len()
+        let ranks = self.rank_states[0].len();
+        if gpus.devices.len() != ranks
+            || self.pbs.len() != ranks
+            || self.routed_partials.len() != ranks
         {
             return Err(format!(
                 "Deepseek4 EP lane rank count changed: devices={}, states={}, PBS={}, partials={}",
                 gpus.devices.len(),
-                self.rank_states.len(),
+                ranks,
                 self.pbs.len(),
                 self.routed_partials.len(),
             ));
@@ -324,6 +328,7 @@ impl DeepseekEpLanes {
         gpus: &mut Gpus,
         lanes: &[usize],
         tokens: &[u32],
+        need_pick: bool,
     ) -> Result<Vec<u32>, String> {
         if lanes.is_empty() || lanes.len() != tokens.len() || lanes.windows(2).any(|w| w[0] >= w[1])
         {
@@ -337,30 +342,60 @@ impl DeepseekEpLanes {
             ..
         } = self;
         let Some(EpArch::Ds4 {
-            config, weights, ..
+            config,
+            weights,
+            partials,
+            ..
         }) = inner.as_ref()
         else {
             return Err("Deepseek4 EP lane pool is detached or has the wrong arch".into());
         };
-        if gpus.devices.len() != rank_states.len()
-            || weights.len() != rank_states.len()
-            || pbs.len() != rank_states.len()
-            || routed_partials.len() != rank_states.len()
-            || lanes
-                .last()
-                .is_some_and(|&lane| rank_states[0].len() <= lane)
+        let ranks = gpus.devices.len();
+        if weights.len() != ranks
+            || partials.len() != ranks
+            || lanes.last().is_some_and(|&lane| rank_states.len() <= lane)
         {
             return Err("Deepseek4 EP lane backing rank/slot mismatch".into());
         }
-        let mut states_per_rank: Vec<Vec<&mut DeepseekV4State>> = rank_states
-            .iter_mut()
-            .map(|rank| {
-                rank.iter_mut()
-                    .enumerate()
-                    .filter_map(|(lane, state)| lanes.binary_search(&lane).ok().map(|_| state))
-                    .collect()
-            })
+        // A one-row prefill batch does not use the singleton decode arithmetic.
+        if let [lane] = lanes {
+            let states = &mut rank_states[*lane];
+            let pos = states[0].n_tokens;
+            if tokens[0] as usize >= config.vocab_size
+                || pos >= self.max_seq as u64
+                || states.iter().any(|state| state.n_tokens != pos)
+            {
+                return Err("invalid DeepSeek4 EP lane token or position".into());
+            }
+            hipfire_arch_deepseek4::forward::forward_ep(
+                gpus, weights, config, states, partials, tokens[0], pos as u32,
+            )?;
+            gpus.take_device_wait_errors()
+                .map_err(|error| format!("DeepSeek4 EP lane device wait: {error}"))?;
+            if !need_pick {
+                return Ok(Vec::new());
+            }
+            let logits = states[0]
+                .logits
+                .as_ref()
+                .ok_or("DeepSeek4 EP lane logits unset")?;
+            let gpu = &mut gpus.devices[0];
+            // Match legacy ties. The batched FWHT head already uses the other
+            // `argmax_f32` ABI on this GPU, so do not load the tensor_ops variant.
+            gpu.download_f32_into(logits, &mut self.host_logits)
+                .map_err(|error| format!("DeepSeek4 EP lane logits: {error:?}"))?;
+            return Ok(vec![hipfire_runtime::llama::argmax(&self.host_logits)]);
+        }
+        let mut states_per_rank: Vec<_> = (0..ranks)
+            .map(|_| Vec::with_capacity(lanes.len()))
             .collect();
+        for (lane, states) in rank_states.iter_mut().enumerate() {
+            if lanes.binary_search(&lane).is_ok() {
+                for (rows, state) in states_per_rank.iter_mut().zip(states) {
+                    rows.push(state);
+                }
+            }
+        }
         hipfire_arch_deepseek4::forward::forward_lane_rows_ep(
             gpus,
             weights,
@@ -405,7 +440,7 @@ impl EpLanePool for DeepseekEpLanes {
     fn free_pool(self: Box<Self>, gpus: &mut Gpus) -> Result<(), String> {
         let Self {
             inner,
-            rank_states,
+            mut rank_states,
             pbs,
             routed_partials,
             ..
@@ -414,10 +449,10 @@ impl EpLanePool for DeepseekEpLanes {
             inner.is_none(),
             "Deepseek4 EP lane pool still owns its EP state"
         );
-        let mut pbs = pbs.into_iter();
-        let mut routed_partials = routed_partials.into_iter();
+        let mut pbs = pbs.into_iter().rev();
+        let mut routed_partials = routed_partials.into_iter().rev();
         let mut first_error = None;
-        for (rank, states) in rank_states.into_iter().enumerate() {
+        for rank in (0..rank_states[0].len()).rev() {
             let rank_pbs = pbs.next();
             let partial = routed_partials.next();
             let Some(gpu) = gpus.devices.get_mut(rank) else {
@@ -432,8 +467,8 @@ impl EpLanePool for DeepseekEpLanes {
                 });
                 continue;
             }
-            for state in states {
-                state.free_gpu(gpu);
+            for lane in &mut rank_states {
+                lane.swap_remove(rank).free_gpu(gpu);
             }
             if let Some(rank_pbs) = rank_pbs {
                 rank_pbs.free_gpu(gpu);
@@ -580,7 +615,11 @@ impl MeshLanes for DeepseekEpLanes {
                 lanes.push(lane);
                 tokens.push(token);
             }
-            let picks = match self.run_rows(gpus, &lanes, &tokens) {
+            let need_pick = active.len() > 1 || {
+                let owner = active[0].1;
+                offsets[owner] == prompts[owner].1.len()
+            };
+            let picks = match self.run_rows(gpus, &lanes, &tokens, need_pick) {
                 Ok(picks) => picks,
                 Err(error) => {
                     let error = self.poison_lanes(&assigned, "Deepseek4 EP joint prefill", error);
@@ -631,7 +670,7 @@ impl MeshLanes for DeepseekEpLanes {
             if let Some(error) = self.lane_errors[lane].as_ref() {
                 return Err(format!("Deepseek4 EP lane {lane} is poisoned: {error}"));
             }
-            if self.rank_states[0][lane].n_tokens as usize >= self.max_seq {
+            if self.rank_states[lane][0].n_tokens as usize >= self.max_seq {
                 return Err(format!(
                     "Deepseek4 EP lane {lane} reached max_seq {}",
                     self.max_seq
@@ -640,7 +679,7 @@ impl MeshLanes for DeepseekEpLanes {
             lanes.push(lane);
             tokens.push(token);
         }
-        let picks = match self.run_rows(gpus, &lanes, &tokens) {
+        let picks = match self.run_rows(gpus, &lanes, &tokens, true) {
             Ok(picks) => picks,
             Err(error) => return Err(self.poison_lanes(&lanes, "Deepseek4 EP direct step", error)),
         };
@@ -667,17 +706,18 @@ impl MeshLanes for DeepseekEpLanes {
         let Some(lane) = self.slots.lane(tag) else {
             return Ok(());
         };
-        if gpus.devices.len() != self.rank_states.len() {
+        let states = &mut self.rank_states[lane];
+        if gpus.devices.len() != states.len() {
             let error = format!(
                 "Deepseek4 EP lane release rank mismatch: devices={}, states={}",
                 gpus.devices.len(),
-                self.rank_states.len(),
+                states.len(),
             );
             self.lane_errors[lane] = Some(error.clone());
             return Err(error);
         }
         let mut first_error = None;
-        for rank in 0..self.rank_states.len() {
+        for (rank, state) in states.iter_mut().enumerate() {
             let gpu = &mut gpus.devices[rank];
             if let Err(error) = gpu.bind_thread() {
                 first_error.get_or_insert_with(|| {
@@ -690,8 +730,8 @@ impl MeshLanes for DeepseekEpLanes {
                     format!("Deepseek4 EP lane release drain rank {rank}: {error:?}")
                 });
             }
-            self.rank_states[rank][lane].reset();
-            self.rank_states[rank][lane].zero_decode_caches(gpu);
+            state.reset();
+            state.zero_decode_caches(gpu);
             if let Err(error) = gpu.hip.device_synchronize() {
                 first_error.get_or_insert_with(|| {
                     format!("Deepseek4 EP lane release reset rank {rank}: {error:?}")
