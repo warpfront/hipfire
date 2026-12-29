@@ -89,7 +89,7 @@ fn walked_plans(arch: &str) -> Vec<&'static WalkedRoutePlan> {
     walked_route_plans()
         .unwrap()
         .iter()
-        .filter(|plan| plan.model_arch == 16 && plan.arch == arch)
+        .filter(|plan| plan.family == "qwen3.8-flash-next" && plan.arch == arch)
         .collect()
 }
 
