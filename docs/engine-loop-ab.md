@@ -566,7 +566,13 @@ still hold it after its bench returned.
   the fixture cell. Use `workloads: ["stateless"]`: a follow-up turn would
   send the image again. The route
   `benchmarks/engine-loop-ab/qwen4-flash-next-image.json` is the Qwen4
-  Flash-Next image lane gate (HIPF-1625).
+  Flash-Next image lane gate (HIPF-1625). The route tests overlap, not
+  promotion. The probe of HIPF-1625 uses one image, a text peer and
+  `HIPFIRE_VMM_PROMOTE_AT=8`. The route sends an image on every request. An
+  image peer can act as a barrier (`crates/hipfire-generate/src/batch.rs:589-596`).
+  Thus an all-image k>1 cell can report `executed=true` and still fail
+  `require_overlap`. That result is a feature gap, not a harness error. The
+  route has no `target`: the gate checks the tokens against `ref` only.
 - `gate_arms`: `[loop, backend]` pairs of legacy arms that the engine-arm
   gates judge: C1 == CN, tokens == `ref`, cache, `require_overlap` and
   `require_lane_exec`. Without the key, only an engine arm gets these gates.
