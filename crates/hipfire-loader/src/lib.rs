@@ -1022,7 +1022,7 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         None
     }
     fn vision_encoder(&self) -> Option<&dyn hipfire_runtime::vision::VisionEncoder> {
-        (self.vision_config.is_some() && self.vision_weights.is_some())
+        (self.supports_engine() && self.vision_config.is_some())
             .then_some(self as &dyn hipfire_runtime::vision::VisionEncoder)
     }
     fn reset_session_state(&mut self, gpu: &mut rdna_compute::Gpu) -> Result<(), String> {

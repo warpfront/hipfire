@@ -14,6 +14,7 @@ use crate::context::DispatchCtx;
 use crate::families::attention::{AttentionFamily, FullAttnParams};
 use crate::types::{KernelKey, ShapeInfo};
 use hip_bridge::{HipError, HipResult};
+use rdna_compute::vision_scratch::Scratch;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::sync::OnceLock;
 
@@ -193,28 +194,20 @@ fn vit_linear_f16_impl(
     n: usize,
     use_wmma: bool,
 ) -> HipResult<GpuTensor> {
-    let y = gpu.alloc_tensor(&[n, out_dim], DType::F32)?;
-    let res = if use_wmma {
-        gpu.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)
+    let mut scratch = Scratch::new(gpu);
+    let y = scratch.alloc_tensor(&[n, out_dim], DType::F32)?;
+    if use_wmma {
+        scratch.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)?;
     } else {
-        let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;
-        let r = gpu
-            .gemm_f16(w, x, &yt, out_dim, in_dim, n)
-            .and_then(|()| gpu.transpose_f32(&yt, &y, out_dim, n));
-        let _ = gpu.free_tensor(yt);
-        r
-    };
-    if let Err(e) = res {
-        let _ = gpu.free_tensor(y);
-        return Err(e);
+        let yt = scratch.alloc_tensor(&[out_dim * n], DType::F32)?;
+        scratch.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
+        scratch.transpose_f32(&yt, &y, out_dim, n)?;
+        scratch.free_tensor(yt)?;
     }
     if let Some(b) = bias {
-        if let Err(e) = gpu.bias_add_f32(&y, b, n, out_dim) {
-            let _ = gpu.free_tensor(y);
-            return Err(e);
-        }
+        scratch.bias_add_f32(&y, b, n, out_dim)?;
     }
-    Ok(y)
+    Ok(scratch.take(y))
 }
 
 /// F16 ViT linear writing transposed `[out_dim, n]` output into caller-provided `y_t`.

@@ -27,8 +27,10 @@ PYTHONPATH=scripts python3 scripts/tests/lfm3_fallback.py DAEMON MODEL OUT_DIR
 ```
 
 The LFM3-VL check compares greedy token IDs, tool calls, prefix reuse and the
-response after cancellation. Use two different images of the same size, for
-example a dog photo and a solid red image. The answers must differ.
+response after cancellation. It covers text on the VL load, marked and unmarked
+history, and image resizing at the default and 65,536-pixel caps. Use two
+different images of the same size, for example a dog photo and a solid red
+image. The answers must differ.
 
 ```sh
 PYTHONPATH=scripts python3 scripts/tests/lfm3_vl.py DAEMON MODEL IMAGE OTHER_IMAGE OUT_DIR

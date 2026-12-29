@@ -152,15 +152,6 @@ pub fn render_vision_prompt(
         .tokenizer
         .as_ref()
         .ok_or_else(|| "tokenizer not loaded".to_string())?;
-    let lfm3 = m.lfm3_vision_config().is_some();
-    let enable_thinking = if lfm3 {
-        !matches!(
-            params.assistant_prefix,
-            hipfire_runtime::prompt_frame::AssistantPrefix::ClosedThink
-        )
-    } else {
-        params.enable_thinking
-    };
     let mut geometries = Vec::with_capacity(payloads.len());
     let mut fingerprints = Vec::with_capacity(payloads.len());
     for payload in payloads {
@@ -172,15 +163,22 @@ pub fn render_vision_prompt(
     {
         return Ok((expanded, false));
     }
-    let (rendered, primed_think) = render_vision_template(
-        tokenizer,
-        m.chat_template.as_deref(),
-        params,
-        payloads.len(),
-        enable_thinking,
-        if lfm3 { None } else { params.reasoning_effort },
-    )?;
-    let template_tokens = tokenize_vision_template(tokenizer, &rendered, lfm3);
+    let (template_tokens, primed_think) = if m.lfm3_vision_config().is_some() {
+        crate::lfm3::render_lfm3_vl_prompt(
+            tokenizer,
+            m.chat_template.as_deref(),
+            params,
+            vec![IMAGE_SLOT_SENTINEL],
+        )
+    } else {
+        let (rendered, primed) = render_vision_template(
+            tokenizer,
+            m.chat_template.as_deref(),
+            params,
+            payloads.len(),
+        )?;
+        (tokenize_vision_template(tokenizer, &rendered), primed)
+    };
     expand_placeholders_with_tokenizer(
         tokenizer,
         &template_tokens,
@@ -194,18 +192,12 @@ pub fn render_vision_prompt(
 fn tokenize_vision_template(
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
     rendered: &str,
-    newline_after_frame: bool,
 ) -> Vec<u32> {
     let bos = tokenizer.encode("");
-    let newline = newline_after_frame.then(|| tokenizer.encode("\n"));
     let mut tokens = Vec::new();
     for (i, chunk) in rendered.split(IMAGE_SLOT).enumerate() {
         if i > 0 {
             tokens.push(IMAGE_SLOT_SENTINEL);
-            if let Some(newline) = newline.as_deref() {
-                let newline = newline.strip_prefix(&bos[..]).unwrap_or(newline);
-                tokens.extend_from_slice(newline);
-            }
         }
         if !chunk.is_empty() {
             let ids = tokenizer.encode(chunk);
@@ -224,8 +216,6 @@ fn render_vision_template(
     template: Option<&str>,
     params: &GenerateVLParams<'_>,
     image_count: usize,
-    enable_thinking: bool,
-    reasoning_effort: Option<&str>,
 ) -> Result<(String, bool), String> {
     let rendered = if let Some(template) = template {
         let slotted;
@@ -248,14 +238,14 @@ fn render_vision_template(
             template,
             system: params.system_prompt,
             user: user_with_slots,
-            enable_thinking,
+            enable_thinking: params.enable_thinking,
             bos_token: None,
             reasoning_strength: None,
-            reasoning_effort,
+            reasoning_effort: params.reasoning_effort,
         };
         match params.messages_history {
             Some(messages) => frame.render_messages(messages, params.tools, None)?,
-            None => frame.render_with_tools(params.tools.filter(|tools| !tools.is_empty()))?,
+            None => frame.render()?,
         }
     } else {
         // No Jinja template: assemble raw prompt text with leading IMAGE_SLOT
@@ -491,7 +481,12 @@ pub fn run_vision<'p>(
         }
     };
 
-    if expanded.tokens.len().saturating_add(request.max_tokens) > m.max_seq {
+    let required = expanded.tokens.len().saturating_add(request.max_tokens);
+    if required == m.max_seq && m.lfm3_vision_config().is_some() {
+        // Legacy does not reserve the engine's extra trailer row.
+        return Outcome::Declined("LFM3-VL exact fit needs the final context row".into());
+    }
+    if required > m.max_seq {
         emit_active_attempt_error(
             stdout,
             Some(params.id),
@@ -545,7 +540,7 @@ mod tests {
         let json = serde_json::json!({
             "model": {
                 "type": "BPE",
-                "vocab": {"<unk>": 0, "\n": 1, "plain": 2},
+                "vocab": {"<unk>": 0, "\n": 1, "p": 2},
                 "merges": []
             },
             "added_tokens": [
@@ -599,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn vision_prompt_renders_tools_for_plain_prompts_and_preserves_history_slot() {
+    fn vision_prompt_adds_missing_slots_and_preserves_history_tools() {
         let tokenizer = test_tokenizer();
         let template = concat!(
             "{% for message in messages %}{{ message.role }}:{{ message.content }}|{% endfor %}",
@@ -607,10 +602,9 @@ mod tests {
             "{% if enable_thinking %}<think>{% endif %}"
         );
         let tools = [serde_json::json!({"type":"function","function":{"name":"weather"}})];
-        let plain = test_params("plain prompt", None, Some(&tools));
+        let plain = test_params("plain prompt", None, None);
         let (rendered, started) =
-            render_vision_template(&tokenizer, Some(template), &plain, 1, true, None).unwrap();
-        assert!(rendered.contains("TOOLS_MARKER"));
+            render_vision_template(&tokenizer, Some(template), &plain, 1).unwrap();
         assert!(rendered.contains(&format!("{IMAGE_SLOT}plain prompt")));
         assert!(started);
 
@@ -620,26 +614,58 @@ mod tests {
         )];
         let with_history = test_params("after", Some(&history), Some(&tools));
         let (rendered, _) =
-            render_vision_template(&tokenizer, Some(template), &with_history, 1, true, None)
-                .unwrap();
+            render_vision_template(&tokenizer, Some(template), &with_history, 1).unwrap();
         assert_eq!(rendered.matches(IMAGE_SLOT).count(), 1);
         assert!(rendered.contains(&format!("before{IMAGE_SLOT}after")));
         assert!(rendered.contains("TOOLS_MARKER"));
 
         let unmarked = test_params("plain prompt", None, None);
-        let (rendered, _) =
-            render_vision_template(&tokenizer, None, &unmarked, 1, true, None).unwrap();
+        let (rendered, _) = render_vision_template(&tokenizer, None, &unmarked, 1).unwrap();
         assert_eq!(rendered, format!("{IMAGE_SLOT}plain prompt"));
     }
 
     #[test]
-    fn lfm3_frame_keeps_a_newline_after_placeholder_expansion() {
+    fn lfm3_gateway_and_unmarked_history_match_legacy_prompt_ids() {
+        use hipfire_runtime::prompt_frame::Role;
         let tokenizer = test_tokenizer();
-        let tokens = tokenize_vision_template(&tokenizer, &format!("{IMAGE_SLOT}plain"), true);
-        assert_eq!(&tokens[..2], &[IMAGE_SLOT_SENTINEL, 1]);
-        let tokens = tokenize_vision_template(&tokenizer, &format!("{IMAGE_SLOT}plain"), false);
-        assert_eq!(tokens[0], IMAGE_SLOT_SENTINEL);
-        assert_ne!(tokens.get(1), Some(&1));
+        let template = Some("{% for m in messages %}{{ m.content }}{% endfor %}");
+        let spec = VisionPlaceholderSpec::Framed {
+            start_token: Some(10),
+            pad_token: 12,
+            end_token: Some(11),
+        };
+        let geometry = VisionGeometry {
+            n_visual_tokens: 2,
+            grid_h: 2,
+            grid_w: 4,
+            tiles: None,
+        };
+        for (earlier, live, expected) in [
+            ("", "\u{fffc}\np", &[1, 10, 12, 12, 11, 1, 2][..]),
+            ("", "p\u{fffc}", &[10, 12, 12, 11, 1, 2]),
+            ("\u{fffc}\np", "p", &[1, 2, 10, 12, 12, 11, 1, 2]),
+            ("p", "p", &[2, 10, 12, 12, 11, 1, 2]),
+        ] {
+            let history = [
+                test_message(Role::User, earlier),
+                test_message(Role::User, live),
+            ];
+            let params = test_params("p", Some(&history), None);
+            let render =
+                |frame| crate::lfm3::render_lfm3_vl_prompt(&tokenizer, template, &params, frame).0;
+            let legacy = render(vec![10, 12, 12, 11]);
+            assert_eq!(legacy, expected);
+            let expanded = expand_placeholders_with_tokenizer(
+                &tokenizer,
+                &render(vec![IMAGE_SLOT_SENTINEL]),
+                IMAGE_SLOT_SENTINEL,
+                &spec,
+                &[geometry],
+                &[ImageFingerprint::from_bytes(b"fixture")],
+            )
+            .unwrap();
+            assert_eq!(expanded.tokens, legacy);
+        }
     }
 
     #[test]

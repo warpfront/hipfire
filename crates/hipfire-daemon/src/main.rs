@@ -3840,8 +3840,10 @@ fn main() {
                                 hipfire_generate::ar::GenerationRoute::DotsOcr,
                             )
                         }
-                        hipfire_loader::VisionRoute::Lfm2Vl
-                        | hipfire_loader::VisionRoute::Lfm3Vl => {
+                        hipfire_loader::VisionRoute::Lfm3Vl => {
+                            hipfire_generate::lfm3::lfm3_vl_on_engine(m)
+                        }
+                        hipfire_loader::VisionRoute::Lfm2Vl => {
                             hipfire_generate::engine::runs_on_engine_explicit(
                                 hipfire_generate::ar::GenerationRoute::LfmAr,
                             )

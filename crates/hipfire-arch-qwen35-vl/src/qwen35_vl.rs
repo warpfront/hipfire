@@ -17,9 +17,7 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 
-#[path = "vision_scratch.rs"]
-mod vision_scratch;
-use vision_scratch::Scratch;
+use rdna_compute::vision_scratch::Scratch;
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 

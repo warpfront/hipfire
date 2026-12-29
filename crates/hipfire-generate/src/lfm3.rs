@@ -689,6 +689,106 @@ pub fn generate_lfm3(
     }
 }
 
+/// Both loops must anchor the frame before the last matching user text,
+/// including when the gateway supplied a marker in an earlier turn.
+pub(crate) fn render_lfm3_vl_prompt(
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    template: Option<&str>,
+    params: &GenerateVLParams<'_>,
+    mut vision_seq: Vec<u32>,
+) -> (Vec<u32>, bool) {
+    use hipfire_runtime::prompt_frame::{AssistantPrefix, ChatFrame};
+    let GenerateVLParams {
+        prompt,
+        system_prompt,
+        messages_history,
+        tools,
+        ..
+    } = *params;
+    let enable_thinking = !matches!(params.assistant_prefix, AssistantPrefix::ClosedThink);
+    vision_seq.extend(tokenizer.encode("\n"));
+    let q_tokens = tokenizer.encode(prompt);
+    if let Some(template) = template {
+        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+            tokenizer,
+            template,
+            system: system_prompt,
+            user: prompt,
+            enable_thinking,
+            bos_token: None,
+            reasoning_strength: None,
+            reasoning_effort: None,
+        };
+        let rendered = if let Some(history) = messages_history {
+            // The gateway marks each image's position with `IMAGE_SLOT`; this
+            // route renders one image and splices it before the live user text
+            // (anchored below), so the markers are dropped from the history.
+            let unslotted: Vec<_> = history
+                .iter()
+                .map(|msg| {
+                    let mut msg = msg.clone();
+                    msg.content = msg
+                        .content
+                        .replace(hipfire_runtime::prompt_frame::IMAGE_SLOT, "");
+                    msg
+                })
+                .collect();
+            frame.render_messages(&unslotted, tools, None)
+        } else {
+            frame.render_with_tools(tools.filter(|t| !t.is_empty()))
+        };
+        match rendered {
+            Ok(rendered) => {
+                let mut toks = tokenizer.encode(&rendered);
+                // Insert the vision sequence immediately before the user
+                // content (the prompt tokens) in the rendered stream. Anchor on
+                // the LAST occurrence: with a tool-using history the same user
+                // text can appear in an earlier turn, and the image belongs to
+                // the current one.
+                let anchor = if q_tokens.is_empty() {
+                    None
+                } else {
+                    toks.windows(q_tokens.len())
+                        .rposition(|w| w == q_tokens.as_slice())
+                };
+                match anchor {
+                    Some(pos) => {
+                        toks.splice(pos..pos, vision_seq);
+                    }
+                    None => eprintln!("[lfm3-vl] could not locate user content for vision splice"),
+                }
+                return (
+                    toks,
+                    hipfire_engine::emit::render_tail_opens_think(&rendered),
+                );
+            }
+            Err(e) => eprintln!(
+                "[daemon] jinja render failed in lfm3-vl path ({e}) — falling back to ChatFrame"
+            ),
+        }
+    }
+    vision_seq.extend(q_tokens);
+    let tokens = ChatFrame {
+        tokenizer,
+        system: system_prompt,
+        user: "",
+        assistant_prefix: AssistantPrefix::OpenThink,
+        raw: false,
+    }
+    .build_with_user_tokens(&vision_seq);
+    (tokens, true)
+}
+
+/// Check the same load capabilities before daemon reset and image preparation.
+pub fn lfm3_vl_on_engine(m: &LoadedModel) -> bool {
+    m.pp <= 1
+        && m.ep.is_none()
+        && crate::engine::runs_on_engine_explicit(crate::ar::GenerationRoute::LfmAr)
+        && m.state
+            .as_deref()
+            .is_some_and(|s| s.vision_encoder().is_some())
+}
+
 pub fn generate_lfm3_vl(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
@@ -696,12 +796,10 @@ pub fn generate_lfm3_vl(
     params: &GenerateVLParams,
 ) {
     use base64::Engine as _;
-    use hipfire_runtime::prompt_frame::{AssistantPrefix, ChatFrame};
+    use hipfire_runtime::prompt_frame::AssistantPrefix;
 
     let GenerateVLParams {
         id,
-        prompt,
-        system_prompt,
         image_sources: _,
         temp,
         top_p,
@@ -710,7 +808,6 @@ pub fn generate_lfm3_vl(
         repeat_penalty: _,
         repeat_window: _,
         tools,
-        messages_history,
         ..
     } = *params;
 
@@ -738,7 +835,7 @@ pub fn generate_lfm3_vl(
         let _ = stdout.flush();
         return;
     }
-    if m.pp <= 1 && m.ep.is_none() && crate::engine::runs_on_engine_explicit(route) {
+    if lfm3_vl_on_engine(m) {
         let eos_tok = m.lfm3().unwrap().eos_tok;
         let eos = text_eos(m.tokenizer.as_ref().unwrap(), eos_tok);
         let protocol = |started_in_think| -> Box<dyn crate::engine::chatml::WireProtocol + '_> {
@@ -914,105 +1011,16 @@ pub fn generate_lfm3_vl(
         return;
     }
 
-    // ── Prompt build: render the LFM3 chat template (exact framing — system /
-    // user / assistant `<|im_start|>assistant\n<think></think>`), then splice the vision
-    // tokens [vision_start, image_pad×N, vision_end, \n] before the user
-    // content. This matches generate_lfm3's Jinja path (which produces long
-    // coherent thinking); the ChatFrame scaffold + OpenThink approximation
-    // mismatched LFM3's `<think></think>` (no trailing \n) and truncated early.
-    let tokenizer = m.tokenizer.as_ref().unwrap();
-    let nl = tokenizer.encode("\n");
-    let q_tokens = tokenizer.encode(prompt);
-
     let mut vision_seq: Vec<u32> = Vec::with_capacity(n_visual_tokens + 4);
     vision_seq.push(vision_start_id);
-    for _ in 0..n_visual_tokens {
-        vision_seq.push(image_pad_id);
-    }
+    vision_seq.resize(n_visual_tokens + 1, image_pad_id);
     vision_seq.push(vision_end_id);
-    vision_seq.extend_from_slice(&nl);
-
-    let prompt_tokens: Vec<u32> = if let Some(template) = m.chat_template.as_ref() {
-        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-            tokenizer,
-            template,
-            system: system_prompt,
-            user: prompt,
-            enable_thinking,
-            bos_token: None,
-            reasoning_strength: None,
-            reasoning_effort: None,
-        };
-        let rendered = if let Some(history) = messages_history {
-            // The gateway marks each image's position with `IMAGE_SLOT`; this
-            // route renders one image and splices it before the live user text
-            // (anchored below), so the markers are dropped from the history.
-            let unslotted: Vec<_> = history
-                .iter()
-                .map(|msg| {
-                    let mut msg = msg.clone();
-                    msg.content = msg
-                        .content
-                        .replace(hipfire_runtime::prompt_frame::IMAGE_SLOT, "");
-                    msg
-                })
-                .collect();
-            frame.render_messages(&unslotted, tools, None)
-        } else {
-            frame.render_with_tools(tools.filter(|t| !t.is_empty()))
-        };
-        match rendered {
-            Ok(rendered) => {
-                let mut toks = tokenizer.encode(&rendered);
-                // Insert the vision sequence immediately before the user
-                // content (the prompt tokens) in the rendered stream. Anchor on
-                // the LAST occurrence: with a tool-using history the same user
-                // text can appear in an earlier turn, and the image belongs to
-                // the current one.
-                let anchor = if q_tokens.is_empty() {
-                    None
-                } else {
-                    toks.windows(q_tokens.len())
-                        .rposition(|w| w == q_tokens.as_slice())
-                };
-                match anchor {
-                    Some(pos) => {
-                        toks.splice(pos..pos, vision_seq.clone());
-                    }
-                    None => eprintln!(
-                        "[lfm3-vl] warning: could not locate user content for vision splice"
-                    ),
-                }
-                toks
-            }
-            Err(e) => {
-                eprintln!(
-                    "[daemon] jinja render failed in lfm3-vl path ({e}) — falling back to ChatFrame"
-                );
-                let mut body = vision_seq.clone();
-                body.extend_from_slice(&q_tokens);
-                ChatFrame {
-                    tokenizer,
-                    system: system_prompt,
-                    user: "",
-                    assistant_prefix: AssistantPrefix::OpenThink,
-                    raw: false,
-                }
-                .build_with_user_tokens(&body)
-            }
-        }
-    } else {
-        let mut body = vision_seq.clone();
-        body.extend_from_slice(&q_tokens);
-        ChatFrame {
-            tokenizer,
-            system: system_prompt,
-            user: "",
-            assistant_prefix: AssistantPrefix::OpenThink,
-            raw: false,
-        }
-        .build_with_user_tokens(&body)
-    };
+    let (prompt_tokens, _) = render_lfm3_vl_prompt(
+        m.tokenizer.as_ref().unwrap(),
+        m.chat_template.as_deref(),
+        params,
+        vision_seq,
+    );
 
     if prompt_tokens.is_empty() {
         write_error(stdout, id, "lfm3-vl: empty prompt after tokenize");
@@ -1051,8 +1059,11 @@ pub fn generate_lfm3_vl(
         v
     };
 
-    // Cross-conversation reset (LFM3 hybrid conv+GQA state can't rewind).
-    let _ = m.lfm3_mut().unwrap().state.reset(gpu);
+    // Legacy writes from row zero, invalidating any engine session.
+    if let Err(error) = m.lfm3_mut().unwrap().reset_session_state(gpu) {
+        emit_error_with_id(stdout, id, format!("lfm3-vl reset failed: {error}"));
+        return;
+    }
     m.seq_pos = 0;
     m.conversation_tokens.clear();
 
