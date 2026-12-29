@@ -2817,6 +2817,38 @@ fn qwen4_residency_first_arch_eligible(
         || (is_gfx1201 && !has_sealed_route)
 }
 
+/// Label for a non-MQ4 planar expert codec that requires VRAM residency (`W6` qt=62/63 or `W5`
+/// qt=64/65).
+fn qwen4_non_mq4_expert_codec(quant_type: Option<u8>) -> Option<&'static str> {
+    match quant_type {
+        Some(62 | 63) => Some("W6"),
+        Some(64 | 65) => Some("W5"),
+        _ => None,
+    }
+}
+
+/// If any native MTP routed expert uses a non-MQ4 planar codec (W6 qt=62/63 or W5 qt=64/65),
+/// return its codec label regardless of current residency. Under whole-layer host-mapped placement
+/// (where MTP head experts are always moved to host RAM), native MTP must be declined and trunk
+/// placement replanned without the MTP reserve.
+fn qwen4_mtp_non_mq4_codec(
+    entries: &[hipfire_runtime::weight_manifest::WeightEntry],
+    quant_type_of: impl Fn(&str) -> Option<u8>,
+) -> Option<&'static str> {
+    for entry in entries {
+        if !entry.name.starts_with("mtp.")
+            || !(entry.name.ends_with(".mlp.experts.gate_up_proj")
+                || entry.name.ends_with(".mlp.experts.down_proj"))
+        {
+            continue;
+        }
+        if let Some(codec) = qwen4_non_mq4_expert_codec(quant_type_of(&entry.name)) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
 /// If any host-mapped native MTP routed expert uses a non-MQ4 planar codec (W6 qt=62/63 or W5
 /// qt=64/65), return its codec label so the loader can decline native MTP with a log line
 /// instead of failing the whole model load in `attach_mtp`.
@@ -2832,10 +2864,8 @@ fn qwen4_mtp_host_mapped_non_mq4(
         {
             continue;
         }
-        match quant_type_of(&entry.name) {
-            Some(62 | 63) => return Some("W6"),
-            Some(64 | 65) => return Some("W5"),
-            _ => {}
+        if let Some(codec) = qwen4_non_mq4_expert_codec(quant_type_of(&entry.name)) {
+            return Some(codec);
         }
     }
     None
@@ -8422,7 +8452,8 @@ fn load_qwen4_rank_unscoped(
     // are untouched.
     let has_sealed_route =
         hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(&manifest.weights, &config);
-    let residency_first = if band.is_none()
+    let requested_placement_chunk = placement_chunk;
+    let residency_first_eligible = band.is_none()
         && ep.is_none()
         && ep_reserve.is_none()
         && expert_vram_layers.is_none()
@@ -8438,17 +8469,15 @@ fn load_qwen4_rank_unscoped(
             ctx.gpu.arch_caps.is_gfx1201(),
             has_sealed_route,
         )
-        && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
-    {
-        let (free, _) = ctx
-            .gpu
-            .device_mem_info()
-            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
-        let routed_bytes =
-            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
-                .map_err(|error| format!("qwen4: {error}"))?;
+        && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned();
+    let residency_first_policy = if has_sealed_route {
+        hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::ALL_OR_NOTHING
+    } else {
+        hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::LAYERS_FIRST
+    };
+    let make_residency_first_inputs = |free_bytes: u64| {
         let stage_enabled = residency::expert_stage_placement_enabled(&ctx.gpu.arch);
-        let inputs = Qwen4SharedPlacementInputs {
+        Qwen4SharedPlacementInputs {
             stage_enabled,
             num_hidden_layers: config.num_hidden_layers,
             num_experts: config.num_experts,
@@ -8468,53 +8497,62 @@ fn load_qwen4_rank_unscoped(
             non_expert: 0,
             layer_experts: 0,
             reserve_base: 0,
-            free_bytes: free as u64,
-        };
+            free_bytes,
+        }
+    };
+    let single_census_at = |rows: usize, mtp: bool| -> Result<Qwen4PlacementCensus, String> {
+        let mut census = qwen4_placement_inputs(
+            &*ctx.gpu,
+            &config,
+            &manifest.weights,
+            &bytes_of,
+            backend,
+            use_ranges,
+            ctx.max_seq,
+            vmm_granularity,
+            ctx.spec,
+            max_k,
+            mtp,
+            routed_experts,
+            state_format,
+            scratch_mode,
+            &ep_spans,
+            rows,
+            Qwen4PlacementForward::Ordinary,
+            &hc8_plan,
+            vision_reserve_bytes,
+        )?;
+        census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
+            qwen4_single_lane_store_bytes(
+                shared,
+                &config,
+                state_format,
+                rows,
+                mtp,
+                &ctx.gpu.arch_caps,
+            )?,
+        );
+        Ok(census)
+    };
+    let residency_first = if residency_first_eligible {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        let routed_bytes =
+            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                .map_err(|error| format!("qwen4: {error}"))?;
+        let inputs = make_residency_first_inputs(free as u64);
         // The 35B-A3B declares no sealed S1 route (`window_route_serves_geometry`), so no S1
         // profile can take the load: its residency-first search runs the layers-first policy
         // (down to 1024 rows, the rung placing the most layers when none places them all).
-        let policy = if hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(
-            &manifest.weights,
-            &config,
-        ) {
-            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::ALL_OR_NOTHING
-        } else {
-            hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::LAYERS_FIRST
-        };
-        qwen4_residency_first(placement_chunk, &inputs, routed_bytes, policy, |rows| {
-            let mut census = qwen4_placement_inputs(
-                &*ctx.gpu,
-                &config,
-                &manifest.weights,
-                &bytes_of,
-                backend,
-                use_ranges,
-                ctx.max_seq,
-                vmm_granularity,
-                ctx.spec,
-                max_k,
-                placement_native_mtp,
-                routed_experts,
-                state_format,
-                scratch_mode,
-                &ep_spans,
-                rows,
-                Qwen4PlacementForward::Ordinary,
-                &hc8_plan,
-                vision_reserve_bytes,
-            )?;
-            census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
-                qwen4_single_lane_store_bytes(
-                    shared,
-                    &config,
-                    state_format,
-                    rows,
-                    placement_native_mtp,
-                    &ctx.gpu.arch_caps,
-                )?,
-            );
-            Ok(census)
-        })?
+        qwen4_residency_first(
+            requested_placement_chunk,
+            &inputs,
+            routed_bytes,
+            residency_first_policy,
+            |rows| single_census_at(rows, placement_native_mtp),
+        )?
     } else {
         None
     };
@@ -8522,7 +8560,7 @@ fn load_qwen4_rank_unscoped(
     let residency_first_every_layer = residency_first
         .as_ref()
         .is_some_and(|(_, _, layers)| *layers >= config.num_hidden_layers);
-    let (placement_chunk, placement_inputs, capture_plan_admitted) = match residency_first {
+    let (placement_chunk, mut placement_inputs, mut capture_plan_admitted) = match residency_first {
         Some((rows, census, layers)) => {
             let free_mib = ctx
                 .gpu
@@ -8530,12 +8568,12 @@ fn load_qwen4_rank_unscoped(
                 .map_or(0, |(free, _)| free as u64 / MIB);
             if layers >= config.num_hidden_layers {
                 eprintln!(
-                    "  qwen4 residency-first placement: every trunk expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    "  qwen4 residency-first placement: every trunk expert layer is resident at a {rows}-row prefill chunk (requested {requested_placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
                     census.2.bytes() / MIB,
                 );
             } else {
                 eprintln!(
-                    "  qwen4 residency-first placement: {layers} of {} trunk expert layers are resident at a {rows}-row prefill chunk, the most any chunk rung keeps (requested {placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                    "  qwen4 residency-first placement: {layers} of {} trunk expert layers are resident at a {rows}-row prefill chunk, the most any chunk rung keeps (requested {requested_placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
                     config.num_hidden_layers,
                     census.2.bytes() / MIB,
                 );
@@ -8659,7 +8697,7 @@ fn load_qwen4_rank_unscoped(
     // The S1 profile sizes its placement from its own purpose tile (product:
     // 768 rows), never the incumbent chunk; every other load keeps the
     // incumbent placement chunk.
-    let placement_chunk = slowlink_profile
+    let mut placement_chunk = slowlink_profile
         .as_ref()
         .map_or(placement_chunk, |profile| profile.tile_rows);
     let slowlink_reserve = match &slowlink_profile {
@@ -9214,10 +9252,153 @@ fn load_qwen4_rank_unscoped(
     let moe_layers = residency::moe_layer_count(&config);
     // A split covering every MoE layer is the fully resident load (the MTP
     // layer's experts too).
-    let placement = if expert_vram_layers.is_some_and(|layers| layers >= moe_layers) {
+    let mut placement = if expert_vram_layers.is_some_and(|layers| layers >= moe_layers) {
         None
     } else {
         placement
+    };
+    // When whole-layer host-mapped placement is selected on a single card and the MTP head's
+    // routed experts use a VRAM-only planar codec (W5/W6), native MTP will be declined because
+    // those experts cannot run host-mapped. Drop native MTP *before* sizing trunk residency and
+    // replan without the MTP reserve so trunk layers reclaim the VRAM budgeted for MTP (e.g. W6
+    // at 96K/128K context).
+    if native_mtp
+        && placement.is_some()
+        && band.is_none()
+        && ep.is_none()
+        && hotset_plan.is_none()
+        && slowlink_profile.is_none()
+        && ep_mtp.is_none()
+    {
+        let mtp_non_mq4 = qwen4_mtp_non_mq4_codec(&manifest.weights, |name| {
+            hipfire_arch_qwen4::stock_mtp_sidecar::Qwen4StockSources {
+                base: &hfq,
+                mtp: stock_mtp.as_ref().map(|bound| &bound.hfq),
+            }
+            .find_tensor_info(name)
+            .map(|info| info.quant_type)
+        });
+        if let Some(codec) = mtp_non_mq4 {
+            native_mtp = false;
+            capture_plan_admitted = false;
+            eprintln!(
+                "  qwen4: native MTP off (host-mapped MTP head experts use {codec}, which \
+                 requires VRAM residency); replanning trunk placement without MTP"
+            );
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: host-mapped MTP head experts use {codec} (requires VRAM residency)"
+                ),
+            );
+            let base_census = single_census_at(requested_placement_chunk, false)?;
+            hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(None);
+            let replanned_rf = if residency_first_eligible {
+                let (free, _) = ctx
+                    .gpu
+                    .device_mem_info()
+                    .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+                let routed_bytes =
+                    residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                        .map_err(|error| format!("qwen4: {error}"))?;
+                let inputs = make_residency_first_inputs(free as u64);
+                qwen4_residency_first(
+                    requested_placement_chunk,
+                    &inputs,
+                    routed_bytes,
+                    residency_first_policy,
+                    |rows| single_census_at(rows, false),
+                )?
+            } else {
+                None
+            };
+            match replanned_rf {
+                Some((rows, census, layers)) => {
+                    let free_mib = ctx
+                        .gpu
+                        .device_mem_info()
+                        .map_or(0, |(free, _)| free as u64 / MIB);
+                    if layers >= config.num_hidden_layers {
+                        eprintln!(
+                            "  qwen4 residency-first placement (without MTP): every trunk expert layer is resident at a {rows}-row prefill chunk (requested {requested_placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                            census.2.bytes() / MIB,
+                        );
+                    } else {
+                        eprintln!(
+                            "  qwen4 residency-first placement (without MTP): {layers} of {} trunk expert layers are resident at a {rows}-row prefill chunk, the most any chunk rung keeps (requested {requested_placement_chunk}; {} MiB reserve against {free_mib} MiB free); the chunk is capped at {rows} rows",
+                            config.num_hidden_layers,
+                            census.2.bytes() / MIB,
+                        );
+                    }
+                    hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(Some(rows));
+                    placement_chunk = rows;
+                    placement_inputs = Some(census);
+                }
+                None => {
+                    placement_chunk = requested_placement_chunk;
+                    placement_inputs = Some(base_census);
+                }
+            }
+            let replan_auto_inputs = || -> Result<Qwen4DecideAuto, String> {
+                let (free, _) = ctx
+                    .gpu
+                    .device_mem_info()
+                    .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+                qwen4_auto_inputs(free as u64, placement_inputs)
+            };
+            let redecided = qwen4_decide_placement(
+                Qwen4PlacementPolicy {
+                    band: false,
+                    hotset: false,
+                    admitted_s1: None,
+                    ep_agreed: None,
+                    use_ranges,
+                    explicit,
+                    slowlink_bytes: 0,
+                    table_geometry: (
+                        config.num_hidden_layers,
+                        config.num_experts,
+                        config.expert_keep.is_some(),
+                    ),
+                },
+                || {
+                    residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                        .map_err(|error| format!("qwen4: {error}"))
+                },
+                &replan_auto_inputs,
+                || {
+                    state_format.qsa_f16_arena
+                        || state_format.qsa_pooled_bf16
+                        || hipfire_config::oom_guard_effective(Some(&ctx.gpu.arch))
+                },
+            )?;
+            if redecided.charges.is_some() {
+                settled_placement_charges = redecided.charges;
+            }
+            measured = redecided.measured;
+            unset_note.clear();
+            if let Some((free, non_expert, experts, base_note, fits)) = redecided.unset_log {
+                let charges = settled_placement_charges.expect("resident-fit charges");
+                unset_note = format!(
+                    " ({} MiB routed experts + {} MiB non-expert weights + {} MiB reserve (base {}; plus {}) {} {} MiB free VRAM)",
+                    experts / MIB,
+                    non_expert / MIB,
+                    redecided.reserve.expect("resident-fit reserve") / MIB,
+                    base_note,
+                    charges.describe(),
+                    if fits { "fit in" } else { "exceed" },
+                    free / MIB
+                );
+            }
+            placement = redecided.policy;
+        }
+    }
+    let auto_inputs = || -> Result<Qwen4DecideAuto, String> {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        qwen4_auto_inputs(free as u64, placement_inputs)
     };
     if config.expert_keep.is_some() && placement.is_some() {
         return Err("qwen4.expert_keep artifacts require fully resident single-device expert payloads; host-mapped/streamed expert placement is not supported (unset HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS and ensure the kept payload fits)".into());
@@ -9433,7 +9614,13 @@ fn load_qwen4_rank_unscoped(
                 let (free, non_expert, layer_experts, auto, mtp_bytes, gather_bytes) =
                     match measured.take() {
                         Some(inputs) => inputs,
-                        None => auto_inputs()?,
+                        None => {
+                            let (free, _) = ctx
+                                .gpu
+                                .device_mem_info()
+                                .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+                            qwen4_auto_inputs(free as u64, placement_inputs)?
+                        }
                     };
                 let gather_note = gather_bytes
                     .map(|bytes| format!(", {} MiB QSA gather scratch", bytes / MIB))
@@ -22120,6 +22307,72 @@ mod qwen4_residency_first_tests {
         assert_eq!(
             qwen4_mtp_host_mapped_non_mq4(&host_trunk, |_| Some(62)),
             None
+        );
+        // Pre-placement detector checks MTP expert codecs regardless of residency.
+        assert_eq!(
+            qwen4_mtp_non_mq4_codec(&resident_mtp, |_| Some(62)),
+            Some("W6")
+        );
+        assert_eq!(
+            qwen4_mtp_non_mq4_codec(&resident_mtp, |_| Some(65)),
+            Some("W5")
+        );
+        assert_eq!(qwen4_mtp_non_mq4_codec(&resident_mtp, |_| Some(44)), None);
+        assert_eq!(qwen4_mtp_non_mq4_codec(&host_trunk, |_| Some(62)), None);
+    }
+
+    #[test]
+    fn replanning_without_mtp_recovers_all_40_w6_trunk_layers_at_long_context() {
+        // 32 GiB R9700 running W6 35B-A3B at 96K/128K context:
+        // - 40 trunk layers @ 603 MiB = 24,120 MiB; +1 MTP layer = 24,723 MiB total routed.
+        // - With the MTP reserve budgeted (F32 QSA KV arena + capture ring ~= 1,400 MiB),
+        //   only 38 trunk layers fit (auto placement host-maps layers 38..40 and the MTP head);
+        // - After dropping MTP and replanning without the MTP reserve, all 40 trunk layers fit
+        //   in VRAM while the unused MTP head stays host-mapped (total 41 layers still exceeds
+        //   free VRAM by ~400 MiB).
+        let w6_layer = 603 * MIB;
+        let w6_routed_40 = w6_layer * TRUNK_LAYERS as u64;
+        let w6_routed_41 = w6_layer * (TRUNK_LAYERS as u64 + 1);
+        let non_expert = 2_500 * MIB;
+        let mtp_reserve = 1_400 * MIB;
+        let census_for = |with_mtp: bool| -> Qwen4PlacementCensus {
+            let mut terms = census_at(1024).unwrap().2.census;
+            terms.forward = 1_200 * MIB;
+            terms.qsa_context = 1_600 * MIB;
+            terms.decode_q8_copies = 490 * MIB;
+            terms.mtp = if with_mtp { mtp_reserve } else { 0 };
+            let reserve = residency::AutoReserve::new(None, terms).unwrap();
+            (
+                non_expert,
+                w6_layer,
+                reserve,
+                with_mtp.then_some(mtp_reserve),
+                None,
+            )
+        };
+        let with_mtp = census_for(true);
+        let without_mtp = census_for(false);
+        // Free VRAM: 200 MiB above what all 40 trunk layers need without MTP (so 40 trunk layers
+        // fit without MTP, 41 layers with MTP head do not, and with MTP reserve trunk spills).
+        let free_32g = non_expert
+            + w6_routed_40
+            + without_mtp.2.bytes()
+            + residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES
+            + 200 * MIB;
+        let mut card = inputs(free_32g);
+        card.layer_experts = w6_layer;
+        card.non_expert = non_expert;
+
+        let kept_with_mtp = qwen4_resident_moe_layers(&card, w6_routed_41, &with_mtp).unwrap();
+        assert!(
+            kept_with_mtp < TRUNK_LAYERS,
+            "with MTP reserve W6 at long context should spill trunk layers, got {kept_with_mtp}"
+        );
+        let kept_without_mtp =
+            qwen4_resident_moe_layers(&card, w6_routed_41, &without_mtp).unwrap();
+        assert_eq!(
+            kept_without_mtp, TRUNK_LAYERS,
+            "replanning without MTP reserve must keep all 40 trunk layers resident"
         );
     }
 }

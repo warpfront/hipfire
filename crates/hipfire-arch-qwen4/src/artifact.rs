@@ -1592,6 +1592,10 @@ pub fn admit_hfqm_artifact_with(
             "qwen4: REAP/head overlays are not admitted for exact HFQM inventory",
         ));
     }
+    admit_wide_expert_arch(hfq.tensors(), slab_device)?;
+    if let Some(side) = mtp {
+        admit_wide_expert_arch(side.hfq.tensors(), slab_device)?;
+    }
     let slab = expert_slab_plan(&hfq.metadata_json, hfq.tensors(), slab_device)?;
     if mtp.is_some() && slab.is_some() {
         return Err(Qwen4ArtifactError::new(
@@ -1699,6 +1703,37 @@ pub fn admit_hfqm_artifact_with(
         ple_rows,
         mtp_sidecar,
     })
+}
+
+/// Refuse exact-`gfx1201`-only planar expert codecs (`W5G256`/`W5G128`, `W6G256`/`W6G128`) at
+/// artifact admission time (before any weight read or VRAM allocation) when a known non-`gfx1201`
+/// GPU arch is provided. CPU-only inspection (`device_arch == None`) stays permitted.
+pub fn admit_wide_expert_arch(
+    tensors: &[HfqTensorInfo],
+    device_arch: Option<&str>,
+) -> Result<(), Qwen4ArtifactError> {
+    let Some(arch) = device_arch else {
+        return Ok(());
+    };
+    let caps = rdna_compute::arch_caps::ArchCaps::new(
+        arch,
+        Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+    );
+    if caps.is_gfx1201() {
+        return Ok(());
+    }
+    for info in tensors {
+        let codec = match info.quant_type {
+            QWEN4_QT_W6G256 | QWEN4_QT_W6G128 => "W6",
+            QWEN4_QT_W5G256 | QWEN4_QT_W5G128 => "W5",
+            _ => continue,
+        };
+        return Err(Qwen4ArtifactError::new(format!(
+            "qwen4: tensor '{}' uses {codec} planar expert codec (quant_type={}) which requires exact gfx1201; refusing on {arch}",
+            info.name, info.quant_type
+        )));
+    }
+    Ok(())
 }
 
 /// Suffix of a trunk layer's packed routed gate/up expert tensor.
@@ -5128,5 +5163,52 @@ mod moe_35b_artifact_tests {
         let (_, json) = metadata_json();
         let flash = crate::config::compact_test_config();
         assert!(admit_ple_metadata(&json, &flash).is_err());
+    }
+
+    #[test]
+    fn wide_expert_arch_admission_refuses_non_gfx1201_immediately() {
+        let tensor = |name: &str, quant_type: u8| HfqTensorInfo {
+            name: name.to_string(),
+            quant_type,
+            shape: vec![256, 1024, 2048],
+            group_size: 256,
+            data_offset: 0,
+            data_size: 0,
+        };
+        for (qt, label) in [
+            (QWEN4_QT_W6G256, "W6"),
+            (QWEN4_QT_W6G128, "W6"),
+            (QWEN4_QT_W5G256, "W5"),
+            (QWEN4_QT_W5G128, "W5"),
+        ] {
+            let tensors = [tensor(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                qt,
+            )];
+            // CPU inspection (None) and exact gfx1201 admit W5/W6.
+            admit_wide_expert_arch(&tensors, None).expect("CPU inspection admits W5/W6");
+            admit_wide_expert_arch(&tensors, Some("gfx1201")).expect("gfx1201 admits W5/W6");
+            // Non-gfx1201 GPUs refuse immediately at artifact admission.
+            for arch in ["gfx1100", "gfx1151", "gfx906", "gfx1200"] {
+                let err = admit_wide_expert_arch(&tensors, Some(arch))
+                    .expect_err("non-gfx1201 must refuse W5/W6 at admission");
+                let msg = err.to_string();
+                assert!(msg.contains(label) && msg.contains(arch), "{msg}");
+            }
+        }
+        // Shipped MQ4 (qt=44/53) stays admitted on every arch.
+        let mq4 = [
+            tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", 44),
+            tensor("model.language_model.layers.0.mlp.experts.down_proj", 53),
+        ];
+        for arch in [
+            None,
+            Some("gfx1201"),
+            Some("gfx1100"),
+            Some("gfx1151"),
+            Some("gfx906"),
+        ] {
+            admit_wide_expert_arch(&mq4, arch).expect("shipped MQ4 admitted on all arches");
+        }
     }
 }
