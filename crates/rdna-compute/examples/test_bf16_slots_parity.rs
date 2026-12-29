@@ -798,7 +798,7 @@ fn main() {
     // fixed 32 lanes x 8 dims per head, so no fp8 cache at another head_dim
     // can be written correctly. The tile readers
     // (`attention_flash_fp8_e4m3_tile_batched`, `attention_flash_fp8_e4m3_tile`)
-    // are head_dim-general (the single reader loops (head_dim + 127) / 128
+    // are not fixed at 256 (the single reader loops (head_dim + 127) / 128
     // half-passes, the batched reader reads head_dim / 32 codes per lane),
     // but at another head_dim they would decode codes no pinned-geometry
     // writer wrote. All five must therefore refuse any head_dim but 256

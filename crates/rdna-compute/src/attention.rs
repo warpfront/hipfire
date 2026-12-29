@@ -372,10 +372,10 @@ pub(crate) fn check_fp8_pinned_head_dim(caller: &str, head_dim: usize) -> HipRes
 /// (`kv_cache_write_batched_vmm`, HIPF-1909 S1): the `Fp8E4M3` arm pins the
 /// same fixed 32 lanes x 8 dims per head as `kv_cache_write_fp8_e4m3`, so it
 /// refuses `head_dim != 256` with the named error before
-/// `bind_thread`/any launch. The Q8 arm is head_dim-general (its grid scales
-/// with head_dim) and stays ungated. The format decision lives in this one
-/// pure function, not at the call site, so a CPU unit test pins both arms
-/// (`mod tests`: Fp8 hd 128 refused, Q8 hd 128 accepted).
+/// `bind_thread`/any launch. The Q8 arm admits any multiple of 32 (its grid
+/// is `n_kv_heads * head_dim / 32`) and stays ungated. The format decision
+/// lives in this one pure function, not at the call site, so a CPU unit test
+/// pins both arms (`mod tests`: Fp8 hd 128 refused, Q8 hd 128 accepted).
 pub(crate) fn check_vmm_write_geometry(
     caller: &str,
     format: VmmKvFormat,
@@ -24068,10 +24068,11 @@ mod tests {
                 "wrong error for Fp8E4M3 hd={hd}: {err}"
             );
         }
-        // The Q8 arm is head_dim-general and stays ungated: every head_dim is
-        // accepted, including 128 and 512 (a mutant that gates the Q8 arm too
-        // must fail here).
-        for hd in [64usize, 128, 192, 256, 384, 512] {
+        // The Q8 arm stays ungated: the rule accepts any head_dim. The list
+        // includes non-multiples of 64 (32, 96), so a mutant that refuses
+        // hd % 64 != 0 or hd < 64 fails here (HIPF-2122 N1); a mutant that
+        // gates the Q8 arm too fails here as well.
+        for hd in [32usize, 64, 96, 128, 192, 256, 384, 512] {
             assert!(
                 check("test_caller", VmmKvFormat::Q8, hd).is_ok(),
                 "Q8 arm must stay ungated at hd={hd}"
