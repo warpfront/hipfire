@@ -1279,11 +1279,13 @@ def tap_self_test():
         assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"], ready)) == {"type": "load", "params": {"spec": 3}}
         # `TAP_IMAGE` goes onto generate frames only; every other line stays byte-equal
         lines = '{"type": "load"}\n{"type":"generate","id":"a"}\n{"type": "abort"}\nnot json\n'
-        run = lambda image: subprocess.run([sys.executable, "-c", TAP_FILTER], input=lines, text=True, check=True,
-                                           capture_output=True, env={**env, "TAP_LOAD": "", "TAP_IMAGE": image}).stdout
+        run = lambda image, load="": subprocess.run([sys.executable, "-c", TAP_FILTER], input=lines, text=True, check=True,
+                                                    capture_output=True, env={**env, "TAP_LOAD": load, "TAP_IMAGE": image}).stdout
         assert run("") == lines
         assert run("/x/dog.png") == lines.replace('{"type":"generate","id":"a"}',
                                                    '{"type": "generate", "id": "a", "image": "/x/dog.png"}')
+        # a route with `conc.load` and no `conc.image` (EAGLE, DFlash): generate stays byte-equal
+        assert run("", '{"spec": 3}') == lines.replace('{"type": "load"}', '{"type": "load", "params": {"spec": 3}}')
 
 
 def seal_self_test():
@@ -2055,6 +2057,26 @@ def conc_self_test():
     ungated = {k: x for k, x in gate.items() if k != "gate_arms"}  # the legacy arm is no gate arm: nothing judges it
     verdict = gj(lane_arm("XY", executed=False), ungated)
     assert verdict["ok"] and verdict["unexercised"] == ["require_lane_exec: no gated batch arm"], verdict
+    # the singleton fallback emits no `continuous_batch` at all (HIPF-1625 run 1): that is no lane execution
+    singleton = lane_arm()
+    del singleton["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"]
+    verdict = gj(singleton)
+    assert verdict["fails"] == ["legacy-batch: no request executed in a lane 1"], verdict
+    # a gated legacy arm satisfies `require_overlap` and leaves the reference baselines
+    verdict = gj(lane_arm(), {**gate, "require_overlap": True})
+    assert verdict["ok"] and verdict["unexercised"] == [], verdict
+    assert "legacy-batch" not in verdict["reference_c1_ne_cn"], verdict
+    no_evidence = lane_arm()
+    del no_evidence["cells"]["stateless/4"]["serialized_samples"]
+    verdict = gj(no_evidence, {**gate, "require_overlap": True})
+    assert "stateless/4" not in verdict["cells"]["legacy-batch"], verdict
+    # an engine noslots arm runs singletons by design: `require_lane_exec` neither judges nor counts it
+    noslot_arms = {"legacy-noslots": stateless(conc_arm("legacy", "noslots")),
+                   "engine-noslots": stateless(conc_arm("engine", "noslots"))}
+    noslots = {**gate, "arms": [["legacy", "noslots"], ["engine", "noslots"]]}
+    del noslots["gate_arms"]
+    verdict = judge_conc(noslot_arms, noslots, False)
+    assert verdict["ok"] and verdict["unexercised"] == ["require_lane_exec: no gated batch arm"], verdict
 
     meta = {"id": "bench-batch-1-Q1-0", "attempt_id": 1}
     terminal = {"type": "done", **meta, "loop": "legacy", "finish_reason": "length"}
@@ -2285,7 +2307,7 @@ def conc_self_test():
     over = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": uncounted}, declines, True)
     assert over["fails"] == ["engine-batch: overlap count missing in multiturn/4, stateless/4"], over["fails"]
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": parked}, batch_grid, True)["ok"]
-    assert "require_overlap: no engine batch arm" in sj(spec_arm("engine"))["unexercised"]
+    assert "require_overlap: no gated batch arm" in sj(spec_arm("engine"))["unexercised"]
     # exact_rounds: a k>1 request that equals C1 ran as many windows (Loki HIPF-660 S2)
     more = spec_arm("engine")
     more["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
@@ -3237,14 +3259,15 @@ def conc_phases_self_test():
         fake = tmp / "hipfire"
         # the legacy arm only records its date: the phase check reads the engine arm
         fake.write_text('#!/bin/sh\nk=""; while [ $# -gt 0 ]; do [ "$1" = --concurrency ] && k=$2; shift; done\n'
-                        f'echo "$HIPFIRE_CHAT_CURRENT_DATE" >> {tmp}/date; [ "$HIPFIRE_ENGINE_LOOP" = engine ] || exit 1\n'
+                        f'echo "$HIPFIRE_CHAT_CURRENT_DATE" >> {tmp}/date; echo "$TAP_IMAGE" >> {tmp}/image\n'
+                        '[ "$HIPFIRE_ENGINE_LOOP" = engine ] || exit 1\n'
                         f'[ "$k" = 2 ] && touch {tmp}/busy; sleep 2.5; rm -f {tmp}/busy; exit 1\n')
         fake.chmod(0o755)
         foreign_build_running, wait_gpu_released = (lambda: (tmp / "busy").exists()), (lambda *a, **k: None)
         try:
             route = {"model": "m", "name": "t", "chat_system": True,
                      "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"], ["legacy", "noslots"]],
-                              "args": ["--num-prompts", "1"]}}
+                              "args": ["--num-prompts", "1"], "image": "/x/dog.png"}}
             route["conc"]["ack_exact_greedy"] = False
             args = types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true")
             with mock.patch.dict(os.environ, {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-20"}):  # the pin replaces it
@@ -3253,7 +3276,8 @@ def conc_phases_self_test():
                 run_conc(args, route, tmp)
         finally:
             foreign_build_running, wait_gpu_released = saved
-        dates = (tmp / "date").read_text().split()
+        dates, images = (tmp / "date").read_text().split(), (tmp / "image").read_text().split()
+    assert images == ["/x/dog.png"] * 8, images  # the tap of each bench gets the route's `conc.image` (HIPF-2050)
     phases = arms["engine-batch"]["phases"]
     assert phases["k1"]["foreign_build_s"] == 0.0 and 2.0 <= phases["k2"]["foreign_build_s"] <= 3.0, phases
     assert dates == [CHAT_DATE] * 4 + ["2026-12-21"] * 4, dates  # one bench per arm and k (chat_system)
@@ -4479,7 +4503,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
         fails.append("expected engine arm missing")
     if c.get("require_overlap") and not any(lane_gated(c, a["loop"], a["backend"]) and a["backend"] == "batch"
                                             for a in arms.values()):
-        unexercised.append("require_overlap: no engine batch arm")
+        unexercised.append("require_overlap: no gated batch arm")
     if c.get("require_lane_exec") and not any(lane_gated(c, a["loop"], a["backend"]) and a["backend"] == "batch"
                                               for a in arms.values()):
         unexercised.append("require_lane_exec: no gated batch arm")
@@ -5034,7 +5058,7 @@ def fixture_sha256_self_test():
             return tmp / f"out{n[0]}"
 
         saved = {k: os.environ.get(k) for k in ("HOME", "PATH")}
-        old_fns = {k: globals()[k] for k in ("run_arm", "judge", "host_state")}
+        old_fns = {k: globals()[k] for k in ("run_arm", "judge", "host_state", "run_conc", "judge_conc")}
         old_argv = sys.argv
         try:
             os.environ["HOME"] = str(tmp / "home")
@@ -5082,6 +5106,28 @@ def fixture_sha256_self_test():
                     assert e.code == 0, e.code
             assert json.loads((out / "t.json").read_text())["fixture_sha256"] == digest
             assert not (out / "sha256-cache.json").exists()
+
+            # a conc run resolves `conc.image` against the route file and records it and the vision sidecar (HIPF-2050)
+            out = fresh_out()
+            for f in ("img/dog.png", "vision.hfq", "hipfire"):
+                (tmp / f).parent.mkdir(exist_ok=True)
+                (tmp / f).write_bytes(b"x")
+            (tmp / "routes").mkdir()
+            (tmp / "routes/route.json").write_text(json.dumps({"name": "t", "model": str(fixture), "conc": {
+                "image": "../img/dog.png", "load": {"vision": str(tmp / "vision.hfq")}}}))
+            seen = []
+            globals()["run_conc"] = lambda args, route, out: seen.append(route["conc"]["image"]) or {}
+            globals()["judge_conc"] = lambda *a, **k: {"ok": True, "fails": [], "unexercised": []}
+            sys.argv = ["engine_loop_ab.py", "--daemon", str(tmp / "daemon"), "--route", str(tmp / "routes/route.json"),
+                        "--out", str(out), "--conc-only"]
+            with open(tmp / "stdout", "w") as sink, contextlib.redirect_stdout(sink):
+                try:
+                    main()
+                except SystemExit as e:
+                    assert e.code == 0, e.code
+            assert seen == [str((tmp / "img/dog.png").resolve())], seen
+            assert json.loads((out / "t.conc.json").read_text())["conc_fixtures"] == {"image": digest, "vision": digest}
+            assert f" image {digest[:16]} vision {digest[:16]} |" in (out / "EVIDENCE.md").read_text()
         finally:
             sys.argv = old_argv
             globals().update(old_fns)
