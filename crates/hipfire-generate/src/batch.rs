@@ -9661,6 +9661,57 @@ mod tests {
         }
     }
 
+    /// The image permit lifts only the image refusal of the shared lane shape:
+    /// every image field is still refused without it, and every other refusal
+    /// stays with it (HIPF-1625).
+    #[test]
+    fn image_permit_lifts_only_the_image_refusal() {
+        use serde_json::json;
+        let model = LoadedModel::skeleton(
+            15,
+            hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+            )
+            .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let text = json!({"prompt": "hi"});
+        assert!(lane_request_shape_ok(&text, &model, false, false, false));
+        for (key, value) in [
+            ("image", json!("x")),
+            ("image_base64", json!("x")),
+            ("images_base64", json!(["x"])),
+        ] {
+            let mut image = text.clone();
+            image[key] = value;
+            assert!(
+                !lane_request_shape_ok(&image, &model, false, false, false),
+                "{image}"
+            );
+            assert!(
+                lane_request_shape_ok(&image, &model, false, false, true),
+                "{image}"
+            );
+            for (other, refused) in [
+                ("tools", json!([{"type": "function"}])),
+                ("logprobs", json!(true)),
+                ("stop", json!(17)),
+                ("budget_alert_at_tok", json!(10)),
+            ] {
+                let mut request = image.clone();
+                request[other] = refused;
+                assert!(
+                    !lane_request_shape_ok(&request, &model, false, false, true),
+                    "{request}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn engine_lane_policy_admits_llama_stop_and_min_tokens_but_gates_plain_routes() {
         let plain = serde_json::json!({});
@@ -9845,6 +9896,9 @@ mod tests {
             serde_json::json!({"min_tokens": 1}),
             serde_json::json!({"logprobs": true}),
             serde_json::json!({"budget_alert_at_tok": 10}),
+            serde_json::json!({"image": "x"}),
+            serde_json::json!({"image_base64": "x"}),
+            serde_json::json!({"images_base64": ["x"]}),
         ] {
             let mut request = history.clone();
             if let Some(fields) = unsupported.as_object() {
@@ -9871,6 +9925,24 @@ mod tests {
             &make_model(true),
             GenerationRoute::Deepseek4Ar
         ));
+        // Lanes staged but the engine declined them: the VMM lane gate refuses
+        // image fields too (the promotion permit lifts that refusal, not this gate).
+        let mut declined = make_model(false);
+        declined.engine_lanes_declined = true;
+        let single = serde_json::json!({"temperature": 0.0, "prompt": "hi"});
+        assert!(is_vmm_batch_request_eligible(&single, &declined, 4, true));
+        for (key, value) in [
+            ("image", serde_json::json!("x")),
+            ("image_base64", serde_json::json!("x")),
+            ("images_base64", serde_json::json!(["x"])),
+        ] {
+            let mut request = single.clone();
+            request[key] = value;
+            assert!(
+                !is_vmm_batch_request_eligible(&request, &declined, 4, true),
+                "{request}"
+            );
+        }
     }
     #[test]
     fn raon_engine_lanes_keep_only_greedy_neutral_dflash_windows() {

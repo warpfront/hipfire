@@ -92,6 +92,8 @@ required_features_daemon    == 0
 # Both guards classify through `hipfire_loader::wire_verb`, so `daemon_arch_id`
 # stays 0. Paid down when the message loop's per-verb refusal boilerplate is
 # factored out.
+# RATCHET-RAISE 5850 -> 5885: Qwen4 vision-branch promotion wiring (HIPF-1625);
+# mirrors the text branch's arm_promotion/drive_promoted dispatch.
 daemon_lines                <= 5885
 
 # Examples compile on every `cargo build --all-targets`. Archived research
