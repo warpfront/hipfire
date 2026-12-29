@@ -2056,6 +2056,15 @@ pub struct BatchedRowViews<'a> {
     /// The routed accumulator every row combines into and the shared tail adds to,
     /// `[rows, hidden]`.
     pub x_residual: &'a GpuTensor,
+    /// The routed top-k ids (i32) and weights (F32), `[rows, 8]`.
+    pub topk_indices: &'a GpuTensor,
+    pub topk_weights: &'a GpuTensor,
+    /// The routed gate and up rows, `[rows, 8, moe_intermediate]`.
+    pub gate_batch: &'a GpuTensor,
+    pub up_batch: &'a GpuTensor,
+    /// The routed down's expanded slot parts, `[rows, 8, hidden]` F32 scratch (the
+    /// expert-deduplicating down's stage A output; the singleton down does not read it).
+    pub down_expanded: &'a GpuTensor,
 }
 
 pub(super) struct BatchedRows<'a> {

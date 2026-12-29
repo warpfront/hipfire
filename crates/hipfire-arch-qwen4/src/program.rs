@@ -1047,6 +1047,43 @@ pub fn seal_moe_for_layer<'a>(
     }
 }
 
+/// Row `row` of a batched-rows window's routed scratch (`[topk ids, topk weights, gate rows,
+/// up rows]` of `scratch`): each view starts at the row and runs to the tensor's end, so a row
+/// call binds the capacity its singleton checks as row 0 binds the whole tensor. An error for
+/// a dense FFN or a row past a tensor's end.
+pub(crate) fn moe_routed_row_views(
+    scratch: &Qwen4LayerScratch<'_>,
+    dims: Qwen4ProgramDims,
+    row: usize,
+) -> Result<[GpuTensor; 4], String> {
+    let Qwen4FfnDims::Moe {
+        experts_per_token,
+        intermediate,
+        ..
+    } = dims.ffn
+    else {
+        return Err("routed row views of a dense FFN".to_owned());
+    };
+    // `stride` is in 4-byte words whatever the element size (the top-k ids are raw bytes).
+    let from_row = |t: &GpuTensor, stride: usize| {
+        let start = row * stride * 4 / t.dtype.size();
+        let len = t.numel().checked_sub(start).ok_or_else(|| {
+            format!(
+                "routed row {row} starts at element {start} of a {}-element tensor",
+                t.numel()
+            )
+        })?;
+        t.try_sub_offset(start, len)
+    };
+    let routed = experts_per_token * intermediate;
+    Ok([
+        from_row(scratch.moe_topk_indices, experts_per_token)?,
+        from_row(scratch.moe_topk_weights, experts_per_token)?,
+        from_row(scratch.moe_gate_batch, routed)?,
+        from_row(scratch.moe_up_batch, routed)?,
+    ])
+}
+
 /// The layer's MoE of a row-exact verify window as the batched-rows program
 /// ([`SealedMoeCall::batched_rows`]): each of the window's rows sealed exactly as the AR forward
 /// seals its one row (`seal_moe_for_layer(.., 1, 1)` on `row_scratches[row]`), then bound as one
@@ -1089,6 +1126,11 @@ pub fn seal_moe_batched_rows_for_layer<'a>(
             shared_hidden: first.moe_hidden,
             shared_out: first.moe_shared_output,
             x_residual,
+            topk_indices: first.moe_topk_indices,
+            topk_weights: first.moe_topk_weights,
+            gate_batch: first.moe_gate_batch,
+            up_batch: first.moe_up_batch,
+            down_expanded: first.moe_down_expanded,
         },
     )
 }

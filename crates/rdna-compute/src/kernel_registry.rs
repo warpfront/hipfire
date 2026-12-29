@@ -5486,6 +5486,21 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 extra_flags,
             ));
         }
+        // Qwen4 35B-A3B row-exact verify window: the BF16-recipe rows modules
+        // (`moe_decode_lanes.rs`).
+        for &(module, symbols) in QWEN4_GFX1201_MOE_ROWS_HIP {
+            entries.push(entry(
+                arch,
+                module,
+                symbols,
+                crate::moe_decode_lanes::moe_lane_module_source(module)
+                    .map_err(|e| {
+                        RegistryError::ConflictingPlan(format!("moe rows twin source: {e}"))
+                    })?
+                    .into(),
+                extra_flags,
+            ));
+        }
         // A3B VMM exact batch route lm_head: the one-weight-read lane-batched
         // twin of `gemv_mq4g256v2_multirow_r2` (`head_lanes.rs`).
         entries.push(entry(
@@ -5509,6 +5524,15 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::moe_decode_lanes::MOE_DEDUP_MODULE,
             &crate::moe_decode_lanes::MOE_DEDUP_SYMBOLS,
             crate::moe_decode_lanes::MOE_DEDUP_SRC.into(),
+            extra_flags,
+        ));
+        // Qwen4 35B-A3B row-exact verify window expert-deduplicating routed down + combine
+        // (`moe_decode_lanes.rs`).
+        entries.push(entry(
+            arch,
+            crate::moe_decode_lanes::QWEN4_DEDUP_MODULE,
+            &crate::moe_decode_lanes::QWEN4_DEDUP_SYMBOLS,
+            crate::moe_decode_lanes::QWEN4_DEDUP_SRC.into(),
             extra_flags,
         ));
         add!(
@@ -8740,6 +8764,13 @@ const A3B_GFX1201_MOE_LANES_HIP: &[RouteHip] = &[
         &["gemv_mq4g128v2_moe_ninepath_d4_rows"],
     ),
 ];
+
+/// Qwen4 35B-A3B BF16-recipe rows modules of the row-exact verify window
+/// (`moe_decode_lanes`; module name = entry name, gfx1201 only).
+const QWEN4_GFX1201_MOE_ROWS_HIP: &[RouteHip] = &[(
+    "moe_router_softmax_topk_k8_wave64_bf16rt_rows",
+    &["moe_router_softmax_topk_k8_wave64_bf16rt_rows"],
+)];
 
 /// Qwen3.6-27B dense MQ4G256V2 XTS on exact gfx1201, AR route: native fp8
 /// K/V, Q8 DeltaNet state, widened 8192-row prefill and its 512-row legacy
@@ -13369,6 +13400,22 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B-A3B row-exact verify window rows modules (gfx1201).
+        for module in crate::moe_decode_lanes::QWEN4_MOE_ROWS_MODULES
+            .into_iter()
+            .chain([crate::moe_decode_lanes::QWEN4_DEDUP_MODULE])
+        {
+            assert!(
+                by_name.contains_key(module),
+                "missing Qwen4 moe rows module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The A3B expert-deduplicating routed MoE kernels (gfx1201).
         const A3B_MOE_DEDUP_ADDED_MODULES: [&str; 1] = ["moe_dedup_mq4rs_gfx1201"];
         for module in A3B_MOE_DEDUP_ADDED_MODULES {
@@ -14117,6 +14164,8 @@ mod tests {
                 + A3B_HEAD_LANES_ADDED_MODULES.len()
                 + A3B_LANE_WO_ADDED_MODULES.len()
                 + A3B_MOE_DEDUP_ADDED_MODULES.len()
+                + crate::moe_decode_lanes::QWEN4_MOE_ROWS_MODULES.len()
+                + 1 // crate::moe_decode_lanes::QWEN4_DEDUP_MODULE
                 + A3B_LANE_PROJ_ADDED_MODULES.len()
                 + BF16_XF32_ROWS_ADDED_MODULES.len()
                 + Q8_0_MMQ_ACT_ADDED_MODULES.len()

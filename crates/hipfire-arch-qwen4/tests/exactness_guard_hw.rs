@@ -3,8 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! The shipped 35B row-exact cells against this machine's real toolchain (no model, one GPU):
-//! the compile environment and gate/up `.text` digests a load would read, and the cell status
-//! they give.
+//! the compile environment and the `.text` digests of the cells' bound objects a load would
+//! read, and the cell status they give.
 //!
 //! The test is `#[ignore]`d (it needs a HIP GPU of a listed architecture and a device
 //! compiler). `EXACTNESS_GUARD_EXPECT` selects what it asserts:
@@ -16,7 +16,9 @@
 //!   `HIPFIRE_SCHED_PROFILE`);
 //! * unset: only print the identity and statuses.
 
-use hipfire_arch_qwen4::gpu_forward::{moe35b_cell_status_of, Moe35bCellStatus};
+use hipfire_arch_qwen4::gpu_forward::{
+    moe35b_cell_bound_modules, moe35b_cell_status_of, Moe35bCellStatus,
+};
 use hipfire_arch_qwen4::GdnStateFormat;
 use rdna_compute::Gpu;
 
@@ -38,14 +40,14 @@ fn shipped_cells_follow_the_machines_toolchain() {
     for (gdn, status) in &statuses {
         println!("cell {gdn:?}: {status:?}");
     }
-    let identity = gpu.exactness_toolchain_with_objects(&[
-        "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
-        "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
-    ]);
-    for module in [
-        "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
-        "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
-    ] {
+    let mut modules = moe35b_cell_bound_modules(&gpu.arch_caps, GdnStateFormat::F32);
+    for module in moe35b_cell_bound_modules(&gpu.arch_caps, GdnStateFormat::Q8) {
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+    let identity = gpu.exactness_toolchain_with_objects(&modules);
+    for module in modules {
         println!(
             "object {module} {}",
             identity.object_digest(module).unwrap_or("(not built)")

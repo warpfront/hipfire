@@ -12,25 +12,39 @@
 //!
 //! 1. one `rotate_x_mq_batched` (the F32 FWHT256 of every row's natural activation);
 //! 2. one `gemv_q8g_multi` over the R rows (router, selector, shared gate, shared up);
-//! 3. for each row `r` in order, the singleton's own lowered stages on the row views:
-//!    the route (router top-k), the paired routed gate/up, the routed activation, the routed down
-//!    and the combine;
-//! 4. one `shared_expert_activation_bf16_f32`, one `gemv_q8g_rows` and one
+//! 3. the route (router top-k) of every row: on exact gfx1201, when every row's route is the
+//!    plain wave64 BF16 router (`moe_router_softmax_topk_k8_wave64_bf16rt`), one launch of that
+//!    router's own body behind a row grid dimension, so row `r`'s top-k bytes are the singleton
+//!    launch on row `r`'s views (`rdna_compute::moe_decode_lanes`); otherwise each row's own
+//!    route stage, in step 4;
+//! 4. for each row `r` in order, the singleton's own lowered stages on the row views: the route
+//!    unless step 3 ran it, the paired routed gate/up, the routed activation, the routed down and
+//!    the combine; except that on exact gfx1201, when every row's routed down is the BF16
+//!    nine-path down + combine (`gemv_mq4g128v2_moe_ninepath_d4_bf16rt`), the rows' downs run
+//!    after every row's gate/up as one expert-deduplicating pair
+//!    (`Gpu::qwen4_moe_down_dedup_bf16rt_rows`): each distinct expert's weights are read once
+//!    for every (row, slot) that selected it, and each row's slot parts, their BF16 round trips
+//!    and its ascending-slot fold into its residual row are the singleton's, operation for
+//!    operation;
+//! 5. one `shared_expert_activation_bf16_f32`, one `gemv_q8g_rows` and one
 //!    `bf16_scaled_add_batched` (the shared expert of every row, added after all rows' routed
 //!    combine, which is the singleton's own order: shared after combine).
 //!
-//! The routed gate/up is never batched: the split indexed kernel is not the singleton's paired
+//! The routed gate/up is never the split indexed kernel: it is not the singleton's paired
 //! `..._indexed_bf16rt` export, and it is not bit-equal to it (`ROW-EXACT-STAGE-SCREEN.md`).
 //!
-//! Nothing here chooses a kernel: the per-row stages are the lowering of each row's singleton
-//! call ([`lower_decode`]), and [`validate`] refuses, at seal, any call whose lowering or
-//! operands are not the ones the three batched stages replace.
+//! Nothing here chooses an arithmetic: the per-row stages are the lowering of each row's
+//! singleton call ([`lower_decode`]), the rows router and the deduplicating down are admitted
+//! only where that lowering's stage is the kernel they copy, and [`validate`] refuses, at seal,
+//! any call whose lowering or operands are not the ones the batched stages replace.
 
 use super::{lower_decode, MoeKernelSelection, MoeStage, MoeStepState};
 use crate::families::moe::{MoeEpMode, MoeNormalization, MoeParams, MoeRecipe};
-use crate::pipeline::sealed_moe::{BatchedRowViews, MoeProtocol, SealedMoeCall};
+use crate::pipeline::sealed_moe::{BatchedRowViews, MoeProtocol, MoeRouterInput, SealedMoeCall};
 use crate::pipeline::steps::{execute_validated_steps, Step};
-use crate::pipeline::{natural_shared_decode, slice_moe_f32_view};
+use crate::pipeline::{
+    gate_up_varies, moe_capture, moe_dump, natural_shared_decode, slice_moe_f32_view,
+};
 use crate::types::DispatchError;
 use rdna_compute::tensor_ops::{bf16_scaled_add_batched, Bf16ScaledAddBatched};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -351,35 +365,365 @@ pub(super) fn execute(gpu: &mut Gpu, call: &SealedMoeCall<'_>) -> Result<(), Dis
         .ok_or_else(|| err("the call carries no decode operands"))?;
     rotate(gpu, params, wide)?;
     gate_side(gpu, params, wide)?;
-    for row in std::iter::once(call).chain(batched.rest.iter()) {
-        run_row(gpu, row)?;
+    let rows: SmallVec<[&SealedMoeCall<'_>; MAX_ROWS]> =
+        std::iter::once(call).chain(batched.rest.iter()).collect();
+    let states: SmallVec<[MoeStepState<'_>; MAX_ROWS]> =
+        rows.iter().map(|row| row_state(row)).collect();
+    let mut programs: SmallVec<[RowProgram<'_>; MAX_ROWS]> = SmallVec::new();
+    for state in &states {
+        programs.push(row_program(state)?);
+    }
+    let shared_route = router_rows_admitted(gpu, params, &rows, &states, &programs, wide);
+    let shared_gate_up = gate_up_rows_admitted(gpu, params, &rows, &programs, wide);
+    let shared_down = down_rows_admitted(gpu, params, &rows, &programs, wide);
+    if shared_route {
+        router_rows(gpu, params, wide)?;
+    }
+    let route_row = |gpu: &mut Gpu,
+                     row: &SealedMoeCall<'_>,
+                     state: &MoeStepState<'_>,
+                     program: &RowProgram<'_>|
+     -> Result<(), DispatchError> {
+        if shared_route {
+            // The rows launch above produced this row's route: the stamp the route stage
+            // installs after its launch.
+            let p = row
+                .decode_params()
+                .ok_or_else(|| err("a row call carries no decode operands"))?;
+            state.install_route_stamp(p.n_exp, p.k, None)
+        } else {
+            execute_validated_steps(gpu, row.dispatch_ctx(), &program.route)
+        }
+    };
+    if shared_gate_up {
+        // Every row's route, then the gate/up of all rows (its first routed stage) in one
+        // launch.
+        for ((row, state), program) in rows.iter().zip(&states).zip(&programs) {
+            route_row(gpu, row, state, program)?;
+        }
+        gate_up_rows(gpu, params, wide)?;
+    }
+    for ((row, state), program) in rows.iter().zip(&states).zip(&programs) {
+        if !shared_gate_up {
+            route_row(gpu, row, state, program)?;
+        }
+        let start = usize::from(shared_gate_up);
+        match (shared_down, program.down_at) {
+            (true, Some(down)) => {
+                execute_validated_steps(gpu, row.dispatch_ctx(), &program.routed[start..down])?
+            }
+            _ => {
+                execute_validated_steps(gpu, row.dispatch_ctx(), &program.routed[start..])?;
+                state.require_epilogue_consumed()?;
+            }
+        }
+    }
+    if shared_down {
+        down_rows(gpu, params, wide)?;
+        for ((row, state), program) in rows.iter().zip(&states).zip(&programs) {
+            let down = program
+                .down_at
+                .ok_or_else(|| err("a shared-down row has no down stage"))?;
+            execute_validated_steps(gpu, row.dispatch_ctx(), &program.routed[down + 1..])?;
+            state.require_epilogue_consumed()?;
+        }
     }
     shared_tail(gpu, params, wide)
 }
 
-/// One row's singleton stages that are not batched: the route, then the routed gate/up,
-/// activation, down and combine. Two step groups, as the singleton's lowered program splits at
-/// the routed gate/up.
-fn run_row(gpu: &mut Gpu, call: &SealedMoeCall<'_>) -> Result<(), DispatchError> {
+/// The lowered stages of a row call as the program runs them.
+fn row_state<'c, 'a>(call: &'c SealedMoeCall<'a>) -> MoeStepState<'c> {
     let state = MoeStepState::new(call);
     state.front_allowed.set(true);
     state.epilogue_fuse_allowed.set(true);
     state.g942_fold_allowed.set(true);
-    let (mut route, mut routed) = (Group::new(), Group::new());
-    for step in lower_decode(&state)? {
+    state
+}
+
+/// One row's singleton stages that are not batched, in two step groups, as the singleton's
+/// lowered program splits at the routed gate/up: the route (normalize, router top-k), then the
+/// routed gate/up, activation, down and combine.
+struct RowProgram<'s> {
+    route_stages: SmallVec<[MoeStage; 2]>,
+    route: Group<'s>,
+    routed_stages: SmallVec<[MoeStage; 8]>,
+    routed: Group<'s>,
+    /// Index of the down stage in `routed`.
+    down_at: Option<usize>,
+}
+
+fn row_program<'s>(state: &'s MoeStepState<'_>) -> Result<RowProgram<'s>, DispatchError> {
+    let mut program = RowProgram {
+        route_stages: SmallVec::new(),
+        route: Group::new(),
+        routed_stages: SmallVec::new(),
+        routed: Group::new(),
+        down_at: None,
+    };
+    for step in lower_decode(state)? {
         let stage = match &step {
             Step::MoeStage(_, stage) => *stage,
             _ => return Err(err("a lowered decode step is not a MoE stage")),
         };
         match part_of(stage)? {
-            Part::Route => route.push(step),
-            Part::Routed => routed.push(step),
+            Part::Route => {
+                program.route_stages.push(stage);
+                program.route.push(step);
+            }
+            Part::Routed => {
+                if stage == MoeStage::Down {
+                    program.down_at = Some(program.routed.len());
+                }
+                program.routed_stages.push(stage);
+                program.routed.push(step);
+            }
             Part::Batched => {}
         }
     }
-    execute_validated_steps(gpu, call.dispatch_ctx(), &route)?;
-    execute_validated_steps(gpu, call.dispatch_ctx(), &routed)?;
-    state.require_epilogue_consumed()
+    Ok(program)
+}
+
+/// `view` holds `rows` rows of `stride` 4-byte words (any element size: the top-k ids are raw
+/// bytes) and its row `row` starts where `bound` does.
+fn row_words(view: &GpuTensor, rows: usize, stride: usize, row: usize, bound: &GpuTensor) -> bool {
+    view.buf.size() >= rows * stride * 4 && address(bound) == address(view) + row * stride * 4
+}
+
+/// Whether every row's route runs as one launch of the rows router ([`router_rows`]): exact
+/// gfx1201, and every row's route group is the route stage (after the normalize stage, which
+/// launches nothing on the provided activation) and would launch the plain wave64 BF16 router
+/// top-k (`decode_route_gpu_stage`'s `wave64_router && router_bf16rt` arm: GPU top-k over the
+/// softmax logits, no keep mask, no grouped route, no fused shared activation, no adopted
+/// route), on the row's own views of `wide`'s top-k ids and weights, with no router logits
+/// dump armed.
+fn router_rows_admitted(
+    gpu: &Gpu,
+    params: &MoeParams<'_>,
+    rows: &[&SealedMoeCall<'_>],
+    states: &[MoeStepState<'_>],
+    programs: &[RowProgram<'_>],
+    wide: &BatchedRowViews<'_>,
+) -> bool {
+    let count = rows.len();
+    if !gpu.qwen4_moe_rows_bf16rt_admitted(count) || gpu.flags.dump_hidden.is_some() {
+        return false;
+    }
+    let row_admitted = |row: usize| {
+        let call = rows[row];
+        let Some(p) = call.decode_params() else {
+            return false;
+        };
+        let MoeKernelSelection::Decode(selection) = call.kernel_selection() else {
+            return false;
+        };
+        call.router_input() == MoeRouterInput::SoftmaxTopK
+            && matches!(p.normalization, MoeNormalization::Provided)
+            && matches!(
+                programs[row].route_stages.as_slice(),
+                [MoeStage::Route] | [MoeStage::Normalize, MoeStage::Route]
+            )
+            && states[row].route_stamp.get().is_none()
+            && selection.resolution.use_gpu_topk
+            && p.recipe != MoeRecipe::SoftmaxRoutedNoShared
+            && p.route_policy
+                .map_or(true, |policy| policy.expert_keep_mask == 0)
+            && selection.route.is_none()
+            && !selection.router_shared_fuse
+            && !selection.exact_wave64_router
+            && selection.wave64_router
+            && selection.router_bf16rt
+            && crate::pipeline::reject_fp8_moe_unless_routed(&p.dtypes, selection.route).is_ok()
+            && crate::pipeline::check_qt53_decode_fallback(p, selection.route).is_ok()
+            && p.k == 8
+            && p.n_exp == params.n_exp
+            && p.norm_topk_prob == params.norm_topk_prob
+            && row_words(wide.topk_indices, count, p.k, row, p.topk_indices)
+            && row_words(wide.topk_weights, count, p.k, row, p.topk_weights)
+    };
+    (0..count).all(row_admitted)
+}
+
+/// The router top-k of all rows as one launch of the singleton's router body
+/// ([`router_rows_admitted`]): row `r` reads its logits row and writes its top-k rows.
+fn router_rows(
+    gpu: &mut Gpu,
+    params: &MoeParams<'_>,
+    wide: &BatchedRowViews<'_>,
+) -> Result<(), DispatchError> {
+    #[cfg(feature = "moe-oracle")]
+    crate::pipeline::router_observer::record(
+        "decode-fused-wave64",
+        crate::pipeline::router_observer::RouterScoresAfterRoute::Logits,
+        true,
+    );
+    hip(gpu.moe_router_softmax_topk_k8_wave64_bf16rt_rows(
+        wide.router_logits,
+        wide.topk_indices,
+        wide.topk_weights,
+        params.n_exp,
+        params.norm_topk_prob,
+        wide.rows,
+    ))
+}
+
+/// Whether every row's routed gate/up runs as one expert-deduplicating launch
+/// ([`gate_up_rows`]): exact gfx1201, every row's first routed stage is the gate/up and it
+/// would launch the BF16 paired MQ4G256V2 gate/up at M = 1024, K = 2048
+/// (`decode_gate_up_stage`'s uniform `MQ4G256V2` arm of the BF16 recipe, which is the
+/// no-LDS `..._k2048_nolds_bf16rt_gfx1201` kernel there: no route capability, no per-expert
+/// dtypes) on the row's own views of `wide`'s rotated activation, top-k ids and gate and up
+/// rows; and no observer reads a routed intermediate.
+fn gate_up_rows_admitted(
+    gpu: &Gpu,
+    params: &MoeParams<'_>,
+    rows: &[&SealedMoeCall<'_>],
+    programs: &[RowProgram<'_>],
+    wide: &BatchedRowViews<'_>,
+) -> bool {
+    let count = rows.len();
+    if !gpu.qwen4_moe_rows_bf16rt_admitted(count)
+        || moe_dump::enabled()
+        || moe_capture::act_capture_enabled()
+        || moe_capture::swiglu_tap_installed()
+    {
+        return false;
+    }
+    let row_admitted = |row: usize| {
+        let call = rows[row];
+        let Some(p) = call.decode_params() else {
+            return false;
+        };
+        let MoeKernelSelection::Decode(selection) = call.kernel_selection() else {
+            return false;
+        };
+        let slots = p.k * p.mi;
+        programs[row].routed_stages.first() == Some(&MoeStage::GateUp)
+            && selection.resolution.needs_x_rot_local
+            && !selection.cpu_split
+            && selection.route.is_none()
+            && p.recipe.bf16_round_trip()
+            && p.expert_dtype_tags.is_none()
+            && !gate_up_varies(p.dtypes.per_expert_gate_up.as_deref())
+            && p.dtypes.routed_gate_up == DType::MQ4G256V2
+            && crate::pipeline::reject_fp8_moe(&p.dtypes).is_ok()
+            && crate::pipeline::check_qt53_decode_fallback(p, selection.route).is_ok()
+            && p.k == 8
+            && p.hidden == 2048
+            && p.mi == 512
+            && p.routed_gate_up_k == 2048
+            && p.n_exp == params.n_exp
+            && row_words(wide.x_rot, count, p.hidden, row, p.x_rot_local)
+            && row_words(wide.topk_indices, count, p.k, row, p.topk_indices)
+            && row_words(wide.gate_batch, count, slots, row, p.gate_batch)
+            && row_words(wide.up_batch, count, slots, row, p.up_batch)
+    };
+    (0..count).all(row_admitted)
+}
+
+/// The routed gate/up of all rows as one expert-deduplicating launch
+/// ([`gate_up_rows_admitted`]): each distinct expert's weights are read once for every
+/// (row, slot) that selected it; row `r`'s gate and up rows are bitwise the singleton launch on
+/// row `r`.
+fn gate_up_rows(
+    gpu: &mut Gpu,
+    params: &MoeParams<'_>,
+    wide: &BatchedRowViews<'_>,
+) -> Result<(), DispatchError> {
+    hip(gpu.qwen4_moe_gate_up_dedup_bf16rt_rows(
+        params.expert_gate_up_ptrs,
+        wide.topk_indices,
+        wide.x_rot,
+        wide.gate_batch,
+        wide.up_batch,
+        wide.rows,
+    ))
+}
+
+/// Whether every row's routed down runs as the expert-deduplicating rows pair
+/// ([`down_rows`]): exact gfx1201, every row's routed stages are the singleton's paired
+/// gate/up, the activation (which launches nothing before the fused down), the routed down and
+/// the mutation fence, and that down would launch `gemv_mq4g128v2_moe_ninepath_d4_bf16rt`
+/// (`decode_down_stage`'s `ninepath_d4 && ninepath_mq4g128v2` arm of the BF16 recipe: down_m
+/// 2048, down_k 512, top-8, folding into the row's own residual, no route capability, no
+/// routed-out target) on the row's own views of `wide`'s top-k, gate and up rows; the
+/// expanded scratch holds every pair's slot parts; and no observer reads a routed
+/// intermediate or the fold.
+fn down_rows_admitted(
+    gpu: &Gpu,
+    params: &MoeParams<'_>,
+    rows: &[&SealedMoeCall<'_>],
+    programs: &[RowProgram<'_>],
+    wide: &BatchedRowViews<'_>,
+) -> bool {
+    let count = rows.len();
+    if !gpu.qwen4_moe_rows_bf16rt_admitted(count)
+        || moe_dump::enabled()
+        || moe_capture::act_capture_enabled()
+        || moe_capture::swiglu_tap_installed()
+        || wide.down_expanded.buf.size() < count * 8 * params.hidden * 4
+    {
+        return false;
+    }
+    let row_admitted = |row: usize| {
+        let call = rows[row];
+        let Some(p) = call.decode_params() else {
+            return false;
+        };
+        let MoeKernelSelection::Decode(selection) = call.kernel_selection() else {
+            return false;
+        };
+        let slots = p.k * p.mi;
+        programs[row].routed_stages.as_slice()
+            == [
+                MoeStage::GateUp,
+                MoeStage::Activation,
+                MoeStage::Down,
+                MoeStage::MutationFence,
+            ]
+            && programs[row].down_at == Some(2)
+            && selection.ninepath_d4
+            && selection.ninepath_mq4g128v2
+            && !selection.cpu_split
+            && selection.route.is_none()
+            && p.recipe.bf16_round_trip()
+            && p.routed_out.is_none()
+            && p.ep_mode == MoeEpMode::None
+            && crate::pipeline::reject_fp8_moe(&p.dtypes).is_ok()
+            && crate::pipeline::check_qt53_decode_fallback(p, selection.route).is_ok()
+            && p.k == 8
+            && p.hidden == 2048
+            && p.mi == 512
+            && p.routed_down_m == 2048
+            && p.routed_down_k == 512
+            && p.n_exp == params.n_exp
+            && row_words(wide.topk_indices, count, p.k, row, p.topk_indices)
+            && row_words(wide.topk_weights, count, p.k, row, p.topk_weights)
+            && row_words(wide.gate_batch, count, slots, row, p.gate_batch)
+            && row_words(wide.up_batch, count, slots, row, p.up_batch)
+    };
+    (0..count).all(row_admitted)
+}
+
+/// The routed down + combine of all rows as the expert-deduplicating pair
+/// ([`down_rows_admitted`]): stage A writes every (row, slot) pair's BF16 slot part into the
+/// expanded scratch with one weight read per distinct expert, stage B folds each row's parts
+/// into its residual row; row `r` is bitwise the singleton nine-path launch on row `r`.
+fn down_rows(
+    gpu: &mut Gpu,
+    params: &MoeParams<'_>,
+    wide: &BatchedRowViews<'_>,
+) -> Result<(), DispatchError> {
+    hip(gpu.qwen4_moe_down_dedup_bf16rt_rows(
+        params.expert_down_ptrs,
+        wide.topk_indices,
+        wide.topk_weights,
+        wide.gate_batch,
+        wide.up_batch,
+        wide.down_expanded,
+        wide.x_residual,
+        params.n_exp,
+        wide.rows,
+    ))
 }
 
 /// All rows' F32 signed FWHT256 of the natural activation in one launch: row `r` is bitwise the

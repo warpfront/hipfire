@@ -100,6 +100,8 @@ use hipfire_runtime::tokenizer::Tokenizer;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const MODEL_ENV: &str = "HIPFIRE_MTP_IDENTITY_MODEL";
 const OUT_ENV: &str = "HIPFIRE_SAMPLED_MTP_OUT";
@@ -295,6 +297,17 @@ fn production_drafter(
     std::mem::replace(drafter, Qwen4MtpDrafter::new(MAX_K, MAX_SEQ, None))
 }
 
+/// The verify window's few-row routed kernels on exact gfx1201 (`moe_decode_lanes.rs`): the
+/// rows router, the dedup gate/up and the dedup down with its combine. A BatchedRows run on
+/// gfx1201 must launch every one of them, else its windows ran the per-row program and the
+/// gates did not measure the few-row path.
+const FEW_ROW_KERNELS: [&str; 4] = [
+    rdna_compute::moe_decode_lanes::QWEN4_ROUTER_BF16RT_ROWS,
+    rdna_compute::moe_decode_lanes::QWEN4_GATE_UP_DEDUP_BF16RT_ROWS,
+    rdna_compute::moe_decode_lanes::QWEN4_DOWN_DEDUP_BF16RT_ROWS,
+    rdna_compute::moe_decode_lanes::QWEN4_DOWN_COMBINE_BF16RT_ROWS,
+];
+
 struct Rig {
     bundle: Qwen4Bundle,
     gpu: Gpu,
@@ -317,6 +330,9 @@ struct Rig {
     prefixes: Vec<Prefix>,
     lines: Vec<String>,
     failures: Vec<String>,
+    /// Launches of each [`FEW_ROW_KERNELS`] entry so far (eager and recording windows; a
+    /// replay relaunches the recorded ones without the launch funnel).
+    few_row_launches: Arc<[AtomicU64; 4]>,
 }
 
 fn rig(name: &str) -> Rig {
@@ -394,6 +410,16 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         GdnStateFormat::F32 => "fp32",
         _ => "q8",
     };
+    let few_row_launches: Arc<[AtomicU64; 4]> = Arc::default();
+    let counts = Arc::clone(&few_row_launches);
+    gpu.set_lab_launch_observer(Some(Arc::new(
+        move |_gpu: &Gpu, launch: &rdna_compute::LabLaunchWitness<'_>| {
+            if let Some(i) = FEW_ROW_KERNELS.iter().position(|k| *k == launch.symbol) {
+                counts[i].fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        },
+    )));
     let mut rig = Rig {
         bundle,
         gpu,
@@ -413,6 +439,7 @@ fn rig_with_plan(name: &str, grouped: bool) -> Rig {
         prefixes,
         lines: Vec::new(),
         failures: Vec::new(),
+        few_row_launches,
     };
     let setup = format!(
         "SETUP test={name} arch={} gdn={:?} backend={} transport={} plan={:?} admission_bypass_unqualified_cell={} cell_qualified={} ring_rows={} layers={layers} vocab={vocab} wide={wide}",
@@ -442,6 +469,36 @@ impl Rig {
     }
 
     fn finish(mut self, name: &str) {
+        // The few-row path is the one the gates measure on a gfx1201 BatchedRows load: its
+        // kernels must have launched (a refused admission falls back to the per-row program
+        // silently, and that program passes the same gates).
+        let launches: Vec<u64> = self
+            .few_row_launches
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .collect();
+        let few_row_expected = !self.grouped
+            && self.gpu.arch_caps.is_gfx1201()
+            && matches!(
+                self.bundle.moe35b_verify_plan(),
+                Moe35bVerifyPlan::BatchedRows { .. }
+            );
+        self.emit(format!(
+            "FEW-ROW-KERNELS expected={few_row_expected} {}",
+            FEW_ROW_KERNELS
+                .iter()
+                .zip(&launches)
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        if few_row_expected {
+            for (kernel, n) in FEW_ROW_KERNELS.iter().zip(&launches) {
+                if *n == 0 {
+                    self.fail(format!("{kernel} never launched on the BatchedRows plan"));
+                }
+            }
+        }
         if let Some(dir) = &self.out {
             std::fs::create_dir_all(dir).expect("out dir");
             let path = dir.join(format!(
@@ -2043,4 +2100,118 @@ fn g2_mixed_recipe() {
         greedy1_rows == greedy2_rows
     ));
     rig.finish("g2-mixed");
+}
+
+// ------------------------------------------------------------------------------------------
+// Lab: exact (BatchedRows) vs grouped verify window cost (EXACT-MTP-COST)
+// ------------------------------------------------------------------------------------------
+
+fn lab_env_list(name: &str, default: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Committed verify windows per R, arms `exact` (intent `NativeExact`) and `grouped` (intent
+/// `Ordinary`) interleaved with a rotating order, keys armed unless `ROWX_COST_PAUSED=1`.
+/// Wall time of `verify_block_logits` (ends in the logits download). Lab only.
+#[test]
+#[ignore = "needs a HIP GPU and the 35B-A3B artifact, inside a fabric hold"]
+fn lab_exact_window_cost() {
+    let mut rig = rig("lab_exact_window_cost");
+    let rows_list: Vec<usize> = lab_env_list("ROWX_COST_R", "3 5 8")
+        .iter()
+        .map(|s| s.parse().expect("R"))
+        .collect();
+    let arms = lab_env_list("ROWX_COST_ARMS", "exact grouped");
+    let reps: usize = std::env::var("ROWX_COST_REPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let warm: usize = 6;
+    let paused = std::env::var("ROWX_COST_PAUSED").as_deref() == Ok("1");
+    let prefix_index: usize = std::env::var("ROWX_COST_PREFIX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let prefix = rig.prefixes[prefix_index].tokens.clone();
+    let name = rig.prefixes[prefix_index].name;
+    let windows = (warm + reps) * arms.len();
+    let chain = rig.ar_greedy(&prefix, windows + MAX_ROWS + 1);
+    for &rows in &rows_list {
+        let seed = rig.prefill(&prefix, sampled_request(1));
+        assert_eq!(seed, chain.tokens[0], "the prefill seed repeats");
+        let _ = rig.bundle.lab_pause_verify_keys(paused);
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+        let mut classes: Vec<[usize; 3]> = vec![[0; 3]; arms.len()];
+        let mut w = 0usize;
+        // Trace mode (keys paused): host gaps of 400 ms bracket the timed windows so a kernel
+        // trace can be cut into one segment per R.
+        let gap = || std::thread::sleep(std::time::Duration::from_millis(400));
+        for rep in 0..warm + reps {
+            if paused && rep == warm {
+                gap();
+            }
+            for k in 0..arms.len() {
+                let a = (k + rep) % arms.len();
+                let intent = match arms[a].as_str() {
+                    "exact" => Qwen4TargetIntent::NativeExact,
+                    "grouped" => Qwen4TargetIntent::Ordinary,
+                    other => panic!("arm {other}"),
+                };
+                let position = rig.position();
+                let block: Vec<u32> = chain.tokens[w..w + rows].to_vec();
+                let before = rig.key_counts(rows);
+                let prior = rig.bundle.set_target_intent(intent);
+                let t0 = std::time::Instant::now();
+                SpecTarget::verify_block_logits(
+                    &mut rig.bundle,
+                    &mut rig.gpu,
+                    &block,
+                    position,
+                    rig.scratch.as_mut(),
+                    None,
+                )
+                .expect("verify");
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                rig.bundle.set_target_intent(prior);
+                let after = rig.key_counts(rows);
+                let class = if after.1 > before.1 {
+                    1
+                } else if after.0 > before.0 {
+                    0
+                } else {
+                    2
+                };
+                rig.commit_keep_one(&block, position);
+                w += 1;
+                if rep >= warm {
+                    times[a].push(ms);
+                    classes[a][class] += 1;
+                }
+            }
+        }
+        if paused {
+            gap();
+        }
+        let _ = rig.bundle.lab_pause_verify_keys(false);
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+            (q(0.5), q(0.25), q(0.75))
+        };
+        for (a, arm) in arms.iter().enumerate() {
+            let (m, q1, q3) = med(&mut times[a]);
+            rig.emit(format!(
+                "COST prefix={name} R={rows} arm={arm} paused={paused} median_ms={m:.3} q1={q1:.3} q3={q3:.3} n={} record/replay/eager={}/{}/{}",
+                times[a].len(),
+                classes[a][0],
+                classes[a][1],
+                classes[a][2]
+            ));
+        }
+    }
+    rig.finish("lab-cost");
 }

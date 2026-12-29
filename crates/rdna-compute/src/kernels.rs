@@ -7421,6 +7421,12 @@ pub const GEMV_MQ4G256V2_LANE_PROJ_K2048_GFX1201_SRC: &str = concat!(
 /// selects the wrapper with `HIPFIRE_MOE_LANES_*`.
 pub const MOE_DECODE_LANES_MQ4RS_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/moe_decode_lanes_mq4rs.gfx1201.hip");
+/// Row wrappers of the Qwen4 35B-A3B BF16-recipe decode MoE singletons of the row-exact
+/// verify window (exact gfx1201): appended to each singleton body by
+/// `moe_decode_lanes::moe_lane_module_source`, which selects the wrapper with
+/// `HIPFIRE_QWEN4_ROWS_*`.
+pub const QWEN4_MOE_ROWS_BF16RT_GFX1201_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_moe_rows_bf16rt.gfx1201.hip");
 /// Lane-batched MQ4G256V2 residual GEMV (`y[b] += W . x[b]`, B <= 8, K % 1024
 /// == 0) of the A3B exact VMM batch route (exact gfx1201), per lane the bytes
 /// of the singleton `gemv_mq4g256v2_residual`. See `residual_lanes.rs`.

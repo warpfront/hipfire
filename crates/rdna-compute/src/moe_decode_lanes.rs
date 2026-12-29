@@ -68,6 +68,20 @@ pub const MOE_LANE_MODULES: [&str; 4] = [
     MOE_NINEPATH_ROWS,
 ];
 
+/// Qwen4 35B-A3B BF16-recipe router of the row-exact verify window (exact gfx1201): one
+/// launch of the singleton decode router over the window's rows, each row's bytes the
+/// singleton's (`moe_program/batched_rows.rs`).
+pub const QWEN4_ROUTER_BF16RT_ROWS: &str = "moe_router_softmax_topk_k8_wave64_bf16rt_rows";
+/// The Qwen4 rows twin module names (assembled by [`moe_lane_module_source`]).
+pub const QWEN4_MOE_ROWS_MODULES: [&str; 1] = [QWEN4_ROUTER_BF16RT_ROWS];
+/// (row, slot) pairs one Qwen4 dedup launch tracks: the width of the kernel's pair mask
+/// (`QdMask`, two 64-bit words).
+pub const QWEN4_DEDUP_PAIRS: usize = 128;
+/// Most rows one Qwen4 rows launch serves: every (row, slot) pair of the window must fit the
+/// dedup kernels' pair mask (a capacity, not a route threshold; the rows router has no limit
+/// of its own).
+pub const QWEN4_MOE_ROWS_MAX: usize = QWEN4_DEDUP_PAIRS / MOE_LANES_TOPK;
+
 /// Expert-deduplicating routed kernels (one module, three entries): gate/up
 /// and routed down stage A read each distinct expert's weights once for all
 /// (lane, slot) pairs that selected it; stage B is the singleton's combine.
@@ -88,6 +102,31 @@ pub const MOE_DEDUP_DOWN_ROWS: usize = 16;
 /// Dedup module source.
 pub const MOE_DEDUP_SRC: &str = include_str!("../../../kernels/src/moe_dedup_mq4rs.gfx1201.hip");
 
+/// Qwen4 35B-A3B BF16-recipe expert-deduplicating routed kernels of the row-exact verify
+/// window (one module, three entries, exact gfx1201): the gate/up and the routed down stage A
+/// read each distinct expert's weights once for all (row, slot) pairs that selected it; the
+/// down stage A writes every pair's BF16-rounded slot part and stage B is the singleton's
+/// combine. Per row the bytes of
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201` and
+/// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt`.
+pub const QWEN4_DEDUP_MODULE: &str = "qwen4_moe_dedup_bf16rt_gfx1201";
+pub const QWEN4_GATE_UP_DEDUP_BF16RT_ROWS: &str = "gemv_mq4g256v2_moe_gate_up_k8_dedup_bf16rt_rows";
+pub const QWEN4_DOWN_DEDUP_BF16RT_ROWS: &str = "gemv_mq4g128v2_moe_down_dedup_bf16rt_rows";
+pub const QWEN4_DOWN_COMBINE_BF16RT_ROWS: &str = "gemv_mq4g128v2_moe_down_combine_bf16rt_rows";
+/// The Qwen4 dedup module's device symbols.
+pub const QWEN4_DEDUP_SYMBOLS: [&str; 3] = [
+    QWEN4_GATE_UP_DEDUP_BF16RT_ROWS,
+    QWEN4_DOWN_DEDUP_BF16RT_ROWS,
+    QWEN4_DOWN_COMBINE_BF16RT_ROWS,
+];
+/// Gate/up row pairs of one Qwen4 dedup wave (`QD_GU_ROWS` in the kernel).
+pub const QWEN4_DEDUP_GATE_UP_ROWS: usize = 4;
+/// Output rows of one Qwen4 stage-A down wave (`QD_DOWN_ROWS` in the kernel).
+pub const QWEN4_DEDUP_DOWN_ROWS: usize = 32;
+/// Qwen4 dedup module source.
+pub const QWEN4_DEDUP_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_moe_dedup_bf16rt.gfx1201.hip");
+
 fn lane_err(msg: impl AsRef<str>) -> HipError {
     HipError::new(0, msg.as_ref())
 }
@@ -99,6 +138,23 @@ fn lane_err(msg: impl AsRef<str>) -> HipError {
 /// drift in a singleton's entry header makes assembly fail instead of building
 /// a different kernel.
 fn lane_twin_source(src: &str, header: &str, kernel: &str, twin_define: &str) -> HipResult<String> {
+    twin_source(
+        src,
+        header,
+        kernel,
+        twin_define,
+        kernels::MOE_DECODE_LANES_MQ4RS_GFX1201_SRC,
+    )
+}
+
+/// [`lane_twin_source`] with the wrapper TU `wrapper`.
+fn twin_source(
+    src: &str,
+    header: &str,
+    kernel: &str,
+    twin_define: &str,
+    wrapper: &str,
+) -> HipResult<String> {
     let src = kernels::lf_kernel_source(src);
     if src.matches(header).count() != 1 {
         return Err(lane_err(format!(
@@ -110,7 +166,7 @@ fn lane_twin_source(src: &str, header: &str, kernel: &str, twin_define: &str) ->
         &format!("__device__ __forceinline__ void {kernel}_row_body("),
         1,
     );
-    let wrapper = kernels::lf_kernel_source(kernels::MOE_DECODE_LANES_MQ4RS_GFX1201_SRC);
+    let wrapper = kernels::lf_kernel_source(wrapper);
     Ok(format!("{body}\n#define {twin_define} 1\n{wrapper}"))
 }
 
@@ -140,6 +196,13 @@ pub fn moe_lane_module_source(module: &str) -> HipResult<String> {
             "__launch_bounds__(256, 4)\nextern \"C\" __global__ void HIPFIRE_MQ4G128V2_NINEPATH_KERNEL(",
             "gemv_mq4g128v2_moe_ninepath_d4",
             "HIPFIRE_MOE_LANES_NINEPATH",
+        ),
+        QWEN4_ROUTER_BF16RT_ROWS => twin_source(
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC,
+            "extern \"C\" __launch_bounds__(64, 4)\n__global__ void moe_router_softmax_topk_k8_wave64(",
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            "HIPFIRE_QWEN4_ROWS_ROUTER_BF16RT",
+            kernels::QWEN4_MOE_ROWS_BF16RT_GFX1201_SRC,
         ),
         other => Err(lane_err(format!("unknown moe lane twin {other}"))),
     }
@@ -248,6 +311,258 @@ impl Gpu {
     /// experts, top-8, moe/shared intermediate 512) is fixed by the kernels.
     pub fn moe_decode_lanes_admitted(&self, lanes: usize) -> bool {
         self.arch_caps.is_gfx1201() && (1..=MOE_LANES_MAX).contains(&lanes)
+    }
+
+    /// Whether the Qwen4 BF16-recipe rows twins serve `rows` rows on this device: exact
+    /// gfx1201 and `rows` in `1..=QWEN4_MOE_ROWS_MAX`.
+    pub fn qwen4_moe_rows_bf16rt_admitted(&self, rows: usize) -> bool {
+        self.arch_caps.is_gfx1201() && (1..=QWEN4_MOE_ROWS_MAX).contains(&rows)
+    }
+
+    fn qwen4_moe_rows_prologue(&mut self, what: &str, rows: usize) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.qwen4_moe_rows_bf16rt_admitted(rows) {
+            return Err(lane_err(format!(
+                "{what}: requires exact gfx1201 and 1..={QWEN4_MOE_ROWS_MAX} rows, got {rows}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `rows` launches of [`Self::moe_router_softmax_topk_k8_wave64_bf16rt`] in one: row `r`
+    /// reads `logits[r * n_exp..]` and writes `topk_idx[r * 8..]` / `topk_w[r * 8..]`, byte for
+    /// byte the singleton launch on those row views.
+    pub fn moe_router_softmax_topk_k8_wave64_bf16rt_rows(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+        rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "moe_router_softmax_topk_k8_wave64_bf16rt_rows";
+        self.qwen4_moe_rows_prologue(WHAT, rows)?;
+        if logits.buf.size() < rows * n_exp * 4
+            || topk_idx.buf.size() < rows * 8 * 4
+            || topk_w.buf.size() < rows * 8 * 4
+        {
+            return Err(lane_err(format!("{WHAT}: operand spans too small")));
+        }
+        self.ensure_moe_lane_twin(QWEN4_ROUTER_BF16RT_ROWS)?;
+        let lp = logits.buf.as_ptr();
+        let ip = topk_idx.buf.as_ptr();
+        let wp = topk_w.buf.as_ptr();
+        let n = n_exp as i32;
+        let nr = i32::from(norm_topk);
+        let mut params: Vec<*mut c_void> = vec![
+            &lp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+            &nr as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            QWEN4_ROUTER_BF16RT_ROWS,
+            [rows as u32, 1, 1],
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(lp);
+                b.push_ptr(ip);
+                b.push_ptr(wp);
+                b.push_i32(n);
+                b.push_i32(nr);
+                b
+            },
+        )
+    }
+
+    /// `rows` launches of the exact-gfx1201 one-row decode gate/up
+    /// (`gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201`, M = 1024,
+    /// K = 2048) as one expert-deduplicating launch: each distinct expert's weights are read
+    /// once for every (row, slot) pair that selected it. Row `r`'s `y_gate` / `y_up[r * 8 *
+    /// 512..]` are byte for byte the singleton launch on `topk_indices[r * 8..]` and
+    /// `x[r * 2048..]`.
+    pub fn qwen4_moe_gate_up_dedup_bf16rt_rows(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "qwen4_moe_gate_up_dedup_bf16rt_rows";
+        self.qwen4_moe_rows_prologue(WHAT, rows)?;
+        self.require_shipped_mq4_experts(WHAT)?;
+        let plane = rows * MOE_LANES_TOPK * MOE_LANES_MI * 4;
+        if topk_indices.buf.size() < rows * MOE_LANES_TOPK * 4
+            || x.buf.size() < rows * MOE_LANES_HIDDEN * 4
+            || y_gate.buf.size() < plane
+            || y_up.buf.size() < plane
+        {
+            return Err(lane_err(format!("{WHAT}: operand spans too small")));
+        }
+        self.ensure_kernel(
+            QWEN4_DEDUP_MODULE,
+            QWEN4_DEDUP_SRC,
+            QWEN4_GATE_UP_DEDUP_BF16RT_ROWS,
+        )?;
+        let pp = expert_ptrs.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let xp = x.buf.as_ptr();
+        let ygp = y_gate.buf.as_ptr();
+        let yup = y_up.buf.as_ptr();
+        let nr = rows as i32;
+        // The expert count is the table size / 8, exactly as the singleton launcher derives it.
+        let ne = (expert_ptrs.buf.size() / 8) as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &pp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &ygp as *const _ as *mut c_void,
+            &yup as *const _ as *mut c_void,
+            &nr as *const _ as *mut c_void,
+            &ne as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            QWEN4_GATE_UP_DEDUP_BF16RT_ROWS,
+            [
+                (MOE_LANES_MI / QWEN4_DEDUP_GATE_UP_ROWS) as u32,
+                MOE_LANES_TOPK as u32,
+                rows as u32,
+            ],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(pp);
+                b.push_ptr(ip);
+                b.push_ptr(xp);
+                b.push_ptr(ygp);
+                b.push_ptr(yup);
+                b.push_i32(nr);
+                b.push_i32(ne);
+                b
+            },
+        )
+    }
+
+    /// `rows` launches of [`Self::gemv_mq4g128v2_moe_ninepath_d4_bf16rt`] (down_m 2048,
+    /// down_k 512, top-8) as the expert-deduplicating pair: stage A writes every (row, slot)
+    /// pair's BF16-rounded slot part into `expanded` (`[rows, 8, 2048]`, F32), reading each
+    /// distinct expert once; stage B folds row `r`'s eight parts with `topk_weights[r * 8..]`
+    /// into `out[r * 2048..]`. Row `r` of `out` is byte for byte the singleton launch on row
+    /// `r`'s top-k and `gate` / `up[r * 8 * 512..]` views.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_moe_down_dedup_bf16rt_rows(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        expanded: &GpuTensor,
+        out: &GpuTensor,
+        n_experts: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "qwen4_moe_down_dedup_bf16rt_rows";
+        self.qwen4_moe_rows_prologue(WHAT, rows)?;
+        let plane = rows * MOE_LANES_TOPK * MOE_LANES_MI * 4;
+        if n_experts == 0
+            || expert_ptrs.buf.size() < n_experts * 8
+            || topk_indices.buf.size() < rows * MOE_LANES_TOPK * 4
+            || topk_weights.buf.size() < rows * MOE_LANES_TOPK * 4
+            || gate.buf.size() < plane
+            || up.buf.size() < plane
+            || expanded.buf.size() < rows * MOE_LANES_TOPK * MOE_LANES_HIDDEN * 4
+            || out.buf.size() < rows * MOE_LANES_HIDDEN * 4
+        {
+            return Err(lane_err(format!("{WHAT}: operand spans too small")));
+        }
+        self.ensure_mq_signs_128()?;
+        self.ensure_kernel(
+            QWEN4_DEDUP_MODULE,
+            QWEN4_DEDUP_SRC,
+            QWEN4_DOWN_DEDUP_BF16RT_ROWS,
+        )?;
+        self.ensure_kernel(
+            QWEN4_DEDUP_MODULE,
+            QWEN4_DEDUP_SRC,
+            QWEN4_DOWN_COMBINE_BF16RT_ROWS,
+        )?;
+        let pp = expert_ptrs.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let wp = topk_weights.buf.as_ptr();
+        let gp = gate.buf.as_ptr();
+        let up_ptr = up.buf.as_ptr();
+        let s1 = self.scratch.mq_signs1_128.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.scratch.mq_signs2_128.as_ref().unwrap().buf.as_ptr();
+        let ex = expanded.buf.as_ptr();
+        let op = out.buf.as_ptr();
+        let nr = rows as i32;
+        let ne = n_experts as i32;
+        // Stage A: every distinct expert's slot parts, one weight read.
+        let mut params: Vec<*mut c_void> = vec![
+            &pp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &gp as *const _ as *mut c_void,
+            &up_ptr as *const _ as *mut c_void,
+            &s1 as *const _ as *mut c_void,
+            &s2 as *const _ as *mut c_void,
+            &ex as *const _ as *mut c_void,
+            &nr as *const _ as *mut c_void,
+            &ne as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            QWEN4_DOWN_DEDUP_BF16RT_ROWS,
+            [
+                (MOE_LANES_HIDDEN / QWEN4_DEDUP_DOWN_ROWS) as u32,
+                MOE_LANES_TOPK as u32,
+                rows as u32,
+            ],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(pp);
+                b.push_ptr(ip);
+                b.push_ptr(gp);
+                b.push_ptr(up_ptr);
+                b.push_ptr(s1);
+                b.push_ptr(s2);
+                b.push_ptr(ex);
+                b.push_i32(nr);
+                b.push_i32(ne);
+                b
+            },
+        )?;
+        // Stage B: the singleton's ascending-slot weighted fold into the residual, per row.
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &ex as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            QWEN4_DOWN_COMBINE_BF16RT_ROWS,
+            [(MOE_LANES_HIDDEN / 256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(wp);
+                b.push_ptr(ex);
+                b.push_ptr(op);
+                b
+            },
+        )
     }
 
     /// Lane-batched A3B MoE block, after the caller's batched projections:
@@ -658,6 +973,45 @@ mod tests {
                 "{module} must add no compiler flags (the singleton adds none)"
             );
         }
+    }
+
+    /// The Qwen4 rows router is the BF16-recipe singleton's body behind the Qwen4 wrapper,
+    /// with the singleton's wave64 translation-unit flag, and leaves the A3B twins' wrapper
+    /// (and so their sources) alone.
+    #[test]
+    fn qwen4_rows_router_wraps_the_bf16rt_singleton() {
+        let src = moe_lane_module_source(QWEN4_ROUTER_BF16RT_ROWS).unwrap();
+        assert!(src.contains("// HIPFIRE_COMPILER_FLAGS: -mwavefrontsize64"));
+        assert!(src.contains("#define ROUTER_BF16RT 1"));
+        assert!(src.contains("void moe_router_softmax_topk_k8_wave64_bf16rt_row_body("));
+        assert!(src.contains("void moe_router_softmax_topk_k8_wave64_bf16rt_rows("));
+        let split = src.find("#define HIPFIRE_QWEN4_ROWS_").unwrap();
+        assert_eq!(src[..split].matches("__global__").count(), 0);
+        for module in MOE_LANE_MODULES {
+            assert!(!moe_lane_module_source(module)
+                .unwrap()
+                .contains("HIPFIRE_QWEN4_ROWS_"));
+        }
+    }
+
+    /// The launchers' grids (`512 / QWEN4_DEDUP_GATE_UP_ROWS`, `2048 / QWEN4_DEDUP_DOWN_ROWS`
+    /// row tiles) are the tiles the dedup kernel is compiled with: a kernel tile wider than
+    /// the host's would write past its rows, a narrower one would leave rows unwritten.
+    #[test]
+    fn qwen4_dedup_row_tiles_are_the_kernels() {
+        let define = |name: &str| -> usize {
+            let prefix = format!("#define {name} ");
+            let mut values = QWEN4_DEDUP_SRC
+                .lines()
+                .filter_map(|line| line.strip_prefix(prefix.as_str()));
+            let value = values
+                .next()
+                .unwrap_or_else(|| panic!("{name} is not defined"));
+            assert!(values.next().is_none(), "{name} is defined twice");
+            value.split_whitespace().next().unwrap().parse().unwrap()
+        };
+        assert_eq!(define("QD_GU_ROWS"), QWEN4_DEDUP_GATE_UP_ROWS);
+        assert_eq!(define("QD_DOWN_ROWS"), QWEN4_DEDUP_DOWN_ROWS);
     }
 
     #[test]

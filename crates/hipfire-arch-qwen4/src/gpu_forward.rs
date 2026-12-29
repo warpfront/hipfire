@@ -1046,6 +1046,15 @@ pub fn moe35b_cell_listed(
     moe35b_cell_in(MOE35B_QUALIFIED_CELLS, Moe35bCellArch::of(caps), gdn).is_some()
 }
 
+/// The registry modules whose `.text` digests the (architecture, GDN format) cell binds, in
+/// any of its toolchain entries; empty for a cell not listed.
+pub fn moe35b_cell_bound_modules(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    gdn: crate::GdnStateFormat,
+) -> Vec<&'static str> {
+    moe35b_cell_object_modules(MOE35B_QUALIFIED_CELLS, Moe35bCellArch::of(caps), gdn)
+}
+
 /// Whether a load takes its row-exact verify cell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Moe35bCellStatus {
@@ -1272,6 +1281,9 @@ struct BatchedRowScratch {
     scalar: GpuTensor,
     shared_gate: GpuTensor,
     shared_up: GpuTensor,
+    /// Top-k ids, top-k weights, routed gate rows, routed up rows
+    /// ([`crate::program::moe_routed_row_views`]).
+    routed: [GpuTensor; 4],
 }
 
 const QWEN4_STEP_INLINE_CAPACITY: usize = 384;
@@ -20204,22 +20216,26 @@ impl Qwen4GpuForward {
                 return Err(invalid("the batched-rows MoE recipe needs a MoE program"));
             };
             (1..n)
-                .map(|row| BatchedRowScratch {
-                    x_rot: scratch_desc
-                        .moe_x_rot
-                        .sub_offset(row * config.hidden_size, config.hidden_size),
-                    router_logits: scratch_desc
-                        .moe_router_logits
-                        .sub_offset(row * num_experts, num_experts),
-                    scalar: scratch_desc.moe_scalar.sub_offset(row, 1),
-                    shared_gate: scratch_desc
-                        .moe_gate
-                        .sub_offset(row * shared_intermediate, shared_intermediate),
-                    shared_up: scratch_desc
-                        .moe_up
-                        .sub_offset(row * shared_intermediate, shared_intermediate),
+                .map(|row| {
+                    Ok(BatchedRowScratch {
+                        x_rot: scratch_desc
+                            .moe_x_rot
+                            .sub_offset(row * config.hidden_size, config.hidden_size),
+                        router_logits: scratch_desc
+                            .moe_router_logits
+                            .sub_offset(row * num_experts, num_experts),
+                        scalar: scratch_desc.moe_scalar.sub_offset(row, 1),
+                        shared_gate: scratch_desc
+                            .moe_gate
+                            .sub_offset(row * shared_intermediate, shared_intermediate),
+                        shared_up: scratch_desc
+                            .moe_up
+                            .sub_offset(row * shared_intermediate, shared_intermediate),
+                        routed: crate::program::moe_routed_row_views(&scratch_desc, dims, row)
+                            .map_err(invalid)?,
+                    })
                 })
-                .collect()
+                .collect::<Result<_, Qwen4GpuForwardError>>()?
         } else {
             Vec::new()
         };
@@ -20239,6 +20255,10 @@ impl Qwen4GpuForward {
                         moe_scalar: &view.scalar,
                         moe_gate: &view.shared_gate,
                         moe_up: &view.shared_up,
+                        moe_topk_indices: &view.routed[0],
+                        moe_topk_weights: &view.routed[1],
+                        moe_gate_batch: &view.routed[2],
+                        moe_up_batch: &view.routed[3],
                         ..base
                     },
                     None => base,
@@ -23640,26 +23660,25 @@ mod row_exact_verify_tests {
                 unexpected => panic!("{arch}: must fail closed: {unexpected:?}"),
             };
             let shadowed = refusal_of(
-                rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
-                    HIP_7_16_26385,
-                    true,
-                )
-                .with_compile_inputs(Ok("f".repeat(64)))
-                .with_object(
-                    entry.objects[0].module,
-                    Ok(entry.objects[0].text_sha256.to_owned()),
-                )
-                .with_object(
-                    entry.objects[1].module,
-                    Ok(entry.objects[1].text_sha256.to_owned()),
+                entry.objects.iter().fold(
+                    rdna_compute::exactness_toolchain::ExactnessToolchain::local_compiler(
+                        HIP_7_16_26385,
+                        true,
+                    )
+                    .with_compile_inputs(Ok("f".repeat(64))),
+                    |identity, object| {
+                        identity.with_object(object.module, Ok(object.text_sha256.to_owned()))
+                    },
                 ),
             );
             assert!(
                 shadowed.contains("compile environment"),
                 "{arch}: {shadowed}"
             );
-            for moved in 0..2 {
-                let module = entry.objects[moved].module;
+            // Every bound object, the gate/up pair and (gfx1201) the verify window's few-row
+            // modules: a moved or unbuilt one fails the cell, so the plan never runs it.
+            for object in entry.objects {
+                let module = object.module;
                 let line = refusal_of(release.clone().with_object(module, Ok("0".repeat(64))));
                 assert!(line.contains(module), "{arch}: {line}");
                 assert!(line.contains(".text"), "{arch}: {line}");

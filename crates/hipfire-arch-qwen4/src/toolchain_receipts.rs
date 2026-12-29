@@ -27,7 +27,13 @@
 //!   receipts. The gfx1201 pair is the decode singleton the exact rows must equal (the no-LDS
 //!   M=1024, K=2048 arm) and the batched gate/up the row-exact verify launches (the gfx1201
 //!   pair is not separately gated under another compiler: its claim rests on the same
-//!   mechanism);
+//!   mechanism). The gfx1201 cells also bind the two modules of the verify window's few-row
+//!   routed MoE, the rows router (`moe_router_softmax_topk_k8_wave64_bf16rt_rows`) and the
+//!   expert-deduplicating gate/up and down (`qwen4_moe_dedup_bf16rt_gfx1201`): each row of
+//!   theirs is the decode singletons' bytes only when one compiler builds both, and under
+//!   every listed gfx1201 toolchain their per-kernel oracle (`qwen4_moe_rows_oracle`: all 40
+//!   layers, 1..=16 rows, shared and repeated experts, controls) and G1/G2 (F32 and Q8 GDN)
+//!   ran with them; the sampled law follows from G1's bit identity with the AR rows;
 //! - gfx942 (Flash-Next on MI300X) claims have no recorded environment: the build host that
 //!   ran those lane receipts is not probed from this repository, so they stay version-line
 //!   claims ([`QualifiedInputs::VersionOnly`]) until its digest is read with
@@ -36,7 +42,10 @@
 //! **ROCm 7.2.0 and 7.2.1** (HIP 7.2.26015 / 7.2.53211, AMD clang 22, the classic packages at
 //! `/opt/rocm-7.2.x` behind `/opt/rocm`): the gfx1201 35B cells (F32 and Q8 GDN) passed G1/G2
 //! and the sampled law under each, with each release's own compile environment; both build
-//! the gfx1201 gate/up pair to the same `.text` ([`GFX1201_PAIR_72`]). Not measured on gfx1151.
+//! the gfx1201 gate/up pair and the few-row modules to the same `.text` ([`GFX1201_PAIR_72`]).
+//! Clang 22 builds the dedup down with a 7-block launch bound (8 under clang 24): at 8 it
+//! spilled to scratch, which the PM4 tape refuses, and every verify window ran eager.
+//! Not measured on gfx1151.
 //!
 //! **HIP 7.17** (ROCm 10.2.0 at `/opt/rocm/core`, HIP 7.17.26434, clang build `bdc35841c97f`),
 //! each architecture with its own compile environment and gate/up objects:
@@ -56,6 +65,7 @@ use rdna_compute::exactness_toolchain::{
     QualifiedInputs, QualifiedObject, QualifiedToolchain, HIP_7_16_26385, HIP_7_17_26434,
     HIP_7_2_26015, HIP_7_2_53211,
 };
+use rdna_compute::moe_decode_lanes::{QWEN4_DEDUP_MODULE, QWEN4_ROUTER_BF16RT_ROWS};
 
 /// Compile-input digest of the HIP 7.16 toolchain for gfx1151.
 const GFX1151_INPUTS: &[&str] =
@@ -77,8 +87,8 @@ const GFX1151_PAIR: &[QualifiedObject] = &[
     },
 ];
 
-/// The gfx1201 gate/up pair: the no-LDS decode singleton and the batched gate/up of the
-/// row-exact verify.
+/// The gfx1201 gate/up pair (the no-LDS decode singleton and the batched gate/up of the
+/// row-exact verify) and the verify window's few-row router and dedup modules.
 const GFX1201_PAIR: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
@@ -87,6 +97,14 @@ const GFX1201_PAIR: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
         text_sha256: "dece0ca6cc8fb537baffdecad050aa2b2d00fedfecf7b8fdb8ac302200ea6eb5",
+    },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "34e6e0917d61a695409f04f4490da83d1a50145fdd47ae7044513988904694ec",
+    },
+    QualifiedObject {
+        module: QWEN4_DEDUP_MODULE,
+        text_sha256: "28e944c067881b881a56fb03c95f19b3524b1efe0398d4378fa345e9d60ed04f",
     },
 ];
 
@@ -98,7 +116,7 @@ const GFX1201_INPUTS_720: &[&str] =
 const GFX1201_INPUTS_721: &[&str] =
     &["99951832d9cb6caf3ec52210fb7d34b90a23dc7f4b32752442cae7e74d0085f1"];
 
-/// The gfx1201 gate/up pair as ROCm 7.2.0 and 7.2.1 build it (equal `.text`).
+/// The gfx1201 objects of [`GFX1201_PAIR`] as ROCm 7.2.0 and 7.2.1 build them (equal `.text`).
 const GFX1201_PAIR_72: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
@@ -108,13 +126,21 @@ const GFX1201_PAIR_72: &[QualifiedObject] = &[
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
         text_sha256: "d7dfc627c93621063644751712dcd1177b701964581bd1e990e6aa37f5e2ae61",
     },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "ab00564bd7b80915109dfa058771fbf7e59c794ab95cdc9b2436c1d60bc1f2e1",
+    },
+    QualifiedObject {
+        module: QWEN4_DEDUP_MODULE,
+        text_sha256: "e3fce9b30e0ff7fae97f78bcfb2c2ac5389f65ef850b8ec8fff3ae6e20259187",
+    },
 ];
 
 /// Compile-input digest of the HIP 7.17 toolchain for gfx1201.
 const GFX1201_INPUTS_717: &[&str] =
     &["454f5820038d5b9aba1443f32d631f950a58465140a5d968aec388eac084a668"];
 
-/// The gfx1201 gate/up pair as HIP 7.17 builds it.
+/// The gfx1201 objects of [`GFX1201_PAIR`] as HIP 7.17 builds them.
 const GFX1201_PAIR_717: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
@@ -123,6 +149,14 @@ const GFX1201_PAIR_717: &[QualifiedObject] = &[
     QualifiedObject {
         module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched",
         text_sha256: "d2402ea3ca94d5115d97d589d88c5f9fda00f8926e2886473e2e3c5be9c8dced",
+    },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "4573440d9338387f6194ec7e06547f7163a89952f32ce948fc885bdee065e928",
+    },
+    QualifiedObject {
+        module: QWEN4_DEDUP_MODULE,
+        text_sha256: "6723e58b10e527e2862bf8d37c9de6faf1a5deade43b961f9debe5f7c9861254",
     },
 ];
 
@@ -210,10 +244,11 @@ const VERSION_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
 }];
 
 /// The toolchains the receipts of `arch` were measured under. `bind_objects` adds the
-/// exactness-critical gate/up pair ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1151_PAIR_717`]
+/// exactness-critical objects ([`GFX1151_PAIR`], [`GFX1201_PAIR`]; [`GFX1151_PAIR_717`]
 /// under HIP 7.17 on gfx1151, [`GFX1201_PAIR_72`] under ROCm 7.2.x and [`GFX1201_PAIR_717`]
-/// under HIP 7.17 on gfx1201) for the claims that run it (the 35B cells); an architecture
-/// without a recorded environment has none to bind.
+/// under HIP 7.17 on gfx1201: the gate/up pair, plus on gfx1201 the verify window's few-row
+/// modules) for the claims that run them (the 35B cells); an architecture without a recorded
+/// environment has none to bind.
 pub(crate) const fn release_toolchains(
     arch: &str,
     bind_objects: bool,
@@ -262,7 +297,7 @@ pub(crate) fn release_identity(arch: &str) -> ExactnessToolchain {
 mod tests {
     use super::*;
 
-    /// Every recorded digest is a SHA-256 hex string, and each pair module is distinct.
+    /// Every recorded digest is a SHA-256 hex string, and each bound module is distinct.
     #[test]
     fn recorded_digests_are_wellformed() {
         let hex =
@@ -281,18 +316,66 @@ mod tests {
         for (i, a) in inputs.iter().enumerate() {
             assert!(inputs[i + 1..].iter().all(|b| a != b));
         }
-        for (pair, base) in [
-            (GFX1151_PAIR, GFX1151_PAIR),
-            (GFX1201_PAIR, GFX1201_PAIR),
-            (GFX1151_PAIR_717, GFX1151_PAIR),
-            (GFX1201_PAIR_72, GFX1201_PAIR),
-            (GFX1201_PAIR_717, GFX1201_PAIR),
+        for (objects, base, len) in [
+            (GFX1151_PAIR, GFX1151_PAIR, 2),
+            (GFX1201_PAIR, GFX1201_PAIR, 4),
+            (GFX1151_PAIR_717, GFX1151_PAIR, 2),
+            (GFX1201_PAIR_72, GFX1201_PAIR, 4),
+            (GFX1201_PAIR_717, GFX1201_PAIR, 4),
         ] {
-            assert_eq!(pair.len(), 2);
-            assert_ne!(pair[0].module, pair[1].module);
-            assert!(pair.iter().all(|object| hex(object.text_sha256)));
+            assert_eq!(objects.len(), len);
+            for (i, a) in objects.iter().enumerate() {
+                assert!(objects[i + 1..].iter().all(|b| a.module != b.module));
+            }
+            assert!(objects.iter().all(|object| hex(object.text_sha256)));
             // Each toolchain binds the same modules as the 7.16 receipt of its arch.
-            assert!(pair.iter().zip(base).all(|(a, b)| a.module == b.module));
+            assert!(objects.iter().zip(base).all(|(a, b)| a.module == b.module));
+        }
+    }
+
+    /// The gfx1201 cells take the verify window's few-row router and dedup modules only as each
+    /// listed toolchain builds them: a load whose object of either differs (or was not built)
+    /// is refused the cell, and so never runs the few-row path, while the gate/up pair alone
+    /// matches; the 7.16 objects do not stand in for another toolchain's. gfx1151 binds none.
+    #[test]
+    fn few_row_modules_are_bound_per_gfx1201_toolchain() {
+        for entry in release_toolchains("gfx1201", true) {
+            let identity = ExactnessToolchain::matching(entry);
+            assert_eq!(
+                identity.admitted_by(release_toolchains("gfx1201", true)),
+                Ok(())
+            );
+            for module in [QWEN4_ROUTER_BF16RT_ROWS, QWEN4_DEDUP_MODULE] {
+                let bound = entry.objects.iter().find(|o| o.module == module);
+                let bound = bound.unwrap_or_else(|| panic!("{} binds {module}", entry.version));
+                let moved = identity.clone().with_object(module, Ok("0".repeat(64)));
+                let refusal = moved
+                    .admitted_by(release_toolchains("gfx1201", true))
+                    .expect_err("a moved few-row object must refuse the cell");
+                assert!(refusal.reason().contains(module), "{refusal}");
+                let unbuilt = identity
+                    .clone()
+                    .with_object(module, Err("hipcc failed".to_owned()));
+                assert!(unbuilt
+                    .admitted_by(release_toolchains("gfx1201", true))
+                    .is_err());
+                if entry.version != HIP_7_16_26385 {
+                    let digest_716 = GFX1201_PAIR.iter().find(|o| o.module == module).unwrap();
+                    assert_ne!(bound.text_sha256, digest_716.text_sha256);
+                    let with_716 = identity
+                        .clone()
+                        .with_object(module, Ok(digest_716.text_sha256.to_owned()));
+                    assert!(with_716
+                        .admitted_by(release_toolchains("gfx1201", true))
+                        .is_err());
+                }
+            }
+        }
+        for entry in release_toolchains("gfx1151", true) {
+            assert!(entry
+                .objects
+                .iter()
+                .all(|o| o.module != QWEN4_ROUTER_BF16RT_ROWS && o.module != QWEN4_DEDUP_MODULE));
         }
     }
 

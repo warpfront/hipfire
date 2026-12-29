@@ -1170,6 +1170,26 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(56),
         ]);
     }
+    if kernel == "gemv_mq4g256v2_moe_gate_up_k8_dedup_bf16rt_rows" {
+        // expert_ptrs, topk_indices, x (read); y_gate, y_up (write).
+        return Some(vec![read(0), read(8), read(16), write(24), write(32)]);
+    }
+    if kernel == "gemv_mq4g128v2_moe_down_dedup_bf16rt_rows" {
+        // expert_ptrs, topk_indices, gate, up, signs1, signs2 (read); expanded (write).
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            read(32),
+            read(40),
+            write(48),
+        ]);
+    }
+    if kernel == "gemv_mq4g128v2_moe_down_combine_bf16rt_rows" {
+        // topk_weights, expanded (read); out is RMW.
+        return Some(vec![read(0), read(8), write(16)]);
+    }
     // Qwen4 A8 (int8 per-128 activation) expert chain. The FWHT256 gate/up producer
     // (`mq_rotate_x_i8_*`: x_in, x_out [nullable, then skipped], signs1, signs2, Xq, K, N)
     // and the FWHT128 down producer (`qwen4_moe_rotate128_i8`: h, sorted, Xq, signs1, signs2,
@@ -1437,6 +1457,7 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt_rows"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"
@@ -2264,6 +2285,17 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         // 8 ptr + down_m,down_k,n_experts = 76 explicit bytes, padded to 16 B.
         return Some(80);
     }
+    if kernel == "gemv_mq4g256v2_moe_gate_up_k8_dedup_bf16rt_rows" {
+        // 5 ptr + rows, n_experts.
+        return Some(48);
+    }
+    if kernel == "gemv_mq4g128v2_moe_down_dedup_bf16rt_rows" {
+        // 7 ptr + rows, n_experts.
+        return Some(64);
+    }
+    if kernel == "gemv_mq4g128v2_moe_down_combine_bf16rt_rows" {
+        return Some(24);
+    }
     if matches!(
         kernel,
         "gemv_mq4g256v2_moe_down_k8_indexed_batched_expanded"
@@ -2435,6 +2467,7 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt_rows"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave"

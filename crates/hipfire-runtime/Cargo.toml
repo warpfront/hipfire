@@ -202,6 +202,12 @@ required-features = ["lab"]
 name = "qwen4_expert_ar_oracle"
 required-features = ["lab"]
 
+# Byte oracle of the Qwen4 35B-A3B verify window's few-row routed kernels against the
+# one-row decode singletons (real layers, 1..=16 rows, exact gfx1201).
+[[example]]
+name = "qwen4_moe_rows_oracle"
+required-features = ["lab"]
+
 
 # S3 wide-pass routed-expert byte oracle + A/B (production vs g32 gate/up on real expert tensors).
 [[example]]

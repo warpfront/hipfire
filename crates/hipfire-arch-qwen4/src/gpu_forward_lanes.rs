@@ -4348,7 +4348,7 @@ fn forward_lanes_scoped(
         let ctx_row = (batched_rows_max > 0).then(|| DispatchCtx::new(gpu).with_batch_size(1));
         // Per segment: each row's views of the MoE input / output and of the batched stages'
         // scratch (row 0 binds the whole tensors, as the verify forward does).
-        let batched_row_views: Vec<Vec<[GpuTensor; 7]>> = all_segs
+        let batched_row_views: Vec<Vec<[GpuTensor; 11]>> = all_segs
             .iter()
             .zip(&seg_scratch)
             .map(|(seg, s)| {
@@ -4358,15 +4358,17 @@ fn forward_lanes_scoped(
                     ..
                 } = dims.ffn
                 else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 if !(2..=batched_rows_max).contains(&seg.rows) {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let h = dims.hidden;
                 (0..seg.rows)
                     .map(|row| {
-                        [
+                        let [topk_ids, topk_w, gate_batch, up_batch] =
+                            crate::program::moe_routed_row_views(s, dims, row).map_err(invalid)?;
+                        Ok([
                             s.hc_mixed.sub_offset(row * h, h),
                             s.ffn_output.sub_offset(row * h, h),
                             s.moe_x_rot.sub_offset(row * h, h),
@@ -4377,11 +4379,15 @@ fn forward_lanes_scoped(
                                 .sub_offset(row * shared_intermediate, shared_intermediate),
                             s.moe_up
                                 .sub_offset(row * shared_intermediate, shared_intermediate),
-                        ]
+                            topk_ids,
+                            topk_w,
+                            gate_batch,
+                            up_batch,
+                        ])
                     })
                     .collect()
             })
-            .collect();
+            .collect::<Result<_, Qwen4GpuForwardError>>()?;
         let batched_row_scratch: Vec<Vec<Qwen4LayerScratch<'_>>> = batched_row_views
             .iter()
             .zip(&seg_scratch)
@@ -4403,6 +4409,10 @@ fn forward_lanes_scoped(
                                 moe_scalar: &v[4],
                                 moe_gate: &v[5],
                                 moe_up: &v[6],
+                                moe_topk_indices: &v[7],
+                                moe_topk_weights: &v[8],
+                                moe_gate_batch: &v[9],
+                                moe_up_batch: &v[10],
                                 ..base
                             }
                         }

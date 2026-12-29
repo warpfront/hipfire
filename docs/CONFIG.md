@@ -809,7 +809,9 @@ records the toolchains its gate receipts ran under (`MOE35B_QUALIFIED_CELLS` in
 ROCm 10.2.0, on both; on gfx1201 also ROCm 7.2.0 and 7.2.1), the digest of the compile inputs
 (the compiler build, the driver's job lines, the device-library bitcode and every header the
 preprocessor opens: the version line does not pin the files behind the compiler), and the
-`.text` digests of the exactness-critical gate/up objects. A load takes the cell only when
+`.text` digests of the exactness-critical gate/up objects (on gfx1201 also of the verify
+window's few-row router and expert-deduplicating routed MoE modules, which run in the
+qualified cell's verify windows). A load takes the cell only when
 its hipcc objects come from such a compiler (the local `hipcc`, or the installed kernel pack
 when no compiler resolves) with the arch's default compile recipe: default
 `HIPFIRE_HIPCC_EXTRA_FLAGS`, no `HIPFIRE_SCHED_PROFILE`, no `HIPFIRE_GFX1151_CUMODE_MODULES`.
