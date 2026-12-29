@@ -347,6 +347,9 @@ mod tests {
             }};
         }
         rejects_f16!(weights.lm_head);
+        rejects_f16!(weights.layers[0].ffn.w1);
+        rejects_f16!(weights.layers[0].ffn.w3);
+        rejects_f16!(weights.layers[0].ffn.w2);
         rejects_f16!(weights.layers[1].ffn.w1);
         rejects_f16!(weights.layers[1].ffn.w3);
         rejects_f16!(weights.layers[1].ffn.w2);

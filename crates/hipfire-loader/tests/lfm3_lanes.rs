@@ -23,10 +23,6 @@ const MAX_SEQ: usize = 320;
 const LANE_CAPACITY: usize = 5;
 const OFF_COMMITS: usize = 300;
 const EXACT_COMMITS: usize = 256;
-// HIPF-2101: 1,214 shared rows peaked at 0.185253 absolute and 0.029510 RMS.
-// Round up by about 8%. Exact rows and layout comparisons remain bitwise.
-const MAX_ABS_ERROR: f32 = 0.20;
-const MAX_RMS_ERROR: f64 = 0.032;
 
 struct OracleLane {
     tag: u64,
@@ -41,6 +37,7 @@ struct OracleLane {
 struct LaneTrace {
     logits: Vec<[u8; 32]>,
     states: Vec<[u8; 32]>,
+    boundary_logits: [u8; 32],
 }
 
 fn state_digest(gpu: &Gpu, state: &Lfm3State) -> [u8; 32] {
@@ -67,7 +64,18 @@ fn assert_logits_equal(actual: &[f32], expected: &[f32], label: &str) {
     );
 }
 
-fn assert_logits_close(actual: &[f32], expected: &[f32], label: &str) {
+fn assert_logits_close(
+    actual: &[f32],
+    expected: &[f32],
+    label: &str,
+    exact: hipfire_config::LaneRowExact,
+) {
+    // Keep about 8% above each schedule's observed maxima. The sampled pair
+    // has different inputs; its larger errors must not weaken the off-mode gate.
+    let (peak_limit, rms_limit) = match exact {
+        hipfire_config::LaneRowExact::Off => (0.20, 0.032), // HIPF-2101: 0.185253 / 0.029510
+        _ => (0.375, 0.040),                                // HIPF-2120: 0.344984 / 0.037005
+    };
     assert_eq!(actual.len(), expected.len(), "{label}: logits width");
     let mut max_abs = 0.0_f32;
     let mut max_rel = 0.0_f32;
@@ -92,7 +100,7 @@ fn assert_logits_close(actual: &[f32], expected: &[f32], label: &str) {
     let rms = (sum_sq / actual.len() as f64).sqrt();
     eprintln!("{label}: max_abs={max_abs:e} max_rel={max_rel:e} rms={rms:e} index={peak} actual={} expected={}", actual[peak], expected[peak]);
     assert!(
-        max_abs <= MAX_ABS_ERROR && rms <= MAX_RMS_ERROR,
+        max_abs <= peak_limit && rms <= rms_limit,
         "{label}: max_abs={max_abs} at {peak}, rms={rms}"
     );
 }
@@ -162,7 +170,7 @@ fn lane_mut(lanes: &mut [OracleLane], tag: u64) -> &mut OracleLane {
 }
 
 fn inspect_exact_lane(bundle: &mut Lfm3Bundle, gpus: &mut Gpus, lane: &mut OracleLane) {
-    let actual = lane_state_digest(bundle, gpus, lane, false);
+    let actual = lane_state_digest(bundle, gpus, lane, None);
     assert_eq!(
         actual,
         state_digest(&gpus.devices[0], &lane.reference),
@@ -172,11 +180,25 @@ fn inspect_exact_lane(bundle: &mut Lfm3Bundle, gpus: &mut Gpus, lane: &mut Oracl
     );
 }
 
+fn logits_digest(row: &[f32]) -> [u8; 32] {
+    assert!(row.iter().all(|value| value.is_finite()));
+    let mut hash = Sha256::new();
+    for value in row {
+        hash.update(value.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+enum WindowProbe {
+    Expired,
+    OldestVisible,
+}
+
 fn lane_state_digest(
     bundle: &mut Lfm3Bundle,
     gpus: &mut Gpus,
     lane: &mut OracleLane,
-    overwrite_expired: bool,
+    probe: Option<WindowProbe>,
 ) -> [u8; 32] {
     let mut tokens = lane.prompt.clone();
     tokens.extend_from_slice(&lane.ran);
@@ -184,14 +206,17 @@ fn lane_state_digest(
         .unwrap_or_else(|error| panic!("unpark {}: {error}", lane.tag));
     assert_eq!(bundle.state.n_tokens, tokens.len());
     let digest = state_digest(&gpus.devices[0], &bundle.state);
-    if overwrite_expired {
-        // After the final digest, change only expired V rows in the alternate layout.
-        // The next shared logits must still match bit for bit, even with GEMM drift.
+    if let Some(probe) = probe {
+        // The next query at tokens.len() includes its own key in the window.
         assert_eq!(bundle.config.sliding_window, 256);
-        let expired = tokens.len() - bundle.config.sliding_window;
+        let expired = tokens.len() + 1 - bundle.config.sliding_window;
+        let rows = match probe {
+            WindowProbe::Expired => expired,
+            WindowProbe::OldestVisible => expired + 1,
+        };
         let mut block = [127u8; 34];
         block[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // Q8_0 scale = 1 (FP16).
-        let values = block.repeat(expired * (bundle.state.kv.kv_dim / 32));
+        let values = block.repeat(rows * (bundle.state.kv.kv_dim / 32));
         let mut changed = 0;
         for (index, layer) in bundle.weights.layers.iter().enumerate() {
             if bundle.config.mixer(index) == MixerKind::SlidingAttention {
@@ -261,7 +286,7 @@ fn step_rows(
             DecodeOut::Logits(actual) if row_exact => {
                 assert_logits_equal(actual, &expected, &label)
             }
-            DecodeOut::Logits(actual) => assert_logits_close(actual, &expected, &label),
+            DecodeOut::Logits(actual) => assert_logits_close(actual, &expected, &label, exact),
             DecodeOut::Top1(actual) => assert_eq!(*actual, argmax(&expected), "{label}: Top1"),
             DecodeOut::Device => return Err(format!("tag {tag}: unexpected device output")),
         }
@@ -370,10 +395,68 @@ fn prove_abort_reuse(
             _ => panic!("abort reuse expects logits"),
         }
         assert_eq!(
-            lane_state_digest(bundle, gpus, lane_mut(&mut lanes, 85), false),
-            lane_state_digest(bundle, gpus, lane_mut(&mut lanes, 84), false),
+            lane_state_digest(bundle, gpus, lane_mut(&mut lanes, 85), None),
+            lane_state_digest(bundle, gpus, lane_mut(&mut lanes, 84), None),
             "abort reuse state at commit {commit}"
         );
+    }
+    if exact != hipfire_config::LaneRowExact::Off {
+        // A shared record can differ from singleton state even for the same tokens.
+        // Keep one as a negative control and replay the other as an exact turn.
+        let lane = lane_mut(&mut lanes, 84);
+        let mut tokens = lane.prompt.clone();
+        tokens.extend_from_slice(&lane.ran);
+        tokens.push(63);
+        let pick = if class_row_exact(exact, LanePick::SeededLogits.class()) {
+            LanePick::SeededLogits
+        } else {
+            LanePick::GreedyLogits
+        };
+        let expected = forward::decode_step(
+            &bundle.config,
+            &bundle.weights,
+            &mut lane.reference,
+            &mut gpus.devices[0],
+            63,
+            (tokens.len() - 1) as u32,
+        )?;
+        let outputs = MeshLanes::step_lanes(bundle, gpus, &[(85, 63, pick)])?;
+        let DecodeOut::Logits(shared) = &outputs[0] else {
+            panic!("expected exact continuation logits");
+        };
+        assert!(shared.iter().all(|v| v.is_finite()));
+        MeshLanes::unpark(bundle, gpus, 85, &tokens, None).map_err(|error| error.to_string())?;
+        let gpu = &gpus.devices[0];
+        eprintln!(
+            "shared continuation differs from cold: logits={}, KV+conv={}",
+            shared != &expected,
+            state_digest(gpu, &bundle.state) != state_digest(gpu, &lane.reference)
+        );
+        MeshLanes::free_lane(bundle, lane.tag);
+        bundle.begin_prompt(gpus, &tokens, 0)?;
+        for end in 1..=tokens.len() {
+            let (done, logits) = runner.prompt_epoch(request, bundle, gpus, &tokens, 1)?;
+            assert_eq!(done, end);
+            if done == tokens.len() {
+                assert_logits_equal(&logits.unwrap(), &expected, "exact continuation");
+                assert_state_equal(
+                    &gpus.devices[0],
+                    &bundle.state,
+                    &lane.reference,
+                    "exact continuation",
+                );
+            }
+        }
+        MeshLanes::park(
+            bundle,
+            gpus,
+            lane.tag,
+            &tokens,
+            &[],
+            argmax(&expected),
+            MAX_SEQ - tokens.len(),
+        )
+        .map_err(|error| error.to_string())?;
     }
     clear_lanes(bundle, gpus, &mut lanes);
     Ok(())
@@ -470,21 +553,36 @@ fn run_shared_repeat(
         let DecodeOut::Logits(row) = output else {
             panic!("tracked lane must return logits");
         };
-        assert!(row.iter().all(|value| value.is_finite()));
-        let mut hash = Sha256::new();
-        for value in row {
-            hash.update(value.to_le_bytes());
-        }
-        trace.logits.push(hash.finalize().into());
+        trace.logits.push(logits_digest(row));
         if commit < OFF_COMMITS {
             trace.states.push(lane_state_digest(
                 bundle,
                 gpus,
                 lane_mut(&mut lanes, 100),
-                alternate && commit + 1 == OFF_COMMITS,
+                (alternate && commit + 1 == OFF_COMMITS).then_some(WindowProbe::Expired),
             ));
         }
     }
+    // Include the first visible V row this time. Only the alternate layout must change.
+    lane_state_digest(
+        bundle,
+        gpus,
+        lane_mut(&mut lanes, 100),
+        alternate.then_some(WindowProbe::OldestVisible),
+    );
+    let rows = [
+        (100, input_at(100, OFF_COMMITS + 1), LanePick::GreedyLogits),
+        (
+            peer_tag,
+            input_at(peer_tag, OFF_COMMITS + 2),
+            LanePick::GreedyLogits,
+        ),
+    ];
+    let outputs = MeshLanes::step_lanes(bundle, gpus, &rows)?;
+    let DecodeOut::Logits(row) = &outputs[0] else {
+        panic!("window probe must return logits");
+    };
+    trace.boundary_logits = logits_digest(row);
     clear_lanes(bundle, gpus, &mut lanes);
     Ok(trace)
 }
@@ -562,6 +660,7 @@ fn run_exact_singleton(
     runner: &mut MeshRunner,
     request: &MeshRequest,
     exact: hipfire_config::LaneRowExact,
+    peer: LanePick,
 ) -> Result<(), String> {
     let mut lanes = vec![
         begin_lane(
@@ -575,15 +674,7 @@ fn run_exact_singleton(
         )?,
         begin_lane(bundle, gpus, runner, request, 201, 13, LanePick::Top1)?,
         begin_lane(bundle, gpus, runner, request, 202, 17, LanePick::Top1)?,
-        begin_lane(
-            bundle,
-            gpus,
-            runner,
-            request,
-            203,
-            19,
-            LanePick::SeededLogits,
-        )?,
+        begin_lane(bundle, gpus, runner, request, 203, 19, peer)?,
         begin_lane(
             bundle,
             gpus,
@@ -651,11 +742,33 @@ fn lfm3_lane_oracle_exactness_isolation_and_reuse() -> Result<(), String> {
             first.states, second.states,
             "shared KV+conv across lane layouts"
         );
+        assert_ne!(
+            first.boundary_logits, second.boundary_logits,
+            "sliding attention ignored the oldest visible V row"
+        );
     } else {
         if class_row_exact(exact, LanePick::SeededLogits.class()) {
             prove_committed_cold_replay(bundle, &mut gpus, &mut runner, &request, exact)?;
         }
-        run_exact_singleton(bundle, &mut gpus, &mut runner, &request, exact)?;
+        run_exact_singleton(
+            bundle,
+            &mut gpus,
+            &mut runner,
+            &request,
+            exact,
+            LanePick::SeededLogits,
+        )?;
+        if class_row_exact(exact, LanePick::SeededLogits.class()) {
+            // A lone sampled row above runs singleton math. Exercise a shared pair too.
+            run_exact_singleton(
+                bundle,
+                &mut gpus,
+                &mut runner,
+                &request,
+                exact,
+                LanePick::SampledLogits,
+            )?;
+        }
     }
 
     runner.end(request, &mut gpus)?;

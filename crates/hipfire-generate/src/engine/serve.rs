@@ -45,7 +45,7 @@ use hipfire_engine::scheduler::*;
 use hipfire_engine::terminal::*;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::batch_exact::RequestClass;
+use hipfire_runtime::batch_exact::{class_row_exact, RequestClass};
 use hipfire_runtime::mesh_family::{
     DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshLanes, MeshRequest, MeshRunner,
 };
@@ -199,6 +199,15 @@ impl Live {
         if self.fallback.iter().all(|(s, _)| *s != step) {
             eprintln!("[engine] {}: {} ({reason})", self.key.id, step.kind());
             self.fallback.push((step, reason.to_string()));
+        }
+    }
+    fn request_class(&self) -> RequestClass {
+        if self.sampler.temperature <= 0.0 {
+            RequestClass::Greedy
+        } else if self.client_seeded {
+            RequestClass::SeededSampled
+        } else {
+            RequestClass::UnseededSampled
         }
     }
 
@@ -1420,6 +1429,7 @@ impl Driver {
                 }
                 continue;
             }
+            let request_class = live.request_class();
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
             let repeated = m
                 .state
@@ -1470,7 +1480,16 @@ impl Driver {
                     }
                     self.core.release_resident();
                 }
-                _ if keeps_records && !live.invalidated => runner.records.push(record),
+                _ if keeps_records
+                    && (self.route != GenerationRoute::LfmAr
+                        || m.arch_id != 26
+                        || retain_lfm3_record(
+                            hipfire_config::qwen4_lane_row_exact(),
+                            request_class,
+                        )) =>
+                {
+                    runner.records.push(record);
+                }
                 _ => {
                     if let Some(lanes) = lanes_of(m) {
                         lanes.free_lane(live.tag);
@@ -2260,6 +2279,11 @@ fn committed_record(
         prompt_len,
         media,
     }
+}
+
+/// LFM3 records can continue only when their request class is row-exact in this mode.
+fn retain_lfm3_record(mode: hipfire_config::LaneRowExact, class: RequestClass) -> bool {
+    mode == hipfire_config::LaneRowExact::Off || class_row_exact(mode, class)
 }
 
 /// Keep the resident conversation that just committed as a
@@ -3936,13 +3960,7 @@ impl Batch for Ctx<'_> {
             .as_mut()
             .ok_or("park of a missing request")?;
         let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
-        let request_class = if live.sampler.temperature <= 0.0 {
-            RequestClass::Greedy
-        } else if live.client_seeded {
-            RequestClass::SeededSampled
-        } else {
-            RequestClass::UnseededSampled
-        };
+        let request_class = live.request_class();
         let lanes = self
             .state
             .mesh_family()
@@ -3985,12 +4003,12 @@ impl Batch for Ctx<'_> {
                 let live = self.live(idx);
                 let pick = if !logits {
                     LanePick::Top1
-                } else if live.sampler.temperature <= 0.0 {
-                    LanePick::GreedyLogits
-                } else if live.client_seeded {
-                    LanePick::SeededLogits
                 } else {
-                    LanePick::SampledLogits
+                    match live.request_class() {
+                        RequestClass::Greedy => LanePick::GreedyLogits,
+                        RequestClass::SeededSampled => LanePick::SeededLogits,
+                        RequestClass::UnseededSampled => LanePick::SampledLogits,
+                    }
                 };
                 (live.tag, token, pick)
             })
@@ -4521,6 +4539,17 @@ mod tests {
             continued_record(&records, &[10, 11, 12, 198, 198, 20]),
             Some((0, 5))
         );
+    }
+    #[test]
+    fn lfm3_lane_record_retention_drops_only_nonexact_sampled_state() {
+        use hipfire_config::LaneRowExact::{Greedy as ExactGreedy, GreedySeeded, Off};
+        use RequestClass::{Greedy, SeededSampled, UnseededSampled};
+
+        assert!(retain_lfm3_record(Off, UnseededSampled));
+        assert!(retain_lfm3_record(ExactGreedy, Greedy));
+        assert!(!retain_lfm3_record(ExactGreedy, SeededSampled));
+        assert!(retain_lfm3_record(GreedySeeded, SeededSampled));
+        assert!(!retain_lfm3_record(GreedySeeded, UnseededSampled));
     }
 
     #[test]
