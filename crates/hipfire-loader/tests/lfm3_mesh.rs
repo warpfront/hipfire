@@ -132,6 +132,13 @@ fn compare_rows(model_var: &str, visual: bool) -> Result<(), String> {
         m.session_commit();
         // A no-op restore must not pass by continuing the original live state.
         m.state.reset(&mut gpus.devices[0])?;
+        // Reset leaves KV intact. Only a snapshot restore should recover those bytes.
+        for tensor in m.state.kv.k_gpu.iter().chain(&m.state.kv.v_gpu) {
+            gpus.devices[0]
+                .hip
+                .memset(&tensor.buf, 0xA5, tensor.buf.size())
+                .map_err(|e| format!("{e:?}"))?;
+        }
         let reused = m.session_plan_media(&prompt, SessionRoute::Ar, Some(&media_identity));
         assert_eq!(reused, SESSION_STRIDE);
         assert!(span.slot_start < reused && reused < span.slot_start + span.len);

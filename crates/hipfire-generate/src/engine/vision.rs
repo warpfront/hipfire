@@ -540,7 +540,7 @@ mod tests {
         let json = serde_json::json!({
             "model": {
                 "type": "BPE",
-                "vocab": {"<unk>": 0, "\n": 1, "p": 2},
+                "vocab": {"<unk>": 0, "\n": 1, "p": 2, "\u{fffc}": 3},
                 "merges": []
             },
             "added_tokens": [
@@ -628,6 +628,11 @@ mod tests {
     fn lfm3_gateway_and_unmarked_history_match_legacy_prompt_ids() {
         use hipfire_runtime::prompt_frame::Role;
         let tokenizer = test_tokenizer();
+        assert_eq!(
+            tokenizer.encode("\u{fffc}"),
+            [3],
+            "a retained marker must change the IDs"
+        );
         let template = Some("{% for m in messages %}{{ m.content }}{% endfor %}");
         let spec = VisionPlaceholderSpec::Framed {
             start_token: Some(10),

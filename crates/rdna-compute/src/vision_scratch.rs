@@ -172,7 +172,7 @@ mod tests {
         operations: usize,
         fail_at: usize,
         live: BTreeSet<usize>,
-        released: Vec<usize>,
+        release_attempts: Vec<usize>,
         syncs: usize,
         fail_sync: bool,
         fail_release: Option<usize>,
@@ -205,11 +205,11 @@ mod tests {
             self.operation()
         }
         fn release(&mut self, owner: usize) -> HipResult<()> {
-            assert!(self.live.remove(&owner), "double release {owner}");
-            self.released.push(owner);
+            self.release_attempts.push(owner);
             if self.fail_release == Some(owner) {
                 Err(HipError::new(1, "free failed"))
             } else {
+                assert!(self.live.remove(&owner), "double release {owner}");
                 Ok(())
             }
         }
@@ -278,7 +278,7 @@ mod tests {
         };
         assert!(pipeline(&mut fake).is_err());
         assert_eq!(fake.syncs, 1);
-        assert!(fake.released.is_empty());
+        assert!(fake.release_attempts.is_empty());
         assert_eq!(fake.live.len(), 2);
     }
     #[test]
@@ -291,8 +291,8 @@ mod tests {
         scratch.alloc_tensor(&[4], DType::F32).unwrap();
         scratch.alloc_tensor(&[4], DType::F32).unwrap();
         assert!(scratch.rollback().is_err());
-        assert!(scratch.backend.live.is_empty());
-        assert_eq!(scratch.backend.released, [2, 1]);
+        assert_eq!(scratch.backend.live, BTreeSet::from([2]));
+        assert_eq!(scratch.backend.release_attempts, [2, 1]);
     }
 
     #[test]
@@ -307,8 +307,8 @@ mod tests {
             let tmp = scratch.alloc_tensor(&[4], DType::F32).unwrap();
             assert!(scratch.free_tensor(tmp).is_err());
         }
-        assert_eq!(fake.released, [2, 1]);
+        assert_eq!(fake.release_attempts, [2, 1]);
         assert_eq!(fake.syncs, 1);
-        assert!(fake.live.is_empty());
+        assert_eq!(fake.live, BTreeSet::from([2]));
     }
 }

@@ -164,14 +164,34 @@ pub fn vit_linear_f16(
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
-    let use_wmma = gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12();
-    vit_linear_f16_impl(gpu, w, x, bias, out_dim, in_dim, n, use_wmma)
+    let y = gpu.alloc_tensor(&[n, out_dim], DType::F32)?;
+    let res = if gpu.arch_caps.has_wmma_w32() || gpu.arch_caps.has_wmma_w32_gfx12() {
+        gpu.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)
+    } else {
+        let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;
+        let r = gpu
+            .gemm_f16(w, x, &yt, out_dim, in_dim, n)
+            .and_then(|()| gpu.transpose_f32(&yt, &y, out_dim, n));
+        let _ = gpu.free_tensor(yt);
+        r
+    };
+    if let Err(e) = res {
+        let _ = gpu.free_tensor(y);
+        return Err(e);
+    }
+    if let Some(b) = bias {
+        if let Err(e) = gpu.bias_add_f32(&y, b, n, out_dim) {
+            let _ = gpu.free_tensor(y);
+            return Err(e);
+        }
+    }
+    Ok(y)
 }
 
 /// F16 ViT linear with the scalar GEMM and transpose path on every GPU.
 ///
-/// Use this when a family must keep the numeric path of its legacy ViT
-/// projections instead of dispatching to WMMA.
+/// LFM3 owns its caller scratch and can unwind a failed transpose release.
+/// The dots.ocr caller of `vit_linear_f16` cannot yet do that.
 pub fn vit_linear_f16_scalar(
     gpu: &mut Gpu,
     w: &GpuTensor,
@@ -181,29 +201,12 @@ pub fn vit_linear_f16_scalar(
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
-    vit_linear_f16_impl(gpu, w, x, bias, out_dim, in_dim, n, false)
-}
-
-fn vit_linear_f16_impl(
-    gpu: &mut Gpu,
-    w: &GpuTensor,
-    x: &GpuTensor,
-    bias: Option<&GpuTensor>,
-    out_dim: usize,
-    in_dim: usize,
-    n: usize,
-    use_wmma: bool,
-) -> HipResult<GpuTensor> {
     let mut scratch = Scratch::new(gpu);
     let y = scratch.alloc_tensor(&[n, out_dim], DType::F32)?;
-    if use_wmma {
-        scratch.gemm_f16_wmma_mb8(w, x, &y, out_dim, in_dim, n)?;
-    } else {
-        let yt = scratch.alloc_tensor(&[out_dim * n], DType::F32)?;
-        scratch.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
-        scratch.transpose_f32(&yt, &y, out_dim, n)?;
-        scratch.free_tensor(yt)?;
-    }
+    let yt = scratch.alloc_tensor(&[out_dim * n], DType::F32)?;
+    scratch.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
+    scratch.transpose_f32(&yt, &y, out_dim, n)?;
+    scratch.free_tensor(yt)?;
     if let Some(b) = bias {
         scratch.bias_add_f32(&y, b, n, out_dim)?;
     }
