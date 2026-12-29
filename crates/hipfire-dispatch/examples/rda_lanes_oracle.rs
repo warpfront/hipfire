@@ -1072,11 +1072,20 @@ fn refusal_probe(gpu: &mut Gpu) -> Result<(), String> {
             "{what}: expected the typed lanes_wave32_only refusal, got {other:?}"
         )),
     };
+    // A refused wrapper must not launch: the slabs and the output stay as uploaded.
+    let written = [&slab, &gated, &live];
+    let before: Vec<_> = written.iter().map(|t| bits(gpu, t, t.numel())).collect();
     typed("execute_rda_lanes", execute_rda_lanes(gpu, &lanes_op))?;
     typed(
         "execute_rda_rollback",
         execute_rda_rollback(gpu, &rollback_op),
     )?;
+    let after: Vec<_> = written.iter().map(|t| bits(gpu, t, t.numel())).collect();
+    if before != after {
+        return Err(
+            "a refused wrapper wrote device memory: it launched before the arch gate".into(),
+        );
+    }
     Ok(())
 }
 
