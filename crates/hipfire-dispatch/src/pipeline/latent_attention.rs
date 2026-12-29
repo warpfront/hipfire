@@ -499,9 +499,10 @@ fn check_lane_alignment(
 
 /// The shared host checks of every packed-lane op: the lanes' packed rows are
 /// disjoint and inside `rows`, each lane's cache range and mirror admission
-/// hold, and no two lanes alias a cache, mirror or position buffer. Runs
-/// before any launch, so a refusal (capacity, aliasing, geometry) mutates
-/// nothing. `need_mirror`: the op reads each lane's expanded mirror.
+/// hold, and no lane-state buffer (cache rows, position scalar, K_nope/V
+/// mirror planes) aliases any other, across lanes and across roles within one
+/// lane. Runs before any launch, so a refusal (capacity, aliasing, geometry)
+/// mutates nothing. `need_mirror`: the op reads each lane's expanded mirror.
 /// `pos_based`: the op is position-based and takes `NewRows` lanes only.
 fn validate_lanes(
     lanes: &[LatentLane<'_>],
@@ -555,30 +556,38 @@ fn validate_lanes(
                     "latent_attention lanes: lanes {i} and {j} share packed rows"
                 )));
             }
-            if overlaps(
-                tensor_bytes(lane.cache.rows),
-                tensor_bytes(other.cache.rows),
-            ) {
-                return Err(refuse(format!(
-                    "latent_attention lanes: lanes {i} and {j} share a cache buffer"
-                )));
+        }
+    }
+    // No two lane-state buffers may alias, across lanes and across roles
+    // within one lane (HIPF-2000 S3): with `nope == v_dim` one lane's V
+    // mirror can cover another lane's K_nope mirror, and the second scatter
+    // would overwrite the first lane's keys.
+    let mut state_bufs: Vec<((usize, usize), String)> = Vec::new();
+    for (i, lane) in lanes.iter().enumerate() {
+        state_bufs.push((tensor_bytes(lane.cache.rows), format!("lane {i} cache")));
+        state_bufs.push((
+            tensor_bytes(lane.cache.pos),
+            format!("lane {i} position scalar"),
+        ));
+        if let Some(m) = lane.mirror {
+            state_bufs.push((tensor_bytes(m.knope), format!("lane {i} K_nope mirror")));
+            state_bufs.push((tensor_bytes(m.vmir), format!("lane {i} V mirror")));
+        }
+    }
+    for a in 0..state_bufs.len() {
+        let (range_a, what_a) = &state_bufs[a];
+        // An empty buffer aliases nothing.
+        if range_a.0 == range_a.1 {
+            continue;
+        }
+        for (range_b, what_b) in &state_bufs[a + 1..] {
+            if range_b.0 == range_b.1 {
+                continue;
             }
-            if overlaps(tensor_bytes(lane.cache.pos), tensor_bytes(other.cache.pos)) {
+            if overlaps(*range_a, *range_b) {
                 return Err(refuse(format!(
-                    "latent_attention lanes: lanes {i} and {j} share a position scalar"
+                    "latent_attention lanes: {what_a} aliases {what_b}"
                 )));
-            }
-            if let (Some(a), Some(b)) = (lane.mirror, other.mirror) {
-                for (x, y, what) in [
-                    (a.knope, b.knope, "K_nope mirror"),
-                    (a.vmir, b.vmir, "V mirror"),
-                ] {
-                    if overlaps(tensor_bytes(x), tensor_bytes(y)) {
-                        return Err(refuse(format!(
-                            "latent_attention lanes: lanes {i} and {j} share a {what} buffer"
-                        )));
-                    }
-                }
             }
         }
     }
@@ -1960,6 +1969,42 @@ mod lane_validate_tests {
         }
         .validate()
         .is_err());
+        // Cross-role: lane B's V mirror IS lane A's K_nope mirror (Raon has
+        // nope == v_dim, so both views fit); B's scatter would overwrite A's
+        // keys. Same-role checks alone accept this.
+        let mut l1 = lane(1, 1, &b1, 8, 0);
+        l1.mirror = Some(ExpandedMirror {
+            knope: &b1.knope,
+            vmir: &b0.knope,
+            capacity_rows: 8,
+            q8: false,
+        });
+        let lanes = [lane(0, 1, &b0, 8, 4), l1];
+        assert!(LatentAttentionOp::DecompressLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            projected: &projected,
+            rows: 2,
+        }
+        .validate()
+        .is_err());
+        // Within one lane: the K_nope and V mirrors alias each other.
+        let mut l0 = lane(0, 1, &b0, 8, 4);
+        l0.mirror = Some(ExpandedMirror {
+            knope: &b0.knope,
+            vmir: &b0.knope,
+            capacity_rows: 8,
+            q8: false,
+        });
+        let lanes = [l0];
+        assert!(LatentAttentionOp::DecompressLanes {
+            geometry: G,
+            lanes: lanes.to_vec(),
+            projected: &projected,
+            rows: 1,
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -2161,6 +2206,43 @@ mod lane_validate_tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn lanes_refuse_a_shared_cache_with_distinct_positions() {
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let kv_a = f32(0x5000_0000, 2 * G.row_width());
+        let gamma = f32(0x5000_1000, G.latent);
+        let mut l1 = lane(1, 1, &b1, 8, 0);
+        l1.cache.rows = &b0.cache;
+        let lanes = [lane(0, 1, &b0, 8, 4), l1];
+        assert!(split_kv_lanes(&lanes, &kv_a, &gamma, 2).validate().is_err());
+    }
+
+    #[test]
+    fn decompress_lanes_refuse_a_mirror_shorter_than_the_new_rows() {
+        // The cache admits 16 rows, the mirror 8: host_pos 7 + 2 rows needs 9.
+        let b0 = lane_bufs(0, 16);
+        let mut l0 = lane(0, 2, &b0, 16, 7);
+        l0.mirror = Some(ExpandedMirror {
+            knope: &b0.knope,
+            vmir: &b0.vmir,
+            capacity_rows: 8,
+            q8: false,
+        });
+        let projected = f32(0x5000_2000, 2 * G.n_heads * (G.nope + G.v_dim));
+        let op = |l: LatentLane<'_>| {
+            LatentAttentionOp::DecompressLanes {
+                geometry: G,
+                lanes: vec![l],
+                projected: &projected,
+                rows: 2,
+            }
+            .validate()
+        };
+        assert!(op(l0).is_err());
+        l0.range = RowRange::NewRows { count: 1 };
+        assert!(op(l0).is_ok());
     }
 
     #[test]

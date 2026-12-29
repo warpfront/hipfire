@@ -4826,6 +4826,52 @@ mod tests {
         )
     }
 
+    #[test]
+    fn lfm3_qt44_refused_in_admission_on_wave64_only() {
+        use hipfire_runtime::hfq::{write_hfqm_package_mem, HfqMemTensor};
+
+        let path = std::env::temp_dir().join(format!("hipfire-lfm3-{}.hfq", std::process::id()));
+        let tensor = |name: &str, quant_type, bytes| HfqMemTensor {
+            name: name.into(),
+            quant_type,
+            shape: vec![1, 256],
+            group_size: 0,
+            data: vec![0; bytes],
+        };
+        let tensors = [
+            tensor("model.embed_tokens.weight", 1, 512),
+            tensor("model.layers.0.conv.in_proj.weight", 44, 136),
+        ];
+        write_hfqm_package_mem(&path, 26, "{}", &tensors).unwrap();
+        let admit = |arch| {
+            admit_source(
+                path.to_str().unwrap(),
+                1,
+                1,
+                None,
+                None,
+                arch,
+                None,
+                "off",
+                None,
+                1024,
+            )
+            .map(|_| ())
+        };
+        let wave64 = admit("gfx906");
+        let wave32 = admit("gfx1151");
+        std::fs::remove_file(path).unwrap();
+
+        let err = wave64.expect_err("gfx906 must refuse qt44");
+        assert!(
+            err.contains("LFM3 on gfx906") && err.contains("quant_type 44"),
+            "{err}"
+        );
+        if let Err(err) = wave32 {
+            assert!(!err.contains("wave64"), "{err}");
+        }
+    }
+
     /// Every Qwen3.5-family HF config embeds `vision_config` even for text-only
     /// quantized artifacts (the 27B/A3B production files all do). The tower
     /// tensor decides; config markers alone classify as the text backbone,

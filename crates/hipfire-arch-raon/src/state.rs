@@ -1946,6 +1946,68 @@ impl RaonPrefillScratch {
     }
 }
 
+/// A fake host-only tensor at its own address for the CPU test state
+/// (HIPF-2000 S1). Metadata only; never pass it to a HIP call.
+#[cfg(test)]
+fn fake_state_tensor(tag: usize, n: usize) -> GpuTensor {
+    let mut t = GpuTensor::null_for_test();
+    let ptr = 0x1000_0000usize + tag * 0x100_0000 + n * 0x1_0000;
+    t.buf = unsafe { hip_bridge::DeviceBuffer::from_raw(ptr as *mut std::ffi::c_void, 0x1_0000) };
+    t
+}
+
+#[cfg(test)]
+impl RaonState {
+    /// A host-only state for CPU tests of the step builders (HIPF-2000 S1):
+    /// every plane is a fake buffer at its own address, so a builder's output
+    /// can be checked against the state's tensors by pointer. `tag` separates
+    /// the address ranges of several states in one test; `mirror` backs an
+    /// expanded mirror of the given rows per layer (`Some((rows, q8))`) or
+    /// leaves the state without one.
+    pub(crate) fn new_for_test(
+        tag: usize,
+        capacity_rows: usize,
+        mirror: Option<(usize, bool)>,
+    ) -> Self {
+        let dims = RaonStateDims::raon();
+        let layout = persist_layout(&dims).expect("raon persist layout");
+        let mut n = 0usize;
+        let mut fake = || {
+            let t = fake_state_tensor(tag, n);
+            n += 1;
+            t
+        };
+        let mla_cache = (0..dims.n_mla).map(|_| fake()).collect();
+        let mirror = mirror.map(|(rows, q8)| ExpandedMirror {
+            rows,
+            knope: (0..dims.n_mla).map(|_| fake()).collect(),
+            vmir: (0..dims.n_mla).map(|_| fake()).collect(),
+            q8,
+            plans: None,
+        });
+        let mirror_budget_rows = mirror.as_ref().map_or(0, |m| m.rows);
+        Self {
+            dims,
+            max_seq: capacity_rows,
+            backend: LatentBackend::Dense,
+            plan: None,
+            persist: fake(),
+            layout,
+            rda: Vec::new(),
+            conv_q: Vec::new(),
+            conv_k: Vec::new(),
+            conv_v: Vec::new(),
+            seq_len: fake(),
+            mla_cache,
+            mirror,
+            mirror_budget_rows,
+            mirror_valid_rows: 0,
+            n_tokens: 0,
+            capacity_rows,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
