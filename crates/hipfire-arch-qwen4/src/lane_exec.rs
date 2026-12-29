@@ -1853,6 +1853,14 @@ fn run_prefill_tiles(
     // `serve.batch_exact`) is folded into the lane's live slot before any decode or verify row
     // reads it. The lane steps never take the singleton's eager pre-decode seal, so without
     // this the lane decodes from an unsealed state. A no-op on a carry-less lane format.
+    #[cfg(feature = "lab")]
+    let completing = {
+        let mut completing = completing;
+        if let Some((fault, changed)) = &mut bundle.lab_lane_prefill_seal_fault {
+            *changed += fault.alter(&mut completing, n_prefill);
+        }
+        completing
+    };
     for &i in &completing {
         bundle
             .seal_state_gdn_streams(gpu, &mut lanes[i].state)
@@ -2102,6 +2110,31 @@ fn plan_slice(
         start,
         layers: next..end,
     }))
+}
+
+/// Oracle-only mutations of the lane prompt seal schedule (`fn_lane_oracle`
+/// `--seal-controls`): a missed or early seal must change a k=1 lane's state.
+#[cfg(feature = "lab")]
+#[derive(Clone, Copy, Debug)]
+pub enum LabLanePrefillSealFault {
+    SkipFinal,
+    SealEveryTile,
+}
+
+#[cfg(feature = "lab")]
+impl LabLanePrefillSealFault {
+    /// The number of seal decisions changed, not the number of tiles seen.
+    fn alter(self, completing: &mut Vec<usize>, prefill_lanes: usize) -> usize {
+        let final_seals = completing.len();
+        completing.clear();
+        match self {
+            Self::SkipFinal => final_seals,
+            Self::SealEveryTile => {
+                completing.extend(0..prefill_lanes);
+                prefill_lanes - final_seals
+            }
+        }
+    }
 }
 
 /// Apply a published step's lane bookkeeping: the prefill tiles' commits, the

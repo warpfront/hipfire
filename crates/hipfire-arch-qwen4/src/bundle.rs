@@ -245,6 +245,10 @@ pub struct Qwen4Bundle {
     /// records nothing (`crate::lab_window`).
     #[cfg(feature = "lab")]
     lab_logits: crate::lab_window::LabLogitsTap,
+    /// Fault and count of changed lane prompt-seal decisions, armed only by the lane oracle.
+    #[cfg(feature = "lab")]
+    pub(crate) lab_lane_prefill_seal_fault:
+        Option<(crate::lane_exec::LabLanePrefillSealFault, usize)>,
     /// Staging of the GPU penalty prepass (`apply_penalty_table`), allocated
     /// by the first penalized row and kept until unload.
     penalty_stage: Option<PenaltyTableStage>,
@@ -1088,6 +1092,8 @@ impl Qwen4Bundle {
             dflash: None,
             #[cfg(feature = "lab")]
             lab_logits: crate::lab_window::LabLogitsTap::default(),
+            #[cfg(feature = "lab")]
+            lab_lane_prefill_seal_fault: None,
             penalty_stage: None,
             session: None,
             dflash_lanes: Vec::new(),
@@ -6949,6 +6955,20 @@ impl Qwen4Bundle {
     #[cfg(feature = "lab")]
     pub fn new_ar_lane_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
         self.new_lane_state(gpu, StateMirror::Absent, false)
+    }
+
+    /// Lab: arm or clear a lane prompt-seal fault, returning how many seal decisions the
+    /// previous arm changed.
+    #[cfg(feature = "lab")]
+    pub fn lab_set_lane_prefill_seal_fault(
+        &mut self,
+        fault: Option<crate::lane_exec::LabLanePrefillSealFault>,
+    ) -> usize {
+        std::mem::replace(
+            &mut self.lab_lane_prefill_seal_fault,
+            fault.map(|fault| (fault, 0)),
+        )
+        .map_or(0, |(_, changed)| changed)
     }
 
     /// Lab: prefill waves under the ordinary-prefill intent whatever `serve.batch_exact` says,
