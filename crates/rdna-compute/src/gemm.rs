@@ -2146,21 +2146,25 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
     }
 }
 
+/// HIPF-1670 (default on): exact gfx1151 MQ4V2 launches of 17..=32 rows take
+/// the BT2 batch tiles (one weight pass, two 16-row tiles, no wasted compute)
+/// instead of the base one-tile kernel; 33..=95 rows keep the base route and
+/// >=96 keeps the production table below. Admitted on measured evidence:
+/// bit-equal to the base route and to the singleton verify on rows 0..16 for
+/// all four projection families at N={17,32,48,63} (small and realistic-27B
+/// shapes), and a served block-16 win at k=2 (43.64 vs 33.10 out tok/s, above
+/// the legacy target) with k=1 unchanged. Developer opt-out
+/// `HIPFIRE_MQ4V2_GFX1151_BT2=0` keeps the base route for A/B. Read once.
+static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    !hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_ok_and(|v| v.trim() == "0")
+});
+
 /// Measured MQ V2 weight-reuse policy for the exact RDNA architecture.
 ///
 /// Returns the number of independent 16-token output tiles that share one
 /// dequantized weight tile. `bits` is the MagnumQuant width (2/3/4/5/6).
 /// Capture and replay callers deliberately bypass this policy because those
 /// paths own a fixed launch contract.
-/// HIPF-1670 A/B (default off): exact gfx1151 MQ4V2 launches of 17..=32 rows
-/// take the new BT2 batch tiles (one weight pass, no wasted compute tiles)
-/// instead of the base one-tile kernel. Developer flag
-/// `HIPFIRE_MQ4V2_GFX1151_BT2=1`; the production policy is byte-identical
-/// when the flag is off. Read once.
-static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_ok_and(|v| v.trim() == "1")
-});
-
 fn mqv2_prefill_batch_tile(
     arch: &str,
     bits: u8,
@@ -40219,7 +40223,10 @@ impl Gpu {
     /// Thin wrapper over [`mqv2_prefill_batch_tile`]: the table is keyed by
     /// arch string, and this closes the gfx1150 qt44 row when
     /// `HIPFIRE_MQ4V2_GFX1150_BT=0` so the dispatchers fall through to the
-    /// base WMMA kernel instead.
+    /// base WMMA kernel instead. On exact gfx1151 it first admits the
+    /// HIPF-1670 BT2 tiles for 17..=32-row MQ4V2 launches (default on;
+    /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` opt-out), which the table has no row
+    /// for.
     fn mqv2_prefill_tile(
         &self,
         bits: u8,

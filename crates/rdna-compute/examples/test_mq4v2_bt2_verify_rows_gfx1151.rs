@@ -8,18 +8,20 @@
 // A speculative-verify chunk of 17..=32 rows on gfx1151 falls to the base
 // one-tile MQ4V2 projection kernels (X-LDS admits only <=16 rows, the
 // production weight-reuse BT rows start at 96), so every 16-row batch tile
-// re-reads the weights. The HIPF-1670 A/B flag HIPFIRE_MQ4V2_GFX1151_BT2=1
-// (set by this harness before Gpu::init) admits the new byte-identical BT2
-// kernels — one weight pass, two 16-row tiles, no wasted compute — at those
-// rows; 33..=95 rows keep the base route and >=96 keeps the production policy.
+// re-reads the weights. The HIPF-1670 BT2 policy (default on since its
+// admission; opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0) takes the byte-identical
+// BT2 kernels — one weight pass, two 16-row tiles, no wasted compute — at
+// those rows; 33..=95 rows keep the base route and >=96 keeps the production
+// policy. This harness sets HIPFIRE_MQ4V2_GFX1151_BT2=1 before Gpu::init so
+// the once-read policy is on even under an opt-out environment.
 //
 // For every projection family (qkvza, qkv, gate_up, residual) and every
 // N in {17, 32, 48, 63} this harness proves, on the real production
 // launchers:
 //   a) base   — the launcher with capture_mode forced (capture/replay keep
 //      the historical base launch contract) vs
-//   b) bt2    — the launcher with the A/B flag on (BT2 at 17..=32; the
-//      unchanged production/base route at 48/63, which also proves the flag
+//   b) bt2    — the launcher with the BT2 policy on (BT2 at 17..=32; the
+//      unchanged production/base route at 48/63, which also proves the policy
 //      does not leak past its row window)
 //      are raw-f32 BIT-EQUAL on every output element (to_bits), with NaN
 //      sentinels proving no unwritten tail; and
@@ -198,8 +200,9 @@ fn no_sentinel(v: &[f32], sen: f32, what: &str) {
 }
 
 fn main() {
-    // HIPF-1670 BT2 A/B flag, set before Gpu::init so the once-read policy
-    // flag is on for every launch below (default off in production).
+    // HIPF-1670 BT2 policy, set before Gpu::init so the once-read policy
+    // flag is on for every launch below even under an opt-out environment
+    // (default on in production since the HIPF-1670 admission).
     std::env::set_var("HIPFIRE_MQ4V2_GFX1151_BT2", "1");
     let mut gpu = match Gpu::init() {
         Ok(g) => g,
