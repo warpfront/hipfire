@@ -689,35 +689,6 @@ fn read_i32(gpu: &Gpu, tensor: &GpuTensor, count: usize) -> Result<Vec<i32>, Str
         .collect())
 }
 
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x007f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let mant = (frac | 0x0080_0000) >> (1 - new_exp + 13);
-        return sign | (mant as u16);
-    }
-    let rounded = frac + 0x0000_1000;
-    if rounded >= 0x0080_0000 {
-        if new_exp + 1 >= 31 {
-            return sign | 0x7c00;
-        }
-        return sign | (((new_exp + 1) as u16) << 10);
-    }
-    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
-}
-
 fn read_f32(gpu: &Gpu, tensor: &GpuTensor, count: usize) -> Result<Vec<f32>, String> {
     let mut bytes = vec![0u8; count * 4];
     if tensor.buf.size() < bytes.len() {
@@ -974,13 +945,13 @@ impl HessianCapture {
                         "layer {layer}: non-finite activation {v} at flat index {idx} in acts capture"
                     ));
                 }
-                let bits = f32_to_f16_bits(v);
-                if (bits & 0x7c00) == 0x7c00 {
+                let f16_val = half::f16::from_f32(v);
+                if !f16_val.is_finite() {
                     return Err(format!(
                         "layer {layer}: activation {v} overflows F16 at flat index {idx} in acts capture"
                     ));
                 }
-                f16_buf.push(bits);
+                f16_buf.push(f16_val.to_bits());
             }
             acc.acts_x_f16.extend(f16_buf);
             acc.acts_ids.extend(ids.iter().map(|&id| id as u16));
@@ -1140,6 +1111,44 @@ pub fn layer_acts_name(layer: usize) -> String {
     format!("L{layer:02}.acts")
 }
 
+/// Filename of the per-layer capture lock file.
+pub fn layer_lock_name(layer: usize) -> String {
+    format!("L{layer:02}.lock")
+}
+
+/// Verify that `out_dir` has no published capture, active `.lock`, or leftover `.partial` files
+/// for `layer` before starting a capture pass.
+pub fn check_layer_capture_clean(out_dir: &Path, layer: usize, acts: bool) -> Result<(), String> {
+    let json_name = layer_json_name(layer);
+    let mut candidates = vec![
+        json_name.clone(),
+        format!("{json_name}.partial"),
+        layer_lock_name(layer),
+    ];
+    if acts {
+        let acts_name = layer_acts_name(layer);
+        candidates.push(acts_name.clone());
+        candidates.push(format!("{acts_name}.partial"));
+    } else {
+        for variant in ["p2", "unit"] {
+            let hfhs = layer_file_name(layer, variant);
+            candidates.push(hfhs.clone());
+            candidates.push(format!("{hfhs}.partial"));
+        }
+    }
+    for name in candidates {
+        let path = out_dir.join(&name);
+        if path.exists() {
+            return Err(format!(
+                "{} already exists: a layer capture is never overwritten and leftover .lock/.partial \
+                 files must be cleared before starting (use a fresh --output)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct LayerLockGuard(PathBuf);
 
 impl Drop for LayerLockGuard {
@@ -1149,7 +1158,7 @@ impl Drop for LayerLockGuard {
 }
 
 fn acquire_layer_lock(out_dir: &Path, layer: usize) -> Result<LayerLockGuard, String> {
-    let lock_path = out_dir.join(format!("L{layer:02}.lock"));
+    let lock_path = out_dir.join(layer_lock_name(layer));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1185,21 +1194,31 @@ fn write_layer_acts(
     let path = out_dir.join(&file_name);
     let json_name = layer_json_name(layer);
     let json_path = out_dir.join(&json_name);
-    if path.exists() || json_path.exists() {
+    let tmp_path = out_dir.join(format!("{file_name}.partial"));
+    let json_tmp = out_dir.join(format!("{json_name}.partial"));
+    if path.exists() || json_path.exists() || tmp_path.exists() || json_tmp.exists() {
         return Err(format!(
-            "{} or {} already exists: an acts capture is never overwritten (use a fresh --output)",
+            "{} / {} (or a leftover .partial) already exists: an acts capture is never overwritten \
+             (use a fresh --output)",
             path.display(),
             json_path.display()
         ));
     }
-    let tmp_path = out_dir.join(format!("{file_name}.partial"));
+    let mut total_bytes: u64 = 0;
+    let mut hasher = Sha256::new();
     let write_res = (|| -> Result<(), String> {
         let mut f = std::io::BufWriter::new(
             std::fs::File::create(&tmp_path)
                 .map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
         );
+        let mut emit = |bytes: &[u8]| -> Result<(), String> {
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            hasher.update(bytes);
+            total_bytes += bytes.len() as u64;
+            Ok(())
+        };
         let n_tokens = acc.tokens_accumulated as u32;
-        f.write_all(b"Q4AC").map_err(|e| e.to_string())?;
+        emit(b"Q4AC")?;
         for v in [
             1u32,
             layer as u32,
@@ -1208,16 +1227,16 @@ fn write_layer_acts(
             geo.top_k as u32,
             geo.experts as u32,
         ] {
-            f.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            emit(&v.to_le_bytes())?;
         }
         for &h in &acc.acts_x_f16 {
-            f.write_all(&h.to_le_bytes()).map_err(|e| e.to_string())?;
+            emit(&h.to_le_bytes())?;
         }
         for &id in &acc.acts_ids {
-            f.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+            emit(&id.to_le_bytes())?;
         }
         for &w in &acc.acts_weights {
-            f.write_all(&w.to_le_bytes()).map_err(|e| e.to_string())?;
+            emit(&w.to_le_bytes())?;
         }
         f.flush().map_err(|e| e.to_string())?;
         Ok(())
@@ -1226,6 +1245,7 @@ fn write_layer_acts(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    let sha = format!("{:x}", hasher.finalize());
     std::fs::rename(&tmp_path, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         format!("rename {} to {}: {e}", tmp_path.display(), path.display())
@@ -1244,10 +1264,15 @@ fn write_layer_acts(
             "experts": geo.experts,
             "top_k": geo.top_k,
         },
-        "files": { "acts": file_name },
+        "files": {
+            "acts": {
+                "file": file_name,
+                "bytes": total_bytes,
+                "sha256": sha,
+            }
+        },
         "run": run,
     });
-    let json_tmp = out_dir.join(format!("{json_name}.partial"));
     let json_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
     std::fs::write(&json_tmp, json_bytes)
         .map_err(|e| format!("write {}: {e}", json_tmp.display()))?;
@@ -2118,16 +2143,27 @@ mod tests {
         };
         let run = serde_json::json!({"test": true});
         let receipt = write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).unwrap();
-        assert_eq!(receipt["files"]["acts"], "L00.acts");
+        let written = std::fs::read(dir.join(layer_acts_name(0))).unwrap();
+        assert_eq!(receipt["files"]["acts"]["file"], "L00.acts");
+        assert_eq!(receipt["files"]["acts"]["bytes"], geo.layer_acts_bytes(2));
+        assert_eq!(
+            receipt["files"]["acts"]["sha256"],
+            format!("{:x}", Sha256::digest(&written))
+        );
         assert!(dir.join(layer_acts_name(0)).is_file());
         assert!(dir.join(layer_json_name(0)).is_file());
         assert!(!dir.join("L00.acts.partial").exists());
-        assert_eq!(
-            std::fs::metadata(dir.join(layer_acts_name(0)))
-                .unwrap()
-                .len(),
-            geo.layer_acts_bytes(2)
-        );
+        assert_eq!(written.len() as u64, geo.layer_acts_bytes(2));
+        // Pre-capture check rejects published files as well as leftover .lock / .partial files.
+        assert!(check_layer_capture_clean(&dir, 0, true).is_err());
+        assert!(check_layer_capture_clean(&dir, 2, true).is_ok());
+        std::fs::write(dir.join(layer_lock_name(2)), b"").unwrap();
+        assert!(check_layer_capture_clean(&dir, 2, true).is_err());
+        std::fs::remove_file(dir.join(layer_lock_name(2))).unwrap();
+        std::fs::write(dir.join("L02.acts.partial"), b"stale").unwrap();
+        assert!(check_layer_capture_clean(&dir, 2, true).is_err());
+        std::fs::remove_file(dir.join("L02.acts.partial")).unwrap();
+        assert!(check_layer_capture_clean(&dir, 2, true).is_ok());
         // Second write must refuse instead of overwriting existing .acts / .json.
         assert!(write_layer_acts(&dir, 0, &acc, &geo, &cfg, 1, 0, &run).is_err());
         // Removing only .json still refuses because .acts exists.

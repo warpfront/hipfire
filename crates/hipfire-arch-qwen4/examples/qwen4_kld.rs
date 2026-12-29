@@ -2243,7 +2243,7 @@ fn hessian(
     pin: &HotsetPin,
 ) -> Result<(), String> {
     use hipfire_arch_qwen4::hessian_capture::{
-        layer_acts_name, layer_json_name, parse_layers, plan_passes, HessianCaptureConfig,
+        check_layer_capture_clean, parse_layers, plan_passes, HessianCaptureConfig,
     };
     if args.n_ctx == 0 {
         return Err("--n-ctx must be positive".into());
@@ -2277,15 +2277,7 @@ fn hessian(
     let layers = parse_layers(&args.layers, m.bundle.config.num_hidden_layers)?;
     std::fs::create_dir_all(output).map_err(|e| format!("create {}: {e}", output.display()))?;
     for &layer in &layers {
-        let json = output.join(layer_json_name(layer));
-        let acts = output.join(layer_acts_name(layer));
-        if json.exists() || acts.exists() {
-            return Err(format!(
-                "{} or {} exists: a layer capture is never overwritten (use a fresh --output)",
-                json.display(),
-                acts.display()
-            ));
-        }
+        check_layer_capture_clean(output, layer, args.weights.acts())?;
     }
     let capture = m
         .bundle

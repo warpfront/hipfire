@@ -5180,10 +5180,28 @@ fn plan_expert_calibration<'a>(
             &'a crate::qwen4_expert_codes::LayerCodes,
         )> = match trunk_layer {
             Some(layer) => {
-                let from_override = layer_paths
-                    .get(&layer)
-                    .and_then(|p| layer_sets.get(p))
-                    .or_else(|| LayerGrid::from_dtype(dtype).and_then(|k| grid_sets.get(&k)));
+                let bound_layer_path = layer_paths.get(&layer);
+                let from_override = if let Some(bound_path) = bound_layer_path {
+                    let Some(s) = layer_sets.get(bound_path) else {
+                        return Err(Qwen4Error::Invalid(format!(
+                            "{} (layer {layer}) is explicitly bound to code dir '{}' in \
+                             --qwen4-layer-map, but that directory was not loaded",
+                            entry.name,
+                            bound_path.display()
+                        )));
+                    };
+                    if s.layer(layer).is_none() {
+                        return Err(Qwen4Error::Invalid(format!(
+                            "{} (layer {layer}) is explicitly bound to code dir '{}' in \
+                             --qwen4-layer-map, but that directory has no receipt for layer {layer}",
+                            entry.name,
+                            bound_path.display()
+                        )));
+                    }
+                    Some(s)
+                } else {
+                    LayerGrid::from_dtype(dtype).and_then(|k| grid_sets.get(&k))
+                };
                 let active_set = from_override.or(set);
                 if let Some(s) = active_set {
                     if let Some(codes) = s.layer(layer) {
@@ -9364,6 +9382,40 @@ mod tests {
             meta_bare2_v[EXPERT_CALIBRATION_KEY]["record_set_sha256"]
                 .as_str()
                 .unwrap()
+        );
+        // Layer-map line binding layer 1 to a code dir that only holds L00 must fail loudly
+        // instead of silently packing RTN with gptq3-v1 metadata.
+        let l1_entries = vec![
+            make_entry(
+                "model.language_model.layers.1.mlp.experts.gate_up_proj",
+                DType::MQ4G256V2,
+            ),
+            make_entry(
+                "model.language_model.layers.1.mlp.experts.down_proj",
+                DType::MQ4G128V2,
+            ),
+        ];
+        let only_l00_path = dir.join("only_l00");
+        let only_l00_set = make_set_with_alpha("only_l00", 0.25, 5);
+        let mut bound_paths = BTreeMap::new();
+        bound_paths.insert(1usize, only_l00_path.clone());
+        let mut bound_sets = BTreeMap::new();
+        bound_sets.insert(only_l00_path, only_l00_set);
+        let err = plan_expert_calibration(
+            None,
+            &BTreeMap::new(),
+            &bound_paths,
+            &bound_sets,
+            true,
+            &l1_entries,
+            "{}".to_string(),
+        )
+        .unwrap_err();
+        let err_s = err.to_string();
+        assert!(
+            err_s.contains("explicitly bound to code dir")
+                && err_s.contains("no receipt for layer 1"),
+            "unexpected error: {err_s}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

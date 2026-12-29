@@ -14,8 +14,9 @@
 //!    folded into the up rows (`/ sd`) and the down columns (`* sd`), so no
 //!    input-side sidecar exists. `alpha` is chosen per expert from a grid on
 //!    the *train* Hessian (down-only quadratic form when `down_bits == bits`,
-//!    combined bit-width-weighted gate/up + down objective when
-//!    `down_bits != bits`, or reused from `--reuse-gate-up`).
+//!    combined baseline-normalized gate/up + down objective
+//!    `up_loss/base_up + down_loss/base_down` when `down_bits != bits`, or
+//!    reused from `--reuse-gate-up`).
 //! 2. **Hessian GPTQ** per matrix: symmetric grid from the rotated weights,
 //!    descending-diagonal permutation, damping `1.0 * mean(diag H)`, 128-column
 //!    blocks with the lazy trailing update, in f64.
