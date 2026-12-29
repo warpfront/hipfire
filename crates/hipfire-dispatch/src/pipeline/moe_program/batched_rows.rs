@@ -581,7 +581,7 @@ fn gate_up_rows_admitted(
     wide: &BatchedRowViews<'_>,
 ) -> bool {
     let count = rows.len();
-    if !gpu.qwen4_moe_rows_bf16rt_admitted(count)
+    if !gpu.qwen4_moe_dedup_bf16rt_admitted(count)
         || moe_dump::enabled()
         || moe_capture::act_capture_enabled()
         || moe_capture::swiglu_tap_installed()
@@ -656,7 +656,7 @@ fn down_rows_admitted(
     wide: &BatchedRowViews<'_>,
 ) -> bool {
     let count = rows.len();
-    if !gpu.qwen4_moe_rows_bf16rt_admitted(count)
+    if !gpu.qwen4_moe_dedup_bf16rt_admitted(count)
         || moe_dump::enabled()
         || moe_capture::act_capture_enabled()
         || moe_capture::swiglu_tap_installed()

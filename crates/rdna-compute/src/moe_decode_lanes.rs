@@ -319,6 +319,15 @@ impl Gpu {
         self.arch_caps.is_gfx1201() && (1..=QWEN4_MOE_ROWS_MAX).contains(&rows)
     }
 
+    /// Whether the MQ4 expert-deduplicating BF16-recipe rows twins serve `rows` rows on
+    /// this device: [`Self::qwen4_moe_rows_bf16rt_admitted`] and the routed-expert layout is
+    /// shipped MQ4 (W5, W6, and drop-zero planar MQ4 fall back to the per-row singleton decode
+    /// stages rather than hitting `require_shipped_mq4_experts`).
+    pub fn qwen4_moe_dedup_bf16rt_admitted(&self, rows: usize) -> bool {
+        self.qwen4_moe_rows_bf16rt_admitted(rows)
+            && self.expert_layout == crate::Qwen4ExpertLayout::Mq4
+    }
+
     fn qwen4_moe_rows_prologue(&mut self, what: &str, rows: usize) -> HipResult<()> {
         self.bind_thread()?;
         if !self.qwen4_moe_rows_bf16rt_admitted(rows) {
