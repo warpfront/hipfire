@@ -58,6 +58,19 @@
 //!   (`qwen4_gemv_bf16_xf32_otile`) built without SLP vectorization (`compiler.rs` module
 //!   flags): without it, 7.17 spilled `_k4_rows_otile_o1_r4`..`r8`, the PM4 tape refused them
 //!   and verify windows of 4 to 8 rows ran eager.
+//!
+//! **Local rocm-merged (HIP 7.2.53211-9999)** (frozen nixpkgs ROCm 7.2.3 wrapper on the Halo
+//! host, clang 22 rocm-7.2.3; the `-9999` suffix is the nixpkgs build marker, distinct from
+//! the classic ROCm 7.2.1 line [`HIP_7_2_53211`]): the gfx1151 35B cells (F32 and Q8 GDN)
+//! passed G1/G2 with controls, the sampled law and the greedy/digest checks on the
+//! registry-pinned `qwen4-35b-a3b.mq4-xts-rtn-sym` artifact (sha256 `cbae21ee…`, verified
+//! through `hipfire pull` against the registry pin), each with this toolchain's own compile
+//! environment and gate/up pair ([`GFX1151_72N`]). The gate binaries were built from a local
+//! staging of this entry (never landed before the proofs passed, per the gate tests' own
+//! workflow); the host proof binaries were rebuilt on 2026-12-28 with identical fingerprints
+//! after a cargo environment mismatch had wiped `target/`, and the bound digests are
+//! environment-derived (the compile-inputs probe in `rdna-compute`), so the rebuild did not
+//! change them.
 
 #[cfg(test)]
 use rdna_compute::exactness_toolchain::ExactnessToolchain;
@@ -194,6 +207,37 @@ const GFX1151_716: QualifiedToolchain = QualifiedToolchain {
     objects: GFX1151_PAIR,
 };
 
+/// The `hipcc --version` first line of the local rocm-merged toolchain on the Halo host
+/// (frozen nixpkgs ROCm 7.2.3 wrapper, clang 22 rocm-7.2.3; the `-9999` suffix is the
+/// nixpkgs build marker, so this line is distinct from the classic ROCm 7.2.1 line
+/// [`HIP_7_2_53211`]).
+const HIP_7_2_53211_9999: &str = "HIP version: 7.2.53211-9999";
+
+/// Compile-input digest of the local rocm-merged toolchain for gfx1151, probed through the
+/// real load path (`Gpu::init` under the hold env that pins HIPFIRE_ROCM_PATH/HIPFIRE_HIPCC
+/// to rocm-merged and unsets HIPFIRE_HIPCC_EXTRA_FLAGS/HIP_PATH).
+const GFX1151_INPUTS_72N: &[&str] =
+    &["f81ca0212eb854a03239188edd9d6d643b7ff1a1ba32cf11300addbcb5fdd38c"];
+
+/// The gfx1151 gate/up pair as the local rocm-merged toolchain (HIP 7.2.53211-9999) builds
+/// it, read off the load's own objects through the real load path.
+const GFX1151_PAIR_72N: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+        text_sha256: "12b6ded311dc7dcda155ca4cd7a9336a794ed46ec4d65cc9985477b8b0e2cd63",
+    },
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
+        text_sha256: "498f563ca281f501a1337a50e741867306500ac4c7f6add775ff0df7570a54ab",
+    },
+];
+
+const GFX1151_72N: QualifiedToolchain = QualifiedToolchain {
+    version: HIP_7_2_53211_9999,
+    inputs: QualifiedInputs::Digests(GFX1151_INPUTS_72N),
+    objects: GFX1151_PAIR_72N,
+};
+
 /// The 35B single-device Moe lane row of the HIP 7.16 L1 receipt (object-bound).
 pub(crate) const GFX1151_HIP716_BOUND: &[QualifiedToolchain] = &[GFX1151_716];
 
@@ -208,8 +252,9 @@ const GFX1151_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     objects: &[],
 }];
 
-/// The gfx1151 35B cells: HIP 7.16 and HIP 7.17, each with its own pair.
-const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[GFX1151_716, GFX1151_717];
+/// The gfx1151 35B cells: HIP 7.16, HIP 7.17 and the local rocm-merged build
+/// (HIP 7.2.53211-9999), each with its own pair.
+const GFX1151_WITH_OBJECTS: &[QualifiedToolchain] = &[GFX1151_716, GFX1151_717, GFX1151_72N];
 
 const GFX1201_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
@@ -325,6 +370,7 @@ mod tests {
             GFX1201_INPUTS_721,
             GFX1201_INPUTS_717,
             GFX1100_INPUTS,
+            GFX1151_INPUTS_72N,
         ];
         for listed in inputs {
             assert!(!listed.is_empty() && listed.iter().all(|digest| hex(digest)));
@@ -338,6 +384,7 @@ mod tests {
             (GFX1151_PAIR_717, GFX1151_PAIR, 2),
             (GFX1201_PAIR_72, GFX1201_PAIR, 4),
             (GFX1201_PAIR_717, GFX1201_PAIR, 4),
+            (GFX1151_PAIR_72N, GFX1151_PAIR, 2),
         ] {
             assert_eq!(objects.len(), len);
             for (i, a) in objects.iter().enumerate() {
@@ -502,6 +549,49 @@ mod tests {
         assert!(with_716_pair.admitted_by(GFX1151_HIP717_BOUND).is_err());
         assert!(with_716_pair
             .admitted_by(release_toolchains("gfx1151", true))
+            .is_err());
+    }
+
+    /// The local rocm-merged toolchain (HIP 7.2.53211-9999) on gfx1151 is admitted by the
+    /// gfx1151 cells (object-bound) only: never by the env-only rows, the 7.16/7.17 lane
+    /// bounds or gfx1201; its own gate/up objects are required, the 7.16 and 7.17 pairs are
+    /// not, and the classic ROCm 7.2.1 line behind the same version digits is a different
+    /// toolchain.
+    #[test]
+    fn local72n_is_admitted_only_where_its_gates_ran() {
+        let local = ExactnessToolchain::matching(&GFX1151_72N);
+        assert_eq!(local.admitted_by(GFX1151_WITH_OBJECTS), Ok(()));
+        assert_eq!(
+            local.admitted_by(release_toolchains("gfx1151", true)),
+            Ok(())
+        );
+        assert!(local
+            .admitted_by(release_toolchains("gfx1151", false))
+            .is_err());
+        assert!(local.admitted_by(GFX1151_HIP716_BOUND).is_err());
+        assert!(local.admitted_by(GFX1151_HIP717_BOUND).is_err());
+        for bind in [false, true] {
+            assert!(local
+                .admitted_by(release_toolchains("gfx1201", bind))
+                .is_err());
+        }
+        // The classic ROCm 7.2.1 toolchain shares the version digits but not the line.
+        let classic_721 = ExactnessToolchain::matching(&release_toolchains("gfx1201", true)[2]);
+        assert!(classic_721.admitted_by(GFX1151_WITH_OBJECTS).is_err());
+        // Our own objects are required: the 7.16 pair and the 7.17 pair under our version
+        // line and environment are refused.
+        for pair in [GFX1151_PAIR, GFX1151_PAIR_717] {
+            let with_other_pair = pair.iter().fold(local.clone(), |identity, object| {
+                identity.with_object(object.module, Ok(object.text_sha256.to_owned()))
+            });
+            assert!(with_other_pair.admitted_by(GFX1151_WITH_OBJECTS).is_err());
+        }
+        // And our entry does not admit the 7.16/7.17 identities (version line differs).
+        assert!(release_identity("gfx1151")
+            .admitted_by(&[GFX1151_72N])
+            .is_err());
+        assert!(ExactnessToolchain::matching(&GFX1151_717)
+            .admitted_by(&[GFX1151_72N])
             .is_err());
     }
 }
