@@ -694,10 +694,17 @@ fn dispatch_lanes<'a>(
 /// The MLA layer `mi` over packed lanes (HIPF-1819): ONE set of weight
 /// projections over all packed rows (q_a/kv_a/g, the q norm, q_b, and one
 /// shared `kv_b` expansion on the decompressed route), then the per-lane cache
-/// write, gather, mirror scatter and attention. Each lane's cache rows, mirror
-/// rows and attention output are byte-identical to the singleton [`mla_steps`]
-/// call over that lane's rows; the Q8 and BF16 mirror formats and the absorbed
-/// route past the mirror budget are preserved.
+/// write, gather, mirror scatter and attention.
+///
+/// The projections read the same rows the singleton [`mla_steps`] call would
+/// read (equal projection inputs), but their route follows the packed TOTAL
+/// (`rows_route(arch, total)`), not each lane's own row count. On gfx1151 two
+/// AR rows together take `Prefill` where each singleton call takes `Decode`,
+/// so the projected bytes, and with them the cache rows, mirror rows and
+/// attention output, are NOT byte-identical to the singleton calls in
+/// general; an exact mode needs its own route and none is claimed here. The
+/// Q8 and BF16 mirror formats and the absorbed route past the mirror budget
+/// are preserved.
 ///
 /// The lanes must pack their rows disjointly; the total must fit the scratch
 /// planes (`scratch.rows`) and the decompression tile ([`MLA_TILE_ROWS`]).
@@ -808,14 +815,17 @@ pub(crate) fn mla_lane_steps<'a>(
             }),
         ]);
     }
+    // `attention_route` at 1 row selects no multi-row route, so it returns
+    // the base route; each lane's own multi-row route comes from
+    // `decode_exact_max`. `dl` moves here: no later step needs it.
     steps.extend([
         Step::LatentAttention(LatentAttentionOp::AttentionLanes {
             geometry,
-            lanes: dl.clone(),
+            lanes: dl,
             q: &scratch.mla_q,
             y: &scratch.mla_attn,
             scale: raon_mla_scale(&geometry),
-            route: work.mla.attention_route_base(mla_route, mi)?,
+            route: work.mla.attention_route(mla_route, mi, 1)?,
             decode_exact_max: rows_exact_max(arch),
             rows: total,
         }),
@@ -956,5 +966,67 @@ mod tests {
             ffn_plan(RowsRoute::Decode, 1),
             (GroupedMoeProtocol::Indexed, false, 1)
         );
+    }
+
+    /// HIPF-2000 S1: the packed-lane builder's lane descriptors carry each
+    /// lane's own row start, host position and state buffers (the P1/P2
+    /// call-site mutants changed exactly these).
+    #[test]
+    fn dispatch_lanes_carries_each_lanes_own_state() {
+        let s0 = RaonState::new_for_test(0, 64, Some((32, false)));
+        let s1 = RaonState::new_for_test(1, 64, Some((32, true)));
+        let lanes = [
+            MlaLane {
+                row_start: 0,
+                state: &s0,
+                start: 7,
+                rows: 2,
+            },
+            MlaLane {
+                row_start: 2,
+                state: &s1,
+                start: 3,
+                rows: 1,
+            },
+        ];
+        let dl = dispatch_lanes(&lanes, 1, MlaRoute::Decompressed).expect("decompressed lanes");
+        assert_eq!(dl.len(), 2);
+        // Each lane keeps its own packed row start.
+        assert_eq!(dl[0].row_start, 0);
+        assert_eq!(dl[1].row_start, 2);
+        // Each lane keeps its own host position and row count.
+        assert_eq!(dl[0].cache.host_pos, Some(7));
+        assert_eq!(dl[1].cache.host_pos, Some(3));
+        assert_eq!(dl[0].cache.capacity_rows, 64);
+        assert!(matches!(dl[0].range, RowRange::NewRows { count: 2 }));
+        assert!(matches!(dl[1].range, RowRange::NewRows { count: 1 }));
+        // Each lane addresses its OWN state's buffers.
+        assert_eq!(dl[0].cache.rows.buf.as_ptr(), s0.mla_cache[1].buf.as_ptr());
+        assert_eq!(dl[1].cache.rows.buf.as_ptr(), s1.mla_cache[1].buf.as_ptr());
+        assert_eq!(dl[0].cache.pos.buf.as_ptr(), s0.seq_len.buf.as_ptr());
+        assert_eq!(dl[1].cache.pos.buf.as_ptr(), s1.seq_len.buf.as_ptr());
+        let m0 = dl[0].mirror.expect("lane 0 mirror");
+        let m1 = dl[1].mirror.expect("lane 1 mirror");
+        let sm0 = s0.expanded_mirror().expect("state 0 mirror");
+        let sm1 = s1.expanded_mirror().expect("state 1 mirror");
+        assert_eq!(m0.knope.buf.as_ptr(), sm0.knope[1].buf.as_ptr());
+        assert_eq!(m0.vmir.buf.as_ptr(), sm0.vmir[1].buf.as_ptr());
+        assert_eq!(m0.capacity_rows, 32);
+        assert!(!m0.q8);
+        assert_eq!(m1.knope.buf.as_ptr(), sm1.knope[1].buf.as_ptr());
+        assert_eq!(m1.vmir.buf.as_ptr(), sm1.vmir[1].buf.as_ptr());
+        assert!(m1.q8);
+        // The absorbed route builds no mirror.
+        let dl = dispatch_lanes(&lanes, 1, MlaRoute::Absorbed).expect("absorbed lanes");
+        assert!(dl.iter().all(|l| l.mirror.is_none()));
+        // The decompressed route refuses a state without a backed mirror.
+        let s2 = RaonState::new_for_test(2, 64, None);
+        let lanes = [MlaLane {
+            row_start: 0,
+            state: &s2,
+            start: 0,
+            rows: 1,
+        }];
+        assert!(dispatch_lanes(&lanes, 0, MlaRoute::Decompressed).is_err());
     }
 }
