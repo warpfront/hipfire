@@ -388,8 +388,10 @@ fn qwen35_auto_text(
 /// Whether `auto` runs a Muse Glimmer (arch 14) load on the engine: the AR
 /// route on one device, without a drafter. `glimmer_drafter` is `None` for
 /// another family, else whether the bundle holds the 1.0 DFlash drafter. A
-/// DFlash load (1.0 drafter, or the 1.5 DFlash-2 speculator) keeps its own
-/// loop: its window lanes have not passed the lane gate (HIPF-1364).
+/// DFlash load stays out: its window lanes have not passed the lane gate
+/// (HIPF-1364). The 1.0 drafter's turns keep the legacy loop; the 1.5
+/// DFlash-2 speculative turns run the engine spec loop under every
+/// `generation.engine_loop` value (HIPF-1623), and their AR turns keep legacy.
 fn glimmer_auto_ar(
     glimmer_drafter: Option<bool>,
     has_speculator: bool,
@@ -413,7 +415,7 @@ fn glimmer_auto_ar(
 /// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
 /// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
 /// Muse Glimmer AR joins on gfx1151 only (HIPF-1287, lanes HIPF-1395); a
-/// DFlash load keeps its own loop.
+/// DFlash load does not ([`glimmer_auto_ar`]).
 #[allow(clippy::too_many_arguments)]
 fn auto_runs_engine(
     gemma4: bool,
