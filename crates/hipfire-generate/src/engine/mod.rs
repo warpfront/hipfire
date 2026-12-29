@@ -232,8 +232,8 @@ struct AutoLoopLoad<'a> {
     deepseek4: Option<(bool, bool)>,
     /// [`qwen35_auto_text`] of the load.
     qwen35_text: bool,
-    /// [`glimmer_auto_ar`] of the load.
-    glimmer_ar: bool,
+    /// `Some((bundle drafter, single device))` for a Muse Glimmer load.
+    glimmer: Option<(bool, bool)>,
 }
 
 /// Pure carrier- and route-selection wiring for [`select_auto_loop`].
@@ -252,6 +252,9 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             load.has_speculator,
         );
         let dots_ocr_text_ar = dots_ocr_auto_ar(load.is_dots_ocr, load.has_speculator);
+        let glimmer_ar = load.glimmer.is_some_and(|(drafter, single_device)| {
+            glimmer_auto_ar(Some(drafter), load.has_speculator, single_device)
+        });
         auto_runs_engine(
             load.is_gemma4,
             load.is_maple,
@@ -262,7 +265,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             dots_ocr_text_ar,
             load.lfm2_text,
             load.qwen35_text,
-            load.glimmer_ar,
+            glimmer_ar,
         )
     })
 }
@@ -303,11 +306,9 @@ fn auto_loop_for_model(
             deepseek4: m
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
-            glimmer_ar: glimmer_auto_ar(
-                m.muse_glimmer().map(|b| b.drafter.is_some()),
-                m.speculator.is_some(),
-                m.pp <= 1 && m.ep.is_none(),
-            ),
+            glimmer: m
+                .muse_glimmer()
+                .map(|b| (b.drafter.is_some(), m.pp <= 1 && m.ep.is_none())),
             qwen35_text: qwen35_auto_text(
                 m.qwen35().is_some(),
                 m.pp <= 1 && m.ep.is_none(),
@@ -387,11 +388,16 @@ fn qwen35_auto_text(
 
 /// Whether `auto` runs a Muse Glimmer (arch 14) load on the engine: the AR
 /// route on one device, without a drafter. `glimmer_drafter` is `None` for
-/// another family, else whether the bundle holds the 1.0 DFlash drafter. A
-/// DFlash load stays out: its window lanes have not passed the lane gate
-/// (HIPF-1364). The 1.0 drafter's turns keep the legacy loop; the 1.5
-/// DFlash-2 speculative turns run the engine spec loop under every
-/// `generation.engine_loop` value (HIPF-1623), and their AR turns keep legacy.
+/// another family, else whether the bundle holds the 1.0 DFlash drafter.
+/// Each excluded load has its own reason:
+/// - the 1.0 DFlash drafter: singleton only by Björn's decision (D37g10,
+///   HIPF-2078); its turns keep the legacy loop;
+/// - the 1.5 DFlash-2 speculator: its window lanes have not passed the lane
+///   gate (HIPF-1364); its speculative turns run the engine spec loop under
+///   every `generation.engine_loop` value (HIPF-1623), its AR turns keep legacy;
+/// - several devices: no Glimmer lane receipt (the carrier refuses `pp` > 1).
+///
+/// Another GPU arch has no Glimmer lane receipt ([`auto_runs_engine`]).
 fn glimmer_auto_ar(
     glimmer_drafter: Option<bool>,
     has_speculator: bool,
@@ -1816,7 +1822,7 @@ mod tests {
             qwen4_profile: None,
             deepseek4: None,
             qwen35_text: false,
-            glimmer_ar: false,
+            glimmer: None,
         };
 
         for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
@@ -1890,7 +1896,7 @@ mod tests {
             assert_eq!(
                 auto_loop_for_load(
                     Some(AutoLoopLoad {
-                        glimmer_ar: true,
+                        glimmer: Some((false, true)),
                         ..plain(14)
                     }),
                     gpu_arch
@@ -1898,6 +1904,36 @@ mod tests {
                 gpu_arch == "gfx1151",
                 "Muse Glimmer AR {gpu_arch}"
             );
+            for (load, what) in [
+                (
+                    AutoLoopLoad {
+                        glimmer: Some((false, true)),
+                        has_speculator: true,
+                        ..plain(14)
+                    },
+                    "1.5 DFlash-2 speculator",
+                ),
+                (
+                    AutoLoopLoad {
+                        glimmer: Some((true, true)),
+                        has_speculator: true,
+                        ..plain(14)
+                    },
+                    "1.0 DFlash drafter",
+                ),
+                (
+                    AutoLoopLoad {
+                        glimmer: Some((false, false)),
+                        ..plain(14)
+                    },
+                    "multi-device",
+                ),
+            ] {
+                assert!(
+                    !auto_loop_for_load(Some(load), gpu_arch),
+                    "Muse Glimmer {what} {gpu_arch}"
+                );
+            }
 
             // Gemma 4, Maple-Preview (gfx1151 only), Qwen4 Flash-Next and gated DeepSeek4 AR.
             assert!(auto_loop_for_load(
