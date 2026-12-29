@@ -2246,6 +2246,33 @@ mod lane_validate_tests {
     }
 
     #[test]
+    fn lanes_refuse_a_partial_overlap_and_accept_adjacent_buffers() {
+        // Lane 1's V mirror starts inside lane 0's K_nope mirror (not at its
+        // start), then exactly at its end: a start-equality check accepts the
+        // first, an inclusive range check refuses the second.
+        let (b0, b1) = (lane_bufs(0, 8), lane_bufs(1, 8));
+        let (k0, k0_end) = tensor_bytes(&b0.knope);
+        let v_elems = 8 * G.n_heads * G.v_dim;
+        let inside = bf16(k0 + 2, v_elems);
+        let adjacent = bf16(k0_end, v_elems);
+        let projected = f32(0x5000_2000, 2 * G.n_heads * (G.nope + G.v_dim));
+        let op = |vmir: &GpuTensor| {
+            let mut l1 = lane(1, 1, &b1, 8, 0);
+            l1.mirror.as_mut().expect("lane mirror").vmir = vmir;
+            LatentAttentionOp::DecompressLanes {
+                geometry: G,
+                lanes: vec![lane(0, 1, &b0, 8, 4), l1],
+                projected: &projected,
+                rows: 2,
+            }
+            .validate()
+            .is_ok()
+        };
+        assert!(!op(&inside));
+        assert!(op(&adjacent));
+    }
+
+    #[test]
     fn absorbed_lanes_workspace_uses_the_latent_width() {
         // The absorbed route attends in latent space: its value view is
         // `latent` wide, so the split-KV workspace planes are

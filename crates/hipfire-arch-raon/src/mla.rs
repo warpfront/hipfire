@@ -189,6 +189,28 @@ struct AbsorbWork {
     packed: Vec<GpuTensor>,
 }
 
+#[cfg(test)]
+impl RaonMlaWork {
+    /// A host-only MLA work for CPU tests of the step builders (HIPF-2066
+    /// S1). `rows_exact_max` is the row-exact width the load would resolve
+    /// for the device. Metadata only; never pass it to a HIP call.
+    pub(crate) fn new_for_test(rows_exact_max: usize) -> Self {
+        Self {
+            policy: MlaPolicy {
+                mirror_q8: true,
+                mirror_q8_forced: false,
+            },
+            split_ws: crate::state::fake_state_tensor(11, 0),
+            rows_exact_max,
+            absorb: AbsorbWork {
+                q_abs: crate::state::fake_state_tensor(11, 1),
+                z: crate::state::fake_state_tensor(11, 2),
+                packed: Vec::new(),
+            },
+        }
+    }
+}
+
 impl RaonMlaWork {
     /// Allocate for at most `rows` rows per call. Reads the route controls.
     pub fn new(gpu: &mut Gpu, cfg: &RaonConfig, rows: usize) -> Result<Self, String> {

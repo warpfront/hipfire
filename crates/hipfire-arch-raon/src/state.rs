@@ -1842,6 +1842,27 @@ macro_rules! scratch_buffers {
                 $( let $name = scratch_view(&slab, it.next().expect("scratch plan/field count")); )+
                 Self { rows, $( $name, )+ slab, plan }
             }
+
+            /// A host-only scratch set for CPU tests of the step builders
+            /// (HIPF-2066 S1): every plane is a fake buffer at its own
+            /// address. Metadata only; never pass it to a HIP call.
+            #[cfg(test)]
+            pub(crate) fn new_for_test(rows: usize) -> Self {
+                let plan =
+                    scratch_plan(&RaonStateDims::raon(), rows).expect("raon scratch plan");
+                let mut n = 0usize;
+                let mut fake = || {
+                    let t = fake_state_tensor(9, n);
+                    n += 1;
+                    t
+                };
+                Self {
+                    rows,
+                    slab: fake(),
+                    plan,
+                    $( $name: fake(), )+
+                }
+            }
         }
     };
 }
@@ -1949,7 +1970,7 @@ impl RaonPrefillScratch {
 /// A fake host-only tensor at its own address for the CPU test state
 /// (HIPF-2000 S1). Metadata only; never pass it to a HIP call.
 #[cfg(test)]
-fn fake_state_tensor(tag: usize, n: usize) -> GpuTensor {
+pub(crate) fn fake_state_tensor(tag: usize, n: usize) -> GpuTensor {
     let mut t = GpuTensor::null_for_test();
     let ptr = 0x1000_0000usize + tag * 0x100_0000 + n * 0x1_0000;
     t.buf = unsafe { hip_bridge::DeviceBuffer::from_raw(ptr as *mut std::ffi::c_void, 0x1_0000) };

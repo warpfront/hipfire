@@ -78,6 +78,100 @@ pub struct RaonWork {
     pub(crate) site_tiers: RaonSiteTiers,
 }
 
+#[cfg(test)]
+impl RaonWork {
+    /// A host-only work set for CPU tests of the step builders (HIPF-2066
+    /// S1): every module buffer is a fake tensor at its own address, and the
+    /// MLA work takes the row-exact width the load would resolve for the
+    /// device. Metadata only; never pass it to a HIP call.
+    pub(crate) fn new_for_test(cfg: &RaonConfig, rows: usize, mla_rows_exact_max: usize) -> Self {
+        let fake = crate::state::fake_state_tensor;
+        Self {
+            rows,
+            mhc_shape: RaonMhcShape {
+                streams: cfg.mhc_streams,
+                width: cfg.hidden,
+                post_factor: cfg.mhc_post_factor,
+                selector_eps: cfg.mhc_selector_eps,
+                ..RaonMhcShape::raon_mini()
+            },
+            mhc: RaonMhcWork::new_for_test(),
+            rda_geom: RdaGeometry {
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                conv_kernel: cfg.rda_conv_kernel,
+                rms_eps: cfg.rms_eps,
+                norm_eps: cfg.qk_l2_eps,
+                gate_lower_bound: cfg.rda_gate_lower_bound.unwrap_or(-5.0),
+                round_bf16: true,
+            },
+            rda: RdaScratch {
+                max_rows: rows,
+                qconv: fake(12, 0),
+                kconv: fake(12, 1),
+                vconv: fake(12, 2),
+                q: fake(12, 3),
+                k: fake(12, 4),
+                vprime: fake(12, 5),
+                log_alpha: fake(12, 6),
+                beta: fake(12, 7),
+                y: fake(12, 8),
+                chunk: None,
+            },
+            moe_dims: RaonMoeDims {
+                hidden: cfg.hidden,
+                n_experts: cfg.n_experts,
+                top_k: cfg.top_k,
+                logical_mi: cfg.moe_inter,
+                down_k: cfg.moe_down_k,
+                dense_mi: cfg.dense_inter,
+                gate_beta: cfg.situ_beta,
+                value_beta: cfg.situ_linear_beta,
+                router_eps: cfg.router_eps,
+                router_scale: cfg.routed_scale,
+                tiers: RaonSiteTiers::ALL_F16,
+            },
+            moe: RaonMoeScratch {
+                max_rows: rows,
+                router_logits: fake(13, 0),
+                topk_indices: fake(13, 1),
+                topk_weights: fake(13, 2),
+                x_rot: fake(13, 3),
+                act: fake(13, 4),
+                rot: fake(13, 5),
+                down_rows: fake(13, 6),
+                indexed_gate: fake(13, 7),
+                indexed_up: fake(13, 8),
+                gate_up_rows: fake(13, 9),
+                expert_token_counts: fake(13, 10),
+                expert_offsets: fake(13, 11),
+                sorted_slot_index: fake(13, 12),
+                expert_tile_ids: fake(13, 13),
+                inverse_perm: fake(13, 14),
+                shared_gate: fake(13, 15),
+                shared_up: fake(13, 16),
+                shared_act: fake(13, 17),
+                shared_rot: fake(13, 18),
+                shared_out: fake(13, 19),
+                shared_tables: fake(13, 20),
+                shared_table_cache: hipfire_dispatch::pipeline::SingleExpertTableCache::new(),
+            },
+            dense: RaonDenseScratch {
+                max_rows: rows,
+                x_rot: fake(14, 0),
+                gate_out: fake(14, 1),
+                up_out: fake(14, 2),
+                act: fake(14, 3),
+                rot: fake(14, 4),
+                tables: fake(14, 5),
+                table_cache: hipfire_dispatch::pipeline::SingleExpertTableCache::new(),
+            },
+            mla: RaonMlaWork::new_for_test(mla_rows_exact_max),
+            site_tiers: RaonSiteTiers::ALL_F16,
+        }
+    }
+}
+
 impl RaonWork {
     /// Install the load-resolved effective prefill tier of every site (bundle load, once). The
     /// FFN sites are carried to the MoE/dense programs through the dims; the mixer sites are
