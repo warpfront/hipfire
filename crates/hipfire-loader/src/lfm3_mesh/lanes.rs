@@ -227,7 +227,83 @@ impl LaneStateFamily for Lfm3Bundle {
 
 #[cfg(test)]
 mod tests {
-    use super::{restore_rows, supports_engine_formats, DType, EmbeddingFormat};
+    use super::{
+        restore_rows, supports_engine_formats, supports_engine_lanes, DType, EmbeddingFormat,
+    };
+    use crate::lfm3::lfm3::{
+        AttnWeights, ConvWeights, DenseFfn, Lfm3LayerWeights, Lfm3Weights, Mixer,
+    };
+    use hipfire_runtime::llama::WeightTensor;
+    use rdna_compute::GpuTensor;
+
+    fn dummy_tensor(dtype: DType) -> GpuTensor {
+        GpuTensor {
+            // SAFETY: admission reads only dtype metadata, never the buffer.
+            buf: unsafe { hip_bridge::DeviceBuffer::metadata_only(std::ptr::null_mut(), 0) },
+            shape: vec![1],
+            dtype,
+        }
+    }
+
+    fn dummy_weight(dtype: DType) -> WeightTensor {
+        WeightTensor {
+            buf: dummy_tensor(dtype),
+            gpu_dtype: dtype,
+            m: 1,
+            k: 1,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        }
+    }
+
+    fn dummy_ffn() -> DenseFfn {
+        DenseFfn {
+            w1: dummy_weight(DType::F32),
+            w3: dummy_weight(DType::F32),
+            w2: dummy_weight(DType::F32),
+        }
+    }
+
+    fn dummy_layer(mixer: Mixer) -> Lfm3LayerWeights {
+        Lfm3LayerWeights {
+            operator_norm: dummy_tensor(DType::F32),
+            ffn_norm: dummy_tensor(DType::F32),
+            post_operator_norm: None,
+            post_ffn_norm: None,
+            mixer,
+            ffn: dummy_ffn(),
+        }
+    }
+
+    fn synthetic_weights() -> Lfm3Weights {
+        Lfm3Weights {
+            embed: dummy_tensor(DType::F32),
+            embed_format: EmbeddingFormat::F32,
+            embedding_norm: dummy_tensor(DType::F32),
+            lm_head: dummy_weight(DType::F32),
+            layers: vec![
+                dummy_layer(Mixer::Conv(ConvWeights {
+                    in_proj: dummy_weight(DType::F32),
+                    conv_weight: dummy_tensor(DType::F32),
+                    out_proj: dummy_weight(DType::F32),
+                    conv_state_idx: 0,
+                })),
+                dummy_layer(Mixer::Attention(AttnWeights {
+                    wq: dummy_weight(DType::F32),
+                    wk: dummy_weight(DType::F32),
+                    wv: dummy_weight(DType::F32),
+                    wo: dummy_weight(DType::F32),
+                    q_norm: dummy_tensor(DType::F32),
+                    k_norm: dummy_tensor(DType::F32),
+                    gate_proj: dummy_weight(DType::F32),
+                    kv_idx: 0,
+                })),
+            ],
+        }
+    }
 
     #[test]
     fn engine_lanes_require_supported_gemm_and_embedding_formats() {
@@ -253,6 +329,46 @@ mod tests {
             EmbeddingFormat::Ggml(DType::Q8_0),
             [DType::Q8_0]
         ));
+    }
+
+    #[test]
+    fn engine_lanes_walk_all_lfm3_projection_weights() {
+        let mut weights = synthetic_weights();
+        assert!(supports_engine_lanes(&weights));
+        macro_rules! rejects_f16 {
+            ($projection:expr) => {{
+                $projection.gpu_dtype = DType::F16;
+                assert!(
+                    !supports_engine_lanes(&weights),
+                    "{}",
+                    stringify!($projection)
+                );
+                $projection.gpu_dtype = DType::F32;
+            }};
+        }
+        rejects_f16!(weights.lm_head);
+        rejects_f16!(weights.layers[1].ffn.w1);
+        rejects_f16!(weights.layers[1].ffn.w3);
+        rejects_f16!(weights.layers[1].ffn.w2);
+        fn conv(weights: &mut Lfm3Weights) -> &mut ConvWeights {
+            let Mixer::Conv(conv) = &mut weights.layers[0].mixer else {
+                unreachable!()
+            };
+            conv
+        }
+        fn attn(weights: &mut Lfm3Weights) -> &mut AttnWeights {
+            let Mixer::Attention(attn) = &mut weights.layers[1].mixer else {
+                unreachable!()
+            };
+            attn
+        }
+        rejects_f16!(conv(&mut weights).in_proj);
+        rejects_f16!(conv(&mut weights).out_proj);
+        rejects_f16!(attn(&mut weights).wq);
+        rejects_f16!(attn(&mut weights).wk);
+        rejects_f16!(attn(&mut weights).wv);
+        rejects_f16!(attn(&mut weights).wo);
+        rejects_f16!(attn(&mut weights).gate_proj);
     }
 
     #[test]

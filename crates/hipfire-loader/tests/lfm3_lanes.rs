@@ -8,6 +8,7 @@ use hipfire_loader::Lfm3Bundle;
 use hipfire_runtime::{
     arch_model::ArchModel,
     batch_exact::class_row_exact,
+    llama::argmax,
     mesh_family::{DecodeOut, LanePick, MeshFamily, MeshLanes, MeshRequest, MeshRunner},
     multi_gpu::Gpus,
 };
@@ -36,15 +37,6 @@ struct LaneTrace {
     states: Vec<[u8; 32]>,
 }
 
-fn argmax(row: &[f32]) -> u32 {
-    row.iter()
-        .enumerate()
-        .rev()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .expect("non-empty logits")
-        .0 as u32
-}
-
 fn state_digest(gpu: &Gpu, state: &Lfm3State) -> [u8; 32] {
     let mut hash = Sha256::new();
     assert!(state.kv.quant_q8);
@@ -71,15 +63,34 @@ fn assert_logits_equal(actual: &[f32], expected: &[f32], label: &str) {
 
 fn assert_logits_close(actual: &[f32], expected: &[f32], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: logits width");
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        let tolerance = LOGIT_ABS_TOL + LOGIT_REL_TOL * actual.abs().max(expected.abs());
+    let mut max_abs = 0.0_f32;
+    let mut max_rel = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    let mut worst = (0.0_f32, 0);
+    for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
         assert!(
-            actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= tolerance,
-            "{label}: logits differ at {index}: actual={actual}, expected={expected}, \
-             error={}, tolerance={tolerance}",
-            (actual - expected).abs()
+            a.is_finite() && b.is_finite(),
+            "{label}: non-finite logit at {index}: {a}, {b}"
         );
+        let error = (a - b).abs();
+        let scale = a.abs().max(b.abs());
+        max_abs = max_abs.max(error);
+        if scale > 0.0 {
+            max_rel = max_rel.max(error / scale);
+        }
+        sum_sq += f64::from(error).powi(2);
+        let ratio = error / (LOGIT_ABS_TOL + LOGIT_REL_TOL * scale);
+        if ratio > worst.0 {
+            worst = (ratio, index);
+        }
     }
+    let rms = (sum_sq / actual.len() as f64).sqrt();
+    let (ratio, index) = worst;
+    eprintln!("{label}: max_abs={max_abs:e} max_rel={max_rel:e} rms={rms:e} ratio={ratio:e} index={index} actual={} expected={}", actual[index], expected[index]);
+    assert!(
+        ratio <= 1.0,
+        "{label}: logit {index} exceeds tolerance by a factor of {ratio}"
+    );
 }
 
 fn assert_state_equal(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State, label: &str) {
