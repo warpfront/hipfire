@@ -3468,7 +3468,10 @@ impl Qwen4LaneStore {
         self.sampled = on;
         if on {
             if self.logits.is_some() {
-                let rows = self.spec.as_ref().map_or(1, |spec| spec.config.k + 1);
+                let rows = self
+                    .spec
+                    .as_ref()
+                    .map_or(self.external_rows.max(1), |spec| spec.config.k + 1);
                 self.sample_host.reserve_hint(rows.saturating_mul(vocab));
             }
         } else {

@@ -930,6 +930,15 @@ impl LaneMeshExecutor for LocalLaneRank<'_> {
                 // An external-verify lane: the head-free target half.
                 let window = prepare_target_only(bundle, gpu, &mut *lane, d, vl, first)
                     .map_err(rank_error)?;
+                if let Some(naive) = &flight.naive[i] {
+                    if d.emitted != naive.committed || d.accepted != naive.accepted {
+                        return Err(rank_error(format!(
+                            "sampled Verify lane {epoch:?}: the root decided {:?} (accepted {}) \
+                             but the naive window is {:?} (accepted {})",
+                            d.emitted, d.accepted, naive.committed, naive.accepted
+                        )));
+                    }
+                }
                 if let Some(w) = lane.window.as_mut() {
                     w.prepared = Some(PreparedRankLane::TargetOnly(window));
                 }

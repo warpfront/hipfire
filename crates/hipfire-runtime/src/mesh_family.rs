@@ -532,10 +532,16 @@ pub trait MeshLanes {
     ) -> bool {
         self.windows() == drafter.is_some()
     }
-    /// Whether a sampled speculative request may park into a window lane
-    /// (the lane continues its seeded stream).
+    /// Whether an unseeded sampled speculative request may park into a window
+    /// lane.
     fn sampled_windows(&self) -> bool {
         false
+    }
+    /// Whether a client-seeded sampled speculative request may park into a
+    /// window lane (the lane continues the singleton's seeded stream).
+    /// Defaults to [`Self::sampled_windows`].
+    fn seeded_sampled_windows(&self) -> bool {
+        self.sampled_windows()
     }
     /// Whether a window lane's drafter serves `config` as the resident one
     /// does: a request it declines stays resident instead of failing at its

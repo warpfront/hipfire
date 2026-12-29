@@ -522,8 +522,19 @@ impl Dflash2Speculator {
         self.config.feature_width()
     }
 
-    fn sampled(&self) -> bool {
+    pub fn sampled(&self) -> bool {
         self.request.temp > 1e-6
+    }
+
+    pub fn request_config(&self) -> &SpecRequestConfig {
+        &self.request
+    }
+
+    /// The drafter's per-request AR xorshift32 RNG state (`configure_request`
+    /// seeds it from `cfg.rng_seed`; DFlash2 does not update the global host
+    /// sampler RNG).
+    pub fn ar_rng_state(&self) -> u32 {
+        self.ar_state
     }
 
     fn sample_spec(&self) -> SampleSpec {
@@ -1827,8 +1838,9 @@ impl Dflash2Lane {
 }
 
 impl Dflash2Speculator {
-    /// Move the greedy request's draft context into a lane. The speculator
-    /// takes the lane's scratch so it can continue with an empty context.
+    /// Move a neutral (penalty-free) greedy or sampled request's draft context
+    /// into a lane. The speculator takes the lane's scratch so it can continue
+    /// with an empty context.
     pub fn take_lane(
         &mut self,
         gpu: &mut Gpu,
@@ -1875,8 +1887,8 @@ impl Dflash2Speculator {
     }
 
     fn check_lane_context(&self, position: usize) -> Result<(), String> {
-        if self.sampled() || self.request.penalties_active() {
-            return Err("Dflash2Speculator: only a greedy neutral request drafts in a lane".into());
+        if self.request.penalties_active() {
+            return Err("Dflash2Speculator: only a penalty-free request drafts in a lane".into());
         }
         self.check_host_rows(position)?;
         if self.host_tokens.len() != position {
@@ -2183,7 +2195,6 @@ fn truncate_lane_context(
 
 #[allow(clippy::too_many_arguments)]
 fn lane_context_is_parkable(
-    sampled: bool,
     penalized: bool,
     row_elems: usize,
     rows_len: usize,
@@ -2192,8 +2203,7 @@ fn lane_context_is_parkable(
     position: usize,
     keep: usize,
 ) -> bool {
-    !sampled
-        && !penalized
+    !penalized
         && row_elems > 0
         && rows_len % row_elems == 0
         && host_base.checked_add(rows_len / row_elems) == Some(position)
@@ -2203,11 +2213,10 @@ fn lane_context_is_parkable(
 }
 
 impl Dflash2Speculator {
-    /// Whether this greedy, neutral context is aligned for a lane at
+    /// Whether this neutral (penalty-free) context is aligned for a lane at
     /// `position` that keeps (rewinds to) its first `keep` rows.
     pub fn can_park_lane(&self, position: usize, keep: usize) -> bool {
         lane_context_is_parkable(
-            self.sampled(),
             self.request.penalties_active(),
             self.row_elems(),
             self.target_hidden_host.len(),
@@ -2704,34 +2713,17 @@ mod tests {
     }
 
     #[test]
-    fn lane_parking_requires_a_greedy_neutral_aligned_context() {
-        assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20, 20));
-        assert!(lane_context_is_parkable(
-            false, false, 4, 12, 17, 20, 20, 20
-        ));
-        assert!(!lane_context_is_parkable(
-            true, false, 4, 12, 17, 20, 20, 20
-        ));
-        assert!(!lane_context_is_parkable(
-            false, true, 4, 12, 17, 20, 20, 20
-        ));
-        assert!(!lane_context_is_parkable(
-            false, false, 4, 11, 17, 20, 20, 20
-        ));
-        assert!(!lane_context_is_parkable(
-            false, false, 4, 12, 17, 19, 20, 20
-        ));
+    fn lane_parking_requires_a_neutral_aligned_context() {
+        assert!(lane_context_is_parkable(false, 4, 0, 20, 20, 20, 20));
+        assert!(lane_context_is_parkable(false, 4, 12, 17, 20, 20, 20));
+        assert!(!lane_context_is_parkable(true, 4, 12, 17, 20, 20, 20));
+        assert!(!lane_context_is_parkable(false, 4, 11, 17, 20, 20, 20));
+        assert!(!lane_context_is_parkable(false, 4, 12, 17, 19, 20, 20));
         // A record that keeps a mark below the trimmed rows' base cannot
         // rewind to it (HIPF-868).
-        assert!(lane_context_is_parkable(
-            false, false, 4, 12, 17, 20, 20, 17
-        ));
-        assert!(!lane_context_is_parkable(
-            false, false, 4, 12, 17, 20, 20, 16
-        ));
-        assert!(!lane_context_is_parkable(
-            false, false, 4, 12, 17, 20, 20, 21
-        ));
+        assert!(lane_context_is_parkable(false, 4, 12, 17, 20, 20, 17));
+        assert!(!lane_context_is_parkable(false, 4, 12, 17, 20, 20, 16));
+        assert!(!lane_context_is_parkable(false, 4, 12, 17, 20, 20, 21));
     }
 
     /// A session reuse keeps the host rows only when they were committed for
