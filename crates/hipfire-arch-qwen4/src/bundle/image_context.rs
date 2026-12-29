@@ -651,6 +651,16 @@ mod tests {
         assert!(image_rows_from_plan(&prompt, &plan, 6 * HIDDEN, HIDDEN, n - 1).is_err());
         // Six whole rows and a partial row: the whole-row count still matches.
         assert!(image_rows_from_plan(&prompt, &plan, 6 * HIDDEN + 1, HIDDEN, n).is_err());
+        // A prompt that fails a bound and a plan check gets the bound error:
+        // five whole rows for six slots, or no three-axis positions.
+        for (numel, context, mrope) in [(5 * HIDDEN + 1, n, true), (6 * HIDDEN, n - 1, false)] {
+            let plan = plan_for(&prompt, vec![whole_span()], mrope);
+            let error = image_rows_from_plan(&prompt, &plan, numel, HIDDEN, context).unwrap_err();
+            assert!(
+                error.to_string().contains("context length is invalid"),
+                "{error}"
+            );
+        }
         assert_eq!(
             image_rows_from_plan(&prompt, &plan, 6 * HIDDEN, HIDDEN, n).unwrap(),
             (2, 6)
