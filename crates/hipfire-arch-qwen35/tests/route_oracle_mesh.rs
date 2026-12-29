@@ -105,7 +105,8 @@ use hipfire_arch_qwen35::qwen35::{
 };
 use hipfire_runtime::ep::ensure_rank_streams;
 use hipfire_runtime::hfq::HfqFile;
-use hipfire_runtime::llama::{KvCache, KvCacheExt, VMode};
+use hipfire_runtime::kv_mode::KvMode;
+use hipfire_runtime::llama::{KvCache, KvCacheExt, KvDims, KvLayers, VMode};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_runtime::tp_shard::{ExpertAssign, ShardConfig};
@@ -1472,7 +1473,7 @@ struct EpMesh {
     partials: Vec<GpuTensor>,
 }
 
-fn load_ep_mesh(test: &str, path: &str, tp: usize) -> Option<EpMesh> {
+fn load_ep_mesh(test: &str, path: &str, tp: usize, mode: KvMode) -> Option<EpMesh> {
     let hfq0 = HfqFile::open(Path::new(path)).expect("open fixture (ep config)");
     let config = qwen35::config_from_hfq(&hfq0).expect("ep config");
     drop(hfq0);
@@ -1501,7 +1502,13 @@ fn load_ep_mesh(test: &str, path: &str, tp: usize) -> Option<EpMesh> {
     let physical_devices: Vec<i32> = gpus.devices.iter().map(|dev| dev.device_id).collect();
     let shard = ShardConfig::new(tp, true, config.num_experts, ExpertAssign::Stride)
         .expect("ep ShardConfig");
-    let mask = kv_mask(&config);
+    let dims = KvDims {
+        layers: KvLayers::Mask(kv_mask(&config)),
+        n_kv_heads: config.n_kv_heads,
+        head_dim: config.head_dim,
+        max_seq: KV_MAX,
+        physical_cap: None,
+    };
     let mut weights = Vec::with_capacity(tp);
     let mut kvs = Vec::with_capacity(tp);
     let mut dns = Vec::with_capacity(tp);
@@ -1522,15 +1529,8 @@ fn load_ep_mesh(test: &str, path: &str, tp: usize) -> Option<EpMesh> {
         );
         weights.push(w.unwrap_or_else(|e| panic!("ep load rank {r}: {e:?}")));
         kvs.push(
-            KvCache::new_gpu_fwht3_filtered(
-                &mut gpus.devices[r],
-                &mask,
-                config.n_kv_heads,
-                config.head_dim,
-                KV_MAX,
-                VMode::Q8,
-            )
-            .unwrap_or_else(|e| panic!("ep kv rank {r}: {e:?}")),
+            KvCache::from_mode(mode, &mut gpus.devices[r], &dims)
+                .unwrap_or_else(|e| panic!("ep kv rank {r}: {e:?}")),
         );
         dns.push(
             DeltaNetState::new_with_quant(&mut gpus.devices[r], &config, oracle_state_quant())
@@ -1890,7 +1890,7 @@ fn qwen35_ep2_vs_single_oracle() {
     let s_width = recorded[0].len();
     single.free();
 
-    let Some(mut mesh) = load_ep_mesh(TEST, &path, 2) else {
+    let Some(mut mesh) = load_ep_mesh(TEST, &path, 2, KvMode::Fwht3) else {
         return;
     };
     let dump = EpOracleDump::from_env("ep2");
@@ -2098,7 +2098,7 @@ fn qwen35_ep4_vs_ep2_oracle() {
     // restored to those exact bytes. Sequential because two stacked meshes
     // exceed device VRAM. The discrete router then sees identical inputs and
     // only grouping rounding remains.
-    let Some(mut ep2) = load_ep_mesh(TEST, &path, 2) else {
+    let Some(mut ep2) = load_ep_mesh(TEST, &path, 2, KvMode::Fwht3) else {
         return;
     };
     eprintln!(
@@ -2144,7 +2144,7 @@ fn qwen35_ep4_vs_ep2_oracle() {
     let r_width = recorded[0].len();
     ep2.free();
 
-    let Some(mut ep4) = load_ep_mesh(TEST, &path, 4) else {
+    let Some(mut ep4) = load_ep_mesh(TEST, &path, 4, KvMode::Fwht3) else {
         eprintln!("skip: {TEST} needs 4 visible GPUs for the EP=4 side");
         return;
     };
@@ -2462,7 +2462,7 @@ fn qwen35_ep4_batch_step_recipe_oracle() {
         "{TEST}: chatml prompt must leave decode capacity"
     );
 
-    let Some(mut mesh) = load_ep_mesh(TEST, &path, 4) else {
+    let Some(mut mesh) = load_ep_mesh(TEST, &path, 4, KvMode::Q8) else {
         return;
     };
     let emulated_halo = emulated_single_gfx1151_ep4(&mesh.gpus);
@@ -2519,7 +2519,7 @@ fn qwen35_ep4_batch_step_recipe_oracle() {
         }
     }
     let peer_lease = batch.peer_reduce_lease();
-    let _ = mesh.step_with_lease(
+    let singleton_logits = mesh.step_with_lease(
         *prompt.last().expect("chatml prompt is non-empty"),
         prompt.len(),
         peer_lease,
@@ -2867,6 +2867,32 @@ fn qwen35_ep4_batch_step_recipe_oracle() {
             None,
         ));
         replay_rng = next_rng;
+    }
+
+    // A lone nonzero slot must use its own state and publish the singleton logits there.
+    batch.reset_all(&mut mesh.gpus).expect("EP batch reset_all");
+    batch
+        .prefill_lane(&mut mesh.gpus, &mesh.weights, &mesh.config, 1, &prompt)
+        .expect("EP batch prefill lane 1");
+    batch
+        .forward_engine_tick(
+            &mut mesh.gpus,
+            &mesh.weights,
+            &mesh.config,
+            0b10,
+            &[0, *prompt.last().unwrap()],
+            &[0, prompt_pos],
+        )
+        .expect("EP single-row engine tick");
+    let (logits, _) = batch.download_rank_outputs(&mut mesh.gpus).unwrap();
+    let lane = &logits[mesh.config.vocab_size..];
+    assert_eq!(lane.len(), singleton_logits.len());
+    if let Some(i) = lane
+        .iter()
+        .zip(&singleton_logits)
+        .position(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        failures.push(format!("lane 1 differs from singleton at logit {i}"));
     }
 
     if let Err(error) = batch.free_gpu(&mut mesh.gpus) {

@@ -12023,6 +12023,10 @@ pub(crate) fn render_qwen4_prompt_history(
     };
     let tokenizer = m.tokenizer.as_ref().unwrap();
     if let Some(template) = m.chat_template.as_ref() {
+        // Qwen3.5 EP singleton re-renders the complete history, without assistant-ID splices.
+        if m.ep_lanes.is_some() {
+            return Ok(cold);
+        }
         let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
             tokenizer,
             template,

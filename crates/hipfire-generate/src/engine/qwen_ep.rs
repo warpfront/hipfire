@@ -247,7 +247,7 @@ impl MeshLanes for QwenEpLanes {
             unreachable!("QwenEpLanes always owns Qwen35 EP batch state while attached");
         };
         batch
-            .forward_tick(
+            .forward_engine_tick(
                 gpus,
                 weights,
                 config,
