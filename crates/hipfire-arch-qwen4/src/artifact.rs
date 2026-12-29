@@ -1898,6 +1898,10 @@ pub fn admit_wide_expert_arch(
             QWEN4_QT_W6G256 | QWEN4_QT_W6G128 => "W6",
             QWEN4_QT_W5G256 | QWEN4_QT_W5G128 => "W5",
             QWEN4_QT_W2G256 | QWEN4_QT_W2G128 => "W2",
+            QWEN4_QT_NL3G256 | QWEN4_QT_NL3G128 => "NL3",
+            QWEN4_QT_NL4G256 | QWEN4_QT_NL4G128 => "NL4",
+            QWEN4_QT_NL34G256 | QWEN4_QT_NL34G128 => "NL34",
+            QWEN4_QT_NL234G256 | QWEN4_QT_NL234G128 => "NL234",
             _ => continue,
         };
         return Err(Qwen4ArtifactError::new(format!(

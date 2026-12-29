@@ -116,6 +116,7 @@ caps_accessors!(
     gemv_dp4a_enabled,
     gemv_prefetch_enabled,
     gemv_rows_default,
+    supports_q8_0_rows_exact_x4,
 );
 
 fn repo_root() -> PathBuf {
