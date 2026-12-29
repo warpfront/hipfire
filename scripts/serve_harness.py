@@ -1352,6 +1352,12 @@ def _self_test_serve_path_proofs():
             "(block 16, target layers [1, 6, 11, 16, 21], 4 stream(s) per layer)\n",
         )
         check(not raon_fails, f"Raon DFlash2 load line must pass, got {raon_fails!r}")
+        # A Raon AR load or a failed speculator build is not a DFlash load proof.
+        for txt in (
+            "[daemon] raon1_mini engine lanes staged: lanes=4 windows=false\n",
+            "raon1_mini: DFlash2 speculator: hipMalloc failed\n",
+        ):
+            check(_startup_path_proof_failures(cfg_df, txt), f"must fail: {txt!r}")
         req_fails = _dflash_request_proof_failures(cfg_df, rows=[], log_txt=cur)
         check(req_fails, f"draft-load without execution must fail, got {req_fails!r}")
         # Rows without tau/cycles/dflash also fail even if draft loaded.
