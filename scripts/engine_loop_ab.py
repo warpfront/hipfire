@@ -1487,8 +1487,8 @@ def self_test():
     assert st("abort_decode", [absent, fx], [absent, fx]) == "diff"
     late = {**r("x" * 33, finish_reason="aborted"), "ids": ids(*range(33))}
     assert st("abort_decode", [late, fx], [late, fx]) == "unexercised"
-    timed = dict(late, timing=[{"type": "committed", "t_ms": 10 * i} for i in range(33)])
-    status, reasons = compare("abort_decode", [late, fx], [dict(timed, abort_send_ms=321), fx])
+    timed = capture_late_abort()
+    status, reasons = compare("abort_decode", [late, fx], [timed, fx])
     assert status == UNEXERCISED and any("harness lag" in text for _, text in reasons)
     assert st("abort_decode", [late, fx], [dict(timed, abort_send_ms=80), fx]) == DIFF
     early = {**r("x" * 7, finish_reason="aborted"), "ids": ids(*range(7))}
@@ -1657,6 +1657,7 @@ def self_test():
     assert ok(arm(), perf={"median": {"g_perf": True}})
     assert ok(arm(), perf={"median": {"g_perf": "intended"}})
     chat_date_self_test()
+    backpressure_self_test()
     run_perf_self_test()
     tool_call_self_test()
     assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
@@ -1778,9 +1779,12 @@ def chat_date_self_test():
     class Stop(Exception):
         pass
 
+    pressured = []
+
     class Recorder:
         def __init__(self, _binary, env, _log_prefix, _timeout, *, backpressure=False):
             dates.append(env.get("HIPFIRE_CHAT_CURRENT_DATE"))
+            pressured.append(backpressure)
 
         def load(self, *_args, **_kwargs):
             raise Stop
@@ -1790,6 +1794,7 @@ def chat_date_self_test():
 
     def spawn_dates(route):
         dates.clear()
+        pressured.clear()
         args = argparse.Namespace(daemon="fake", timeout=1)
         for arm in ARMS:
             for site in (run_arm, run_batch):
@@ -1811,8 +1816,101 @@ def chat_date_self_test():
             assert spawn_dates(route) == [CHAT_DATE] * 5, f"spawn dates {dates}"
             route["env"] = {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}
             assert spawn_dates(route) == ["2026-12-21"] * 5, f"spawn dates {dates}"
+            assert pressured == [False] * 5, f"backpressure {pressured}"
+            route["require_exercised"] = ["abort_decode"]
+            spawn_dates(route)  # only the two A/B daemons bound their output
+            assert pressured == [True, False, True, False, False], f"backpressure {pressured}"
     finally:
         globals()["Daemon"], globals()["wait_gpu_released"] = old_daemon, old_wait
+
+
+def capture_late_abort():
+    """The reader stalls at token 8. The daemon completes the budget before it sees the abort."""
+    from unittest import mock
+
+    budget = 64
+
+    def frames():
+        for i in range(budget):
+            # The reader catches up after commit 33 but before the last commit.
+            clock.return_value = max(i * 10, 321 if i >= 7 else 0) * 1_000_000
+            yield {"type": "token", "id": "late", "text": "x"}
+            yield {"type": "committed", "id": "late", "tok_id": i, "pos": i, "t_ms": i * 10}
+        yield {"type": "done", "id": "late", "finish_reason": "aborted"}
+
+    daemon = mock.Mock(spec=Daemon)
+    with mock.patch.object(time, "monotonic_ns", return_value=0) as clock:
+        daemon.recv.side_effect = frames()
+        row = Daemon.generate_many(daemon, [("late", {"max_tokens": budget}, 8)])["late"]
+    daemon.send.assert_called_with({"type": "abort", "id": "late", "attempt_id": 1})
+    assert len(row["events"]) == len(row["ids"]) == budget
+    assert row["abort_send_ms"] == 321
+    stamps = [e["t_ms"] for e in row["timing"] if e["type"] == "committed"]
+    assert len(stamps) == budget and stamps[budget // 2] < row["abort_send_ms"] < stamps[-1]
+    return row
+
+
+def backpressure_self_test():
+    """A stalled reader stops a fast daemon inside the abort_decode window (HIPF-2002 B1). The fake daemon
+    writes all 256 token/commit pairs at once unless the pipe blocks it, and it reads the abort before each
+    pair (no reader thread, so the stop does not depend on thread scheduling); the reader stalls before the
+    8th token."""
+    fake = "\n".join([
+        f"#!{sys.executable}",
+        "import json, os, select",
+        "buf, pending = b'', []",
+        "def poll(block):",
+        "    global buf",
+        "    while block or select.select([0], [], [], 0)[0]:",
+        "        data = os.read(0, 65536)",
+        "        if not data:",
+        "            raise SystemExit",
+        "        *lines, buf = (buf + data).split(b'\\n')",
+        "        pending.extend(json.loads(line) for line in lines if line.strip())",
+        "        block = False",
+        "out = lambda o: os.write(1, (json.dumps(o, separators=(',', ':')) + '\\n').encode())",
+        "while True:",
+        "    while not pending:",
+        "        poll(True)",
+        "    m = pending.pop(0)",
+        "    if m['type'] == 'unload':",
+        "        out({'type': 'unloaded'})",
+        "        break",
+        "    if m['type'] != 'generate':",
+        "        continue",
+        "    n, aborted = 0, False",
+        "    while n < m['max_tokens'] and not aborted:",
+        "        out({'type': 'token', 'id': m['id'], 'text': str(n), 'attempt_id': 1})",
+        "        out({'type': 'committed', 'id': m['id'], 'tok_id': n, 'pos': n, 't_ms': n, 'attempt_id': 1})",
+        "        n += 1",
+        "        poll(False)",
+        "        aborted = any(p['type'] == 'abort' for p in pending)",
+        "    pending[:] = [p for p in pending if p['type'] != 'abort']",
+        "    out({'type': 'done', 'id': m['id'], 'finish_reason': 'aborted' if aborted else 'length', 'attempt_id': 1})",
+    ]) + "\n"
+
+    class Stalled(Daemon):
+        tokens = 0
+
+        def recv(self):
+            e = super().recv()
+            if e.get("type") == "token":
+                self.tokens += 1
+                if self.tokens == 7:
+                    time.sleep(0.5)
+            return e
+
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "fake"
+        binary.write_text(fake)
+        binary.chmod(0o755)
+        d = Stalled(str(binary), dict(os.environ), f"{tmp}/d", 30, backpressure=True)
+        try:
+            r = d.generate("ad", {"prompt": "x", "max_tokens": 256}, abort_at_token=8)
+        finally:
+            assert d.close() == 0
+        n = len(r["events"])
+        assert r["done"].get("finish_reason") == "aborted" and 8 <= n <= 128, f"abort landed at {n}/256 events"
 
 
 def run_perf_self_test():

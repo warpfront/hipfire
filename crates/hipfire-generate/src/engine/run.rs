@@ -428,6 +428,25 @@ fn settle_after_drain(
     }
 }
 
+/// A late cancel takes precedence over protocol validation, but not a drain fault.
+fn finish_after_drain(
+    exit: Exit,
+    drained: Result<(), String>,
+    emitter: &mut dyn ProtocolEmit,
+    rollback: impl FnOnce(&mut dyn ProtocolEmit, Option<(String, &'static str)>),
+) -> Option<(&'static str, Vec<hipfire_runtime::prompt_frame::ToolCall>)> {
+    let error = match settle_after_drain(exit, drained, || emitter.aborted()) {
+        Exit::Aborted => None,
+        Exit::Failed(error) => Some((error, "gpu")),
+        Exit::Finished(finish) => match emitter.finish(finish == Finish::Length) {
+            Ok(terminal) => return Some(terminal),
+            Err(error) => Some(error),
+        },
+    };
+    rollback(emitter, error);
+    None
+}
+
 impl Job<'_> {
     fn serve(self, m: &mut LoadedModel, runner: &mut MeshRunner, gpus: &mut Gpus) -> Outcome {
         if self.request.spec.is_some() {
@@ -630,48 +649,13 @@ impl Job<'_> {
                     (exit, forwards.prompt_done)
                 }
             };
-        // A finish or cancel is acknowledged only once its last epochs drain.
-        // A failed drain is a device failure; after a clean drain, a late
-        // cancel wins before route-specific finish validation.
-        let exit = settle_after_drain(exit, runner.end(mesh_request, gpus), || emitter.aborted());
-        let finish = match exit {
-            Exit::Finished(finish) => finish,
-            Exit::Aborted => {
-                rollback(
-                    &mut *emitter,
-                    &mut *state,
-                    runner,
-                    gpus,
-                    None,
-                    run.generated(),
-                );
-                return Outcome::Served;
-            }
-            Exit::Failed(error) => {
-                rollback(
-                    &mut *emitter,
-                    &mut *state,
-                    runner,
-                    gpus,
-                    Some((error, "gpu")),
-                    run.generated(),
-                );
-                return Outcome::Served;
-            }
-        };
-        let (finish_reason, tool_calls) = match emitter.finish(finish == Finish::Length) {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                rollback(
-                    &mut *emitter,
-                    &mut *state,
-                    runner,
-                    gpus,
-                    Some(error),
-                    run.generated(),
-                );
-                return Outcome::Served;
-            }
+        let Some((finish_reason, tool_calls)) = finish_after_drain(
+            exit,
+            runner.end(mesh_request, gpus),
+            &mut *emitter,
+            |emitter, error| rollback(emitter, &mut *state, runner, gpus, error, run.generated()),
+        ) else {
+            return Outcome::Served;
         };
         let end = Instant::now();
         let prompt_done = prompt_done.unwrap_or(end);
@@ -1576,6 +1560,78 @@ mod tests {
             (wire["class"].as_str(), wire["retryable"].as_bool()),
             (Some("validation"), Some(false))
         );
+    }
+
+    #[test]
+    fn unclosed_lfm3_tool_call_rolls_back_as_validation_unless_cancelled() {
+        use super::super::lfm3::Lfm3Wire;
+        use hipfire_engine::terminal::apply_terminal_control;
+        use hipfire_runtime::tokenizer::Tokenizer;
+
+        let _lock = crate::ar::generation_test_lock();
+        let id = "lfm3-unclosed";
+        let tokenizer = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"<tool_call>":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let protocol = Lfm3Wire {
+            eos: &[],
+            stop: &[],
+            tools: true,
+            started_in_think: false,
+        };
+        for (attempt, cancel) in [(98_106, false), (98_107, true)] {
+            let _attempt = AttemptGuard::enter(id, attempt);
+            let mut stdout = std::io::stdout();
+            let (mut conversation, mut seq_pos) = (Vec::new(), 0);
+            let mut emitter = protocol.open(Host {
+                id,
+                out: &mut stdout,
+                conversation: &mut conversation,
+                seq_pos: &mut seq_pos,
+                tokenizer: &tokenizer,
+                prompt: &[],
+                t0: Instant::now(),
+            });
+            emitter.emit(0).unwrap();
+            if cancel {
+                apply_terminal_control("abort", id, attempt);
+            }
+            let mut rollback = None;
+            let terminal = finish_after_drain(
+                Exit::Finished(Finish::Stop),
+                Ok(()),
+                &mut *emitter,
+                |_, error| rollback = Some(error),
+            );
+            assert!(terminal.is_none());
+            let error = rollback.expect("the request must roll back");
+            if cancel {
+                assert_eq!(error, None);
+                continue;
+            }
+            let mut wire = Vec::new();
+            emit_rollback_error(
+                &mut wire,
+                id,
+                GenerationRoute::LfmAr,
+                error.expect("unclosed tool call"),
+                &RollbackEpilogue {
+                    rolled_back: true,
+                    context: None,
+                },
+            );
+            let event: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["id"], id);
+            assert_eq!(event["class"], "validation");
+            assert_eq!(event["retryable"], false);
+            assert_eq!(event["rolled_back"], true);
+            assert_eq!(
+                event["message"],
+                "lfm_ar engine: malformed tool protocol: unclosed <tool_call> span at end of output"
+            );
+        }
     }
 
     #[test]
