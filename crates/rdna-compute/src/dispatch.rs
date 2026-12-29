@@ -1738,6 +1738,9 @@ pub struct Gpu {
     /// Reusable pinned landing buffer for [`Self::dtoh_stream_ordered`] (allocated at first
     /// use, grown only for a larger read, never shrunk). `None` until first use.
     pub(crate) steady_readback_pinned: std::sync::Mutex<Option<hip_bridge::PinnedTransferBuffer>>,
+    /// Cached toolchain-receipt check for the gfx1201 group-8 FP8 split-K QSA lane kernels
+    /// (`qsa_lanes_splitk_fp8.gfx1201.hip`). Evaluated once per `Gpu`.
+    pub(crate) qsa_splitk_lanes_toolchain_admitted: std::sync::OnceLock<bool>,
     /// [`STEADY_READBACK_PINNED_ENV`], read once at construction.
     pub(crate) steady_readback_pinned_on: bool,
     /// Stream of the direct weight reader's H2D copies ([`Self::load_upload_stream`]):
@@ -3470,6 +3473,7 @@ impl Gpu {
             retained_quarantine,
             moe_route_census: crate::gemm::MoeRouteLaunchCensus::default(),
             steady_readback_pinned: std::sync::Mutex::new(None),
+            qsa_splitk_lanes_toolchain_admitted: std::sync::OnceLock::new(),
             steady_readback_pinned_on: hipfire_config::developer_bool(
                 STEADY_READBACK_PINNED_ENV,
                 true,

@@ -76,8 +76,13 @@ const BUDGET: usize = 2048;
 const BUDGET_BLOCKS: usize = BUDGET / COMPRESS;
 /// `config.qsa_selected_capacity()`: budget + compress - 1.
 const CAP: usize = BUDGET + COMPRESS - 1;
-const MAX_SEQ: usize = 4096;
-const POOLED_CAP: usize = MAX_SEQ / COMPRESS;
+static MAX_SEQ_LEN: AtomicUsize = AtomicUsize::new(4096);
+fn max_seq() -> usize {
+    MAX_SEQ_LEN.load(Ordering::Relaxed)
+}
+fn pooled_cap() -> usize {
+    max_seq() / COMPRESS
+}
 const ROW_BYTES: usize = NKV * (HD + 2);
 /// Index row: `[q (4 x 128) | k (1 x 128)]`.
 const IDXW: usize = (IDX_HEADS + 1) * IDX_DIM;
@@ -132,7 +137,7 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 /// Random valid fp8 rows: E4M3 codes without the NaN codes and f16 scales in
 /// [2^-7, 2^-3) for rows `[0, filled)`; zero elsewhere.
 fn kv_cache(rng: &mut Rng, filled: usize) -> Vec<u8> {
-    let mut c = vec![0u8; MAX_SEQ * ROW_BYTES];
+    let mut c = vec![0u8; max_seq() * ROW_BYTES];
     for pos in 0..filled {
         let row = &mut c[pos * ROW_BYTES..(pos + 1) * ROW_BYTES];
         let (codes, scales) = row.split_at_mut(NKV * HD);
@@ -161,9 +166,9 @@ struct LaneHost {
 
 fn lane_host(rng: &mut Rng, ctx: usize, ties: bool) -> LaneHost {
     let blocks = ctx / COMPRESS;
-    let mut raw = vec![0u8; MAX_SEQ * IDX_DIM * 2];
+    let mut raw = vec![0u8; max_seq() * IDX_DIM * 2];
     raw[..ctx * IDX_DIM * 2].copy_from_slice(&bf16_vec(rng, ctx * IDX_DIM, 1.0, 0.0));
-    let mut pooled = vec![0u8; POOLED_CAP * IDX_DIM * 2];
+    let mut pooled = vec![0u8; pooled_cap() * IDX_DIM * 2];
     pooled[..blocks * IDX_DIM * 2].copy_from_slice(&bf16_vec(rng, blocks * IDX_DIM, 1.0, 0.0));
     if ties {
         // Equal-score blocks exercise the (score desc, index asc) rank ties.
@@ -229,8 +234,8 @@ fn make_arm(gpu: &mut Gpu, host: &[LaneHost], weights: &[Vec<u8>; 4]) -> Arm {
         .map(|h| LaneState {
             full_keys: upload_typed(gpu, &h.k_cache, h.k_cache.len(), DType::Raw),
             full_values: upload_typed(gpu, &h.v_cache, h.v_cache.len(), DType::Raw),
-            raw: upload_typed(gpu, &h.raw, MAX_SEQ * IDX_DIM, DType::BF16),
-            pooled: upload_typed(gpu, &h.pooled, POOLED_CAP * IDX_DIM, DType::BF16),
+            raw: upload_typed(gpu, &h.raw, max_seq() * IDX_DIM, DType::BF16),
+            pooled: upload_typed(gpu, &h.pooled, pooled_cap() * IDX_DIM, DType::BF16),
             // The persistent selection starts as a recognisable non-(-1) pattern.
             persistent: upload_typed(
                 gpu,
@@ -396,7 +401,7 @@ fn core_lane<'a>(
                 position_start: pos,
                 rows,
             }),
-            grid_bound: POOLED_CAP,
+            grid_bound: pooled_cap(),
             yarn: yarn(),
         }),
         select: IndexedAttentionSelectBatch {
@@ -414,7 +419,7 @@ fn core_lane<'a>(
             compress: COMPRESS,
             position_start: pos,
             capacity: CAP,
-            shape_blocks: POOLED_CAP,
+            shape_blocks: pooled_cap(),
         },
         persistent_selection: &state.persistent,
         attention: IndexedAttentionAttentionBatch {
@@ -431,7 +436,7 @@ fn core_lane<'a>(
             budget_blocks: BUDGET_BLOCKS,
             compress: COMPRESS,
             capacity: CAP,
-            full_capacity: MAX_SEQ,
+            full_capacity: max_seq(),
             format: QsaKvFormat::Fp8,
             shape_selected: CAP,
         },
@@ -602,7 +607,49 @@ fn run_grouped(gpu: &mut Gpu, arm: &Arm, specs: &[Spec], tamper: Tamper) -> Resu
         return Ok(launches);
     }
     let mut launches = plan.launch_count();
-    plan.launch(gpu).map_err(|e| e.to_string())?;
+    if use_fused() {
+        let (x, x_rot, _) = bank(arm, specs);
+        let rotated = plan
+            .launch_auto(
+                gpu,
+                &lanes,
+                Some(&QsaOutRotate {
+                    x: &x,
+                    x_rot: &x_rot,
+                    rows,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        if rotated {
+            let key = (
+                x.buf.as_ptr() as usize,
+                x_rot.buf.as_ptr() as usize,
+                outw() * rows,
+            );
+            if gpu.scratch.prerotated != Some(key) {
+                return Err(format!(
+                    "prerotated memo {:?} != {key:?}",
+                    gpu.scratch.prerotated
+                ));
+            }
+            gpu.rotate_x_mq_batched(&x, &x_rot, outw(), rows)
+                .map_err(|e| e.to_string())?;
+            if gpu.scratch.prerotated.is_some() {
+                return Err("the out-projection rotation did not consume the memo".into());
+            }
+        } else {
+            gpu.rotate_x_mq_batched(&x, &x_rot, outw(), rows)
+                .map_err(|e| e.to_string())?;
+            launches += 1;
+        }
+        return Ok(launches);
+    }
+    if plan.uses_per_lane_select() {
+        plan.launch_auto(gpu, &lanes, None)
+            .map_err(|e| e.to_string())?;
+    } else {
+        plan.launch(gpu).map_err(|e| e.to_string())?;
+    }
     if fuse_mode() {
         let (x, x_rot, _) = bank(arm, specs);
         gpu.rotate_x_mq_batched(&x, &x_rot, outw(), rows)
@@ -833,7 +880,7 @@ fn run_case(gpu: &mut Gpu, case: &Case, steps: usize, seed: u64) -> CaseResult {
         launches_grouped: 0,
     };
     for step in 0..steps {
-        if pos.iter().zip(&case.rows).any(|(&p, &r)| p + r > MAX_SEQ) {
+        if pos.iter().zip(&case.rows).any(|(&p, &r)| p + r > max_seq()) {
             result.steps = step;
             break;
         }
@@ -996,10 +1043,16 @@ fn main() {
     let mut replays = 50usize;
     let mut quick = false;
     let mut timing_only = false;
+    let mut long_split = false;
     let mut ctxs: Vec<usize> = vec![64, 300, 1024, 2100, 4000];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--long-split" => {
+                long_split = true;
+                MAX_SEQ_LEN.store(12288, Ordering::Relaxed);
+                ctxs = vec![9000];
+            }
             "--out" => out_dir = args.next(),
             "--steps" => steps = args.next().and_then(|v| v.parse().ok()).expect("--steps N"),
             "--replays" => {
@@ -1045,6 +1098,34 @@ fn main() {
     let mut case_json = Vec::new();
     let all = if timing_only {
         Vec::new()
+    } else if long_split {
+        let mix_long = vec![9000, 8192, 8188, 10000, 2100, 64, 8500, 9500];
+        vec![
+            Case {
+                name: "long-split/N2/r1".into(),
+                ctxs: mix_long[..2].to_vec(),
+                rows: vec![1, 1],
+                ties: false,
+            },
+            Case {
+                name: "long-split/N8/r1".into(),
+                ctxs: mix_long.clone(),
+                rows: vec![1; 8],
+                ties: false,
+            },
+            Case {
+                name: "long-split/N8/r4".into(),
+                ctxs: mix_long.clone(),
+                rows: vec![4; 8],
+                ties: false,
+            },
+            Case {
+                name: "long-split/N8/ragged".into(),
+                ctxs: mix_long,
+                rows: vec![1, 4, 2, 8, 1, 3, 6, 2],
+                ties: false,
+            },
+        ]
     } else {
         cases(quick)
     };
