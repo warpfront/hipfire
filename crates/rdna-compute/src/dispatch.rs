@@ -12739,13 +12739,20 @@ mod tests {
         gpu.dtoh_stream_ordered(&mut top, &t.buf)
             .expect("null-stream readback");
         assert_eq!(top, payload);
-        assert!(
-            gpu.steady_readback_pinned
+        {
+            let mut guard = gpu
+                .steady_readback_pinned
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-            "the null-stream readback must land in the pinned buffer"
-        );
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = guard
+                .as_mut()
+                .expect("the null-stream readback must land in the pinned buffer");
+            assert_eq!(
+                &buf.as_bytes_mut()[..payload.len()],
+                &payload[..],
+                "the pinned buffer must hold the short null-stream readback bytes"
+            );
+        }
 
         gpu.ensure_capture_stream().expect("install a stream");
         assert!(gpu.steady_copy_stream().is_some());
