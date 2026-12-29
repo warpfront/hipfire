@@ -232,6 +232,8 @@ struct AutoLoopLoad<'a> {
     deepseek4: Option<(bool, bool)>,
     /// [`qwen35_auto_text`] of the load.
     qwen35_text: bool,
+    /// [`glimmer_auto_ar`] of the load.
+    glimmer_ar: bool,
 }
 
 /// Pure carrier- and route-selection wiring for [`select_auto_loop`].
@@ -260,6 +262,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             dots_ocr_text_ar,
             load.lfm2_text,
             load.qwen35_text,
+            load.glimmer_ar,
         )
     })
 }
@@ -300,6 +303,11 @@ fn auto_loop_for_model(
             deepseek4: m
                 .deepseek4()
                 .map(|b| (b.engine_auto_supported(), deepseek4_admits(m).is_ok())),
+            glimmer_ar: glimmer_auto_ar(
+                m.muse_glimmer().map(|b| b.drafter.is_some()),
+                m.speculator.is_some(),
+                m.pp <= 1 && m.ep.is_none(),
+            ),
             qwen35_text: qwen35_auto_text(
                 m.qwen35().is_some(),
                 m.pp <= 1 && m.ep.is_none(),
@@ -377,6 +385,19 @@ fn qwen35_auto_text(
     is_qwen35 && single_device && !vision && drafter.is_none_or(|name| name == "mtp")
 }
 
+/// Whether `auto` runs a Muse Glimmer (arch 14) load on the engine: the AR
+/// route on one device, without a drafter. `glimmer_drafter` is `None` for
+/// another family, else whether the bundle holds the 1.0 DFlash drafter. A
+/// DFlash load (1.0 drafter, or the 1.5 DFlash-2 speculator) keeps its own
+/// loop: its window lanes have not passed the lane gate (HIPF-1364).
+fn glimmer_auto_ar(
+    glimmer_drafter: Option<bool>,
+    has_speculator: bool,
+    single_device: bool,
+) -> bool {
+    glimmer_drafter == Some(false) && !has_speculator && single_device
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
 /// HIPF-522/HIPF-865), Maple-Preview on gfx1151 (AR; HIPF-1284), and LFM2.5 text
@@ -391,6 +412,8 @@ fn qwen35_auto_text(
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
 /// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
 /// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
+/// Muse Glimmer AR joins on gfx1151 only (HIPF-1287, lanes HIPF-1395); a
+/// DFlash load keeps its own loop.
 #[allow(clippy::too_many_arguments)]
 fn auto_runs_engine(
     gemma4: bool,
@@ -402,13 +425,14 @@ fn auto_runs_engine(
     dots_ocr_text_ar: bool,
     lfm2_text: bool,
     qwen35_text: bool,
+    glimmer_ar: bool,
 ) -> bool {
     let gfx1151 = gpu_arch == "gfx1151";
     gemma4
         || deepseek4_ar
         || qwen2_ar
         || dots_ocr_text_ar
-        || ((maple || lfm2_text || qwen35_text) && gfx1151)
+        || ((maple || lfm2_text || qwen35_text || glimmer_ar) && gfx1151)
         || qwen4.is_some_and(|p| p.is_flash_next() || (gfx1151 && p.is_moe_35b()))
 }
 
@@ -1654,6 +1678,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         false
                     ),
                     "{p:?} {arch}"
@@ -1674,6 +1699,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         false
                     ),
                     matches!(p, P::Moe35bA3b) && arch == "gfx1151",
@@ -1681,41 +1707,66 @@ mod tests {
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false, false, false),
+                auto_runs_engine(true, false, None, arch, false, false, false, false, false, false),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false, false, false),
+                auto_runs_engine(false, true, None, arch, false, false, false, false, false, false),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, true, false),
+                auto_runs_engine(false, false, None, arch, false, false, false, true, false, false),
                 arch == "gfx1151",
                 "LFM2 text {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false, false, false),
+                auto_runs_engine(false, false, None, arch, true, false, false, false, false, false),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false, false, false),
+                auto_runs_engine(false, false, None, arch, false, true, false, false, false, false),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true, false, false),
+                auto_runs_engine(false, false, None, arch, false, false, true, false, false, false),
                 "dots-ocr {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, false, true),
+                auto_runs_engine(false, false, None, arch, false, false, false, false, true, false),
                 arch == "gfx1151",
                 "Qwen3.5 text {arch}"
             );
+            assert_eq!(
+                auto_runs_engine(false, false, None, arch, false, false, false, false, false, true),
+                arch == "gfx1151",
+                "Muse Glimmer AR {arch}"
+            );
             assert!(
-                !auto_runs_engine(false, false, None, arch, false, false, false, false, false),
+                !auto_runs_engine(
+                    false, false, None, arch, false, false, false, false, false, false
+                ),
                 "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
+    }
+
+    /// Only a single-device Glimmer AR load selects the engine under `auto`:
+    /// the 1.0 drafter, the 1.5 DFlash-2 speculator and a multi-device load
+    /// keep the legacy loop.
+    #[test]
+    fn glimmer_auto_admits_only_single_device_ar() {
+        assert!(glimmer_auto_ar(Some(false), false, true));
+        assert!(
+            !glimmer_auto_ar(Some(true), false, true),
+            "1.0 DFlash drafter"
+        );
+        assert!(
+            !glimmer_auto_ar(Some(false), true, true),
+            "1.5 DFlash-2 speculator"
+        );
+        assert!(!glimmer_auto_ar(Some(false), false, false), "pp or ep load");
+        assert!(!glimmer_auto_ar(None, false, true), "not a Glimmer load");
     }
 
     #[test]
@@ -1763,6 +1814,7 @@ mod tests {
             qwen4_profile: None,
             deepseek4: None,
             qwen35_text: false,
+            glimmer_ar: false,
         };
 
         for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
@@ -1832,6 +1884,17 @@ mod tests {
                 ),
                 gpu_arch == "gfx1151",
                 "Qwen3.5 text {gpu_arch}"
+            );
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        glimmer_ar: true,
+                        ..plain(14)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151",
+                "Muse Glimmer AR {gpu_arch}"
             );
 
             // Gemma 4, Maple-Preview (gfx1151 only), Qwen4 Flash-Next and gated DeepSeek4 AR.
