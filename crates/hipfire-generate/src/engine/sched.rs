@@ -1249,6 +1249,7 @@ mod tests {
         lane_peaks: HashMap<usize, usize>,
         eos: u32,
         lanes_fail: bool,
+        quarantine: Option<&'static str>,
         capacity: usize,
         rows: usize,
         /// [`Batch::row_budget`].
@@ -1514,6 +1515,7 @@ mod tests {
         ) -> Result<PromptSlice, String> {
             self.slice_calls.push((idx, rows.clone(), peers));
             if self.slice_fails == Some(idx) {
+                self.quarantine = Some("slice sync failed");
                 return Err("slice failed".into());
             }
             let Some((waiting, left)) = self.slice_pending.as_mut() else {
@@ -1704,6 +1706,7 @@ mod tests {
             self.calls
                 .push(Call::Lanes(rows.iter().map(|r| r.0).collect()));
             if self.lanes_fail {
+                self.quarantine = Some("lane sync failed");
                 return Err("lane forward failed".into());
             }
             Ok(rows
@@ -1974,14 +1977,29 @@ mod tests {
         assert_eq!(b.state[&1], Vec::<u32>::new());
     }
 
+    impl crate::engine::serve::TickBatch for Fake {
+        fn check_epoch(&mut self) -> Result<(), String> {
+            match self.quarantine {
+                Some(reason) => Err(reason.into()),
+                None => Ok(()),
+            }
+        }
+
+        fn settle(&mut self, _: &mut Scheduler, _: Ended) -> Result<(), String> {
+            panic!("must not settle after a failed drain")
+        }
+    }
+
     #[test]
     fn failed_slice_drain_stops_a_live_peer() {
-        use crate::engine::serve::check_epoch;
-
         let (mut s, mut b) = pending_slice_setup(&[vec![2], vec![3, 4, 5, 6, 7]]);
         b.calls.clear();
         b.slice_fails = Some(1);
-        let ended = s.prompts(&mut b);
+        let mut ended = Vec::new();
+        assert_eq!(
+            crate::engine::serve::checked_tick(&mut s, &mut b, true, &mut ended),
+            Err("slice sync failed".into())
+        );
         assert!(matches!(
             ended.as_slice(),
             [Ended {
@@ -1991,10 +2009,6 @@ mod tests {
             }]
         ));
         assert_eq!(s.lanes().count(), 1);
-        let mut poisoned = false;
-        let result = check_epoch(Some("slice sync failed"), None, &mut poisoned)
-            .map(|()| s.lanes_step(&mut b));
-        assert!(result.is_err() && poisoned);
         assert!(!b
             .calls
             .iter()
@@ -2003,30 +2017,25 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a GPU; quarantines the device for the rest of the process"]
-    fn failed_slice_drain_refuses_device_reuse() {
-        use crate::engine::serve::failed_drain;
-        use hipfire_runtime::{device_mesh::DeviceMesh, mesh_family::MeshRunner, multi_gpu::Gpus};
-        use rdna_compute::{DType, Gpu};
+    fn failed_lane_drain_stops_settlement() {
+        use crate::engine::serve::checked_tick;
 
-        let mut gpu = Gpu::init().unwrap();
-        let mesh = DeviceMesh::single().unwrap();
-        let mut runner = MeshRunner::new(mesh.clone()).unwrap();
-        let drained = Gpus::lend_single(&mut gpu, &mesh, 1, |gpus| {
-            failed_drain(&mut runner, gpus, "injected slice sync failure".into());
-            runner.settle(gpus)
-        });
-        assert!(runner
-            .quarantined()
-            .unwrap()
-            .contains("process restart required"));
-        assert!(runner.records.is_empty());
-        assert!(drained.is_err());
-        assert!(gpu
-            .quarantined()
-            .unwrap()
-            .contains("injected slice sync failure"));
-        assert!(gpu.zeros(&[1], DType::F32).is_err());
+        let mut b = fake(&[vec![2], vec![3]], 2, 2);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        assert!(s.tick(&mut b).is_empty());
+        b.lanes_fail = true;
+        let mut ended = Vec::new();
+        assert!(checked_tick(&mut s, &mut b, true, &mut ended).unwrap());
+        assert_eq!(
+            checked_tick(&mut s, &mut b, false, &mut ended),
+            Err("lane sync failed".into())
+        );
+        assert_eq!(ended.len(), 2);
+        assert!(ended
+            .iter()
+            .all(|ended| matches!(ended.exit, Exit::Failed(_))));
     }
 
     /// Each request's tokens served alone.

@@ -138,11 +138,10 @@ impl Slices {
             last.then(|| request.logits()),
         );
         // Drain even after an error.
-        if let Err(error) = gpu.hip.device_synchronize() {
-            let reason = format!("resident slice drain: {error:?}");
+        if let Err(reason) = super::drain_forward(runner, gpus, "resident slice") {
             // The device can still write the stash. Treat it as an undrained mesh output.
             std::mem::forget(self.stash.take());
-            return Err(super::failed_drain(runner, gpus, reason));
+            return Err(reason);
         }
         result?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -179,6 +178,15 @@ impl Slices {
 }
 
 #[cfg(test)]
+#[cfg(feature = "serve-fault-inject")]
+impl Slices {
+    pub(super) fn assert_tile(&self, expected: Option<(Range<usize>, usize)>) {
+        assert_eq!(self.tile, expected);
+        assert_eq!(self.stash.is_some(), expected.is_some());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -203,13 +211,5 @@ mod tests {
         slices.tile = Some((40..56, 6));
         let cursor = slices.cursor(&(40..80), |_| panic!("recut a partial tile"));
         assert_eq!(cursor.unwrap(), (40..56, 6));
-    }
-
-    #[test]
-    fn a_partial_tile_always_requires_rollback() {
-        let mut slices = Slices::new(350);
-        assert!(!slices.has_partial_tile());
-        slices.tile = Some((0..8192, 2));
-        assert!(slices.has_partial_tile());
     }
 }

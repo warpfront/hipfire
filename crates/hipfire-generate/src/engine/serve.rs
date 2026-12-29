@@ -496,24 +496,56 @@ struct Driver {
     slices: Slices,
 }
 
-pub(super) fn check_epoch(
-    quarantine: Option<&str>,
-    transfer_failure: Option<String>,
-    poisoned: &mut bool,
-) -> Result<(), String> {
-    if let Some(error) = transfer_failure.or_else(|| quarantine.map(str::to_owned)) {
-        *poisoned = true;
-        return Err(error);
+pub(super) trait TickBatch: Batch {
+    fn check_epoch(&mut self) -> Result<(), String>;
+    fn settle(&mut self, core: &mut Scheduler, ended: Ended) -> Result<(), String>;
+}
+
+/// Return true when the driver must poll arrivals before the lane epoch.
+/// On a failed drain, leave `ended` intact for the driver's error path.
+pub(super) fn checked_tick(
+    core: &mut Scheduler,
+    batch: &mut impl TickBatch,
+    run_prompts: bool,
+    ended: &mut Vec<Ended>,
+) -> Result<bool, String> {
+    if run_prompts {
+        ended.extend(core.prompts(batch));
+        batch.check_epoch()?;
+        if core.takes_arrivals() {
+            return Ok(true);
+        }
     }
-    Ok(())
+    ended.extend(core.lanes_step(batch));
+    batch.check_epoch()?;
+    let mut attested = Ok(());
+    for request in ended.drain(..) {
+        attested = attested.and(batch.settle(core, request));
+    }
+    attested.map(|()| false)
 }
 
 /// A direct forward has no mesh ticket. A failed drain must stop every
 /// route on the lent device, not only the current load.
-pub(super) fn failed_drain(runner: &mut MeshRunner, gpus: &mut Gpus, reason: String) -> String {
+fn drain_forward(runner: &mut MeshRunner, gpus: &mut Gpus, site: &str) -> Result<(), String> {
+    let result = gpus.devices[0]
+        .hip
+        .device_synchronize()
+        .map_err(|error| format!("{site} drain: {error:?}"));
+    #[cfg(all(test, feature = "serve-fault-inject"))]
+    let result = result.and_then(|()| {
+        if ENGINE_DRAIN_FAULT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            Err(format!("{site} drain: injected failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let Err(reason) = result else {
+        return Ok(());
+    };
     gpus.devices[0].quarantine_retained_replay_owners(&reason);
     runner.quarantine(gpus, reason.clone());
-    reason
+    Err(reason)
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -648,6 +680,7 @@ impl Driver {
         ended: &mut Vec<Ended>,
     ) -> Result<(), String> {
         self.sep_prefill_tick = None;
+        let mut run_prompts = true;
         loop {
             let mut ctx = Ctx::of(
                 &mut self.lives,
@@ -661,40 +694,13 @@ impl Driver {
                 &mut self.sep_prefill_tick,
                 &mut self.slices,
             )?;
-            ended.extend(self.core.prompts(&mut ctx));
-            // Stop before arrivals or a peer's next token on a failed drain.
-            check_epoch(
-                ctx.runner.quarantined(),
-                ctx.transfer_failure,
-                &mut self.poisoned,
-            )?;
-            if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox, None)? {
-                break;
+            if !checked_tick(&mut self.core, &mut ctx, run_prompts, ended)
+                .inspect_err(|_| self.poisoned = true)?
+            {
+                return Ok(());
             }
+            run_prompts = self.arrivals(sched, m, stdout, inbox, None)?;
         }
-        let mut ctx = Ctx::of(
-            &mut self.lives,
-            self.max_batch_tokens,
-            self.route,
-            sched,
-            m,
-            runner,
-            gpus,
-            stdout,
-            &mut self.sep_prefill_tick,
-            &mut self.slices,
-        )?;
-        ended.extend(self.core.lanes_step(&mut ctx));
-        check_epoch(
-            ctx.runner.quarantined(),
-            ctx.transfer_failure.take(),
-            &mut self.poisoned,
-        )?;
-        let mut attested = Ok(());
-        for ended in ended.drain(..) {
-            attested = attested.and(ctx.settle(&mut self.core, ended));
-        }
-        attested.inspect_err(|_| self.poisoned = true)
     }
 
     /// Cancel the queued requests the client aborted, drain the inbox and
@@ -2419,6 +2425,26 @@ impl End {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResidentRelease {
+    PartialTile,
+    Cancelled,
+    ResetSpeculator,
+    Rollback,
+}
+
+fn resident_release(partial_tile: bool, end: &End, spec_reset: bool) -> ResidentRelease {
+    if partial_tile {
+        ResidentRelease::PartialTile
+    } else if matches!(end, End::Aborted) {
+        ResidentRelease::Cancelled
+    } else if spec_reset {
+        ResidentRelease::ResetSpeculator
+    } else {
+        ResidentRelease::Rollback
+    }
+}
+
 fn unattested(error: String) -> String {
     format!("engine rollback not attested; process restart required: {error}")
 }
@@ -2445,6 +2471,10 @@ fn reset_drafting(
 /// it from an `abort` carrying `test_fault_engine_reset: true`.
 #[cfg(feature = "serve-fault-inject")]
 static ENGINE_RESET_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, feature = "serve-fault-inject"))]
+static ENGINE_DRAIN_FAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// The attested rollback of the resident state (the singleton's): the
@@ -2551,6 +2581,19 @@ impl<'a> Ctx<'a> {
             request,
         )
     }
+}
+
+impl TickBatch for Ctx<'_> {
+    fn check_epoch(&mut self) -> Result<(), String> {
+        match self
+            .transfer_failure
+            .take()
+            .or_else(|| self.runner.quarantined().map(str::to_owned))
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 
     /// Give an ended request its terminal: release what its state held, then
     /// `commit_ready` (finished) or the cancel / error.
@@ -2603,39 +2646,45 @@ impl<'a> Ctx<'a> {
             .expect("an ended request is admitted");
         live.publish_fallback();
         let released = match place {
-            // Partial layers changed recurrent state but not the prompt position.
-            // Never park that state as a reusable prefix.
-            Place::Resident if self.slices.has_partial_tile() => {
-                self.state.session_commit_live_mesh(self.gpus, &[]);
-                self.rollback(live.request)
-                    .and(self.slices.release(&mut self.gpus.devices[0]))
+            Place::Resident => {
+                match resident_release(self.slices.has_partial_tile(), &end, spec_reset) {
+                    // Partial layers changed recurrent state but not the prompt position.
+                    // Never park that state as a reusable prefix.
+                    ResidentRelease::PartialTile => {
+                        self.state.session_commit_live_mesh(self.gpus, &[]);
+                        self.rollback(live.request)
+                            .and(self.slices.release(&mut self.gpus.devices[0]))
+                    }
+                    ResidentRelease::Cancelled => {
+                        let history = match &self.sched.lanes[idx] {
+                            BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
+                            _ => &[],
+                        };
+                        release_cancelled(
+                            &mut *self.state,
+                            self.runner,
+                            self.gpus,
+                            self.spec_deferred_seed,
+                            self.speculator,
+                            spec_reset,
+                            live.tag,
+                            &live.prompt,
+                            history,
+                            fed,
+                            live.request,
+                        )
+                    }
+                    // A failed speculative request: target and drafter reset.
+                    ResidentRelease::ResetSpeculator => match self.speculator.as_deref_mut() {
+                        Some(drafter) => {
+                            reset_drafting(&mut *self.state, self.gpus, drafter, false)
+                        }
+                        None => Err("the drafter did not come back".into()),
+                    }
+                    .and_then(|()| self.rollback(live.request)),
+                    ResidentRelease::Rollback => self.rollback(live.request),
+                }
             }
-            Place::Resident if matches!(end, End::Aborted) => {
-                let history = match &self.sched.lanes[idx] {
-                    BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
-                    _ => &[],
-                };
-                release_cancelled(
-                    &mut *self.state,
-                    self.runner,
-                    self.gpus,
-                    self.spec_deferred_seed,
-                    self.speculator,
-                    spec_reset,
-                    live.tag,
-                    &live.prompt,
-                    history,
-                    fed,
-                    live.request,
-                )
-            }
-            // A failed speculative request: target and drafter reset.
-            Place::Resident if spec_reset => match self.speculator.as_deref_mut() {
-                Some(drafter) => reset_drafting(&mut *self.state, self.gpus, drafter, false),
-                None => Err("the drafter did not come back".into()),
-            }
-            .and_then(|()| self.rollback(live.request)),
-            Place::Resident => self.rollback(live.request),
             Place::Lane if matches!(end, End::Aborted) => match self.state.engine_lanes() {
                 Some(lanes) => {
                     cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
@@ -2662,7 +2711,9 @@ impl<'a> Ctx<'a> {
             || self.sched.abort_lane(idx, &key, admission),
         )
     }
+}
 
+impl Ctx<'_> {
     /// A finished request: its stream flushed, its state kept where it ran
     /// until the terminal settles (a lane then becomes its conversation's
     /// record), its `done` staged and `commit_ready` written.
@@ -3465,9 +3516,7 @@ impl Batch for Ctx<'_> {
                     self.route,
                     GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
                 ) {
-                    if let Err(error) = gpus.devices[0].hip.device_synchronize() {
-                        failed_drain(self.runner, gpus, format!("lane drain: {error:?}"));
-                    }
+                    let _ = drain_forward(self.runner, gpus, "lane");
                 }
             })?;
         if self.route == GenerationRoute::Qwen4Ar && self.slices.step_ms != 0 {
@@ -5086,6 +5135,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resident_release_prioritizes_partial_tile_rollback() {
+        let finish_error = End::Failed("finish failed".into(), "validation");
+        assert_eq!(End::of(Exit::Finished(Finish::Length), |_| Ok(())), None);
+        assert_eq!(
+            resident_release(true, &End::Aborted, false),
+            ResidentRelease::PartialTile,
+        );
+        assert_eq!(
+            resident_release(false, &End::Aborted, false),
+            ResidentRelease::Cancelled,
+        );
+        assert_eq!(
+            resident_release(false, &finish_error, false),
+            ResidentRelease::Rollback,
+        );
+        assert_eq!(
+            resident_release(false, &finish_error, true),
+            ResidentRelease::ResetSpeculator,
+        );
+    }
+
     /// The finish classes of the batch wires: a malformed Gemma 4 or DSML
     /// tool call is `validation`; a second DSML finish is an engine fault.
     #[test]
@@ -5290,7 +5361,8 @@ mod tests {
                 _: u32,
                 _: usize,
             ) -> std::result::Result<(), LaneTransferError> {
-                unreachable!()
+                // Allow a normal abort to publish its prefix through park_cancelled.
+                Ok(())
             }
             fn unpark(
                 &mut self,
@@ -5306,20 +5378,47 @@ mod tests {
                 _: &mut Gpus,
                 _: &[(u64, u32, LanePick)],
             ) -> Result<Vec<DecodeOut>, String> {
-                unreachable!()
+                Err("lane forward failed".into())
             }
             fn free_lane(&mut self, _: u64) {}
         }
 
+        #[cfg(feature = "serve-fault-inject")]
+        impl hipfire_runtime::mesh_family::SlicedPrompt for StubModel {
+            fn slice_layout(&self, rows: usize) -> Option<(usize, usize)> {
+                Some((1, rows * 4))
+            }
+
+            fn resident_prefill_slice(
+                &mut self,
+                _: &mut rdna_compute::Gpu,
+                tokens: &[u32],
+                layers: Range<usize>,
+                _: &rdna_compute::GpuTensor,
+                _: Option<&rdna_compute::GpuTensor>,
+            ) -> Result<(), String> {
+                assert_eq!(tokens, [2, 3], "resume must not recut the tile");
+                assert!(layers == (0..1) || layers == (1..2));
+                Ok(())
+            }
+        }
+
         impl MeshFamily for StubModel {
+            #[cfg(feature = "serve-fault-inject")]
+            fn sliced_prompt(
+                &mut self,
+                _: &rdna_compute::Gpu,
+            ) -> Option<&mut dyn hipfire_runtime::mesh_family::SlicedPrompt> {
+                Some(self)
+            }
             fn step_graph(&self, _: bool, _: bool) -> Result<StepGraph, String> {
-                unreachable!()
+                Ok(StepGraph::new())
             }
             fn manifest(&self) -> (&[WeightEntry], &[StateEntry]) {
                 (&[], &[])
             }
             fn n_layers(&self) -> usize {
-                1
+                2
             }
             fn vocab_size(&self) -> usize {
                 16
@@ -5328,7 +5427,7 @@ mod tests {
                 Ok(())
             }
             fn position(&self) -> usize {
-                0
+                1
             }
             fn begin_prompt(&mut self, _: &mut Gpus, _: &[u32], _: usize) -> Result<(), String> {
                 unreachable!()
@@ -5337,9 +5436,9 @@ mod tests {
                 &mut self,
                 _: &mut Gpus,
                 _: &[u32],
-                _: usize,
+                cap: usize,
             ) -> Result<usize, String> {
-                unreachable!()
+                Ok(cap)
             }
             fn prompt_rows_done(
                 &mut self,
@@ -5380,7 +5479,7 @@ mod tests {
                 16
             }
             fn n_layers(&self) -> usize {
-                1
+                2
             }
             fn vocab_size(&self) -> usize {
                 16
@@ -5401,6 +5500,186 @@ mod tests {
                 vec![1]
             }
             fn free_gpu(self: Box<Self>, _: &mut rdna_compute::Gpu) {}
+        }
+
+        fn stub_load() -> LoadedModel {
+            let tokenizer =
+                Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                    .unwrap();
+            let mut model = LoadedModel::skeleton(
+                0,
+                tokenizer,
+                128,
+                128,
+                String::new(),
+                Some("xx".into()),
+                None,
+            );
+            model.state = Some(Box::new(StubModel {
+                has_mesh: true,
+                bounds: None,
+                supports_mixed: false,
+                admits_mixed: false,
+            }));
+            model
+        }
+
+        fn generate(id: &str, attempt: u64, max_tokens: usize) -> DaemonMsg {
+            let admission = batch_announce_terminal(id, attempt).unwrap();
+            DaemonMsg::RegularWithAdmission(
+                serde_json::json!({
+                    "type": "generate", "id": id, "attempt_id": attempt, "prompt": "xx",
+                    "serve_continuous_batch": true, "temperature": 0.0, "max_tokens": max_tokens,
+                }),
+                admission,
+            )
+        }
+
+        #[cfg(feature = "serve-fault-inject")]
+        mod direct_forwards {
+            use super::*;
+            use hipfire_runtime::device_mesh::DeviceMesh;
+            use rdna_compute::{DType, Gpu};
+            use std::sync::atomic::Ordering::SeqCst;
+
+            fn with_request(id: &str, run: impl FnOnce(&mut Ctx<'_>, &mut Scheduler)) -> Gpu {
+                let _guard = crate::ar::generation_test_lock();
+                let mut model = stub_load();
+                let mut driver = qwen_driver();
+                driver.slices = Slices::new(350);
+                let mut sched = ContinuousBatchScheduler::new(2, 128);
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let mut inbox = DaemonInbox::new(rx);
+                inbox.push_front(generate(id, 1, 1));
+                let mut out = std::io::stdout();
+                assert!(driver
+                    .arrivals(&mut sched, &mut model, &mut out, &mut inbox, None)
+                    .unwrap());
+                let mut gpu = Gpu::init().unwrap();
+                let mesh = DeviceMesh::single().unwrap();
+                let mut runner = MeshRunner::new(mesh.clone()).unwrap();
+                Gpus::lend_single(&mut gpu, &mesh, 2, |gpus| {
+                    let mut ctx = Ctx::of(
+                        &mut driver.lives,
+                        driver.max_batch_tokens,
+                        driver.route,
+                        &mut sched,
+                        &mut model,
+                        &mut runner,
+                        gpus,
+                        &mut out,
+                        &mut driver.sep_prefill_tick,
+                        &mut driver.slices,
+                    )
+                    .unwrap();
+                    run(&mut ctx, &mut driver.core);
+                });
+                if let Some(live) = &driver.lives[0] {
+                    batch_clear_terminal_at_generation(id, 1, live.admission);
+                }
+                gpu
+            }
+
+            fn start_tile(ctx: &mut Ctx<'_>) {
+                let request = ctx
+                    .runner
+                    .begin(ctx.state.mesh_family().unwrap(), ctx.gpus)
+                    .unwrap();
+                let live = ctx.live(0);
+                live.prompt = vec![1, 2, 3, 4];
+                live.request = Some(request);
+                assert_eq!(
+                    ctx.prefill_slice(0, 1..3, true).unwrap(),
+                    PromptSlice::Pending
+                );
+                ctx.slices.assert_tile(Some((1..3, 1)));
+            }
+
+            fn assert_quarantine(ctx: &mut Ctx<'_>) {
+                assert!(ctx
+                    .runner
+                    .quarantined()
+                    .unwrap()
+                    .contains("process restart required"));
+                assert!(ctx
+                    .check_epoch()
+                    .unwrap_err()
+                    .contains("process restart required"));
+                assert!(ctx.runner.settle(ctx.gpus).is_err());
+            }
+
+            #[test]
+            #[ignore = "needs a GPU; run in its own process"]
+            fn failed_slice_drain_refuses_device_reuse() {
+                let mut gpu = with_request("slice-drain", |ctx, _| {
+                    start_tile(ctx);
+                    ENGINE_DRAIN_FAULT.store(true, SeqCst);
+                    // A narrower cap must not change the rows passed to the last layer.
+                    assert_eq!(
+                        ctx.prefill_slice(0, 1..2, false).unwrap_err(),
+                        "resident slice drain: injected failure"
+                    );
+                    assert_quarantine(ctx);
+                });
+                assert!(gpu.quarantined().unwrap().contains("resident slice drain"));
+                assert!(gpu.zeros(&[1], DType::F32).is_err());
+            }
+
+            #[test]
+            #[ignore = "needs a GPU; run in its own process"]
+            fn failed_lane_drain_refuses_device_reuse() {
+                let mut gpu = with_request("lane-drain", |ctx, _| {
+                    ENGINE_DRAIN_FAULT.store(true, SeqCst);
+                    assert_eq!(
+                        ctx.step_lanes(&[(0, 2, false)]).err().unwrap(),
+                        "lane forward failed"
+                    );
+                    assert_quarantine(ctx);
+                });
+                assert!(gpu
+                    .quarantined()
+                    .unwrap()
+                    .contains("lane drain: injected failure"));
+                assert!(gpu.zeros(&[1], DType::F32).is_err());
+            }
+
+            #[test]
+            #[ignore = "needs a GPU for the resident outputs and stash"]
+            fn mid_tile_abort_releases_stash_even_if_rollback_fails() {
+                with_request("tile-abort", |ctx, core| {
+                    start_tile(ctx);
+                    let stub = |ctx: &mut Ctx<'_>, available| {
+                        (ctx.state as &mut dyn std::any::Any)
+                            .downcast_mut::<StubModel>()
+                            .unwrap()
+                            .has_mesh = available;
+                    };
+                    stub(ctx, false);
+                    assert_eq!(
+                        ctx.prefill_slice(0, 1..2, false).unwrap_err(),
+                        "resident slice lost its forward"
+                    );
+                    stub(ctx, true);
+                    // A normal cancellation could park row 0. A partial tile must reset instead.
+                    ENGINE_RESET_FAULT.store(true, SeqCst);
+                    let result = ctx.settle(
+                        core,
+                        Ended {
+                            idx: 0,
+                            place: Place::Resident,
+                            exit: Exit::Aborted,
+                            generated: 0,
+                            first_commit: None,
+                            drafting: None,
+                            fed: 1,
+                        },
+                    );
+                    ctx.slices.assert_tile(None);
+                    assert!(ctx.runner.records.is_empty());
+                    let error = result.unwrap_err();
+                    assert!(error.contains("injected engine reset fault"), "{error}");
+                });
+            }
         }
 
         #[test]
@@ -5446,40 +5725,13 @@ mod tests {
                 (2, true, false, false),
                 (3, false, true, false),
             ] {
-                let tokenizer = Tokenizer::from_hf_json(
-                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
-                )
-                .unwrap();
-                let mut model = LoadedModel::skeleton(
-                    0,
-                    tokenizer,
-                    128,
-                    128,
-                    String::new(),
-                    Some("xx".into()),
-                    None,
-                );
-                model.state = Some(Box::new(StubModel {
-                    has_mesh: true,
-                    bounds: None,
-                    supports_mixed: false,
-                    admits_mixed: false,
-                }));
+                let mut model = stub_load();
                 let mut driver = qwen_driver();
                 driver.lives.push(None);
                 let mut sched = ContinuousBatchScheduler::new(2, 128);
                 let (tx, rx) = sync_channel(1);
                 let mut inbox = DaemonInbox::new(rx);
-                let request = |id: &str, max_tokens: usize| {
-                    let admission = batch_announce_terminal(id, attempt).unwrap();
-                    DaemonMsg::RegularWithAdmission(
-                        serde_json::json!({
-                            "type": "generate", "id": id, "attempt_id": attempt, "prompt": "xx",
-                            "serve_continuous_batch": true, "temperature": 0.0, "max_tokens": max_tokens,
-                        }),
-                        admission,
-                    )
-                };
+                let request = |id: &str, max_tokens: usize| generate(id, attempt, max_tokens);
                 if queued {
                     inbox.push_front(request("queued", 1));
                 }
