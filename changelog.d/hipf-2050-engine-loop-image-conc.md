@@ -1,0 +1,3 @@
+### Fixes: engine-loop A/B image requests and the Qwen4 image lane gate
+
+- **Added: `--conc` sends image requests, and a legacy lane arm gets the engine-arm gates (HIPF-2050).** The route key `conc.image` adds a top-level `image` to every `generate` request that `hipfire bench` sends, and the capture fails when a request has another `image`. The receipt lists the sha256 of the image and of `conc.load.vision` under `conc_fixtures`. `conc.gate_arms` judges the listed legacy arms by C1 == CN, tokens == `ref`, cache and overlap. `conc.require_lane_exec` fails a k>1 cell in which no request ran in a lane. The route `benchmarks/engine-loop-ab/qwen4-flash-next-image.json` is the k=1..4 gate of the Qwen4 image lanes (HIPF-1625).

@@ -1277,6 +1277,13 @@ def tap_self_test():
         ready = time.monotonic() + 5
         assert sealed_tape(d / "wire", env["TAP_INVOCATION"], ready) == out
         assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"], ready)) == {"type": "load", "params": {"spec": 3}}
+        # `TAP_IMAGE` goes onto generate frames only; every other line stays byte-equal
+        lines = '{"type": "load"}\n{"type":"generate","id":"a"}\n{"type": "abort"}\nnot json\n'
+        run = lambda image: subprocess.run([sys.executable, "-c", TAP_FILTER], input=lines, text=True, check=True,
+                                           capture_output=True, env={**env, "TAP_LOAD": "", "TAP_IMAGE": image}).stdout
+        assert run("") == lines
+        assert run("/x/dog.png") == lines.replace('{"type":"generate","id":"a"}',
+                                                   '{"type": "generate", "id": "a", "image": "/x/dog.png"}')
 
 
 def seal_self_test():
@@ -1919,6 +1926,15 @@ def conc_self_test():
     # a frame without min_tokens counts 0; min 3 on the same 4 ids makes the last id terminal
     for frame in ({k: v for k, v in gen.items() if k != "min_tokens"}, {**gen, "min_tokens": 0}, {**gen, "min_tokens": 3}):
         assert len(miscounted(wire_requests(tape, [("stateless", 1)], wire_submissions([frame])), [248046])) == 1, frame
+    # the route's `conc.image` must be on every generate frame, and only there (HIPF-2050)
+    assert wire_submissions([{**gen, "image": "/x/dog.png"}], "/x/dog.png") == {(rid, 1): 4}
+    for frame, image in ((gen, "/x/dog.png"), ({**gen, "image": "/x/dog.png"}, None), ({**gen, "image": "/y.png"}, "/x/dog.png")):
+        try:
+            wire_submissions([frame], image)
+        except ValueError as err:
+            assert "image" in str(err), err
+        else:
+            raise AssertionError(f"accepted {frame} for image {image}")
     assert got["stateless/4/1/3/0"]["ids"] == [[7, 9]] and got["stateless/4/1/3/0"]["text"] == "a"
     # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
     s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
@@ -2010,6 +2026,35 @@ def conc_self_test():
         verdict = cj(eng=good, c=config, **{arm: damaged})
         assert not verdict["ok"] and verdict["fails"] == [
             f"legacy-{backend}: wrong loop stamp 1 (first {key})"], verdict
+
+    # `gate_arms` judges a legacy lane arm like an engine arm; `require_lane_exec` needs a lane-run request
+    # in each k>1 cell, so tokens equal to ref cannot come from singletons alone (HIPF-2050)
+    def stateless(arm):
+        arm["reqs"] = {k: x for k, x in arm["reqs"].items() if k.startswith("stateless/")}
+        arm["cells"] = {k: x for k, x in arm["cells"].items() if k.startswith("stateless/")}
+        return arm
+
+    def lane_arm(text="ab", executed=True):
+        arm = stateless(conc_arm("legacy", "batch"))
+        k4 = arm["reqs"]["stateless/4/1/0/0"] = req(text, loop="legacy")
+        k4["done"]["continuous_batch"] = {"executed": executed}
+        return arm
+    gate = {"k": "1,4", "workloads": ["stateless"], "runs": 1, "args": ["--num-prompts", "1"],
+            "arms": [["legacy", "noslots"], ["legacy", "batch"]], "gate_arms": [["legacy", "batch"]],
+            "require_lane_exec": True}
+
+    def gj(batch, c=gate):
+        arms = {"legacy-noslots": stateless(conc_arm("legacy", "noslots")), "legacy-batch": batch}
+        return judge_conc(arms, c, False)
+    verdict = gj(lane_arm())
+    assert verdict["ok"] and verdict["engine"]["legacy-batch"]["lane_exec"] == {"stateless/4": 1}, verdict
+    verdict = gj(lane_arm(executed=False))
+    assert verdict["fails"] == ["legacy-batch: no request executed in a lane 1"], verdict
+    verdict = gj(lane_arm("XY"))
+    assert verdict["fails"] == ["legacy-batch: C1 != CN 1", "legacy-batch: tokens != ref 1"], verdict
+    ungated = {k: x for k, x in gate.items() if k != "gate_arms"}  # the legacy arm is no gate arm: nothing judges it
+    verdict = gj(lane_arm("XY", executed=False), ungated)
+    assert verdict["ok"] and verdict["unexercised"] == ["require_lane_exec: no gated batch arm"], verdict
 
     meta = {"id": "bench-batch-1-Q1-0", "attempt_id": 1}
     terminal = {"type": "done", **meta, "loop": "legacy", "finish_reason": "length"}
@@ -2160,6 +2205,9 @@ def conc_self_test():
     for bad in (f"hipfire: other\nhipfire: {full}\n", f"hipfire: {full} and more\n",
                 "hipfire: overlap check failed\n"):  # one whole diagnostic, no other error (Loki HIPF-1817 N1)
         assert bench_rc(1, bad, [{}], ro, "engine", "batch") == (1, None), bad
+    gated = {"require_overlap": True, "gate_arms": [["legacy", "batch"]]}  # a gated legacy lane arm (HIPF-2050)
+    assert bench_rc(1, olog, [{}], gated, "legacy", "batch") == (0, olog.splitlines()[1][9:])
+    assert bench_rc(1, olog, [{}], gated, "legacy", "noslots") == (1, None)
     def warm(loop):
         a = conc_arm(loop, "noslots", mt4=req("xx", cached=5, loop=loop))
         a["reqs"]["multiturn/4/1/0/0"] = req(cached=5, loop=loop)
@@ -3625,14 +3673,19 @@ def _perf_self_test(err):
 # token ids and done envelope.
 # the tap also keeps the requests the bench sent (`<wire>.in`): what reached the daemon, not config.
 # `TAP_LOAD` (the route's `conc.load`) is merged into every `load` request's params: the bench has no
-# knob for e.g. the Gemma 4 EAGLE drafter (HIPF-633)
+# knob for e.g. the Gemma 4 EAGLE drafter (HIPF-633). `TAP_IMAGE` (the route's `conc.image`) is added as the
+# top-level `image` of every `generate` request: the bench is text-only (HIPF-2050)
 TAP_FILTER = ('import json, os, sys\np = json.loads(os.environ.get("TAP_LOAD") or "{}")\n'
+              'img = os.environ.get("TAP_IMAGE")\n'
               'for line in sys.stdin:\n'
               '    m = None\n'
-              '    if p:\n'
+              '    if p or img:\n'
               '        try:\n            m = json.loads(line)\n        except ValueError:\n            pass\n'
-              '    if isinstance(m, dict) and m.get("type") == "load":\n'
+              '    if isinstance(m, dict) and m.get("type") == "load" and p:\n'
               '        m["params"] = {**(m.get("params") or {}), **p}\n'
+              '        line = json.dumps(m) + "\\n"\n'
+              '    elif isinstance(m, dict) and m.get("type") == "generate" and img:\n'
+              '        m["image"] = img\n'
               '        line = json.dumps(m) + "\\n"\n'
               '    sys.stdout.write(line)\n    sys.stdout.flush()\n')
 # The daemon reads its input through a process substitution: as a pipeline stage, bash would wait
@@ -3698,8 +3751,10 @@ def parse_wire(cli, data):
     return [json.loads(line) for line in parsed.stdout.splitlines()]
 
 
-def wire_submissions(frames):
-    """Submitted generation keys, each with its frame's `min_tokens` (bench --min-tokens)."""
+def wire_submissions(frames, image=None):
+    """Submitted generation keys, each with its frame's `min_tokens` (bench --min-tokens). Every
+    generate frame carries exactly the route's `conc.image` (none when unset): the tap added it, so a
+    frame without it means the image never reached the daemon."""
     submitted = {}
     for frame in frames:
         if isinstance(frame, dict) and frame.get("type") == "generate":
@@ -3708,6 +3763,8 @@ def wire_submissions(frames):
                 raise ValueError("generate submission has no valid attempt key")
             if key in submitted:
                 raise ValueError(f"duplicate submission: {key}")
+            if frame.get("image") != image:
+                raise ValueError(f"generate submission {key} image {frame.get('image')!r} differs from {image!r}")
             submitted[key] = frame.get("min_tokens") or 0
     return submitted
 
@@ -3883,17 +3940,24 @@ OVERLAP_DIAGNOSTIC = re.compile(r"overlap check failed \(streams did not decode 
                                 r"(?:, FAIL \(serialized\))?\): \w+/\w+ k=\d+(?:, \w+/\w+ k=\d+)*")
 
 
+def lane_gated(c, loop, backend):
+    """Arms judged by the engine-arm gates (C1 == CN, tokens == ref, overlap, lane execution): every
+    engine arm and the legacy arms the route lists in `gate_arms`. The legacy loop keeps no lane
+    records, but a route whose lanes live there (Qwen4 image promotion, HIPF-1625) needs the same gates."""
+    return loop == "engine" or [loop, backend] in c.get("gate_arms", [])
+
+
 def bench_rc(rc, log, cells, c, loop, backend):
     """(rc, tolerated error) of one bench process. The bench exits 1 last on `overlap check
     failed` when every sample of a k>1 cell was rejected, by frac_all_decoding < 0.5 or by its
     TTFT-linearity rule; the latter also rejects a correct engine whose first-wave prefills
     are long (Loki HIPF-646 S1, HIPF-672 B1). Tolerated only where `serialized` judges overlap
-    instead: `require_overlap` or `expect_serialized` on an engine batch arm (Loki HIPF-688 S1).
+    instead: `require_overlap` or `expect_serialized` on a gated batch arm (Loki HIPF-688 S1).
     The log must hold that one diagnostic, whole (`hipfire-cli` main.rs), and no other error."""
     errs = re.findall(r"^hipfire: (.*)$", log, re.M)
     if (rc == 1 and cells and len(errs) == 1 and OVERLAP_DIAGNOSTIC.fullmatch(errs[0])
             and (c.get("require_overlap") or c.get("expect_serialized"))
-            and loop == "engine" and backend == "batch"):
+            and lane_gated(c, loop, backend) and backend == "batch"):
         return 0, errs[0]
     return rc, None
 
@@ -4084,7 +4148,7 @@ def conc_load_ack(lines):
 
 
 
-def read_conc_capture(wire, order, report, log, cli, backend, invocation, provenance=None):
+def read_conc_capture(wire, order, report, log, cli, backend, invocation, provenance=None, image=None):
     if not isinstance(report, dict) or report.get("tap_invocation") != invocation:
         raise ValueError("CLI report invocation differs from expected bench invocation")
     count = report.get("tap_num_prompts")
@@ -4094,7 +4158,7 @@ def read_conc_capture(wire, order, report, log, cli, backend, invocation, proven
     # Verify both retained byte sequences before replaying either.
     output, requests = sealed_capture(wire, invocation)
     inputs = parse_wire(cli, requests)
-    submitted = wire_submissions(inputs)
+    submitted = wire_submissions(inputs, image)
     lines = parse_wire(cli, output)
     load_ack = conc_load_ack(lines)
     if provenance is not None:
@@ -4178,6 +4242,7 @@ def run_conc(args, route, out):
             env = {**arm_env(route, loop), "HIPFIRE_DAEMON_BIN": str(tap), "TAP_FILTER": TAP_FILTER,
                    "TAP_LOAD": json.dumps({k: os.path.expanduser(v) if isinstance(v, str) else v
                                            for k, v in c.get("load", {}).items()}),
+                   "TAP_IMAGE": c.get("image", ""),
                    "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire),
                    "TAP_PENDING_OUT": str(pending), "TAP_INVOCATION": invocation}
             cmd = [args.hipfire, "bench", route["model"], "--concurrency", ",".join(map(str, ks)),
@@ -4197,7 +4262,7 @@ def run_conc(args, route, out):
                 report = json.loads(Path(f"{base}.json").read_text())
                 order = bench_order(workloads, ks, runs)
                 reqs, refused, unmapped, load_ack = read_conc_capture(
-                    wire, order, report, log, args.hipfire, backend, invocation, provenance)
+                    wire, order, report, log, args.hipfire, backend, invocation, provenance, c.get("image"))
                 provenance.pop("load_ack", None)
                 record_load_ack(ks, load_ack)
                 configured = conc_prompt_count(c.get("args", []), defaults=True)
@@ -4343,7 +4408,7 @@ def measurement_cells(arm, c, count, expect_engine):
             continue
         if any(loop_stamp(row["done"]) not in allowed for row in batch.values()):
             continue
-        if (c.get("require_overlap") and arm["loop"] == "engine" and arm["backend"] == "batch"
+        if (c.get("require_overlap") and lane_gated(c, arm["loop"], arm["backend"]) and arm["backend"] == "batch"
                 and not cell.endswith("/1") and not overlap_evidence(m)):
             continue
         admitted[cell] = m
@@ -4412,9 +4477,12 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
         fails.append(f"{tag}: configured arm missing")
     if expect_engine and not any(a["loop"] == "engine" for a in arms.values()):
         fails.append("expected engine arm missing")
-    if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
+    if c.get("require_overlap") and not any(lane_gated(c, a["loop"], a["backend"]) and a["backend"] == "batch"
                                             for a in arms.values()):
         unexercised.append("require_overlap: no engine batch arm")
+    if c.get("require_lane_exec") and not any(lane_gated(c, a["loop"], a["backend"]) and a["backend"] == "batch"
+                                              for a in arms.values()):
+        unexercised.append("require_lane_exec: no gated batch arm")
     runs = c.get("runs", 3)
     for tag, a in arms.items():
         if a["loop"] != "engine" or a["backend"] != "batch":
@@ -4503,9 +4571,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
     rr = eligible(raw_ref, ref_cells)
     # A separate engine-noslots arm is a comparison baseline when engine-batch exists.
     reference = {tag: len(c1_ne_cn(eligible(a["reqs"], measured[tag]), measured[tag]))
-                 for tag, a in arms.items() if a["loop"] != "engine"}
+                 for tag, a in arms.items() if not lane_gated(c, a["loop"], a["backend"])}
     for tag, a in arms.items():
-        if a["loop"] != "engine":
+        if not lane_gated(c, a["loop"], a["backend"]):
             continue
         cells = measured[tag]
         arm_drift = drift and (a["backend"] == "batch" or not has_engine_batch)
@@ -4677,6 +4745,11 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
                                  for cell in cells}
+        # `require_lane_exec`: each k>1 cell of a batch arm needs a request that ran in a lane. Tokens equal to
+        # ref prove nothing when every request stayed a singleton (HIPF-1625 run 1).
+        r["lane_exec"] = {cell: sum((x["done"].get("continuous_batch") or {}).get("executed") is True
+                                    for k, x in reqs.items() if k.startswith(cell + "/"))
+                          for cell in cells if a["backend"] == "batch" and int(cell.split("/")[1]) > 1}
         r["g_spec"], r["target"], r["shared_gain"], r["shared_gain_ratio"] = {}, {}, {}, {}
         r["tau"], r["lane_tau"] = {}, {}
         lt = c.get("lane_tau")
@@ -4770,7 +4843,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
                           ("expected requests missing", r["key_missing"]),
                           ("G-spec", not all(r["g_spec"].values())),
                           ("lane tau", [k for k, v in r["lane_tau"].items() if not v["pass"]]),
-                          ("target", [k for k, v in r["target"].items() if not v])):
+                          ("target", [k for k, v in r["target"].items() if not v]),
+                          ("no request executed in a lane",
+                           c.get("require_lane_exec") and [cell for cell, n in r["lane_exec"].items() if not n])):
             if bad:
                 fails.append(f"{tag}: {name}" + (f" {len(bad)}" if isinstance(bad, list) else ""))
     return {"ok": not fails, "fails": fails, "unexercised": unexercised, "engine": report,
@@ -5062,6 +5137,13 @@ def main():
     route["load"] = {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in route.get("load", {}).items()}
     # and so do env paths (`HIPFIRE_DFLASH_DRAFT` of a DFlash2 route, which `hipfire bench` reads)
     route["env"] = {k: os.path.expanduser(v) for k, v in route.get("env", {}).items()}
+    # `conc.image` is relative to the route file, like `lane_tau`. It and the vision sidecar are fixtures too:
+    # hash them now, so that a missing file fails before the run and not after its hours
+    cfg = route.get("conc") or {}
+    if cfg.get("image"):
+        cfg["image"] = str((Path(args.route).parent / os.path.expanduser(cfg["image"])).resolve())
+    conc_fixtures = {name: fixture_sha256(path, out) for name, path in (
+        ("image", cfg.get("image")), ("vision", os.path.expanduser(cfg.get("load", {}).get("vision", "")))) if conc_on and path}
 
     # identify the harness when it starts: a run takes hours and the file may change under it
     me = Path(__file__).resolve()
@@ -5164,6 +5246,8 @@ def main():
         receipt["hipfire"] = {"path": os.path.realpath(args.hipfire),
                               "md5": hashlib.md5(Path(args.hipfire).read_bytes()).hexdigest()}
         receipt["conc"] = {**conc, "arms": arms}
+        if conc_fixtures:
+            receipt["conc_fixtures"] = conc_fixtures
     if batch:
         receipt["batch"] = batch
     parts = [p for p, on in (("conc", conc_on), ("batch", batch_on)) if on]
@@ -5174,9 +5258,10 @@ def main():
     if not ev.exists():
         ev.write_text("| route | harness sha256 | daemon md5 | fixture sha256 | command | receipt | result | disposition |\n"
                       "|---|---|---|---|---|---|---|---|\n")
+    fixtures = receipt["fixture_sha256"][:16] + "".join(f" {name} {digest[:16]}" for name, digest in conc_fixtures.items())
     with ev.open("a") as f:
         f.write(f"| {route['name']} | {receipt['harness']['sha256'][:12]} | {receipt['daemon']['md5'][:8]} | "
-                f"{receipt['fixture_sha256'][:16]} | `{' '.join(sys.argv)}` | {rpath} | {summary} | "
+                f"{fixtures} | `{' '.join(sys.argv)}` | {rpath} | {summary} | "
                 f"{('current' + (' (unexercised: ' + ', '.join(unex) + ')' if unex else '')) if ok else 'failed'} |\n")
     print(json.dumps({"route": route["name"], "verdict": receipt["verdict"], "summary": summary}))
     sys.exit(0 if ok else 1)
