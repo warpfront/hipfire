@@ -1291,6 +1291,45 @@ client in shared lanes gets the plain AR decode's tokens whatever
 request already gives the AR text, so `serve.batch_exact` changes neither its
 text nor its speed, and the load log prints no `qwen4 greedy MTP` line.
 
+**Qwen4-35B-A3B on one RX 7900 XTX (gfx1100).** Lanes are on with
+`serve.vmm_batch = true` and `serve.continuous_batch_size >= 2` (both off by
+default); one request alone keeps the single-request route and its text. The
+lanes decode plain AR rows: on an AR load (MTP off) every greedy client in shared
+lanes gets exactly the tokens it gets alone, whatever `serve.batch_exact` says
+(the ack reports `continuous_batch_exact_greedy: true` at `off` too). The MoE
+runs once per lane here (this GPU has no row-exact few-row MoE), so with MTP on,
+overlapping requests decode as AR lanes and a request alone keeps native MTP.
+A lone greedy MTP request checks its drafts on the grouped MoE, so its text can
+differ from the AR text the same request gets in a shared lane, and
+`serve.batch_exact` does not change that on this GPU. Measured with
+greedy 256-token answers to 8 different prompts, against one at a time
+(83 tok/s total): 2 / 4 / 8 clients give 112 / 141 / 155 tok/s total
+(+34% / +68% / +87%), the worst time to first token drops from 3.2 / 9.3 /
+21.7 s to 0.16 / 0.29 / 0.61 s, and each client decodes at 58 / 36 / 20 tok/s
+while sharing. A long answer sharing with a short one finishes about 9% later;
+the short one finishes 5.7 times sooner.
+
+Memory on this 24 GB card: each lane reserves about 170 MiB at load (2,048
+context rows), and longer contexts take pages as they grow; a request whose
+pages do not fit waits for a lane to finish instead of moving experts out of
+VRAM. At `max_seq` 8192, 8 lanes keep every expert resident (prefill chunk
+1,024 rows; 4 lanes keep 2,048), and 4 lanes run at full 8K context at once.
+The smaller chunk makes a lone 7,600-token prompt start 18% later with 8 lanes
+(1.99 s instead of 1.69 s; 4 lanes: 1.79 s).
+At `max_seq` 32768 use `continuous_batch_size` 4 (3 lanes at full context at
+once); 8 lanes move some experts to host memory. With MTP on, use 4 lanes or
+fewer: 8 lanes move the MTP head's experts to host memory, and a request alone
+then decodes about 22% slower. Easy prompts that MTP speeds up decode at AR
+speed while they share lanes. A long prompt that arrives while others decode
+pauses them for one prefill chunk at a time (about 0.3 s at 1,024 rows).
+
+The shared stages are qualified for the HIP 7.16 build of the device code they
+were measured with (its compile-input digest). Another build on this card
+(ROCm 10.2.0 or 7.2.x, a Windows build) logs `qwen4 lanes: the shared lane
+stages run per lane ...` and runs every lane's stages separately: the tokens are
+the same, but total throughput stays at about one request's (77 tok/s), so
+sharing then only shortens the wait for a first token.
+
 The ack also reports the speculation state
 (`continuous_batch_spec`, `continuous_batch_spec_mode` = `"mtp"` or `"off"`,
 `continuous_batch_spec_k` with MTP lanes, `continuous_batch_spec_requested`)

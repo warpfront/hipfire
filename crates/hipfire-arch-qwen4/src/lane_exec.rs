@@ -2113,7 +2113,8 @@ fn plan_slice(
 }
 
 /// Oracle-only mutations of the lane prompt seal schedule (`fn_lane_oracle`
-/// `--seal-controls`): a missed or early seal must change a k=1 lane's state.
+/// `--wy16-seal-control`, `--wy16-early-seal-control`; from #1352): a missed or early seal
+/// must change a k=1 lane's state.
 #[cfg(feature = "lab")]
 #[derive(Clone, Copy, Debug)]
 pub enum LabLanePrefillSealFault {

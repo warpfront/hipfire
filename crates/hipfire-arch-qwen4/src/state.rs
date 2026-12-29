@@ -1030,15 +1030,15 @@ pub struct Qwen4StateFormat {
 }
 
 /// Whether this load's serve lanes always take the exact (singleton) prompt recipe and keep the
-/// canonical GDN stream carry, whatever `serve.batch_exact` says: Qwen4-35B-A3B on gfx1201 and
-/// gfx1151, where the canonical recipe costs nothing measurable against the
+/// canonical GDN stream carry, whatever `serve.batch_exact` says: Qwen4-35B-A3B on gfx1201,
+/// gfx1151 and gfx1100, where the canonical recipe costs nothing measurable against the
 /// distribution-equivalent one, so shared greedy output always equals plain AR decoding.
 /// Flash-Next and every other arch follow `serve.batch_exact`.
 pub fn lanes_prompt_exact(
     profile: &crate::config::Qwen4Profile,
     caps: &rdna_compute::arch_caps::ArchCaps,
 ) -> bool {
-    profile.is_moe_35b() && (caps.is_gfx1201() || caps.is_gfx1151())
+    profile.is_moe_35b() && (caps.is_gfx1201() || caps.is_gfx1151() || caps.is_gfx1100())
 }
 
 /// The lanes' row-exact class: `mode` (`serve.batch_exact`), raised to `greedy` where the load's
@@ -7415,10 +7415,11 @@ mod tests {
         }
     }
 
-    /// Rule (1): Qwen4-35B-A3B on gfx1201 and gfx1151 pins the exact lane prompt recipe; the
-    /// same profile on any other arch and Flash-Next anywhere follow `serve.batch_exact`.
+    /// Rule (1): Qwen4-35B-A3B on gfx1201, gfx1151 and gfx1100 pins the exact lane prompt
+    /// recipe; the same profile on any other arch and Flash-Next anywhere follow
+    /// `serve.batch_exact`.
     #[test]
-    fn only_the_35b_on_gfx1201_and_gfx1151_pins_the_exact_lane_prompt() {
+    fn only_the_35b_on_its_lane_archs_pins_the_exact_lane_prompt() {
         use crate::config::Qwen4Profile;
         use rdna_compute::arch_caps::ArchCaps;
         use rdna_compute::feature_flags::FeatureFlags;
@@ -7427,9 +7428,14 @@ mod tests {
         let (r9700, halo, xtx) = (caps("gfx1201"), caps("gfx1151"), caps("gfx1100"));
         assert!(lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &r9700));
         assert!(lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &halo));
-        assert!(!lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &xtx));
+        assert!(lanes_prompt_exact(&Qwen4Profile::Moe35bA3b, &xtx));
+        assert!(!lanes_prompt_exact(
+            &Qwen4Profile::Moe35bA3b,
+            &caps("gfx942")
+        ));
         assert!(!lanes_prompt_exact(&Qwen4Profile::FlashNext, &r9700));
         assert!(!lanes_prompt_exact(&Qwen4Profile::FlashNext, &halo));
+        assert!(!lanes_prompt_exact(&Qwen4Profile::FlashNext, &xtx));
     }
 
     /// The ack's class: `off` reads as `greedy` only on a load whose lanes pin the exact prompt.

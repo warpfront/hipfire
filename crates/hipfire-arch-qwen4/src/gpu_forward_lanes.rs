@@ -462,6 +462,33 @@ pub const GFX1151_MOE35B_HIP717_LANE_RECEIPT: &str =
 pub const GFX1201_MOE35B_LANE_RECEIPT: &str =
     "R9700Lanes fn_lane_oracle a+c 2026-12-24 gfx1201 qwen4-35b-a3b mq4-xts moe=once(batched-rows) q8+f32 gdn lanes1-8";
 
+/// Byte-oracle receipt behind the gfx1100 (one RX 7900 XTX) Qwen4-35B-A3B single-device rows:
+/// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
+/// fixture, contexts 64/512/2048, on the F32 and the Q8 GDN state, with the forward on the
+/// packed Q8G256 trunk (`Qwen4ForwardScratchMode::Q8gPhase`, the gfx1100 serve default) and on
+/// the BF16 trunk. Every lane at 1..8 lanes matched the singleton's logits, ids and state bytes
+/// with every stage per lane; each row-local stage shared alone was identical except the MoE
+/// (the few-row grouped gate/up is not the singleton's, and gfx1100 has no row-exact verify
+/// plan), and the combined policy (every row-local stage once, the MoE per lane) passed at
+/// 1..8 lanes, as did `--policy bound` resolved from these rows; the controls were detected.
+/// The #1352 prompt-seal controls (`--wy16-seal-control` at a 513-token prompt,
+/// `--wy16-early-seal-control` at 1025 tokens in 768-row tiles) were detected, and 1/2/4 lanes
+/// at 512/513/576/1024/1025 tokens matched. No MoE row: the MoE stays per lane.
+pub const GFX1100_MOE35B_LANE_RECEIPT: &str =
+    "XtxLanes fn_lane_oracle a 2026-12-28 gfx1100 qwen4-35b-a3b mq4-xts q8g-phase+bf16 trunk moe=lane q8+f32 gdn lanes1-8";
+
+/// One gfx1100 35B single-device row of [`GFX1100_MOE35B_LANE_RECEIPT`].
+const fn moe35b_gfx1100(stage: StageName, route: StageRoute) -> RowTwinProof {
+    proof_for(
+        LANE_MOE35B_ONLY,
+        "gfx1100",
+        stage,
+        route,
+        LANE_SINGLE_ONLY,
+        GFX1100_MOE35B_LANE_RECEIPT,
+    )
+}
+
 /// One gfx1151 35B single-device row of the HIP 7.17 receipt.
 const fn moe35b_hip717(stage: StageName, route: StageRoute) -> RowTwinProof {
     with_toolchains(
@@ -505,8 +532,9 @@ pub enum LaneTopology {
 }
 
 /// The 35B runs lanes on an arch only where it has its own row-twin proof rows
-/// ([`GFX1151_MOE35B_LANE_RECEIPT`], [`GFX1201_MOE35B_LANE_RECEIPT`]): its lane oracle ran
-/// there. Flash-Next's rows do not cover it (#1360).
+/// ([`GFX1151_MOE35B_LANE_RECEIPT`], [`GFX1201_MOE35B_LANE_RECEIPT`],
+/// [`GFX1100_MOE35B_LANE_RECEIPT`]): its lane oracle ran there. Flash-Next's rows do not
+/// cover it (#1360).
 fn moe_35b_lane_arch(arch: &str) -> bool {
     LANE_ROW_TWIN_PROOFS
         .iter()
@@ -552,7 +580,8 @@ pub fn moe35b_multi_row_lane_refusal(
 /// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
 ///   single-card, PP and EP) on every arch.
 /// - Qwen4-35B-A3B runs single-card AR, native-MTP and external-verify (DFlash2)
-///   lanes on the archs with its own proof rows (gfx1151, gfx1201), each stage shared
+///   lanes on the archs with its own proof rows (gfx1151, gfx1201, gfx1100; multi-row
+///   lanes only where [`moe35b_multi_row_lane_refusal`] passes), each stage shared
 ///   only where a row covers it ([`LaneProofProfile`]); other archs and PP / EP
 ///   topologies are refused with a stated reason until evidenced.
 /// - Synthetic profiles never run lanes.
@@ -1355,6 +1384,41 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         MOE35B_PACKED_ROUTE,
         LANE_SINGLE_ONLY,
         GFX1201_MOE35B_LANE_RECEIPT,
+    ),
+    moe35b_gfx1100(StageName::Embed, StageRoute::Embed(DType::Q8_0)),
+    moe35b_gfx1100(StageName::PleRows, StageRoute::PleRows(DType::BF16)),
+    // HC read on the BF16 trunk and on the packed Q8G256 decode copies (`Q8gPhase`).
+    moe35b_gfx1100(StageName::HcRead, StageRoute::HyperRead([DType::BF16; 3])),
+    moe35b_gfx1100(
+        StageName::HcRead,
+        StageRoute::HyperRead([DType::BF16, DType::Q8G256, DType::Q8G256]),
+    ),
+    moe35b_gfx1100(StageName::HcWrite, StageRoute::HyperWrite(DType::BF16)),
+    moe35b_gfx1100(
+        StageName::GdnInProj,
+        StageRoute::GdnIn([DType::MQ6G256V2; 4]),
+    ),
+    moe35b_gfx1100(
+        StageName::GdnOutProj,
+        StageRoute::Projection(DType::MQ6G256V2),
+    ),
+    moe35b_gfx1100(
+        StageName::QsaInProj,
+        StageRoute::QsaIn([DType::MQ6G256V2; 4]),
+    ),
+    moe35b_gfx1100(
+        StageName::QsaOutProj,
+        StageRoute::Projection(DType::MQ6G256V2),
+    ),
+    moe35b_gfx1100(
+        StageName::FinalHyper,
+        StageRoute::HyperRead([DType::BF16; 3]),
+    ),
+    moe35b_gfx1100(StageName::Head, StageRoute::Projection(DType::MQ6G256V2)),
+    moe35b_gfx1100(StageName::Argmax, StageRoute::Argmax(DType::F32)),
+    moe35b_gfx1100(
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
     ),
 ];
 
@@ -6075,6 +6139,9 @@ mod tests {
                 ("gfx1201", _) if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT => {
                     &[LaneProofProfile::Moe35b]
                 }
+                ("gfx1100", _) if proof.receipt == GFX1100_MOE35B_LANE_RECEIPT => {
+                    &[LaneProofProfile::Moe35b]
+                }
                 ("gfx1151", StageName::Moe) if proof.receipt == GFX1151_MOE35B_LANE_RECEIPT => {
                     &[LaneProofProfile::Moe35b]
                 }
@@ -6167,7 +6234,9 @@ mod tests {
         // head), and the two EP HC8 rows (hc_read, final_hyper). gfx942: one
         // single-device row per shared stage (the stock-FP8 receipt). gfx1201
         // single card: one row per shared stage but the MoE and `ple_project`, plus
-        // the 35B's own HC read (Q8G256 copies), `ple_project` and MoE rows.
+        // the 35B's own HC read (Q8G256 copies), `ple_project` and MoE rows. gfx1100 single
+        // card: the 35B's rows alone, one per shared stage but the MoE, plus the second HC
+        // read (BF16 trunk and Q8G256 copies).
         assert_eq!(
             LANE_ROW_TWIN_PROOFS.len(),
             shared.len()
@@ -6181,6 +6250,7 @@ mod tests {
                 + shared.len()
                 + (shared.len() - 2)
                 + 3
+                + shared.len()
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
             for stage in StageName::ALL {
@@ -6393,6 +6463,36 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+        for stage in StageName::ALL {
+            for topology in ALL_TOPOLOGIES {
+                let rows: Vec<_> = LANE_ROW_TWIN_PROOFS
+                    .iter()
+                    .filter(|proof| {
+                        proof.arch == "gfx1100"
+                            && proof.stage == stage
+                            && proof.domain.contains(&topology)
+                    })
+                    .collect();
+                let count = if topology != LaneTopology::Single
+                    || !shared.contains(&stage)
+                    || stage == StageName::Moe
+                {
+                    0
+                } else if stage == StageName::HcRead {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(rows.len(), count, "gfx1100 {topology:?} {}", stage.key());
+                for proof in rows {
+                    assert_eq!(proof.receipt, GFX1100_MOE35B_LANE_RECEIPT);
+                    assert_eq!(proof.profiles, LANE_MOE35B_ONLY);
+                    assert_eq!(proof.domain, [LaneTopology::Single]);
+                    assert_ne!(proof.route, StageRoute::Any);
+                    assert_ne!(proof.route, StageRoute::Unclassified);
                 }
             }
         }
@@ -7790,7 +7890,7 @@ mod tests {
     fn shipped_rows_go_per_lane_under_another_compiler() {
         use rdna_compute::exactness_toolchain::ExactnessToolchain;
         let other = ExactnessToolchain::local_compiler("HIP version: 7.2.0", true);
-        for arch in ["gfx1151", "gfx1201", "gfx942"] {
+        for arch in ["gfx1151", "gfx1201", "gfx1100", "gfx942"] {
             let release = crate::toolchain_receipts::release_identity(arch);
             for topology in ALL_TOPOLOGIES {
                 for profile in [LaneProofProfile::FlashNext, LaneProofProfile::Moe35b] {
@@ -7808,6 +7908,16 @@ mod tests {
                         "{arch} {topology:?} {profile:?}"
                     );
                     assert!(refused.receipts.is_empty());
+                    // A recorded compile environment binds its rows: another build host under the
+                    // same version line (another ROCm root, a Windows build) runs them per lane.
+                    if arch != "gfx942" {
+                        let other_host = release.clone().with_compile_inputs(Ok("0".repeat(64)));
+                        assert_eq!(
+                            under(&other_host).policy,
+                            LaneStagePolicy::all_per_lane(),
+                            "{arch} {topology:?} {profile:?}"
+                        );
+                    }
                     // Only an arch/topology/profile with a proof row has a toolchain refusal.
                     assert_eq!(
                         refused.toolchain_refusal.is_some(),
@@ -9881,7 +9991,7 @@ mod tests {
 
     /// HIPF-924/HIPF-925/HIPF-926: Flash-Next profiles run lanes on every arch
     /// and topology; Qwen4-35B-A3B runs single-card lanes (AR, native MTP and
-    /// external verify) on gfx1151 and gfx1201 only and refuses other archs, PP
+    /// external verify) on gfx1151, gfx1201 and gfx1100 only and refuses other archs, PP
     /// and EP with a stated reason; synthetic profiles never run lanes.
     #[test]
     fn lane_profile_admission_guards_35b_to_its_receipt_archs_single_card() {
@@ -9907,13 +10017,13 @@ mod tests {
             let err = admit_lane_profile(&moe, arch, topology).expect_err("35B route refused");
             assert!(err.contains(moe.id()) && err.contains(why), "{err}");
         };
-        for arch in ["gfx1151", "gfx1201"] {
+        for arch in ["gfx1151", "gfx1201", "gfx1100"] {
             assert_eq!(admit_lane_profile(&moe, arch, LaneTopology::Single), Ok(()));
             for topology in [LaneTopology::Pp, LaneTopology::Ep] {
                 refused(arch, topology, "single-card");
             }
         }
-        for arch in ["gfx1150", "gfx1152", "gfx1100", "gfx942"] {
+        for arch in ["gfx1150", "gfx1152", "gfx942"] {
             refused(arch, LaneTopology::Single, arch);
         }
         let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {

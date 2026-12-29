@@ -11,7 +11,7 @@
 //! gfx1151 35B single-device lane rows on HIP 7.17.26434 (see below). An entry adds what the
 //! version line does not pin:
 //!
-//! - **compile environment** (gfx1151, gfx1201): the digest of the compile inputs of a machine
+//! - **compile environment** (gfx1151, gfx1201, gfx1100): the digest of the compile inputs of a machine
 //!   whose hipcc objects are the receipts' (`exactness_identity <arch>`: compiler build, the
 //!   driver's job lines, device-library bitcode, every header the HIP/C++ preprocessor opens).
 //!   It is the same on both development hosts (the Halo / R9700 host and the 4-card R9700 host)
@@ -74,6 +74,12 @@ const GFX1151_INPUTS: &[&str] =
 /// Compile-input digest of the HIP 7.16 toolchain for gfx1201.
 const GFX1201_INPUTS: &[&str] =
     &["6375d8240fbb8b375749ffc72e4a19b03427088505773b6bfca58257f816f986"];
+
+/// Compile-input digest of the HIP 7.16 toolchain for gfx1100 (the RX 7900 XTX host of the 35B
+/// lane receipt, read with `exactness_identity gfx1100` after the JIT argv took the device
+/// compiler's own ROCm root). gfx1100 has no 35B cells, so it binds no objects.
+const GFX1100_INPUTS: &[&str] =
+    &["53c80aefa0102dfc0d7245cf626d521972b0f6fafd81f3e5919c3a5c3dc402ca"];
 
 /// The gfx1151 gate/up pair: the AR singleton and the seed-matched split of the grouped verify.
 const GFX1151_PAIR: &[QualifiedObject] = &[
@@ -211,6 +217,13 @@ const GFX1201_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     objects: &[],
 }];
 
+/// The gfx1100 35B lane rows: HIP 7.16 with the receipt host's compile environment.
+const GFX1100_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
+    version: HIP_7_16_26385,
+    inputs: QualifiedInputs::Digests(GFX1100_INPUTS),
+    objects: &[],
+}];
+
 /// The gfx1201 35B cells: HIP 7.16, ROCm 7.2.0, ROCm 7.2.1 and HIP 7.17, each with its own
 /// environment.
 const GFX1201_WITH_OBJECTS: &[QualifiedToolchain] = &[
@@ -265,6 +278,8 @@ pub(crate) const fn release_toolchains(
         } else {
             GFX1201_ENV_ONLY
         }
+    } else if arch_is(arch, "gfx1100") {
+        GFX1100_ENV_ONLY
     } else {
         VERSION_ONLY
     }
@@ -309,6 +324,7 @@ mod tests {
             GFX1201_INPUTS_720,
             GFX1201_INPUTS_721,
             GFX1201_INPUTS_717,
+            GFX1100_INPUTS,
         ];
         for listed in inputs {
             assert!(!listed.is_empty() && listed.iter().all(|digest| hex(digest)));
@@ -424,7 +440,7 @@ mod tests {
     /// the version-only claims, which exist only for architectures with no probed environment.
     #[test]
     fn release_identity_is_admitted_by_its_own_arch_only() {
-        for arch in ["gfx1151", "gfx1201"] {
+        for arch in ["gfx1151", "gfx1201", "gfx1100"] {
             for bind in [false, true] {
                 assert_eq!(
                     release_identity(arch).admitted_by(release_toolchains(arch, bind)),
@@ -437,6 +453,17 @@ mod tests {
             .is_err());
         assert!(release_identity("gfx1201")
             .admitted_by(release_toolchains("gfx1151", false))
+            .is_err());
+        for other in ["gfx1151", "gfx1201"] {
+            assert!(release_identity("gfx1100")
+                .admitted_by(release_toolchains(other, false))
+                .is_err());
+        }
+        // Another gfx1100 build host (another ROCm, a Windows build) under the same version
+        // line is refused: its lanes run every stage per lane.
+        let other_host = release_identity("gfx1100").with_compile_inputs(Ok("0".repeat(64)));
+        assert!(other_host
+            .admitted_by(release_toolchains("gfx1100", false))
             .is_err());
         assert!(matches!(
             release_toolchains("gfx942", true)[0].inputs,

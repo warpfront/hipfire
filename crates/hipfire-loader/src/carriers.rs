@@ -1311,16 +1311,11 @@ fn qwen4_placed_verify_rows(
     }
 }
 
-/// AR and native MTP use the same single-request target. MTP head weights
-/// are chosen separately; other drafters and lane stores are not qualified.
-fn qwen4_q8g_target_route(
-    spec: SpecLoadCfg,
-    batch: &hipfire_runtime::loader_api::BatchLoadRequest,
-) -> bool {
-    batch.lanes().is_none()
-        && spec.dflash != Some(true)
-        && spec.ngram_draft != Some(true)
-        && spec.dspark != Some(true)
+/// AR and native MTP use the same target, alone or beside an AR lane store (the gfx1100 35B
+/// lane rows were measured on this target). MTP head weights are chosen separately; other
+/// drafters are not qualified.
+fn qwen4_q8g_target_route(spec: SpecLoadCfg) -> bool {
+    spec.dflash != Some(true) && spec.ngram_draft != Some(true) && spec.dspark != Some(true)
 }
 
 /// The explicit native MTP draft window of a Qwen4 load: the load param
@@ -5239,7 +5234,17 @@ fn qwen4_single_lane_store_bytes(
         return Ok(0);
     }
     let row_budget = hipfire_arch_qwen4::ep::ep_lane_row_budget(shared.batch.row_budget, lanes);
-    let spec_k = native_mtp.then(|| {
+    // A 35B store on an arch without its own MoE proof row stages AR lanes whatever the load
+    // plan (`moe35b_multi_row_lane_refusal`, refused even with a row-exact plan): charging
+    // MTP lanes there would only evict resident experts (gfx1100: 3 GiB for 8 lanes, 10
+    // expert tensors host-mapped).
+    let ar_only = hipfire_arch_qwen4::gpu_forward_lanes::moe35b_multi_row_lane_refusal(
+        &config.profile,
+        arch_caps.arch(),
+        true,
+    )
+    .is_some();
+    let spec_k = (native_mtp && !ar_only).then(|| {
         shared
             .max_k
             .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS - 1)
@@ -7710,7 +7715,7 @@ fn load_qwen4_rank_unscoped(
     let scratch_mode = match full_scratch_mode {
         Some(mode) => mode,
         None if ep.is_some() => qwen4_ep_scratch_mode(ctx.gpu, &hfq, &config, &manifest)?,
-        None if qwen4_q8g_target_route(ctx.spec, &shared.batch)
+        None if qwen4_q8g_target_route(ctx.spec)
             && hipfire_arch_qwen4::artifact::admits_trunk_q8g_phase(
                 ctx.gpu,
                 &config,
@@ -17827,21 +17832,13 @@ mod qwen4_pp_session_tests {
 
 #[cfg(test)]
 #[test]
-fn q8g_target_accepts_ar_and_native_mtp_but_not_lanes_or_other_drafters() {
-    use hipfire_runtime::loader_api::BatchLoadRequest;
-    let single = BatchLoadRequest::default();
-    let lanes = BatchLoadRequest {
-        vmm_batch: true,
-        continuous_batch_size: 2,
-        ..Default::default()
-    };
+fn q8g_target_accepts_ar_and_native_mtp_but_not_other_drafters() {
     for mtp in [None, Some(false), Some(true)] {
         let spec = SpecLoadCfg {
             mtp,
             ..Default::default()
         };
-        assert!(qwen4_q8g_target_route(spec, &single));
-        assert!(!qwen4_q8g_target_route(spec, &lanes));
+        assert!(qwen4_q8g_target_route(spec));
         for other in [
             SpecLoadCfg {
                 dflash: Some(true),
@@ -17856,7 +17853,7 @@ fn q8g_target_accepts_ar_and_native_mtp_but_not_lanes_or_other_drafters() {
                 ..spec
             },
         ] {
-            assert!(!qwen4_q8g_target_route(other, &single));
+            assert!(!qwen4_q8g_target_route(other));
         }
     }
 }

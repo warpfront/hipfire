@@ -3899,14 +3899,28 @@ fn load(
         },
     }
     // The loader's forward scratch plan, decided from the actual payload
-    // while the mapping is readable.
-    let scratch_mode = hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
+    // while the mapping is readable: the packed Q8G256 trunk where the loader admits it
+    // (gfx1100 35B; the oracle loads no HC8 sidecar or trunk overlay), else the source plan.
+    let scratch_mode = if hipfire_arch_qwen4::artifact::admits_trunk_q8g_phase(
         &gpu,
-        &hfq,
         &receipt.config,
         &receipt.manifest,
-    )
-    .map_err(e)?;
+        None,
+        None,
+    ) {
+        eprintln!(
+            "fn_lane_oracle: forward scratch: full-capacity phase arena, packed Q8G256 trunk"
+        );
+        hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode::Q8gPhase
+    } else {
+        hipfire_arch_qwen4::artifact::source_forward_scratch_mode(
+            &gpu,
+            &hfq,
+            &receipt.config,
+            &receipt.manifest,
+        )
+        .map_err(e)?
+    };
     if gpu.is_uma() {
         hfq.drop_mmap();
     }
