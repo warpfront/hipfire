@@ -842,6 +842,7 @@ impl Carrier for Qwen4Carrier {
                 hipfire_config::Deepseek4ComputePlacement::Single
             ),
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
+            replacing_resident: false,
         };
         qwen4_ep_option_refusal(ep, ctx.draft_path, &options)?;
         self.admit_options(ctx.draft_path, options)?;
@@ -12052,6 +12053,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             hipfire_config::Deepseek4ComputePlacement::Single
         ),
         expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
+        replacing_resident: false,
     };
     crate::admission::qwen4_pp_option_refusal(pp, ctx.draft_path, &options)?;
     Qwen4Carrier.admit_options(ctx.draft_path, options)?;
@@ -14474,6 +14476,7 @@ impl Carrier for Inkling2Carrier {
                 hipfire_config::Deepseek4ComputePlacement::Single
             ),
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
+            replacing_resident: false,
         };
         self.admit_options(ctx.draft_path, options)?;
         // The route is resolved against this trunk file BEFORE any weight is

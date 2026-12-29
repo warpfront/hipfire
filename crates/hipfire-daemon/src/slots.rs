@@ -32,6 +32,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::ResidentKvDiag;
 use hipfire_arch_qwen35::spec_emit::Qwen35Emit;
 use hipfire_engine::emit::{emit_reasoning_token, emit_visible_token, stage_terminal_tool_calls};
 use hipfire_engine::terminal::{
@@ -260,6 +261,29 @@ impl SlotLoadParams {
 /// The multi-slot route renders `hfq.chat_template()` directly.
 const SLOT_CHAT_TEMPLATE_SOURCE: &str =
     "embedded HFQ tokenizer_config.chat_template (multi-slot route renders it directly)";
+
+pub(super) enum SlotTeardownError {
+    ArcLive,
+    Shutdown(String),
+}
+
+/// Retire a taken slot; only a restored live Arc keeps its KV diagnostic.
+pub(super) fn shutdown_slot_backend<T>(
+    slot: std::sync::Arc<T>,
+    slot_backend: &mut Option<std::sync::Arc<T>>,
+    resident_kv: &mut Option<ResidentKvDiag>,
+    shutdown: impl FnOnce(T) -> Result<(), String>,
+) -> Result<(), SlotTeardownError> {
+    let slot = match std::sync::Arc::try_unwrap(slot) {
+        Ok(slot) => slot,
+        Err(slot) => {
+            *slot_backend = Some(slot);
+            return Err(SlotTeardownError::ArcLive);
+        }
+    };
+    *resident_kv = None;
+    shutdown(slot).map_err(SlotTeardownError::Shutdown)
+}
 
 /// Daemon-owned slot backend. Owns one weight copy via SlotEngine.
 pub struct SlotBackend {
@@ -3474,6 +3498,49 @@ mod tests {
     use hipfire_engine::terminal::{batch_clear_all_terminals, batch_terminal_generation};
     use hipfire_runtime::prompt_frame::Role;
     use serde_json::json;
+
+    #[test]
+    fn slot_shutdown_failure_clears_resident_kv_after_consuming_slot() {
+        let mut slot_backend = Some(std::sync::Arc::new(()));
+        let mut resident_kv = Some(super::ResidentKvDiag::for_slot(None));
+
+        let result = super::shutdown_slot_backend(
+            slot_backend.take().expect("slot backend"),
+            &mut slot_backend,
+            &mut resident_kv,
+            |_| Err("shutdown failed".to_string()),
+        );
+
+        assert!(matches!(
+            result,
+            Err(super::SlotTeardownError::Shutdown(reason)) if reason == "shutdown failed"
+        ));
+        assert!(slot_backend.is_none());
+        assert!(resident_kv.is_none());
+    }
+
+    #[test]
+    fn slot_shutdown_restores_live_arc_and_preserves_resident_kv() {
+        let held_slot = std::sync::Arc::new(());
+        let mut slot_backend = Some(std::sync::Arc::clone(&held_slot));
+        let mut resident_kv = Some(super::ResidentKvDiag::for_slot(None));
+        let result = super::shutdown_slot_backend(
+            slot_backend.take().expect("slot backend"),
+            &mut slot_backend,
+            &mut resident_kv,
+            |_| Ok(()),
+        );
+
+        assert!(matches!(result, Err(super::SlotTeardownError::ArcLive)));
+        assert!(std::sync::Arc::ptr_eq(
+            slot_backend.as_ref().expect("restored slot"),
+            &held_slot
+        ));
+        assert_eq!(
+            resident_kv.as_ref().map(|diag| diag.request.as_str()),
+            Some("automatic")
+        );
+    }
 
     /// The waiting-room fallbacks used when the process config lacks a key
     /// must equal the registered defaults (a hard-coded 30000 ms once
