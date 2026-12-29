@@ -806,7 +806,7 @@ records the toolchains its gate receipts ran under (`MOE35B_QUALIFIED_CELLS` in
 `crates/hipfire-arch-qwen4/src/gpu_forward.rs`, data in
 `crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`): the `hipcc --version` first line
 (`HIP version: 7.16.26385-0000000`, ROCm 10.1.0, on both architectures; also HIP 7.17.26434,
-ROCm 10.2.0, on both; on gfx1201 also ROCm 7.2.0 and 7.2.1), the digest of the compile inputs
+ROCm 10.2.0, on both; on gfx1201 also ROCm 7.2.0, 7.2.1 and 7.2.2), the digest of the compile inputs
 (the compiler build, the driver's job lines, the device-library bitcode and every header the
 preprocessor opens: the version line does not pin the files behind the compiler), and the
 `.text` digests of the exactness-critical gate/up objects (on gfx1201 also of the verify

@@ -1389,8 +1389,8 @@ MTP, and lane stages run once per request.
 
 | Card | Full speed under | Safe path under |
 |---|---|---|
-| R9700 (gfx1201) | ROCm 10.1, ROCm 10.2.0, ROCm 7.2.0, ROCm 7.2.1 | any other ROCm |
-| Strix Halo (gfx1151) | ROCm 10.1, ROCm 10.2.0 | any other ROCm, including 7.2.0 and 7.2.1 |
+| R9700 (gfx1201) | ROCm 10.1, ROCm 10.2.0, ROCm 7.2.0, ROCm 7.2.1, ROCm 7.2.2 | any other ROCm |
+| Strix Halo (gfx1151) | ROCm 10.1, ROCm 10.2.0 | any other ROCm, including 7.2.0, 7.2.1 and 7.2.2 |
 | RX 7900 XTX (gfx1100) | no such check: the 35B runs the same route under every ROCm | — |
 
 Greedy MTP stays on in every case. On the safe path it may not match the

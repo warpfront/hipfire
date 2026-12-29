@@ -32,13 +32,10 @@ use super::{
 };
 use crate::exactness_toolchain::{
     ExactnessToolchain, QualifiedInputs, QualifiedToolchain, HIP_7_16_26385, HIP_7_17_26434,
-    HIP_7_2_26015, HIP_7_2_53211,
+    HIP_7_2_26015, HIP_7_2_53211, HIP_7_2_53211_671D,
 };
 use crate::{DType, Gpu, GpuTensor};
 use hip_bridge::{HipError, HipResult, KernargBlob};
-
-/// `hipcc --version` first line of ROCm 7.2.1 build `671d39a71e` (HIP 7.2.53211, AMD clang 22).
-const HIP_7_2_53211_671D: &str = "HIP version: 7.2.53211-671d39a71e";
 
 /// Qualified gfx1201 toolchains whose compiled `qsa_lanes_splitk_fp8` kernels passed the
 /// byte-exact `qsa_lanes_oracle --heads 16 --fuse` (and `--long-split`) gate against the
