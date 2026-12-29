@@ -489,6 +489,17 @@ impl VerifyWindow {
             .gpu_state
             .as_ref()
             .ok_or("inkling2 verify window: no gpu state")?;
+        // Packed bring-up codecs have no verify-window journal layout;
+        // refuse before any plane is sized from the F16/Q8 geometry.
+        if !matches!(
+            gs.kv_codec,
+            crate::Inkling2KvCodec::F16 | crate::Inkling2KvCodec::Q8
+        ) {
+            return Err(format!(
+                "inkling2 verify window: packed KV codec {} is not admitted",
+                gs.kv_codec.name()
+            ));
+        }
         let n_visit = gs.conv.len();
         let (planes, row_bytes) = if gs.kv_codec.is_q8() {
             (1, INKLING2_Q8_ROW_BYTES)
