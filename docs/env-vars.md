@@ -1253,7 +1253,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1752
+**Count:** 1753
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2004,6 +2004,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_IDLE_TIMEOUT` | crates/hipfire-cli/src/serve/mod.rs, crates/hipfire-config/src/lib.rs | stable |
 | `HIPFIRE_IMAGE` | scripts/container-gate.sh | harness |
 | `HIPFIRE_IMAGE_DECODE` | crates/hipfire-arch-qwen35-vl/src/image.rs, crates/hipfire-config/src/lib.rs | stable |
+| `HIPFIRE_IMAGE_PROMPT_MODEL` | crates/hipfire-arch-qwen4/tests/image_prompt_refusal_hw.rs | harness |
 | `HIPFIRE_IMG_PROFILE` | crates/hipfire-arch-diffusion/src/flux_gpu.rs, crates/hipfire-arch-diffusion/src/pipeline.rs | developer |
 | `HIPFIRE_INKLING2_MIX_PM` | crates/hipfire-arch-inkling2/src/gpu.rs, crates/hipfire-arch-inkling2/tests/mix_pm_served_hw.rs | developer |
 | `HIPFIRE_INKLING2_OWNED_DECODE` | crates/hipfire-arch-inkling2/src/carrier.rs, crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |

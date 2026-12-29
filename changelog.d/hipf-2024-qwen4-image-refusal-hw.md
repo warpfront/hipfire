@@ -1,0 +1,3 @@
+### Engine loop: Qwen4 Flash-Next image turns
+
+- **Tests: a GPU test checks the refusals of a Qwen4 engine image prompt (HIPF-2024).** `image_prompt_refusals_free_the_visual_rows` (`crates/hipfire-arch-qwen4/tests/image_prompt_refusal_hw.rs`, `#[ignore]`) calls `begin_multimodal_prompt` on a Flash-Next load with a prompt longer than `max_seq_len`, with a partial visual row, and with no vision tower. It checks the error text of each refusal and that the visual rows go back to the buffer pool. Correction to the HIPF-1647 entry: the error text changed for a prompt that fails a bound and also a plan check. `begin_image_prompt` now checks the bounds first, so such a prompt gets the bound error, not the plan error.
