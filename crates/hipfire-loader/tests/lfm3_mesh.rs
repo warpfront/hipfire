@@ -128,11 +128,14 @@ fn compare_rows(model_var: &str, visual: bool) -> Result<(), String> {
             );
             digest.update(state);
         }
+        // Move the resident to 257, beyond the reuse cap. The reference stays
+        // at 256, where only the pool snapshot can restore the poisoned KV.
+        let (end, _) = runner.prompt_epoch(&request, m, &mut gpus, &prompt, 1)?;
+        assert_eq!(end, prompt.len());
+        assert_eq!(reference.n_tokens, SESSION_STRIDE);
         runner.end(request, &mut gpus)?;
         m.session_commit();
-        // A no-op restore must not pass by continuing the original live state.
         m.state.reset(&mut gpus.devices[0])?;
-        // Reset leaves KV intact. Only a snapshot restore should recover those bytes.
         for tensor in m.state.kv.k_gpu.iter().chain(&m.state.kv.v_gpu) {
             gpus.devices[0]
                 .hip
