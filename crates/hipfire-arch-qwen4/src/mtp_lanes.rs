@@ -42,15 +42,15 @@ use crate::mtp_spec::{
     accept_native_greedy, floor_with_call_log, mtp_append_prefill_chunk, mtp_prefill_chunk,
     mtp_prefill_chunk_needs_pick, mtp_reuse_prefill_ids_enabled, prepare_native_window,
     publish_native_window, singleton_floor_ar_probe_tokens, singleton_floor_min_windows,
-    CommitFill, HeadTicket, NativeFinish, PreparedNativeWindow, Qwen4Floor, Qwen4Ops, TargetTicket,
-    MTP_WINDOW_COST,
+    tape_retire_gap, CommitFill, HeadTicket, NativeFinish, PreparedNativeWindow, Qwen4Floor,
+    Qwen4Ops, TargetTicket, MTP_WINDOW_COST,
 };
 
 use hipfire_dispatch::pipeline::DraftHeadRequestState;
 use hipfire_runtime::spec::{GreedyAccept, MtpWindow};
 use hipfire_runtime::spec_economics::{
-    batched_depth, observe_agreement, Action, NativeWindow, WindowStats, AGREEMENT_PRIOR,
-    DEFAULT_DECAY, FLOOR_PROBE_WINDOWS,
+    batched_depth, fixed_checkpoint, fixed_retire_line, observe_agreement, Action, NativeWindow,
+    WindowStats, AGREEMENT_PRIOR, DEFAULT_DECAY, FLOOR_PROBE_WINDOWS,
 };
 use rdna_compute::{Gpu, GpuTensor};
 
@@ -406,6 +406,247 @@ fn lane_row_cap_setting() -> Option<bool> {
 const SPILL_CAP_LANES: std::ops::RangeInclusive<usize> =
     3..=crate::gpu_forward_lanes::LANE_MAX_ROWS / 2;
 
+/// Measured lane step cost of the single-card Qwen4-35B-A3B on exact gfx1151 (Strix Halo,
+/// HIP 7.16, mq4, greedy): the median gap between consecutive pure-decode lane steps
+/// (`[fn-lane-step]` `t`, plan and draft rounds included) by decoding lanes `C` and the
+/// step's rows `R` (every lane's seed row plus its drafts). From 25 serve step traces of
+/// 1-4 clients, AR and MTP, 37 000 steps; cells of fewer than 5 steps are derived (below).
+///
+/// - [`Self::one_group_ms`]: `C` 1..=4 by `R` 1..=8 (one row group). A row costs about
+///   3.2-4.9 ms at every lane count: MoE experts, attention and the draft round all grow
+///   with the row, while the per-step work is shared.
+/// - [`Self::second_group_ms`]: a step of `R` 9..=16 rows adds this to its 8-row cost; the
+///   9th row pays about 16 ms (the second group reruns every once-over-all-rows stage).
+///   From 2 lanes at 9 rows and 4 lanes at 10-16 rows.
+/// - Past 16 rows: `row_ms` per further row and `group_ms` per further 8-row group.
+///
+/// The table covers steps of 1..=[`COUNT_MAX_LANES`] lanes only, the steps the count
+/// floor prices.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LaneStepCost {
+    name: &'static str,
+    one_group_ms: [[f32; crate::gpu_forward_lanes::LANE_MAX_ROWS]; COUNT_MAX_LANES],
+    second_group_ms: [f32; crate::gpu_forward_lanes::LANE_MAX_ROWS],
+    row_ms: f32,
+    group_ms: f32,
+}
+
+/// [`LaneStepCost`] of the gfx1151 35B lane store.
+pub(crate) const LANE_STEP_COST_GFX1151_35B: LaneStepCost = LaneStepCost {
+    name: "gfx1151-35b",
+    one_group_ms: [
+        [18.6, 21.8, 25.3, 28.8, 32.7, 36.6, 40.8, 45.7],
+        [0.0, 24.6, 28.7, 32.0, 35.2, 38.6, 41.4, 45.1],
+        [0.0, 0.0, 28.0, 33.3, 37.2, 41.5, 45.0, 50.3],
+        [0.0, 0.0, 0.0, 32.4, 37.3, 41.7, 45.0, 49.7],
+    ],
+    second_group_ms: [16.5, 19.5, 22.9, 23.8, 30.2, 34.2, 40.5, 50.5],
+    row_ms: 3.9,
+    group_ms: 12.6,
+};
+
+impl LaneStepCost {
+    /// The measured lane step cost of a store: the single-card 35B on exact gfx1151 only.
+    /// Every other store prices lane windows from walls ([`LaneCostModel`]).
+    pub(crate) fn for_store(is_gfx1151: bool, moe_35b: bool) -> Option<&'static Self> {
+        (is_gfx1151 && moe_35b).then_some(&LANE_STEP_COST_GFX1151_35B)
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Milliseconds of a pure-decode step of `lanes` (1..=[`COUNT_MAX_LANES`]) decoding
+    /// lanes and `rows` rows.
+    pub(crate) fn step_ms(&self, lanes: usize, rows: usize) -> f64 {
+        const GROUP: usize = crate::gpu_forward_lanes::LANE_MAX_ROWS;
+        debug_assert!(
+            lanes <= COUNT_MAX_LANES,
+            "{lanes} lanes are not count-priced"
+        );
+        let lanes = lanes.clamp(1, COUNT_MAX_LANES);
+        let rows = rows.max(lanes);
+        let one = f64::from(self.one_group_ms[lanes - 1][rows.min(GROUP) - 1]);
+        if rows <= GROUP {
+            return one;
+        }
+        let second = rows.min(2 * GROUP) - GROUP;
+        one + f64::from(self.second_group_ms[second - 1])
+            + f64::from(self.row_ms) * rows.saturating_sub(2 * GROUP) as f64
+            + f64::from(self.group_ms) * rows.div_ceil(GROUP).saturating_sub(2) as f64
+    }
+
+    /// A lane's AR row: its even share of the all-AR step of `lanes` lanes.
+    fn unit_ms(&self, lanes: usize) -> f64 {
+        self.step_ms(lanes, lanes) / lanes.max(1) as f64
+    }
+
+    /// Price in AR rows of a window of `drafts` drafts in a step of `lanes` lanes and
+    /// `rows` rows in all (this window's included): its AR row plus the **marginal** cost
+    /// of its drafts over the same step without them, so a draft that tips the step into
+    /// a second row group pays the whole group.
+    pub(crate) fn window_price(&self, lanes: usize, rows: usize, drafts: usize) -> f32 {
+        let rows = rows.max(lanes + drafts);
+        let marginal = self.step_ms(lanes, rows) - self.step_ms(lanes, rows - drafts);
+        (1.0 + marginal / self.unit_ms(lanes)) as f32
+    }
+
+    /// [`Self::window_price`] of every depth `0..=LANE_MAX_DRAFTS` of a lane whose step
+    /// carries `others_rows` rows of its other lanes (index = drafts).
+    pub(crate) fn window_costs(
+        &self,
+        lanes: usize,
+        others_rows: usize,
+    ) -> [f32; LANE_MAX_DRAFTS + 1] {
+        let mut costs = [1.0f32; LANE_MAX_DRAFTS + 1];
+        for (d, cost) in costs.iter_mut().enumerate().skip(1) {
+            *cost = self.window_price(lanes, others_rows + 1 + d, d);
+        }
+        costs
+    }
+}
+
+/// Windows of a count-floor block ([`CountFloor`]): the fixed floor's 16.
+const COUNT_BLOCK: usize = 16;
+
+/// Windows an epoch of a count-priced lane runs without failing before its retirement
+/// streak starts over: two blocks, the last power-of-two checkpoint that is not a block.
+const COUNT_SETTLED_WINDOWS: usize = 2 * COUNT_BLOCK;
+
+/// Most decoding lanes of a step the count floor prices: the row-capped steps, whose rows
+/// fit one row group. Above it the lane routes by the wall-priced floor ([`LaneSpecPolicy::route`]).
+pub(crate) const COUNT_MAX_LANES: usize = *SPILL_CAP_LANES.end();
+
+/// One tally of a [`CountFloor`]: windows, the tokens they settled and the sum and
+/// variance bound of their break-even prices (AR rows).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CountTally {
+    windows: usize,
+    settled: usize,
+    break_even: f64,
+    variance: f64,
+}
+
+impl CountTally {
+    /// One window of `drafts` drafts that settled `settled` tokens at `price` AR rows. A
+    /// window settles 1..=drafts+1 tokens, so at mean `price` its variance is at most
+    /// `(price - 1)(drafts + 1 - price)` (Bhatia-Davis), and at most the geometric run's
+    /// `price (price - 1)`.
+    fn add(&mut self, settled: usize, price: f64, drafts: usize) {
+        self.windows += 1;
+        self.settled += settled;
+        self.break_even += price;
+        let bounded = (price - 1.0) * ((drafts + 1) as f64 - price);
+        self.variance += bounded.min(price * (price - 1.0)).max(0.0);
+    }
+
+    /// The fixed floor's verdict ([`fixed_retire_line`]): the windows cost more than one AR
+    /// row each and settled fewer tokens than their price, by 1.28 standard deviations of
+    /// the bound above (at least 90% confidence).
+    fn fails(&self) -> bool {
+        self.break_even > self.windows as f64
+            && (self.settled as f64) < fixed_retire_line(self.break_even, self.variance)
+    }
+}
+
+/// A lane's count-priced AR floor under a measured [`LaneStepCost`]: the singleton's
+/// fixed-window floor and tape retire (`Qwen4MtpDrafter::bind_tape_floor`) with every
+/// window priced from the step's token counts, never a clock, so a lane makes the same
+/// decisions on every run of the same step sequence. It prices steps of up to
+/// [`COUNT_MAX_LANES`] lanes only; the lane takes the wall-priced floor in larger steps
+/// and the count floor's state waits, untouched, until the lane is back in a small step.
+///
+/// - **Price.** A window of `d` drafts in a step of `C` lanes and `R` rows costs
+///   [`LaneStepCost::window_price`] AR rows: its AR row plus the marginal step time of its
+///   drafts, over the lane's even share of the all-AR step.
+/// - **Depth.** Before each window the lane's agreement prices every depth at the rows its
+///   other lanes carry (earlier lanes as planned this step, later lanes as they ran last
+///   step) and takes the best ([`batched_depth`]), at least one draft; the prior agreement
+///   starts at 3. The chooser never retires a lane: its point estimate sits within noise
+///   of break-even for a lane near it, and a lane retired on it straggles behind its
+///   batch.
+/// - **Judged epochs.** At the fixed floor's checkpoints (3, 8, 16, 32, ... windows) and on
+///   two consecutive failing 16-window blocks the epoch fails when its settled tokens fall
+///   below its price by 1.28 standard deviations of a bound on their variance
+///   ([`CountTally::add`], [`fixed_retire_line`]).
+/// - **Short first retirement that grows.** A failed epoch runs head-free AR for
+///   [`tape_retire_gap`] windows: 8, 16, 32, then 50 while retirements follow each other
+///   with no epoch running [`COUNT_SETTLED_WINDOWS`] windows without failing.
+/// - **Re-entry.** After the gap a fresh epoch starts from the prior agreement. A gap also
+///   ends early once the step carries fewer lanes than when the lane retired: drafts are
+///   cheaper beside fewer lanes, so the retirement's price no longer holds.
+#[derive(Clone, Debug, PartialEq)]
+struct CountFloor {
+    table: &'static LaneStepCost,
+    epoch: CountTally,
+    block: CountTally,
+    block_failed: bool,
+    /// Retired windows left before the next epoch (0: drafting).
+    gap_left: usize,
+    /// Retirements since an epoch last passed the settled window count.
+    streak: u32,
+    /// Rows this lane carried in the last step it was planned in (1: AR).
+    last_rows: usize,
+    /// Decoding lanes of the step whose verdict retired this lane.
+    retired_lanes: usize,
+}
+
+impl CountFloor {
+    /// A lane whose first window drafts `first_rows - 1`.
+    fn new(table: &'static LaneStepCost, first_rows: usize) -> Self {
+        Self {
+            table,
+            epoch: CountTally::default(),
+            block: CountTally::default(),
+            block_failed: false,
+            gap_left: 0,
+            streak: 0,
+            last_rows: first_rows,
+            retired_lanes: 0,
+        }
+    }
+
+    fn retired(&self) -> bool {
+        self.gap_left > 0
+    }
+
+    /// A fresh epoch: forget the judged windows, keep the retirement streak.
+    fn rearm(&mut self) {
+        let (table, streak, last_rows) = (self.table, self.streak, self.last_rows);
+        *self = Self::new(table, last_rows);
+        self.streak = streak;
+    }
+
+    /// The epoch failed in a step of `lanes` lanes: retire for the streak's gap.
+    fn retire(&mut self, lanes: usize) {
+        self.gap_left = tape_retire_gap(self.streak);
+        self.streak = self.streak.saturating_add(1);
+        self.retired_lanes = lanes;
+    }
+
+    /// One finished window of `drafts` drafts in a step of `lanes` lanes: `settled`
+    /// committed tokens at `price` AR rows.
+    fn observe(&mut self, settled: usize, price: f64, drafts: usize, lanes: usize) {
+        if self.retired() {
+            return;
+        }
+        self.epoch.add(settled, price, drafts);
+        self.block.add(settled, price, drafts);
+        let mut retire = fixed_checkpoint(self.epoch.windows) && self.epoch.fails();
+        if self.block.windows == COUNT_BLOCK {
+            let fails = self.block.fails();
+            retire |= fails && self.block_failed;
+            self.block_failed = fails;
+            self.block = CountTally::default();
+        }
+        if retire {
+            self.retire(lanes);
+        } else if self.epoch.windows >= COUNT_SETTLED_WINDOWS {
+            self.streak = 0;
+        }
+    }
+}
+
 /// What a lane's floor prices windows with and how it retires, per arch.
 ///
 /// The lane floor is the singleton's [`Qwen4Floor`]; the profile is what the
@@ -453,6 +694,9 @@ pub(crate) struct LaneCostProfile {
     /// A static drafting depth every window of a lane takes (0: the floor and
     /// the cost tables choose it). No floor, calibration or retirement runs.
     static_depth: usize,
+    /// The store's measured lane step cost ([`Self::with_step_cost`]): with the floor on,
+    /// every lane runs the count-priced [`CountFloor`] instead of the wall-priced floor.
+    step_cost: Option<&'static LaneStepCost>,
 }
 
 impl LaneCostProfile {
@@ -467,6 +711,7 @@ impl LaneCostProfile {
         step_row_lanes: (0, 0),
         spill_cap: true,
         static_depth: 0,
+        step_cost: None,
     };
 
     /// The gfx1201 (EP2 R9700) profile under the singleton's retire rules.
@@ -485,6 +730,7 @@ impl LaneCostProfile {
             step_row_lanes: (1, usize::MAX),
             spill_cap: false,
             static_depth: 0,
+            step_cost: None,
         }
     }
 
@@ -506,6 +752,7 @@ impl LaneCostProfile {
             step_row_lanes: (0, 0),
             spill_cap: false,
             static_depth: GFX942_LANE_STATIC_DEPTH,
+            step_cost: None,
         }
     }
 
@@ -556,6 +803,18 @@ impl LaneCostProfile {
         self
     }
 
+    /// This profile with the store's measured lane step cost: lanes admitted under it price
+    /// their windows from token counts ([`CountFloor`]). The row cap is unchanged.
+    pub(crate) fn with_step_cost(mut self, table: &'static LaneStepCost) -> Self {
+        self.step_cost = Some(table);
+        self
+    }
+
+    /// The measured lane step cost lanes are priced by, if any.
+    pub(crate) fn step_cost(&self) -> Option<&'static LaneStepCost> {
+        self.step_cost
+    }
+
     /// The prior `[F, a, r, G]` (µs).
     pub(crate) fn prior_us(&self) -> [f64; 4] {
         self.prior_us
@@ -592,6 +851,11 @@ pub(crate) struct LaneSpecPolicy {
     /// This request's own cost fit (`profile.per_request()`); `None` prices
     /// from the store-pooled model.
     cost: Option<LaneCostModel>,
+    /// The count-priced floor of a profile with a measured step cost and the floor on: it
+    /// routes the lane in steps of up to [`COUNT_MAX_LANES`] lanes, the wall-priced `floor`
+    /// in larger ones. The copy source does not consult the wall floor of such a lane
+    /// ([`Self::copy_floor`]).
+    count: Option<CountFloor>,
 }
 
 impl LaneSpecPolicy {
@@ -624,7 +888,12 @@ impl LaneSpecPolicy {
         let mut floor = profile.floor();
         floor.set_capacity(max_k);
         // A static-depth profile runs no floor at all: nothing observes, prices or retires.
+        // A measured step cost adds the count-priced floor for small steps.
         let floor_enabled = floor_enabled && profile.static_depth == 0;
+        let count = profile
+            .step_cost
+            .filter(|_| floor_enabled)
+            .map(|table| CountFloor::new(table, 1 + max_k.min(3)));
         let floor = floor_with_call_log(floor, "lane", floor_enabled);
         Self {
             agreement,
@@ -638,6 +907,7 @@ impl LaneSpecPolicy {
             cost: profile
                 .per_request
                 .then(|| LaneCostModel::with_prior(profile.prior_us)),
+            count,
         }
     }
 
@@ -719,9 +989,109 @@ impl LaneSpecPolicy {
         self.max_k
     }
 
-    /// The floor retired this lane to head-free AR (sticky).
+    /// The floor retired this lane to head-free AR: sticky under the wall-priced floor; for
+    /// a counted gap under the count-priced one, which is what a count-priced lane reports
+    /// (its wall floor routes only steps of more than [`COUNT_MAX_LANES`] lanes).
     pub(crate) fn retired(&self) -> bool {
-        self.promoted_retired || (self.floor_enabled && self.floor.retired())
+        self.promoted_retired
+            || match &self.count {
+                Some(count) => count.retired(),
+                None => self.floor_enabled && self.floor.retired(),
+            }
+    }
+
+    /// Whether this lane takes the count-priced floor ([`Self::route_counted`],
+    /// [`Self::observe_counted`]) in a step of `lanes` decoding lanes.
+    pub(crate) fn counted_at(&self, lanes: usize) -> bool {
+        self.count.is_some() && lanes <= COUNT_MAX_LANES
+    }
+
+    /// Whether the copy source consults the wall-priced floor: never for a count-priced
+    /// lane, whose copy windows (1-2 lane steps) are count-priced steps.
+    fn copy_floor(&self) -> bool {
+        self.floor_enabled && self.count.is_none()
+    }
+
+    /// Rows this lane carried in the last step it was planned in (1 without a count floor).
+    pub(crate) fn last_rows(&self) -> usize {
+        self.count.as_ref().map_or(1, |c| c.last_rows)
+    }
+
+    /// Route the next window of a count-priced lane ([`CountFloor`]) in a step of `lanes`
+    /// lanes whose other lanes carry `others_rows` rows; `budget` is the most drafts it may
+    /// carry. A retired window is `ArRetired` where the store keeps the lane's owed head
+    /// rows (`owes_rows`), so the head catches up at re-entry, else `ArSynced`. Lab route
+    /// modes bypass the floor as in [`Self::route`].
+    pub(crate) fn route_counted(
+        &mut self,
+        budget: usize,
+        lab: LabRoutes,
+        lanes: usize,
+        others_rows: usize,
+        owes_rows: bool,
+    ) -> LaneRoute {
+        if self.promoted_retired {
+            return LaneRoute::ArRetired;
+        }
+        if lab != LabRoutes::Floor {
+            return self.lab_route(budget, lab);
+        }
+        let Some(count) = self.count.as_mut() else {
+            return self.route(budget, lab, None);
+        };
+        let k = budget.min(self.max_k);
+        if count.retired() && lanes < count.retired_lanes {
+            count.gap_left = 0;
+            count.rearm();
+            self.agreement.fill(AGREEMENT_PRIOR);
+        }
+        if !count.retired() && k > 0 {
+            let depth = if self.agreement.iter().all(|&a| a == AGREEMENT_PRIOR) {
+                k.min(3)
+            } else {
+                batched_depth(
+                    &self.agreement,
+                    k,
+                    &count.table.window_costs(lanes, others_rows),
+                )
+                .max(1)
+            };
+            count.last_rows = 1 + depth;
+            return LaneRoute::Batched { k_max: depth };
+        }
+        count.last_rows = 1;
+        if !count.retired() {
+            // A zero budget (the row cap squeezed the lane): one synced AR row, unjudged.
+            return LaneRoute::ArSynced;
+        }
+        count.gap_left -= 1;
+        if count.gap_left == 0 {
+            count.rearm();
+            self.agreement.fill(AGREEMENT_PRIOR);
+        }
+        if owes_rows {
+            LaneRoute::ArRetired
+        } else {
+            LaneRoute::ArSynced
+        }
+    }
+
+    /// A finished native window of a count-priced lane in a step of `lanes` decoding lanes
+    /// and `step_rows` decode rows: the agreement, then the count floor at the window's
+    /// [`LaneStepCost::window_price`].
+    pub(crate) fn observe_counted(&mut self, window: &MtpWindow, lanes: usize, step_rows: usize) {
+        observe_agreement(&mut self.agreement, window, DEFAULT_DECAY);
+        if let Some(count) = self.count.as_mut() {
+            let price = count
+                .table
+                .window_price(lanes, step_rows, window.drafts_generated);
+            count.observe(
+                window.committed.len(),
+                f64::from(price),
+                window.drafts_generated,
+                lanes,
+            );
+        }
     }
 
     /// Route the lane's next window; `budget` is the most drafts it may
@@ -747,7 +1117,7 @@ impl LaneSpecPolicy {
             self.floor.observe_calibration(1.0, &self.agreement);
             self.calibrated = true;
         }
-        if self.retired() {
+        if self.floor_enabled && self.floor.retired() {
             return LaneRoute::ArRetired;
         }
         if budget == 0 {
@@ -1002,7 +1372,7 @@ impl LaneSpecPolicy {
     /// but its verdict is not). Lab route modes bypass the floor, as the
     /// singleton's developer-forced route does.
     pub(crate) fn copy_blocked(&self, lab: LabRoutes) -> bool {
-        self.floor_enabled
+        self.copy_floor()
             && lab == LabRoutes::Floor
             && !self.retired()
             && self.floor.needs_ar_sample()
@@ -1011,7 +1381,7 @@ impl LaneSpecPolicy {
     /// Native window cost at `depth` drafts in AR-row units: the floor's
     /// measurement/fit once probing finished, else the static table.
     fn window_cost(&self, depth: usize) -> f32 {
-        if self.floor_enabled {
+        if self.copy_floor() {
             if let Some(cost) = self.floor.batched_cost(depth) {
                 return cost;
             }
@@ -1024,7 +1394,7 @@ impl LaneSpecPolicy {
     /// interleaved route is 1.0).
     pub(crate) fn native_rate(&self, k: usize) -> f32 {
         let depths = k.min(self.max_k).min(self.agreement.len());
-        if self.floor_enabled {
+        if self.copy_floor() {
             if let Some(rate) = self.floor.candidate_rate(&self.agreement, depths) {
                 return rate;
             }
@@ -1044,7 +1414,7 @@ impl LaneSpecPolicy {
     /// request's measured takeover costs ([`Qwen4Floor::takeover_cost`]),
     /// else the native window cost.
     pub(crate) fn takeover_cost(&self, d: usize) -> f32 {
-        if self.floor_enabled {
+        if self.copy_floor() {
             if let Some(cost) = self.floor.takeover_cost(d) {
                 return cost;
             }
@@ -1063,7 +1433,7 @@ impl LaneSpecPolicy {
         units: f32,
         drafts: usize,
     ) -> bool {
-        self.floor_enabled
+        self.copy_floor()
             && self
                 .floor
                 .observe_external_copy(emitted, units, drafts, &self.agreement)
@@ -3548,5 +3918,250 @@ mod tests {
                 LaneRoute::Batched { k_max: 5 }
             );
         }
+    }
+
+    const TABLE: &LaneStepCost = &LANE_STEP_COST_GFX1151_35B;
+
+    /// A count-priced lane of budget `k` (the gfx1151 35B profile, floor on).
+    fn counted_lane(k: usize) -> LaneSpecPolicy {
+        let profile = LaneCostProfile::LEGACY
+            .capped_for_spill()
+            .with_step_cost(TABLE);
+        let policy = LaneSpecPolicy::with_profile(k, true, &profile);
+        assert!(policy.counted_at(COUNT_MAX_LANES) && !policy.counted_at(COUNT_MAX_LANES + 1));
+        policy
+    }
+
+    /// Routes of `windows` windows of one counted lane in a step of `lanes` lanes whose
+    /// other lanes carry `others` rows, each native window accepting up to `accepted`.
+    fn counted_script(
+        accepted: usize,
+        windows: usize,
+        lanes: usize,
+        others: usize,
+    ) -> Vec<LaneRoute> {
+        let mut policy = counted_lane(7);
+        (0..windows)
+            .map(|_| {
+                let route = policy.route_counted(7, LabRoutes::Floor, lanes, others, true);
+                if let LaneRoute::Batched { k_max } = route {
+                    let a = accepted.min(k_max);
+                    policy.observe_counted(&window(a + 1, a, k_max), lanes, others + 1 + k_max);
+                }
+                route
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lane_step_table_prices_marginal_rows_and_the_second_group() {
+        // Measured cells, and every step grows with its rows at every lane count.
+        assert_eq!(TABLE.step_ms(1, 1), f64::from(18.6f32));
+        assert_eq!(TABLE.step_ms(4, 8), f64::from(49.7f32));
+        assert_eq!(TABLE.step_ms(2, 9), f64::from(45.1f32) + f64::from(16.5f32));
+        for lanes in 1..=COUNT_MAX_LANES {
+            for rows in lanes..64 {
+                assert!(
+                    TABLE.step_ms(lanes, rows + 1) > TABLE.step_ms(lanes, rows),
+                    "{lanes} lanes, {rows} rows"
+                );
+            }
+        }
+        // An AR window is one AR row; a drafting window costs more.
+        assert_eq!(TABLE.window_costs(3, 2)[0], 1.0);
+        assert!(TABLE.window_costs(1, 0)[1..].iter().all(|&c| c > 1.0));
+        // Two lanes, the other at 6 rows: one draft fits the first group, a second tips the
+        // step into the second group and pays it.
+        let costs = TABLE.window_costs(2, 6);
+        assert!(costs[1] < 1.5, "{costs:?}");
+        assert!(costs[2] - costs[1] > 1.0, "{costs:?}");
+        // The same drafts alone in the step stay in the first group.
+        assert!(TABLE.window_costs(2, 1)[2] < costs[2]);
+        // An observed window is priced by the step it ran in.
+        assert_eq!(TABLE.window_price(2, 8, 2), TABLE.window_costs(2, 5)[2]);
+        // Only the resident gfx1151 35B store is count-priced.
+        assert!(LaneStepCost::for_store(true, true).is_some());
+        assert!(LaneStepCost::for_store(true, false).is_none());
+        assert!(LaneStepCost::for_store(false, true).is_none());
+    }
+
+    #[test]
+    fn a_losing_counted_lane_retires_short_then_longer_and_reenters() {
+        // Nothing accepted: the first window probes at depth 3, then no depth beats an AR
+        // row, so the lane runs head-free AR for 8, 16, 32 and then 50 windows, probing again
+        // after each gap from the prior agreement.
+        let lost = counted_script(0, 400, 2, 1);
+        assert_eq!(lost[0], LaneRoute::Batched { k_max: 3 });
+        let mut gaps = Vec::new();
+        let mut i = 0;
+        while i < lost.len() && gaps.len() < 5 {
+            let gap = lost[i..]
+                .iter()
+                .take_while(|r| **r == LaneRoute::ArRetired)
+                .count();
+            if gap > 0 {
+                gaps.push(gap);
+                assert_eq!(lost.get(i + gap), Some(&LaneRoute::Batched { k_max: 3 }));
+            }
+            i += gap.max(1);
+        }
+        assert_eq!(gaps, [8, 16, 32, 50, 50]);
+        // Without owed head rows a retired window keeps the head synced instead.
+        let mut policy = counted_lane(7);
+        let mut route = policy.route_counted(7, LabRoutes::Floor, 2, 1, false);
+        while let LaneRoute::Batched { k_max } = route {
+            policy.observe_counted(&window(1, 0, k_max), 2, 2 + k_max);
+            route = policy.route_counted(7, LabRoutes::Floor, 2, 1, false);
+        }
+        assert_eq!(route, LaneRoute::ArSynced);
+        assert!(policy.retired());
+        // A lane whose drafts are accepted keeps drafting, deeper alone than beside a lane
+        // that already fills the row group.
+        let alone = counted_script(7, 120, 1, 0);
+        assert!(alone.iter().all(|r| matches!(r, LaneRoute::Batched { .. })));
+        let crowded = counted_script(7, 120, 2, 6);
+        assert!(crowded
+            .iter()
+            .all(|r| matches!(r, LaneRoute::Batched { .. })));
+        let depth = |r: &LaneRoute| match r {
+            LaneRoute::Batched { k_max } => *k_max,
+            _ => 0,
+        };
+        assert!(
+            depth(&alone[119]) >= depth(&crowded[119]),
+            "{:?} {:?}",
+            alone[119],
+            crowded[119]
+        );
+    }
+
+    #[test]
+    fn a_counted_lane_retired_beside_more_lanes_reenters_when_lanes_leave() {
+        // Retired in a 3-lane step: the gap holds while 3 lanes decode, and ends at once
+        // when a lane leaves, with a fresh probe at the prior depth.
+        let mut policy = counted_lane(7);
+        let mut route = policy.route_counted(7, LabRoutes::Floor, 3, 2, true);
+        while let LaneRoute::Batched { k_max } = route {
+            policy.observe_counted(&window(1, 0, k_max), 3, 3 + k_max);
+            route = policy.route_counted(7, LabRoutes::Floor, 3, 2, true);
+        }
+        assert_eq!(route, LaneRoute::ArRetired);
+        assert_eq!(
+            policy.route_counted(7, LabRoutes::Floor, 3, 2, true),
+            LaneRoute::ArRetired
+        );
+        assert_eq!(
+            policy.route_counted(7, LabRoutes::Floor, 2, 1, true),
+            LaneRoute::Batched { k_max: 3 }
+        );
+        assert!(!policy.retired());
+    }
+
+    #[test]
+    fn a_counted_lane_at_break_even_keeps_drafting() {
+        // Two lanes, the other on its seed row: one draft costs 1 + 4.1 / 12.3 = 1.33 AR
+        // rows, and the lane settles exactly that (one draft accepted every third window).
+        // The chooser's point estimate swings around break-even, but only a judged epoch
+        // retires, and break-even never fails one: the lane drafts every window.
+        let mut policy = counted_lane(7);
+        for i in 0..300 {
+            let route = policy.route_counted(1, LabRoutes::Floor, 2, 1, true);
+            assert_eq!(route, LaneRoute::Batched { k_max: 1 }, "window {i}");
+            let a = usize::from(i % 3 == 0);
+            policy.observe_counted(&window(1 + a, a, 1), 2, 3);
+        }
+        assert!(!policy.retired());
+    }
+
+    #[test]
+    fn a_counted_lane_judges_its_epochs_by_token_counts() {
+        // The lane plans beside a short lane but each window lands in a step that tips into
+        // the second row group (its other lanes carry 7 rows), so the price it pays is far
+        // above the one it planned at: with every other draft accepted (1.5 tokens a window)
+        // an epoch checkpoint retires it, first for the short 8-window gap.
+        let mut policy = counted_lane(7);
+        let mut routes = Vec::new();
+        for i in 0..200 {
+            let route = policy.route_counted(3, LabRoutes::Floor, 2, 1, true);
+            if let LaneRoute::Batched { k_max } = route {
+                let a = (i % 2).min(k_max);
+                policy.observe_counted(&window(1 + a, a, k_max), 2, 8 + k_max);
+            }
+            routes.push(route);
+        }
+        let first = routes
+            .iter()
+            .position(|r| *r == LaneRoute::ArRetired)
+            .expect("a losing lane retires");
+        assert!(first <= 16, "retired at window {first}");
+        let gap = routes[first..]
+            .iter()
+            .take_while(|r| **r == LaneRoute::ArRetired)
+            .count();
+        assert_eq!(gap, 8, "first judged gap");
+        // The lab modes still bypass the count floor.
+        assert_eq!(
+            counted_lane(7).route_counted(5, LabRoutes::Batched, 2, 6, true),
+            LaneRoute::Batched { k_max: 5 }
+        );
+        // With the floor off a measured table does not bind the count floor.
+        let profile = LaneCostProfile::LEGACY.with_step_cost(TABLE);
+        assert!(!LaneSpecPolicy::with_profile(7, false, &profile).counted_at(1));
+    }
+
+    #[test]
+    fn a_counted_lane_losing_at_a_later_checkpoint_still_reaches_the_longer_gaps() {
+        // Each epoch settles both tokens of its first 3 one-draft windows, then only the
+        // seed: it passes the checkpoints at 3, 8 and 16 windows and fails at 32. Its epochs
+        // never run 32 windows without failing, so the gaps grow 8, 16, 32, 50.
+        let mut policy = counted_lane(7);
+        let mut epoch_windows = 0usize;
+        let mut gaps = Vec::new();
+        let mut gap = 0usize;
+        for _ in 0..2_000 {
+            match policy.route_counted(1, LabRoutes::Floor, 2, 1, true) {
+                LaneRoute::Batched { k_max } => {
+                    if gap > 0 {
+                        gaps.push(gap);
+                        gap = 0;
+                        epoch_windows = 0;
+                    }
+                    let a = usize::from(epoch_windows < 3);
+                    policy.observe_counted(&window(1 + a, a, k_max), 2, 2 + k_max);
+                    epoch_windows += 1;
+                }
+                _ => gap += 1,
+            }
+        }
+        assert_eq!(gaps[..4], [8, 16, 32, 50]);
+    }
+
+    #[test]
+    fn a_counted_lane_keeps_its_count_state_across_large_steps() {
+        // Retired by the count floor in a 3-lane step, the lane routes 5-lane steps by the
+        // wall-priced floor; back in a 3-lane step its count gap resumes where it stood,
+        // and in a 2-lane step it re-enters at once.
+        let mut policy = counted_lane(7);
+        assert_eq!(policy.last_rows(), 4, "a new lane plans its prior 3 drafts");
+        let mut route = policy.route_counted(7, LabRoutes::Floor, 3, 2, true);
+        while let LaneRoute::Batched { k_max } = route {
+            policy.observe_counted(&window(1, 0, k_max), 3, 3 + k_max);
+            route = policy.route_counted(7, LabRoutes::Floor, 3, 2, true);
+        }
+        assert!(policy.retired());
+        let gap_left = policy.count.as_ref().unwrap().gap_left;
+        for _ in 0..20 {
+            assert!(!policy.counted_at(5));
+            policy.route(7, LabRoutes::Floor, None);
+        }
+        assert_eq!(policy.count.as_ref().unwrap().gap_left, gap_left);
+        assert_eq!(
+            policy.route_counted(7, LabRoutes::Floor, 3, 2, true),
+            LaneRoute::ArRetired
+        );
+        assert!(matches!(
+            policy.route_counted(7, LabRoutes::Floor, 2, 1, true),
+            LaneRoute::Batched { .. }
+        ));
     }
 }

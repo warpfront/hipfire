@@ -2624,13 +2624,26 @@ impl Qwen4LaneStore {
             crate::gpu_forward_lanes::LaneAllRowsRule::for_forward(gpu, forward, &policy)
                 .is_ok_and(|rule| rule.one_pass_beyond_one_group())
         });
-        let spill_cap = crate::lane_rank::spill_cap_applies(
-            crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile),
-            one_pass,
-        );
+        let lane_profile = crate::gpu_forward_lanes::LaneProofProfile::of(&bundle.config.profile);
+        let spill_cap = crate::lane_rank::spill_cap_applies(lane_profile, one_pass);
         let mut proto = LaneProto::new(copy.map(|c| c.ngram), &gpu.arch, spill_cap)?;
         if bundle.state_format().lane_stream {
             proto.root.pin_greedy_exact();
+        }
+        // The fully resident 35B on gfx1151 prices its MTP lanes from the measured step cost
+        // table and token counts, not from step walls.
+        if let Some(table) = crate::mtp_lanes::LaneStepCost::for_store(
+            gpu.arch_caps.is_gfx1151(),
+            lane_profile == Some(crate::gpu_forward_lanes::LaneProofProfile::Moe35b)
+                && !bundle.has_cpu_deferred_experts(),
+        ) {
+            proto.root.bind_lane_step_cost(table);
+            if spec.is_some() {
+                eprintln!(
+                    "  qwen4 lanes: MTP lanes price their windows by the {} step cost table (token counts, not wall time)",
+                    table.name()
+                );
+            }
         }
         if let (Some(_), Some((rows, fewest, most))) = (&spec, proto.root.row_cap()) {
             let steps = if most >= MAX_LANES {

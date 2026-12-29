@@ -1982,6 +1982,79 @@ mod tests {
         assert_eq!(start.lanes[0].head, HeadState::Aligned);
     }
 
+    /// A store bound to the measured gfx1151 35B step cost routes every lane window from
+    /// token counts: two runs of the same scripted lanes under unrelated step walls plan
+    /// identical steps, while 3-lane steps keep the one-group row cap and a losing lane
+    /// retires and comes back.
+    #[test]
+    fn counted_lanes_route_from_token_counts_whatever_the_walls() {
+        let run = |wall_seed: u64| {
+            let mut single = Single::new(true);
+            single.root.bind_row_groups(false);
+            single
+                .root
+                .bind_lane_step_cost(&crate::mtp_lanes::LANE_STEP_COST_GFX1151_35B);
+            assert_eq!(single.root.lane_step_cost_name(), Some("gfx1151-35b"));
+            let mut rng = Xs(0x5EED_0001_2345_6789);
+            let mut walls = Xs(wall_seed);
+            let accept = [5u64, 60, 97];
+            for tag in 1..=3 {
+                single.admit(tag, None, Some(K));
+            }
+            let mut seq: HashMap<u64, u64> = (1..=3).map(|t| (t, 0)).collect();
+            let mut plans = Vec::new();
+            let mut retired_then_drafting = false;
+            let mut prev_route: Option<LaneRoute> = None;
+            for step in 0..320 {
+                // Three lanes, then the third leaves.
+                let lanes: u64 = if step < 160 { 3 } else { 2 };
+                {
+                    let mut script = single.script.borrow_mut();
+                    for tag in 1..=lanes {
+                        script_window(
+                            &mut rng,
+                            tag,
+                            seq[&tag],
+                            accept[tag as usize - 1],
+                            &mut script,
+                        );
+                    }
+                }
+                let requests: Vec<LaneRequest> =
+                    (1..=lanes).map(|t| Single::request(t, K)).collect();
+                let interval = wall(5_000.0 + walls.below(200_000) as f64);
+                let was_retired =
+                    matches!(prev_route, Some(LaneRoute::ArRetired | LaneRoute::ArSynced));
+                let (start, _, _) = single.step(&requests, LabRoutes::Floor, interval);
+                if lanes == 3 {
+                    let rows: usize = start.lanes.iter().map(|l| l.max_rows()).sum();
+                    assert!(rows <= LANE_MAX_ROWS, "step {step}: {rows} rows");
+                }
+                retired_then_drafting |=
+                    was_retired && matches!(start.lanes[0].route, LaneRoute::Batched { .. });
+                prev_route = Some(start.lanes[0].route);
+                plans.push(
+                    start
+                        .lanes
+                        .iter()
+                        .map(|l| (l.route, l.max_depth))
+                        .collect::<Vec<_>>(),
+                );
+                for tag in 1..=lanes {
+                    *seq.get_mut(&tag).unwrap() += 1;
+                }
+            }
+            (plans, retired_then_drafting)
+        };
+        let (a, reentered) = run(1);
+        let (b, _) = run(0xFFFF_1234_0BAD_CAFE);
+        assert_eq!(a, b);
+        assert!(reentered, "the losing lane re-enters after its gap");
+        assert!(a.iter().any(|s| s
+            .iter()
+            .any(|(r, _)| matches!(r, LaneRoute::Batched { .. }))));
+    }
+
     #[test]
     fn single_world_validation() {
         let one = RankOwnership::single();

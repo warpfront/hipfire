@@ -1197,6 +1197,16 @@ prefill, independent of the share policy.
   their own agreement (`HIPFIRE_QWEN4_EP_LANE_AR_FLOOR=1` restores it, see
   [env-vars.md](env-vars.md)): it retired single lanes of a code C8 burst that
   were emitting three tokens per step, leaving one stream to finish alone.
+  On the fully resident Qwen4-35B-A3B on Strix Halo (gfx1151), steps of up to
+  4 lanes use a count-priced floor instead: a window's price comes from a
+  measured step-cost table (by lanes and rows) and covers its drafts'
+  marginal rows, never a clock, so repeated runs decide the same way. A lane
+  drafts at least one token per window and retires only when its settled
+  tokens fall short of their price with 90% confidence. It then runs AR for
+  8, 16, 32 and then 50 windows while it keeps losing, and drafts again after
+  the gap or as soon as a lane leaves the step. Steps of 5 or more lanes keep
+  the floor above. The copy source does not consult a count-priced lane's
+  floor.
 - **Exact per lane:** every MTP lane window is byte-identical to the one
   singleton window it takes (a batched window at the lane's draft depth, or
   the singleton's AR step), on the lane's own states. Stateful stages (PLE

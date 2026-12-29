@@ -2167,8 +2167,9 @@ const TAPE_RETIRE_GAP_MAX: usize = 50;
 const TAPE_RETIRE_SETTLED_WINDOWS: usize = 8;
 
 /// The AR tokens of a tape-priced request's chooser retirement after `streak`
-/// consecutive ones: 8, 16, 32, then 50.
-fn tape_retire_gap(streak: u32) -> usize {
+/// consecutive ones: 8, 16, 32, then 50. The count-priced lane floor of the gfx1151 35B
+/// (`crate::mtp_lanes::LaneStepCost`) takes the same schedule.
+pub(crate) fn tape_retire_gap(streak: u32) -> usize {
     (TAPE_RETIRE_GAP_FIRST << streak.min(8)).min(TAPE_RETIRE_GAP_MAX)
 }
 

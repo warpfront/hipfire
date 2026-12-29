@@ -61,7 +61,7 @@ use crate::mesh_lane_copy::{
 };
 use crate::mtp_lanes::{
     lane_cost_trace_enabled, step_trace_line, LaneCostModel, LaneCostProfile, LaneDepthCost,
-    LaneSpecPolicy, RouteTraceCtx,
+    LaneSpecPolicy, LaneStepCost, RouteTraceCtx,
 };
 use crate::mtp_spec::{target_commit_accept_len, HeadLag, NGRAM_DEPTHS};
 use crate::sampled_lane::{DraftRead, LaneRng, RowHandle};
@@ -2080,6 +2080,18 @@ impl MeshRoot {
         self.profile.row_cap()
     }
 
+    /// Price every lane admitted from now on by the store's measured lane step cost
+    /// (`table`, [`LaneCostProfile::with_step_cost`]): with the floor on, each lane runs the
+    /// count-priced floor, whose routes depend on token counts only, never on step walls.
+    pub(crate) fn bind_lane_step_cost(&mut self, table: &'static LaneStepCost) {
+        self.profile = self.profile.with_step_cost(table);
+    }
+
+    /// The name of the measured lane step cost lanes are priced by, if any.
+    pub(crate) fn lane_step_cost_name(&self) -> Option<&'static str> {
+        self.profile.step_cost().map(LaneStepCost::name)
+    }
+
     /// Arm the root's vocabulary-sharded verify (exact gfx1201 pair): an EP step whose
     /// total rows fit the exchange's `rows` capacity and whose sampled lanes all carry a device
     /// sample seals [`VerifyPlan::vocab_shard`]. `0` rows never shards. The root
@@ -2678,6 +2690,17 @@ impl MeshRoot {
         let mut total_rows = 0usize;
         let copy_step = requests.len() <= self.copy_max_lanes;
         let ar_step = self.ar_step;
+        // A count-priced lane prices its drafts at the rows its other lanes carry: the lanes
+        // before it as planned this step (`total_rows`), the lanes after it as they ran last
+        // step (token counts only). `later_rows[i]`: the rows of the lanes after lane `i`.
+        let mut later_rows = vec![0usize; requests.len()];
+        for i in (1..requests.len()).rev() {
+            let last = staged[&requests[i].epoch]
+                .policy
+                .as_ref()
+                .map_or(1, LaneSpecPolicy::last_rows);
+            later_rows[i - 1] = later_rows[i] + last;
+        }
         for (lane_index, r) in requests.iter().enumerate() {
             // The copy context proposes from committed history only: asking
             // it touches scratch, never the state a window publishes.
@@ -2769,6 +2792,14 @@ impl MeshRoot {
                 plan.budget = budget;
                 let route = if ar_step && budgets.head_lag_rows > 0 {
                     LaneRoute::ArRetired
+                } else if policy.counted_at(requests.len()) {
+                    policy.route_counted(
+                        max_drafts,
+                        budgets.lab,
+                        requests.len(),
+                        total_rows + later_rows[lane_index],
+                        owes_rows,
+                    )
                 } else {
                     policy.route(max_drafts, budgets.lab, depth_costs)
                 };
@@ -4568,6 +4599,11 @@ fn observe_lane(
     spill_per_window: f64,
 ) {
     match o.route {
+        LaneRoute::Batched { .. }
+            if o.source == ProposalSource::Native && policy.counted_at(p.decode_lanes) =>
+        {
+            policy.observe_counted(&o.window, p.decode_lanes, p.decode_lanes + p.verified);
+        }
         LaneRoute::Batched { k_max } if o.source == ProposalSource::Native => {
             let units = if m.units_valid {
                 policy.window_units(
