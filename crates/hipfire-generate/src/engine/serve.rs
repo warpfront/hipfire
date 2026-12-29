@@ -1850,17 +1850,9 @@ fn speculative(
                 "the speculative request may reach the last context row".into(),
             ));
         }
-        return Ok(crate::dense::inkling_spec_request(
-            sampler.temperature,
-            sampler.top_p,
-            sampler.top_k,
-            sampler.min_p,
-            seed,
-            sampler.repeat_penalty,
-            sampler.repeat_window,
-            sampler.presence_penalty,
-            sampler.frequency_penalty,
-        ));
+        let mut spec = crate::dense::inkling_spec_request(sampler, seed, cactus_delta);
+        super::spec::admit_cactus(&mut spec.config, drafter).map_err(Some)?;
+        return Ok(spec);
     }
 
     match route {
@@ -5419,6 +5411,44 @@ mod tests {
         }
     });
 
+    /// HIPF-1724: `LaneFit::of` reads the admitted delta: a sampled request
+    /// that otherwise parks on sampled lanes stays resident with a delta.
+    #[test]
+    fn lane_fit_keeps_a_cactus_request_resident() {
+        let sampled = SamplerConfig {
+            temperature: 0.7,
+            repeat_window: 0,
+            ..SamplerConfig::default()
+        };
+        let plain = hipfire_runtime::spec::SpecRequestConfig {
+            temp: 0.7,
+            ..Default::default()
+        };
+        let fit = LaneFit::of(
+            Some(&FullSampledLanes),
+            Some(&plain),
+            &sampled,
+            false,
+            WindowStops::Lane,
+        );
+        assert_eq!(fit.declined(), None);
+        let cactus = hipfire_runtime::spec::SpecRequestConfig {
+            cactus_delta: 0.5,
+            ..plain
+        };
+        let fit = LaneFit::of(
+            Some(&FullSampledLanes),
+            Some(&cactus),
+            &sampled,
+            false,
+            WindowStops::Lane,
+        );
+        assert_eq!(
+            fit.declined(),
+            Some("lane windows apply no CACTUS acceptance")
+        );
+    }
+
     #[test]
     fn lane_fit_asks_the_staged_lanes_for_the_request() {
         let greedy = SamplerConfig {
@@ -5619,18 +5649,32 @@ mod tests {
                 0.1,
             )
         };
-        let (plain, cactus) = (
-            crate::engine::spec::NoDrafter,
-            crate::engine::spec::CactusDrafter,
-        );
-        for route in [GenerationRoute::QwenDflash, GenerationRoute::Qwen4Spec] {
-            let greedy = run(route, 0.0, &plain)
+        use crate::engine::spec::{CactusDrafter, NoDrafter, SampledNgram, SampledNgramCactus};
+        // Gemma 4 admits a sampled request only on a sampled `ngram` drafter
+        // without `HIPFIRE_GEMMA4_EAGLE` (`gemma4_spec_declines`).
+        // Inkling-2 admits a sampled request only on a draft that verifies sampled turns.
+        let cases: [(GenerationRoute, &dyn Speculator, &dyn Speculator); 4] = [
+            (GenerationRoute::QwenDflash, &NoDrafter, &CactusDrafter),
+            (GenerationRoute::Qwen4Spec, &NoDrafter, &CactusDrafter),
+            (
+                GenerationRoute::Gemma4Ar,
+                &SampledNgram,
+                &SampledNgramCactus,
+            ),
+            (
+                GenerationRoute::InklingAr,
+                &SampledNgram,
+                &SampledNgramCactus,
+            ),
+        ];
+        for (route, plain, cactus) in cases {
+            let greedy = run(route, 0.0, plain)
                 .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
             assert_eq!(greedy.config.cactus_delta, 0.0, "{route:?}");
-            let kept = run(route, 0.7, &cactus)
+            let kept = run(route, 0.7, cactus)
                 .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
             assert_eq!(kept.config.cactus_delta, 0.1, "{route:?}");
-            let refused = run(route, 0.7, &plain).err().flatten();
+            let refused = run(route, 0.7, plain).err().flatten();
             assert!(
                 refused
                     .as_deref()

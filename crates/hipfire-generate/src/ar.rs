@@ -3361,17 +3361,17 @@ pub fn generate(
             unreachable!("gemma4 dispatches through generation_early_route before this match")
         }
         GenerationRoute::InklingAr => {
-            // Arch 24 (Inkling-2-Mini). Single-GPU AR over the 48-visit GPU
-            // forward. No spec, no batch, no stop/min_tokens on this route
-            // (refused upstream by the capability gates). Thinking is
-            // controlled only through the template's `reasoning_effort`
-            // (`MessageFrames` contract): no think-token cap or force-close.
+            // Arch 24 (Inkling-2-Mini). Single-GPU AR or speculation (DFlash 2,
+            // DSpark, copy lane) over the 48-visit GPU forward. No batch, no
+            // stop/min_tokens on this route (refused upstream by the capability
+            // gates). Thinking is controlled only through the template's
+            // `reasoning_effort` (`MessageFrames` contract): no think-token cap
+            // or force-close.
             let _ = (
                 budget_alert_at_tok,
                 budget_alert_text,
                 assistant_prefix,
                 think_mode,
-                cactus_delta,
                 logprobs_top_k,
                 max_think_tokens,
                 user_explicit_sampling,
@@ -3397,6 +3397,7 @@ pub fn generate(
                 tools,
                 messages_history,
                 request_seed,
+                cactus_delta,
             );
             return;
         }

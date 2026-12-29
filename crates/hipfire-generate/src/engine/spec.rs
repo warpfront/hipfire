@@ -664,7 +664,7 @@ impl std::fmt::Debug for Drafting {
 }
 
 #[cfg(test)]
-pub(crate) use test_drafter::{CactusDrafter, NoDrafter};
+pub(crate) use test_drafter::{CactusDrafter, NoDrafter, SampledNgram, SampledNgramCactus};
 
 #[cfg(test)]
 mod test_drafter {
@@ -673,15 +673,25 @@ mod test_drafter {
 
     /// A drafter the fake forwards of the engine's tests never call: they
     /// model target and drafter themselves. [`CactusDrafter`] is the same
-    /// drafter with [`Speculator::supports_cactus`].
+    /// drafter with [`Speculator::supports_cactus`]; the two `SampledNgram*`
+    /// drafters are named `ngram` and verify sampled requests (the Gemma 4
+    /// admission gate without `HIPFIRE_GEMMA4_EAGLE`).
     pub(crate) struct NoDrafter;
     pub(crate) struct CactusDrafter;
+    pub(crate) struct SampledNgram;
+    pub(crate) struct SampledNgramCactus;
 
     macro_rules! test_drafter {
-        ($name:ident, $cactus:expr) => {
+        ($name:ident, $cactus:expr, $drafter:expr, $greedy:expr) => {
             impl Speculator for $name {
                 fn supports_cactus(&self) -> bool {
                     $cactus
+                }
+                fn name(&self) -> &'static str {
+                    $drafter
+                }
+                fn requires_greedy(&self) -> bool {
+                    $greedy
                 }
                 fn prefill(
                     &mut self,
@@ -722,8 +732,10 @@ mod test_drafter {
             }
         };
     }
-    test_drafter!(NoDrafter, false);
-    test_drafter!(CactusDrafter, true);
+    test_drafter!(NoDrafter, false, "spec", true);
+    test_drafter!(CactusDrafter, true, "spec", true);
+    test_drafter!(SampledNgram, false, "ngram", false);
+    test_drafter!(SampledNgramCactus, true, "ngram", false);
 }
 
 #[cfg(test)]
@@ -1213,7 +1225,10 @@ pub(super) mod tests {
             top_p: 0.9,
             ..SamplerConfig::greedy()
         };
-        let builders: [(&str, &dyn Fn(f32, f32) -> SpecRequestConfig); 3] = [
+        let builders: [(&str, &dyn Fn(f32, f32) -> SpecRequestConfig); 4] = [
+            ("inkling", &|t, d| {
+                crate::dense::inkling_spec_config(&sampler(t), 7, d)
+            }),
             ("gemma4", &|t, d| {
                 crate::dense::gemma4_spec_config(&sampler(t), 7, false, d)
             }),
