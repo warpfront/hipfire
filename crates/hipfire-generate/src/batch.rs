@@ -9889,6 +9889,22 @@ mod tests {
             &sampled_lfm3,
             GenerationRoute::LfmAr
         ));
+        assert_eq!(
+            engine_lanes_route_with(&lfm3, |_| true),
+            Some(GenerationRoute::LfmAr)
+        );
+
+        let mut lfm2 = make_model(false);
+        lfm2.arch_id = 11;
+        assert_eq!(
+            engine_lanes_route_with(&lfm2, |_| true),
+            Some(GenerationRoute::LfmAr)
+        );
+        assert!(!engine_lane_request_eligible(
+            &lfm3_text,
+            &lfm2,
+            GenerationRoute::LfmAr
+        ));
     }
     #[test]
     fn raon_engine_lanes_keep_only_greedy_neutral_dflash_windows() {

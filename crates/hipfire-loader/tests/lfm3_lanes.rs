@@ -14,9 +14,12 @@ use hipfire_runtime::{
 use rdna_compute::Gpu;
 use sha2::{Digest, Sha256};
 
-const MAX_SEQ: usize = 272;
+const MAX_SEQ: usize = 320;
 const LANE_CAPACITY: usize = 5;
-const CROSS_256_ROWS: usize = 256;
+const OFF_COMMITS: usize = 300;
+const EXACT_COMMITS: usize = 256;
+const LOGIT_ABS_TOL: f32 = 2e-3;
+const LOGIT_REL_TOL: f32 = 2e-3;
 
 struct OracleLane {
     tag: u64,
@@ -64,6 +67,19 @@ fn assert_logits_equal(actual: &[f32], expected: &[f32], label: &str) {
             .all(|(a, b)| a.to_bits() == b.to_bits()),
         "{label}: logits differ"
     );
+}
+
+fn assert_logits_close(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: logits width");
+    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        let tolerance = LOGIT_ABS_TOL + LOGIT_REL_TOL * actual.abs().max(expected.abs());
+        assert!(
+            actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= tolerance,
+            "{label}: logits differ at {index}: actual={actual}, expected={expected}, \
+             error={}, tolerance={tolerance}",
+            (actual - expected).abs()
+        );
+    }
 }
 
 fn assert_state_equal(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State, label: &str) {
@@ -187,22 +203,23 @@ fn step_rows(
     for ((tag, input, pick), output) in rows.into_iter().zip(outputs) {
         let lane = lane_mut(lanes, tag);
         let row_exact = class_row_exact(exact, pick.class()) || shared_rows == 1;
-        if row_exact {
-            let position = lane.reference.n_tokens as u32;
-            let expected = forward::decode_step(
-                &bundle.config,
-                &bundle.weights,
-                &mut lane.reference,
-                &mut gpus.devices[0],
-                input,
-                position,
-            )?;
-            let label = format!("commit {commit}, tag {tag}");
-            match &output {
-                DecodeOut::Logits(actual) => assert_logits_equal(actual, &expected, &label),
-                DecodeOut::Top1(actual) => assert_eq!(*actual, argmax(&expected), "{label}: Top1"),
-                DecodeOut::Device => return Err(format!("tag {tag}: unexpected device output")),
+        let position = lane.reference.n_tokens as u32;
+        let expected = forward::decode_step(
+            &bundle.config,
+            &bundle.weights,
+            &mut lane.reference,
+            &mut gpus.devices[0],
+            input,
+            position,
+        )?;
+        let label = format!("commit {commit}, tag {tag}");
+        match &output {
+            DecodeOut::Logits(actual) if row_exact => {
+                assert_logits_equal(actual, &expected, &label)
             }
+            DecodeOut::Logits(actual) => assert_logits_close(actual, &expected, &label),
+            DecodeOut::Top1(actual) => assert_eq!(*actual, argmax(&expected), "{label}: Top1"),
+            DecodeOut::Device => return Err(format!("tag {tag}: unexpected device output")),
         }
 
         lane.ran.push(input);
@@ -326,10 +343,19 @@ fn run_shared_repeat(
     exact: hipfire_config::LaneRowExact,
     alternate: bool,
 ) -> Result<LaneTrace, String> {
+    // The normal layout uses identity row slots; the alternate layout reverses them.
+    let peer_tag = if alternate { 112 } else { 103 };
     let mut lanes = if alternate {
         vec![
-            begin_lane(bundle, gpus, runner, request, 110, 13, LanePick::Top1)?,
-            begin_lane(bundle, gpus, runner, request, 111, 17, LanePick::Top1)?,
+            begin_lane(
+                bundle,
+                gpus,
+                runner,
+                request,
+                peer_tag,
+                23,
+                LanePick::GreedyLogits,
+            )?,
             begin_lane(
                 bundle,
                 gpus,
@@ -339,7 +365,6 @@ fn run_shared_repeat(
                 11,
                 LanePick::GreedyLogits,
             )?,
-            begin_lane(bundle, gpus, runner, request, 112, 23, LanePick::Top1)?,
         ]
     } else {
         vec![
@@ -352,22 +377,51 @@ fn run_shared_repeat(
                 11,
                 LanePick::GreedyLogits,
             )?,
-            begin_lane(bundle, gpus, runner, request, 101, 13, LanePick::Top1)?,
-            begin_lane(bundle, gpus, runner, request, 102, 17, LanePick::Top1)?,
-            begin_lane(bundle, gpus, runner, request, 103, 19, LanePick::Top1)?,
+            begin_lane(
+                bundle,
+                gpus,
+                runner,
+                request,
+                peer_tag,
+                19,
+                LanePick::GreedyLogits,
+            )?,
         ]
     };
+    for tag in 300..303 {
+        lanes.push(begin_lane(
+            bundle,
+            gpus,
+            runner,
+            request,
+            tag,
+            29 + (tag - 300) as u32,
+            LanePick::GreedyLogits,
+        )?);
+    }
+
+    // Keep the long peer one position ahead of the tracked lane.
+    step_rows(
+        bundle,
+        gpus,
+        &mut lanes,
+        &[(peer_tag, input_at(peer_tag, 0))],
+        exact,
+        0,
+    )?;
+
     let mut trace = LaneTrace::default();
-    for commit in 0..CROSS_256_ROWS {
-        let tracked_input = input_at(100, commit);
-        let peer_tag = if alternate { 112 } else { 103 };
-        let peer_input = input_at(peer_tag, commit + if alternate { 21 } else { 47 });
-        let inputs = if alternate {
-            vec![(peer_tag, peer_input), (100, tracked_input)]
-        } else {
-            vec![(100, tracked_input), (peer_tag, peer_input)]
-        };
-        let outputs = step_rows(bundle, gpus, &mut lanes, &inputs, exact, commit)?;
+    for commit in 0..OFF_COMMITS {
+        let tracked_position = lane_mut(&mut lanes, 100).reference.n_tokens;
+        let mut inputs = vec![
+            (100, input_at(100, commit)),
+            (peer_tag, input_at(peer_tag, commit + 1)),
+        ];
+        if (255..=257).contains(&tracked_position) {
+            let short_tag = 300 + (tracked_position - 255) as u64;
+            inputs.push((short_tag, input_at(short_tag, 0)));
+        }
+        let outputs = step_rows(bundle, gpus, &mut lanes, &inputs, exact, commit + 1)?;
         let (_, output) = outputs.iter().find(|(tag, _)| *tag == 100).unwrap();
         let DecodeOut::Logits(row) = output else {
             panic!("tracked lane must return logits");
@@ -384,6 +438,73 @@ fn run_shared_repeat(
     }
     clear_lanes(bundle, gpus, &mut lanes);
     Ok(trace)
+}
+
+fn prove_committed_cold_replay(
+    bundle: &mut Lfm3Bundle,
+    gpus: &mut Gpus,
+    runner: &mut MeshRunner,
+    request: &MeshRequest,
+    exact: hipfire_config::LaneRowExact,
+) -> Result<(), String> {
+    let tag = 400;
+    let mut lanes = vec![begin_lane(
+        bundle,
+        gpus,
+        runner,
+        request,
+        tag,
+        31,
+        LanePick::SeededLogits,
+    )?];
+    lanes.push(begin_lane(
+        bundle,
+        gpus,
+        runner,
+        request,
+        401,
+        17,
+        LanePick::Top1,
+    )?);
+    for commit in 0..3 {
+        step_rows(
+            bundle,
+            gpus,
+            &mut lanes,
+            &[(tag, input_at(tag, commit)), (401, input_at(401, commit))],
+            exact,
+            commit,
+        )?;
+    }
+    // Replace the reference with a cold replay, keeping the lane's committed state.
+    let lane = lane_mut(&mut lanes, tag);
+    let mut cold = Lfm3State::new_with_max_seq(&mut gpus.devices[0], &bundle.config, MAX_SEQ)?;
+    for (position, &token) in lane.prompt.iter().chain(&lane.ran).enumerate() {
+        forward::decode_step(
+            &bundle.config,
+            &bundle.weights,
+            &mut cold,
+            &mut gpus.devices[0],
+            token,
+            position as u32,
+        )?;
+    }
+    std::mem::replace(&mut lane.reference, cold).free_gpu(&mut gpus.devices[0]);
+    lane.pick = LanePick::GreedyLogits;
+    for commit in 0..3 {
+        let next = commit + 3;
+        let outputs = step_rows(
+            bundle,
+            gpus,
+            &mut lanes,
+            &[(tag, input_at(tag, next)), (401, input_at(401, next))],
+            exact,
+            next,
+        )?;
+        assert!(matches!(outputs[0].1, DecodeOut::Logits(_)));
+    }
+    clear_lanes(bundle, gpus, &mut lanes);
+    Ok(())
 }
 
 fn run_exact_singleton(
@@ -424,7 +545,7 @@ fn run_exact_singleton(
             LanePick::SampledLogits,
         )?,
     ];
-    for commit in 0..CROSS_256_ROWS {
+    for commit in 0..EXACT_COMMITS {
         step_rows(
             bundle,
             gpus,
@@ -482,6 +603,9 @@ fn lfm3_lane_oracle_exactness_isolation_and_reuse() -> Result<(), String> {
             "shared KV+conv across lane layouts"
         );
     } else {
+        if class_row_exact(exact, LanePick::SeededLogits.class()) {
+            prove_committed_cold_replay(bundle, &mut gpus, &mut runner, &request, exact)?;
+        }
         run_exact_singleton(bundle, &mut gpus, &mut runner, &request, exact)?;
     }
 

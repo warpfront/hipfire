@@ -4,6 +4,7 @@
 
 //! Text-only LFM3's engine-loop family.
 mod lanes;
+pub(crate) use lanes::supports_engine_lanes;
 
 use crate::Lfm3Bundle;
 use hipfire_dispatch::pipeline::step_graph::{

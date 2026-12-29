@@ -3,14 +3,63 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 use super::device;
+use crate::lfm3::lfm3::{Lfm3Weights, Mixer};
 use crate::{lfm3, Lfm3Bundle};
 use hipfire_config::LaneRowExact;
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
+use hipfire_runtime::llama::EmbeddingFormat;
 use hipfire_runtime::mesh_family::{LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::{executor::Result, Gpus};
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{SpecTarget, Speculator};
+use rdna_compute::DType;
 use rdna_compute::Gpu;
+
+// Both the head and the blocks use ProjectLadder::Gemm, without gfx942 BF16 scratch.
+fn supports_engine_formats(
+    embedding: EmbeddingFormat,
+    projections: impl IntoIterator<Item = DType>,
+) -> bool {
+    matches!(
+        embedding,
+        EmbeddingFormat::F32 | EmbeddingFormat::Q8_0 | EmbeddingFormat::HFQ4G256
+    ) && projections.into_iter().all(|dtype| {
+        matches!(
+            dtype,
+            DType::F32 | DType::Q8_0 | DType::HFQ4G256 | DType::MQ4G256 | DType::MQ4G256V2
+        )
+    })
+}
+
+pub(crate) fn supports_engine_lanes(weights: &Lfm3Weights) -> bool {
+    let projections = weights.layers.iter().flat_map(|layer| {
+        let mixer = match &layer.mixer {
+            Mixer::Conv(conv) => [
+                Some(conv.in_proj.gpu_dtype),
+                Some(conv.out_proj.gpu_dtype),
+                None,
+                None,
+                None,
+            ],
+            Mixer::Attention(attn) => [
+                Some(attn.wq.gpu_dtype),
+                Some(attn.wk.gpu_dtype),
+                Some(attn.wv.gpu_dtype),
+                Some(attn.wo.gpu_dtype),
+                Some(attn.gate_proj.gpu_dtype),
+            ],
+        };
+        mixer.into_iter().flatten().chain([
+            layer.ffn.w1.gpu_dtype,
+            layer.ffn.w3.gpu_dtype,
+            layer.ffn.w2.gpu_dtype,
+        ])
+    });
+    supports_engine_formats(
+        weights.embed_format,
+        std::iter::once(weights.lm_head.gpu_dtype).chain(projections),
+    )
+}
 
 fn restore_rows(position: usize, token_count: usize, capacity: usize) -> Result<usize> {
     if position > capacity {
@@ -96,7 +145,7 @@ impl LaneStateFamily for Lfm3Bundle {
             .as_mut()
             .ok_or_else(|| LaneTransferError::Refused("no lfm3 lane state staged".into()))?;
         lfm3::lanes::copy_resident_to_lane(gpu, &self.state, lanes, lane, rows)
-            .map_err(LaneTransferError::Transferred)?;
+            .map_err(LaneTransferError::Refused)?;
         if let Some(session) = self.session.as_mut() {
             session.publish_captures();
             session.forget_live();
@@ -178,7 +227,33 @@ impl LaneStateFamily for Lfm3Bundle {
 
 #[cfg(test)]
 mod tests {
-    use super::restore_rows;
+    use super::{restore_rows, supports_engine_formats, DType, EmbeddingFormat};
+
+    #[test]
+    fn engine_lanes_require_supported_gemm_and_embedding_formats() {
+        assert!(supports_engine_formats(
+            EmbeddingFormat::F32,
+            [DType::MQ4G256V2, DType::Q8_0]
+        ));
+        assert!(supports_engine_formats(
+            EmbeddingFormat::HFQ4G256,
+            [DType::MQ4G256, DType::Q8_0]
+        ));
+        for dtype in [DType::F16, DType::HFQ6G256, DType::MQ6G256, DType::MQ3G256] {
+            assert!(!supports_engine_formats(
+                EmbeddingFormat::F32,
+                [DType::MQ4G256V2, DType::Q8_0, dtype]
+            ));
+        }
+        assert!(!supports_engine_formats(
+            EmbeddingFormat::HFQ4G128,
+            [DType::Q8_0]
+        ));
+        assert!(!supports_engine_formats(
+            EmbeddingFormat::Ggml(DType::Q8_0),
+            [DType::Q8_0]
+        ));
+    }
 
     #[test]
     fn lane_restore_uses_the_full_committed_prefix() {

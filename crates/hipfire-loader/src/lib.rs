@@ -1080,7 +1080,10 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         sampled: bool,
         drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
     ) -> Option<Result<(), String>> {
-        if !self.is_text_only() {
+        if !self.is_text_only()
+            || !rdna_compute::arch_caps::lfm3_lane_residuals_supported(&gpu.arch)
+            || !crate::lfm3_mesh::supports_engine_lanes(&self.weights)
+        {
             return None;
         }
         Some(hipfire_runtime::lane_store::stage_lanes(

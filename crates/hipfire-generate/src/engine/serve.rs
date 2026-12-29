@@ -582,6 +582,21 @@ fn drain_forward(runner: &mut MeshRunner, gpus: &mut Gpus, site: &str) -> Result
     Err(reason)
 }
 
+fn drain_failed_lanes(
+    route: GenerationRoute,
+    arch: &str,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+) {
+    if matches!(
+        route,
+        GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+    ) || (route == GenerationRoute::LfmAr && arch == "lfm3")
+    {
+        let _ = drain_forward(runner, gpus, "lane");
+    }
+}
+
 /// One tick's view of the model, the devices and the requests.
 struct Ctx<'a> {
     sched: &'a mut ContinuousBatchScheduler,
@@ -3990,9 +4005,10 @@ impl Batch for Ctx<'_> {
         let outs = if matches!(
             self.route,
             GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
-        ) {
+        ) || (self.route == GenerationRoute::LfmAr && self.state.arch_key() == "lfm3")
+        {
             outs.inspect_err(|_| {
-                let _ = drain_forward(self.runner, gpus, "lane");
+                drain_failed_lanes(self.route, self.state.arch_key(), self.runner, gpus);
             })
         } else {
             drain_raon_partial_submission(self.route, outs, self.runner, gpus, "lane")
@@ -6040,6 +6056,31 @@ mod tests {
         record_prefill(&mut tick, 96, start);
         record_prefill(&mut tick, 32, start + std::time::Duration::from_millis(50));
         assert_eq!(tick, Some((128, start)));
+    }
+
+    #[test]
+    #[ignore = "requires a HIP device; deliberately quarantines it for this process"]
+    fn lfm3_failed_lane_drain_quarantines_after_state_write() {
+        let mut gpus = Gpus::single(rdna_compute::Gpu::init().unwrap(), 1);
+        let mut runner = MeshRunner::new(gpus.mesh.clone()).unwrap();
+        let gpu = &mut gpus.devices[0];
+        const WIDTH: usize = 2048;
+        let state = gpu.zeros(&[WIDTH], rdna_compute::DType::F32).unwrap();
+        let update = gpu.upload_f32(&[2.0; WIDTH], &[WIDTH]).unwrap();
+        // A history scatter has already been submitted when the next launch fails.
+        gpu.memcpy_dtod_at_auto(&state.buf, 0, &update.buf, 0, WIDTH * size_of::<f32>())
+            .unwrap();
+        hip_bridge::arm_hip_fault("launch", 1);
+        let error = gpu.add_inplace_f32(&state, &update).unwrap_err();
+        assert!(format!("{error:?}").contains("injected launch failure"));
+        hip_bridge::arm_hip_fault("sync", 1);
+        drain_failed_lanes(GenerationRoute::LfmAr, "lfm3", &mut runner, &mut gpus);
+        let reason = runner.quarantined().unwrap();
+        assert!(
+            reason.contains("lane drain:") && reason.contains("injected sync failure"),
+            "{reason}"
+        );
+        assert!(gpus.devices[0].quarantined().is_some());
     }
 
     mod lane_admission {

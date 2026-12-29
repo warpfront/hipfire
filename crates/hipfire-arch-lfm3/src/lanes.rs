@@ -521,94 +521,62 @@ fn run_batched(
 
     let row_lanes = rows.row_slot.map(|_| &s.row_lanes);
     let ctx = DispatchCtx::new(gpu);
-    for (layer_idx, layer) in weights.layers.iter().enumerate() {
-        gpu.rmsnorm_batched(h, &layer.operator_norm, &s.tmp, n, hidden, cfg.rms_norm_eps)
-            .map_err(|e| format!("lfm3 lane L{layer_idx} operator norm: {e:?}"))?;
-        match &layer.mixer {
-            Mixer::Conv(conv) => {
-                batched_conv(cfg, conv, &ctx, gpu, lanes, rows, n, &s.tmp)?;
-            }
-            Mixer::Attention(attn) => {
-                batched_attention(
+    let layers =
+        weights.layers.iter().map(
+            |layer| hipfire_dispatch::pipeline::batched::DenseLayerBatch {
+                operator_norm: &layer.operator_norm,
+                post_operator_norm: layer.post_operator_norm.as_ref(),
+                mixer: &layer.mixer,
+                ffn_norm: &layer.ffn_norm,
+                post_ffn_norm: layer.post_ffn_norm.as_ref(),
+                w1: layer.ffn.w1.dispatch_ref(),
+                w3: layer.ffn.w3.dispatch_ref(),
+                w2: layer.ffn.w2.dispatch_ref(),
+            },
+        );
+    hipfire_dispatch::pipeline::batched::execute_dense_layer_sequence(
+        gpu,
+        &ctx,
+        layers,
+        hipfire_dispatch::pipeline::batched::DenseLayerBatchScratch {
+            rows: n,
+            hidden,
+            eps: cfg.rms_norm_eps,
+            sandwich_norm: cfg.use_sandwich_norm,
+            x: h,
+            mixer_input: &s.tmp,
+            ffn_input: &s.ffn_tmp,
+            gate: &s.dense_gate,
+            up: &s.dense_up,
+            act: &s.dense_act,
+            output: &s.proj_out,
+            sandwich: &s.sandwich_buf,
+            rotation: &s.rotation,
+        },
+        |gpu, ctx, layer_idx, mixer, input, output| {
+            let result = match mixer {
+                Mixer::Conv(conv) => batched_conv(
+                    cfg, conv, ctx, gpu, lanes, rows, n, layer_idx, input, output,
+                ),
+                Mixer::Attention(attn) => batched_attention(
                     cfg,
                     attn,
-                    &ctx,
+                    ctx,
                     gpu,
                     lanes,
                     rows,
                     n,
                     layer_idx,
-                    &s.tmp,
+                    input,
+                    output,
                     &s.positions,
                     row_lanes,
-                )?;
-            }
-        }
-        apply_residual_batched(
-            gpu,
-            cfg.use_sandwich_norm,
-            &layer.post_operator_norm,
-            &s.proj_out,
-            &s.sandwich_buf,
-            h,
-            n,
-            hidden,
-            cfg.rms_norm_eps,
-            layer_idx,
-            "operator",
-        )?;
-
-        gpu.rmsnorm_batched(h, &layer.ffn_norm, &s.ffn_tmp, n, hidden, cfg.rms_norm_eps)
-            .map_err(|e| format!("lfm3 lane L{layer_idx} ffn norm: {e:?}"))?;
-        batched_project(
-            gpu,
-            &ctx,
-            &layer.ffn.w1,
-            &s.ffn_tmp,
-            &s.dense_gate,
-            &s.rotation,
-            n,
-            layer_idx,
-            "ffn w1",
-        )?;
-        batched_project(
-            gpu,
-            &ctx,
-            &layer.ffn.w3,
-            &s.ffn_tmp,
-            &s.dense_up,
-            &s.rotation,
-            n,
-            layer_idx,
-            "ffn w3",
-        )?;
-        gpu.silu_mul_f32(&s.dense_gate, &s.dense_up, &s.dense_act)
-            .map_err(|e| format!("lfm3 lane L{layer_idx} silu mul: {e:?}"))?;
-        batched_project(
-            gpu,
-            &ctx,
-            &layer.ffn.w2,
-            &s.dense_act,
-            &s.proj_out,
-            &s.rotation,
-            n,
-            layer_idx,
-            "ffn w2",
-        )?;
-        apply_residual_batched(
-            gpu,
-            cfg.use_sandwich_norm,
-            &layer.post_ffn_norm,
-            &s.proj_out,
-            &s.sandwich_buf,
-            h,
-            n,
-            hidden,
-            cfg.rms_norm_eps,
-            layer_idx,
-            "ffn",
-        )?;
-    }
+                ),
+            };
+            result.map_err(hipfire_dispatch::types::DispatchError::Hip)
+        },
+    )
+    .map_err(|e| format!("lfm3 lane layer sequence: {e}"))?;
 
     gpu.rmsnorm_batched(
         h,
@@ -633,9 +601,7 @@ fn run_batched(
     )?;
     if picks.contains(&LanePick::Top1) {
         let top1 = head.top1.ok_or("lfm3 top1 rows have no argmax buffer")?;
-        let top1 = top1.try_sub_offset(0, n)?;
-        gpu.argmax_f32_batched(&logits, &top1, vocab, n)
-            .map_err(|e| format!("lfm3 lane argmax: {e:?}"))?;
+        lane_top1(gpu, &logits, top1, 0, n, vocab)?;
     }
     Ok(())
 }
@@ -648,7 +614,9 @@ fn batched_conv(
     lanes: &LaneState,
     rows: &LaneRows<'_>,
     n: usize,
+    layer: usize,
     input: &GpuTensor,
+    output: &GpuTensor,
 ) -> Result<()> {
     let hidden = cfg.hidden_size;
     let hist = hidden * (cfg.conv_kernel_size - 1);
@@ -661,7 +629,7 @@ fn batched_conv(
         &s.conv_bcx,
         &s.rotation,
         n,
-        conv.conv_state_idx,
+        layer,
         "conv in_proj",
     )?;
 
@@ -719,10 +687,10 @@ fn batched_conv(
         ctx,
         &conv.out_proj,
         &s.conv_y,
-        &s.proj_out,
+        output,
         &s.rotation,
         n,
-        conv.conv_state_idx,
+        layer,
         "conv out_proj",
     )
 }
@@ -737,6 +705,7 @@ fn batched_attention(
     n: usize,
     layer: usize,
     input: &GpuTensor,
+    output: &GpuTensor,
     positions: &GpuTensor,
     row_lanes: Option<&GpuTensor>,
 ) -> Result<()> {
@@ -900,7 +869,7 @@ fn batched_attention(
         ctx,
         &attn.wo,
         &s.fa_attn_out,
-        &s.proj_out,
+        output,
         &s.rotation,
         n,
         layer,
@@ -930,33 +899,6 @@ fn batched_project(
         grouped: None,
     });
     execute_steps(gpu, ctx, &[step]).map_err(|e| format!("lfm3 lane L{layer} {label}: {e}"))
-}
-
-fn apply_residual_batched(
-    gpu: &mut Gpu,
-    sandwich: bool,
-    post_norm: &Option<GpuTensor>,
-    proj_out: &GpuTensor,
-    sandwich_buf: &GpuTensor,
-    h: &GpuTensor,
-    rows: usize,
-    hidden: usize,
-    eps: f32,
-    layer: usize,
-    label: &str,
-) -> Result<()> {
-    let update = if sandwich {
-        let weight = post_norm
-            .as_ref()
-            .ok_or_else(|| format!("lfm3 lane L{layer} missing {label} sandwich norm"))?;
-        gpu.rmsnorm_batched(proj_out, weight, sandwich_buf, rows, hidden, eps)
-            .map_err(|e| format!("lfm3 lane L{layer} {label} sandwich norm: {e:?}"))?;
-        sandwich_buf
-    } else {
-        proj_out
-    };
-    gpu.add_f32(update, h, h)
-        .map_err(|e| format!("lfm3 lane L{layer} {label} residual: {e:?}"))
 }
 
 fn step_one(
@@ -1001,11 +943,34 @@ fn step_one(
     out?;
     if pick == LanePick::Top1 {
         let top1 = head.top1.ok_or("lfm3 exact row has no argmax buffer")?;
-        let top1 = top1.try_sub_offset(row, 1)?;
-        gpu.argmax_f32_batched(&logits, &top1, cfg.vocab_size, 1)
-            .map_err(|e| format!("lfm3 lane argmax: {e:?}"))?;
+        lane_top1(gpu, &logits, top1, row, 1, cfg.vocab_size)?;
     }
     Ok(())
+}
+
+fn lane_top1(
+    gpu: &mut Gpu,
+    logits: &GpuTensor,
+    top1: &GpuTensor,
+    start: usize,
+    rows: usize,
+    vocab: usize,
+) -> Result<()> {
+    use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
+    // LaneStore allocates one F32 word per index. The singleton kernel takes a byte view.
+    let mut indices = top1.try_sub_offset(start, rows)?;
+    indices.dtype = DType::Raw;
+    indices.shape[0] = rows * size_of::<u32>();
+    argmax_f32(
+        gpu,
+        &ArgmaxF32 {
+            logits,
+            indices: &indices,
+            rows,
+            vocab,
+        },
+    )
+    .map_err(|e| format!("lfm3 lane argmax: {e:?}"))
 }
 
 fn i32_bytes(values: &[i32]) -> &[u8] {
@@ -1015,6 +980,28 @@ fn i32_bytes(values: &[i32]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a HIP GPU"]
+    fn lane_top1_prefers_the_lowest_finite_maximum() {
+        let mut gpu = Gpu::init().unwrap();
+        let mut values = [0.0; 1024];
+        values[5] = 1.0;
+        values[256] = 1.0;
+        values[512 + 7] = 1.0;
+        values[512 + 300] = f32::INFINITY;
+        let logits = gpu.upload_f32(&values, &[1024]).unwrap();
+        let indices = gpu.zeros(&[4], DType::F32).unwrap();
+        lane_top1(&mut gpu, &logits, &indices, 0, 2, 512).unwrap();
+        for row in 0..2 {
+            let input = logits.try_sub_offset(row * 512, 512).unwrap();
+            lane_top1(&mut gpu, &input, &indices, 2 + row, 1, 512).unwrap();
+        }
+        let actual = gpu.download_raw_bytes(&indices).unwrap();
+        gpu.free_tensor(indices).unwrap();
+        gpu.free_tensor(logits).unwrap();
+        assert_eq!(actual, [5u32, 7, 5, 7].map(u32::to_ne_bytes).concat());
+    }
 
     #[test]
     fn mapped_rows_keep_sparse_permuted_lane_ids() {

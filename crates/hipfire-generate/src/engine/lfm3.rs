@@ -471,6 +471,32 @@ mod tests {
         );
         assert_eq!(render_request(&model, &req).expect("lane render"), expected);
         assert!(expected.1);
+        // A multi-turn history and a bare prompt with a `system` field keep
+        // the singleton's distinct renders.
+        let mut req = req;
+        for msg in [
+            json!({"prompt": "hello", "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "hello"}
+            ]}),
+            json!({"prompt": "hello", "system": "hello"}),
+        ] {
+            req.original_msg = msg;
+            let msg = &req.original_msg;
+            let history =
+                hipfire_engine::prompt::parse_generate_messages(msg).expect("valid messages");
+            let expected = crate::lfm3::render_lfm3_prompt(
+                model.tokenizer.as_ref().expect("tokenizer"),
+                model.chat_template.as_deref(),
+                "hello",
+                msg.get("system").and_then(|value| value.as_str()),
+                super::super::gemma::enable_thinking(&req),
+                None,
+                history.as_deref(),
+            );
+            assert_eq!(render_request(&model, &req).expect("lane render"), expected);
+        }
         hipfire_engine::terminal::batch_clear_terminal(id, attempt_id);
     }
 
