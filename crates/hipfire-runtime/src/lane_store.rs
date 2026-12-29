@@ -1658,6 +1658,29 @@ mod tests {
     }
 
     #[test]
+    fn arena_tiles_overwrite_reused_top1_pick_for_sparse_live_lanes() {
+        let mut store = store_with_tags(&[Some(10), None, Some(12), Some(13)]);
+        store.alloc.policy = ArenaCopy;
+        let lanes = [0, 2, 3];
+        let rows = [
+            (10, 11, SeededLogits),
+            (12, 22, Top1),
+            (13, 33, SampledLogits),
+        ];
+        let mut picks = vec![SeededLogits, Top1, SampledLogits];
+
+        store.lane_tile(
+            super::EpochRecipe::LaneRows,
+            &[0, 1, 2],
+            &lanes,
+            &rows,
+            &mut picks,
+        );
+
+        assert!(picks[0] == SeededLogits && picks[2] == Top1 && picks[3] == SampledLogits);
+    }
+
+    #[test]
     fn arena_tiles_preserve_sparse_rows_and_pick_modes() {
         let mut store = store_with_tags(&[Some(10), None, Some(12), Some(13)]);
         store.alloc.policy = ArenaCopy;
