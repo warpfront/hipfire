@@ -236,14 +236,34 @@ impl Gpu {
             self.gemm_mq4g256v2_overwrite_wmma_gfx12_vt(a_raw, x, y, m, k, batch_size)?;
             return Ok(true);
         }
-        // batch < 64: `gfx12_bt_tile(batch_size) == 1`, i.e. the legacy one-tile kernel.
-        const MODULE: &str = "gemm_mq4g256v2_overwrite_wmma_gfx12";
-        const SYM: &str = "gemm_mq4g256v2_overwrite_wmma_gfx12";
-        self.ensure_kernel(
-            MODULE,
-            crate::kernels::GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_SRC,
-            SYM,
-        )?;
+        // batch <= 16: use K-split overwrite WMMA on gfx1201 when K >= 1024 to avoid
+        // low-occupancy CU starvation on DFlash2 draft projections (M = 256..6144).
+        let (module, src, sym, block_x) =
+            if self.arch_caps.is_gfx1201() && batch_size <= 16 && k >= 1024 && k % 256 == 0 {
+                if m < 1024 && k >= 2048 {
+                    (
+                        "gemm_mq4g256v2_overwrite_wmma_gfx12_ks",
+                        crate::kernels::GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_KS_SRC,
+                        "gemm_mq4g256v2_overwrite_wmma_gfx12_ks8",
+                        256u32,
+                    )
+                } else {
+                    (
+                        "gemm_mq4g256v2_overwrite_wmma_gfx12_ks",
+                        crate::kernels::GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_KS_SRC,
+                        "gemm_mq4g256v2_overwrite_wmma_gfx12_ks4",
+                        128u32,
+                    )
+                }
+            } else {
+                (
+                    "gemm_mq4g256v2_overwrite_wmma_gfx12",
+                    crate::kernels::GEMM_MQ4G256V2_OVERWRITE_WMMA_GFX12_SRC,
+                    "gemm_mq4g256v2_overwrite_wmma_gfx12",
+                    32u32,
+                )
+            };
+        self.ensure_kernel(module, src, sym)?;
         let x_f16_ptr = self.ensure_fp16_x(x, batch_size * k)?;
         let mut a_ptr = a_raw.buf.as_ptr();
         let mut x_ptr = x_f16_ptr;
@@ -263,11 +283,11 @@ impl Gpu {
         let batch_tiles = (batch_size + 15) / 16;
         let bytes =
             crate::profile::gemv_hfq4g256_bytes(m, k) + batch_size * k * 2 + batch_size * m * 4;
-        let timer = crate::profile::begin_timer(&self.hip, "gemm", SYM, bytes);
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", sym, bytes);
         let result = self.launch_maybe_blob(
-            SYM,
+            sym,
             [row_tiles as u32, batch_tiles as u32, 1],
-            [32, 1, 1],
+            [block_x, 1, 1],
             0,
             &mut params,
             || {
