@@ -1470,6 +1470,18 @@ fn main() {
                     let _ = stdout.flush();
                     continue;
                 }
+                if slot_backend.as_ref().is_some_and(|b| b.active_count() > 0) {
+                    emit_uncorrelated_error(
+                        &mut stdout,
+                        None,
+                        "load refused: slot requests active",
+                        "validation",
+                        false,
+                        false,
+                    );
+                    let _ = stdout.flush();
+                    continue;
+                }
                 if experimental_multi_slot {
                     // Experimental slot backend is an alternate model owner, not a batch-mode switch.
                     // Validate mutually exclusive knobs before any GPU work.
@@ -1515,12 +1527,12 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .and_then(|s| s.parse().ok());
-                    // Refuse model swap while slot requests active; do not keep old Arc alive via workers.
-                    if slot_backend.as_ref().is_some_and(|b| b.active_count() > 0) {
+                    let path = msg.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                    if path.is_empty() {
                         emit_uncorrelated_error(
                             &mut stdout,
                             None,
-                            "load refused: slot requests active",
+                            "load: missing model path",
                             "validation",
                             false,
                             false,
@@ -1528,6 +1540,24 @@ fn main() {
                         let _ = stdout.flush();
                         continue;
                     }
+                    let (slot_vision_mode, slot_vision, _) = resolve_vision_ladder(&msg);
+                    let slot_preflight =
+                        match slots::cpu_preflight(path, &slot_vision_mode, slot_vision.as_deref())
+                        {
+                            Ok(preflight) => preflight,
+                            Err(e) => {
+                                emit_uncorrelated_error(
+                                    &mut stdout,
+                                    None,
+                                    &format!("load failed: {e}"),
+                                    "internal",
+                                    false,
+                                    false,
+                                );
+                                let _ = stdout.flush();
+                                continue;
+                            }
+                        };
                     // Unload prior backends safely before loading the slot engine (exactly one weight copy).
                     // Drop any prior slot backend only after active check.
                     if let Some(slot) = slot_backend.take() {
@@ -1590,19 +1620,6 @@ fn main() {
                     batch_poisoned = None;
                     vmm_batch = None;
 
-                    let path = msg.get("model").and_then(|v| v.as_str()).unwrap_or("");
-                    if path.is_empty() {
-                        emit_uncorrelated_error(
-                            &mut stdout,
-                            None,
-                            "load: missing model path",
-                            "validation",
-                            false,
-                            false,
-                        );
-                        let _ = stdout.flush();
-                        continue;
-                    }
                     // Floor already admitted pre-teardown above.
                     let requested_max_seq = requested_seq.unwrap_or(4096);
                     let max_seq = requested_max_seq.min(MAX_REQUESTED_SEQ);
@@ -1649,14 +1666,11 @@ fn main() {
                     } else {
                         ResidentKvDiag::for_slot(slot_kv_requested)
                     };
-                    // Vision tower: the SAME ladder the ordinary arm applies
-                    // (`vision_mode=off` is a hard override). The slot engine
-                    // discovers the `.vl` sibling itself, so it has to be told
-                    // the mode — otherwise the documented text-only default
-                    // still pays the tower's ~1 GB on this route.
-                    let (slot_vision_mode, slot_vision, _) = resolve_vision_ladder(&msg);
+                    // Preflight resolved the same vision ladder and sidecar.
+                    // Pass the mode through so engine residency matches it.
                     match slots::SlotBackend::load(
                         path,
+                        slot_preflight,
                         n_slots,
                         cap_tokens,
                         prefill_chunk,
@@ -1670,7 +1684,6 @@ fn main() {
                         slot_params.dflash_draft,
                         slot_params.dflash_required,
                         &slot_vision_mode,
-                        slot_vision,
                         slot_params.max_batch_tokens,
                     ) {
                         Ok(backend) => {
@@ -1763,52 +1776,6 @@ fn main() {
                         }
                     }
                     continue;
-                }
-                // Ordinary load: refuse while slot requests active, otherwise checked shutdown
-                if slot_backend.as_ref().is_some_and(|b| b.active_count() > 0) {
-                    emit_uncorrelated_error(
-                        &mut stdout,
-                        None,
-                        "load refused: slot requests active",
-                        "validation",
-                        false,
-                        false,
-                    );
-                    let _ = stdout.flush();
-                    continue;
-                }
-                if let Some(slot) = slot_backend.take() {
-                    match std::sync::Arc::try_unwrap(slot) {
-                        Err(slot) => {
-                            slot_backend = Some(slot);
-                            emit_uncorrelated_error(
-                                &mut stdout,
-                                None,
-                                "load refused: slot requests active (Arc live)",
-                                "validation",
-                                false,
-                                false,
-                            );
-                            let _ = stdout.flush();
-                            continue;
-                        }
-                        Ok(slot) => {
-                            if let Err(reason) = slot.shutdown() {
-                                emit_uncorrelated_error(
-                                    &mut stdout,
-                                    None,
-                                    &format!("prior slot shutdown failed: {reason}"),
-                                    "internal",
-                                    false,
-                                    false,
-                                );
-                                let _ = stdout.flush();
-                                continue;
-                            }
-                            batch_clear_dispatched_terminals();
-                            resident_kv = None;
-                        }
-                    }
                 }
 
                 let path = msg.get("model").and_then(|v| v.as_str()).unwrap_or("");
@@ -2452,6 +2419,40 @@ fn main() {
                     admission.kv_backend,
                     admission.kv_backend_reason.as_deref(),
                 );
+                // Retire the idle slot only after ordinary admission succeeds.
+                if let Some(slot) = slot_backend.take() {
+                    match std::sync::Arc::try_unwrap(slot) {
+                        Err(slot) => {
+                            slot_backend = Some(slot);
+                            emit_uncorrelated_error(
+                                &mut stdout,
+                                None,
+                                "load refused: slot requests active (Arc live)",
+                                "validation",
+                                false,
+                                false,
+                            );
+                            let _ = stdout.flush();
+                            continue;
+                        }
+                        Ok(slot) => {
+                            if let Err(reason) = slot.shutdown() {
+                                emit_uncorrelated_error(
+                                    &mut stdout,
+                                    None,
+                                    &format!("prior slot shutdown failed: {reason}"),
+                                    "internal",
+                                    false,
+                                    false,
+                                );
+                                let _ = stdout.flush();
+                                continue;
+                            }
+                            batch_clear_dispatched_terminals();
+                            resident_kv = None;
+                        }
+                    }
+                }
 
                 // Unload previous if any. For the deferred tp>1 EP path the
                 // prior model must NOT be torn down here: a partial EP load
