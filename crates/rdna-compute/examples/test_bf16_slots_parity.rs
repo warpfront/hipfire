@@ -29,14 +29,15 @@
 //      `attention_flash_fp8_e4m3_batched_masked_slots`) must return an Err:
 //      the kernel TU carries a `#error requires --offload-arch=gfx1201`
 //      guard, so the JIT compile refuses before any launch. On gfx1201 the
-//      same entry points must refuse any head_dim but 256 (the kernels pin
-//      a fixed 32 lanes x 8 dims per head), proven there before the launch.
+//      same entry points must refuse any head_dim but 256 (the fp8 writers
+//      pin a fixed 32 lanes x 8 dims per head, and the readers decode that
+//      pinned geometry), proven there before the launch.
 //      The non-slot fp8 entry points (`kv_cache_write_fp8_e4m3`,
 //      `attention_flash_fp8_e4m3_tile_batched`,
 //      `attention_flash_fp8_e4m3_tile`, the `Fp8E4M3` arm of
-//      `kv_cache_write_batched_vmm`, `kv_cache_write_fp8_e4m3_lanes`) pin the
-//      same fixed geometry and must refuse any head_dim but 256 with the
-//      named error on ANY arch, proven here before the arch branch
+//      `kv_cache_write_batched_vmm`, `kv_cache_write_fp8_e4m3_lanes`) share
+//      that writer-pinned geometry and must refuse any head_dim but 256 with
+//      the named error on ANY arch, proven here before the arch branch
 //      (HIPF-1613, S1 follow-up of the HIPF-1833 review).
 //   4. fp8 slots parity (exact gfx1201 only, replaces check 3 there) — the
 //      same descriptor contract as 1a-1c and 2 for the fp8 tier: zero-base,
@@ -787,19 +788,24 @@ fn main() {
     // so off gfx1201 the JIT compile must refuse before any launch. On a
     // gfx1201 host the arch refusal cannot be proven; check 4 runs the fp8
     // slots write/attend parity there instead, and the head_dim gate is
-    // proven there: the kernels pin a fixed 32 lanes x 8 dims per head, so
-    // any head_dim but 256 must be refused before the launch.
+    // proven there: the fp8 writer pins a fixed 32 lanes x 8 dims per head
+    // and the reader decodes that pinned geometry, so any head_dim but 256
+    // must be refused before the launch.
     //
     // head_dim gate for the non-slot fp8 entry points (arch-independent):
-    // `kv_cache_write_fp8_e4m3`, `attention_flash_fp8_e4m3_tile_batched`,
-    // `attention_flash_fp8_e4m3_tile`, the `Fp8E4M3` arm of
-    // `kv_cache_write_batched_vmm` and `kv_cache_write_fp8_e4m3_lanes` pin
-    // the same fixed 32 lanes x 8 dims per head, so they must refuse any
-    // head_dim but 256 with the named error before bind_thread/any launch —
-    // on ANY arch, not just the gfx1201 admission host (proof host for
-    // HIPF-1613: gfx1151). The buffers are the hd256 ones; the refusal fires
-    // before any buffer is read, so the mismatched head_dim argument is what
-    // proves the gate.
+    // the fp8 KV writers (`kv_cache_write_fp8_e4m3`, the `Fp8E4M3` arm of
+    // `kv_cache_write_batched_vmm`, `kv_cache_write_fp8_e4m3_lanes`) pin a
+    // fixed 32 lanes x 8 dims per head, so no fp8 cache at another head_dim
+    // can be written correctly. The tile readers
+    // (`attention_flash_fp8_e4m3_tile_batched`, `attention_flash_fp8_e4m3_tile`)
+    // are head_dim-general (the single reader loops (head_dim + 127) / 128
+    // half-passes, the batched reader reads head_dim / 32 codes per lane),
+    // but at another head_dim they would decode codes no pinned-geometry
+    // writer wrote. All five must therefore refuse any head_dim but 256
+    // with the named error before bind_thread/any launch — on ANY arch, not
+    // just the gfx1201 admission host (proof host for HIPF-1613: gfx1151).
+    // The buffers are the hd256 ones; the refusal fires before any buffer is
+    // read, so the mismatched head_dim argument is what proves the gate.
     for hd in [128usize, 512] {
         let err = gpu
             .kv_cache_write_fp8_e4m3(&q, &q, &pos.buf, N_KV_HEADS, hd)

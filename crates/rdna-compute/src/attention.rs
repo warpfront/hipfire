@@ -368,6 +368,24 @@ pub(crate) fn check_fp8_pinned_head_dim(caller: &str, head_dim: usize) -> HipRes
     }
     Ok(())
 }
+/// Fail-closed write-geometry rule for the VMM KV writer
+/// (`kv_cache_write_batched_vmm`, HIPF-1909 S1): the `Fp8E4M3` arm pins the
+/// same fixed 32 lanes x 8 dims per head as `kv_cache_write_fp8_e4m3`, so it
+/// refuses `head_dim != 256` with the named error before
+/// `bind_thread`/any launch. The Q8 arm is head_dim-general (its grid scales
+/// with head_dim) and stays ungated. The format decision lives in this one
+/// pure function, not at the call site, so a CPU unit test pins both arms
+/// (`mod tests`: Fp8 hd 128 refused, Q8 hd 128 accepted).
+pub(crate) fn check_vmm_write_geometry(
+    caller: &str,
+    format: VmmKvFormat,
+    head_dim: usize,
+) -> HipResult<()> {
+    match format {
+        VmmKvFormat::Fp8E4M3 => check_fp8_pinned_head_dim(caller, head_dim),
+        VmmKvFormat::Q8 => Ok(()),
+    }
+}
 /// Token row bytes for flat bf16 KV: no scale plane. 2048 B/side at Hkv=4,D=256.
 #[inline]
 pub fn bf16_row_bytes(n_kv_heads: usize, head_dim: usize) -> usize {
@@ -4518,7 +4536,8 @@ impl Gpu {
     /// `kv_cache_write_fp8_e4m3`, so any other head_dim overruns the head
     /// and the scales (hd128) or writes half the codes (hd512). The Q8 arm
     /// is head_dim-general (its grid scales with head_dim) and stays
-    /// ungated. Refused below before `bind_thread`/any launch.
+    /// ungated. Refused by `check_vmm_write_geometry` below before
+    /// `bind_thread`/any launch (HIPF-2065).
     #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_batched_vmm(
         &mut self,
@@ -4535,9 +4554,7 @@ impl Gpu {
         if batch_size == 0 {
             return Ok(());
         }
-        if format == VmmKvFormat::Fp8E4M3 {
-            check_fp8_pinned_head_dim("kv_cache_write_batched_vmm", head_dim)?;
-        }
+        check_vmm_write_geometry("kv_cache_write_batched_vmm", format, head_dim)?;
         self.bind_thread()?;
         let (func, grid_x): (&'static str, u32) = match format {
             VmmKvFormat::Q8 => {
@@ -24023,6 +24040,41 @@ mod tests {
             assert!(
                 err.message.contains(&format!("got {hd}")),
                 "wrong error for hd={hd}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn vmm_write_geometry_rule_fp8_refuses_non_256_and_q8_stays_general() {
+        use super::{check_vmm_write_geometry as check, VmmKvFormat};
+        // HIPF-1909 S1: the format decision lived at the
+        // `kv_cache_write_batched_vmm` call site, where no CPU test could
+        // reach it. It now lives in this one pure function, so these CPU
+        // cases pin both format arms (a mutant that gates the Q8 arm too, or
+        // widens the Fp8 arm, fails here) instead of leaving them to the
+        // GPU-only check 3.
+        // The Fp8E4M3 arm refuses every head_dim but 256 with the named error.
+        assert!(check("test_caller", VmmKvFormat::Fp8E4M3, 256).is_ok());
+        for hd in [0usize, 64, 128, 192, 384, 512] {
+            let err = check("test_caller", VmmKvFormat::Fp8E4M3, hd).unwrap_err();
+            assert!(
+                err.message.contains(
+                    "test_caller: the fp8 KV kernels pin 32 lanes x 8 dims per head, so head_dim must be 256"
+                ),
+                "wrong error for Fp8E4M3 hd={hd}: {err}"
+            );
+            assert!(
+                err.message.contains(&format!("got {hd}")),
+                "wrong error for Fp8E4M3 hd={hd}: {err}"
+            );
+        }
+        // The Q8 arm is head_dim-general and stays ungated: every head_dim is
+        // accepted, including 128 and 512 (a mutant that gates the Q8 arm too
+        // must fail here).
+        for hd in [64usize, 128, 192, 256, 384, 512] {
+            assert!(
+                check("test_caller", VmmKvFormat::Q8, hd).is_ok(),
+                "Q8 arm must stay ungated at hd={hd}"
             );
         }
     }

@@ -1722,10 +1722,11 @@ fn main() {
     println!("VERIFY_ATTN_ORACLE arch={} mode={mode}", gpu.arch);
     // fp8 KV (and its VerifyAttn twin) is gfx1201-only; the fwht twins are
     // gfx1201 and gfx1100; gfx1151 is the Q8 WMMA twin only. fp8 is
-    // head_dim 256 only (HIPF-1613): its writer/reader kernels pin a fixed
-    // 32 lanes x 8 dims per head, so a VA_HD but 256 run prints a
-    // geometry-blocked SKIP instead of tripping the entry points'
-    // fail-closed gate.
+    // head_dim 256 only (HIPF-1613): its writers pin a fixed 32 lanes x 8
+    // dims per head, so the modes that route their KV list through this
+    // filter print a geometry-blocked SKIP at a VA_HD but 256 instead of
+    // tripping the entry points' fail-closed gate (the gfx1201 `soak` mode
+    // selects fp8 directly and does not skip).
     let kvs = |arg: Option<&String>, gpu: &Gpu| -> Vec<VerifyKv> {
         let mut v = parse_kvs(kv_flag.as_deref().or(arg.map(String::as_str)));
         match gpu.arch.as_str() {
