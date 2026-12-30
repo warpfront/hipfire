@@ -4680,10 +4680,20 @@ mod tests {
             ..SamplerConfig::default()
         };
         let config = hipfire_runtime::spec::SpecRequestConfig::default();
-        let parks = LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Lane);
+        let parks = LaneFit::of(
+            Some(&TakingLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(parks.windows && parks.drafter_takes);
         assert_eq!(parks.declined(), None);
-        let declined = LaneFit::of(Some(&DecliningLanes), Some(&config), &greedy, WindowStops::Lane);
+        let declined = LaneFit::of(
+            Some(&DecliningLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(declined.windows && !declined.drafter_takes);
         assert_eq!(
             declined.declined(),
@@ -4711,15 +4721,30 @@ mod tests {
         for (case, fit) in [
             (
                 "sampled",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &sampled, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &sampled,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "penalties",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &penalized, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &penalized,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "forced tokens",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Resident),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &greedy,
+                    WindowStops::Resident,
+                ),
             ),
         ] {
             assert!(fit.declined().is_some(), "{case}");
