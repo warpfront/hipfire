@@ -1352,7 +1352,8 @@ fn project_rotated(
         (DType::Q8_0, true)
             if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
         {
-            if gpu.arch_caps.is_gfx1151()
+            if (gpu.arch_caps.is_gfx1151()
+                || (gpu.arch_caps.is_gfx1201() && gpu.q8_a8_supported(weight.k)))
                 && x.dtype == DType::F32
                 && output.dtype == DType::F32
                 && super::q8_prefill::q8_trunk_a8(
@@ -1365,9 +1366,11 @@ fn project_rotated(
                     rows,
                 )
             {
-                // The tiled gfx11 W8A8 kernels (64x128 at these widths) are bitwise the 64x64
-                // kernel (`tests/gemm_q8_0_mmq_gfx11_tiles.rs`); they need a 4-byte aligned base.
-                if gpu.q8_mmq_gfx11_supported(weight.k, weight.buf.buf.as_ptr()) {
+                if gpu.arch_caps.is_gfx1201() {
+                    gpu.gemm_q8_0_a8_batched(weight.buf, x, output, weight.m, weight.k, rows)
+                } else if gpu.q8_mmq_gfx11_supported(weight.k, weight.buf.buf.as_ptr()) {
+                    // The tiled gfx11 W8A8 kernels (64x128 at these widths) are bitwise the 64x64
+                    // kernel (`tests/gemm_q8_0_mmq_gfx11_tiles.rs`); they need a 4-byte aligned base.
                     gpu.gemm_q8_0_mmq_gfx11_batched(weight.buf, x, output, weight.m, weight.k, rows)
                 } else {
                     gpu.gemm_q8_0_mmq_4w_gfx1151(weight.buf, x, output, weight.m, weight.k, rows)
