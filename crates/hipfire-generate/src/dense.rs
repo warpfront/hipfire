@@ -6734,19 +6734,30 @@ pub(crate) fn inkling_spec_engine_fits(prompt: usize, max_tokens: usize, capacit
     prompt.saturating_add(max_tokens).saturating_add(1) <= capacity
 }
 
-/// Whether an Inkling-2 turn runs on the engine without losing its last row.
-/// A draft-attached load keeps a request that may reach the last row on the
-/// legacy loop, speculative or AR (a penalized greedy turn): the engine keeps
-/// a trailer row, legacy serves the whole budget, as before the drafter's
-/// turns moved to the engine. A load without a drafter runs every AR turn on
-/// the engine (its context fit, HIPF-574).
+/// The context capacity of an Inkling-2 load: its GPU state's rows.
+pub(crate) fn inkling_capacity(m: &LoadedModel) -> usize {
+    m.inkling2()
+        .and_then(|bundle| bundle.gpu_state.as_ref().map(|state| state.max_seq))
+        .unwrap_or(m.max_seq)
+        .min(m.max_seq)
+}
+
+/// Whether an Inkling-2 turn with the fitted budget `max_tokens` runs on the
+/// engine without losing its last row. A draft-attached load keeps a request
+/// that may reach the last row on the legacy loop, speculative or AR (a
+/// penalized greedy turn): the engine keeps a trailer row, legacy serves the
+/// whole budget, as before the drafter's turns moved to the engine. A load
+/// without a drafter runs every AR turn on the engine (its context fit,
+/// HIPF-574). `running` is the load's drafter while a speculative engine
+/// request holds it.
 pub(crate) fn inkling_engine_turn_fits(
-    drafter: bool,
+    m: &LoadedModel,
+    running: Option<&dyn Speculator>,
     prompt: usize,
     max_tokens: usize,
-    capacity: usize,
 ) -> bool {
-    !drafter || inkling_spec_engine_fits(prompt, max_tokens, capacity)
+    let drafter = m.speculator.is_some() || running.is_some();
+    !drafter || inkling_spec_engine_fits(prompt, max_tokens, inkling_capacity(m))
 }
 
 #[cfg(test)]
@@ -7111,14 +7122,7 @@ pub fn generate_inkling(
     // `prompt_len == max_seq - 1`, quarantine) emit only `error`, matching the
     // batch route.
     let on_engine = crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr);
-    if on_engine
-        && !inkling_engine_turn_fits(
-            m.speculator.is_some(),
-            prompt_ids.len(),
-            max_tokens,
-            cap.min(m.max_seq),
-        )
-    {
+    if on_engine && !inkling_engine_turn_fits(m, None, prompt_ids.len(), max_tokens) {
         // The engine keeps a trailer row past the fitted budget; legacy serves
         // the whole budget the admission above granted.
         crate::engine::fell_back(

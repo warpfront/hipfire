@@ -38,6 +38,7 @@ use crate::common::{
     emit_fail_closed_error_for_route, fail_closed_wire, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
 };
+use crate::dense::inkling_capacity;
 use hipfire_engine::emit::*;
 use hipfire_engine::scheduler::*;
 use hipfire_engine::terminal::*;
@@ -859,23 +860,6 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
-        // An Inkling-2 request on a draft-attached load that may reach the
-        // last context row goes to the singleton before lane fitting: the
-        // singleton serves the whole budget (legacy) or refuses, and a lane
-        // would cut the budget by its trailer row.
-        if route == GenerationRoute::InklingAr
-            && !crate::dense::inkling_engine_turn_fits(
-                drafter.is_some(),
-                prompt.len(),
-                req.max_tokens,
-                inkling_capacity(m),
-            )
-        {
-            drop(_scope);
-            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
-            self.handoffs.push(handoff);
-            return Ok(());
-        }
         let qwen_inputs = (routes_per_request(route) && drafter.is_some())
             .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
@@ -884,14 +868,20 @@ impl Driver {
             .get("max_tokens_fit")
             .and_then(|v| v.as_bool())
             == Some(true);
-        let budget = match admit_lane_budget(
+        let Some(budget) = lane_budget(
             request_route,
+            m,
+            self.core.drafter(),
             fit,
             prompt.len(),
             req.max_tokens,
-            m.max_seq,
-            m.physical_cap,
-        ) {
+        ) else {
+            drop(_scope);
+            let handoff = handoff_started_in_think(sched, idx, &key, &req, route)?;
+            self.handoffs.push(handoff);
+            return Ok(());
+        };
+        let budget = match budget {
             Ok(budget) => budget,
             Err(message) => {
                 let class = if req.max_tokens == 0 {
@@ -1485,12 +1475,34 @@ fn glimmer_near_cap(prompt_len: usize, max_tokens: usize, max_seq: usize) -> boo
         >= max_seq
 }
 
-/// The context capacity of an Inkling-2 load: its GPU state's rows.
-fn inkling_capacity(m: &LoadedModel) -> usize {
-    m.inkling2()
-        .and_then(|bundle| bundle.gpu_state.as_ref().map(|state| state.max_seq))
-        .unwrap_or(m.max_seq)
-        .min(m.max_seq)
+/// The lane budget of a request, or `None`: the request goes to the
+/// singleton before lane fitting. On a draft-attached Inkling-2 load, a
+/// request whose budget (fitted as the singleton fits it) may reach the last
+/// context row goes there: the singleton serves the whole budget (legacy) or
+/// refuses, and a lane would cut the budget by its trailer row. `running` is
+/// the load's drafter while a speculative request holds it.
+fn lane_budget(
+    route: GenerationRoute,
+    m: &LoadedModel,
+    running: Option<&dyn Speculator>,
+    fit: bool,
+    prompt_len: usize,
+    max_tokens: usize,
+) -> Option<Result<usize, String>> {
+    if route == GenerationRoute::InklingAr {
+        let singleton = fit_max_tokens_if(fit, max_tokens, prompt_len, inkling_capacity(m));
+        if !crate::dense::inkling_engine_turn_fits(m, running, prompt_len, singleton) {
+            return None;
+        }
+    }
+    Some(admit_lane_budget(
+        route,
+        fit,
+        prompt_len,
+        max_tokens,
+        m.max_seq,
+        m.physical_cap,
+    ))
 }
 
 /// Greedy n-gram-only gate for speculative routes that have no sampled or
@@ -6183,50 +6195,124 @@ mod tests {
         );
     }
 
-    /// The composed lane admission of an Inkling-2 request on a draft-attached
-    /// load serves exactly what the singleton serves: a request that may reach
-    /// the last row goes to the singleton (legacy serves the whole budget or
-    /// refuses), every other request keeps its whole budget in a lane.
+    fn inkling_load(drafter: bool) -> LoadedModel {
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut m = LoadedModel::skeleton(0, tokenizer, 4096, 4096, String::new(), None, None);
+        if drafter {
+            m.speculator = Some(Box::new(NoDrafter));
+        }
+        m
+    }
+
+    fn inkling_lane_budget(
+        m: &LoadedModel,
+        running: Option<&dyn Speculator>,
+        fit: bool,
+        prompt: usize,
+        requested: usize,
+    ) -> Option<Result<usize, String>> {
+        lane_budget(
+            GenerationRoute::InklingAr,
+            m,
+            running,
+            fit,
+            prompt,
+            requested,
+        )
+    }
+
+    /// The lane admission of an Inkling-2 request serves exactly what its
+    /// singleton serves. With a drafter (on the load, or held by a running
+    /// speculative request), a request whose fitted budget may reach the last
+    /// row goes to the singleton (legacy serves the whole budget or refuses);
+    /// every other request keeps that budget in a lane. A load without a
+    /// drafter keeps every request in a lane (the HIPF-574 context fit).
     #[test]
     fn inkling_lane_admission_serves_the_singleton_budget() {
+        use crate::dense::{inkling_context_refusal, inkling_engine_turn_fits};
         let cap = 4096;
+        let (attached, bare, held) = (inkling_load(true), inkling_load(false), NoDrafter);
+        let held: Option<&dyn Speculator> = Some(&held);
         for fit in [false, true] {
             for (prompt, requested) in [
                 (4000, 95),
                 (4000, 96),
                 (4000, 97),
+                (4000, 4096),
                 (4095, 1),
                 (4095, 2),
                 (3000, 96),
                 (1, 4094),
                 (1, 4095),
+                (1, 4096),
+                (100, 4096),
             ] {
-                // The singleton: fit, refuse, then the engine or legacy.
-                let budget = crate::common::fit_max_tokens_if(fit, requested, prompt, cap);
-                let refused = crate::dense::inkling_context_refusal(prompt, budget, cap).is_some();
-                let engine = crate::dense::inkling_engine_turn_fits(true, prompt, budget, cap);
-                let handoff = !crate::dense::inkling_engine_turn_fits(true, prompt, requested, cap);
-                let case = format!("fit={fit} {prompt}/{requested}");
-                if handoff {
-                    // The singleton decides; nothing a lane does matters.
-                    assert!(refused || !engine || requested > budget, "{case}");
-                    continue;
+                // The singleton runs after the drain, with the drafter back on
+                // the load: fit, refuse, then the engine or legacy.
+                let budget = fit_max_tokens_if(fit, requested, prompt, cap);
+                let refused = inkling_context_refusal(prompt, budget, cap).is_some();
+                let engine = inkling_engine_turn_fits(&attached, None, prompt, budget);
+                for (m, running) in [(&attached, None), (&bare, held)] {
+                    let case = format!("fit={fit} {prompt}/{requested} held={}", running.is_some());
+                    match inkling_lane_budget(m, running, fit, prompt, requested) {
+                        None => assert!(refused || !engine, "{case}"),
+                        Some(lane) => {
+                            assert!(!refused && engine, "{case}");
+                            assert_eq!(lane, Ok(budget), "{case}");
+                        }
+                    }
                 }
-                assert!(!refused && engine, "{case}");
+                let lane =
+                    admit_lane_budget(GenerationRoute::InklingAr, fit, prompt, requested, cap, cap);
                 assert_eq!(
-                    admit_lane_budget(GenerationRoute::InklingAr, fit, prompt, requested, cap, cap),
-                    Ok(budget),
-                    "{case}"
+                    inkling_lane_budget(&bare, None, fit, prompt, requested),
+                    Some(lane),
+                    "fit={fit} {prompt}/{requested} without a drafter"
                 );
             }
         }
-        // The cases the review named all go to the singleton.
-        for (prompt, requested) in [(4000, 96), (4095, 1), (4000, 97)] {
-            assert!(!crate::dense::inkling_engine_turn_fits(
-                true, prompt, requested, cap
-            ));
+        // The edge, pinned apart from the helpers above.
+        assert!(inkling_engine_turn_fits(&attached, None, 4000, 95));
+        assert!(!inkling_engine_turn_fits(&attached, None, 4000, 96));
+        assert!(!inkling_engine_turn_fits(&bare, held, 4000, 96));
+        assert!(inkling_engine_turn_fits(&bare, None, 4095, 1));
+        assert_eq!(
+            inkling_lane_budget(&attached, None, false, 4000, 95),
+            Some(Ok(95))
+        );
+        for (m, running) in [(&attached, None), (&bare, held)] {
+            for (prompt, requested) in [(4000, 96), (4000, 97), (4095, 1)] {
+                assert_eq!(
+                    inkling_lane_budget(m, running, false, prompt, requested),
+                    None
+                );
+            }
         }
-        // A load without a drafter keeps its AR lanes (the HIPF-574 context fit).
-        assert!(crate::dense::inkling_engine_turn_fits(false, 4095, 1, cap));
+        // An omitted `max_tokens` (the default 4096, fitted) stays in a lane.
+        let room = cap - 100 - crate::common::FIT_MAX_TOKENS_MARGIN;
+        assert_eq!(
+            inkling_lane_budget(&attached, None, true, 100, 4096),
+            Some(Ok(room))
+        );
+        assert_eq!(inkling_lane_budget(&attached, None, false, 100, 4096), None);
+        // Without a drafter, the lane cuts the budget to its context fit.
+        assert_eq!(
+            inkling_lane_budget(&bare, None, false, 4000, 97),
+            Some(Ok(95))
+        );
+        // Only Inkling-2 hands off: another route fits in its lane.
+        assert_eq!(
+            lane_budget(GenerationRoute::Qwen4Ar, &attached, None, false, 4000, 96),
+            Some(admit_lane_budget(
+                GenerationRoute::Qwen4Ar,
+                false,
+                4000,
+                96,
+                cap,
+                cap
+            ))
+        );
     }
 }

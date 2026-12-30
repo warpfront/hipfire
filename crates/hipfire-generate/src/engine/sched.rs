@@ -1743,8 +1743,9 @@ mod tests {
                     }
                     let state = self.state.get_mut(&idx).unwrap();
                     state.push(self.seeds[&idx]);
-                    let n = (drafts + 1).min(3);
-                    widths.push(n);
+                    let requested = drafts + 1;
+                    widths.push(requested);
+                    let n = requested.min(3);
                     let mut committed = Vec::new();
                     for i in 0..n {
                         committed.push(pick(state));
@@ -2418,7 +2419,13 @@ mod tests {
 
     #[test]
     fn window_seeds_and_drafts_share_the_row_budget() {
-        for (budget, widths) in [(2, [1, 1]), (3, [2, 1]), (4, [2, 2]), (6, [3, 3])] {
+        for (budget, widths, final_widths) in [
+            (2, [1, 1], None),
+            (3, [2, 1], None),
+            (4, [2, 2], None),
+            (6, [3, 3], Some([2, 2])),
+            (8, [4, 4], None),
+        ] {
             let mut b = fake(&[vec![1, 2], vec![3, 4]], 2, 2);
             b.row_budget = budget;
             b.sampled.clear();
@@ -2433,6 +2440,9 @@ mod tests {
                 .verify_widths
                 .iter()
                 .all(|w| w.iter().sum::<usize>() <= budget));
+            if let Some(final_widths) = final_widths {
+                assert_eq!(b.verify_widths.last().unwrap().as_slice(), &final_widths);
+            }
         }
     }
 

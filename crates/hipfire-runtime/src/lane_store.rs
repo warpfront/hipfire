@@ -151,10 +151,12 @@ pub trait LaneStateFamily: LaneEpoch {
     fn prefers_lane_prefill(&self) -> bool {
         false
     }
-    /// Whether [`Self::verify_window_lanes`] equals each lane's singleton
-    /// verify at any lane count and in every `serve.batch_exact` mode. Window
-    /// epochs then share it (one lane included), and the load acknowledges
-    /// its verify rows as exact.
+    /// Whether window epochs share [`Self::verify_window_lanes`] at any lane
+    /// count, one lane included. [`LaneStore::rows_exact`] then acknowledges
+    /// the verify rows as exact, which holds when that verify equals each
+    /// lane's singleton verify in every `serve.batch_exact` mode. Inkling-2
+    /// returns `true` although its shared `off` window can drift: it
+    /// acknowledges through its own `engine_lanes_exact`, not `rows_exact`.
     fn exact_window_verify(&self) -> bool {
         false
     }
