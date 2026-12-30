@@ -2176,8 +2176,8 @@ static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|
 /// (`bits == 4`) launch takes the BT2 batch tiles for routed rows in 17..=32
 /// when the policy is on. Any other architecture, any other width, or the
 /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` opt-out returns `None` and keeps the
-/// production table. The arch fact arrives as `ArchCaps::is_gfx1151()` (the
-/// string match lives in the arch-capability owner, once). The arch
+/// production table. The arch fact arrives as `arch_caps::is_exact_gfx1151`
+/// (the string match lives in the arch-capability owner, once). The arch
 /// condition is load-bearing (HIPF-2175 G3): without it an eager gfx1100
 /// launch of 17..=32 rows would select tile 2, which the `*_gfx1100_bt`
 /// launchers have no match arm for. Pure (no GPU, no env read) so the gate
@@ -2197,16 +2197,20 @@ fn mq4v2_bt2_tile(window: &std::ops::RangeInclusive<usize>, rows: usize) -> Opti
     window.contains(&rows).then_some(2)
 }
 
-/// HIPF-1670 BT2 admission for one launch: the row window in which this GPU
-/// takes the BT2 batch tiles at MagnumQuant width `bits`, or `None` when BT2
-/// is not admitted (any other architecture, any other width, or the
-/// `HIPFIRE_MQ4V2_GFX1151_BT2=0` developer opt-out). This is the single
-/// source of truth for the BT2 condition: `Gpu::mqv2_prefill_tile` (the BT2
-/// route itself) and pack-cap callers in the arch crates (the HIPF-1670
-/// 32-row chunk cap) both read the window here instead of restating the
-/// arch/flag condition.
-pub fn mq4v2_bt2_window(gpu: &Gpu, bits: u8) -> Option<std::ops::RangeInclusive<usize>> {
-    mq4v2_bt2_window_rows(gpu.arch_caps.is_gfx1151(), bits, *MQ4V2_GFX1151_BT2)
+/// HIPF-1670 BT2 admission for one launch: the row window in which a GPU of
+/// the exact arch `arch` (`Gpu::arch`) takes the BT2 batch tiles at
+/// MagnumQuant width `bits`, or `None` when BT2 is not admitted (any other
+/// architecture, any other width, or the `HIPFIRE_MQ4V2_GFX1151_BT2=0`
+/// developer opt-out). This is the single source of truth for the BT2
+/// condition: `Gpu::mqv2_prefill_tile` (the BT2 route itself), the HIPF-1670
+/// 32-row chunk cap of the arch crates and the `auto` engine-loop selection
+/// (which has no `Gpu`) all read the window here.
+pub fn mq4v2_bt2_window(arch: &str, bits: u8) -> Option<std::ops::RangeInclusive<usize>> {
+    mq4v2_bt2_window_rows(
+        crate::arch_caps::is_exact_gfx1151(arch),
+        bits,
+        *MQ4V2_GFX1151_BT2,
+    )
 }
 
 /// Measured MQ V2 weight-reuse policy for the exact RDNA architecture.
@@ -40357,7 +40361,7 @@ impl Gpu {
         if self.arch == "gfx1150" && !self.flags.mq4v2_gfx1150_bt {
             return None;
         }
-        if let Some(window) = mq4v2_bt2_window(self, bits) {
+        if let Some(window) = mq4v2_bt2_window(&self.arch, bits) {
             if let Some(tile) = mq4v2_bt2_tile(&window, self.route_rows(batch_size)) {
                 return Some(tile);
             }

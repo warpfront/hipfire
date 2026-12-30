@@ -2610,6 +2610,7 @@ fn main() {
                             attached.label(),
                             redline_default,
                             parsed_continuous_batch_size,
+                            batched_spec_lanes,
                         );
                         // NOP pacing is certified for the gfx1201 Qwen3.5-dense
                         // retained tape only; MQ4R and every other retained
