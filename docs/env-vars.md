@@ -1469,7 +1469,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_DEEPSEEK4_WO_Q8_WMMA` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/feature_flags.rs | experimental |
 | `HIPFIRE_DEFAULT_CHATML` | crates/hipfire-config/src/lib.rs | stable |
 | `HIPFIRE_DEMOTE_MQ6` | crates/hipfire-runtime/examples/hfq_splice_attn.rs | harness |
-| `HIPFIRE_DENSE_FIXTURE` | crates/hipfire-arch-muse-glimmer/tests/kv_cap_gpu.rs, crates/hipfire-generate/tests/dense_rollback_gpu.rs | harness |
+| `HIPFIRE_DENSE_FIXTURE` | crates/hipfire-arch-muse-glimmer/tests/engine_lanes_gpu.rs, crates/hipfire-arch-muse-glimmer/tests/kv_cap_gpu.rs | harness |
 | `HIPFIRE_DENSE_TP` | crates/hipfire-arch-qwen35/examples/qwen_dense_tp2_parity.rs | harness |
 | `HIPFIRE_DENSE_TP_ROUTE` | crates/hipfire-loader/src/lib.rs | developer |
 | `HIPFIRE_DERIVED_K_ORACLE_FIXTURE` | crates/hipfire-runtime/tests/support/derived_k_full_log_replay.rs | harness |
@@ -2519,7 +2519,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_QWEN4_LANE_PAGE_TRACE` | crates/hipfire-arch-qwen4/src/lane/pages.rs, crates/hipfire-arch-qwen4/src/lane_exec.rs | developer |
 | `HIPFIRE_QWEN4_LANE_PREPARE_ASYNC` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs, crates/hipfire-arch-qwen4/src/ep_mesh_lanes/tests.rs | experimental |
 | `HIPFIRE_QWEN4_LANE_ROW_CAP` | crates/hipfire-arch-qwen4/src/lane.rs, crates/hipfire-arch-qwen4/src/mesh_lane_protocol.rs | developer |
-| `HIPFIRE_QWEN4_LANE_ROW_EXACT` | crates/hipfire-arch-gemma4/examples/lane_parity_gemma4.rs, crates/hipfire-arch-qwen4/src/ep_mesh_serve.rs | experimental |
+| `HIPFIRE_QWEN4_LANE_ROW_EXACT` | crates/hipfire-arch-gemma4/examples/lane_parity_gemma4.rs, crates/hipfire-arch-muse-glimmer/tests/engine_lanes_gpu.rs | experimental |
 | `HIPFIRE_QWEN4_LANE_STEP_TRACE` | crates/hipfire-arch-qwen4/examples/fn_lane_oracle.rs, crates/hipfire-arch-qwen4/src/gpu_forward/g942_lanes.rs | developer |
 | `HIPFIRE_QWEN4_MOE32_GU` | crates/hipfire-runtime/examples/moe_wide_oracle.rs, crates/rdna-compute/src/dispatch.rs | developer |
 | `HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER` | crates/hipfire-config/src/lib.rs, crates/hipfire-dispatch/src/pipeline/qt44_qt53_prefill.rs | experimental |

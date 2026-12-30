@@ -1033,13 +1033,16 @@ fn run_mixed_epoch<F: MeshFamily + ?Sized>(
 }
 
 /// The free lane `tag` parks into, once the resident state sits after its
-/// `position` committed rows. A drafter that alone tracks the resident's
-/// rows checks them in its `park` ([`LaneStateFamily::window_park_position`]).
+/// `position` committed rows and the lane holds those rows and the up to
+/// `remaining` decode rows that follow. A drafter that alone tracks the
+/// resident's rows checks them in its `park`
+/// ([`LaneStateFamily::window_park_position`]).
 fn park_index<F: LaneStateFamily + ?Sized>(
     family: &F,
     tag: u64,
     position: usize,
     window: bool,
+    remaining: usize,
 ) -> std::result::Result<usize, LaneTransferError> {
     let resident_position = if window {
         family.window_park_position()
@@ -1051,14 +1054,19 @@ fn park_index<F: LaneStateFamily + ?Sized>(
             "park: the resident state sits at {at}, not after its {position} tokens"
         )));
     }
-    family
-        .lane_store()
-        .ok_or("no engine lanes staged")?
-        .park_lane_index(tag)
+    let store = family.lane_store().ok_or("no engine lanes staged")?;
+    let cap = store.slots.lane_capacity;
+    if position.saturating_add(remaining) > cap {
+        return Err(LaneTransferError::Refused(format!(
+            "park: {position} rows + {remaining} remaining exceed lane capacity {cap}"
+        )));
+    }
+    store.park_lane_index(tag)
 }
 
 /// Move the resident state after `prompt` and `ran` into a free lane as `tag`,
-/// with `seed` its next row.
+/// with `seed` its next row, the first of up to `remaining` decode rows.
+#[allow(clippy::too_many_arguments)]
 fn park_lane<F: LaneStateFamily + ?Sized>(
     family: &mut F,
     gpus: &mut Gpus,
@@ -1066,6 +1074,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
     prompt: &[u32],
     ran: &[u32],
     seed: u32,
+    remaining: usize,
     window: Option<(&mut dyn Speculator, &[u32])>,
 ) -> std::result::Result<(), LaneTransferError> {
     let position = prompt.len().checked_add(ran.len()).ok_or_else(|| {
@@ -1073,7 +1082,7 @@ fn park_lane<F: LaneStateFamily + ?Sized>(
     })?;
     // The transfer resets the resident state, its turn start included.
     let mark = family.turn_start();
-    let lane = park_index(family, tag, position, window.is_some())?;
+    let lane = park_index(family, tag, position, window.is_some(), remaining)?;
     if let Some((spec, emitted)) = window {
         let pool = family
             .lane_store_mut()
@@ -1142,9 +1151,9 @@ impl<F: LaneStateFamily> MeshLanes for F {
         prompt: &[u32],
         ran: &[u32],
         seed: u32,
-        _remaining: usize,
+        remaining: usize,
     ) -> std::result::Result<(), LaneTransferError> {
-        park_lane(self, gpus, tag, prompt, ran, seed, None)
+        park_lane(self, gpus, tag, prompt, ran, seed, remaining, None)
     }
 
     fn joint_prompt_rows(&self, _gpus: &Gpus) -> usize {
@@ -1378,13 +1387,22 @@ impl<F: LaneStateFamily> MeshLanes for F {
         prompt: &[u32],
         emitted: &[u32],
         drafter: &mut dyn Speculator,
-        _remaining: usize,
+        remaining: usize,
         _request_class: RequestClass,
     ) -> std::result::Result<(), LaneTransferError> {
         let (&seed, ran) = emitted
             .split_last()
             .ok_or("a window lane parks with its seed")?;
-        park_lane(self, gpus, tag, prompt, ran, seed, Some((drafter, emitted)))
+        park_lane(
+            self,
+            gpus,
+            tag,
+            prompt,
+            ran,
+            seed,
+            remaining,
+            Some((drafter, emitted)),
+        )
     }
 
     fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
@@ -1961,7 +1979,7 @@ mod tests {
             fn lane_slots(&self, _gpu: &mut Gpu, _n: usize) -> Result<LaneSlots> {
                 Ok(LaneSlots {
                     arenas: Vec::new(),
-                    lane_capacity: 0,
+                    lane_capacity: 64,
                 })
             }
 

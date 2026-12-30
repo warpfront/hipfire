@@ -17,7 +17,7 @@ use crate::bundle::MuseGlimmerBundle;
 use crate::config::GlimmerConfig;
 use crate::forward::{
     decode_step_device, decode_step_with_capture, embed_raw, glimmer_batched_logits_available,
-    glimmer_lm_head_logits_device, glimmer_lm_head_picks, glimmer_prefill_chunk_size, htod_i32,
+    glimmer_lm_head_device, glimmer_lm_head_logits_device, glimmer_prefill_chunk_size, htod_i32,
     prefill_chunk, prefill_with_capture, rollback_to, verify_block_with_capture, RowsScratch,
 };
 use crate::glimmer::{GlimmerState, GlimmerWeights, GLIMMER_MAX_SPEC_BLOCK};
@@ -366,6 +366,12 @@ impl LaneStateFamily for MuseGlimmerBundle {
             return Err("glimmer lanes hold no draft state".into());
         }
         let gpu = device(gpus)?;
+        // Checked before the reset: a refusal leaves the resident state intact.
+        let store = self.lane_store.as_ref().ok_or("no glimmer engine lanes")?;
+        if store.slots().arenas.len() != 2 {
+            return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
+        }
+        let keep = tokens.len().min(store.position(lane));
         self.reset_session_state();
         let MuseGlimmerBundle {
             config,
@@ -378,7 +384,6 @@ impl LaneStateFamily for MuseGlimmerBundle {
         let [sliding, full] = store.slots().arenas.as_slice() else {
             return Err("glimmer lanes bind a sliding and a full Q8 KV arena".into());
         };
-        let keep = tokens.len().min(store.position(lane));
         // A failed copy can already have overwritten part of the resident KV.
         // The map is a no-op on the contiguous backend.
         for kv in [&mut state.kv_sliding, &mut state.kv_full] {
@@ -502,7 +507,7 @@ fn run_lane_epoch(
             tokens,
             rows.positions,
         )?;
-        glimmer_lm_head_picks(
+        glimmer_lm_head_device(
             gpu,
             config,
             weights,
@@ -1345,5 +1350,13 @@ mod spec_target_tests {
             split_lane_rows(true, false, 0b1101, &[T, S, T, T]),
             (vec![], 0b1101)
         );
+    }
+
+    #[test]
+    fn only_rows_on_their_own_lanes_skip_the_map() {
+        assert!(is_identity(&[0, 1, 2]));
+        assert!(!is_identity(&[1, 2]), "sparse");
+        assert!(!is_identity(&[1, 0]), "permuted");
+        assert!(!is_identity(&[0, 2]), "gap");
     }
 }
