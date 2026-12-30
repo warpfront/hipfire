@@ -3816,9 +3816,7 @@ fn main() {
                     continue;
                 }
 
-                let image_lanes = has_image
-                    && !singleton_handoff
-                    && batch_scheduler.is_some()
+                let image_lanes = (has_image && !singleton_handoff && batch_scheduler.is_some())
                     && image_joins_batch(&msg, m, vmm_batch, continuous_batch_size);
                 if has_image && !image_lanes {
                     let _ =
