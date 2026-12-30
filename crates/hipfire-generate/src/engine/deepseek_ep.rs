@@ -5,7 +5,7 @@
 use hipfire_arch_deepseek4::deepseek4::{
     CompressorCachePlacement, DeepseekV4Config, DeepseekV4State,
 };
-use hipfire_arch_deepseek4::forward::PrefillBatchScratch;
+use hipfire_arch_deepseek4::forward::{ensure_request_capacity, PrefillBatchScratch};
 use hipfire_loader::{EpArch, EpLanePool};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::batch_exact::ExactAck;
@@ -357,7 +357,13 @@ impl DeepseekEpLanes {
         {
             return Err("Deepseek4 EP lane backing rank/slot mismatch".into());
         }
-        // A one-row prefill batch does not use the singleton decode arithmetic.
+        // One active lane (one-row prefill step or one-row decode) runs the
+        // singleton EP forward and the host argmax, so a lone request matches
+        // the legacy singleton. Several lanes share the rows program below.
+        // `forward_ep` prepares compressor capacity only for VMM ranks, so
+        // prepare every rank here first: on legacy KV a stale plan caps the
+        // commit slots below the position, which drops compressed rows or
+        // writes past the cache tensor (HIPF-2096 B1).
         if let [lane] = lanes {
             let states = &mut rank_states[*lane];
             let pos = states[0].n_tokens;
@@ -366,6 +372,18 @@ impl DeepseekEpLanes {
                 || states.iter().any(|state| state.n_tokens != pos)
             {
                 return Err("invalid DeepSeek4 EP lane token or position".into());
+            }
+            for rank in 0..ranks {
+                gpus.devices[rank]
+                    .bind_thread()
+                    .map_err(|error| format!("DeepSeek4 EP lane bind rank {rank}: {error:?}"))?;
+                ensure_request_capacity(
+                    config,
+                    &mut states[rank],
+                    &mut gpus.devices[rank],
+                    &mut pbs[rank],
+                    (pos as usize).saturating_add(1),
+                )?;
             }
             hipfire_arch_deepseek4::forward::forward_ep(
                 gpus, weights, config, states, partials, tokens[0], pos as u32,

@@ -10160,6 +10160,160 @@ mod tests {
         assert_eq!(capped_compressed_count(262143, 128, cap), cap);
         assert_eq!(capped_compressed_count(262271, 128, cap), cap);
     }
+
+    /// Minimal config for the host-side commit-slot checks. Only
+    /// `sliding_window` and `index_topk` reach `attn_state_slots`.
+    fn commit_slots_cfg() -> DeepseekV4Config {
+        DeepseekV4Config {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: 8,
+            max_position_embeddings: 32_768,
+            rms_norm_eps: 1e-6,
+            q_lora_rank: 8,
+            o_lora_rank: 8,
+            qk_rope_head_dim: 4,
+            o_groups: 1,
+            n_routed_experts: 1,
+            n_shared_experts: 0,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 16,
+            routed_scaling_factor: 1.0,
+            topk_method: "noaux_tc".into(),
+            scoring_func: "sqrtsoftplus".into(),
+            norm_topk_prob: true,
+            swiglu_limit: 10.0,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 1,
+            hc_eps: 1e-6,
+            index_n_heads: 1,
+            index_head_dim: 8,
+            index_topk: 512,
+            compress_ratios: vec![4, 128],
+            compress_rope_theta: 160000.0,
+            rope_theta: 10000.0,
+            rope_scaling_factor: 1.0,
+            rope_scaling_original_max_position_embeddings: 32_768,
+            rope_scaling_beta_fast: 32,
+            rope_scaling_beta_slow: 1,
+            sliding_window: 128,
+            num_nextn_predict_layers: 0,
+            num_hash_layers: 0,
+            reap_keep: None,
+            load_dspark: true,
+            load_mtp: true,
+            mq2r: false,
+            mq2rxt: false,
+        }
+    }
+
+    /// Plan transition of `ensure_request_capacity` for one step. The GPU
+    /// layer growth is a no-op here, so only the bucket activation and the
+    /// prepared target move.
+    fn prep_step(plan: &mut crate::deepseek4::CompressorCapacityPlan, required: usize) {
+        if required <= plan.prepared_tokens() {
+            return;
+        }
+        grow_compressor_cache(plan, required, false, None, None, |_, _| Ok(false)).unwrap();
+    }
+
+    /// The commit slots of one position must stay inside the prepared cache
+    /// rows, and the compressed counts must not cap below the position.
+    fn check_commit_slots(
+        cfg: &DeepseekV4Config,
+        plan: &crate::deepseek4::CompressorCapacityPlan,
+        pos: usize,
+    ) {
+        let cap = plan.active_rows() as i32;
+        let slots = attn_state_slots(cfg, CompressorCachePlacement::Replicated, cap, pos as i32);
+        let prepared = plan.prepared_tokens();
+        assert!(prepared > pos, "pos={pos} prepared={prepared}");
+        assert_eq!(
+            slots[2],
+            ((pos + 1) / 4) as i32,
+            "pos={pos} ratio-4 count capped at {}",
+            slots[2]
+        );
+        assert_eq!(
+            slots[3],
+            ((pos + 1) / 128) as i32,
+            "pos={pos} ratio-128 count capped at {}",
+            slots[3]
+        );
+        if (pos + 1).is_multiple_of(4) {
+            let row = (pos / 4) as i32;
+            assert_eq!(slots[10], row, "pos={pos} ratio-4 commit suppressed");
+            assert_eq!(slots[7], row, "pos={pos} ratio-4 local commit");
+            assert!(
+                (row as usize) < prepared.div_ceil(4),
+                "pos={pos} ratio-4 commit row {row} outside {} prepared rows",
+                prepared.div_ceil(4)
+            );
+        }
+        if (pos + 1).is_multiple_of(128) {
+            let row = (pos / 128) as i32;
+            assert_eq!(slots[11], row, "pos={pos} ratio-128 commit suppressed");
+            assert_eq!(slots[9], row, "pos={pos} ratio-128 local commit");
+            assert!(
+                (row as usize) < prepared.div_ceil(128),
+                "pos={pos} ratio-128 commit row {row} outside {} prepared rows",
+                prepared.div_ceil(128)
+            );
+        }
+    }
+
+    #[test]
+    fn one_lane_prep_covers_the_commit_boundaries() {
+        // HIPF-2096 B1: the DeepSeek4 EP one-lane route prepares every rank
+        // before the singleton forward. `forward_ep` prepares only VMM ranks,
+        // so on legacy KV a stale plan caps the commit slots below the
+        // position. Walk one lane across the 8,192 and 8,320 boundaries with
+        // the per-step prep of the fixed route.
+        let cfg = commit_slots_cfg();
+        let horizon = 32_768;
+
+        // A lone prompt: every step prepares position + 1.
+        let mut lone = crate::deepseek4::CompressorCapacityPlan::new(horizon).unwrap();
+        for pos in 0..=16_384usize {
+            prep_step(&mut lone, pos + 1);
+            check_commit_slots(&cfg, &lone, pos);
+        }
+
+        // A shared-to-singleton transition: two rows share the epochs to
+        // position 100 (each prepares its own position + 1, as
+        // `forward_lane_rows_ep` does), then the long row continues alone
+        // with the same per-step prep.
+        let mut long = crate::deepseek4::CompressorCapacityPlan::new(horizon).unwrap();
+        let mut short = crate::deepseek4::CompressorCapacityPlan::new(horizon).unwrap();
+        for pos in 0..=100usize {
+            prep_step(&mut long, pos + 1);
+            prep_step(&mut short, pos + 1);
+            check_commit_slots(&cfg, &long, pos);
+        }
+        for pos in 101..=16_384usize {
+            prep_step(&mut long, pos + 1);
+            check_commit_slots(&cfg, &long, pos);
+        }
+
+        // Control: without the per-step prep the same walk breaks at the
+        // boundaries. The first shared step maps 8,192 tokens (2,048 ratio-4
+        // rows, 64 ratio-128 rows). At token 8,196 the ratio-4 count stops at
+        // 2,048 rows and the commit at row 2,048 is suppressed. At token
+        // 8,320 the ratio-128 commit fires at row 64 of the 64-row tensor.
+        let mut stale = crate::deepseek4::CompressorCapacityPlan::new(horizon).unwrap();
+        prep_step(&mut stale, 1);
+        assert_eq!(stale.prepared_tokens(), 8_192);
+        let cap = stale.active_rows() as i32;
+        let slots = attn_state_slots(&cfg, CompressorCachePlacement::Replicated, cap, 8_195);
+        assert_eq!(slots[2], 2_048);
+        assert_eq!(slots[10], -1);
+        let slots = attn_state_slots(&cfg, CompressorCachePlacement::Replicated, cap, 8_319);
+        assert_eq!(slots[11], 64);
+        assert_eq!(stale.prepared_tokens().div_ceil(128), 64);
+    }
 }
 
 #[cfg(test)]
