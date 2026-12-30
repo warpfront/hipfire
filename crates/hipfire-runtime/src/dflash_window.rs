@@ -416,10 +416,10 @@ impl<F: DflashWindowOps<G>, G: DflashDevice> DflashWindow<F, G> {
         let step = self
             .policy
             .window(&mut self.ops, gpu, target, cur_pos, seed, max_emit, pick)?;
-        // `full`: the emit cap kept every accepted draft and the bonus.
-        let full = step.accepted < max_emit;
+        // An eligible window emitted fewer than `max_emit` tokens, so the emit
+        // cap kept every accepted draft and the bonus.
         let (rows, max_seq) = self.ops.cache_rows(target)?;
-        let eligible = full && step.emit.len() < max_emit && rows < max_seq;
+        let eligible = step.emit.len() < max_emit && rows < max_seq;
         let timed = eligible && self.guard.enabled() && !self.guard.is_retired();
         if timed {
             gpu.synchronize()
@@ -1508,6 +1508,97 @@ mod tests {
         assert_eq!(accept_greedy_capped(&[7, 8, 9], &picks, usize::MAX), (3, 4));
         assert_eq!(accept_greedy_capped(&[7, 8, 9], &picks, 1), (1, 8));
         assert_eq!(accept_greedy_capped(&[7, 5, 9], &picks, usize::MAX), (1, 8));
+    }
+
+    /// Window steps whose own sampled accept takes every draft up to the cap
+    /// it gets from the policy.
+    struct TakeAll {
+        drafts: Vec<u32>,
+        cap: Option<usize>,
+        calls: Vec<Call>,
+    }
+
+    impl DflashWindowSteps<Host> for TakeAll {
+        fn draft(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            _: u32,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<u32>, String> {
+            Ok(self.drafts.clone())
+        }
+        fn verify(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: usize,
+            _: Option<&mut Vec<f32>>,
+        ) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+        fn commit_capture(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            keep: usize,
+        ) -> Result<(), String> {
+            self.calls.push(Call::Commit(keep));
+            Ok(())
+        }
+        fn rewind(&mut self, _: &mut dyn SpecTarget, position: usize) -> Result<(), String> {
+            self.calls.push(Call::Rewind(position));
+            Ok(())
+        }
+        fn accept_sampled(
+            &mut self,
+            _: &mut Host,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            max_accept: usize,
+        ) -> Result<(usize, u32), String> {
+            self.cap = Some(max_accept);
+            Ok((self.drafts.len().min(max_accept), 42))
+        }
+    }
+
+    /// A sampled `Verify` window with one token left whose drafts would all
+    /// be accepted: the family accept gets cap 0, so the window emits only
+    /// its bonus and commits one row.
+    #[test]
+    fn sampled_verify_window_caps_the_family_accept() {
+        for (max_emit, cap, emit) in [
+            (1, 0, vec![42]),
+            (2, 1, vec![7, 42]),
+            (16, 15, vec![7, 8, 9, 42]),
+        ] {
+            let mut p = DflashWindowPolicy::new(16, EmitCap::Verify, false);
+            let mut s = TakeAll {
+                drafts: vec![7, 8, 9],
+                cap: None,
+                calls: Vec::new(),
+            };
+            let step = p
+                .window(
+                    &mut s,
+                    &mut Host,
+                    &mut Bare,
+                    100,
+                    10,
+                    max_emit,
+                    WindowPick::Family,
+                )
+                .unwrap();
+            assert_eq!(s.cap, Some(cap));
+            assert_eq!(step.emit.as_slice(), emit.as_slice());
+            assert_eq!(step.accepted, emit.len() - 1);
+            assert_eq!(
+                s.calls,
+                [Call::Commit(emit.len()), Call::Rewind(100 + emit.len())]
+            );
+        }
     }
 
     /// The legacy sequence of a guarded request (HIPF-1373 S1/S2): the

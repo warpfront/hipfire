@@ -2907,7 +2907,9 @@ impl DflashWindowSteps for SingletonWindowSteps<'_> {
             pld_spine: None,
             repeat_penalty: 1.0,
             repeat_window: 0,
-            max_accept: Some(self.max_emit.saturating_sub(1)),
+            // The policy passes the cap to the accept (`accept_sampled`
+            // and its greedy cap); the draft does not read it.
+            max_accept: None,
         };
         self.call_t0 = ran.is_some().then(std::time::Instant::now);
         let probe = self.probe;
@@ -2967,7 +2969,7 @@ impl DflashWindowSteps for SingletonWindowSteps<'_> {
     }
 
     /// The DFlash2 selector chain's sparse-`q` rejection sampling (device or
-    /// host accept), capped at `max_accept` drafts.
+    /// host accept), capped at the policy's `max_accept` drafts.
     fn accept_sampled(
         &mut self,
         gpu: &mut Gpu,
@@ -2975,8 +2977,10 @@ impl DflashWindowSteps for SingletonWindowSteps<'_> {
         _block: &[u32],
         max_accept: usize,
     ) -> Result<(usize, u32), String> {
-        let a = Self::staged(self.args, "accept")?;
-        debug_assert_eq!(a.max_accept, Some(max_accept));
+        let a = DflashWindowArgs {
+            max_accept: Some(max_accept),
+            ..Self::staged(self.args, "accept")?
+        };
         let work = Self::staged(self.work.as_mut(), "accept")?;
         let verified = Self::staged(self.verified.as_ref(), "accept")?;
         let decision = dflash_window_accept_sampled(

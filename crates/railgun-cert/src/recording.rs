@@ -3487,7 +3487,7 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-qwen35/src/speculative.rs",
-        function: "spec_step_dflash_with_railgun_parts",
+        function: "dflash_window_draft",
         occurrences: 3,
         decisions: &["dflash-gfx1100-snapshot-overlap"],
     },

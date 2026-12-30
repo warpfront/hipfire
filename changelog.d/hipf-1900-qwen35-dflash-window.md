@@ -8,10 +8,11 @@
   drafts), the greedy accept and the adaptive verify block with its log line.
   The family selects its sampled accept (`WindowPick::Family`: the DFlash2
   selector's `q`-rejection). The fused `spec_step_dflash_with_railgun_parts`
-  is now four typed operations in the arch crate: draft (railgun segment,
+  is now five typed operations in the arch crate: draft (railgun segment,
   lookup splice, n-gram override), verify (DeltaNet snapshot, GDN tape,
-  retained-PM4 retry), sampled accept and commit (hidden scatter, GDN
-  replay). `spec_step_dflash` calls the same operations. Muse Glimmer keeps
+  retained-PM4 retry), greedy picks, sampled accept and commit (hidden
+  scatter, GDN replay). `spec_step_dflash` calls the same operations. The
+  sampled accept takes its cap from the policy only. Muse Glimmer keeps
   `DflashWindow` (`EmitCap::WholeBlock`, `ChainSampled`, producer floor);
   `DflashWindowOps` is split into `DflashWindowSteps` (the window operations)
   and `DflashWindowOps` (prefill and AR step). The Qwen3.5 driver floor
