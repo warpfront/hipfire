@@ -625,19 +625,32 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
             "rand layer {l}: RowsExact must be bitwise the per-row decode route"
         );
 
-        // ---- S2 (HIPF-2152): a second seeded random block with n > 8 ----
-        // The HIPF-2146 mutant R1 (the RowsExact router arm routed to
-        // `project_weight`, bin md5 fe76c939) SURVIVED the n = 3 block on
-        // gfx1151: on North hidden = K = 2048 > Q8_0_DECODE_WIDE_MAX_K
-        // (1536, rdna-compute/src/gemv.rs:373), so for 2..=8 rows
-        // (`few_row_limit`, QWEN4_FEW_ROW_ROUTE_ROWS = 8)
+        // ---- S2 (HIPF-2152, fold-in HIPF-2171): a second seeded random
+        // block with n = 12 = 8 + 4 rows ----
+        // The block adds 8+4 group-offset coverage of
+        // `gemv_q8_0_rows_exact`: on gfx1151 that launcher serves at most
+        // `few_row_limit` (8) rows per launch, so n = 12 runs one full
+        // group plus a 4-row offset group (n = 3 never leaves the first
+        // group). The HIPF-2146 mutant R1 (the RowsExact router arm routed
+        // to `project_weight`) survived the n = 3 block: on North
+        // hidden = K = 2048 > Q8_0_DECODE_WIDE_MAX_K (1536,
+        // rdna-compute/src/gemv.rs:373), so for 2..=8 rows
         // `project_weight` reaches the same `gemv_q8_0_rows_exact` kernel
-        // as `run_rows_exact` (the few-row Q8_0 arm of layer_ops.rs) and R1
-        // is an equivalent mutant there. Above 8 rows `project_weight`
-        // falls back to `gemm_q8_0_batched_f32_chunked`, a different
-        // reduction, so this n = 12 block kills R1 where the n = 3 block
-        // cannot. The head must still pass: the HIPF-1985 seal_probe
-        // measured 0 id/weight/h diffs for RowsExact at n = 1..16.
+        // as `run_rows_exact` and R1 is an equivalent mutant there. At
+        // n = 12 it survives WITHOUT the flag too: the scalar
+        // `gemm_q8_0_batched` kernel of `gemm_q8_0_batched_f32_chunked`
+        // computes each row bitwise the narrow `gemv_q8_0` on gfx1151
+        // (Loki-Opus, HIPF-2169 S2 / HIPF-2176). What kills R1 is the
+        // `gpu.qwen4_q8_prefill_wmma` declaration around this prefill
+        // below: with it set, R1's `project_weight` sends the 12 router
+        // rows (route 12 > few_row_limit 8, the guard at
+        // layer_ops.rs:1322) to the F16 WMMA or W8A8 GEMM, which is not
+        // row-exact. The head never reads the flag on this path:
+        // `run_rows_exact` launches `gemv_q8_0_rows_exact` directly, the
+        // flag's only reader is layer_ops.rs:1322, North MoE has
+        // `shared: None` and decode is 1 row, so H0 still passes. The
+        // HIPF-1985 seal_probe measured 0 id/weight/h diffs for RowsExact
+        // at n = 1..16.
         let nr2 = 12usize;
         let mut s2 = 0x5EED_0001_u64 + l as u64;
         let xr2: Vec<f32> = (0..nr2 * hidden)
@@ -661,8 +674,17 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
                 .expect("decode row")
             })
             .collect();
-        let (rxr2, _) =
-            prefill(&mut gpu, &cfg, &weights, &st, l, &xr2, nr2, true).expect("rand prefill n>8");
+        // HIPF-2171 S2 fold-in: declare the Q8 trunk prefill WMMA route
+        // around the n = 12 prefill only, so R1's `project_weight` router
+        // arm takes the F16 WMMA / W8A8 GEMM (layer_ops.rs:1322) and dies
+        // at the assert below. Restored before the `expect`, so the Err
+        // path resets it too (a panic unwinds the whole test thread, so no
+        // later code runs with it set); the head's `run_rows_exact` arm
+        // never reads the flag.
+        gpu.qwen4_q8_prefill_wmma = true;
+        let res2 = prefill(&mut gpu, &cfg, &weights, &st, l, &xr2, nr2, true);
+        gpu.qwen4_q8_prefill_wmma = false;
+        let (rxr2, _) = res2.expect("rand prefill n>8");
         let (di2, dw2) = compare(&refs_r2, &rxr2, k_top);
         let dh2: usize = refs_r2
             .iter()
