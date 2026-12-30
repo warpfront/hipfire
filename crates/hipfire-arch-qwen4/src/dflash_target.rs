@@ -23,6 +23,8 @@ pub(crate) struct Qwen4DflashTarget {
     capture_rows: usize,
     /// One-row embedding lookup: token id (i32), F32 row, rotation staging.
     embed: Option<[GpuTensor; 3]>,
+    /// Multi-row device embedding scratch: `(rows_cap, ids [rows_cap], rot [rows_cap * hidden])`.
+    embed_batch: Option<(usize, GpuTensor, GpuTensor)>,
     /// Rows of the drafter's feature sink a prefill keeps (its window);
     /// `None` keeps every row.
     window: Option<usize>,
@@ -70,6 +72,7 @@ impl Qwen4DflashTarget {
             .capture
             .into_iter()
             .chain(self.embed.into_iter().flatten())
+            .chain(self.embed_batch.into_iter().flat_map(|(_, a, b)| [a, b]))
             .chain(self.rank.into_iter().flat_map(Qwen4RankHead::tensors))
         {
             if let Err(error) = gpu.free_tensor(tensor) {
@@ -154,6 +157,7 @@ impl Qwen4Bundle {
             capture: None,
             capture_rows: 0,
             embed: None,
+            embed_batch: None,
             window: None,
             rank: None,
             rank_unavailable: false,
@@ -479,6 +483,85 @@ impl Qwen4Bundle {
         )
         .map_err(|error| forward_error(format!("DFlash2 embedding: {error:?}")))?;
         gpu.download_f32(out).map_err(BundleError::Hip)
+    }
+
+    /// Look up `tokens` and write their raw F32 embedding rows (`[tokens.len(), hidden]`)
+    /// directly into `out` on the GPU, avoiding any DtoH sync or CPU noise-block assembly.
+    pub(crate) fn dflash_embed_rows_device(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        out: &GpuTensor,
+    ) -> Result<(), BundleError> {
+        let rows = tokens.len();
+        let hidden = self.config.hidden_size;
+        if rows == 0 || out.dtype != DType::F32 || out.numel() < rows * hidden {
+            return Err(forward_error(format!(
+                "DFlash2 batched embedding needs {rows} F32 rows of {hidden}"
+            )));
+        }
+        for &token in tokens {
+            if token as usize >= self.config.vocab_size {
+                return Err(forward_error(format!(
+                    "DFlash2 embedding token {token} is outside the vocabulary"
+                )));
+            }
+        }
+        let target = self
+            .dflash
+            .as_mut()
+            .ok_or_else(|| forward_error("DFlash2 target is not armed"))?;
+        let need_alloc = target
+            .embed_batch
+            .as_ref()
+            .is_none_or(|(cap, _, _)| *cap < rows);
+        if need_alloc {
+            if let Some((_, old_ids, old_rot)) = target.embed_batch.take() {
+                let _ = gpu.free_tensor(old_ids);
+                let _ = gpu.free_tensor(old_rot);
+            }
+            let cap = rows.max(16);
+            let ids = gpu.zeros(&[cap], DType::F32).map_err(BundleError::Hip)?;
+            let rot = match gpu.zeros(&[cap * hidden], DType::F32) {
+                Ok(rot) => rot,
+                Err(error) => {
+                    let _ = gpu.free_tensor(ids);
+                    return Err(BundleError::Hip(error));
+                }
+            };
+            target.embed_batch = Some((cap, ids, rot));
+        }
+        let (_, ids, rot) = target.embed_batch.as_ref().expect("allocated above");
+        // Every token id was bounds-checked against `vocab_size` above (`<< i32::MAX`),
+        // so `u32` and `i32` have identical 4-byte little-endian layout.
+        let bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, rows * 4) };
+        gpu.hip
+            .memcpy_htod_offset(&ids.buf, 0, bytes)
+            .map_err(BundleError::Hip)?;
+        let table = self
+            .weights
+            .resident(&self.weights.root.embedding)
+            .map_err(|error| forward_error(error.to_string()))?;
+        let out_view = out.sub_offset(0, rows * hidden);
+        let rot_view = rot.sub_offset(0, rows * hidden);
+        let ids_view = ids.sub_offset(0, rows);
+        execute_embedding(
+            gpu,
+            &EmbeddingOp {
+                table,
+                rotated: &rot_view,
+                token_ids: &ids_view,
+                output: &out_view,
+                rows,
+                dim: hidden,
+            },
+        )
+        .map_err(|error| forward_error(format!("DFlash2 batched embedding: {error:?}")))
+    }
+
+    /// Device buffer holding the most recently captured DFlash2 feature rows.
+    pub(crate) fn dflash_capture_device_tensor(&self) -> Option<&GpuTensor> {
+        self.dflash.as_ref().and_then(|t| t.capture.as_ref())
     }
 
     /// The target head over `rows` F32 rows of `hidden` (the draft's final
