@@ -1597,6 +1597,9 @@ fn main() {
                     }
                     // Tear down the ordinary model (eager; experimental requires pp=tp=1 so no EP deferral).
                     if let Some(m) = model.take() {
+                        // Clear the resident claim before the unload, also when it
+                        // fails, so diag never shows model_loaded=false with old KV.
+                        resident_kv = None;
                         if let Err(err) = hipfire_loader::unload_model(m, &mut gpu) {
                             emit_uncorrelated_error(
                                 &mut stdout,
@@ -1609,8 +1612,6 @@ fn main() {
                             let _ = stdout.flush();
                             continue;
                         }
-                        // Prior ordinary model is gone; clear resident until slot publishes.
-                        resident_kv = None;
                     } else if let Err(err) = hipfire_loader::ensure_vmm_ready_for_load(&mut gpu) {
                         emit_uncorrelated_error(&mut stdout, None, &err, "internal", false, false);
                         let _ = stdout.flush();

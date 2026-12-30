@@ -300,7 +300,9 @@ pub enum EffectiveTopology {
 /// Load-time controls for source admission before teardown or GPU allocation.
 #[derive(Clone, Copy, Default)]
 pub struct SourceAdmissionOptions {
-    /// The daemon will retire a resident model or slot before construction.
+    /// A resident model or slot exists at admission time. For tp=1 the daemon
+    /// retires it before construction; for tp>1 (deferred EP) it can stay
+    /// resident through construction and is retired after staging.
     pub replacing_resident: bool,
     pub spec: SpecLoadCfg,
     /// True only when `memory.kv_adaptive` is an active policy. The CLI
@@ -2294,7 +2296,7 @@ mod qwen35_projection_tests {
     #[test]
     fn automatic_vmm_defers_tight_fit_only_for_replacements() {
         let (path, _) = synthetic_27b("swap");
-        let admit = |replacing_resident| {
+        let admit = |replacing_resident, max_seq, free| {
             admit_source_with_options(
                 path.to_str().unwrap(),
                 1,
@@ -2305,16 +2307,31 @@ mod qwen35_projection_tests {
                 None,
                 "auto",
                 None,
-                0,
-                hints(2 << 30),
+                max_seq,
+                KvBackendHints {
+                    free_vram_bytes: free,
+                    ..hints(0)
+                },
                 SourceAdmissionOptions {
                     replacing_resident,
                     ..Default::default()
                 },
             )
         };
-        assert!(matches!(admit(false), Err(e) if e.contains("Qwen VMM load refused")));
-        let swap = admit(true).unwrap();
+        let tight = Some(2 << 30);
+        assert!(matches!(admit(false, 0, tight), Err(e) if e.contains("Qwen VMM load refused")));
+        // A swap still refuses a source that the projection cannot size.
+        assert!(
+            matches!(admit(true, 0, None), Err(e) if e.contains("cannot query free VRAM")),
+            "swap skipped the projection's source checks"
+        );
+        // An explicit max_seq never takes the automatic minimum, cold or swap.
+        for replacing_resident in [false, true] {
+            let user = admit(replacing_resident, 4096, tight).unwrap();
+            assert_eq!(user.sequence.unwrap().bound, "user");
+            assert_eq!(user.max_seq, 4096);
+        }
+        let swap = admit(true, 0, tight).unwrap();
         let _ = std::fs::remove_file(path);
         assert_eq!(swap.kv_backend, KvBackend::Vmm);
         let seq = swap.sequence.unwrap();
