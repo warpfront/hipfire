@@ -102,17 +102,22 @@ impl Slices {
             return Err("resident slice does not match the prompt position".into());
         }
         let n = tile.len() as f64;
-        let Some((min_cut, bytes)) = bundle.slice_layout(tile.len()) else {
-            return if next == 0 {
-                Ok(PromptSlice::Whole)
-            } else {
-                Err("resident slice lost its tile layout".into())
-            };
+        let layout = bundle.slice_layout(tile.len());
+        let end = match &layout {
+            Some((min_cut, _)) => self.layer_end(peers, n, next, layers, *min_cut),
+            // No plan means no fitted end; decide() ignores it without one.
+            None => layers,
         };
-        let end = self.layer_end(peers, n, next, layers, min_cut);
-        if next == 0 && end == layers {
-            return Ok(PromptSlice::Fits(tile.len()));
+        let decision = decide(layout.is_some(), next, end, layers);
+        match decision.variant {
+            SliceVariant::Whole => return Ok(PromptSlice::Whole),
+            SliceVariant::LostLayout => {
+                return Err("resident slice lost its tile layout".into());
+            }
+            SliceVariant::Fits => return Ok(PromptSlice::Fits(tile.len())),
+            SliceVariant::Slice => {}
         }
+        let (_, bytes) = layout.expect("decide() runs a slice only with a layout");
         runner.settle(gpus)?;
         let gpu = &mut gpus.devices[0];
         if self.stash.is_none() {
@@ -132,7 +137,7 @@ impl Slices {
             hipfire_runtime::prefill_progress::scope(&live.key.id, Some(live.key.attempt_id));
         let last = end == layers && tile.end == live.prompt.len();
         let start = Instant::now();
-        self.tile = Some((tile.clone(), end));
+        self.tile = decision.cursor.map(|end| (tile.clone(), end));
         let result = bundle.resident_prefill_slice(
             gpu,
             &live.prompt[tile.clone()],
@@ -155,7 +160,7 @@ impl Slices {
             eprintln!("[engine-prefill-slice] tag={} rows={tile:?} layers={next}..{end} of {layers} ms={ms:.1}", live.tag);
         }
         let units = n * (end - next) as f64;
-        if end < layers {
+        if in_flight(end, layers) {
             self.row_layer_ms = Some(ms / units);
             return Ok(PromptSlice::Pending);
         }
@@ -178,6 +183,61 @@ impl Slices {
         };
         Ok(PromptSlice::Complete(tile.end, logits))
     }
+}
+
+/// The return-variant decision of [`Slices::run`] before any GPU work, and
+/// the tile cursor the call sets. Pure so the CPU tests pin every arm.
+/// `layout` reports whether `slice_layout` planned the tile, `next` the
+/// first unrun layer, `end` the fitted end of the call (unused without a
+/// plan) and `layers` the layer total.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SlicePlan {
+    variant: SliceVariant,
+    /// The cursor layer this call sets before running a slice. `None` for
+    /// the arms that return before any GPU work, so they never strand a
+    /// partial tile; a lost layout keeps the cursor an earlier call set.
+    cursor: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SliceVariant {
+    /// Leave the prompt epoch to the standard request step.
+    Whole,
+    /// The whole tile fits one step and no layer ran yet: cap the epoch to
+    /// the tile instead of slicing it.
+    Fits,
+    /// Run layers `next..end` on the resident state.
+    Slice,
+    /// A tile in flight lost its layout; only rollback may discard it.
+    LostLayout,
+}
+
+fn decide(layout: bool, next: usize, end: usize, layers: usize) -> SlicePlan {
+    let variant = if !layout {
+        // No plan, no fitted end: a fresh tile runs whole and a tile in
+        // flight has lost its layout.
+        if next == 0 {
+            SliceVariant::Whole
+        } else {
+            SliceVariant::LostLayout
+        }
+    } else if next == 0 && end == layers {
+        SliceVariant::Fits
+    } else {
+        SliceVariant::Slice
+    };
+    let cursor = match variant {
+        SliceVariant::Slice => Some(end),
+        _ => None,
+    };
+    SlicePlan { variant, cursor }
+}
+
+/// After a slice ran layers up to `end`: the tile stays in flight
+/// ([`PromptSlice::Pending`], cursor kept) while `end < layers` and
+/// completes ([`PromptSlice::Complete`], cursor released) at `end == layers`.
+fn in_flight(end: usize, layers: usize) -> bool {
+    end < layers
 }
 
 #[cfg(test)]
@@ -225,5 +285,44 @@ mod tests {
         slices.tile = Some((40..56, 6));
         let cursor = slices.cursor(&(40..80), |_| panic!("recut a partial tile"));
         assert_eq!(cursor.unwrap(), (40..56, 6));
+    }
+
+    #[test]
+    fn return_variant_decision_pins_every_arm() {
+        // No plan: a fresh tile runs whole; a tile in flight lost its
+        // layout, and the Err return leaves the earlier cursor untouched.
+        let fresh = decide(false, 0, 40, 40);
+        assert_eq!(fresh.variant, SliceVariant::Whole);
+        assert_eq!(fresh.cursor, None);
+        let lost = decide(false, 6, 40, 40);
+        assert_eq!(lost.variant, SliceVariant::LostLayout);
+        assert_eq!(lost.cursor, None);
+        // A partial first slice runs and holds the cursor at its fitted end.
+        let first = decide(true, 0, 12, 40);
+        assert_eq!(first.variant, SliceVariant::Slice);
+        assert_eq!(first.cursor, Some(12));
+        assert!(in_flight(12, 40));
+        // The last slice completes and releases the cursor.
+        assert!(!in_flight(40, 40));
+    }
+
+    #[test]
+    fn the_fitted_tail_decides_fits_and_a_final_slice_never_does() {
+        let mut slices = Slices::new(350);
+        slices.row_layer_ms = Some(242. / (6. * 4096.));
+        slices.decode_ms = 74.;
+        // The 401-row tail fits all 40 layers in one step before any layer
+        // ran: Fits, never Whole, and no cursor (nothing is in flight).
+        let end = slices.layer_end(true, 401., 0, 40, 2);
+        assert_eq!(end, 40);
+        let tail = decide(true, 0, end, 40);
+        assert_eq!(tail.variant, SliceVariant::Fits);
+        assert_eq!(tail.cursor, None);
+        // A final slice with layers already run must run, never Fits:
+        // without the next == 0 guard the standard epoch would rerun tile
+        // rows on state that already holds those layers, cursor still set.
+        let last = decide(true, 6, 40, 40);
+        assert_eq!(last.variant, SliceVariant::Slice);
+        assert_eq!(last.cursor, Some(40));
     }
 }
