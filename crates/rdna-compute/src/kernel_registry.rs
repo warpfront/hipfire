@@ -13289,6 +13289,28 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // NemoChonk Nano (arch 27): residual streams, GDP, router/combine,
+        // the indexed expert projections and the sparse attention index.
+        const NEMOCHONK_ADDED_MODULES: [&str; 18] = [
+            "nemochonk_moe_up_grouped",
+            "nemochonk_moe_down_grouped",
+            "nemochonk_moe_zero_unrouted",
+            "nemochonk_layer_norm",
+            "nemochonk_index_score",
+            "nemochonk_index_select",
+            "nemochonk_gather_rows",
+            "nemochonk_wide_read",
+            "nemochonk_wide_write",
+            "nemochonk_conv_seq",
+            "nemochonk_gdp_norm",
+            "nemochonk_gdp_scan",
+            "nemochonk_gdp_decay_beta",
+            "relu_clamp_sq",
+            "nemochonk_router_top10",
+            "nemochonk_comb_norm",
+            "nemochonk_moe_up",
+            "nemochonk_moe_down",
+        ];
         // The 0.4.4 mq4rs (A3B MQ4G128V2) decode kernels: the fused qt53
         // nine-path down and the two-row shared-expert k512 GEMV, the norm
         // fold, and the lane-batched MoE block twins of the VMM exact route.
@@ -14120,35 +14142,13 @@ mod tests {
         // before ready like the split-K attention.
         const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
             ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
-        // NemoChonk Nano (arch 27): residual streams, GDP, router/combine,
-        // the indexed expert projections and the sparse attention index.
-        const NEMOCHONK_ADDED_MODULES: [&str; 18] = [
-            "nemochonk_moe_up_grouped",
-            "nemochonk_moe_down_grouped",
-            "nemochonk_moe_zero_unrouted",
-            "nemochonk_layer_norm",
-            "nemochonk_index_score",
-            "nemochonk_index_select",
-            "nemochonk_gather_rows",
-            "nemochonk_wide_read",
-            "nemochonk_wide_write",
-            "nemochonk_conv_seq",
-            "nemochonk_gdp_norm",
-            "nemochonk_gdp_scan",
-            "nemochonk_gdp_decay_beta",
-            "relu_clamp_sq",
-            "nemochonk_router_top10",
-            "nemochonk_comb_norm",
-            "nemochonk_moe_up",
-            "nemochonk_moe_down",
-        ];
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
+            .chain(&NEMOCHONK_ADDED_MODULES)
             .chain(&RANK_HEAD_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
-            .chain(&NEMOCHONK_ADDED_MODULES)
         {
             assert!(
                 by_name.contains_key(module),
@@ -14179,6 +14179,7 @@ mod tests {
                 + HC_35B_SHAPE_ADDED_MODULES.len()
                 + GDN_STEP_PAIR_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
+                + NEMOCHONK_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
                 + GATE_UP_NOLDS_ADDED_MODULES.len()
@@ -14230,8 +14231,7 @@ mod tests {
                 + TOPK8_K2048_ADDED_MODULES.len()
                 + RANK_HEAD_ADDED_MODULES.len()
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
-                + EP_A8_CHAIN_ADDED_MODULES.len()
-                + NEMOCHONK_ADDED_MODULES.len(),
+                + EP_A8_CHAIN_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
