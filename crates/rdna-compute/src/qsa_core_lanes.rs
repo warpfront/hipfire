@@ -21,16 +21,81 @@
 //! per-step hooks) does so only when a plan comes back.
 
 use super::{
-    blocks, check_qsa_format, checked_i32, checked_u32, qsa_attention_selected_at,
-    qsa_bf16_split_route, qsa_decode_attention_policy_for_row, qsa_decode_per_head_parallel,
-    qsa_decode_rows_admitted, qsa_decode_splitk_eager, qsa_select_batch_validate,
-    qsa_select_pm_fits, select_forced_serial, IndexedAttentionAttentionBatch,
-    IndexedAttentionDecodePrologue, IndexedAttentionPoolRope, IndexedAttentionSelectBatch,
-    QsaDecodeAttentionPolicy, QsaKvFormat, QsaPositionBinding, QSA_SELECT_BATCHED_STATIC_LDS_BYTES,
-    QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES, QSA_SELECT_PARALLEL_THREADS, QWEN4_QSA_SELECT_EXACT,
+    blocks, check_qsa_format, checked_i32, checked_u32, indexed_attention_select_batch_mirrored,
+    qsa_attention_selected_at, qsa_bf16_split_route, qsa_decode_attention_policy_for_row,
+    qsa_decode_per_head_parallel, qsa_decode_rows_admitted, qsa_decode_splitk_eager,
+    qsa_decode_splitk_fp8_lds_bytes, qsa_select_batch_validate, qsa_select_pm_fits,
+    select_forced_serial, IndexedAttentionAttentionBatch, IndexedAttentionDecodePrologue,
+    IndexedAttentionPoolRope, IndexedAttentionSelectBatch, QsaDecodeAttentionPolicy, QsaKvFormat,
+    QsaPositionBinding, QSA_SELECT_BATCHED_STATIC_LDS_BYTES, QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES,
+    QSA_SELECT_PARALLEL_THREADS, QWEN4_QSA_SELECT_EXACT,
+};
+use crate::exactness_toolchain::{
+    ExactnessToolchain, QualifiedInputs, QualifiedToolchain, HIP_7_16_26385, HIP_7_17_26434,
+    HIP_7_2_26015, HIP_7_2_53211,
 };
 use crate::{DType, Gpu, GpuTensor};
 use hip_bridge::{HipError, HipResult, KernargBlob};
+
+/// `hipcc --version` first line of ROCm 7.2.1 build `671d39a71e` (HIP 7.2.53211, AMD clang 22).
+const HIP_7_2_53211_671D: &str = "HIP version: 7.2.53211-671d39a71e";
+
+/// Qualified gfx1201 toolchains whose compiled `qsa_lanes_splitk_fp8` kernels passed the
+/// byte-exact `qsa_lanes_oracle --heads 16 --fuse` (and `--long-split`) gate against the
+/// per-lane `qsa_decode_splitk_partial_fp8` + `qsa_decode_splitk_combine_lds_f32` singletons.
+///
+/// Unlike the per-head lane kernels (`qsa_lanes.gfx1201.hip`), the group-8 split-K lane kernels
+/// repeat the attention arithmetic rather than calling a shared device template, so bit identity
+/// depends on the compiler and its compile inputs. Unlisted toolchains or non-default flags fall
+/// back to the per-lane singleton path.
+const QSA_SPLITK_FP8_GFX1201_TOOLCHAINS: &[QualifiedToolchain] = &[
+    QualifiedToolchain {
+        version: HIP_7_16_26385,
+        inputs: QualifiedInputs::Digests(&[
+            "6375d8240fbb8b375749ffc72e4a19b03427088505773b6bfca58257f816f986",
+        ]),
+        objects: &[],
+    },
+    QualifiedToolchain {
+        version: HIP_7_17_26434,
+        inputs: QualifiedInputs::Digests(&[
+            "454f5820038d5b9aba1443f32d631f950a58465140a5d968aec388eac084a668",
+        ]),
+        objects: &[],
+    },
+    QualifiedToolchain {
+        version: HIP_7_2_26015,
+        inputs: QualifiedInputs::Digests(&[
+            "b4009c6baf31c051d699902a3b31ddd06ac6236bf8c9609b13a83e8972cdddc6",
+        ]),
+        objects: &[],
+    },
+    QualifiedToolchain {
+        version: HIP_7_2_53211,
+        inputs: QualifiedInputs::Digests(&[
+            "99951832d9cb6caf3ec52210fb7d34b90a23dc7f4b32752442cae7e74d0085f1",
+        ]),
+        objects: &[],
+    },
+    QualifiedToolchain {
+        version: HIP_7_2_53211_671D,
+        inputs: QualifiedInputs::Digests(&[
+            "8a377d11bae117a25ff42db4ae20ad460018bf6e98fa6041a5d841adb1ac6b17",
+        ]),
+        objects: &[],
+    },
+];
+
+fn qsa_splitk_fp8_toolchain_admitted_identity(toolchain: &ExactnessToolchain) -> bool {
+    toolchain
+        .admitted_by(QSA_SPLITK_FP8_GFX1201_TOOLCHAINS)
+        .is_ok()
+}
+
+fn qsa_splitk_fp8_toolchain_admitted(gpu: &Gpu) -> bool {
+    *gpu.qsa_splitk_lanes_toolchain_admitted
+        .get_or_init(|| qsa_splitk_fp8_toolchain_admitted_identity(&gpu.exactness_toolchain()))
+}
 
 /// `tensor_ops.hip` plus the multi-lane QSA core kernels: the lane kernels
 /// inline the same device templates under the same flags, and the
@@ -65,6 +130,21 @@ pub const QSA_LANES_FUSE_MODULE: &str = "qsa_lanes_fuse";
 pub const QSA_LANES_FUSED_CORE_SYMBOL: &str = "indexed_attention_core_fused_fp8_lanes";
 /// Attention + the out-projection's `mq_rotate_x` as one launch.
 pub const QSA_LANES_FUSED_ATTENTION_SYMBOL: &str = "indexed_attention_attention_rot_fp8_lanes";
+
+/// `mq_fwht256.h` + `qsa_decode_splitk.hip` + the multi-lane FP8 split-K kernels
+/// (`qsa_lanes_splitk_fp8.gfx1201.hip`): its own module so `qsa_decode_splitk`,
+/// `qsa_lanes`, and `qsa_lanes_fuse` stay untouched.
+pub(crate) const QSA_LANES_SPLITK_FP8_SRC: &str = concat!(
+    include_str!("../../../kernels/src/mq_fwht256.h"),
+    include_str!("../../../kernels/src/qsa_decode_splitk.hip"),
+    include_str!("../../../kernels/src/qsa_lanes_splitk_fp8.gfx1201.hip")
+);
+/// Module key of [`QSA_LANES_SPLITK_FP8_SRC`].
+pub const QSA_LANES_SPLITK_FP8_MODULE: &str = "qsa_lanes_splitk_fp8";
+/// Multi-lane FP8 split-K partial (8 query heads per KV head, e.g. Qwen4-35B-A3B).
+pub const QSA_LANES_SPLITK_PARTIAL_FP8_SYMBOL: &str = "qsa_decode_splitk_partial_fp8_lanes";
+/// Multi-lane FP8 split-K combine + optional `mq_rotate_x`.
+pub const QSA_LANES_SPLITK_COMBINE_ROT_F32_SYMBOL: &str = "qsa_decode_splitk_combine_rot_f32_lanes";
 
 /// Most dynamic + static LDS of a fused launch the admission allows (the fused core
 /// kernel carries the prologue's and the pool's static LDS next to the select's).
@@ -134,6 +214,27 @@ struct Common {
     yarn: crate::rope::RopeYarn,
 }
 
+/// How the admitted lane group executes selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectMode {
+    /// Every lane uses the LDS-resident fused selector (`qsa_select_batched<bf16>`).
+    LdsFused { select_lds: usize },
+    /// At least one lane enters the long-context BF16 split/filter route (`>= 2048` blocks
+    /// or LDS above the fused ceiling): prologue/pool and attention stay batched across
+    /// lanes while each lane's select takes the incumbent `indexed_attention_select_batch_mirrored`.
+    PerLaneSplit,
+}
+
+/// How the admitted lane group executes attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttentionMode {
+    /// Incumbent per-head parallel FP8 attention (`indexed_attention_attention_fp8_lanes`).
+    PerHead { attention_lds: usize },
+    /// Group-8 FP8 split-K attention (`qsa_decode_splitk_partial_fp8_lanes` +
+    /// `qsa_decode_splitk_combine_rot_f32_lanes`, e.g. Qwen4-35B-A3B 16q / 2kv).
+    SplitKFp8 { splits: usize, partial_lds: u32 },
+}
+
 /// Shape of an admitted set: the shared arguments plus the per-lane extents
 /// that only widen the launch grids.
 #[derive(Clone, Debug)]
@@ -145,10 +246,8 @@ struct Shape {
     pool: Option<(u64, crate::rope::RopeYarn)>,
     /// `grid.x` of the pool launch; 0 when no lane pools.
     pool_grid: usize,
-    /// Dynamic LDS of the select launch (scores of the widest lane's arena).
-    select_lds: usize,
-    /// Dynamic LDS of the attention launch (widest selected list).
-    attention_lds: usize,
+    select: SelectMode,
+    attention: AttentionMode,
 }
 
 const NPTR: usize = 11;
@@ -187,6 +286,22 @@ impl LaneTable {
         }
         for field in &self.ints {
             for &v in field {
+                args.push_i32(v);
+            }
+        }
+    }
+
+    /// Append the compact `struct QsaSplitKLanes` (`qsa_lanes_splitk_fp8.gfx1201.hip`):
+    /// `full_keys`, `full_values`, `qgate`, `selected`, `output`, then `pos`, `rows`
+    /// (384 bytes, 8-aligned).
+    fn push_splitk(&self, args: &mut KernargBlob) {
+        for f in [0usize, 1, 6, 9, 10] {
+            for &p in &self.ptrs[f] {
+                args.push_u64(p);
+            }
+        }
+        for f in [0usize, 1] {
+            for &v in &self.ints[f] {
                 args.push_i32(v);
             }
         }
@@ -361,7 +476,10 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
     let mut table = LaneTable::default();
     let mut common: Option<Common> = None;
     let mut pool_cfg: Option<(u64, crate::rope::RopeYarn)> = None;
-    let (mut max_rows, mut pool_grid, mut select_lds, mut attention_lds) = (0, 0, 0, 0);
+    let (mut max_rows, mut pool_grid) = (0, 0);
+    let mut select_lds = 0usize;
+    let mut any_split_select = false;
+    let mut attention_mode: Option<AttentionMode> = None;
     // Per scratch / state family: the lane's [start, end) byte range.
     let mut families: Vec<Vec<(usize, usize)>> = vec![Vec::new(); NPTR];
     for (i, lane) in lanes.iter().enumerate() {
@@ -439,18 +557,22 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
                 return Ok(None);
             }
         }
-        // Select: the fused parallel route with LDS-resident scores.
+        // Select: fused LDS-resident parallel route below the BF16 split threshold
+        // (sizing LDS from the lane's live `blocks_l` so large `--max-seq` capacities
+        // do not lock out short/medium contexts), or per-lane split select above it.
         qsa_select_batch_validate(s)?;
-        let lds = s.shape_blocks.checked_mul(4);
         let parallel = gpu.arch_caps.has_qwen4_parallel_qsa_gdn()
             && s.shape_blocks > 0
+            && s.shape_blocks >= blocks_l
             && !select_forced_serial();
+        let lds = blocks_l.checked_mul(4);
+        let lds_fits = lds.is_some_and(|b| {
+            b + QSA_SELECT_BATCHED_STATIC_LDS_BYTES <= QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES
+        });
+        let split_select = qsa_bf16_split_route(gpu, s).is_some();
         if !parallel
-            || lds.is_none_or(|b| {
-                b + QSA_SELECT_BATCHED_STATIC_LDS_BYTES > QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES
-            })
             || qsa_select_pm_fits(gpu, s)
-            || qsa_bf16_split_route(gpu, s).is_some()
+            || (!lds_fits && !split_select)
             || s.index_heads != p.index_heads
             || s.index_dim != p.index_dim
             || s.query_row_stride != index_width
@@ -463,7 +585,16 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
         {
             return Ok(None);
         }
-        // Attention: the per-head parallel kernel for every row.
+        // Prefer batched LDS-resident select across lanes whenever every lane's live
+        // `blocks_l` fits in LDS (up to ~60K tokens; byte-identical to `qsa_bf16_split_route`,
+        // and ~4x faster at N=8 than running per-lane split select serially). Fall back to
+        // `PerLaneSplit` only once a lane exceeds the LDS ceiling (> ~60K tokens).
+        if !lds_fits {
+            any_split_select = true;
+        } else {
+            select_lds = select_lds.max(lds.unwrap_or(0));
+        }
+        // Attention: per-head parallel OR gfx1201 group-8 FP8 split-K for every row.
         for t in [a.q_with_gate, a.output] {
             if t.dtype != DType::F32 {
                 return Ok(None);
@@ -499,13 +630,65 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
         {
             return Ok(None);
         }
-        for row in 0..rows {
-            if qsa_decode_attention_policy_for_row(gpu, a, row) != QsaDecodeAttentionPolicy::PerHead
-                || !qsa_decode_per_head_parallel(gpu, a, row)
-            {
-                return Ok(None);
+        let lane_attn = match qsa_decode_attention_policy_for_row(gpu, a, 0) {
+            QsaDecodeAttentionPolicy::PerHead => {
+                for row in 0..rows {
+                    if qsa_decode_attention_policy_for_row(gpu, a, row)
+                        != QsaDecodeAttentionPolicy::PerHead
+                        || !qsa_decode_per_head_parallel(gpu, a, row)
+                    {
+                        return Ok(None);
+                    }
+                }
+                AttentionMode::PerHead {
+                    attention_lds: qsa_attention_selected_at(a, rows - 1) * 8,
+                }
             }
-        }
+            QsaDecodeAttentionPolicy::SplitKFp8 { splits } => {
+                if !qsa_splitk_fp8_toolchain_admitted(gpu) {
+                    return Ok(None);
+                }
+                let Some(partial_lds) = qsa_decode_splitk_fp8_lds_bytes(a.shape_selected, splits)
+                else {
+                    return Ok(None);
+                };
+                for row in 1..rows {
+                    if qsa_decode_attention_policy_for_row(gpu, a, row)
+                        != (QsaDecodeAttentionPolicy::SplitKFp8 { splits })
+                    {
+                        return Ok(None);
+                    }
+                }
+                AttentionMode::SplitKFp8 {
+                    splits,
+                    partial_lds,
+                }
+            }
+            _ => return Ok(None),
+        };
+        attention_mode = Some(match (attention_mode, lane_attn) {
+            (None, m) => m,
+            (
+                Some(AttentionMode::PerHead { attention_lds: a0 }),
+                AttentionMode::PerHead { attention_lds: a1 },
+            ) => AttentionMode::PerHead {
+                attention_lds: a0.max(a1),
+            },
+            (
+                Some(AttentionMode::SplitKFp8 {
+                    splits: s0,
+                    partial_lds: l0,
+                }),
+                AttentionMode::SplitKFp8 {
+                    splits: s1,
+                    partial_lds: l1,
+                },
+            ) if s0 == s1 => AttentionMode::SplitKFp8 {
+                splits: s0,
+                partial_lds: l0.max(l1),
+            },
+            _ => return Ok(None),
+        });
         // Pool.
         let expect = PoolExpect {
             position,
@@ -553,8 +736,6 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
             pool_grid = pool_grid.max(rows.div_ceil(compress).max(1).min(pool.grid_bound));
         }
         max_rows = max_rows.max(rows);
-        select_lds = select_lds.max(lds.unwrap_or(0));
-        attention_lds = attention_lds.max(qsa_attention_selected_at(a, rows - 1) * 8);
         // Table slot `i`: state, scratch (each lane's first row), scalars.
         let (pos, rows_i, blocks_i, first_block) = (
             checked_i32(position, "QSA lane position")?,
@@ -606,34 +787,47 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesP
     let Some(common) = common else {
         return Ok(None);
     };
+    let Some(attention) = attention_mode else {
+        return Ok(None);
+    };
+    let select = if any_split_select {
+        SelectMode::PerLaneSplit
+    } else {
+        SelectMode::LdsFused { select_lds }
+    };
     let shape = Shape {
         lanes: lanes.len(),
         common,
         max_rows,
         pool: pool_cfg,
         pool_grid,
-        select_lds,
-        attention_lds,
+        select,
+        attention,
     };
     Ok(Some(QsaCoreLanesPlan { shape, table }))
 }
 
 impl QsaCoreLanesPlan {
-    /// Kernel launches [`Self::launch`] issues: prologue, select, attention,
-    /// plus the pool when any lane pools.
+    /// Kernel launches [`Self::launch`] issues for an LDS-fused select plan:
+    /// prologue, select, attention (1 for PerHead, 2 for SplitKFp8), plus pool when any lane pools.
     pub fn launch_count(&self) -> usize {
-        3 + usize::from(self.shape.pool.is_some())
+        let attn = match self.shape.attention {
+            AttentionMode::PerHead { .. } => 1,
+            AttentionMode::SplitKFp8 { .. } => 2,
+        };
+        2 + attn + usize::from(self.shape.pool.is_some())
     }
 
-    /// The admitted lanes as four launches (three without a pooling lane):
-    /// each lane's blocks run the incumbent prologue / pool / select /
-    /// attention bodies on its own pointers, position and rows, so every
-    /// output and state byte equals the per-lane calls'.
-    pub fn launch(self, gpu: &mut Gpu) -> HipResult<()> {
-        let Self { shape, table } = self;
-        let c = &shape.common;
-        let n = checked_u32(shape.lanes, "QSA lane count")?;
-        let max_rows = checked_u32(shape.max_rows, "QSA lane rows")?;
+    /// Whether this plan defers selection to per-lane `indexed_attention_select_batch_mirrored`
+    /// (long-context `>= 2048` blocks BF16 split/filter route).
+    pub fn uses_per_lane_select(&self) -> bool {
+        matches!(self.shape.select, SelectMode::PerLaneSplit)
+    }
+
+    fn launch_prologue_pool(&self, gpu: &mut Gpu) -> HipResult<()> {
+        let c = &self.shape.common;
+        let n = checked_u32(self.shape.lanes, "QSA lane count")?;
+        let max_rows = checked_u32(self.shape.max_rows, "QSA lane rows")?;
         let ints = |args: &mut KernargBlob, values: &[usize]| -> HipResult<()> {
             for &v in values {
                 args.push_i32(checked_i32(v, "QSA lane argument")?);
@@ -658,7 +852,7 @@ impl QsaCoreLanesPlan {
             ],
         )?;
         c.yarn.push(&mut args);
-        table.push(&mut args);
+        self.table.push(&mut args);
         args.pad_to(16);
         gpu.launch_blob_recorded(
             QSA_LANES_PROLOGUE_SYMBOL,
@@ -676,18 +870,18 @@ impl QsaCoreLanesPlan {
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        if let Some((pool_norm, pool_yarn)) = shape.pool {
+        if let Some((pool_norm, pool_yarn)) = self.shape.pool {
             gpu.ensure_kernel_public(QSA_LANES_MODULE, QSA_LANES_SRC, QSA_LANES_POOL_SYMBOL)?;
             let mut args = KernargBlob::new();
             args.push_u64(pool_norm);
             ints(&mut args, &[c.compress, c.index_kv_width])?;
             pool_yarn.push(&mut args);
-            table.push(&mut args);
+            self.table.push(&mut args);
             args.pad_to(16);
             gpu.launch_blob_recorded(
                 QSA_LANES_POOL_SYMBOL,
                 [
-                    checked_u32(shape.pool_grid, "QSA lane pool grid")?,
+                    checked_u32(self.shape.pool_grid, "QSA lane pool grid")?,
                     blocks(c.index_kv_width)?,
                     n,
                 ],
@@ -697,6 +891,19 @@ impl QsaCoreLanesPlan {
                 crate::dispatch::ReplayLaunchBindings::NONE,
             )?;
         }
+        Ok(())
+    }
+
+    fn launch_select_lds(&self, gpu: &mut Gpu, select_lds: usize) -> HipResult<()> {
+        let c = &self.shape.common;
+        let n = checked_u32(self.shape.lanes, "QSA lane count")?;
+        let max_rows = checked_u32(self.shape.max_rows, "QSA lane rows")?;
+        let ints = |args: &mut KernargBlob, values: &[usize]| -> HipResult<()> {
+            for &v in values {
+                args.push_i32(checked_i32(v, "QSA lane argument")?);
+            }
+            Ok(())
+        };
 
         gpu.ensure_kernel_public(QSA_LANES_MODULE, QSA_LANES_SRC, QSA_LANES_SELECT_SYMBOL)?;
         let mut args = KernargBlob::new();
@@ -711,24 +918,144 @@ impl QsaCoreLanesPlan {
                 c.capacity,
             ],
         )?;
-        table.push(&mut args);
+        self.table.push(&mut args);
         args.pad_to(16);
         gpu.launch_blob_recorded(
             QSA_LANES_SELECT_SYMBOL,
             [max_rows, 1, n],
             [QSA_SELECT_PARALLEL_THREADS, 1, 1],
-            u32::try_from(shape.select_lds)
+            u32::try_from(select_lds)
                 .map_err(|_| HipError::new(0, "QSA lane select LDS exceeds u32"))?,
             args.as_mut_slice(),
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
+        Ok(())
+    }
+
+    fn launch_splitk_fp8(
+        &self,
+        gpu: &mut Gpu,
+        splits: usize,
+        partial_lds: u32,
+        rotate: Option<&QsaOutRotate<'_>>,
+    ) -> HipResult<bool> {
+        let targets = rotate.and_then(|r| self.rotate_targets(r));
+        let c = &self.shape.common;
+        let total_rows = self
+            .shape
+            .lanes
+            .checked_mul(self.shape.max_rows)
+            .ok_or_else(|| HipError::new(0, "QSA split-K lane rows overflow"))?;
+        let workspace_bytes = total_rows
+            .checked_mul(c.heads)
+            .and_then(|v| v.checked_mul(splits))
+            .and_then(|v| v.checked_mul(c.head_dim + 2))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| HipError::new(0, "QSA split-K lane workspace overflows"))?;
+        gpu.ensure_kernel_public(
+            QSA_LANES_SPLITK_FP8_MODULE,
+            QSA_LANES_SPLITK_FP8_SRC,
+            QSA_LANES_SPLITK_PARTIAL_FP8_SYMBOL,
+        )?;
+        gpu.ensure_kernel_public(
+            QSA_LANES_SPLITK_FP8_MODULE,
+            QSA_LANES_SPLITK_FP8_SRC,
+            QSA_LANES_SPLITK_COMBINE_ROT_F32_SYMBOL,
+        )?;
+        let workspace = gpu.qsa_select_scores(workspace_bytes)?;
+        let ints = |args: &mut KernargBlob, values: &[usize]| -> HipResult<()> {
+            for &v in values {
+                args.push_i32(checked_i32(v, "QSA split-K lane argument")?);
+            }
+            Ok(())
+        };
+
+        let mut partial = KernargBlob::new();
+        partial.push_ptr(workspace);
+        self.table.push_splitk(&mut partial);
+        ints(
+            &mut partial,
+            &[
+                self.shape.max_rows,
+                c.heads,
+                c.kv_heads,
+                c.head_dim,
+                c.budget_blocks,
+                c.compress,
+                c.capacity,
+                c.full_capacity,
+                splits,
+            ],
+        )?;
+        partial.pad_to(16);
+        gpu.launch_blob_recorded(
+            QSA_LANES_SPLITK_PARTIAL_FP8_SYMBOL,
+            [
+                checked_u32(c.kv_heads, "QSA split-K lane KV heads")?,
+                checked_u32(splits, "QSA split-K lane splits")?,
+                checked_u32(total_rows, "QSA split-K lane rows")?,
+            ],
+            [256, 1, 1],
+            partial_lds,
+            partial.as_mut_slice(),
+            crate::dispatch::ReplayLaunchBindings::NONE,
+        )?;
+
+        gpu.ensure_mq_signs()?;
+        let signs1 = gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr() as usize as u64;
+        let signs2 = gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr() as usize as u64;
+        let mut combine = KernargBlob::new();
+        combine.push_ptr(workspace);
+        combine.push_u64(signs1);
+        combine.push_u64(signs2);
+        self.table.push_splitk(&mut combine);
+        for lane in 0..QSA_CORE_LANES_MAX {
+            combine.push_u64(targets.map_or(0, |t| t[lane]));
+        }
+        ints(
+            &mut combine,
+            &[self.shape.max_rows, c.heads, c.head_dim, splits],
+        )?;
+        combine.pad_to(16);
+        gpu.launch_blob_recorded(
+            QSA_LANES_SPLITK_COMBINE_ROT_F32_SYMBOL,
+            [
+                checked_u32(c.heads, "QSA split-K lane combine heads")?,
+                1,
+                checked_u32(total_rows, "QSA split-K lane combine rows")?,
+            ],
+            [256, 1, 1],
+            0,
+            combine.as_mut_slice(),
+            crate::dispatch::ReplayLaunchBindings::NONE,
+        )?;
+        if let (Some(rotate), Some(_)) = (rotate, targets) {
+            let k = c.heads * c.head_dim;
+            let (x, x_rot) = (rotate.x.buf.as_ptr(), rotate.x_rot.buf.as_ptr());
+            gpu.invalidate_x_caches_for(x_rot);
+            gpu.scratch.prerotated = Some((x as usize, x_rot as usize, k * rotate.rows));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn launch_attention_per_head(&self, gpu: &mut Gpu, attention_lds: usize) -> HipResult<()> {
+        let c = &self.shape.common;
+        let n = checked_u32(self.shape.lanes, "QSA lane count")?;
+        let max_rows = checked_u32(self.shape.max_rows, "QSA lane rows")?;
+        let ints = |args: &mut KernargBlob, values: &[usize]| -> HipResult<()> {
+            for &v in values {
+                args.push_i32(checked_i32(v, "QSA lane argument")?);
+            }
+            Ok(())
+        };
 
         gpu.ensure_kernel_public(QSA_LANES_MODULE, QSA_LANES_SRC, QSA_LANES_ATTENTION_SYMBOL)?;
         let mut args = KernargBlob::new();
         ints(
             &mut args,
             &[
-                shape.max_rows,
+                self.shape.max_rows,
                 c.heads,
                 c.kv_heads,
                 c.head_dim,
@@ -738,7 +1065,7 @@ impl QsaCoreLanesPlan {
                 c.full_capacity,
             ],
         )?;
-        table.push(&mut args);
+        self.table.push(&mut args);
         args.pad_to(16);
         gpu.launch_blob_recorded(
             QSA_LANES_ATTENTION_SYMBOL,
@@ -748,7 +1075,7 @@ impl QsaCoreLanesPlan {
                 n * max_rows,
             ],
             [256, 1, 1],
-            u32::try_from(shape.attention_lds)
+            u32::try_from(attention_lds)
                 .map_err(|_| HipError::new(0, "QSA lane attention LDS exceeds u32"))?,
             args.as_mut_slice(),
             crate::dispatch::ReplayLaunchBindings::NONE,
@@ -756,30 +1083,63 @@ impl QsaCoreLanesPlan {
         Ok(())
     }
 
+    /// The admitted lanes as unfused grouped launches (for an LDS-fused select set):
+    /// each lane's blocks run the incumbent prologue / pool / select / attention bodies on
+    /// its own pointers, position and rows, so every output and state byte equals the
+    /// per-lane calls'.
+    pub fn launch(self, gpu: &mut Gpu) -> HipResult<()> {
+        let SelectMode::LdsFused { select_lds } = self.shape.select else {
+            return Err(HipError::new(
+                0,
+                "QSA lane set uses per-lane split select; call launch_auto",
+            ));
+        };
+        self.launch_prologue_pool(gpu)?;
+        self.launch_select_lds(gpu, select_lds)?;
+        match self.shape.attention {
+            AttentionMode::PerHead { attention_lds } => {
+                self.launch_attention_per_head(gpu, attention_lds)?;
+            }
+            AttentionMode::SplitKFp8 {
+                splits,
+                partial_lds,
+            } => {
+                self.launch_splitk_fp8(gpu, splits, partial_lds, None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::launch_fused`] can run this set: exactly one row per lane (the
-    /// fused core folds each lane's index path into one workgroup) and an LDS budget that
-    /// leaves room for the fused kernel's static LDS. `false` keeps [`Self::launch`].
+    /// fused core folds each lane's index path into one workgroup), LDS-fused select, and an
+    /// LDS budget that leaves room for the fused kernel's static LDS.
     pub fn fusable(&self) -> bool {
-        self.shape.max_rows == 1
-            && self.shape.select_lds + QSA_FUSE_LDS_MARGIN_BYTES
-                <= QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES
+        matches!(
+            self.shape.select,
+            SelectMode::LdsFused { select_lds }
+                if self.shape.max_rows == 1
+                    && select_lds + QSA_FUSE_LDS_MARGIN_BYTES <= QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES
+        )
     }
 
-    /// Kernel launches [`Self::launch_fused`] issues (the rotation is inside the second).
+    /// Kernel launches [`Self::launch_fused`] issues (the rotation is inside the last).
     pub fn fused_launch_count(&self) -> usize {
-        2
+        match self.shape.attention {
+            AttentionMode::PerHead { .. } => 2,
+            AttentionMode::SplitKFp8 { .. } => 3,
+        }
     }
 
-    /// Where each lane's rotated row lands for `rotate`, or `None` when the lanes do not
+    /// Where each lane's rotated rows land for `rotate`, or `None` when the lanes do not
     /// tile the out-projection's rows exactly (then no rotation is fused). Per lane:
-    /// `x_rot + row * k` with `row` the lane's row in `rotate.x`.
+    /// `x_rot + row_start * k`, covering contiguous rows `row_start..row_start + rows_l`.
     fn rotate_targets(&self, rotate: &QsaOutRotate<'_>) -> Option<[u64; QSA_CORE_LANES_MAX]> {
         let c = &self.shape.common;
         let k = c.heads.checked_mul(c.head_dim)?;
         let k_bytes = k.checked_mul(std::mem::size_of::<f32>())?;
         let lanes = self.shape.lanes;
         if k == 0
-            || rotate.rows != lanes
+            || rotate.rows == 0
             || rotate.x.dtype != DType::F32
             || rotate.x_rot.dtype != DType::F32
             || rotate.x.numel() < rotate.rows.checked_mul(k)?
@@ -792,38 +1152,89 @@ impl QsaCoreLanesPlan {
             return None;
         }
         let mut targets = [0u64; QSA_CORE_LANES_MAX];
-        let mut seen = [false; QSA_CORE_LANES_MAX];
-        for lane in 0..lanes {
+        let mut seen = vec![false; rotate.rows];
+        let mut total = 0usize;
+        for (lane, target) in targets.iter_mut().enumerate().take(lanes) {
+            let rows_l = usize::try_from(self.table.ints[1][lane]).ok()?;
             let out = self.table.ptrs[NPTR - 1][lane];
             let offset = out.checked_sub(x)? as usize;
-            if offset % k_bytes != 0 {
+            if !offset.is_multiple_of(k_bytes) {
                 return None;
             }
-            let row = offset / k_bytes;
-            if row >= lanes || seen[row] {
+            let row0 = offset / k_bytes;
+            let end = row0.checked_add(rows_l)?;
+            if end > rotate.rows {
                 return None;
             }
-            seen[row] = true;
-            targets[lane] = x_rot + (row * k_bytes) as u64;
+            for slot in &mut seen[row0..end] {
+                if *slot {
+                    return None;
+                }
+                *slot = true;
+            }
+            total += rows_l;
+            *target = x_rot + (row0 * k_bytes) as u64;
         }
-        Some(targets)
+        (total == rotate.rows).then_some(targets)
     }
 
-    /// The admitted lanes as two launches (see `qsa_lanes_fuse.gfx1201.hip`): prologue +
-    /// pool + select, then attention + `mq_rotate_x`. Only for a [`Self::fusable`] set. With
-    /// `rotate` (the out-projection that follows) and lanes that tile its rows, the second
-    /// launch also writes the rotated rows into `rotate.x_rot` and records
-    /// `gpu.scratch.prerotated` exactly as the standalone rotation would, so the
-    /// out-projection's `rotate_x_mq_batched(x, x_rot, k, rows)` is skipped. Returns whether
-    /// the rotation was fused (the caller drops the memo after the out-projection).
+    /// Execute the admitted lanes using the best admitted path:
+    /// - [`Self::launch_fused`] when [`Self::fusable`] (2 launches for PerHead, 3 for SplitKFp8);
+    /// - otherwise grouped prologue/pool, grouped LDS select or per-lane split select, and
+    ///   grouped attention (fusing `rotate` on SplitKFp8 even for multi-row verify windows).
+    ///
+    /// Returns whether `rotate` was fused into the attention launch.
+    pub fn launch_auto(
+        self,
+        gpu: &mut Gpu,
+        lanes: &[QsaCoreLane<'_>],
+        rotate: Option<&QsaOutRotate<'_>>,
+    ) -> HipResult<bool> {
+        if self.fusable() {
+            return self.launch_fused(gpu, rotate);
+        }
+        if lanes.len() != self.shape.lanes {
+            return Err(HipError::new(0, "QSA lane count mismatch in launch_auto"));
+        }
+        self.launch_prologue_pool(gpu)?;
+        match self.shape.select {
+            SelectMode::LdsFused { select_lds } => {
+                self.launch_select_lds(gpu, select_lds)?;
+            }
+            SelectMode::PerLaneSplit => {
+                for lane in lanes {
+                    indexed_attention_select_batch_mirrored(
+                        gpu,
+                        &lane.select,
+                        lane.persistent_selection,
+                    )?;
+                }
+            }
+        }
+        match self.shape.attention {
+            AttentionMode::PerHead { attention_lds } => {
+                self.launch_attention_per_head(gpu, attention_lds)?;
+                Ok(false)
+            }
+            AttentionMode::SplitKFp8 {
+                splits,
+                partial_lds,
+            } => self.launch_splitk_fp8(gpu, splits, partial_lds, rotate),
+        }
+    }
+
+    /// The admitted lanes as fused launches (see `qsa_lanes_fuse.gfx1201.hip` and
+    /// `qsa_lanes_splitk_fp8.gfx1201.hip`): prologue + pool + select, then attention +
+    /// `mq_rotate_x`. Only for a [`Self::fusable`] set. Returns whether the rotation was fused.
     pub fn launch_fused(self, gpu: &mut Gpu, rotate: Option<&QsaOutRotate<'_>>) -> HipResult<bool> {
+        let SelectMode::LdsFused { select_lds } = self.shape.select else {
+            return Err(HipError::new(0, "QSA lane set is not fusable"));
+        };
         if !self.fusable() {
             return Err(HipError::new(0, "QSA lane set is not fusable"));
         }
-        let targets = rotate.and_then(|r| self.rotate_targets(r));
-        let Self { shape, table } = self;
-        let c = &shape.common;
-        let n = checked_u32(shape.lanes, "QSA lane count")?;
+        let c = &self.shape.common;
+        let n = checked_u32(self.shape.lanes, "QSA lane count")?;
         let ints = |args: &mut KernargBlob, values: &[usize]| -> HipResult<()> {
             for &v in values {
                 args.push_i32(checked_i32(v, "QSA lane argument")?);
@@ -836,7 +1247,7 @@ impl QsaCoreLanesPlan {
             QSA_LANES_FUSE_SRC,
             QSA_LANES_FUSED_CORE_SYMBOL,
         )?;
-        let (pool_norm, pool_yarn) = shape.pool.unwrap_or((0, c.yarn));
+        let (pool_norm, pool_yarn) = self.shape.pool.unwrap_or((0, c.yarn));
         let mut args = KernargBlob::new();
         for norm in [c.index_q_norm, c.q_norm, c.k_norm, pool_norm] {
             args.push_u64(norm);
@@ -858,7 +1269,7 @@ impl QsaCoreLanesPlan {
         )?;
         c.yarn.push(&mut args);
         pool_yarn.push(&mut args);
-        table.push(&mut args);
+        self.table.push(&mut args);
         args.pad_to(16);
         gpu.launch_blob_recorded(
             QSA_LANES_FUSED_CORE_SYMBOL,
@@ -868,58 +1279,67 @@ impl QsaCoreLanesPlan {
                 n,
             ],
             [256, 1, 1],
-            u32::try_from(shape.select_lds)
+            u32::try_from(select_lds)
                 .map_err(|_| HipError::new(0, "QSA lane select LDS exceeds u32"))?,
             args.as_mut_slice(),
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        gpu.ensure_kernel_public(
-            QSA_LANES_FUSE_MODULE,
-            QSA_LANES_FUSE_SRC,
-            QSA_LANES_FUSED_ATTENTION_SYMBOL,
-        )?;
-        gpu.ensure_mq_signs()?;
-        let signs1 = gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr() as usize as u64;
-        let signs2 = gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr() as usize as u64;
-        let mut args = KernargBlob::new();
-        ints(
-            &mut args,
-            &[
-                shape.max_rows,
-                c.heads,
-                c.kv_heads,
-                c.head_dim,
-                c.budget_blocks,
-                c.compress,
-                c.capacity,
-                c.full_capacity,
-            ],
-        )?;
-        args.push_u64(signs1);
-        args.push_u64(signs2);
-        table.push(&mut args);
-        for lane in 0..QSA_CORE_LANES_MAX {
-            args.push_u64(targets.map_or(0, |t| t[lane]));
+        match self.shape.attention {
+            AttentionMode::SplitKFp8 {
+                splits,
+                partial_lds,
+            } => self.launch_splitk_fp8(gpu, splits, partial_lds, rotate),
+            AttentionMode::PerHead { attention_lds } => {
+                let targets = rotate.and_then(|r| self.rotate_targets(r));
+                gpu.ensure_kernel_public(
+                    QSA_LANES_FUSE_MODULE,
+                    QSA_LANES_FUSE_SRC,
+                    QSA_LANES_FUSED_ATTENTION_SYMBOL,
+                )?;
+                gpu.ensure_mq_signs()?;
+                let signs1 = gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr() as usize as u64;
+                let signs2 = gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr() as usize as u64;
+                let mut args = KernargBlob::new();
+                ints(
+                    &mut args,
+                    &[
+                        self.shape.max_rows,
+                        c.heads,
+                        c.kv_heads,
+                        c.head_dim,
+                        c.budget_blocks,
+                        c.compress,
+                        c.capacity,
+                        c.full_capacity,
+                    ],
+                )?;
+                args.push_u64(signs1);
+                args.push_u64(signs2);
+                self.table.push(&mut args);
+                for lane in 0..QSA_CORE_LANES_MAX {
+                    args.push_u64(targets.map_or(0, |t| t[lane]));
+                }
+                args.pad_to(16);
+                gpu.launch_blob_recorded(
+                    QSA_LANES_FUSED_ATTENTION_SYMBOL,
+                    [checked_u32(c.heads, "QSA lane attention heads")?, 1, n],
+                    [256, 1, 1],
+                    u32::try_from(attention_lds)
+                        .map_err(|_| HipError::new(0, "QSA lane attention LDS exceeds u32"))?,
+                    args.as_mut_slice(),
+                    crate::dispatch::ReplayLaunchBindings::NONE,
+                )?;
+                if let (Some(rotate), Some(_)) = (rotate, targets) {
+                    let k = c.heads * c.head_dim;
+                    let (x, x_rot) = (rotate.x.buf.as_ptr(), rotate.x_rot.buf.as_ptr());
+                    gpu.invalidate_x_caches_for(x_rot);
+                    gpu.scratch.prerotated = Some((x as usize, x_rot as usize, k * rotate.rows));
+                    return Ok(true);
+                }
+                Ok(false)
+            }
         }
-        args.pad_to(16);
-        gpu.launch_blob_recorded(
-            QSA_LANES_FUSED_ATTENTION_SYMBOL,
-            [checked_u32(c.heads, "QSA lane attention heads")?, 1, n],
-            [256, 1, 1],
-            u32::try_from(shape.attention_lds)
-                .map_err(|_| HipError::new(0, "QSA lane attention LDS exceeds u32"))?,
-            args.as_mut_slice(),
-            crate::dispatch::ReplayLaunchBindings::NONE,
-        )?;
-        if let (Some(rotate), Some(_)) = (rotate, targets) {
-            let k = c.heads * c.head_dim;
-            let (x, x_rot) = (rotate.x.buf.as_ptr(), rotate.x_rot.buf.as_ptr());
-            gpu.invalidate_x_caches_for(x_rot);
-            gpu.scratch.prerotated = Some((x as usize, x_rot as usize, k * rotate.rows));
-            return Ok(true);
-        }
-        Ok(false)
     }
 }
 
@@ -1052,6 +1472,43 @@ mod tests {
     }
 
     #[test]
+    fn splitk_table_layout_matches_the_kernel_struct() {
+        let mut table = LaneTable::default();
+        for f in 0..NPTR {
+            for l in 0..QSA_CORE_LANES_MAX {
+                table.ptrs[f][l] = ((f as u64) << 8) | l as u64;
+            }
+        }
+        for f in 0..NINT {
+            for l in 0..QSA_CORE_LANES_MAX {
+                table.ints[f][l] = (f * 16 + l) as i32;
+            }
+        }
+        let mut args = KernargBlob::new();
+        args.push_u64(0xdead_beef);
+        table.push_splitk(&mut args);
+        let bytes = args.as_bytes();
+        // 8-byte workspace ptr + 5*8*8 ptr bytes + 2*8*4 int bytes = 8 + 384 = 392.
+        assert_eq!(bytes.len(), 8 + 384);
+        let u64_at = |o: usize| u64::from_ne_bytes(bytes[o..o + 8].try_into().unwrap());
+        let i32_at = |o: usize| i32::from_ne_bytes(bytes[o..o + 4].try_into().unwrap());
+        for (slot_idx, &src_field) in [0usize, 1, 6, 9, 10].iter().enumerate() {
+            for l in 0..QSA_CORE_LANES_MAX {
+                assert_eq!(
+                    u64_at(8 + (slot_idx * 8 + l) * 8),
+                    table.ptrs[src_field][l],
+                    "splitk ptr[{slot_idx}][{l}]"
+                );
+            }
+        }
+        for f in 0..2 {
+            for l in 0..QSA_CORE_LANES_MAX {
+                assert_eq!(i32_at(8 + 320 + (f * 8 + l) * 4), table.ints[f][l]);
+            }
+        }
+    }
+
+    #[test]
     fn disjoint_ranges() {
         assert!(disjoint(vec![(0, 8), (8, 16), (32, 40)]));
         assert!(disjoint(vec![(16, 24), (0, 16)]));
@@ -1075,5 +1532,41 @@ mod tests {
         // completes none launches none.
         assert!(pool_refusal(None, &expect(10, 1, 2)).is_some());
         assert_eq!(pool_refusal(None, &expect(0, 1, 0)), None);
+    }
+
+    #[test]
+    fn splitk_fp8_lanes_require_qualified_gfx1201_toolchain() {
+        for entry in QSA_SPLITK_FP8_GFX1201_TOOLCHAINS {
+            let matching = ExactnessToolchain::matching(entry);
+            assert!(
+                qsa_splitk_fp8_toolchain_admitted_identity(&matching),
+                "qualified toolchain {} should be admitted",
+                entry.version
+            );
+            // Non-default compile flags must be refused and fall back to per-lane.
+            let custom_flags = ExactnessToolchain::local_compiler(entry.version, false);
+            assert!(
+                !qsa_splitk_fp8_toolchain_admitted_identity(&custom_flags),
+                "non-default flags on {} must fall back to per-lane",
+                entry.version
+            );
+            // Mismatched compile-input digest must be refused.
+            let wrong_env = matching.with_compile_inputs(Ok("0".repeat(64)));
+            assert!(
+                !qsa_splitk_fp8_toolchain_admitted_identity(&wrong_env),
+                "mismatched compile-inputs on {} must fall back to per-lane",
+                entry.version
+            );
+        }
+        // Unlisted compiler versions and unresolved toolchains fall back to per-lane.
+        assert!(!qsa_splitk_fp8_toolchain_admitted_identity(
+            &ExactnessToolchain::unresolved()
+        ));
+        assert!(!qsa_splitk_fp8_toolchain_admitted_identity(
+            &ExactnessToolchain::local_compiler("HIP version: 9.9.99999-unlisted", true)
+                .with_compile_inputs(Ok(
+                    "6375d8240fbb8b375749ffc72e4a19b03427088505773b6bfca58257f816f986".to_owned()
+                ))
+        ));
     }
 }

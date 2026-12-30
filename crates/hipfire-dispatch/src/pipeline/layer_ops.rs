@@ -6063,40 +6063,35 @@ pub fn execute_indexed_attention_core_lanes(
         return Ok(false);
     };
     before_launch(gpu)?;
-    if plan.fusable() {
-        let q_width = ops[0].heads * ops[0].head_dim;
-        // The out-projection whose input rotation the fused attention writes: the
-        // same layer's OutProj over an Aligned256-basis F32 input (the
-        // `rotate_input` + `rotate_x_mq_batched` route), not an IU4 trunk member.
-        let rotate = out_proj
-            .filter(|o| {
-                o.phase == MixerPhase::OutProj
-                    && o.q_norm.buf.as_ptr() == ops[0].q_norm.buf.as_ptr()
-                    && o.output.k == q_width
-                    && rotation_basis(o.output.dtype) == Some(RotationBasis::Aligned256)
-                    && o.trunk_a4 & TrunkFamily::QsaO.bit() == 0
-                    && o.qsa_output.dtype == DType::F32
-                    && o.rotation.dtype == DType::F32
-                    && o.qsa_output.numel() >= o.rows * q_width
-                    && o.rotation.numel() >= o.rows * q_width
-            })
-            .map(|o| {
-                (
-                    view(o.qsa_output, 0, o.rows * q_width),
-                    view(o.rotation, 0, o.rows * q_width),
-                    o.rows,
-                )
-            });
-        let target = rotate.as_ref().map(|(x, x_rot, rows)| QsaOutRotate {
-            x,
-            x_rot,
-            rows: *rows,
+    let q_width = ops[0].heads * ops[0].head_dim;
+    // The out-projection whose input rotation the fused/split-K attention writes: the
+    // same layer's OutProj over an Aligned256-basis F32 input (the
+    // `rotate_input` + `rotate_x_mq_batched` route), not an IU4 trunk member.
+    let rotate = out_proj
+        .filter(|o| {
+            o.phase == MixerPhase::OutProj
+                && o.q_norm.buf.as_ptr() == ops[0].q_norm.buf.as_ptr()
+                && o.output.k == q_width
+                && rotation_basis(o.output.dtype) == Some(RotationBasis::Aligned256)
+                && o.trunk_a4 & TrunkFamily::QsaO.bit() == 0
+                && o.qsa_output.dtype == DType::F32
+                && o.rotation.dtype == DType::F32
+                && o.qsa_output.numel() >= o.rows * q_width
+                && o.rotation.numel() >= o.rows * q_width
+        })
+        .map(|o| {
+            (
+                view(o.qsa_output, 0, o.rows * q_width),
+                view(o.rotation, 0, o.rows * q_width),
+                o.rows,
+            )
         });
-        if !hip(plan.launch_fused(gpu, target.as_ref()))? {
-            gpu.scratch.prerotated = None;
-        }
-    } else {
-        hip(plan.launch(gpu))?;
+    let target = rotate.as_ref().map(|(x, x_rot, rows)| QsaOutRotate {
+        x,
+        x_rot,
+        rows: *rows,
+    });
+    if !hip(plan.launch_auto(gpu, &lanes, target.as_ref()))? {
         gpu.scratch.prerotated = None;
     }
     Ok(true)

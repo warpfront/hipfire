@@ -4372,6 +4372,14 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::tensor_ops::QSA_LANES_FUSE_SRC.into(),
             extra_flags,
         ));
+        // Multi-lane FP8 split-K attention for group-8 shapes (e.g. Qwen4-35B-A3B 16q/2kv).
+        entries.push(entry(
+            arch,
+            crate::tensor_ops::QSA_LANES_SPLITK_FP8_MODULE,
+            QSA_LANES_SPLITK_FP8_SYMBOLS,
+            crate::tensor_ops::QSA_LANES_SPLITK_FP8_SRC.into(),
+            extra_flags,
+        ));
         // Flash-Next default route on exact gfx1201, loaded after ready on a cold
         // kernel cache (one-shot `hipfire run`, R9700, 2026-11-14): the lane WMMA
         // GEMMs (`lane_wmma.rs`) and their tuned prefill tiles (`lane_wmma_tile.rs`)
@@ -7805,6 +7813,17 @@ static QSA_LANES_FUSE_SYMBOLS: std::sync::LazyLock<Vec<&'static str>> =
             ])
             .collect()
     });
+
+/// Kernels of the `qsa_lanes_splitk_fp8` module: `qsa_decode_splitk.hip` plus the two
+/// multi-lane FP8 split-K kernels.
+const QSA_LANES_SPLITK_FP8_SYMBOLS: &[&str] = &[
+    "qsa_decode_splitk_partial_f32",
+    "qsa_decode_splitk_partial_fp8",
+    "qsa_decode_splitk_combine_f32",
+    "qsa_decode_splitk_combine_lds_f32",
+    crate::tensor_ops::QSA_LANES_SPLITK_PARTIAL_FP8_SYMBOL,
+    crate::tensor_ops::QSA_LANES_SPLITK_COMBINE_ROT_F32_SYMBOL,
+];
 
 /// `qwen4_lane_wmma` exports (`kernels/src/qwen4_lane_wmma.gfx1201.hip` generator
 /// macros): `lwmma_gemm_<w>_t<T>_m<M>_n<N>`, `lwmma_gemm_bf16_t2_m<M>_n1_multi` and
@@ -13586,7 +13605,8 @@ mod tests {
             );
         }
         // Multi-lane fn-lanes QSA decode core (gfx1201, HIPFIRE_QWEN4_QSA_LANES).
-        const QSA_LANES_ADDED_MODULES: [&str; 2] = ["qsa_lanes", "qsa_lanes_fuse"];
+        const QSA_LANES_ADDED_MODULES: [&str; 3] =
+            ["qsa_lanes", "qsa_lanes_fuse", "qsa_lanes_splitk_fp8"];
         for module in QSA_LANES_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
