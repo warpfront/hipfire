@@ -7490,6 +7490,7 @@ mod tests {
                     max_batch_tokens: 128,
                     prefill_min_tokens: 1,
                     lane_prefill_step_ms: 0,
+                    minimax_ep_prompt_rows: 0,
                 },
                 4,
                 64,
@@ -7530,6 +7531,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            minimax_ep_prompt_rows: 0,
             lane_prefill_step_ms: 0,
             sampled: false,
         };
@@ -7691,6 +7693,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            minimax_ep_prompt_rows: 0,
             lane_prefill_step_ms: 0,
             sampled: true,
         };
@@ -9895,6 +9898,7 @@ mod tests {
                 sampled: false,
                 max_batch_tokens: 32,
                 prefill_min_tokens: 1,
+                minimax_ep_prompt_rows: 0,
                 lane_prefill_step_ms: 0,
             }),
             &model

@@ -2354,6 +2354,37 @@ mod tests {
     }
 
     #[test]
+    fn direct_admissions_split_into_free_lane_groups() {
+        // Twelve cold prompts on four direct slots: the first wave splits at
+        // admission (sched.rs:422-471) into groups bounded by the free lanes,
+        // and each group prefills jointly behind the joint completion barrier.
+        let prompts: Vec<Vec<u32>> = (0..12).map(|i| vec![(i + 1) as u32; 7]).collect();
+        let mut b = fake(&prompts, 4, 4);
+        b.joint = true;
+        b.direct = true;
+        b.eos = u32::MAX;
+        b.row_budget = 1;
+        let mut s = Scheduler::default();
+        for idx in 0..12 {
+            s.admit(idx);
+        }
+        let ended = run_all(&mut s, &mut b);
+        assert_eq!(ended.len(), 12);
+        let groups = joints(&b);
+        println!("joint prefill groups: {groups:?}");
+        // Every prompt prefills jointly exactly once, in arrival order.
+        assert_eq!(groups.concat(), (0..12).collect::<Vec<_>>());
+        // No group exceeds the four free lanes; the first wave takes four of
+        // the twelve and leaves eight waiting.
+        assert!(groups.iter().all(|g| !g.is_empty() && g.len() <= 4));
+        assert_eq!(groups[0], [0, 1, 2, 3]);
+        assert!(
+            groups.len() >= 3,
+            "twelve prompts on four slots: {groups:?}"
+        );
+    }
+
+    #[test]
     fn direct_window_prefill_enters_window_steps() {
         let prompts = prompts();
         let mut b = fake(&prompts, 3, 3);

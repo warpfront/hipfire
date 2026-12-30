@@ -21,6 +21,9 @@ pub(super) struct MiniMaxEpLanes {
     lane_kv: Vec<KvCache>,
     workspaces: Vec<EpLaneWorkspace>,
     slots: DirectSlots,
+    /// Prompt rows one joint prefill forward packs. Independent of the
+    /// decode slot count; at least the slot count, at most 64 (the row mask).
+    prompt_rows: usize,
     positions: Vec<usize>,
     max_seq: usize,
     poisoned: Option<String>,
@@ -36,6 +39,7 @@ impl MiniMaxEpLanes {
         gpus: &mut Gpus,
         requested: usize,
         max_seq: usize,
+        prompt_rows: usize,
     ) -> Result<Self, (EpArch, String)> {
         let config = match &inner {
             EpArch::Minimax {
@@ -49,6 +53,14 @@ impl MiniMaxEpLanes {
                     return Err((
                         inner,
                         format!("MiniMax EP direct lane count {requested} outside 1..=64"),
+                    ));
+                }
+                if !(requested..=64).contains(&prompt_rows) {
+                    return Err((
+                        inner,
+                        format!(
+                            "MiniMax EP prompt row budget {prompt_rows} outside {requested}..=64"
+                        ),
                     ));
                 }
                 if max_seq == 0 || max_seq > i32::MAX as usize {
@@ -151,7 +163,7 @@ impl MiniMaxEpLanes {
             let workspace = match EpLaneWorkspace::new(
                 &mut gpus.devices[rank],
                 &config,
-                requested,
+                prompt_rows,
                 rank == 0,
             ) {
                 Ok(workspace) => workspace,
@@ -171,6 +183,7 @@ impl MiniMaxEpLanes {
             lane_kv,
             workspaces,
             slots: DirectSlots::new(requested, max_seq),
+            prompt_rows,
             positions: vec![0; requested],
             max_seq,
             poisoned: None,
@@ -227,6 +240,7 @@ impl MiniMaxEpLanes {
             &EpLaneRows {
                 kv_per_rank: &self.lane_kv,
                 lane_capacity: self.max_seq,
+                lane_count: self.slots.capacity(),
                 positions,
                 row_lanes,
             },
@@ -395,52 +409,21 @@ impl MeshLanes for MiniMaxEpLanes {
         self.validate_mesh(gpus)
             .map_err(LaneTransferError::Refused)?;
         let assigned = self.slots.reserve(prompts)?;
+        let prompt_slices: Vec<&[u32]> = prompts.iter().map(|(_, prompt, _)| *prompt).collect();
         let mut offsets = vec![0usize; prompts.len()];
         let mut last_picks = vec![0u32; prompts.len()];
-        let mut tokens = Vec::with_capacity(self.slots.capacity());
-        let mut positions = Vec::with_capacity(self.slots.capacity());
-        let mut row_lanes = Vec::with_capacity(self.slots.capacity());
-        let mut owners = Vec::with_capacity(self.slots.capacity());
-
-        while offsets
-            .iter()
-            .zip(prompts)
-            .any(|(&offset, (_, prompt, _))| offset < prompt.len())
+        while let Some(tile) =
+            fill_joint_tile(&prompt_slices, &mut offsets, &assigned, self.prompt_rows)
         {
-            tokens.clear();
-            positions.clear();
-            row_lanes.clear();
-            owners.clear();
-            while tokens.len() < self.slots.capacity() {
-                let mut added = false;
-                for i in 0..prompts.len() {
-                    if offsets[i] == prompts[i].1.len() {
-                        continue;
-                    }
-                    let position = offsets[i];
-                    tokens.push(prompts[i].1[position]);
-                    positions.push(position);
-                    row_lanes.push(assigned[i]);
-                    owners.push(i);
-                    offsets[i] += 1;
-                    added = true;
-                    if tokens.len() == self.slots.capacity() {
-                        break;
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-            let picks = match self.run_rows(gpus, &tokens, &positions, &row_lanes) {
+            let picks = match self.run_rows(gpus, &tile.tokens, &tile.positions, &tile.row_lanes) {
                 Ok(picks) => picks,
                 Err(error) => {
                     let error = self.fail("MiniMax EP direct joint prefill", error);
                     return Err(LaneTransferError::Transferred(error));
                 }
             };
-            for (row, &owner) in owners.iter().enumerate() {
-                if positions[row] + 1 == prompts[owner].1.len() {
+            for (row, &owner) in tile.owners.iter().enumerate() {
+                if tile.positions[row] + 1 == prompt_slices[owner].len() {
                     last_picks[owner] = picks[row];
                 }
             }
@@ -547,6 +530,66 @@ impl MeshLanes for MiniMaxEpLanes {
     }
 }
 
+/// One joint-prefill tile: up to `budget` rows packed round-robin over the
+/// prompts that still have tokens. Each row names its lane and its owning
+/// prompt. A prompt contributes several rows to one tile only when the
+/// budget exceeds the prompt count (repeated lanes at distinct positions).
+struct JointTile {
+    tokens: Vec<u32>,
+    positions: Vec<usize>,
+    row_lanes: Vec<usize>,
+    owners: Vec<usize>,
+}
+
+/// Fill one tile from `prompts` at `offsets` and advance the offsets.
+/// Returns `None` when every prompt is done. The packing order is the
+/// round-robin the joint forward has always used; only the tile budget is
+/// independent of the decode slot count.
+fn fill_joint_tile(
+    prompts: &[&[u32]],
+    offsets: &mut [usize],
+    assigned: &[usize],
+    budget: usize,
+) -> Option<JointTile> {
+    debug_assert_eq!(prompts.len(), offsets.len());
+    debug_assert_eq!(prompts.len(), assigned.len());
+    if !offsets
+        .iter()
+        .zip(prompts.iter())
+        .any(|(&offset, prompt)| offset < prompt.len())
+    {
+        return None;
+    }
+    let mut tile = JointTile {
+        tokens: Vec::with_capacity(budget),
+        positions: Vec::with_capacity(budget),
+        row_lanes: Vec::with_capacity(budget),
+        owners: Vec::with_capacity(budget),
+    };
+    while tile.tokens.len() < budget {
+        let mut added = false;
+        for i in 0..prompts.len() {
+            if offsets[i] == prompts[i].len() {
+                continue;
+            }
+            let position = offsets[i];
+            tile.tokens.push(prompts[i][position]);
+            tile.positions.push(position);
+            tile.row_lanes.push(assigned[i]);
+            tile.owners.push(i);
+            offsets[i] += 1;
+            added = true;
+            if tile.tokens.len() == budget {
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Some(tile)
+}
+
 fn reset_lane(
     gpu: &mut Gpu,
     kv: &KvCache,
@@ -605,4 +648,195 @@ fn free_rank_pool(
         kv.free_gpu(gpu);
     }
     first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prompts of the given lengths; token `i * 1000 + p` names prompt `i`,
+    /// position `p`. Lane `i` takes prompt `i`.
+    fn prompts_of(lengths: &[usize]) -> Vec<Vec<u32>> {
+        lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| (0..len).map(|p| (i * 1000 + p) as u32).collect())
+            .collect()
+    }
+
+    fn collect_tiles(lengths: &[usize], budget: usize) -> Vec<JointTile> {
+        let prompts = prompts_of(lengths);
+        let slices: Vec<&[u32]> = prompts.iter().map(|p| p.as_slice()).collect();
+        let assigned: Vec<usize> = (0..prompts.len()).collect();
+        let mut offsets = vec![0; prompts.len()];
+        let mut tiles = Vec::new();
+        while let Some(tile) = fill_joint_tile(&slices, &mut offsets, &assigned, budget) {
+            tiles.push(tile);
+        }
+        tiles
+    }
+
+    /// Every (lane, position) pair of every prompt appears exactly once,
+    /// no tile exceeds the budget, and only the last tile may be short.
+    fn assert_coverage(lengths: &[usize], budget: usize, tiles: &[JointTile]) {
+        let total: usize = lengths.iter().sum();
+        assert_eq!(tiles.iter().map(|t| t.tokens.len()).sum::<usize>(), total);
+        for (n, tile) in tiles.iter().enumerate() {
+            assert!(tile.tokens.len() <= budget, "tile {n} exceeds the budget");
+            assert_eq!(tile.tokens.len(), tile.positions.len());
+            assert_eq!(tile.tokens.len(), tile.row_lanes.len());
+            assert_eq!(tile.tokens.len(), tile.owners.len());
+            if n + 1 < tiles.len() {
+                assert_eq!(
+                    tile.tokens.len(),
+                    budget,
+                    "tile {n} is short before the tail"
+                );
+            }
+        }
+        let mut seen: Vec<(usize, usize)> = tiles
+            .iter()
+            .flat_map(|t| t.row_lanes.iter().copied().zip(t.positions.iter().copied()))
+            .collect();
+        seen.sort_unstable();
+        let mut expected: Vec<(usize, usize)> = lengths
+            .iter()
+            .enumerate()
+            .flat_map(|(lane, &len)| (0..len).map(move |p| (lane, p)))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "row coverage differs from the prompts");
+    }
+
+    /// The final pick of each prompt comes from the tile that holds its
+    /// last row, wherever that tile falls.
+    fn assert_final_picks(lengths: &[usize], tiles: &[JointTile]) {
+        let mut last_picks = vec![0u32; lengths.len()];
+        let mut finals = vec![0usize; lengths.len()];
+        for tile in tiles {
+            for (row, &owner) in tile.owners.iter().enumerate() {
+                // The pick of a row is its own token in this harness.
+                if tile.positions[row] + 1 == lengths[owner] {
+                    last_picks[owner] = tile.tokens[row];
+                    finals[owner] += 1;
+                }
+            }
+        }
+        for (i, &len) in lengths.iter().enumerate() {
+            assert_eq!(finals[i], 1, "prompt {i} has one final row");
+            assert_eq!(
+                last_picks[i],
+                (i * 1000 + len - 1) as u32,
+                "prompt {i} pick"
+            );
+        }
+    }
+
+    #[test]
+    fn joint_tiles_pack_32_and_64_rows_with_four_slots() {
+        for &budget in &[32usize, 64] {
+            // Unequal prompts over four slots; one prompt is shorter than
+            // the budget, one is longer.
+            let lengths = [40, 17, 32, 8];
+            let tiles = collect_tiles(&lengths, budget);
+            assert_coverage(&lengths, budget, &tiles);
+            assert_final_picks(&lengths, &tiles);
+            // Round-robin: the first pass of the first tile takes one row
+            // per prompt in order.
+            assert_eq!(tiles[0].owners[..4], [0, 1, 2, 3]);
+            assert_eq!(tiles[0].positions[..4], [0, 0, 0, 0]);
+            // Repeated lanes: the budget exceeds the prompt count, so one
+            // tile holds several rows of the same lane at distinct positions.
+            let repeated = tiles.iter().any(|t| {
+                let mut lanes = t.row_lanes.clone();
+                lanes.sort_unstable();
+                lanes.windows(2).any(|w| w[0] == w[1])
+            });
+            assert!(repeated, "budget {budget} repeats a lane within a tile");
+            for tile in &tiles {
+                let mut pairs: Vec<(usize, usize)> = tile
+                    .row_lanes
+                    .iter()
+                    .copied()
+                    .zip(tile.positions.iter().copied())
+                    .collect();
+                pairs.sort_unstable();
+                assert!(pairs.windows(2).all(|w| w[0] != w[1]), "unique positions");
+            }
+        }
+    }
+
+    #[test]
+    fn joint_tiles_cover_tails_and_a_prompt_longer_than_the_budget() {
+        // A single prompt longer than the budget: repeated lane, short tail.
+        let tiles = collect_tiles(&[100], 64);
+        assert_eq!(
+            tiles.iter().map(|t| t.tokens.len()).collect::<Vec<_>>(),
+            [64, 36]
+        );
+        assert_coverage(&[100], 64, &tiles);
+        assert_final_picks(&[100], &tiles);
+        assert!(tiles.iter().all(|t| t.row_lanes.iter().all(|&l| l == 0)));
+        // Unequal prompts whose final rows land in different tiles.
+        let lengths = [3, 70, 1, 64];
+        let tiles = collect_tiles(&lengths, 32);
+        assert_coverage(&lengths, 32, &tiles);
+        assert_final_picks(&lengths, &tiles);
+        let last_tile = tiles.len() - 1;
+        let final_tiles: Vec<usize> = lengths
+            .iter()
+            .enumerate()
+            .map(|(owner, &len)| {
+                tiles
+                    .iter()
+                    .position(|t| {
+                        t.owners
+                            .iter()
+                            .enumerate()
+                            .any(|(row, &o)| o == owner && t.positions[row] + 1 == len)
+                    })
+                    .expect("final row present")
+            })
+            .collect();
+        assert!(final_tiles.iter().any(|&t| t != last_tile) || lengths.len() == 1);
+    }
+
+    #[test]
+    fn joint_tiles_at_the_slot_budget_keep_the_old_packing() {
+        // Four slots packed four rows at a time: the pre-separation behavior.
+        let tiles = collect_tiles(&[2, 7], 4);
+        assert_eq!(
+            tiles.iter().map(|t| t.tokens.len()).collect::<Vec<_>>(),
+            [4, 4, 1]
+        );
+        assert_eq!(tiles[0].owners, [0, 1, 0, 1]);
+        assert_eq!(tiles[0].positions, [0, 0, 1, 1]);
+        assert_coverage(&[2, 7], 4, &tiles);
+        assert_final_picks(&[2, 7], &tiles);
+        let tiles = collect_tiles(&[5, 5, 5, 5], 4);
+        assert_eq!(tiles.len(), 5);
+        assert!(tiles.iter().all(|t| t.tokens.len() == 4));
+        assert_coverage(&[5, 5, 5, 5], 4, &tiles);
+        assert_final_picks(&[5, 5, 5, 5], &tiles);
+    }
+
+    #[test]
+    fn joint_completion_barrier_forward_counts() {
+        // Forwards (tiles) for k joint prompts of 88 rows each, the median
+        // stateless prompt of the HIPF-1997 capture, at each workspace budget.
+        let forwards = |budget: usize, k: usize| collect_tiles(&vec![88; k], budget).len();
+        for &budget in &[4usize, 32, 64] {
+            for k in 1..=4usize {
+                let expected = (k * 88).div_ceil(budget);
+                assert_eq!(forwards(budget, k), expected, "budget {budget} k {k}");
+                println!("budget {budget:2} k {k}: {} forwards", forwards(budget, k));
+            }
+        }
+        // At the slot budget the joint completion barrier makes prefill
+        // grow linearly with k; a larger workspace budget breaks that.
+        assert_eq!(forwards(4, 4), 4 * forwards(4, 1));
+        assert!(forwards(32, 4) < 4 * forwards(32, 1));
+        assert!(forwards(64, 4) < 4 * forwards(64, 1));
+        assert!(forwards(64, 4) < forwards(4, 4));
+    }
 }

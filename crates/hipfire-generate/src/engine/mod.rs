@@ -177,8 +177,23 @@ pub fn stage_ep_lanes(
             Ok(Box::new(qwen_ep::QwenEpLanes::new(ep.inner)))
         }
         EpArch::Minimax { .. } if rows >= requested => {
-            minimax_ep::MiniMaxEpLanes::stage(ep.inner, &mut ep.gpus, requested, m.max_seq)
-                .map(|p| Box::new(p) as Box<dyn EpLanePool>)
+            // The prompt workspace budget is independent of the decode slot
+            // count; unset keeps the slot count (the old behavior).
+            let prompt_rows = vmm.map_or(requested, |p| {
+                if p.minimax_ep_prompt_rows == 0 {
+                    requested
+                } else {
+                    p.minimax_ep_prompt_rows
+                }
+            });
+            minimax_ep::MiniMaxEpLanes::stage(
+                ep.inner,
+                &mut ep.gpus,
+                requested,
+                m.max_seq,
+                prompt_rows,
+            )
+            .map(|p| Box::new(p) as Box<dyn EpLanePool>)
         }
         EpArch::Ds4 { .. } if rows >= requested => {
             deepseek_ep::DeepseekEpLanes::stage(ep.inner, &mut ep.gpus, requested, m.max_seq)

@@ -217,8 +217,88 @@ impl EpLaneWorkspace {
 pub struct EpLaneRows<'a> {
     pub kv_per_rank: &'a [KvCache],
     pub lane_capacity: usize,
+    /// The actual decode slot count the KV arenas are sized for. The
+    /// workspace row budget is independent of it.
+    pub lane_count: usize,
     pub positions: &'a [usize],
     pub row_lanes: &'a [usize],
+}
+
+/// The 64-bit row mask of a tile of `rows` rows.
+fn row_mask(rows: usize) -> Result<u64, String> {
+    if rows == 0 || rows > 64 {
+        return Err(format!(
+            "MiniMax EP lane forward row count {rows} is unsupported"
+        ));
+    }
+    Ok(if rows == 64 {
+        u64::MAX
+    } else {
+        (1u64 << rows) - 1
+    })
+}
+
+/// Pure geometry check of one shared forward, before any GPU call.
+/// `workspace_rows` is the tile budget of the rank's workspace; `lane_count`
+/// is the actual decode slot count. The KV arena must hold exactly
+/// `lane_count` lanes of `lane_capacity` rows each, whatever the workspace
+/// budget is. Every row stays inside its lane and position bounds, and no
+/// two rows repeat a (lane, position) pair.
+fn validate_row_geometry(
+    rows: usize,
+    workspace_rows: usize,
+    lane_capacity: usize,
+    lane_count: usize,
+    physical_cap: usize,
+    positions: &[usize],
+    row_lanes: &[usize],
+) -> Result<(), String> {
+    row_mask(rows)?;
+    if rows > workspace_rows {
+        return Err(format!(
+            "MiniMax EP lane forward row count {rows} exceeds the workspace budget {workspace_rows}"
+        ));
+    }
+    if lane_capacity == 0 || lane_capacity > i32::MAX as usize {
+        return Err(format!(
+            "MiniMax EP lane capacity {lane_capacity} is invalid"
+        ));
+    }
+    if lane_count == 0 || lane_count > MAX_EP_RANKS {
+        return Err(format!(
+            "MiniMax EP lane slot count {lane_count} is invalid"
+        ));
+    }
+    if physical_cap == 0
+        || physical_cap % lane_capacity != 0
+        || physical_cap / lane_capacity != lane_count
+    {
+        return Err(format!(
+            "MiniMax EP lane KV geometry {physical_cap} rows at capacity {lane_capacity} does not match {lane_count} slots"
+        ));
+    }
+    if positions.len() != rows || row_lanes.len() != rows {
+        return Err(format!(
+            "MiniMax EP lane row map length mismatch: rows={rows}, positions={}, row_lanes={}",
+            positions.len(),
+            row_lanes.len()
+        ));
+    }
+    for i in 0..rows {
+        if positions[i] >= lane_capacity || row_lanes[i] >= lane_count {
+            return Err(format!(
+                "MiniMax EP lane row {i} position {} or lane {} is outside capacity {lane_capacity} / {lane_count} slots",
+                positions[i], row_lanes[i]
+            ));
+        }
+        if (0..i).any(|j| row_lanes[j] == row_lanes[i] && positions[j] == positions[i]) {
+            return Err(format!(
+                "MiniMax EP lane rows repeat position {} in lane {}",
+                positions[i], row_lanes[i]
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Run one batched forward over every row on every expert rank. Replicated
@@ -235,11 +315,7 @@ pub fn forward_rows(
 ) -> Result<Vec<u32>, String> {
     let ranks = gpus.devices.len();
     let rows = tokens.len();
-    if rows == 0 || rows > 64 || rows > workspaces.first().map_or(0, |w| w.rows) {
-        return Err(format!(
-            "MiniMax EP lane forward row count {rows} is unsupported"
-        ));
-    }
+    let full_mask = row_mask(rows)?;
     if ranks == 0
         || ranks > MAX_EP_RANKS
         || weights.len() != ranks
@@ -255,27 +331,12 @@ pub fn forward_rows(
             lanes.positions.len(), lanes.row_lanes.len()
         ));
     }
-    if lanes.lane_capacity == 0 || lanes.lane_capacity > i32::MAX as usize {
-        return Err(format!(
-            "MiniMax EP lane capacity {} is invalid",
-            lanes.lane_capacity
-        ));
-    }
     if !weights.iter().all(super::forward::forward_batch_supported) {
         return Err("MiniMax EP lane rows need batched expert kernels on every rank".into());
     }
-    let full_mask = if rows == 64 {
-        u64::MAX
-    } else {
-        (1u64 << rows) - 1
-    };
     for r in 0..ranks {
         let kv = &lanes.kv_per_rank[r];
-        if workspaces[r].rows < rows
-            || lanes.lane_capacity > states[r].max_seq
-            || kv.physical_cap == 0
-            || kv.physical_cap % lanes.lane_capacity != 0
-            || kv.physical_cap / lanes.lane_capacity != workspaces[r].rows
+        if lanes.lane_capacity > states[r].max_seq
             || !kv.quant_q8
             || kv.k_gpu.len() != cfg.num_hidden_layers
             || kv.v_gpu.len() != cfg.num_hidden_layers
@@ -287,27 +348,16 @@ pub fn forward_rows(
                 "MiniMax EP lane rank {r} has incompatible workspace or Q8 KV"
             ));
         }
-    }
-    for i in 0..rows {
-        if lanes.positions[i] >= lanes.lane_capacity
-            || lanes.row_lanes[i] >= lanes.kv_per_rank[0].physical_cap / lanes.lane_capacity
-        {
-            return Err(format!(
-                "MiniMax EP lane row {i} position {} or lane {} is outside capacity {} / {} lanes",
-                lanes.positions[i],
-                lanes.row_lanes[i],
-                lanes.lane_capacity,
-                lanes.kv_per_rank[0].physical_cap / lanes.lane_capacity
-            ));
-        }
-        if (0..i).any(|j| {
-            lanes.row_lanes[j] == lanes.row_lanes[i] && lanes.positions[j] == lanes.positions[i]
-        }) {
-            return Err(format!(
-                "MiniMax EP lane rows repeat position {} in lane {}",
-                lanes.positions[i], lanes.row_lanes[i]
-            ));
-        }
+        validate_row_geometry(
+            rows,
+            workspaces[r].rows,
+            lanes.lane_capacity,
+            lanes.lane_count,
+            kv.physical_cap,
+            lanes.positions,
+            lanes.row_lanes,
+        )
+        .map_err(|error| format!("MiniMax EP lane rank {r}: {error}"))?;
     }
 
     let hidden = cfg.hidden_size;
@@ -592,4 +642,99 @@ pub fn forward_rows(
         .take(rows)
         .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows spread over `lane_count` lanes, `per_lane` positions each.
+    fn spread(rows: usize, lane_count: usize) -> (Vec<usize>, Vec<usize>) {
+        let per_lane = rows / lane_count;
+        let mut positions = Vec::with_capacity(rows);
+        let mut row_lanes = Vec::with_capacity(rows);
+        for lane in 0..lane_count {
+            for position in 0..per_lane {
+                positions.push(position);
+                row_lanes.push(lane);
+            }
+        }
+        (positions, row_lanes)
+    }
+
+    #[test]
+    fn row_mask_covers_the_64_bit_edges() {
+        assert_eq!(row_mask(1).unwrap(), 1);
+        assert_eq!(row_mask(2).unwrap(), 3);
+        assert_eq!(row_mask(63).unwrap(), (1u64 << 63) - 1);
+        assert_eq!(row_mask(64).unwrap(), u64::MAX);
+        assert!(row_mask(0).is_err());
+        assert!(row_mask(65).is_err());
+    }
+
+    #[test]
+    fn geometry_validates_the_kv_against_the_slot_count_not_the_workspace() {
+        // A 64-row workspace with four decode slots: the KV arena holds
+        // exactly four lanes. The workspace budget no longer equates with
+        // the physical lane count.
+        let (positions, row_lanes) = spread(64, 4);
+        assert!(validate_row_geometry(64, 64, 2048, 4, 4 * 2048, &positions, &row_lanes).is_ok());
+        // The old geometry (arena sized from the workspace rows) is refused.
+        assert!(validate_row_geometry(64, 64, 2048, 4, 64 * 2048, &positions, &row_lanes).is_err());
+        // A 32-row workspace over the same four slots is equally valid.
+        let (positions, row_lanes) = spread(32, 4);
+        assert!(validate_row_geometry(32, 32, 2048, 4, 4 * 2048, &positions, &row_lanes).is_ok());
+    }
+
+    #[test]
+    fn geometry_bounds_rows_against_the_slots_and_the_workspace() {
+        let (positions, row_lanes) = spread(8, 4);
+        // Lane 4 is outside four slots even though a 64-row workspace is larger.
+        let mut bad_lanes = row_lanes.clone();
+        bad_lanes[0] = 4;
+        assert!(validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &positions, &bad_lanes).is_err());
+        // The last slot at the last position is inside.
+        let mut last = positions.clone();
+        let mut last_lanes = row_lanes.clone();
+        last[0] = 2047;
+        last_lanes[0] = 3;
+        assert!(validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &last, &last_lanes).is_ok());
+        // More rows than the workspace budget holds.
+        assert!(validate_row_geometry(8, 4, 2048, 4, 4 * 2048, &positions, &row_lanes).is_err());
+        // No rows, too many rows, no slots, too many slots.
+        assert!(validate_row_geometry(0, 64, 2048, 4, 4 * 2048, &[], &[]).is_err());
+        assert!(validate_row_geometry(65, 64, 2048, 4, 4 * 2048, &positions, &row_lanes).is_err());
+        assert!(validate_row_geometry(8, 64, 2048, 0, 4 * 2048, &positions, &row_lanes).is_err());
+        assert!(validate_row_geometry(8, 64, 2048, 65, 4 * 2048, &positions, &row_lanes).is_err());
+        // A capacity that does not divide the arena, and an empty arena.
+        assert!(
+            validate_row_geometry(8, 64, 2048, 4, 4 * 2048 + 1, &positions, &row_lanes).is_err()
+        );
+        assert!(validate_row_geometry(8, 64, 2048, 4, 0, &positions, &row_lanes).is_err());
+        // A row map that does not match the row count.
+        assert!(
+            validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &positions[..7], &row_lanes).is_err()
+        );
+    }
+
+    #[test]
+    fn geometry_keeps_unique_positions_and_causal_bounds() {
+        let (positions, row_lanes) = spread(8, 4);
+        // The same lane at different positions is fine (repeated lanes).
+        assert!(validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &positions, &row_lanes).is_ok());
+        // The same (lane, position) twice is refused.
+        let mut repeated = positions.clone();
+        repeated[1] = repeated[0];
+        let mut repeated_lanes = row_lanes.clone();
+        repeated_lanes[1] = repeated_lanes[0];
+        assert!(
+            validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &repeated, &repeated_lanes).is_err()
+        );
+        // A position at the lane capacity is outside (causal bound).
+        let mut out_of_range = positions.clone();
+        out_of_range[0] = 2048;
+        assert!(
+            validate_row_geometry(8, 64, 2048, 4, 4 * 2048, &out_of_range, &row_lanes).is_err()
+        );
+    }
 }
