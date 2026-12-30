@@ -9243,7 +9243,6 @@ pub(crate) struct DflashWindowArgs<'a> {
     pub pld_spine: Option<&'a [u32]>,
     pub repeat_penalty: f32,
     pub repeat_window: usize,
-    pub max_accept: Option<usize>,
 }
 
 /// What the draft of a singleton DFlash window stages for its verify,
@@ -9348,19 +9347,16 @@ pub fn spec_step_dflash_with_railgun_parts(
         pld_spine,
         repeat_penalty,
         repeat_window,
-        max_accept,
     };
     let mut w = dflash_window_draft(gpu, target, &mut o, &a, rng_state, lookup, railgun.as_mut())?;
     let v = dflash_window_verify(gpu, target, &mut o, position, &mut w)?;
+    // `usize::MAX`: no remaining-budget cap.
+    let max_accept = max_accept.unwrap_or(usize::MAX);
     let (accept, bonus) = if w.use_temp_sampling {
-        dflash_window_accept_sampled(gpu, o.verify_scratch, &a, rng_state, &mut w, &v)?
+        dflash_window_accept_sampled(gpu, o.verify_scratch, &a, max_accept, rng_state, &mut w, &v)?
     } else {
         let picks = dflash_window_greedy_picks(&w, &v, &a);
-        hipfire_runtime::dflash_window::accept_greedy_capped(
-            &w.block[1..],
-            &picks,
-            max_accept.unwrap_or(usize::MAX),
-        )
+        hipfire_runtime::dflash_window::accept_greedy_capped(&w.block[1..], &picks, max_accept)
     };
     dflash_window_commit(
         gpu,
@@ -10490,7 +10486,7 @@ pub(crate) fn dflash_window_verify(
 }
 
 /// The sampled accept of a singleton DFlash window: the accepted drafts (at
-/// most `max_accept`) and the bonus.
+/// most `max_accept`; `usize::MAX` = no remaining-budget cap) and the bonus.
 ///
 /// Rejection sampling (temp > 0):
 ///   For each i in 0..B-1:
@@ -10505,6 +10501,7 @@ pub(crate) fn dflash_window_accept_sampled(
     gpu: &mut Gpu,
     verify_scratch: &VerifyScratch,
     a: &DflashWindowArgs<'_>,
+    max_accept: usize,
     rng_state: &mut u64,
     w: &mut DflashWindowWork,
     v: &DflashWindowVerified,
@@ -10514,7 +10511,6 @@ pub(crate) fn dflash_window_accept_sampled(
         top_p,
         top_k,
         cactus_delta,
-        max_accept,
         ..
     } = *a;
     let (b, vocab, selector_mode) = (w.b, w.vocab, w.selector_mode);
@@ -10538,7 +10534,7 @@ pub(crate) fn dflash_window_accept_sampled(
         // GPU chain_accept only returns the final boundary draw — when the
         // remaining budget can bind mid-window, force the host path so we can
         // clamp accept_len and re-draw the boundary sample from the target row.
-        let budget_binds = matches!(max_accept, Some(m) if m < b - 1);
+        let budget_binds = max_accept < b - 1;
         let gpu_accept = !selector_mode
             && !budget_binds
             && c8_draft_probs_dev.is_some()
@@ -10575,7 +10571,7 @@ pub(crate) fn dflash_window_accept_sampled(
                         top_k,
                         cactus_delta,
                     },
-                    max_accept.unwrap_or(usize::MAX),
+                    max_accept,
                     rng_state,
                     &mut *verify_scratch
                         .device_accept
@@ -10703,7 +10699,7 @@ pub(crate) fn dflash_window_accept_sampled(
                     top_k,
                     cactus_delta,
                 },
-                max_accept.unwrap_or(usize::MAX),
+                max_accept,
                 rng_state,
                 &mut target_probs,
             );

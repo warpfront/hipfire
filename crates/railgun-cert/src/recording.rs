@@ -1212,7 +1212,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "dflash-gfx1100-snapshot-overlap",
         predicates: &[IsRecording, G0Observing, CaptureMode],
-        condition: "spec_step_dflash_with_railgun: exact gfx1100 dense B16 H5120/V248320, selector R256/K16 and MQ4V2 target head, full context, no admitted PM4, phase profiling, recording/G0/capture or FP8/IU4 scope",
+        condition: "dflash_window_draft (singleton DFlash window and spec_step_dflash_with_railgun): exact gfx1100 dense B16 H5120/V248320, selector R256/K16 and MQ4V2 target head, full context, no admitted PM4, phase profiling, recording/G0/capture or FP8/IU4 scope",
         effect: LaunchMechanism,
         switches: "eager: enqueue the existing bulk DN save after the incumbent stream-ordered readback, overlap CPU scoring and drain before lookup/verify; otherwise retain the incumbent synchronous save",
         kernels: &[],

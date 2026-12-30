@@ -2907,9 +2907,6 @@ impl DflashWindowSteps for SingletonWindowSteps<'_> {
             pld_spine: None,
             repeat_penalty: 1.0,
             repeat_window: 0,
-            // The policy passes the cap to the accept (`accept_sampled`
-            // and its greedy cap); the draft does not read it.
-            max_accept: None,
         };
         self.call_t0 = ran.is_some().then(std::time::Instant::now);
         let probe = self.probe;
@@ -2977,16 +2974,14 @@ impl DflashWindowSteps for SingletonWindowSteps<'_> {
         _block: &[u32],
         max_accept: usize,
     ) -> Result<(usize, u32), String> {
-        let a = DflashWindowArgs {
-            max_accept: Some(max_accept),
-            ..Self::staged(self.args, "accept")?
-        };
+        let a = Self::staged(self.args, "accept")?;
         let work = Self::staged(self.work.as_mut(), "accept")?;
         let verified = Self::staged(self.verified.as_ref(), "accept")?;
         let decision = dflash_window_accept_sampled(
             gpu,
             &self.df.verify_scratch,
             &a,
+            max_accept,
             self.rng_state,
             work,
             verified,

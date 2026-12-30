@@ -12,7 +12,8 @@
   lookup splice, n-gram override), verify (DeltaNet snapshot, GDN tape,
   retained-PM4 retry), greedy picks, sampled accept and commit (hidden
   scatter, GDN replay). `spec_step_dflash` calls the same operations. The
-  sampled accept takes its cap from the policy only. Muse Glimmer keeps
+  sampled accept takes its cap as an explicit argument: the singleton passes
+  the policy cap, the fused `spec_step_dflash` its caller's. Muse Glimmer keeps
   `DflashWindow` (`EmitCap::WholeBlock`, `ChainSampled`, producer floor);
   `DflashWindowOps` is split into `DflashWindowSteps` (the window operations)
   and `DflashWindowOps` (prefill and AR step). The Qwen3.5 driver floor
