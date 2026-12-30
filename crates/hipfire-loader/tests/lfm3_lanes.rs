@@ -72,17 +72,29 @@ fn assert_logits_equal(actual: &[f32], expected: &[f32], label: &str) {
     );
 }
 
+/// The shared-row comparison a tolerance applies to. Same-input pairs (abort
+/// and reuse, layout repeats) drift far less than the 203/204 sampled pair,
+/// whose lanes run different inputs through one shared forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedPair {
+    SameInput,
+    SampledPair,
+}
+
 fn assert_logits_close(
     actual: &[f32],
     expected: &[f32],
     label: &str,
     exact: hipfire_config::LaneRowExact,
+    pair: SharedPair,
 ) {
     // Keep about 8% above each schedule's observed maxima. The sampled pair
-    // has different inputs; its larger errors must not weaken the off-mode gate.
-    let (peak_limit, rms_limit) = match exact {
-        hipfire_config::LaneRowExact::Off => (0.20, 0.032), // HIPF-2101: 0.185253 / 0.029510
-        _ => (0.375, 0.040),                                // HIPF-2120: 0.344984 / 0.037005
+    // has different inputs; its larger errors must not weaken the off-mode
+    // gate or the same-input pairs.
+    let (peak_limit, rms_limit) = match (exact, pair) {
+        (hipfire_config::LaneRowExact::Off, _) => (0.20, 0.032), // HIPF-2101: 0.185253 / 0.029510
+        (_, SharedPair::SameInput) => (0.20, 0.032), // HIPF-2120 abort/reuse: 0.019961 / 0.002925
+        (_, SharedPair::SampledPair) => (0.375, 0.040), // HIPF-2120 203/204: 0.344983 / 0.037005
     };
     assert_eq!(actual.len(), expected.len(), "{label}: logits width");
     let mut max_abs = 0.0_f32;
@@ -260,6 +272,7 @@ fn step_rows(
     lanes: &mut [OracleLane],
     inputs: &[(u64, u32)],
     exact: hipfire_config::LaneRowExact,
+    pair: SharedPair,
     commit: usize,
 ) -> Result<Vec<(u64, DecodeOut)>, String> {
     let rows: Vec<_> = inputs
@@ -294,7 +307,9 @@ fn step_rows(
             DecodeOut::Logits(actual) if row_exact => {
                 assert_logits_equal(actual, &expected, &label)
             }
-            DecodeOut::Logits(actual) => assert_logits_close(actual, &expected, &label, exact),
+            DecodeOut::Logits(actual) => {
+                assert_logits_close(actual, &expected, &label, exact, pair)
+            }
             DecodeOut::Top1(actual) => assert_eq!(*actual, argmax(&expected), "{label}: Top1"),
             DecodeOut::Device => return Err(format!("tag {tag}: unexpected device output")),
         }
@@ -362,7 +377,15 @@ fn prove_abort_reuse(
             LanePick::SampledLogits,
         )?,
     ];
-    step_rows(bundle, gpus, &mut lanes, &[(81, 51), (83, 53)], exact, 0)?;
+    step_rows(
+        bundle,
+        gpus,
+        &mut lanes,
+        &[(81, 51), (83, 53)],
+        exact,
+        SharedPair::SameInput,
+        0,
+    )?;
 
     discard_lane(bundle, gpus, &mut lanes, 81);
     lanes.push(begin_lane(
@@ -392,6 +415,7 @@ fn prove_abort_reuse(
             &mut lanes,
             &[(85, input), (84, input)],
             exact,
+            SharedPair::SameInput,
             commit + 1,
         )?;
         let control = outputs.iter().find(|(tag, _)| *tag == 85).unwrap();
@@ -433,11 +457,16 @@ fn prove_abort_reuse(
             panic!("expected exact continuation logits");
         };
         assert!(shared.iter().all(|v| v.is_finite()));
+        let logits_differ = shared.len() != expected.len()
+            || shared
+                .iter()
+                .zip(expected.iter())
+                .any(|(a, b)| a.to_bits() != b.to_bits());
         MeshLanes::unpark(bundle, gpus, 85, &tokens, None).map_err(|error| error.to_string())?;
         let gpu = &gpus.devices[0];
         eprintln!(
             "shared continuation differs from cold: logits={}, KV+conv={}",
-            shared != &expected,
+            logits_differ,
             state_digest(gpu, &bundle.state) != state_digest(gpu, &lane.reference)
         );
         MeshLanes::free_lane(bundle, lane.tag);
@@ -542,6 +571,7 @@ fn run_shared_repeat(
         &mut lanes,
         &[(peer_tag, input_at(peer_tag, 0))],
         exact,
+        SharedPair::SameInput,
         0,
     )?;
 
@@ -556,7 +586,15 @@ fn run_shared_repeat(
             let short_tag = 300 + (tracked_position - 255) as u64;
             inputs.push((short_tag, input_at(short_tag, 0)));
         }
-        let outputs = step_rows(bundle, gpus, &mut lanes, &inputs, exact, commit + 1)?;
+        let outputs = step_rows(
+            bundle,
+            gpus,
+            &mut lanes,
+            &inputs,
+            exact,
+            SharedPair::SameInput,
+            commit + 1,
+        )?;
         let (_, output) = outputs.iter().find(|(tag, _)| *tag == 100).unwrap();
         let DecodeOut::Logits(row) = output else {
             panic!("tracked lane must return logits");
@@ -628,6 +666,7 @@ fn prove_committed_cold_replay(
             &mut lanes,
             &[(tag, input_at(tag, commit)), (401, input_at(401, commit))],
             exact,
+            SharedPair::SameInput,
             commit,
         )?;
     }
@@ -654,6 +693,7 @@ fn prove_committed_cold_replay(
             &mut lanes,
             &[(tag, input_at(tag, next)), (401, input_at(401, next))],
             exact,
+            SharedPair::SameInput,
             next,
         )?;
         assert!(matches!(outputs[0].1, DecodeOut::Logits(_)));
@@ -705,6 +745,7 @@ fn run_exact_singleton(
                 (204, input_at(204, commit)),
             ],
             exact,
+            SharedPair::SampledPair,
             commit,
         )?;
     }
@@ -862,7 +903,7 @@ fn decode_step_close(
     let DecodeOut::Logits(row) = out else {
         return Err(format!("{label}: expected logits"));
     };
-    assert_logits_close(&row, &expected, label, exact);
+    assert_logits_close(&row, &expected, label, exact, SharedPair::SameInput);
     assert_eq!(argmax(&row), argmax(&expected), "{label}: greedy token");
     Ok(argmax(&expected))
 }
@@ -964,6 +1005,7 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
         &expected_logits,
         "chunked prefill logits",
         exact,
+        SharedPair::SameInput,
     );
     assert_eq!(
         argmax(&actual_logits),
@@ -1041,6 +1083,7 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
                 &expecteds[i],
                 &format!("joint prefill lane {i} logits"),
                 exact,
+                SharedPair::SameInput,
             );
             assert_eq!(
                 argmax(row),
