@@ -24,12 +24,25 @@
 //! `produce_prefill_route` to the batched kernel fails here on hardware.
 //!
 //! `#[ignore]`d: needs gfx1151 and the North-Mini-Code fixture named by
-//! `HIPFIRE_COHERE2MOE_MODEL`. On halo, gfx1151 is device 1; hold the GPU lock:
+//! `HIPFIRE_COHERE2MOE_MODEL`. On halo, gfx1151 is device 1. Build first,
+//! without the lock (a build must not hold the GPU):
 //!
 //! ```text
-//! flock ~/.halo-gpu.lock env HIPFIRE_DEVICES=1 ROCR_VISIBLE_DEVICES=1 \
-//!   RUST_MIN_STACK=33554432 \
-//!   HIPFIRE_COHERE2MOE_MODEL=$HOME/.hipfire/models/north-mini-code-1.0.mq4.hfq \
+//! cargo test --release -p hipfire-arch-cohere2moe --lib --no-run
+//! ```
+//!
+//! Then run the test in one hold of `halo-gpu-run` (the old
+//! `flock ~/.halo-gpu.lock` path is closed since HIPF-1072 and exits 66).
+//! From a multica-wrapped shell, unset the wrapper env first; it segfaulted
+//! every GPU process in the unsanitized HIPF-1999 attempts:
+//!
+//! ```text
+//! env -u LD_LIBRARY_PATH -u HIP_PATH -u HIPFIRE_HIPCC_EXTRA_FLAGS \
+//!   -u NIX_LD -u NIX_LD_LIBRARY_PATH -u ROCM_PATH -u HIP_CLANG_PATH \
+//!   -u HSA_PATH -u DEVICE_LIB_PATH \
+//!   /run/current-system/sw/bin/bash ~/.local/bin/halo-gpu-run \
+//!   --issue HIPF-2136 --class short --device gfx1151 --phase s3-ties -- \
+//!   env HIPFIRE_COHERE2MOE_MODEL=$HOME/.hipfire/models/north-mini-code-1.0.mq4.hfq \
 //!   cargo test --release -p hipfire-arch-cohere2moe --lib \
 //!   rows_exact_ties_hw -- --ignored --nocapture
 //! ```
@@ -48,6 +61,7 @@ use std::sync::atomic::Ordering;
 struct Out {
     ids: Vec<i32>,
     w: Vec<f32>,
+    h: Vec<f32>,
 }
 
 fn put(gpu: &mut Gpu, t: &GpuTensor, v: &[f32]) -> Result<(), String> {
@@ -117,6 +131,7 @@ fn decode_row(
         w: gpu
             .download_f32(&st.topk_weights)
             .map_err(|e| e.to_string())?,
+        h: gpu.download_f32(&st.h).map_err(|e| e.to_string())?,
     })
 }
 
@@ -155,7 +170,9 @@ fn prefill(
     let router_logits = gpu
         .alloc_tensor(&[n, n_exp], DType::F32)
         .map_err(|e| format!("alloc: {e:?}"))?;
-    let topk_idx = f32t(gpu, n * k_top)?;
+    // Killer K1: a Raw index tensor (the Qwen4 convention, 4 bytes per id) so
+    // the S1 call site is exercised: `sub_offset` views would overlap here.
+    let topk_idx = raw(gpu, n * k_top * 4)?;
     let topk_w = f32t(gpu, n * k_top)?;
     let gate = f32t(gpu, n * k_top * mi)?;
     let up = f32t(gpu, n * k_top * mi)?;
@@ -177,6 +194,10 @@ fn prefill(
         .map_err(|e| format!("alloc: {e:?}"))?;
     put(gpu, &normed, x)?;
     put(gpu, &h, &vec![0.0; n * hidden])?;
+    // Killer K3: sentinels, so a row the top-k loop skips fails by design.
+    gpu.memcpy_htod_auto(&topk_idx.buf, &vec![0xFFu8; n * k_top * 4])
+        .map_err(|e| format!("htod: {e:?}"))?;
+    put(gpu, &topk_w, &vec![f32::NAN; n * k_top])?;
     ROWS_EXACT_POLICY_OVERRIDE.store(rows_exact, Ordering::Relaxed);
     let res = (|| -> Result<(), String> {
         let b = Bufs {
@@ -227,8 +248,14 @@ fn prefill(
     ROWS_EXACT_POLICY_OVERRIDE.store(false, Ordering::Relaxed);
     res?;
     let out = Out {
-        ids: ids(&gpu.download_f32(&topk_idx).map_err(|e| e.to_string())?),
+        ids: gpu
+            .download_raw_bytes(&topk_idx)
+            .map_err(|e| e.to_string())?
+            .chunks_exact(4)
+            .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
         w: gpu.download_f32(&topk_w).map_err(|e| e.to_string())?,
+        h: gpu.download_f32(&h).map_err(|e| e.to_string())?,
     };
     let scores = gpu
         .download_f32(&router_logits)
@@ -310,16 +337,18 @@ fn synthetic_t1_router(n_exp: usize, hidden: usize) -> Vec<u8> {
 #[test]
 #[ignore = "needs gfx1151 and HIPFIRE_COHERE2MOE_MODEL (North-Mini-Code .hfq)"]
 fn seal_rows_exact_matches_per_row_decode_on_tied_rows() {
-    // A North load needs far more than libtest's default 2 MiB test-thread
-    // stack (std's worker-thread default, measured via /proc/self/maps): the
-    // repo's own hardware tests set RUST_MIN_STACK=33554432 for model loads
-    // (crates/hipfire-arch-qwen4/tests/dev_mtp_hw.rs), and an EP2 load once
-    // overflowed 2 MiB worker stacks outright (CHANGELOG, Flash-Next EP2).
-    // Pele's standalone HIPF-1985 probe loaded this same fixture on the 8 MiB
-    // main thread; under cargo test the identical load SIGSEGVs on the 2 MiB
-    // test thread (HIPF-1999 hardware attempts 1 and 2, both inside
-    // Cohere2MoeWeights::load). Run the body on an explicit 64 MiB thread so
-    // the test is robust however it is invoked.
+    // The body runs on an explicit 64 MiB thread as a precaution only: a
+    // North load needs more than libtest's default 2 MiB test-thread stack
+    // (the repo's own hardware tests set RUST_MIN_STACK=33554432 for model
+    // loads, crates/hipfire-arch-qwen4/tests/dev_mtp_hw.rs, and an EP2 load
+    // once overflowed 2 MiB worker stacks outright, CHANGELOG Flash-Next
+    // EP2). The SIGSEGVs of the HIPF-1999 hardware attempts 1-4 were not a
+    // stack overflow: attempt 3 already ran on this 64 MiB thread with
+    // RUST_MIN_STACK set and still crashed. The cause was the runtime
+    // wrapper's injected environment (LD_LIBRARY_PATH, HIP_PATH,
+    // HIPFIRE_HIPCC_EXTRA_FLAGS, NIX_LD), which segfaulted every GPU process
+    // in the unsanitized runs, including a known-good control binary; the
+    // passing run used a sanitized env (receipt on HIPF-1999, 2026-12-30).
     let handle = std::thread::Builder::new()
         .name("s3-ties".to_string())
         .stack_size(64 * 1024 * 1024)
@@ -357,9 +386,11 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
     let weights = Cohere2MoeWeights::load(&mut hfq, &cfg, &mut gpu).expect("weights load");
     eprintln!("[s3] weights load ok ({:.1}s)", t0.elapsed().as_secs_f64());
     // Small explicit max_seq: the default (min(500000, 32768) = 32768) sizes
-    // the KV cache for a 500k-context model; the first hardware attempt
-    // died with SIGSEGV somewhere in load/state with no test output, and a
-    // 32768-slot q8 KV cache over 49 layers is the dominant allocation.
+    // the KV cache for a 500k-context model, and a 32768-slot q8 KV cache
+    // over 49 layers is the dominant allocation; 256 keeps the state small
+    // for this test. This is not a SIGSEGV workaround: the HIPF-1999 attempts
+    // died from the wrapper env, not from this allocation (see the thread
+    // comment above).
     let max_seq = 256usize;
     let st = Cohere2MoeState::new_with_max_seq(&mut gpu, &cfg, max_seq).expect("state");
     eprintln!(
@@ -463,7 +494,8 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
         // the router input directly.
         let mut x1 = vec![0.0f32; n * hidden];
         for r in 0..n {
-            x1[r * hidden] = 2.0;
+            // Killer K2: distinct rows (2.0, 3.0), so a row mix-up is visible.
+            x1[r * hidden] = 2.0 + r as f32;
         }
         let result = (|| -> Result<(), String> {
             let mut refs1 = Vec::with_capacity(n);
@@ -516,6 +548,8 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
             let (ctl1, _) = prefill(&mut gpu, &cfg, &weights, &st, l, &x1, n, false)?;
             let (di_ctl1, _) = compare(&refs1, &ctl1, k_top);
             eprintln!("T1 layer {l}: control arm id diffs vs decode: {di_ctl1}");
+            // Killer K4: the T1 control must see the eighth-slot tie too.
+            assert!(di_ctl1 > 0, "T1 layer {l}: control arm must differ");
             Ok(())
         })();
         // Restore the real router whatever the outcome.
@@ -526,6 +560,53 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
             t0.elapsed().as_secs_f64()
         );
         result.expect("T1 arm");
+
+        // ---- Killer K5: distinct random rows through the real router ----
+        // Pele's HIPF-1985 seal_probe measured 0 id/weight/h diffs for
+        // RowsExact on random rows at n = 1..16; this case makes the router
+        // half (gemv_q8_0_rows_exact) and the FFN output visible.
+        let nr = 3usize;
+        let mut s = 0x5EED_0000_u64 + l as u64;
+        let xr: Vec<f32> = (0..nr * hidden)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let refs_r: Vec<Out> = (0..nr)
+            .map(|r| {
+                decode_row(
+                    &mut gpu,
+                    &cfg,
+                    &weights,
+                    &st,
+                    l,
+                    &xr[r * hidden..(r + 1) * hidden],
+                )
+                .expect("decode row")
+            })
+            .collect();
+        let (rxr, _) =
+            prefill(&mut gpu, &cfg, &weights, &st, l, &xr, nr, true).expect("rand prefill");
+        let (di, dw) = compare(&refs_r, &rxr, k_top);
+        let dh: usize = refs_r
+            .iter()
+            .enumerate()
+            .map(|(r, rf)| {
+                rf.h.iter()
+                    .zip(&rxr.h[r * hidden..(r + 1) * hidden])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            })
+            .sum();
+        eprintln!("[s3] layer {l}: rand n={nr} diffs ids {di} w {dw} h {dh}");
+        assert_eq!(
+            (di, dw, dh),
+            (0, 0, 0),
+            "rand layer {l}: RowsExact must be bitwise the per-row decode route"
+        );
     }
     eprintln!("[s3] all layers done ({:.1}s)", t0.elapsed().as_secs_f64());
 }

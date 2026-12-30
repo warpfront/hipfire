@@ -10298,7 +10298,8 @@ mod tests {
     #[test]
     fn rows_exact_topk_row_views_step_by_four_bytes_whatever_the_dtype() {
         use crate::families::moe::MoeQ8RouterPolicy;
-        let (n_exp, k_top) = (8usize, 8usize);
+        // Killer K6: n_exp != k_top, so a scores stride of k_top is visible.
+        let (n_exp, k_top) = (16usize, 8usize);
         for (name, dtype) in [("Raw", DType::Raw), ("F32", DType::F32)] {
             let idx = live_tensor(0xD0_0000, 2 * k_top * 4, &[2 * k_top], dtype);
             let scores = f32_elems(0xD1_0000, 2 * n_exp);
