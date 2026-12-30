@@ -5,7 +5,7 @@
 //! NemoChonk wire protocol, prompt rendering and engine-loop entry
 //! (`GenerationRoute::NemochonkAr`, arch_id 27).
 
-use super::chatml::{Host, ProtocolEmit, WireProtocol};
+use super::chatml::{Finished, Host, ProtocolEmit, WireProtocol};
 use super::run::Outcome;
 use super::{DoneMetrics, Emit, Verdict};
 use crate::ar::GenerationRoute;
@@ -307,8 +307,10 @@ impl Emit for NemochonkEmit<'_> {
 }
 
 impl ProtocolEmit for NemochonkEmit<'_> {
-    fn finish(&mut self, length: bool) -> Result<(&'static str, Vec<ToolCall>), String> {
-        self.stream.finish(self.host.out, self.host.id, length)
+    fn finish(&mut self, length: bool) -> Finished {
+        self.stream
+            .finish(self.host.out, self.host.id, length)
+            .map_err(|e| (e, "gpu"))
     }
 
     fn out(&mut self) -> &mut Stdout {
