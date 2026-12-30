@@ -2297,7 +2297,7 @@ uses ambient variables in engine hot paths.
 | `tp_use_rccl` | `hardware.tp_use_rccl` | `HIPFIRE_TP_USE_RCCL` | unset → RCCL default on; `0`/`false` opt out |
 | `ngram_loop_threshold` | `generation.loop_guard_threshold` | `HIPFIRE_NGRAM_LOOP_THRESHOLD` | **0 (off)** |
 | `ngram_window` | `generation.loop_guard_window` | `HIPFIRE_NGRAM_WINDOW` | 256 |
-| `engine_loop` | `generation.engine_loop` | `HIPFIRE_ENGINE_LOOP` | `auto` (engine for Qwen4 Flash-Next, Gemma 4, Maple-Preview, LFM2.5 text and single-device Muse Glimmer AR without a DFlash drafter, each on gfx1151 only, the gfx1151 DeepSeek V4 Flash MQ2R AR route above, Qwen2 AR without a speculator, and dots-ocr text AR without a speculator; dots-ocr image requests require explicit `engine`; the speculative turns of a Muse Glimmer 1.5 DFlash-2 load run the engine spec loop under every value); `engine` opts every allowlisted route in; `legacy` opts out |
+| `engine_loop` | `generation.engine_loop` | `HIPFIRE_ENGINE_LOOP` | `auto` (engine for Qwen4 Flash-Next and Gemma 4 on every arch; Maple-Preview, LFM2.5 text and single-device Muse Glimmer AR without a DFlash drafter on gfx1151 only; the gfx1151 DeepSeek V4 Flash MQ2R AR route above, Qwen2 AR without a speculator, and dots-ocr text AR without a speculator; dots-ocr image requests require explicit `engine`; the speculative turns of a Muse Glimmer 1.5 DFlash-2 load run the engine spec loop under every value); `engine` opts every allowlisted route in; `legacy` opts out |
 | `ngram_draft` | `speculation.ngram` | `HIPFIRE_NGRAM_DRAFT` | off |
 | `ngram_k` | `speculation.ngram_k` | `HIPFIRE_NGRAM_DRAFT_K` | 12 |
 | `ngram_min_count` | `speculation.ngram_min_count` | `HIPFIRE_NGRAM_MIN_COUNT` | 2 |

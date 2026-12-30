@@ -395,7 +395,8 @@ fn qwen35_auto_text(
 /// - the 1.5 DFlash-2 speculator: its window lanes have not passed the lane
 ///   gate (HIPF-1364); its speculative turns run the engine spec loop under
 ///   every `generation.engine_loop` value (HIPF-1623), its AR turns keep legacy;
-/// - several devices: no Glimmer lane receipt (the carrier refuses `pp` > 1).
+/// - several devices: no Glimmer lane receipt (the carrier refuses `pp`, `tp`
+///   or `ep` > 1).
 ///
 /// Another GPU arch has no Glimmer lane receipt ([`auto_runs_engine`]).
 fn glimmer_auto_ar(
