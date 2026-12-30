@@ -213,6 +213,10 @@ impl LaneStateFamily for Lfm3Bundle {
         self.state.max_seq.saturating_sub(1)
     }
 
+    fn prefers_lane_prefill(&self) -> bool {
+        true
+    }
+
     fn prefill_joint_lanes(
         &mut self,
         gpu: &mut Gpu,
