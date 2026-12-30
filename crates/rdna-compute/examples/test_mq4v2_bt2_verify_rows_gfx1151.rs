@@ -37,8 +37,8 @@
 //
 // On any other arch the harness SKIPs cleanly (exit 0, no GPU work).
 //
-// Run under the halo gfx1151 lock:
-//   cargo run -p rdna-compute --release --example test_mq4v2_bt2_verify_rows_gfx1151
+// Run under the halo gfx1151 lock (lab-gated example):
+//   cargo run -p rdna-compute --release --features lab --example test_mq4v2_bt2_verify_rows_gfx1151
 
 use rdna_compute::kv_slots::half_from_f32;
 use rdna_compute::{DType, Gpu};

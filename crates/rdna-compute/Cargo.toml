@@ -1497,3 +1497,8 @@ required-features = ["lab"]
 [[example]]
 name = "muse_rm2_probe"
 required-features = ["lab"]
+
+# HIPF-1670 BT2 verify-row parity harness (exact gfx1151); run with --features lab.
+[[example]]
+name = "test_mq4v2_bt2_verify_rows_gfx1151"
+required-features = ["lab"]
