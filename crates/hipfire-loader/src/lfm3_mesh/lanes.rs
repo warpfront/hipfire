@@ -8,7 +8,7 @@ use crate::{lfm3, Lfm3Bundle};
 use hipfire_config::LaneRowExact;
 use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily, LaneStore};
 use hipfire_runtime::llama::EmbeddingFormat;
-use hipfire_runtime::mesh_family::{LaneRows, LaneSlots, LaneTransferError};
+use hipfire_runtime::mesh_family::{DecodeOut, LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::{executor::Result, Gpus};
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{SpecTarget, Speculator};
@@ -204,6 +204,82 @@ impl LaneStateFamily for Lfm3Bundle {
 
     fn keeps_records(&self) -> bool {
         true
+    }
+
+    /// Cold prompts prefill into their own lanes in joint chunks. The
+    /// runtime admits this only with `serve.batch_exact` off; exact modes
+    /// keep the singleton prefill cadence.
+    fn joint_prompt_rows(&self) -> usize {
+        self.state.max_seq.saturating_sub(1)
+    }
+
+    fn prefill_joint_lanes(
+        &mut self,
+        gpu: &mut Gpu,
+        slots: &LaneSlots,
+        lanes: &[(usize, &[u32])],
+        top1: bool,
+    ) -> std::result::Result<Vec<DecodeOut>, LaneTransferError> {
+        // Validate every input before any GPU state moves: a refusal here
+        // keeps the prompts queued for the resident prefill.
+        if !slots.arenas.is_empty() || slots.lane_capacity != self.state.max_seq {
+            return Err(LaneTransferError::Refused(
+                "lfm3 joint prefill expects empty slot arenas at resident KV capacity".into(),
+            ));
+        }
+        if lanes.is_empty() {
+            return Err(LaneTransferError::Refused(
+                "lfm3 joint prefill has no prompts".into(),
+            ));
+        }
+        {
+            let lane_state = self
+                .lane_state
+                .as_ref()
+                .ok_or_else(|| LaneTransferError::Refused("no lfm3 lane state staged".into()))?;
+            for &(slot, prompt) in lanes {
+                if slot >= lane_state.lane_count() {
+                    return Err(LaneTransferError::Refused(format!(
+                        "lfm3 joint prefill slot {slot} is not staged"
+                    )));
+                }
+                if prompt.is_empty() || prompt.len() > slots.lane_capacity {
+                    return Err(LaneTransferError::Refused(format!(
+                        "lfm3 joint prefill prompt length {} outside 1..={}",
+                        prompt.len(),
+                        slots.lane_capacity
+                    )));
+                }
+                if prompt.iter().any(|&t| t as usize >= self.config.vocab_size) {
+                    return Err(LaneTransferError::Refused(
+                        "lfm3 joint prefill token outside the vocabulary".into(),
+                    ));
+                }
+            }
+        }
+        if self.prefill_scratch.is_none() {
+            self.prefill_scratch = Some(
+                lfm3::prefill::PrefillScratch::new(gpu, &self.config)
+                    .map_err(LaneTransferError::Refused)?,
+            );
+        }
+        let lane_state = self.lane_state.as_ref().expect("lfm3 lane state staged");
+        let scratch = self
+            .prefill_scratch
+            .as_ref()
+            .expect("lfm3 prefill scratch initialized");
+        // Every error after the first GPU mutation is a transferred failure.
+        lfm3::prefill::prefill_joint(
+            &self.config,
+            &self.weights,
+            lane_state,
+            scratch,
+            gpu,
+            slots.lane_capacity,
+            lanes,
+            top1,
+        )
+        .map_err(LaneTransferError::Transferred)
     }
 
     fn runs_windows(&self) -> bool {

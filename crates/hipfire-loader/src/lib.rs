@@ -1001,6 +1001,8 @@ pub struct Lfm3Bundle {
     pub(crate) last_device_token: Option<u32>,
     pub(crate) lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
     pub(crate) lane_state: Option<lfm3::lanes::LaneState>,
+    /// Lazy scratch of the chunked prefill forward (engine loop only).
+    pub(crate) prefill_scratch: Option<lfm3::prefill::PrefillScratch>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1107,6 +1109,9 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         hipfire_runtime::lane_store::LaneStateFamily::free_lane_state(&mut b, gpu);
         if let Some(store) = b.lane_store {
             store.free_gpu(gpu);
+        }
+        if let Some(scratch) = b.prefill_scratch.take() {
+            scratch.free_gpu(gpu);
         }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);

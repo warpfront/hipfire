@@ -228,6 +228,26 @@ impl LaneState {
             let _ = gpu.free_tensor(tensor);
         }
     }
+
+    /// Staged lane count. The loader validates joint-prefill slots against it.
+    pub fn lane_count(&self) -> usize {
+        self.max_rows
+    }
+
+    /// Per-lane KV row capacity.
+    pub fn lane_capacity(&self) -> usize {
+        self.lane_capacity
+    }
+
+    /// The lane-major Q8 KV arena the chunked prefill appends into.
+    pub(crate) fn kv_arena(&self) -> &KvCache {
+        &self.kv_arena
+    }
+
+    /// Per-lane conv ring views the chunked prefill advances.
+    pub(crate) fn conv_lanes(&self) -> &[Vec<GpuTensor>] {
+        &self.conv_lanes
+    }
 }
 
 /// Copy the resident request's committed KV and convolution history into a lane.
@@ -395,7 +415,7 @@ fn copy_conv_prefix(gpu: &mut Gpu, dst: &[GpuTensor], src: &[GpuTensor]) -> Resu
     Ok(())
 }
 
-fn full_mask(rows: usize) -> u64 {
+pub(crate) fn full_mask(rows: usize) -> u64 {
     if rows == 64 {
         u64::MAX
     } else {
@@ -877,7 +897,7 @@ fn batched_attention(
     )
 }
 
-fn batched_project(
+pub(crate) fn batched_project(
     gpu: &mut Gpu,
     ctx: &DispatchCtx,
     weight: &WeightTensor,
@@ -973,7 +993,7 @@ fn lane_top1(
     .map_err(|e| format!("lfm3 lane argmax: {e:?}"))
 }
 
-fn i32_bytes(values: &[i32]) -> &[u8] {
+pub(crate) fn i32_bytes(values: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) }
 }
 

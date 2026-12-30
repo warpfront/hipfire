@@ -7,6 +7,7 @@ use hipfire_arch_lfm3::{
     config::MixerKind,
     forward,
     lfm3::{Lfm3State, Mixer},
+    prefill::PREFILL_CHUNK,
 };
 use hipfire_loader::Lfm3Bundle;
 use hipfire_runtime::{
@@ -23,6 +24,13 @@ const MAX_SEQ: usize = 320;
 const LANE_CAPACITY: usize = 5;
 const OFF_COMMITS: usize = 300;
 const EXACT_COMMITS: usize = 256;
+
+// Conv-ring tolerance of the chunked prefill against the singleton replay.
+// Pinned about 8% above the observed maxima (see the eprintln of
+// assert_conv_close); the logits tolerances of assert_logits_close cover the
+// rest of the state through continued decode steps.
+const CONV_PEAK_LIMIT: f32 = 0.5;
+const CONV_RMS_LIMIT: f32 = 0.05;
 
 struct OracleLane {
     tag: u64,
@@ -768,6 +776,357 @@ fn lfm3_lane_oracle_exactness_isolation_and_reuse() -> Result<(), String> {
                 exact,
                 LanePick::SampledLogits,
             )?;
+        }
+    }
+
+    runner.end(request, &mut gpus)?;
+    hipfire_loader::unload_model(model, &mut gpus.devices[0])
+}
+
+/// Replay a prompt token by token on a fresh reference state; returns the
+/// state and the last row's logits.
+fn singleton_prefill(
+    bundle: &Lfm3Bundle,
+    gpus: &mut Gpus,
+    prompt: &[u32],
+) -> Result<(Lfm3State, Vec<f32>), String> {
+    let mut reference = Lfm3State::new_with_max_seq(&mut gpus.devices[0], &bundle.config, MAX_SEQ)?;
+    let mut logits = Vec::new();
+    for (position, &token) in prompt.iter().enumerate() {
+        logits = forward::decode_step(
+            &bundle.config,
+            &bundle.weights,
+            &mut reference,
+            &mut gpus.devices[0],
+            token,
+            position as u32,
+        )?;
+    }
+    Ok((reference, logits))
+}
+
+/// Compare the conv rings of two states elementwise within the pinned
+/// chunked-prefill tolerance.
+fn assert_conv_close(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State, label: &str) {
+    assert_eq!(
+        actual.conv_states.len(),
+        expected.conv_states.len(),
+        "{label}: conv layer count"
+    );
+    let mut max_abs = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    for (a, e) in actual.conv_states.iter().zip(&expected.conv_states) {
+        let av = gpu.download_f32(a).unwrap();
+        let ev = gpu.download_f32(e).unwrap();
+        assert_eq!(av.len(), ev.len(), "{label}: conv ring width");
+        for (&x, &y) in av.iter().zip(&ev) {
+            let error = (x - y).abs();
+            max_abs = max_abs.max(error);
+            sum_sq += f64::from(error).powi(2);
+            count += 1;
+        }
+    }
+    let rms = (sum_sq / count.max(1) as f64).sqrt();
+    eprintln!("{label}: conv max_abs={max_abs:e} rms={rms:e}");
+    assert!(
+        max_abs <= CONV_PEAK_LIMIT && rms <= f64::from(CONV_RMS_LIMIT),
+        "{label}: conv max_abs={max_abs} rms={rms}"
+    );
+}
+
+/// Run one greedy decode step on the engine and on the reference; the logits
+/// must stay within the mode tolerance and the greedy token must match.
+/// Returns the reference's next token.
+fn decode_step_close(
+    bundle: &mut Lfm3Bundle,
+    gpus: &mut Gpus,
+    runner: &mut MeshRunner,
+    request: &MeshRequest,
+    reference: &mut Lfm3State,
+    token: u32,
+    position: usize,
+    exact: hipfire_config::LaneRowExact,
+    label: &str,
+) -> Result<u32, String> {
+    let expected = forward::decode_step(
+        &bundle.config,
+        &bundle.weights,
+        reference,
+        &mut gpus.devices[0],
+        token,
+        position as u32,
+    )?;
+    let (ran, out) = runner.decode_epoch(request, bundle, gpus, Some(token), false, false)?;
+    assert_eq!(ran, token, "{label}: ran token");
+    let DecodeOut::Logits(row) = out else {
+        return Err(format!("{label}: expected logits"));
+    };
+    assert_logits_close(&row, &expected, label, exact);
+    assert_eq!(argmax(&row), argmax(&expected), "{label}: greedy token");
+    Ok(argmax(&expected))
+}
+
+/// Overwrite the first `rows` V rows of every SLIDING attention layer with a
+/// sentinel Q8 block (scale 1.0, value 127). Full-attention layers keep clean
+/// rows: they read every row, so a sentinel there would legitimately change
+/// the logits.
+fn write_v_sentinel_rows(gpus: &Gpus, bundle: &Lfm3Bundle, rows: usize, label: &str) {
+    let mut block = [127u8; 34];
+    block[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // Q8_0 scale = 1 (FP16).
+    let values = block.repeat(rows * (bundle.state.kv.kv_dim / 32));
+    let mut changed = 0;
+    for (index, layer) in bundle.weights.layers.iter().enumerate() {
+        if bundle.config.mixer(index) == MixerKind::SlidingAttention {
+            let Mixer::Attention(attn) = &layer.mixer else {
+                unreachable!()
+            };
+            let cache = &bundle.state.kv.v_gpu[attn.kv_idx];
+            gpus.devices[0]
+                .hip
+                .memcpy_htod(&cache.buf, &values)
+                .unwrap();
+            changed += 1;
+        }
+    }
+    assert!(
+        changed > 0 && !values.is_empty(),
+        "{label}: no sliding layer probed"
+    );
+}
+
+/// Chunked and joint prefill against the cold singleton replay: logits within
+/// the mode tolerance, greedy tokens equal, conv rings within the pinned
+/// tolerance, continued decode equal, and the sliding-window edges respected
+/// (expired-row probe without teeth, oldest-visible probe with teeth).
+#[test]
+#[ignore = "requires gfx1151 and LFM3_MODEL pointing to lfm3-1.7b.mq4p"]
+fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
+    let mut gpu = Gpu::init().unwrap();
+    assert_eq!(gpu.arch, "gfx1151", "this oracle targets gfx1151");
+    let mut model = hipfire_loader::load_model(
+        &std::env::var("LFM3_MODEL").unwrap(),
+        MAX_SEQ,
+        None,
+        None,
+        None,
+        None,
+        1,
+        Default::default(),
+        &mut gpu,
+    )?;
+    let bundle = model.lfm3_mut().expect("LFM3 bundle");
+    let mut gpus = Gpus::single(gpu, bundle.config.num_hidden_layers);
+    bundle
+        .stage_engine_lanes(&mut gpus.devices[0], LANE_CAPACITY, true, None)
+        .expect("LFM3 stages lanes")?;
+    let mut runner = MeshRunner::new(gpus.mesh.clone())?;
+    let request = runner.begin(bundle, &mut gpus)?;
+    let exact = hipfire_config::qwen4_lane_row_exact();
+
+    // A 300-token prompt crosses the 256 sliding-window edge.
+    let prompt: Vec<u32> = (0..300).map(|i| input_at(900, i)).collect();
+    let (mut reference, expected_logits) = singleton_prefill(bundle, &mut gpus, &prompt)?;
+
+    bundle.begin_prompt(&mut gpus, &prompt, 0)?;
+    let mut end = 0;
+    let mut chunks = Vec::new();
+    let mut actual_logits = None;
+    let prefill_start = std::time::Instant::now();
+    while end < prompt.len() {
+        let (done, logits) =
+            runner.prompt_epoch(&request, bundle, &mut gpus, &prompt, PREFILL_CHUNK)?;
+        assert!(done > end, "prompt epoch made no progress");
+        chunks.push(done - end);
+        end = done;
+        if done == prompt.len() {
+            actual_logits = logits;
+        }
+    }
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "chunked prefill: {} tokens in {prefill_ms:.1} ms ({:.3} ms/token, indicative)",
+        prompt.len(),
+        prefill_ms / prompt.len() as f64
+    );
+    if exact == hipfire_config::LaneRowExact::Off {
+        assert_eq!(chunks, [64, 64, 64, 64, 44], "off-mode prefill chunks");
+    } else {
+        assert!(
+            chunks.iter().all(|&chunk| chunk == 1),
+            "exact modes keep the singleton cadence: {chunks:?}"
+        );
+    }
+    let actual_logits = actual_logits.ok_or("chunked prefill returned no logits")?;
+    assert_eq!(bundle.state.n_tokens, prompt.len(), "prefill position");
+    assert_logits_close(
+        &actual_logits,
+        &expected_logits,
+        "chunked prefill logits",
+        exact,
+    );
+    assert_eq!(
+        argmax(&actual_logits),
+        argmax(&expected_logits),
+        "chunked prefill greedy token"
+    );
+    assert_conv_close(
+        &gpus.devices[0],
+        &bundle.state,
+        &reference,
+        "chunked prefill conv",
+    );
+
+    // Continued decode reads the chunk-written KV at every position,
+    // including both window edges.
+    let mut token = argmax(&expected_logits);
+    for step in 0..4 {
+        token = decode_step_close(
+            bundle,
+            &mut gpus,
+            &mut runner,
+            &request,
+            &mut reference,
+            token,
+            prompt.len() + step,
+            exact,
+            &format!("chunked prefill decode step {step}"),
+        )?;
+    }
+    reference.free_gpu(&mut gpus.devices[0]);
+
+    if exact == hipfire_config::LaneRowExact::Off {
+        // Joint prefill: three cold prompts into their own lanes, one shared
+        // forward per chunk. With three active lanes each lane block is 21
+        // rows, so the 256 window edge falls inside a block of the 290-token
+        // prompt.
+        let prompts: Vec<Vec<u32>> = vec![
+            (0..100).map(|i| input_at(910, i)).collect(),
+            (0..290).map(|i| input_at(911, i)).collect(),
+            (0..64).map(|i| input_at(912, i)).collect(),
+        ];
+        let mut references = Vec::new();
+        let mut expecteds = Vec::new();
+        for prompt in &prompts {
+            let (reference, logits) = singleton_prefill(bundle, &mut gpus, prompt)?;
+            references.push(reference);
+            expecteds.push(logits);
+        }
+        let tags = [920u64, 921, 922];
+        let joint: Vec<(u64, &[u32], usize)> = tags
+            .iter()
+            .zip(prompts.iter())
+            .map(|(&tag, prompt)| (tag, prompt.as_slice(), 8))
+            .collect();
+        let outs = {
+            let joint_start = std::time::Instant::now();
+            let outs = MeshLanes::prefill_joint(bundle, &mut gpus, &joint)
+                .map_err(|e| format!("joint prefill: {e:?}"))?;
+            let total: usize = prompts.iter().map(|p| p.len()).sum();
+            let ms = joint_start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "joint prefill: {} prompts, {total} tokens in {ms:.1} ms ({:.3} ms/token, indicative)",
+                prompts.len(),
+                ms / total as f64
+            );
+            outs
+        };
+        assert_eq!(outs.len(), prompts.len(), "joint prefill output count");
+        for (i, out) in outs.iter().enumerate() {
+            let DecodeOut::Logits(row) = out else {
+                return Err(format!("joint prefill lane {i}: expected logits"));
+            };
+            assert_logits_close(
+                row,
+                &expecteds[i],
+                &format!("joint prefill lane {i} logits"),
+                exact,
+            );
+            assert_eq!(
+                argmax(row),
+                argmax(&expecteds[i]),
+                "joint prefill lane {i} greedy token"
+            );
+        }
+
+        // Each lane's state against its cold singleton reference.
+        for (i, &tag) in tags.iter().enumerate() {
+            MeshLanes::unpark(bundle, &mut gpus, tag, &prompts[i], None)
+                .map_err(|e| format!("unpark {tag}: {e:?}"))?;
+            assert_eq!(
+                bundle.state.n_tokens,
+                prompts[i].len(),
+                "joint lane {i} unparked position"
+            );
+            assert_conv_close(
+                &gpus.devices[0],
+                &bundle.state,
+                &references[i],
+                &format!("joint lane {i} conv"),
+            );
+            let mut token = argmax(&expecteds[i]);
+            for step in 0..3 {
+                token = decode_step_close(
+                    bundle,
+                    &mut gpus,
+                    &mut runner,
+                    &request,
+                    &mut references[i],
+                    token,
+                    prompts[i].len() + step,
+                    exact,
+                    &format!("joint lane {i} decode step {step}"),
+                )?;
+            }
+
+            // Expired-row probe on the prompt that crosses the window.
+            if prompts[i].len() > bundle.config.sliding_window {
+                let window = bundle.config.sliding_window;
+                let mut position = prompts[i].len() + 3;
+                // Sentinels in the expired V rows must not change the logits.
+                let expired = position + 1 - window;
+                write_v_sentinel_rows(&gpus, bundle, expired, "expired-row probe");
+                token = decode_step_close(
+                    bundle,
+                    &mut gpus,
+                    &mut runner,
+                    &request,
+                    &mut references[i],
+                    token,
+                    position,
+                    exact,
+                    "expired-row probe",
+                )?;
+                position += 1;
+                // A sentinel in the oldest visible row must change them.
+                let oldest_visible = position + 1 - window;
+                write_v_sentinel_rows(&gpus, bundle, oldest_visible + 1, "oldest-visible probe");
+                let expected = forward::decode_step(
+                    &bundle.config,
+                    &bundle.weights,
+                    &mut references[i],
+                    &mut gpus.devices[0],
+                    token,
+                    position as u32,
+                )?;
+                let (_, out) =
+                    runner.decode_epoch(&request, bundle, &mut gpus, Some(token), false, false)?;
+                let DecodeOut::Logits(row) = out else {
+                    return Err("oldest-visible probe: expected logits".into());
+                };
+                let max_abs = row
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_abs > 0.20,
+                    "oldest-visible probe has no teeth: max_abs={max_abs}"
+                );
+            }
+        }
+        for reference in references {
+            reference.free_gpu(&mut gpus.devices[0]);
         }
     }
 

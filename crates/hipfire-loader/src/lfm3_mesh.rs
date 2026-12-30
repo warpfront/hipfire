@@ -367,7 +367,26 @@ impl MeshFamily for Lfm3Bundle {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize> {
-        Ok(usize::from(self.state.n_tokens < prompt.len()).min(limit))
+        let position = self.state.n_tokens;
+        if position >= prompt.len() {
+            return Ok(0);
+        }
+        // Exact modes and a compacted KV keep the singleton cadence: a
+        // chunked forward is not bitwise-equal to the singleton rows, and
+        // its RoPE and KV write use absolute positions.
+        if hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off
+            || self.state.kv.compact_offset != 0
+        {
+            return Ok(1.min(limit));
+        }
+        let stop = self
+            .session()
+            .and_then(SessionDriver::next_boundary)
+            .unwrap_or(prompt.len())
+            .min(prompt.len());
+        Ok(crate::lfm3::prefill::PREFILL_CHUNK
+            .min(limit)
+            .min(stop.saturating_sub(position)))
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
@@ -393,10 +412,15 @@ impl MeshFamily for Lfm3Bundle {
     }
 
     fn prepare_epoch(&mut self, _gpus: &mut Gpus, route: MeshRoute, rows: usize) -> Result<usize> {
-        if rows != 1 || route == MeshRoute::Verify {
-            return Err("LFM3 engine epochs are singleton prefill/decode rows".into());
+        match route {
+            MeshRoute::Verify => Err("LFM3 engine epochs do not run verify rows".into()),
+            MeshRoute::Decode if rows != 1 => Err("LFM3 decode epochs are singleton rows".into()),
+            _ if rows == 0 || rows > crate::lfm3::prefill::PREFILL_CHUNK => Err(format!(
+                "LFM3 engine epoch rows {rows} outside 1..={}",
+                crate::lfm3::prefill::PREFILL_CHUNK
+            )),
+            _ => Ok(rows),
         }
-        Ok(1)
     }
 
     fn with_bindings(
@@ -464,15 +488,21 @@ impl MeshStepBindings for Lfm3MeshBindings<'_> {
                     .all(|&position| position < lanes.slots.lane_capacity)
                 && self.bundle.lane_state.is_some()
         } else {
-            epoch.actual_rows == 1
-                && epoch.route_rows == 1
-                && self.tokens.len() == 1
+            let rows = self.tokens.len();
+            epoch.actual_rows == rows
+                && epoch.route_rows == rows
+                && rows >= 1
+                && rows <= crate::lfm3::prefill::PREFILL_CHUNK
                 && epoch.start_position == self.bundle.state.n_tokens
-                && epoch.start_position < self.bundle.state.max_seq
+                && epoch.start_position + rows <= self.bundle.state.max_seq
                 && epoch.route != MeshRoute::Verify
+                && (epoch.route != MeshRoute::Decode || rows == 1)
                 && (self.device_token.is_none() || epoch.route == MeshRoute::Decode)
                 && (self.device_token.is_some()
-                    || (self.tokens[0] as usize) < self.bundle.config.vocab_size)
+                    || self
+                        .tokens
+                        .iter()
+                        .all(|&t| (t as usize) < self.bundle.config.vocab_size))
         };
         if !valid {
             return Err(format!(
@@ -517,6 +547,48 @@ impl MeshStepBindings for Lfm3MeshBindings<'_> {
                 self.tokens,
                 &rows,
             );
+        }
+
+        // A multi-row prompt epoch runs the chunked prefill forward. Exact
+        // modes never reach this branch: next_prompt_rows keeps their
+        // singleton cadence.
+        if epoch.route == MeshRoute::Prefill && self.tokens.len() > 1 {
+            let bundle = &mut *self.bundle;
+            if bundle.prefill_scratch.is_none() {
+                bundle.prefill_scratch = Some(crate::lfm3::prefill::PrefillScratch::new(
+                    gpu,
+                    &bundle.config,
+                )?);
+            }
+            let scratch = bundle
+                .prefill_scratch
+                .as_ref()
+                .expect("prefill scratch initialized");
+            crate::lfm3::prefill::prefill_resident_chunk(
+                &bundle.config,
+                &bundle.weights,
+                &mut bundle.state,
+                scratch,
+                gpu,
+                self.tokens,
+                epoch.start_position,
+                self.head.map(|head| head.logits),
+            )?;
+            if let Some(head) = self.head {
+                if let Some(top1) = head.top1 {
+                    argmax_f32(
+                        gpu,
+                        &ArgmaxF32 {
+                            logits: head.logits,
+                            indices: top1,
+                            rows: 1,
+                            vocab: bundle.config.vocab_size,
+                        },
+                    )
+                    .map_err(|e| format!("lfm3 mesh head argmax: {e:?}"))?;
+                }
+            }
+            return Ok(());
         }
 
         let position = epoch.start_position as u32;
