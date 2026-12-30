@@ -97,6 +97,7 @@ mod request_guards;
 mod slots;
 mod vision_ladder;
 mod weight_host_tenant;
+use slots::{shutdown_slot_backend, SlotTeardownError};
 use vision_ladder::{apply_vision_mode_gate, resolve_vision_ladder};
 #[cfg(test)]
 pub(crate) static TERMINAL_TEST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
@@ -1561,9 +1562,14 @@ fn main() {
                     // Unload prior backends safely before loading the slot engine (exactly one weight copy).
                     // Drop any prior slot backend only after active check.
                     if let Some(slot) = slot_backend.take() {
-                        match std::sync::Arc::try_unwrap(slot) {
-                            Err(slot) => {
-                                slot_backend = Some(slot);
+                        match shutdown_slot_backend(
+                            slot,
+                            &mut slot_backend,
+                            &mut resident_kv,
+                            slots::SlotBackend::shutdown,
+                        ) {
+                            Ok(()) => batch_clear_dispatched_terminals(),
+                            Err(SlotTeardownError::ArcLive) => {
                                 emit_uncorrelated_error(
                                     &mut stdout,
                                     None,
@@ -1575,21 +1581,17 @@ fn main() {
                                 let _ = stdout.flush();
                                 continue;
                             }
-                            Ok(slot) => {
-                                if let Err(reason) = slot.shutdown() {
-                                    emit_uncorrelated_error(
-                                        &mut stdout,
-                                        None,
-                                        &format!("prior slot shutdown failed: {reason}"),
-                                        "internal",
-                                        false,
-                                        false,
-                                    );
-                                    let _ = stdout.flush();
-                                    continue;
-                                }
-                                batch_clear_dispatched_terminals();
-                                resident_kv = None;
+                            Err(SlotTeardownError::Shutdown(reason)) => {
+                                emit_uncorrelated_error(
+                                    &mut stdout,
+                                    None,
+                                    &format!("prior slot shutdown failed: {reason}"),
+                                    "internal",
+                                    false,
+                                    false,
+                                );
+                                let _ = stdout.flush();
+                                continue;
                             }
                         }
                     }
@@ -2298,7 +2300,8 @@ fn main() {
                 // BEFORE any destructive side effect so a refusal leaves the
                 // prior model usable. The retained SourceAdmission is consumed
                 // by the load route below — no re-open, no re-classify.
-                let qwen4_admission_options = hipfire_loader::admission::SourceAdmissionOptions {
+                let admission_options = hipfire_loader::admission::SourceAdmissionOptions {
+                    replacing_resident: model.is_some() || slot_backend.is_some(),
                     spec: spec_cfg,
                     kv_adaptive: hipfire_loader::admission::qwen4_kv_adaptive_requested(
                         kv_adaptive_override.as_deref(),
@@ -2361,7 +2364,7 @@ fn main() {
                         qwen_default_q8: true,
                         rank_archs: (!rank_archs.is_empty()).then_some(rank_archs.as_slice()),
                     },
-                    qwen4_admission_options,
+                    admission_options,
                 ) {
                     Ok(a) => a,
                     Err(e) => {
@@ -2421,9 +2424,14 @@ fn main() {
                 );
                 // Retire the idle slot only after ordinary admission succeeds.
                 if let Some(slot) = slot_backend.take() {
-                    match std::sync::Arc::try_unwrap(slot) {
-                        Err(slot) => {
-                            slot_backend = Some(slot);
+                    match shutdown_slot_backend(
+                        slot,
+                        &mut slot_backend,
+                        &mut resident_kv,
+                        slots::SlotBackend::shutdown,
+                    ) {
+                        Ok(()) => batch_clear_dispatched_terminals(),
+                        Err(SlotTeardownError::ArcLive) => {
                             emit_uncorrelated_error(
                                 &mut stdout,
                                 None,
@@ -2435,21 +2443,17 @@ fn main() {
                             let _ = stdout.flush();
                             continue;
                         }
-                        Ok(slot) => {
-                            if let Err(reason) = slot.shutdown() {
-                                emit_uncorrelated_error(
-                                    &mut stdout,
-                                    None,
-                                    &format!("prior slot shutdown failed: {reason}"),
-                                    "internal",
-                                    false,
-                                    false,
-                                );
-                                let _ = stdout.flush();
-                                continue;
-                            }
-                            batch_clear_dispatched_terminals();
-                            resident_kv = None;
+                        Err(SlotTeardownError::Shutdown(reason)) => {
+                            emit_uncorrelated_error(
+                                &mut stdout,
+                                None,
+                                &format!("prior slot shutdown failed: {reason}"),
+                                "internal",
+                                false,
+                                false,
+                            );
+                            let _ = stdout.flush();
+                            continue;
                         }
                     }
                 }
@@ -4778,9 +4782,21 @@ fn main() {
                         continue;
                     }
                     if let Some(slot) = slot_backend.take() {
-                        match std::sync::Arc::try_unwrap(slot) {
-                            Err(slot) => {
-                                slot_backend = Some(slot);
+                        match shutdown_slot_backend(
+                            slot,
+                            &mut slot_backend,
+                            &mut resident_kv,
+                            slots::SlotBackend::shutdown,
+                        ) {
+                            Ok(()) => {
+                                batch_scheduler = None;
+                                continuous_batch_size = 1;
+                                batch_poisoned = None;
+                                batch_clear_dispatched_terminals();
+                                let _ = writeln!(stdout, "{}", r#"{"type":"unloaded"}"#);
+                                let _ = stdout.flush();
+                            }
+                            Err(SlotTeardownError::ArcLive) => {
                                 let attempt =
                                     msg.get("attempt_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                 hipfire_generate::dense::write_error_envelope(
@@ -4794,31 +4810,20 @@ fn main() {
                                 );
                                 let _ = stdout.flush();
                             }
-                            Ok(slot) => match slot.shutdown() {
-                                Ok(()) => {
-                                    batch_scheduler = None;
-                                    continuous_batch_size = 1;
-                                    batch_poisoned = None;
-                                    batch_clear_dispatched_terminals();
-                                    resident_kv = None;
-                                    let _ = writeln!(stdout, "{}", r#"{"type":"unloaded"}"#);
-                                    let _ = stdout.flush();
-                                }
-                                Err(reason) => {
-                                    let attempt =
-                                        msg.get("attempt_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    hipfire_generate::dense::write_error_envelope(
-                                        &mut stdout,
-                                        None,
-                                        &format!("unload failed: {reason}"),
-                                        "internal",
-                                        false,
-                                        false,
-                                        attempt,
-                                    );
-                                    let _ = stdout.flush();
-                                }
-                            },
+                            Err(SlotTeardownError::Shutdown(reason)) => {
+                                let attempt =
+                                    msg.get("attempt_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                hipfire_generate::dense::write_error_envelope(
+                                    &mut stdout,
+                                    None,
+                                    &format!("unload failed: {reason}"),
+                                    "internal",
+                                    false,
+                                    false,
+                                    attempt,
+                                );
+                                let _ = stdout.flush();
+                            }
                         }
                     } else {
                         resident_kv = None;

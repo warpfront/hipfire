@@ -297,10 +297,11 @@ pub enum EffectiveTopology {
     Expert(usize),
 }
 
-/// Optional load-time controls that must be rejected at Qwen4 admission
-/// before any previous model teardown or GPU allocation.
+/// Load-time controls for source admission before teardown or GPU allocation.
 #[derive(Clone, Copy, Default)]
 pub struct SourceAdmissionOptions {
+    /// The daemon will retire a resident model or slot before construction.
+    pub replacing_resident: bool,
     pub spec: SpecLoadCfg,
     /// True only when `memory.kv_adaptive` is an active policy. The CLI
     /// serializes its ordinary `off` schema default as a nonempty string.
@@ -2106,8 +2107,8 @@ fn trained_context(source: &ModelSource) -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
-/// Smallest projected context an automatic single-card Qwen VMM load accepts
-/// ([`resolve_sequence`]); below it the load is refused before teardown.
+/// Minimum automatic single-card Qwen VMM context. Replacements check it
+/// after teardown, when the resident allocations no longer reduce free VRAM.
 pub const QWEN35_MIN_AUTO_CONTEXT: usize = 512;
 
 /// VMM page rounding reserved across the K/V owners in the projection.
@@ -2288,6 +2289,38 @@ mod qwen35_projection_tests {
             unified_memory: false,
             rank_archs: None,
         }
+    }
+
+    #[test]
+    fn automatic_vmm_defers_tight_fit_only_for_replacements() {
+        let (path, _) = synthetic_27b("swap");
+        let admit = |replacing_resident| {
+            admit_source_with_options(
+                path.to_str().unwrap(),
+                1,
+                1,
+                KvBackendRequest::Explicit(KvBackend::Vmm),
+                None,
+                "gfx1100",
+                None,
+                "auto",
+                None,
+                0,
+                hints(2 << 30),
+                SourceAdmissionOptions {
+                    replacing_resident,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(admit(false), Err(e) if e.contains("Qwen VMM load refused")));
+        let swap = admit(true).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(swap.kv_backend, KvBackend::Vmm);
+        let seq = swap.sequence.unwrap();
+        assert_eq!(seq.projection.unwrap().card_cap, 0);
+        assert_eq!(seq.bound, "pending");
+        assert_eq!(swap.max_seq, 262_144);
     }
 
     #[test]
@@ -2713,12 +2746,12 @@ fn resolve_sequence(
     requested: usize,
     gpu_arch: &str,
     hints: KvBackendHints<'_>,
+    replacing_resident: bool,
 ) -> Result<SequenceResolution, String> {
     let projection = qwen35_card_projection(source, gpu_arch, hints)?;
-    // Projection is a pre-teardown fit refusal, never the effective bound.
-    // Weight upload changes free VRAM; the Qwen carrier remeasures that
-    // *after* weights and immediately before KV reservation.
-    if projection.card_cap < QWEN35_MIN_AUTO_CONTEXT && requested == 0 {
+    // Keep projection validation on swaps, but only the post-load measurement
+    // sees the memory that the old model or slot releases.
+    if requested == 0 && !replacing_resident && projection.card_cap < QWEN35_MIN_AUTO_CONTEXT {
         return Err("Qwen VMM load refused: the model weights, the minimum prefill scratch and the KV cache do not fit in free VRAM. Free GPU memory, set a smaller memory.max_seq, or use a smaller quantization of this model".into());
     }
     let (max_seq, bound) = if requested != 0 {
@@ -3961,7 +3994,13 @@ pub fn admit_source_with_options(
         && !pinned_moe
         && (hints.free_vram_bytes.is_some() || max_seq == 0)
     {
-        Some(resolve_sequence(&source, max_seq, gpu_arch, hints)?)
+        Some(resolve_sequence(
+            &source,
+            max_seq,
+            gpu_arch,
+            hints,
+            options.replacing_resident,
+        )?)
     } else if let Some(sequence) = qwen4_sequence {
         // Automatic Qwen4 context grows VMM pages on demand; legacy storage
         // would allocate all of it at load.

@@ -2368,6 +2368,7 @@ fn admission_inputs(params: &Value) -> AdmissionInputs<'_> {
         state_quant: str_param(params, "state_quant").is_some(),
         non_single_compute: !matches!(placement, hipfire_config::Deepseek4ComputePlacement::Single),
         expert_count_override: usize_param(params, "deepseek4_experts_per_token").is_some(),
+        replacing_resident: false,
     };
     // :2115-2197: source-independent pre-admission feature refusals. They must
     // not become a successful fit merely because a non-Qwen4 carrier is used.
