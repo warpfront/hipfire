@@ -2674,6 +2674,30 @@ pub(super) struct RouteScatterFuse<'a> {
     pub(super) mask_written: &'a std::cell::Cell<bool>,
 }
 
+/// Row views of the `RowsExact` per-row top-k loop (HIPF-1999 S1).
+///
+/// The views step by 4 bytes per element whatever the declared dtype.
+/// `validate_prefill` sizes the top-k indices in bytes (4 per id), so a
+/// `DType::Raw` index tensor (the Qwen4 convention) seals, and
+/// [`GpuTensor::sub_offset`], which steps by `dtype.size()`, would overlap
+/// the rows of a Raw tensor and write wrong expert ids with no error. The
+/// per-row softmax arms next to the loop use the same slice helpers for the
+/// same reason.
+fn rows_exact_topk_row_views(
+    scores: &GpuTensor,
+    topk_indices: &GpuTensor,
+    topk_weights: &GpuTensor,
+    row: usize,
+    n_exp: usize,
+    k_top: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    (
+        super::slice_moe_f32_view(scores, row * n_exp, n_exp),
+        super::slice_moe_i32_view(topk_indices, row * k_top, k_top),
+        super::slice_moe_f32_view(topk_weights, row * k_top, k_top),
+    )
+}
+
 /// Run the family-specific prefill router and mint its invocation-bound
 /// receipt.  Qwen's softmax producer and Cohere's sigmoid producer both use
 /// this boundary; model callers must not launch those operations themselves.
@@ -3286,18 +3310,20 @@ pub(super) fn produce_prefill_route<'a>(
                         // route, ties included. The policy is opt-in and no
                         // family binds it yet; the loop runs at any batch
                         // size so the exact route never takes the batched
-                        // tree.
+                        // tree. HIPF-1999 S1: the row views step by 4 bytes
+                        // per element whatever the index dtype (Raw included),
+                        // so the rows never overlap.
                         for row in 0..params.batch_size {
-                            gpu.moe_topk_renorm_k8(
-                                &scores.sub_offset(row * params.n_exp, params.n_exp),
-                                &topk_indices.sub_offset(row * params.k_top, params.k_top),
-                                &params
-                                    .topk_weights
-                                    .sub_offset(row * params.k_top, params.k_top),
+                            let (s_row, i_row, w_row) = rows_exact_topk_row_views(
+                                scores,
+                                topk_indices,
+                                params.topk_weights,
+                                row,
                                 params.n_exp,
-                                normalize,
-                            )
-                            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                                params.k_top,
+                            );
+                            gpu.moe_topk_renorm_k8(&s_row, &i_row, &w_row, params.n_exp, normalize)
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
                         }
                     } else {
                         gpu.moe_topk_renorm_k8_batched(
@@ -9531,6 +9557,75 @@ mod tests {
         }
     }
 
+    /// Wide-row variant of `lloyd_prefill_scratch` (f32 basis) with a computed
+    /// non-overlapping layout: the fixed offsets of the n=2 scratch overlap
+    /// once the row-sized buffers grow past them. Used by the HIPF-1985 A4
+    /// mutant case (n=17 standard rows, over the few-row Path 1 bound).
+    fn lloyd_prefill_scratch_wide(base: usize, n: usize) -> PrefillScratch {
+        let (k, hidden, mi) = (8usize, 4usize, 4usize);
+        let slots = n * k;
+        let m_total_max = checked_grouped_m_total_bound(slots, 8, GROUPED_BLOCK_M).unwrap();
+        let mut off = base;
+        let mut next = |elems: usize| {
+            let p = off;
+            off += elems * 4;
+            p
+        };
+        let router_logits = f32_matrix(next(n * 8), n, 8);
+        let router_scores = f32_matrix(next(n * 8), n, 8);
+        let shared_scalar = f32_elems(next(n), n);
+        let shared_gate = f32_elems(next(n * mi), n * mi);
+        let shared_up = f32_elems(next(n * mi), n * mi);
+        let shared_rotated = f32_elems(next(n * mi), n * mi);
+        let topk_indices = f32_elems(next(slots), slots);
+        let topk_weights = f32_elems(next(slots), slots);
+        let x_batch = f32_elems(next(n * hidden), n * hidden);
+        let x_norm_batch = f32_elems(next(n * hidden), n * hidden);
+        let x_rot_batch = f32_elems(next(n * hidden), n * hidden);
+        let gate_batch = f32_elems(next(slots * mi), slots * mi);
+        let up_batch = f32_elems(next(slots * mi), slots * mi);
+        let rot_batch = f32_elems(next(slots * mi), slots * mi);
+        let down_expanded = f32_elems(next(slots * hidden), slots * hidden);
+        let expert_token_counts = f32_elems(next(8), 8);
+        let expert_offsets = f32_elems(next(9), 9);
+        let sorted_slot_index = f32_elems(next(m_total_max), m_total_max);
+        let expert_tile_ids = f32_elems(
+            next(m_total_max / GROUPED_BLOCK_M * 4),
+            m_total_max / GROUPED_BLOCK_M * 4,
+        );
+        let inverse_perm = f32_elems(next(slots), slots);
+        let y_gate_up_grouped = f32_elems(next(m_total_max * 2 * mi), m_total_max * 2 * mi);
+        let y_down_grouped = f32_elems(next(m_total_max * hidden), m_total_max * hidden);
+        let partial = f32_elems(next(n * hidden), n * hidden);
+        PrefillScratch {
+            router_logits,
+            router_scores,
+            shared_scalar,
+            shared_gate,
+            shared_up,
+            shared_rotated,
+            route_slot: std::cell::Cell::new(None),
+            topk_indices,
+            topk_weights,
+            x_batch,
+            x_norm_batch,
+            x_rot_batch,
+            gate_batch,
+            up_batch,
+            rot_batch,
+            down_expanded,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            y_gate_up_grouped,
+            y_down_grouped,
+            partial,
+            m_total_max,
+        }
+    }
+
     /// Maple-shaped prefill (SoftmaxRoutedNoShared, F16 router, declared Lloyd).
     fn lloyd_prefill_params<'a>(
         s: &'a PrefillScratch,
@@ -10078,6 +10173,193 @@ mod tests {
         bad_alias.prelude.router_scores = &s.router_scores;
         let e = format!("{:?}", seal_prefill(experts, &ctx, bad_alias).err());
         assert!(e.contains("rows-exact-router-scores-alias"), "{e}");
+    }
+
+    // HIPF-1985 killer: outside the proven scope (gfx1151 + uniform MQ4G256
+    // gate/up and down) RowsExact selects the same expert path as
+    // DispatcherEntry; it never forces Path 1.
+    #[cfg(feature = "deltanet")]
+    #[test]
+    fn rows_exact_policy_keeps_dispatcher_path_outside_gfx1151_mq4g256() {
+        use crate::families::moe::MoeQ8RouterPolicy;
+        let split = |gu: DType, dn: DType| {
+            ExpertTable::new(
+                (0..8)
+                    .map(|id| {
+                        ExpertMetadata::new(
+                            id,
+                            0,
+                            id,
+                            ExpertResources::fused(
+                                resource(&format!("gate_up_{id}"), gu, &[8, 4]),
+                                resource(&format!("down_{id}"), dn, &[4, 4]),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let cases = [
+            ("gfx1100", DType::MQ4G256, DType::MQ4G256),
+            ("gfx1201", DType::MQ4G256, DType::MQ4G256),
+            ("gfx1151", DType::MQ4G256V2, DType::MQ4G256),
+            ("gfx1151", DType::MQ4G256, DType::MQ4G256V2),
+            ("gfx1151", DType::MQ4G256V2, DType::MQ4G256V2),
+        ];
+        // gfx906 is not listed: DispatcherEntry already takes Path 1 there.
+        let mut path2_seen = [false; 5];
+        for (i, (arch, gu, dn)) in cases.into_iter().enumerate() {
+            let table = split(gu, dn);
+            let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+            let fixture = live_fixture(&table, 0xC5_0000);
+            bind_fixture(&table, &mut cache, &fixture);
+            let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+            let ctx = DispatchCtx::for_test(arch);
+            let s = lloyd_prefill_scratch(0xC6_0000, false);
+            let mut base = lloyd_prefill_params(
+                &s,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                gu,
+                false,
+            );
+            base.dtypes.routed_down = dn;
+            base.dtypes.router = DType::Q8_0;
+            base.recipe = MoeRecipe::SigmoidRoutedNoShared;
+            base.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::Q8_0, 8, 4);
+            base.prelude.router_scores = base.prelude.router_logits;
+            let use_path2 = |p| match seal_prefill(experts, &ctx, p) {
+                Ok(sealed) => match sealed.kernel_selection() {
+                    MoeKernelSelection::Prefill(sel) => Some(sel.resolution.use_path2),
+                    _ => panic!("expected prefill selection"),
+                },
+                Err(e) => panic!("{arch} {gu:?}/{dn:?}: {e:?}"),
+            };
+            let entry = use_path2(base);
+            let mut rx = base;
+            rx.prelude.q8_router_policy = MoeQ8RouterPolicy::RowsExact;
+            assert_eq!(use_path2(rx), entry, "{arch} {gu:?}/{dn:?}");
+            path2_seen[i] = entry == Some(true);
+        }
+        // Each case must have Path 2 under DispatcherEntry, else the
+        // equality above cannot see a forced Path 1.
+        assert_eq!(path2_seen, [true; 5], "{path2_seen:?}");
+
+        // HIPF-1985 mutant A4 (drop `keep_path1` from the RowsExact arm): at
+        // n=17 standard rows the few-row bound is over, so RowsExact must keep
+        // the DispatcherEntry path (Path 2), not force Path 1.
+        {
+            let table = split(DType::MQ4G256, DType::MQ4G256);
+            let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+            let fixture = live_fixture(&table, 0xC7_0000);
+            bind_fixture(&table, &mut cache, &fixture);
+            let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+            let ctx = DispatchCtx::for_test("gfx1151");
+            let s = lloyd_prefill_scratch_wide(0xC8_0000, 17);
+            let mut base = lloyd_prefill_params(
+                &s,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                DType::MQ4G256,
+                false,
+            );
+            base.batch_size = 17;
+            base.dtypes.router = DType::Q8_0;
+            base.recipe = MoeRecipe::SigmoidRoutedNoShared;
+            base.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::Q8_0, 8, 4);
+            base.prelude.router_scores = base.prelude.router_logits;
+            let use_path2 = |p| match seal_prefill(experts, &ctx, p) {
+                Ok(sealed) => match sealed.kernel_selection() {
+                    MoeKernelSelection::Prefill(sel) => Some(sel.resolution.use_path2),
+                    _ => panic!("expected prefill selection"),
+                },
+                Err(e) => panic!("n=17 standard: {e:?}"),
+            };
+            let entry = use_path2(base);
+            let mut rx = base;
+            rx.prelude.q8_router_policy = MoeQ8RouterPolicy::RowsExact;
+            assert_eq!(use_path2(rx), entry, "n=17 standard rows");
+            assert_eq!(entry, Some(true), "DispatcherEntry keeps Path 2 at n=17");
+        }
+    }
+
+    // HIPF-1999 S1: the RowsExact per-row top-k loop takes its row views from
+    // `rows_exact_topk_row_views`, which steps by 4 bytes per element whatever
+    // the declared dtype. `validate_prefill` sizes the top-k indices in bytes
+    // (4 per id), so a `DType::Raw` index tensor (the Qwen4 convention) seals;
+    // the old `sub_offset` views stepped by `dtype.size()` = 1 byte on Raw and
+    // overlapped the rows, writing wrong expert ids with no error.
+    #[cfg(feature = "deltanet")]
+    #[test]
+    fn rows_exact_topk_row_views_step_by_four_bytes_whatever_the_dtype() {
+        use crate::families::moe::MoeQ8RouterPolicy;
+        let (n_exp, k_top) = (8usize, 8usize);
+        for (name, dtype) in [("Raw", DType::Raw), ("F32", DType::F32)] {
+            let idx = live_tensor(0xD0_0000, 2 * k_top * 4, &[2 * k_top], dtype);
+            let scores = f32_elems(0xD1_0000, 2 * n_exp);
+            let weights = f32_elems(0xD2_0000, 2 * k_top);
+            let (s_row, i_row, w_row) =
+                rows_exact_topk_row_views(&scores, &idx, &weights, 1, n_exp, k_top);
+            assert_eq!(
+                s_row.buf.as_ptr() as usize - 0xD1_0000,
+                n_exp * 4,
+                "{name}: scores row 1 must start at byte {}",
+                n_exp * 4
+            );
+            assert_eq!(
+                i_row.buf.as_ptr() as usize - 0xD0_0000,
+                k_top * 4,
+                "{name}: indices row 1 must start at byte {}",
+                k_top * 4
+            );
+            assert_eq!(
+                w_row.buf.as_ptr() as usize - 0xD2_0000,
+                k_top * 4,
+                "{name}: weights row 1 must start at byte {}",
+                k_top * 4
+            );
+        }
+        // The hazard the fix removes: `sub_offset` steps by `dtype.size()`,
+        // so on a Raw index tensor row 1 lands at byte 8, inside row 0.
+        let raw = live_tensor(0xD0_0000, 2 * k_top * 4, &[2 * k_top * 4], DType::Raw);
+        assert_eq!(
+            raw.sub_offset(k_top, k_top).buf.as_ptr() as usize - 0xD0_0000,
+            k_top,
+            "sub_offset on Raw steps by one byte per element"
+        );
+
+        // The validation is unchanged: a Raw index tensor of the right byte
+        // count still seals with RowsExact; the fix is in the row views.
+        let table = table(8, DType::MQ4G256);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0xB5_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let experts = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let ctx = DispatchCtx::for_test("gfx1151");
+        let s = lloyd_prefill_scratch(0xB6_0000, false);
+        let mut rx = lloyd_prefill_params(
+            &s,
+            &fixture.routed,
+            &fixture.gate_up_ptrs,
+            &fixture.down_ptrs,
+            DType::MQ4G256,
+            false,
+        );
+        rx.dtypes.router = DType::Q8_0;
+        rx.recipe = MoeRecipe::SigmoidRoutedNoShared;
+        rx.prelude.router = shaped_weight(&s.y_gate_up_grouped, DType::Q8_0, 8, 4);
+        rx.prelude.router_scores = rx.prelude.router_logits;
+        rx.prelude.q8_router_policy = MoeQ8RouterPolicy::RowsExact;
+        rx.topk_indices = &raw;
+        assert!(
+            seal_prefill(experts, &ctx, rx).is_ok(),
+            "Raw top-k indices seal"
+        );
     }
     /// Rank-0/root fixtures for the routed-contrib tests: plan-bound table
     /// of 8 experts over 2 ranks at layer 3 with a bound compact cache,

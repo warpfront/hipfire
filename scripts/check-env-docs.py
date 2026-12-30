@@ -48,6 +48,10 @@ BOOTSTRAP_ENV = {
     # Test-only HF tokenizer.json path of the #[ignore]d Raon tokenizer parity
     # check in hipfire-runtime tokenizer.rs #[cfg(test)]; never read by runtime code.
     "HIPFIRE_RAON_TOKENIZER",
+    # Test-only fixture path of the #[ignore]d seal-level RowsExact tie test in
+    # hipfire-arch-cohere2moe rows_exact_ties_hw.rs #[cfg(test)]; never read by
+    # runtime code.
+    "HIPFIRE_COHERE2MOE_MODEL",
     # Test-only fixture path of the #[ignore]d packed-host-expert parity check in
     # hipfire-arch-qwen35 qwen35/load.rs #[cfg(test)]; never read by runtime code.
     "HIPFIRE_MOE_PARITY_FIXTURE",
