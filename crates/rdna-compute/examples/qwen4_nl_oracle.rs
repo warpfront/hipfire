@@ -559,9 +559,11 @@ fn check_k8_gemv(
     let weights_gpu = gpu.upload_f32(&weights_w, &[K_TOP]).expect("weights_gpu");
     let gate_in = gpu.upload_f32(&ref_gate, &[K_TOP, INTER]).expect("gate_in");
     let up_in = gpu.upload_f32(&ref_up, &[K_TOP, INTER]).expect("up_in");
-    let out_gpu = gpu.alloc_tensor(&[HIDDEN], DType::F32).expect("out_gpu");
+    let zeros_hidden = vec![0.0f32; HIDDEN];
 
     for bf16_mode in [false, true] {
+        // Ninepath kernels accumulate (`+=`) into `out`, so start each case from zero.
+        let out_gpu = gpu.upload_f32(&zeros_hidden, &[HIDDEN]).expect("out_gpu");
         if bf16_mode {
             gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
                 &exp.dn_ptrs,
@@ -590,6 +592,7 @@ fn check_k8_gemv(
             .expect("ninepath_d4");
         }
         let got_out = gpu.download_f32(&out_gpu).expect("dl ninepath");
+        let _ = gpu.free_tensor(out_gpu);
 
         let mut ref_out = vec![0.0f32; HIDDEN];
         for (k_i, (&e_id, &wt)) in topk.iter().zip(&weights_w).enumerate() {
@@ -737,7 +740,6 @@ fn check_k8_gemv(
         weights_gpu,
         gate_in,
         up_in,
-        out_gpu,
         xb_gpu,
         tb_gpu,
         yg_b,
@@ -747,6 +749,13 @@ fn check_k8_gemv(
     ] {
         let _ = gpu.free_tensor(t);
     }
+}
+
+fn download_bf16_as_f32(gpu: &Gpu, t: &GpuTensor, label: &str) -> Vec<f32> {
+    let raw = gpu.download_raw_bytes(t).expect(label);
+    raw.chunks_exact(2)
+        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+        .collect()
 }
 
 fn check_a8_wmma(
@@ -875,12 +884,7 @@ fn check_a8_wmma(
             rows,
         )
         .expect("a8_gate_up_sym");
-        let got_gu: Vec<f32> = gpu
-            .download_f16_bits(&y_gu_gpu)
-            .expect("dl y_gu")
-            .into_iter()
-            .map(|b| bf16::from_bits(b).to_f32())
-            .collect();
+        let got_gu = download_bf16_as_f32(gpu, &y_gu_gpu, "dl y_gu");
         // Compare live tiles only (sentinel tiles are documented untouched).
         let live_end = tile_ids.iter().take_while(|&&e| e >= 0).count() * 16;
         tally.record(
@@ -907,12 +911,7 @@ fn check_a8_wmma(
             total_slots,
         )
         .expect("a8_down_sym");
-        let got_dn_unfused: Vec<f32> = gpu
-            .download_f16_bits(&y_dn_gpu)
-            .expect("dl y_dn unfused")
-            .into_iter()
-            .map(|b| bf16::from_bits(b).to_f32())
-            .collect();
+        let got_dn_unfused = download_bf16_as_f32(gpu, &y_dn_gpu, "dl y_dn unfused");
         tally.record(
             spec.name,
             &format!("a8_unfused_down_{tag}"),
@@ -951,12 +950,7 @@ fn check_a8_wmma(
             total_slots,
         )
         .expect("a8_down_opt_rot");
-        let got_dn_fused: Vec<f32> = gpu
-            .download_f16_bits(&y_dn_gpu)
-            .expect("dl y_dn fused")
-            .into_iter()
-            .map(|b| bf16::from_bits(b).to_f32())
-            .collect();
+        let got_dn_fused = download_bf16_as_f32(gpu, &y_dn_gpu, "dl y_dn fused");
         tally.record(
             spec.name,
             &format!("a8_fused_opt_rot_down_{tag}"),
@@ -1075,12 +1069,7 @@ fn check_negative_controls(
         rows,
     )
     .expect("neg a8");
-    let got_a8: Vec<f32> = gpu
-        .download_f16_bits(&y_gu_gpu)
-        .expect("neg dl a8")
-        .into_iter()
-        .map(|b| bf16::from_bits(b).to_f32())
-        .collect();
+    let got_a8 = download_bf16_as_f32(gpu, &y_gu_gpu, "neg dl a8");
 
     let mut row0 = x_norm[..HIDDEN].to_vec();
     for blk in row0.chunks_exact_mut(256) {

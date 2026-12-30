@@ -3900,7 +3900,7 @@ fn rco_probe(
     let max_seq = n_ctx.max(KLD_S1_MAX_SEQ);
     let mut m = Model::load_for_route(model, max_seq, n_ctx, None, pin, false)?;
     m.gpu
-        .prewarm_qwen4_moe_non_mq4_experts(true, true, true, true, true, true, true)
+        .prewarm_qwen4_moe_non_mq4_experts(true, true, true, true, true, true)
         .map_err(|e| e.to_string())?;
 
     let eval_kld = |m: &mut Model| -> Result<(f64, f64), String> {

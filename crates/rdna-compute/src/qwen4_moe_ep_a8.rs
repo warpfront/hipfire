@@ -735,14 +735,24 @@ impl Gpu {
         for (k, n) in ep_a8_reserve_shapes(max_rows, k_top, hidden, intermediate) {
             self.reserve_int8_mmq(k, n)?;
         }
-        // X8c: the rotate-fold gate/up launch (glue fold sub-fold `c`, wide-verify rows
-        // only) writes its down sidecar to a dedicated buffer: reserve it for the largest wide-verify
-        // chain now, so no decode step grows it.
+        // X8c: the rotate-fold gate/up launch writes its down sidecar to a dedicated buffer:
+        // keep the wide-verify bound on MQ4/W* (leaving the audited MQ4 VRAM reserve census
+        // unchanged), and reserve the full prefill chunk (`max_rows * k_top`) on NL3/NL4/NL34/
+        // NL234 loads (which always run the A8 chain for prefill, unlocking fused `gate_up_rot`
+        // and avoiding the BF16 VRAM round-trip + standalone `qwen4_moe_rotate128_i8`).
         if gu_a8_enabled(&self.arch) && intermediate % 128 == 0 {
-            self.reserve_int8_mmq_down(
-                intermediate,
-                crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS.saturating_mul(k_top),
-            )?;
+            let down_rows = if matches!(
+                self.expert_layout,
+                crate::Qwen4ExpertLayout::Nl3
+                    | crate::Qwen4ExpertLayout::Nl4
+                    | crate::Qwen4ExpertLayout::Nl34
+                    | crate::Qwen4ExpertLayout::Nl234
+            ) {
+                max_rows
+            } else {
+                crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS
+            };
+            self.reserve_int8_mmq_down(intermediate, down_rows.saturating_mul(k_top))?;
         }
         // Everything the chain would otherwise compile, load or upload on first use (module
         // builds, the FWHT sign tables) happens here, never inside a Redline recording window.
