@@ -1,5 +1,5 @@
 HIPF-1297 MAPLE_LANE_MAX_ROWS selector-receipt evidence
-Date: 2026-12-30 (GPU log written 2026-12-30T02:16Z)
+Date: 2026-12-30 (GPU log written 2026-12-30T01:16Z; 02:16 local CET)
 Device: halo gfx1151 (Dev 1, 130.4 GB VRAM, HIP 7.2), via halo-gpu-run --issue HIPF-1297 --device gfx1151
 Source commit: 8389442dcb (branch agent/hephaestus/5bc1e2b7e32a, base origin/beta 57f499c853)
 Fixture: ~/.hipfire/models/maple-preview.mq2lloydu sha256 7fb52fe72c1a0a4455d0fe3a8109b0df66fa53782f41d8b257140d3e966645db

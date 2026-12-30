@@ -168,7 +168,7 @@ pub fn forward_lane_rows(
     for (h, &token) in h_rows.iter().zip(tokens) {
         embed_lookup(gpu, weights, hidden, token, h)?;
     }
-    if lane_batched_admitted(weights, b) {
+    if lane_batched_admitted(weights, b, gpu.arch_caps.is_gfx1151()) {
         forward_lane_rows_batched(cfg, weights, state, gpu, &pos_bufs, lanes, b)?;
     } else {
         let row_bufs: Vec<Bufs<'_>> = lanes
@@ -210,8 +210,19 @@ pub fn forward_lane_rows(
 /// experts with K % 256 == 0, a BF16 router (the BF16 few-row exact GEMV) and
 /// at most [`crate::batch::MAPLE_LANE_MAX_ROWS`] rows. `HIPFIRE_MAPLE_LANE_BATCHED=0`
 /// forces the per-row trunk (the pre-HIPF-1297 behaviour) for A/B measurement.
-fn lane_batched_admitted(weights: &MapleWeights, rows: usize) -> bool {
+///
+/// The trunk is additionally gated on `gfx1151`: that is the only arch with a
+/// bitwise parity receipt (`maple_lane_parity`, HIPF-1297), and a plain
+/// `EpochRecipe::LaneRows` epoch reaches `forward_lane_rows` with 2+ rows on
+/// any card, so without the arch gate every gfx11/gfx12 card would silently
+/// take the unmeasured trunk. Other archs keep the per-row trunk until they
+/// are measured (HIPF-2156 N6).
+/// Public so `maple_lane_parity --expect-batched` can prove which trunk ran.
+pub fn lane_batched_admitted(weights: &MapleWeights, rows: usize, gfx1151: bool) -> bool {
     if hipfire_config::developer_var("HIPFIRE_MAPLE_LANE_BATCHED").as_deref() == Ok("0") {
+        return false;
+    }
+    if !gfx1151 {
         return false;
     }
     if !(2..=crate::batch::MAPLE_LANE_MAX_ROWS).contains(&rows) {
