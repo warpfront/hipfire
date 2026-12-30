@@ -39,8 +39,8 @@
 //!                    (I2 sampled restore twin: cold vs live-restored turn-2 logits and RNG draws)
 //!   qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR \
 //!                    --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] \
-//!                    [--hess-weights p2|unit|both] [--hess-split all|even|odd] \
-//!                    [--layers-per-pass 1]
+//!                    [--hess-weights p2|unit|both|acts] [--hess-split all|even|odd] \
+//!                    [--layers-per-pass N]
 //!                    (routed-expert Hessian capture for GPTQ3 requantization, on the GPU inside
 //!                    the production chunk forward; format and memory in
 //!                    `hipfire_arch_qwen4::hessian_capture`; `--tokens` is a little-endian u32 id
@@ -199,7 +199,7 @@ fn verified_hot_store(
     Ok(hot)
 }
 
-const USAGE: &str = "usage:\n  qwen4_kld ref    --model TEACHER.hfq --slice TEXT --output REF.kldref [--n-ctx 512] [--top-k 256] [--max-chunks N]\n  qwen4_kld import --logits TEACHER.logits --ref TEMPLATE.kldref --teacher ID_FILE --output REF.kldref [--top-k 256]\n  qwen4_kld eval   --model CANDIDATE.hfq --ref REF.kldref --output OUT.kldseq [--max-chunks N] [--decode | --append-rows R[,R...] | --tail-split K] [--score-tail K] [--ple-hot BYTES]\n  qwen4_kld s11ref --model CANDIDATE.hfq --ref REF.s11ref --corpus CORPUS.json --output OUT.npy [--decode] [--ple-hot BYTES] [--sequence-range START:END]\n  qwen4_kld speed --model MODEL.hfq --prompt-file PROMPT.txt --output OUT.json [--product-prompt] [--decode-tokens 128] [--speed-warmup 8] [--reps 2] [--max-prompt N]\n  qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] [--hess-weights p2|unit|both] [--hess-split all|even|odd] [--layers-per-pass 1]\n  ref/eval/s11ref/speed: [--hot-budget-mib N] [--hotset SIDECAR] (hotset requires a nonzero budget; fixed CPU/PCIe partition)\n  eval --decode/s11ref --decode/speed: [--untiered d2|pcie] (no hot set; same placement env in both arms, resolved placement recorded in OUTPUT.d2.json; d2: HIPFIRE_QWEN4_D2_DEFAULT=1 with HIPFIRE_OFFLOAD_EXEC unset; pcie: HIPFIRE_OFFLOAD_EXEC=pcie)";
+const USAGE: &str = "usage:\n  qwen4_kld ref    --model TEACHER.hfq --slice TEXT --output REF.kldref [--n-ctx 512] [--top-k 256] [--max-chunks N]\n  qwen4_kld import --logits TEACHER.logits --ref TEMPLATE.kldref --teacher ID_FILE --output REF.kldref [--top-k 256]\n  qwen4_kld eval   --model CANDIDATE.hfq --ref REF.kldref --output OUT.kldseq [--max-chunks N] [--decode | --append-rows R[,R...] | --tail-split K] [--score-tail K] [--ple-hot BYTES]\n  qwen4_kld s11ref --model CANDIDATE.hfq --ref REF.s11ref --corpus CORPUS.json --output OUT.npy [--decode] [--ple-hot BYTES] [--sequence-range START:END]\n  qwen4_kld speed --model MODEL.hfq --prompt-file PROMPT.txt --output OUT.json [--product-prompt] [--decode-tokens 128] [--speed-warmup 8] [--reps 2] [--max-prompt N]\n  qwen4_kld hessian --model MODEL.hfq (--tokens IDS.u32 | --slice TEXT) --output DIR --layers 4,24,40-44 [--n-ctx 512] [--max-chunks N] [--hess-weights p2|unit|both|acts] [--hess-split all|even|odd] [--layers-per-pass N]\n  ref/eval/s11ref/speed: [--hot-budget-mib N] [--hotset SIDECAR] (hotset requires a nonzero budget; fixed CPU/PCIe partition)\n  eval --decode/s11ref --decode/speed: [--untiered d2|pcie] (no hot set; same placement env in both arms, resolved placement recorded in OUTPUT.d2.json; d2: HIPFIRE_QWEN4_D2_DEFAULT=1 with HIPFIRE_OFFLOAD_EXEC unset; pcie: HIPFIRE_OFFLOAD_EXEC=pcie)";
 
 /// How a chunk is prefilled from a fresh state.
 #[derive(Clone, Copy)]
@@ -2243,7 +2243,7 @@ fn hessian(
     pin: &HotsetPin,
 ) -> Result<(), String> {
     use hipfire_arch_qwen4::hessian_capture::{
-        layer_json_name, parse_layers, plan_passes, HessianCaptureConfig,
+        check_layer_capture_clean, parse_layers, plan_passes, HessianCaptureConfig,
     };
     if args.n_ctx == 0 {
         return Err("--n-ctx must be positive".into());
@@ -2277,13 +2277,7 @@ fn hessian(
     let layers = parse_layers(&args.layers, m.bundle.config.num_hidden_layers)?;
     std::fs::create_dir_all(output).map_err(|e| format!("create {}: {e}", output.display()))?;
     for &layer in &layers {
-        let json = output.join(layer_json_name(layer));
-        if json.exists() {
-            return Err(format!(
-                "{} exists: a layer capture is never overwritten (use a fresh --output)",
-                json.display()
-            ));
-        }
+        check_layer_capture_clean(output, layer, args.weights.acts())?;
     }
     let capture = m
         .bundle
@@ -2295,16 +2289,36 @@ fn hessian(
         .map_err(|e| e.to_string())?;
     let passes = plan_passes(&layers, args.layers_per_pass);
     let geometry = capture.geometry();
+    let captured_windows = (0..n_chunk).filter(|&w| args.split.accumulates(w)).count() as u64;
+    let captured_tokens = captured_windows.saturating_mul(args.n_ctx as u64);
+    let (acc_label, acc_gib, disk_gib) = if args.weights.acts() {
+        let acts_bytes = geometry.layer_acts_bytes(captured_tokens);
+        let max_pass_layers = passes.iter().map(Vec::len).max().unwrap_or(1) as u64;
+        (
+            format!(
+                "host RAM per layer (~{:.2} GiB peak host RAM for {max_pass_layers}-layer pass)",
+                (acts_bytes.saturating_mul(max_pass_layers)) as f64 / (1u64 << 30) as f64
+            ),
+            acts_bytes as f64 / (1u64 << 30) as f64,
+            acts_bytes as f64 / (1u64 << 30) as f64,
+        )
+    } else {
+        (
+            "accumulators per layer".to_string(),
+            capture.pass_device_bytes(1) as f64 / (1u64 << 30) as f64,
+            (geometry.layer_file_bytes(layers[0]) * args.weights.variants() as u64) as f64
+                / (1u64 << 30) as f64,
+        )
+    };
     eprintln!(
         "qwen4_kld hessian: {n_chunk} windows x {} tokens, layers {layers:?} in {} pass(es), \
-         weights {}, split {}; {:.2} GiB accumulators per layer, {:.2} GiB per layer on disk",
+         weights {}, split {}; {:.2} GiB {acc_label}, {:.2} GiB per layer on disk",
         args.n_ctx,
         passes.len(),
         args.weights.name(),
         args.split.name(),
-        capture.pass_device_bytes(1) as f64 / (1u64 << 30) as f64,
-        (geometry.layer_file_bytes(layers[0]) * args.weights.variants() as u64) as f64
-            / (1u64 << 30) as f64
+        acc_gib,
+        disk_gib
     );
     let model_id = artifact_id(model)?;
     let source_id = artifact_id(source)?;
@@ -2313,6 +2327,13 @@ fn hessian(
     m.bundle
         .set_hessian_capture(Some(capture.clone()))
         .map_err(|e| e.to_string())?;
+    let active_windows = (0..n_chunk).filter(|&w| args.split.accumulates(w)).count();
+    if active_windows == 0 {
+        return Err(format!(
+            "--hess-split {} selects 0 windows from {n_chunk} chunk(s); increase --max-chunks or use --hess-split all",
+            args.split.name()
+        ));
+    }
     let started = Instant::now();
     let result = (|| -> Result<(), String> {
         for (index, pass) in passes.iter().enumerate() {

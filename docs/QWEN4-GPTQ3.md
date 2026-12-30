@@ -131,6 +131,48 @@ with the symmetric RTN encoder and stamps `hipfire_qwen4_expert_calibration` wit
 records route. `asymmetric` (the default) is the unchanged production encoder;
 `--qwen4-expert-codes` implies `symmetric` and refuses `asymmetric`.
 
+## Mixed-width (`QXC1` v5), `--down-bits`, `--reuse-gate-up`, and RCO layer maps
+
+`hipfire-quantize qwen4-gptq3 solve` supports symmetric 4-bit (`MQ4G256V2`/`MQ4G128V2`),
+5-bit (`W5G256`/`W5G128`, `z = f16(-16 s)`), and 6-bit (`W6G256`/`W6G128`, `z = f16(-32 s)`)
+routed experts, as well as asymmetric `gate_up` vs `down` bit widths via `--bits B_GU --down-bits B_DN`:
+
+* **Record format (`QXC1` v5):** when `gate_up` and `down` have the same bit width, records
+  stay `QXC1` v1 (4-bit), v2 (6-bit), or v3 (5-bit). When `down_bits != bits`, records use
+  `QXC1` v5 (`RECORD_VERSION_MIXED = 5`) with a 2-byte `[gu_codec_tag, down_codec_tag]` header
+  extension (`0 = 4-bit`, `1 = W6`, `2 = W5`).
+* **Asymmetric AWQ alpha scoring:** when `down_bits != bits`, alpha selection minimizes the
+  combined unfolded gate/up + down objective normalized to each matrix's `alpha = 0` baseline
+  (`up_loss / base_up + down_loss / base_down`, not weighted per bit width), and records
+  `method.down_bits`, `method.awq`, `method.awq_score`, and both matrix formats in
+  `L{LL}.receipt.json`.
+* **`--reuse-gate-up DIR`:** reuses `alpha` and solved `gate_up` codes from an existing
+  record directory (rebuilding `sd` from the stored `f32` `alpha` and train Hessian) and
+  re-solves only `down_proj` at `--down-bits` (recording `0/0` for the unchanged `gate_up`
+  objectives and `test: null` in the reuse report). Refuses if `--awq-groups` was set on the
+  prior run or current run (per-group `sd` is not stored in `QXC1`), if `--force` is used with
+  `--out` pointing to the same directory as `--reuse-gate-up`, if the prior layer receipt's
+  `capture.train_receipt_sha256` disagrees with the current `--capture`, or if the prior
+  `gate_up` bit width disagrees with `--bits`.
+* **RCO layer maps & per-grid code directories:** `hipfire-quantize --qwen4-flash-next`
+  accepts `--qwen4-layer-map FILE` (`<layers>: <gate_up> <down> [codes_dir]`),
+  `--qwen4-grid-codes <grid>[_gu|_down]=<dir>`, and `--qwen4-expert-down-grid symmetric|w5|w6`.
+  Layers omitted from `--qwen4-layer-map` keep the default MQ4 symmetric grid and fall back to
+  symmetric RTN unless covered by `--qwen4-expert-codes` or `--qwen4-grid-codes`. An explicitly
+  bound per-line `codes_dir` that lacks a receipt for that layer is a hard error.
+  Loading layers whose `gate_up` and `down` bit widths differ requires the asymmetric expert
+  runtime dispatch in PR #1456 (the `#1449` runtime refuses mismatched pairs at load).
+  Provenance in `hipfire_qwen4_expert_calibration` counts each selected record once and hashes
+  `(layer, matrix, expert, record_sha256)`.
+* **1-pass MoE activation capture (`--hess-weights acts`):** `qwen4_kld hessian` can capture
+  per-layer F16 routed hidden inputs, top-k IDs, and router weights (`L{LL}.acts`, magic `Q4AC`,
+  plus `L{LL}.json` written last with `files.acts.{file,bytes,sha256}`), using
+  `--layers-per-pass 40` to capture all 40 layers in one forward pass. Capture checks up front
+  for existing outputs and leftover `.lock` / `.partial` files, acquires an exclusive per-layer
+  lock, refuses empty splits, validates routing and finite/F16 values, writes atomically via
+  `.partial`, and produces ~0.507 GiB payload per layer (~20.29 GiB payload across all 40
+  layers of 35B-A3B for 131,072 tokens, or ~40.6 GiB payload for 262,144 tokens).
+
 ## Reproducing the published `qwen4-35b-a3b.mq4-xts`
 
 The published Qwen4-35B-A3B file (`hipfire-models/qwen4-35b-a3b`,
