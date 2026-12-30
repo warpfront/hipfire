@@ -564,6 +564,15 @@ pub struct FeatureFlags {
     /// `gemm_f16_wmma_gfx1151_xlds` (DSpark drafter lm_head). On for exact
     /// gfx1151, false elsewhere; outputs are byte-identical to the base kernels.
     pub gfx1151_xlds: bool,
+    /// Exact-gfx1151 chunked admission of the Muse RM2/BV6 residual kernel
+    /// (`gemm_hfq4g256_residual_wmma_gfx1100_muse_rm2_bv6`, byte-identical to
+    /// the k2 route) at arbitrary prefill batch sizes in
+    /// `gemm_hfq4g256_batched_lmhead`: full 96-row chunks take RM2/BV6 (each
+    /// A fragment is reused across 6 batch tiles, each B fragment across 2
+    /// row tiles), the tail rows keep the auto route. On for exact gfx1151
+    /// (measured, HIPF-1708), false elsewhere; `HIPFIRE_HFQ4G256_RM2_CHUNK=0`
+    /// opts out and restores the previous route.
+    pub hfq4g256_rm2_chunk: bool,
     /// `HIPFIRE_MQ4V2_GFX1150_BT` admits the exact-gfx1150 qt44
     /// (MQ4G256V2) prefill weight-reuse batch tiles that gfx1151 runs
     /// (`gemm_*_mq4g256v2_wmma_gfx1151_bt`, N >= 96, BT4/BT12): one
@@ -1535,6 +1544,8 @@ impl FeatureFlags {
             ),
             qwen4_s1_tier: exact_tri("HIPFIRE_QWEN4_S1_TIER"),
             gfx1151_xlds: arch == "gfx1151",
+            hfq4g256_rm2_chunk: parse_bool("HIPFIRE_HFQ4G256_RM2_CHUNK")
+                .unwrap_or(crate::arch_caps::is_exact_gfx1151(arch)),
             mq4v2_gfx1150_bt: parse_bool("HIPFIRE_MQ4V2_GFX1150_BT")
                 .unwrap_or(arch == "gfx1150"),
             mq4v2_gfx1150_iu4: parse_bool("HIPFIRE_MQ4V2_GFX1150_IU4")
@@ -2543,6 +2554,7 @@ impl FeatureFlags {
             qwen4_expert_hotset_census_reserve: None,
             qwen4_s1_tier: None,
             gfx1151_xlds: false,
+            hfq4g256_rm2_chunk: false,
             mq4v2_gfx1150_bt: false,
             mq4v2_gfx1150_iu4: false,
             mq4v2_gateup_k5120: false,
