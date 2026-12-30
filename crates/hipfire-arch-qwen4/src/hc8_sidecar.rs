@@ -138,7 +138,7 @@ fn resolve(
     config: &Qwen4Config,
     log: bool,
 ) -> Result<Option<Qwen4Hc8Sidecar>, String> {
-    if !enabled || !config.profile.is_flash_next() {
+    if !enabled || !(config.profile.is_flash_next() || config.profile.is_moe_35b()) {
         return Ok(None);
     }
     let say = |line: String| {

@@ -22,6 +22,13 @@ pub(crate) enum Qwen4ExpertGrid {
     Asymmetric,
     /// Symmetric RTN, `z = f16(-8 s)`.
     Symmetric,
+    /// 6.125 bpw symmetric planar W6 (`W6G256` qt=62 gate/up + `W6G128` qt=63 down, `sc*(q-32)`).
+    W6,
+    /// 5.125 bpw symmetric planar W5 (`W5G256` qt=64 gate/up + `W5G128` qt=65 down, `sc*(q-16)`).
+    W5,
+    /// Per-layer hybrid: layers in `--qwen4-w6-layers` pack symmetric planar W6 (`W6G256`/`W6G128`),
+    /// remaining trunk layers pack symmetric MQ4 (`MQ4G256V2`/`MQ4G128V2`, calibrated via `--qwen4-expert-codes`).
+    HybridW6,
 }
 
 /// Candidate grid for the A4-aware AWQ alpha search (`--awq-a4-grid`).
@@ -96,6 +103,15 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next --qwen4-expert-grid hybrid-w6`: comma-separated layer indices or
+    /// inclusive ranges packed in 6.125 bpw W6 (e.g. `14,17,20-39`); all other trunk layers use MQ4.
+    #[arg(
+        long,
+        value_name = "LIST",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_w6_layers: Option<String>,
     /// With `--qwen4-flash-next`: the grid of the routed experts. `asymmetric`
     /// (the default) is the unchanged production encoder. `symmetric` encodes
     /// every routed expert (trunk and native MTP) with the symmetric RTN encoder
@@ -604,6 +620,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
     ("qwen4_expert_codes", &[Qwen4]),
+    ("qwen4_w6_layers", &[Qwen4]),
     ("qwen4_expert_grid", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),

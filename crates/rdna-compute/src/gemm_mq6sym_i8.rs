@@ -88,6 +88,15 @@ fn le8_uses_t1(m: usize, k: usize, n: usize) -> bool {
 static QWEN4_TRUNK_A8: LazyLock<Option<bool>> =
     LazyLock::new(|| hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_TRUNK_A8"));
 
+/// `HIPFIRE_QWEN4_TRUNK_A8_DECODE`: opt-in extension of the verified symmetric-MQ6 A8 trunk
+/// route down to `rows = 1..=8` and inside Redline PM4 recording so AR decode, few-row verify,
+/// and lm_head run the vectorized `v_dot4_i32_i8` / iu8 WMMA kernels.
+/// Defaults to `false` (opt-in via `1`/`true`) because on single-card `gfx1201` the default
+/// F32 trunk GEMVs avoid the extra A8 quantize launch at small row counts.
+static QWEN4_TRUNK_A8_DECODE: LazyLock<bool> = LazyLock::new(|| {
+    hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_TRUNK_A8_DECODE").unwrap_or(false)
+});
+
 /// Pure form of [`Gpu::qwen4_trunk_a8_requested`]: exact gfx1201 and the flag not explicitly false.
 fn trunk_a8_requested(arch: &str, flag: Option<bool>) -> bool {
     arch == "gfx1201" && flag != Some(false)
@@ -344,6 +353,21 @@ impl Gpu {
     /// `QWEN4_TRUNK_A8_MIN_ROWS <= route_rows <= QWEN4_TRUNK_A8_MAX_ROWS` (9..=511, and above the scope's few-row limit: an admitted wide verify keeps its row-exact twins),
     /// and outside the lane row-exact scope ([`Gpu::lane_row_exact_scope`]).
     pub fn qwen4_trunk_a8_applies(&self, m: usize, k: usize, rows: usize) -> bool {
+        let route_rows = self.route_rows(rows);
+        if *QWEN4_TRUNK_A8_DECODE
+            && self.qwen4_trunk_a8_requested()
+            && self.qwen4_trunk_a8_verified
+            && self.qwen4_scope
+            && !self.prefill_invariant_scope
+            && !self.graphs.capture_mode
+            && !self.lane_row_exact_scope
+            && k > 0
+            && k % 256 == 0
+            && m > 0
+            && (1..=QWEN4_TRUNK_A8_MAX_ROWS).contains(&route_rows)
+        {
+            return true;
+        }
         trunk_a8_admits(TrunkA8Gate {
             requested: self.qwen4_trunk_a8_requested(),
             verified: self.qwen4_trunk_a8_verified,
@@ -354,7 +378,7 @@ impl Gpu {
             row_exact_scope: self.lane_row_exact_scope,
             m,
             k,
-            route_rows: self.route_rows(rows),
+            route_rows,
             few_row_limit: self.few_row_limit(),
         })
     }
@@ -452,8 +476,11 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        if self.replay.is_recording() || self.graphs.capture_mode {
-            return Err(HipError::new(0, "gemm_mq6sym_i8: eager-only"));
+        if self.graphs.capture_mode {
+            return Err(HipError::new(
+                0,
+                "gemm_mq6sym_i8: graph-capture unsupported",
+            ));
         }
         if self.arch != "gfx1201" {
             return Err(HipError::new(0, "gemm_mq6sym_i8: exact gfx1201 required"));
@@ -560,8 +587,11 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        if self.replay.is_recording() || self.graphs.capture_mode {
-            return Err(HipError::new(0, "gemm_mq6sym_i8_x4: eager-only"));
+        if self.graphs.capture_mode {
+            return Err(HipError::new(
+                0,
+                "gemm_mq6sym_i8_x4: graph-capture unsupported",
+            ));
         }
         if self.arch != "gfx1201" {
             return Err(HipError::new(

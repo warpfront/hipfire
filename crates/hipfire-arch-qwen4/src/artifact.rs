@@ -58,6 +58,14 @@ const QWEN4_QT_FP8E4M3PT: u8 = 56;
 /// HC8E4M3Row (qt=57): the Flash-Next HC8 sidecar format (`<model>.hc8`). Named
 /// only; a base artifact tensor carrying it is refused by validation.
 const QWEN4_QT_HC8E4M3ROW: u8 = 57;
+/// W6G256 (qt=62): 6.125 bpw symmetric planar W6 routed gate/up (98 B/128 weights effective, group_size 256).
+const QWEN4_QT_W6G256: u8 = 62;
+/// W6G128 (qt=63): 6.125 bpw symmetric planar W6 routed down (98 B/128 weights effective, group_size 128).
+const QWEN4_QT_W6G128: u8 = 63;
+/// W5G256 (qt=64): 5.125 bpw symmetric planar W5 routed gate/up (82 B/128 weights effective, group_size 256).
+const QWEN4_QT_W5G256: u8 = 64;
+/// W5G128 (qt=65): 5.125 bpw symmetric planar W5 routed down (82 B/128 weights effective, group_size 128).
+const QWEN4_QT_W5G128: u8 = 65;
 /// One FWHT-256 segment: the unit the encoder rotates and the decode GEMV/GEMM
 /// assert (`assert!(k % 256 == 0)`).  A payload that only satisfied the
 /// 32-weight block size would pass every byte count here and then either panic
@@ -438,6 +446,10 @@ fn source_dtype_name(quant_type: u8) -> Option<&'static str> {
         QWEN4_QT_FP8E4M3B128 => Some("FP8E4M3B128"),
         QWEN4_QT_FP8E4M3PT => Some("FP8E4M3PT"),
         QWEN4_QT_HC8E4M3ROW => Some("HC8E4M3Row"),
+        QWEN4_QT_W6G256 => Some("W6G256"),
+        QWEN4_QT_W6G128 => Some("W6G128"),
+        QWEN4_QT_W5G256 => Some("W5G256"),
+        QWEN4_QT_W5G128 => Some("W5G128"),
         _ => None,
     }
 }
@@ -610,6 +622,50 @@ fn validate_weight_geometry(
             let (row_stride, extent) =
                 quantized_extent(&info.shape, &entry.name, DType::MQ4G128V2, 1)?;
             (Some(DType::MQ4G128V2), extent, row_stride)
+        }
+        QWEN4_QT_W6G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt62 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W6G256, 256)?;
+            (Some(DType::W6G256), extent, row_stride)
+        }
+        QWEN4_QT_W6G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt63 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W6G128, 128)?;
+            (Some(DType::W6G128), extent, row_stride)
+        }
+        QWEN4_QT_W5G256 => {
+            if info.group_size != 256 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt64 group_size={}, expected 256",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W5G256, 256)?;
+            (Some(DType::W5G256), extent, row_stride)
+        }
+        QWEN4_QT_W5G128 => {
+            if info.group_size != 128 {
+                return Err(Qwen4ArtifactError::new(format!(
+                    "qwen4: tensor {} qt65 group_size={}, expected 128",
+                    entry.name, info.group_size
+                )));
+            }
+            let (row_stride, extent) =
+                quantized_extent(&info.shape, &entry.name, DType::W5G128, 128)?;
+            (Some(DType::W5G128), extent, row_stride)
         }
         QWEN4_QT_FP8E4M3B128 => {
             if info.group_size != 128 {
@@ -1536,6 +1592,10 @@ pub fn admit_hfqm_artifact_with(
             "qwen4: REAP/head overlays are not admitted for exact HFQM inventory",
         ));
     }
+    admit_wide_expert_arch(hfq.tensors(), slab_device)?;
+    if let Some(side) = mtp {
+        admit_wide_expert_arch(side.hfq.tensors(), slab_device)?;
+    }
     let slab = expert_slab_plan(&hfq.metadata_json, hfq.tensors(), slab_device)?;
     if mtp.is_some() && slab.is_some() {
         return Err(Qwen4ArtifactError::new(
@@ -1643,6 +1703,37 @@ pub fn admit_hfqm_artifact_with(
         ple_rows,
         mtp_sidecar,
     })
+}
+
+/// Refuse exact-`gfx1201`-only planar expert codecs (`W5G256`/`W5G128`, `W6G256`/`W6G128`) at
+/// artifact admission time (before any weight read or VRAM allocation) when a known non-`gfx1201`
+/// GPU arch is provided. CPU-only inspection (`device_arch == None`) stays permitted.
+pub fn admit_wide_expert_arch(
+    tensors: &[HfqTensorInfo],
+    device_arch: Option<&str>,
+) -> Result<(), Qwen4ArtifactError> {
+    let Some(arch) = device_arch else {
+        return Ok(());
+    };
+    let caps = rdna_compute::arch_caps::ArchCaps::new(
+        arch,
+        Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+    );
+    if caps.is_gfx1201() {
+        return Ok(());
+    }
+    for info in tensors {
+        let codec = match info.quant_type {
+            QWEN4_QT_W6G256 | QWEN4_QT_W6G128 => "W6",
+            QWEN4_QT_W5G256 | QWEN4_QT_W5G128 => "W5",
+            _ => continue,
+        };
+        return Err(Qwen4ArtifactError::new(format!(
+            "qwen4: tensor '{}' uses {codec} planar expert codec (quant_type={}) which requires exact gfx1201; refusing on {arch}",
+            info.name, info.quant_type
+        )));
+    }
+    Ok(())
 }
 
 /// Suffix of a trunk layer's packed routed gate/up expert tensor.
@@ -1753,6 +1844,14 @@ fn routed_tensors_symmetric(hfq: &HfqFile, names: &[&str]) -> Result<bool, Qwen4
         let info = hfq.find_tensor_info(name).ok_or_else(|| {
             Qwen4ArtifactError::new(format!("qwen4: routed expert tensor {name} is missing"))
         })?;
+        if (info.quant_type == QWEN4_QT_W5G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W5G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W6G256 && name.ends_with(ROUTED_GATE_UP_SUFFIX))
+            || (info.quant_type == QWEN4_QT_W6G128 && name.ends_with(ROUTED_DOWN_SUFFIX))
+        {
+            // W5 and W6 are symmetric by construction and carry no zero-point header.
+            continue;
+        }
         if info.quant_type != quant_type {
             // BF16 or another tier: not the symmetric grid the route reads.
             return Ok(false);
@@ -2004,11 +2103,16 @@ pub fn apply_expert_drop_zero(
         .weights
         .iter()
         .filter(|entry| routed(entry))
-        .all(|entry| matches!(entry.policy, ShardPolicy::ExpertSharded { .. }))
+        .all(|entry| {
+            matches!(
+                entry.policy,
+                ShardPolicy::ExpertSharded { .. } | ShardPolicy::Replicate
+            )
+        })
     {
         return decline(
             manifest,
-            "the routed experts are not expert-parallel sharded".to_string(),
+            "the routed experts have an unsupported shard policy".to_string(),
         );
     }
     if !routed_headers_symmetric_verdict(hfq, &manifest)? {
@@ -2029,8 +2133,23 @@ pub fn apply_expert_drop_zero(
             "an MTP head routed stack is not a symmetric QT44/QT53 payload".to_string(),
         );
     }
+    let is_hfq_mq4 = |entry: &WeightEntry| {
+        hfq.find_tensor_info(&entry.name).is_some_and(|info| {
+            info.quant_type == QWEN4_QT_MQ4G256V2 || info.quant_type == QWEN4_QT_MQ4G128V2
+        })
+    };
+    let has_mq4_routed = manifest
+        .weights
+        .iter()
+        .any(|entry| routed(entry) && is_hfq_mq4(entry));
+    if !has_mq4_routed {
+        return decline(
+            manifest,
+            "no MQ4G256V2/MQ4G128V2 routed expert stacks to repack planar".to_string(),
+        );
+    }
     let (manifest, entries) = manifest
-        .with_expert_drop_zero(|_| true)
+        .with_expert_drop_zero(|entry| is_hfq_mq4(entry))
         .map_err(|error| Qwen4ArtifactError::new(format!("qwen4: {error}")))?;
     Ok((manifest, ExpertDropZero::Applied { entries }))
 }
@@ -5044,5 +5163,52 @@ mod moe_35b_artifact_tests {
         let (_, json) = metadata_json();
         let flash = crate::config::compact_test_config();
         assert!(admit_ple_metadata(&json, &flash).is_err());
+    }
+
+    #[test]
+    fn wide_expert_arch_admission_refuses_non_gfx1201_immediately() {
+        let tensor = |name: &str, quant_type: u8| HfqTensorInfo {
+            name: name.to_string(),
+            quant_type,
+            shape: vec![256, 1024, 2048],
+            group_size: 256,
+            data_offset: 0,
+            data_size: 0,
+        };
+        for (qt, label) in [
+            (QWEN4_QT_W6G256, "W6"),
+            (QWEN4_QT_W6G128, "W6"),
+            (QWEN4_QT_W5G256, "W5"),
+            (QWEN4_QT_W5G128, "W5"),
+        ] {
+            let tensors = [tensor(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                qt,
+            )];
+            // CPU inspection (None) and exact gfx1201 admit W5/W6.
+            admit_wide_expert_arch(&tensors, None).expect("CPU inspection admits W5/W6");
+            admit_wide_expert_arch(&tensors, Some("gfx1201")).expect("gfx1201 admits W5/W6");
+            // Non-gfx1201 GPUs refuse immediately at artifact admission.
+            for arch in ["gfx1100", "gfx1151", "gfx906", "gfx1200"] {
+                let err = admit_wide_expert_arch(&tensors, Some(arch))
+                    .expect_err("non-gfx1201 must refuse W5/W6 at admission");
+                let msg = err.to_string();
+                assert!(msg.contains(label) && msg.contains(arch), "{msg}");
+            }
+        }
+        // Shipped MQ4 (qt=44/53) stays admitted on every arch.
+        let mq4 = [
+            tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", 44),
+            tensor("model.language_model.layers.0.mlp.experts.down_proj", 53),
+        ];
+        for arch in [
+            None,
+            Some("gfx1201"),
+            Some("gfx1100"),
+            Some("gfx1151"),
+            Some("gfx906"),
+        ] {
+            admit_wide_expert_arch(&mq4, arch).expect("shipped MQ4 admitted on all arches");
+        }
     }
 }
