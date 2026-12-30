@@ -1010,40 +1010,6 @@ fn capture_layer_rows(
     Ok(())
 }
 
-/// Run every request's rows through one trunk forward, per request
-/// byte-identical to `forward_prefill_batch_with_pbs_opts` over its rows
-/// with the request's own `fusion`, `gdn_tape` (offset 0) and `hidden_rb`.
-/// With `hidden_out`, writes post-output-norm hidden rows `[total x dim]` in
-/// request order (`HiddenCapture::Verify`, as the singleton verify).
-///
-/// Shared across requests: embedding, the norm/rotate + input projection
-/// GEMMs, and the output projection + FFN (on exact gfx1201, including for
-/// ChainVerify lanes, whose S4 arm equals the `Off` route; elsewhere only when
-/// no request's singleton takes the ChainVerify S4 residual arm / gfx1100 F16
-/// projection route at its own row count). Per request: positions, GDN
-/// pre/tape + recurrence, FA prep/KV write/attend with that request's fusion
-/// flags, and the ring capture. A layer where a non-gfx1201 request would
-/// select a ChainVerify route at its own `n` runs those stages on every
-/// request's row view with its own `fusion` and `n` (MTP views with `Off`),
-/// never at the combined count.
-///
-/// Every precondition (rows `2..=63` per request, in total at most the
-/// effective cap — `<= 63` on the product route, `64..=128` only when
-/// [`multi_chunk_wide_admitted`] holds for this target — capacities,
-/// ring/tape bounds, Q8+EF DeltaNet, uncompacted Q8/fp8 KV, no capture or
-/// recording) is checked before any request state is mutated; the request is
-/// refused before the first launch otherwise. A combined count of 64 or more
-/// runs the shared stages with [`DenseBatchMath::SingletonWmma`], as does any
-/// row count under the PM FP8 verify scope (`Gpu::fp8_verify_scope`, see
-/// [`verify_dense_math`]: the `*VerifyExact` keys route to the FP8 verify
-/// GEMMs at every row count); otherwise at most 63 rows keep
-/// [`DenseBatchMath::Product`] exactly as before.
-/// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
-/// multi-chunk trunk forward — LA input projection, GDN stages, LA output
-/// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
-/// copy timed in `dflash_cb_verify`. Same host-side sync-timer style as the
-/// =1 draft/verify/accept split (which =2 also enables); instrumentation only,
-/// it adds device syncs. Printed from `dflash_cb_verify` every 16 calls.
 pub(crate) static TRUNK_PHASES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     hipfire_config::developer_var("HIPFIRE_CB_PHASES").is_ok_and(|v| v.trim() == "2")
 });
@@ -1107,6 +1073,40 @@ pub(crate) fn trunk_phases_print() {
     );
 }
 
+/// Run every request's rows through one trunk forward, per request
+/// byte-identical to `forward_prefill_batch_with_pbs_opts` over its rows
+/// with the request's own `fusion`, `gdn_tape` (offset 0) and `hidden_rb`.
+/// With `hidden_out`, writes post-output-norm hidden rows `[total x dim]` in
+/// request order (`HiddenCapture::Verify`, as the singleton verify).
+///
+/// Shared across requests: embedding, the norm/rotate + input projection
+/// GEMMs, and the output projection + FFN (on exact gfx1201, including for
+/// ChainVerify lanes, whose S4 arm equals the `Off` route; elsewhere only when
+/// no request's singleton takes the ChainVerify S4 residual arm / gfx1100 F16
+/// projection route at its own row count). Per request: positions, GDN
+/// pre/tape + recurrence, FA prep/KV write/attend with that request's fusion
+/// flags, and the ring capture. A layer where a non-gfx1201 request would
+/// select a ChainVerify route at its own `n` runs those stages on every
+/// request's row view with its own `fusion` and `n` (MTP views with `Off`),
+/// never at the combined count.
+///
+/// Every precondition (rows `2..=63` per request, in total at most the
+/// effective cap — `<= 63` on the product route, `64..=128` only when
+/// [`multi_chunk_wide_admitted`] holds for this target — capacities,
+/// ring/tape bounds, Q8+EF DeltaNet, uncompacted Q8/fp8 KV, no capture or
+/// recording) is checked before any request state is mutated; the request is
+/// refused before the first launch otherwise. A combined count of 64 or more
+/// runs the shared stages with [`DenseBatchMath::SingletonWmma`], as does any
+/// row count under the PM FP8 verify scope (`Gpu::fp8_verify_scope`, see
+/// [`verify_dense_math`]: the `*VerifyExact` keys route to the FP8 verify
+/// GEMMs at every row count); otherwise at most 63 rows keep
+/// [`DenseBatchMath::Product`] exactly as before.
+/// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
+/// multi-chunk trunk forward — LA input projection, GDN stages, LA output
+/// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
+/// copy timed in `dflash_cb_verify`. Same host-side sync-timer style as the
+/// =1 draft/verify/accept split (which =2 also enables); instrumentation only,
+/// it adds device syncs. Printed from `dflash_cb_verify` every 16 calls.
 pub fn forward_prefill_batch_multi(
     gpu: &mut Gpu,
     weights: &Qwen35Weights,

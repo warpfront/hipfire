@@ -13,7 +13,7 @@
 // the B N-tiles. Same ABI and SET (overwrite) semantics as the base kernel.
 //
 // Grid: [ceil((gate_m+up_m)/16), ceil(N/(16*B))]. Block: [32]. LDS: 0.
-// Instantiated: bt2/bt6/bt12 (bt2: HIPF-1670 A/B, HIPFIRE_MQ4V2_GFX1151_BT2=1; rest production policy)
+// Instantiated: bt2/bt6/bt12 (bt2: HIPF-1670 default on (17..=32 rows, exact gfx1151), opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0; rest production policy)
 // selects BT6 for batch 96..383 and BT12 for batch >=384.
 // Exact gfx1100 launch_bounds(32, 2) — no gfx1151 admission branch.
 // Output: acc[j] = C[2*j + (tid>>4)][tid & 15].

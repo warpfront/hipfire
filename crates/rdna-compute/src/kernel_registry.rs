@@ -7519,9 +7519,13 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
     // MQ4V2 weight-reuse batch-tile modules (`mqv2_prefill_batch_tile`): under
     // the gfx1100/gfx1151 batch >= 64 IU4/A8/Q8_1 MMQ guard they are reached
     // for N < 64 launches whose `route_rows` is >= 96 (Qwen4 prefill-invariant
-    // scope, default Flash-Next), and on gfx1201 the QKV BT8 tile when the IU4
-    // route does not take the launch. Module name per arch as each launcher
-    // names it; symbols are every arm the launcher can select.
+    // scope, default Flash-Next), on exact gfx1151 also at 17..=32 rows via the
+    // BT2 policy (default on, opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0), and on
+    // gfx1201 the QKV BT8 tile when the IU4 route does not take the launch.
+    // Module name per arch as each launcher names it; symbols are every arm
+    // the module defines — the gfx1100 entries declare the bt2 symbols for
+    // inventory completeness although no gfx1100 launcher selects them (the
+    // BT2 gate is exact gfx1151).
     if arch == "gfx1100" {
         add!(
             "gemm_qkvza_mq4g256v2_wmma_gfx11_bt",

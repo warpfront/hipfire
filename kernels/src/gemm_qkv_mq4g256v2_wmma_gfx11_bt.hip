@@ -15,7 +15,7 @@
 // Preserves three weight/output routing regions (Q/K/V) and overwrite semantics.
 //
 // Grid: [ceil((q_m+k_m+v_m)/16), ceil(N/(16*B))]. Block: [32]. LDS: 0.
-// Instantiated: bt2/bt4/bt12 (bt2: HIPF-1670 A/B, HIPFIRE_MQ4V2_GFX1151_BT2=1; rest production policy)
+// Instantiated: bt2/bt4/bt12 (bt2: HIPF-1670 default on (17..=32 rows, exact gfx1151), opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0; rest production policy)
 // selects BT4 for batch 96..191 and BT12 for batch >=192.
 // Exact gfx1100 launch_bounds(32, 2) — no gfx1151 admission branch.
 // Output: acc[j] = C[2*j + (tid>>4)][tid & 15].
