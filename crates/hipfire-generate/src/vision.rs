@@ -2430,6 +2430,9 @@ pub(crate) fn qwen_vl_lane_prompt(
             .map(|v| v.as_str().map(ImageSource::Base64))
             .collect::<Option<_>>()
             .ok_or("invalid images_base64 field: every entry must be a base64 string")?,
+        Some(v) if !v.is_null() && !v.is_array() => {
+            return Err("invalid images_base64 field: expected an array of base64 strings".into())
+        }
         _ => match (
             msg.get("image_base64").and_then(|v| v.as_str()),
             msg.get("image").and_then(|v| v.as_str()),
@@ -4993,6 +4996,30 @@ mod vl_history_tests {
         assert!(
             lcp < resident.len(),
             "never a pure extension of the image conversation"
+        );
+    }
+
+    // HIPF-2139: the lane render refuses a malformed `images_base64` as the
+    // daemon does (`wire_has_image` routes it here as an image request).
+    #[test]
+    fn lane_render_refuses_a_malformed_image_list() {
+        let mut model = hipfire_loader::LoadedModel::skeleton(
+            5,
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap(),
+            128,
+            128,
+            String::new(),
+            None,
+            None,
+        );
+        let msg = serde_json::json!({"prompt": "hi", "images_base64": "aGk="});
+        let error = super::qwen_vl_lane_prompt(&mut model, &msg, 0)
+            .err()
+            .expect("a refusal");
+        assert_eq!(
+            error,
+            "invalid images_base64 field: expected an array of base64 strings"
         );
     }
 }
