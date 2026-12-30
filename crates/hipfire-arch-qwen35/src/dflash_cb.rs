@@ -50,9 +50,10 @@ use crate::dflash_spec::{
 use crate::qwen35::prefill::fp8_verify_open;
 use crate::qwen35::prefill::multi::{
     dflash_iu4_verify_admitted, forward_prefill_batch_multi, lane_gdn_batch_ready,
-    multi_chunk_pack_cap, multi_chunk_scratch_rows, pack_whole_lanes, trunk_phase_end,
-    trunk_phase_start, trunk_phases_print, MultiChunkRequest, MultiChunkScratch,
-    MULTI_CHUNK_MAX_LANE_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS, TRUNK_PHASE_SAVE,
+    multi_chunk_all_mq4g256v2, multi_chunk_pack_cap, multi_chunk_scratch_rows,
+    pack_whole_lanes_with_cap, trunk_phase_end, trunk_phase_start, trunk_phases_print,
+    MultiChunkRequest, MultiChunkScratch, MULTI_CHUNK_MAX_LANE_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS,
+    TRUNK_PHASE_SAVE,
 };
 use crate::qwen35::{self, DeltaNetState, DflashFusionCtx};
 use crate::qwen35::{Qwen35Config, Qwen35Weights};
@@ -966,7 +967,11 @@ pub struct DflashCbVerifyLane<'a> {
 /// through `forward_prefill_batch_multi` chunks of at most the packing cap
 /// ([`multi_chunk_pack_cap`] of `cb.max_rows()`: C1 `[16]`, C3 `[48]`, C4
 /// `[48,16]`, C8 `[48,48,32]` at 63 rows; C8 `[128]` with the wide route on a
-/// dense MQ4G256V2 gfx1201 target) with each lane's own ChainVerify fusion,
+/// dense MQ4G256V2 gfx1201 target). On BT2-admitted targets (all-MQ4G256V2
+/// projections and the shared [`rdna_compute::gemm::mq4v2_bt2_window`]
+/// predicate) each chunk's row sum is additionally capped at the BT2 window
+/// end, so C3 packs `[32,16]` and C4 `[32,32]` and no chunk lands in the
+/// 33..=95 one-tile window (HIPF-1670); the lane bound keeps the full cap. with each lane's own ChainVerify fusion,
 /// hidden ring and tape (offset 0). Greedy lanes share one head/argmax/D2H;
 /// admitted sampled chunks share the exact F16 head, otherwise each sampled
 /// lane retains its singleton-b Product head. Target rows remain lane-owned
@@ -999,6 +1004,17 @@ pub fn dflash_cb_verify(
     // Effective packing cap: the scratch capacity, held to the product cap
     // unless the wide exact route is admitted for this target.
     let pack_cap = multi_chunk_pack_cap(gpu, weights, config, cb.max_rows);
+    // HIPF-1670: on a BT2-admitted target cap each chunk's row SUM at the BT2
+    // window end (32 rows) so no chunk lands in the 33..=95 one-tile window.
+    // The dtype guard establishes MQ4V2 (bits = 4); the arch/flag/window
+    // condition itself is the shared rdna-compute predicate. The lane bound
+    // above keeps the full pack_cap, and wide caps (64..=128) never see the
+    // window (not exact gfx1151), so they keep first-fit at the full cap.
+    let chunk_cap = if multi_chunk_all_mq4g256v2(weights) {
+        rdna_compute::gemm::mq4v2_bt2_window(gpu, 4).map_or(pack_cap, |w| pack_cap.min(*w.end()))
+    } else {
+        pack_cap
+    };
     cb.rows.clear();
     for (i, lane) in lanes.iter().enumerate() {
         let b = lane.draft.verify_tokens.len();
@@ -1026,7 +1042,7 @@ pub fn dflash_cb_verify(
         }
         cb.rows.push(b);
     }
-    pack_whole_lanes(&cb.rows, pack_cap, &mut cb.ranges)
+    pack_whole_lanes_with_cap(&cb.rows, pack_cap, chunk_cap, &mut cb.ranges)
         .map_err(|e| HipError::new(0, &format!("dflash_cb_verify: {e}")))?;
     if gpu.active_stream.is_none() {
         gpu.active_stream = Some(gpu.hip.stream_create()?);
