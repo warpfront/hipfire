@@ -6248,6 +6248,11 @@ mod tests {
                 (1, 4095),
                 (1, 4096),
                 (100, 4096),
+                // The fit's room boundary: no room left at cap - margin.
+                (4031, 4096),
+                (4032, 4096),
+                (4032, 63),
+                (4033, 4096),
             ] {
                 // The singleton runs after the drain, with the drafter back on
                 // the load: fit, refuse, then the engine or legacy.
