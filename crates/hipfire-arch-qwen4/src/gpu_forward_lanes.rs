@@ -497,6 +497,20 @@ pub const GFX1151_MOE35B_NIXPKGS_MTP_LANE_RECEIPT: &str =
 pub const GFX1201_MOE35B_LANE_RECEIPT: &str =
     "R9700Lanes fn_lane_oracle a+c 2026-12-24 gfx1201 qwen4-35b-a3b mq4-xts moe=once(batched-rows) q8+f32 gdn lanes1-8";
 
+/// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B hybrid W3/W5/MQ4 + `.hc8`
+/// single-device rows (`qwen4-35b-a3b.fast` + `.hc8`, 168 HC8 tensors applied, hybrid routed
+/// experts `gate_up(MQ4=9, W3=31) down(MQ4=35, W5=5)`):
+/// `HIPFIRE_QWEN4_LANE_ROW_EXACT=on fn_lane_oracle --policy production --g0 --g0-probe-ks 2,4,8
+/// --controls --ks 1,2,4,8 --contexts 64,512,2048 --steps 64 --max-seq 4096` on both Q8 and F32
+/// GDN states (ROCm 7.2.2 `671d39a71e`, `oracle_w3_hc8_q8` and `oracle_w3_hc8_f32`). Every
+/// single-stage G0 probe (`hc_read`, `final_hyper`, `moe`, and all other row-local stages), the
+/// combined production policy at `k=1,2,4,8` (`max_abs 0.0000e0`, 0 differing bytes across all
+/// logits, ids, and state checkpoints), and S1 prefill parity (`k=2`) passed bit-exact, and all
+/// 4 negative controls (`lane_swap_tokens`, `lane_swap_row_slot`, `lane_swap_rows`,
+/// `wrong_position`) were detected.
+pub const GFX1201_MOE35B_W3_HC8_LANE_RECEIPT: &str =
+    "R9700Lanes fn_lane_oracle g0+controls 2026-12-30 gfx1201 qwen4-35b-a3b fast w3+hc8 moe=once(batched-rows) q8+f32 gdn lanes1-8";
+
 /// Byte-oracle receipt behind the gfx1100 (one RX 7900 XTX) Qwen4-35B-A3B single-device rows:
 /// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
 /// fixture, contexts 64/512/2048, on the F32 and the Q8 GDN state, with the forward on the
@@ -695,6 +709,12 @@ pub enum LaneExpertRoute {
     /// expert), the mq3-xts Flash-Next family.
     ResidentMq3Slab,
     ResidentPacked,
+    /// Resident packed W3 / hybrid `{MQ4, W3, W5}` routed experts: every owned
+    /// MoE layer's gate_up / down aggregates are VRAM-resident packed tables from
+    /// `{MQ4G256V2, W3G256, W5G256}` / `{MQ4G128V2, W3G128, W5G128}` with at
+    /// least one non-MQ4 matrix (no arena, no host mapping), as proven on
+    /// `qwen4-35b-a3b.fast`.
+    ResidentPackedW3,
     /// Stock-FP8 routed experts (`Qwen4TierRecipe::StockFp8`): every owned
     /// MoE layer's gate_up / down aggregates resident qt=55 `FP8E4M3B128`
     /// tables (no arena, no host mapping), run by the gfx942 FP8 grouped
@@ -816,6 +836,22 @@ const MOE35B_PACKED_ROUTE: StageRoute = StageRoute::Moe {
         DType::BF16,
     ],
     decode_admitted: true,
+};
+
+/// The MoE route a Qwen4-35B-A3B hybrid W3/W5/MQ4 layer binds on one device (`qwen4-35b-a3b.fast`
+/// and uniform W3): resident packed `{MQ4, W3, W5}` experts, BF16 router, Q8G256 shared-expert
+/// gate / up / down, BF16 shared-expert gate scalar (`decode_admitted = false`, outside the slab
+/// capability table).
+const MOE35B_PACKED_W3_ROUTE: StageRoute = StageRoute::Moe {
+    experts: LaneExpertRoute::ResidentPackedW3,
+    dense: [
+        DType::BF16,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::BF16,
+    ],
+    decode_admitted: false,
 };
 
 /// The release toolchain the rows are qualified under ([`crate::toolchain_receipts`]): HIP
@@ -1495,6 +1531,30 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
         MOE35B_PACKED_ROUTE,
         LANE_SINGLE_ONLY,
         GFX1201_MOE35B_LANE_RECEIPT,
+    ),
+    proof_for(
+        LANE_MOE35B_ONLY,
+        "gfx1201",
+        StageName::HcRead,
+        StageRoute::HyperRead([DType::BF16, DType::HC8E4M3Row, DType::HC8E4M3Row]),
+        LANE_SINGLE_ONLY,
+        GFX1201_MOE35B_W3_HC8_LANE_RECEIPT,
+    ),
+    proof_for(
+        LANE_MOE35B_ONLY,
+        "gfx1201",
+        StageName::FinalHyper,
+        StageRoute::HyperRead([DType::BF16, DType::HC8E4M3Row, DType::HC8E4M3Row]),
+        LANE_SINGLE_ONLY,
+        GFX1201_MOE35B_W3_HC8_LANE_RECEIPT,
+    ),
+    proof_for(
+        LANE_MOE35B_ONLY,
+        "gfx1201",
+        StageName::Moe,
+        MOE35B_PACKED_W3_ROUTE,
+        LANE_SINGLE_ONLY,
+        GFX1201_MOE35B_W3_HC8_LANE_RECEIPT,
     ),
     moe35b_gfx1100(StageName::Embed, StageRoute::Embed(DType::Q8_0)),
     moe35b_gfx1100(StageName::PleRows, StageRoute::PleRows(DType::BF16)),
@@ -6393,7 +6453,10 @@ mod tests {
                 {
                     &[LaneProofProfile::Moe35b]
                 }
-                ("gfx1201", _) if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT => {
+                ("gfx1201", _)
+                    if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT
+                        || proof.receipt == GFX1201_MOE35B_W3_HC8_LANE_RECEIPT =>
+                {
                     &[LaneProofProfile::Moe35b]
                 }
                 ("gfx1100", _) if proof.receipt == GFX1100_MOE35B_LANE_RECEIPT => {
@@ -6493,7 +6556,8 @@ mod tests {
         // head), and the two EP HC8 rows (hc_read, final_hyper). gfx942: one
         // single-device row per shared stage (the stock-FP8 receipt). gfx1201
         // single card: one row per shared stage but the MoE and `ple_project`, plus
-        // the 35B's own HC read (Q8G256 copies), `ple_project` and MoE rows. gfx1100 single
+        // the 35B's own HC read (Q8G256 copies), `ple_project` and MoE rows, and the 35B
+        // W3+HC8 rows (HC read HC8, final hyper HC8, and hybrid W3/W5/MQ4 MoE). gfx1100 single
         // card: the 35B's rows alone, one per shared stage but the MoE, plus the second HC
         // read (BF16 trunk and Q8G256 copies).
         assert_eq!(
@@ -6509,6 +6573,7 @@ mod tests {
                 + 2
                 + shared.len()
                 + (shared.len() - 2)
+                + 3
                 + 3
                 + shared.len()
                 + shared.len()
@@ -6555,6 +6620,15 @@ mod tests {
                                 && arch == "gfx1201"
                                 && topology == LaneTopology::Single
                                 && stage == StageName::HcRead,
+                        )
+                        + usize::from(
+                            expected
+                                && arch == "gfx1201"
+                                && topology == LaneTopology::Single
+                                && matches!(
+                                    stage,
+                                    StageName::HcRead | StageName::FinalHyper | StageName::Moe
+                                ),
                         )
                         + usize::from(
                             expected
@@ -6644,6 +6718,26 @@ mod tests {
                                 } else {
                                     assert_eq!(proof.receipt, GFX1201_PP2_MQ2_RECEIPT);
                                 }
+                            }
+                            (_, LaneTopology::Single)
+                                if proof.receipt == GFX1201_MOE35B_W3_HC8_LANE_RECEIPT =>
+                            {
+                                assert_eq!(proof.domain, [LaneTopology::Single]);
+                                assert_eq!(proof.profiles, LANE_MOE35B_ONLY);
+                                let route = match stage {
+                                    StageName::HcRead | StageName::FinalHyper => {
+                                        StageRoute::HyperRead([
+                                            DType::BF16,
+                                            DType::HC8E4M3Row,
+                                            DType::HC8E4M3Row,
+                                        ])
+                                    }
+                                    StageName::Moe => MOE35B_PACKED_W3_ROUTE,
+                                    other => {
+                                        panic!("no gfx1201 35B W3+HC8 row for {}", other.key())
+                                    }
+                                };
+                                assert_eq!(proof.route, route);
                             }
                             (_, LaneTopology::Single)
                                 if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT =>
@@ -7142,6 +7236,74 @@ mod tests {
         assert_eq!(unclassified.policy, LaneStagePolicy::all_per_lane());
         assert!(unclassified.receipts.is_empty());
         assert_eq!(fallback_stages(&unclassified), shared_stages());
+    }
+
+    #[test]
+    fn gfx1201_35b_fast_w3_hc8_shares_all_13_stages_with_zero_fallbacks() {
+        let mq6 = DType::MQ6G256V2;
+        let bf16 = DType::BF16;
+        let hc8 = DType::HC8E4M3Row;
+        let mut fast_routes = LaneStageRoutes::default();
+        fast_routes[StageName::Embed.index()] = vec![StageRoute::Embed(DType::Q8_0)];
+        fast_routes[StageName::PleRows.index()] = vec![StageRoute::PleRows(bf16)];
+        fast_routes[StageName::PleProject.index()] = vec![StageRoute::PleProject([bf16; 2])];
+        fast_routes[StageName::HcRead.index()] = vec![StageRoute::HyperRead([bf16, hc8, hc8])];
+        fast_routes[StageName::HcWrite.index()] = vec![StageRoute::HyperWrite(bf16)];
+        fast_routes[StageName::GdnInProj.index()] = vec![StageRoute::GdnIn([mq6; 4])];
+        fast_routes[StageName::GdnOutProj.index()] = vec![StageRoute::Projection(mq6)];
+        fast_routes[StageName::QsaInProj.index()] = vec![StageRoute::QsaIn([mq6; 4])];
+        fast_routes[StageName::QsaOutProj.index()] = vec![StageRoute::Projection(mq6)];
+        fast_routes[StageName::Moe.index()] = vec![MOE35B_PACKED_W3_ROUTE];
+        fast_routes[StageName::FinalHyper.index()] = vec![StageRoute::HyperRead([bf16, hc8, hc8])];
+        fast_routes[StageName::Head.index()] = vec![StageRoute::Projection(mq6)];
+        fast_routes[StageName::Argmax.index()] = vec![StageRoute::Argmax(DType::F32)];
+
+        let resolution = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::Moe35b,
+            &fast_routes,
+        );
+        assert_eq!(resolution.policy, LaneStagePolicy::production());
+        assert!(fallback_stages(&resolution).is_empty());
+        assert_stateful_reasons(&resolution);
+        assert!(resolution
+            .receipts
+            .contains(&GFX1201_MOE35B_W3_HC8_LANE_RECEIPT));
+
+        // Flash-Next never inherits the 35B-only W3+HC8 single-card rows.
+        let flash = LaneStagePolicy::for_bound_routes(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::FlashNext,
+            &fast_routes,
+        );
+        assert_eq!(
+            fallback_stages(&flash),
+            [
+                StageName::HcRead,
+                StageName::Moe,
+                StageName::FinalHyper,
+                StageName::PleProject,
+            ]
+        );
+
+        // Unclassified or host-mapped MoE still falls back to PerLane on 35B.
+        for bad in [LaneExpertRoute::Unclassified, LaneExpertRoute::HostMapped] {
+            let mut routes = fast_routes.clone();
+            routes[StageName::Moe.index()] = vec![StageRoute::Moe {
+                experts: bad,
+                dense: [bf16, DType::Q8G256, DType::Q8G256, DType::Q8G256, bf16],
+                decode_admitted: false,
+            }];
+            let res = LaneStagePolicy::for_bound_routes(
+                "gfx1201",
+                LaneTopology::Single,
+                LaneProofProfile::Moe35b,
+                &routes,
+            );
+            assert_eq!(fallback_stages(&res), [StageName::Moe], "{bad:?}");
+        }
     }
 
     /// The route instances an EP2 mq4-xts lane store registers, written out

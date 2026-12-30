@@ -11,7 +11,10 @@
 //! This program runs those stages once for all rows and every other stage as the singleton:
 //!
 //! 1. one `rotate_x_mq_batched` (the F32 FWHT256 of every row's natural activation);
-//! 2. one `gemv_q8g_multi` over the R rows (router, selector, shared gate, shared up);
+//! 2. the gate side of all R rows: one `gemv_q8g_multi` over the R rows (router, selector,
+//!    shared gate, shared up) when all four bind `Q8G256`, or one exact `gemv_bf16_xf32_x4_rows_exact`
+//!    (router, selector) plus one `gemv_q8g_multi` (shared gate, shared up) when router and
+//!    selector stay in exact `BF16` (e.g. under an `.hc8` sidecar);
 //! 3. the route (router top-k) of every row: on exact gfx1201, when every row's route is the
 //!    plain wave64 BF16 router (`moe_router_softmax_topk_k8_wave64_bf16rt`), one launch of that
 //!    router's own body behind a row grid dimension, so row `r`'s top-k bytes are the singleton
@@ -231,6 +234,67 @@ fn check_row_view(
     Ok(())
 }
 
+/// The gate-side launch shape [`validate`] admits and [`gate_side`] executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateSideMode {
+    /// Router, selector, shared gate and shared up all bind `Q8G256`: one four-part
+    /// `gemv_q8g_multi` over all rows.
+    Q8gQuad,
+    /// Router and selector stay in exact `BF16` (e.g. under an `.hc8` sidecar) while shared gate
+    /// and up bind `Q8G256`: one exact `gemv_bf16_xf32_x4_rows_exact` for `[router, selector]`
+    /// plus one two-part `gemv_q8g_multi` for `[gate, up]`, matching singleton
+    /// `decode_gate_side_stage` bit for bit.
+    Bf16RouterQ8gShared,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_gate_side(
+    router_dtype: DType,
+    selector_dtype: DType,
+    gate_dtype: DType,
+    up_dtype: DType,
+    any_awq_scale: bool,
+    ks: [usize; 4],
+    router_m: usize,
+    selector_m: usize,
+    gate_m: usize,
+    up_m: usize,
+    hidden: usize,
+    smi: usize,
+    n_exp: usize,
+    routed_gate_up_k: usize,
+    count: usize,
+) -> Result<GateSideMode, DispatchError> {
+    if any_awq_scale
+        || ks.iter().any(|&k| k != hidden)
+        || gate_m != smi
+        || up_m != smi
+        || selector_m != 1
+        || router_m != n_exp
+        || routed_gate_up_k != hidden
+        || gate_dtype != DType::Q8G256
+        || up_dtype != DType::Q8G256
+        || !Gpu::gemv_q8g_multi_admits(gate_m, hidden, count)
+        || !Gpu::gemv_q8g_multi_admits(up_m, hidden, count)
+    {
+        return Err(err(
+            "the gate side is neither the Q8G256 four-part shape nor the BF16 router/selector + Q8G256 shared shape",
+        ));
+    }
+    match (router_dtype, selector_dtype) {
+        (DType::Q8G256, DType::Q8G256)
+            if Gpu::gemv_q8g_multi_admits(router_m, hidden, count)
+                && Gpu::gemv_q8g_multi_admits(selector_m, hidden, count) =>
+        {
+            Ok(GateSideMode::Q8gQuad)
+        }
+        (DType::BF16, DType::BF16) => Ok(GateSideMode::Bf16RouterQ8gShared),
+        _ => Err(err(
+            "the gate side is neither the Q8G256 four-part shape nor the BF16 router/selector + Q8G256 shared shape",
+        )),
+    }
+}
+
 /// The seal-time proof that `rows` (row `r` at index `r`) are R singleton calls of one layer
 /// whose row views are those of `wide`, and that the three batched stages are the launches the
 /// singleton's own stages are bitwise. Every refusal is final: there is no other program to fall
@@ -259,22 +323,27 @@ pub(in crate::pipeline) fn validate(
         &shared0.weights.up,
         &shared0.weights.down,
     ];
-    // The three batched launches serve exactly the Q8G256 shapes of the singleton's own: the
-    // four-part gate side, the shared activation and the shared down + scaled add.
+    // The three batched launches serve exactly the singleton's gate side (all-Q8G256 quad, or
+    // BF16 router/selector + Q8G256 shared gate/up under `.hc8`), shared activation and Q8G256
+    // shared down + scaled add.
     let multi = [&first.router, selector, gate, up];
-    if multi.iter().any(|w| {
-        w.dtype != DType::Q8G256
-            || w.awq_scale.is_some()
-            || w.k != hidden
-            || !Gpu::gemv_q8g_multi_admits(w.m, w.k, count)
-    }) || gate.m != smi
-        || up.m != smi
-        || selector.m != 1
-        || first.router.m != first.n_exp
-        || first.routed_gate_up_k != hidden
-    {
-        return Err(err("the gate side is not the Q8G256 four-part shape"));
-    }
+    classify_gate_side(
+        first.router.dtype,
+        selector.dtype,
+        gate.dtype,
+        up.dtype,
+        multi.iter().any(|w| w.awq_scale.is_some()),
+        [first.router.k, selector.k, gate.k, up.k],
+        first.router.m,
+        selector.m,
+        gate.m,
+        up.m,
+        hidden,
+        smi,
+        first.n_exp,
+        first.routed_gate_up_k,
+        count,
+    )?;
     if down.dtype != DType::Q8G256
         || down.awq_scale.is_some()
         || down.m != hidden
@@ -739,8 +808,10 @@ fn rotate(
     hip(gpu.rotate_x_mq_batched(wide.x_norm, wide.x_rot, params.hidden, wide.rows))
 }
 
-/// Router, selector and shared gate/up of all rows as one four-part Q8G256 launch: every output
-/// row is bitwise the singleton's one-row launch.
+/// Router, selector and shared gate/up of all rows: one four-part `Q8G256` launch when all four
+/// bind `Q8G256`, or exact `gemv_bf16_xf32_x4_rows_exact` on `[router, selector]` plus two-part
+/// `gemv_q8g_multi` on `[gate, up]` when router and selector stay in exact `BF16` (e.g. under an
+/// `.hc8` sidecar). Every output row is bitwise the singleton's one-row `decode_gate_side_stage`.
 fn gate_side(
     gpu: &mut Gpu,
     params: &MoeParams<'_>,
@@ -755,6 +826,28 @@ fn gate_side(
         &shared.weights.gate,
         &shared.weights.up,
     );
+    if params.router.dtype == DType::BF16 && selector.dtype == DType::BF16 {
+        hip(gpu.gemv_bf16_xf32_x4_rows_exact(
+            [
+                (params.router.buf, wide.router_logits, params.router.m),
+                (selector.buf, wide.scalar, selector.m),
+                (params.router.buf, wide.router_logits, 0),
+                (params.router.buf, wide.router_logits, 0),
+            ],
+            wide.x_norm,
+            params.router.k,
+            wide.rows,
+        ))?;
+        return hip(gpu.gemv_q8g_multi(
+            &[
+                (gate.buf, wide.shared_gate, gate.m),
+                (up.buf, wide.shared_up, up.m),
+            ],
+            wide.x_norm,
+            gate.k,
+            wide.rows,
+        ));
+    }
     hip(gpu.gemv_q8g_multi(
         &[
             (params.router.buf, wide.router_logits, params.router.m),
@@ -904,5 +997,72 @@ mod tests {
             assert_eq!(part_of(routed).unwrap(), Part::Routed, "{routed:?}");
         }
         assert!(part_of(MoeStage::Scatter).is_err());
+    }
+
+    #[test]
+    fn gate_side_admits_q8g_quad_and_bf16_router_selector_with_q8g_shared() {
+        let hidden = 2048;
+        let smi = 512;
+        let n_exp = 256;
+        let check = |r: DType, s: DType, g: DType, u: DType, awq: bool| {
+            classify_gate_side(
+                r,
+                s,
+                g,
+                u,
+                awq,
+                [hidden; 4],
+                n_exp,
+                1,
+                smi,
+                smi,
+                hidden,
+                smi,
+                n_exp,
+                hidden,
+                8,
+            )
+        };
+        assert_eq!(
+            check(
+                DType::Q8G256,
+                DType::Q8G256,
+                DType::Q8G256,
+                DType::Q8G256,
+                false
+            )
+            .unwrap(),
+            GateSideMode::Q8gQuad
+        );
+        assert_eq!(
+            check(
+                DType::BF16,
+                DType::BF16,
+                DType::Q8G256,
+                DType::Q8G256,
+                false
+            )
+            .unwrap(),
+            GateSideMode::Bf16RouterQ8gShared
+        );
+        // Mixed router/selector dtypes, non-Q8G256 shared gate/up, or AWQ scales are refused.
+        assert!(check(
+            DType::BF16,
+            DType::Q8G256,
+            DType::Q8G256,
+            DType::Q8G256,
+            false
+        )
+        .is_err());
+        assert!(check(
+            DType::Q8G256,
+            DType::BF16,
+            DType::Q8G256,
+            DType::Q8G256,
+            false
+        )
+        .is_err());
+        assert!(check(DType::BF16, DType::BF16, DType::BF16, DType::BF16, false).is_err());
+        assert!(check(DType::BF16, DType::BF16, DType::Q8G256, DType::Q8G256, true).is_err());
     }
 }
