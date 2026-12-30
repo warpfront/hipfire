@@ -3966,7 +3966,9 @@ fn drain_raon_partial_submission<T>(
             Ok(())
         },
         |gpus, error| {
-            failed_drain(runner, gpus, format!("Raon {operation} drain: {error}"));
+            let reason = format!("Raon {operation} drain: {error}");
+            gpus.devices[0].quarantine_retained_replay_owners(&reason);
+            runner.quarantine(gpus, reason);
         },
     )
 }
@@ -4937,10 +4939,20 @@ mod tests {
             ..SamplerConfig::default()
         };
         let config = hipfire_runtime::spec::SpecRequestConfig::default();
-        let parks = LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Lane);
+        let parks = LaneFit::of(
+            Some(&TakingLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(parks.windows && parks.drafter_takes);
         assert_eq!(parks.declined(), None);
-        let declined = LaneFit::of(Some(&DecliningLanes), Some(&config), &greedy, WindowStops::Lane);
+        let declined = LaneFit::of(
+            Some(&DecliningLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(declined.windows && !declined.drafter_takes);
         assert_eq!(
             declined.declined(),
@@ -4968,15 +4980,30 @@ mod tests {
         for (case, fit) in [
             (
                 "sampled",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &sampled, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &sampled,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "penalties",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &penalized, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &penalized,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "forced tokens",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Resident),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &greedy,
+                    WindowStops::Resident,
+                ),
             ),
         ] {
             assert!(fit.declined().is_some(), "{case}");
@@ -6201,7 +6228,10 @@ mod tests {
                     LANE_SYNC_PROBE.take().is_none(),
                     "{operation} never drained"
                 );
-                check_epoch(ctx.runner.quarantined(), None, &mut poisoned).unwrap();
+                if let Some(error) = ctx.runner.quarantined() {
+                    poisoned = true;
+                    panic!("unexpected quarantine after {operation}: {error}");
+                }
                 peer.start_position += 1;
                 peer.op_id += 1;
                 ctx.gpus.admit_mesh_epoch(&peer).unwrap();
@@ -6209,7 +6239,12 @@ mod tests {
             }
             LANE_SYNC_PROBE.set(Some(Err("injected sync failure".into())));
             assert!(ctx.step_windows(&[]).is_err());
-            assert!(check_epoch(ctx.runner.quarantined(), None, &mut poisoned).is_err());
+            if let Some(error) = ctx.runner.quarantined() {
+                poisoned = true;
+                let _ = error;
+            } else {
+                panic!("expected quarantine after injected sync failure");
+            }
             assert!(poisoned);
             assert!(ctx.gpus.devices[0]
                 .zeros(&[1], rdna_compute::DType::F32)
