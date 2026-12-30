@@ -326,6 +326,12 @@ Flash-Next.
   `hipfire-models/qwen4-35b-a3b`.
 - **Build.** The default tag needs hipfire at or after `a392714c71` (the MTP
   prompt fill on the head's Q8G256 decode copies).
+- **Sub-4-bit W2/W3 residency (all experts in VRAM).** Qwen4-35B-A3B files with
+  `W2` (`W2G256`/`W2G128`, qt=66/67) or `W3` (`W3G256`/`W3G128`, qt=60/61)
+  routed experts run only on exact `gfx1201` with **all 40 routed expert layers
+  device-resident in VRAM** — they have no host-mapped / PCIe-spill fallback
+  (`qwen4_wide_experts_a8_ok`). Consequently, 16 GB cards refuse W2/W3 35B-A3B
+  files at load time; use a ≥24–32 GB `gfx1201` GPU (e.g. R9700 32 GB).
 
 ### DFlash draft artifacts (registry)
 

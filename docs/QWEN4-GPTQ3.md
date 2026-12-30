@@ -133,9 +133,13 @@ records route. `asymmetric` (the default) is the unchanged production encoder;
 
 ## Mixed-width (`QXC1` v5), `--down-bits`, `--reuse-gate-up`, and RCO layer maps
 
-`hipfire-quantize qwen4-gptq3 solve` supports symmetric 4-bit (`MQ4G256V2`/`MQ4G128V2`),
-5-bit (`W5G256`/`W5G128`, `z = f16(-16 s)`), and 6-bit (`W6G256`/`W6G128`, `z = f16(-32 s)`)
-routed experts, as well as asymmetric `gate_up` vs `down` bit widths via `--bits B_GU --down-bits B_DN`:
+`hipfire-quantize qwen4-gptq3 solve` supports symmetric 2-bit (`W2G256`/`W2G128`),
+3-bit (`W3G256`/`W3G128`), 4-bit (`MQ4G256V2`/`MQ4G128V2`), 5-bit (`W5G256`/`W5G128`,
+`z = f16(-16 s)`), and 6-bit (`W6G256`/`W6G128`, `z = f16(-32 s)`) routed experts,
+as well as asymmetric `gate_up` vs `down` bit widths via `--bits B_GU --down-bits B_DN`.
+Non-MQ4 routed-expert codecs (`W2`/`W3`/`W5`/`W6`) run only on exact `gfx1201` with
+**all 40 routed expert layers device-resident in VRAM** (no host-mapped offload), so
+16 GB cards refuse W2/W3 35B-A3B files at load time:
 
 * **Record format (`QXC1` v5):** when `gate_up` and `down` have the same bit width, records
   stay `QXC1` v1 (4-bit), v2 (6-bit), or v3 (5-bit). When `down_bits != bits`, records use

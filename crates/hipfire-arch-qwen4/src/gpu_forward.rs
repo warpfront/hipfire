@@ -1135,10 +1135,10 @@ pub(crate) struct Moe35bPlanFacts {
     /// few-row grouped chain of the load runs the seed-matched split gate/up and the ninepath
     /// down, whose every row is the single-row decode (`GroupedExact`).
     pub(crate) grouped_exact_tables: bool,
-    /// Every MoE layer has built `Q8G256` decode copies for the five slots `BatchedRows`
-    /// requires (`shared_gate`, `shared_up`, `shared_down`, `router`, `selector`: slots `4..=8`).
-    /// False when an `.hc8` sidecar keeps router/selector in exact BF16 or decode copies were not
-    /// built.
+    /// Every MoE layer has built `Q8G256` decode copies for shared gate/up/down (`slots 4..=6`),
+    /// and router/selector (`slots 7..=8`) are either both built `Q8G256` copies or both absent
+    /// with exact `BF16` source weights (as under an `.hc8` sidecar). False when decode copies
+    /// were not built for the shared expert or router/selector are in an unsupported mix.
     pub(crate) batched_rows_q8g: bool,
     /// Rows the verify scratch allocated (the spec logit rows).
     pub(crate) allocated_rows: usize,
@@ -5818,13 +5818,14 @@ impl Qwen4MoeLayerRuntime {
 /// `gfx1201`; off `gfx1201`, `.shipped_layout()` would otherwise alias them onto MQ4 kernels.
 fn qwen4_wide_experts_arch_ok(is_gfx1201: bool, is_wide: bool) -> Result<(), &'static str> {
     if is_wide && !is_gfx1201 {
-        return Err("W5/W6 routed experts are supported on exact gfx1201 only");
+        return Err("non-MQ4 (W2/W3/W5/W6) routed experts are supported on exact gfx1201 only");
     }
     Ok(())
 }
 
-/// Pure load-time A8 and residency gate for W5/W6 routed experts: they have no host-mapped or
-/// non-A8 grouped fallback, so every W5/W6 layer must stay VRAM-resident with A8 admitted.
+/// Pure load-time A8 and residency gate for non-MQ4 (W2/W3/W5/W6) routed experts: they have no
+/// host-mapped or non-A8 grouped fallback, so every non-MQ4 layer must stay VRAM-resident with A8
+/// admitted (16 GB cards cannot hold all 40 35B-A3B expert layers and refuse them at load time).
 fn qwen4_wide_experts_a8_ok(
     is_wide: bool,
     a8_admitted: bool,
@@ -5835,14 +5836,15 @@ fn qwen4_wide_experts_a8_ok(
     }
     if host_mapped {
         return Err(
-            "routed experts are host-mapped, which is unsupported because W5/W6 codecs have no \
-             host-mapped A4/grouped fallback; keep W5/W6 layers device-resident",
+            "routed experts are host-mapped, which is unsupported because non-MQ4 (W2/W3/W5/W6) \
+             codecs have no host-mapped A4/grouped fallback; keep all expert layers device-resident \
+             in VRAM (16 GB cards refuse 35B-A3B W2/W3 files)",
         );
     }
     if !a8_admitted {
         return Err(
-            "W5/W6 routed experts require the exact-gfx1201 symmetric A8 MoE route (unset or \
-             enable kernel.qwen4_moe_ep_a8 and do not disable symmetric IU4/A8)",
+            "non-MQ4 (W2/W3/W5/W6) routed experts require the exact-gfx1201 symmetric A8 MoE \
+             route (unset or enable kernel.qwen4_moe_ep_a8 and do not disable symmetric IU4/A8)",
         );
     }
     Ok(())
@@ -18454,14 +18456,39 @@ impl Qwen4GpuForward {
                     .all(Qwen4MoeLayerRuntime::moe35b_uniform_mq4_experts),
             batched_rows_q8g: self.moe_count() > 0
                 && self.moe.iter().enumerate().all(|(layer, moe)| {
-                    moe.is_none()
-                        || (4..DECODE_Q8_PER_LAYER).all(|slot| {
-                            self.decode_q8
-                                .get(layer * DECODE_Q8_PER_LAYER + slot)
-                                .is_some_and(|copy| {
-                                    decode_copy_is_built(copy) && copy.dtype == DType::Q8G256
-                                })
-                        })
+                    if moe.is_none() {
+                        return true;
+                    }
+                    let slot_q8g = |slot: usize| {
+                        self.decode_q8
+                            .get(layer * DECODE_Q8_PER_LAYER + slot)
+                            .is_some_and(|copy| {
+                                decode_copy_is_built(copy) && copy.dtype == DType::Q8G256
+                            })
+                    };
+                    let slot_absent = |slot: usize| {
+                        self.decode_q8
+                            .get(layer * DECODE_Q8_PER_LAYER + slot)
+                            .is_none_or(|copy| !decode_copy_is_built(copy))
+                    };
+                    let shared_ok = (4..7).all(slot_q8g);
+                    let router_q8g = (7..DECODE_Q8_PER_LAYER).all(slot_q8g);
+                    let router_bf16 = (7..DECODE_Q8_PER_LAYER).all(slot_absent)
+                        && bundle
+                            .weights
+                            .layer(layer)
+                            .and_then(|l| l.ffn.moe())
+                            .is_some_and(|w| {
+                                bundle
+                                    .weights
+                                    .resident(&w.gate)
+                                    .is_ok_and(|t| t.dtype == DType::BF16)
+                                    && bundle
+                                        .weights
+                                        .resident(&w.shared_gate_scalar)
+                                        .is_ok_and(|t| t.dtype == DType::BF16)
+                            });
+                    shared_ok && (router_q8g || router_bf16)
                 }),
             allocated_rows,
         }
