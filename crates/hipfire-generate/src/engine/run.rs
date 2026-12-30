@@ -439,6 +439,7 @@ fn settle_after_drain(
     }
 }
 
+/// A finish or cancel is acknowledged only once its last epochs drain.
 /// A late cancel takes precedence over protocol validation, but not a drain fault.
 fn finish_after_drain(
     exit: Exit,
@@ -1787,6 +1788,97 @@ mod tests {
                 event["message"],
                 "lfm_ar engine: malformed tool protocol: unclosed <tool_call> span at end of output"
             );
+        }
+    }
+
+    #[test]
+    fn lfm3_finish_after_drain_keeps_drain_faults_and_clean_terminals() {
+        use super::super::lfm3::Lfm3Wire;
+        use hipfire_engine::terminal::apply_terminal_control;
+        use hipfire_runtime::tokenizer::Tokenizer;
+
+        let _lock = crate::ar::generation_test_lock();
+        let id = "lfm3-drain";
+        let tokenizer = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"<tool_call>":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let protocol = Lfm3Wire {
+            eos: &[],
+            stop: &[],
+            tools: true,
+            started_in_think: false,
+        };
+        type Rolled = Option<Option<(String, &'static str)>>;
+        let cases: [(
+            u64,
+            Exit,
+            Result<(), String>,
+            bool,
+            bool,
+            Option<&str>,
+            Rolled,
+        ); 3] = [
+            // A drain fault beats a late cancel and keeps class gpu.
+            (
+                98_108,
+                Exit::Finished(Finish::Stop),
+                Err("sync".into()),
+                true,
+                true,
+                None,
+                Some(Some(("drain failed: sync".into(), "gpu"))),
+            ),
+            // A clean finish returns its terminal and does not roll back.
+            (
+                98_109,
+                Exit::Finished(Finish::Stop),
+                Ok(()),
+                false,
+                false,
+                Some("stop"),
+                None,
+            ),
+            // A length cap releases an unclosed span as a length terminal.
+            (
+                98_110,
+                Exit::Finished(Finish::Length),
+                Ok(()),
+                true,
+                false,
+                Some("length"),
+                None,
+            ),
+        ];
+        for (attempt, exit, drained, tool, cancel, finish, rolled) in cases {
+            let _attempt = AttemptGuard::enter(id, attempt);
+            let mut stdout = std::io::stdout();
+            let (mut conversation, mut seq_pos) = (Vec::new(), 0);
+            let mut emitter = protocol.open(Host {
+                id,
+                out: &mut stdout,
+                conversation: &mut conversation,
+                seq_pos: &mut seq_pos,
+                tokenizer: &tokenizer,
+                prompt: &[],
+                t0: Instant::now(),
+            });
+            if tool {
+                emitter.emit(0).unwrap();
+            }
+            if cancel {
+                apply_terminal_control("abort", id, attempt);
+            }
+            let mut rollback = None;
+            let terminal = finish_after_drain(exit, drained, &mut *emitter, |_, error| {
+                rollback = Some(error)
+            });
+            assert_eq!(
+                terminal.map(|(reason, _)| reason),
+                finish,
+                "attempt {attempt}"
+            );
+            assert_eq!(rollback, rolled, "attempt {attempt}");
         }
     }
 

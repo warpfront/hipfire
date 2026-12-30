@@ -1500,6 +1500,9 @@ def self_test():
     status, reasons = compare("abort_decode", [late, fx], [timed, fx])
     assert status == UNEXERCISED and any("harness lag" in text for _, text in reasons)
     assert st("abort_decode", [late, fx], [dict(timed, abort_send_ms=80), fx]) == DIFF
+    # the window ends at stamps[budget // 2] (320 ms here): a send at 320 ms is still
+    # timely, so the overrun is a DIFF; only a later send (321 ms above) is harness lag
+    assert st("abort_decode", [late, fx], [dict(timed, abort_send_ms=320), fx]) == DIFF
     early = {**r("x" * 7, finish_reason="aborted"), "ids": ids(*range(7))}
     assert st("abort_decode", [early, fx], [early, fx]) == "unexercised"
     no_prefix = {**ad, "ids": []}
@@ -1831,7 +1834,10 @@ def chat_date_self_test():
             route["env"] = {"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-21"}
             assert spawn_dates(route) == ["2026-12-21"] * 5, f"spawn dates {dates}"
             assert pressured == [False] * 5, f"backpressure {pressured}"
-            route["require_exercised"] = ["abort_decode"]
+            route["require_exercised"] = ["multi_turn", "abort_prefill"]
+            spawn_dates(route)  # no abort_decode: no daemon binds its output
+            assert pressured == [False] * 5, f"backpressure {pressured}"
+            route["require_exercised"].append("abort_decode")
             spawn_dates(route)  # only the two A/B daemons bound their output
             assert pressured == [True, False, True, False, False], f"backpressure {pressured}"
     finally:
@@ -1843,22 +1849,37 @@ def capture_late_abort():
     from unittest import mock
 
     budget = 64
+    received = 0
+    sent_at = {}
 
     def frames():
+        nonlocal received
         for i in range(budget):
             # The reader catches up after commit 33 but before the last commit.
             clock.return_value = max(i * 10, 321 if i >= 7 else 0) * 1_000_000
+            received += 1
             yield {"type": "token", "id": "late", "text": "x"}
+            received += 1
             yield {"type": "committed", "id": "late", "tok_id": i, "pos": i, "t_ms": i * 10}
+        received += 1
         yield {"type": "done", "id": "late", "finish_reason": "aborted"}
+
+    def record_send(message):
+        if message.get("type") == "abort":
+            sent_at["received"] = received
 
     daemon = mock.Mock(spec=Daemon)
     with mock.patch.object(time, "monotonic_ns", return_value=0) as clock:
         daemon.recv.side_effect = frames()
+        daemon.send.side_effect = record_send
         row = Daemon.generate_many(daemon, [("late", {"max_tokens": budget}, 8)])["late"]
     daemon.send.assert_called_with({"type": "abort", "id": "late", "attempt_id": 1})
     assert len(row["events"]) == len(row["ids"]) == budget
     assert row["abort_send_ms"] == 321
+    # The abort goes out as the 8th token event (frame 15, timing[14]) is received,
+    # before the next receive (commit 8, timing[15]); that frame arrives at 321 ms.
+    assert sent_at.get("received") == 15, f"abort sent after {sent_at.get('received')} receives"
+    assert row["timing"][14]["recv_ms"] == 321
     stamps = [e["t_ms"] for e in row["timing"] if e["type"] == "committed"]
     assert len(stamps) == budget and stamps[budget // 2] < row["abort_send_ms"] < stamps[-1]
     return row
