@@ -53,15 +53,12 @@ pub fn forward_ep(
     position: u32,
 ) -> Result<(), String> {
     let n = gpus.devices.len();
-    if state_per_rank.len() == n
-        && gpus
-            .devices
-            .iter()
-            .zip(state_per_rank.iter())
-            .all(|(device, state)| {
-                compressor_cache_uses_vmm(device, state.compressor_cache_backend)
-            })
-    {
+    if state_per_rank.len() == n {
+        // Every KV backend prepares its compressor capacity before the
+        // forward. On legacy KV a stale plan caps the commit slots below the
+        // position, so a request past position 8,195 drops its ratio-4
+        // compressed commits (HIPF-2182). The single-GPU route prepares the
+        // same way. Only the VMM shard tables need a refresh after a growth.
         for rank in 0..n {
             gpus.devices[rank]
                 .bind_thread()
@@ -73,7 +70,16 @@ pub fn forward_ep(
                 (position as usize).saturating_add(1),
             )?;
         }
-        refresh_compressor_cache_shard_tables(state_per_rank)?;
+        if gpus
+            .devices
+            .iter()
+            .zip(state_per_rank.iter())
+            .all(|(device, state)| {
+                compressor_cache_uses_vmm(device, state.compressor_cache_backend)
+            })
+        {
+            refresh_compressor_cache_shard_tables(state_per_rank)?;
+        }
     }
     let graph_slots = cfg.num_hidden_layers * 2;
     let tp_graph_admitted = matches!(n, 3 | 4)
