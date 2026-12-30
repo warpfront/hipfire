@@ -1,0 +1,70 @@
+HIPF-1297 MAPLE_LANE_MAX_ROWS selector-receipt evidence
+Date: 2026-12-30 (GPU log written 2026-12-30T02:16Z)
+Device: halo gfx1151 (Dev 1, 130.4 GB VRAM, HIP 7.2), via halo-gpu-run --issue HIPF-1297 --device gfx1151
+Source commit: 8389442dcb (branch agent/hephaestus/5bc1e2b7e32a, base origin/beta 57f499c853)
+Fixture: ~/.hipfire/models/maple-preview.mq2lloydu sha256 7fb52fe72c1a0a4455d0fe3a8109b0df66fa53782f41d8b257140d3e966645db
+Method: maple_lane_parity (bitwise vs one-row reference route) and maple_lane_bench
+  (full forward_lane_rows lane step incl. shared head, 24 timed steps after 4 warmups,
+  median ms per lane step), batched trunk (default) vs per-row trunk (HIPFIRE_MAPLE_LANE_BATCHED=0),
+  fresh process per arm, same lock hold.
+
+=== Parity (all bitwise, 0 logit words differ, 0 KV bytes differ) ===
+=== [1/6] parity batched trunk, q8 KV, rows 2..8 ===
+rows 2: 2430976 logit words, 0 differ; KV bytes differ 0
+rows 3: 3646464 logit words, 0 differ; KV bytes differ 0
+rows 4: 4861952 logit words, 0 differ; KV bytes differ 0
+rows 5: 6077440 logit words, 0 differ; KV bytes differ 0
+rows 6: 7292928 logit words, 0 differ; KV bytes differ 0
+rows 7: 8508416 logit words, 0 differ; KV bytes differ 0
+rows 8: 9723904 logit words, 0 differ; KV bytes differ 0
+cold prefill over stale KV: 1367424 logit words, 0 differ
+PASS: bitwise
+=== [2/6] parity batched trunk, bf16 KV, rows 2,3,4 ===
+rows 2: 2430976 logit words, 0 differ; KV bytes differ 0
+rows 3: 3646464 logit words, 0 differ; KV bytes differ 0
+rows 4: 4861952 logit words, 0 differ; KV bytes differ 0
+cold prefill over stale KV: 1367424 logit words, 0 differ
+PASS: bitwise
+=== [3/6] parity per-row trunk (HIPFIRE_MAPLE_LANE_BATCHED=0), q8, rows 2,3,4 ===
+rows 2: 2430976 logit words, 0 differ; KV bytes differ 0
+rows 3: 3646464 logit words, 0 differ; KV bytes differ 0
+rows 4: 4861952 logit words, 0 differ; KV bytes differ 0
+cold prefill over stale KV: 1367424 logit words, 0 differ
+PASS: bitwise
+=== [4/6] control run (must FAIL: nonzero exit expected) ===
+rows 2: 1215488 logit words, 1215488 differ; KV bytes differ 689605
+cold prefill over stale KV: 1367424 logit words, 0 differ
+control failed as expected (rc=1)
+=== [5/6] bench batched trunk (default) ===
+=== [6/6] bench per-row trunk (HIPFIRE_MAPLE_LANE_BATCHED=0) ===
+
+=== Control run (must fail; proves the parity check has teeth) ===
+control true kv_mode "q8"
+rows 2: 1215488 logit words, 1215488 differ; KV bytes differ 689605
+FAIL
+control failed as expected (rc=1)
+
+=== Bench: median ms per lane step (full forward_lane_rows incl. shared head) ===
+--- batched trunk (default) ---
+rows 2: median 6.68 ms  mean 6.67 ms  min 6.60 ms  max 6.73 ms  per-lane-step
+rows 3: median 9.07 ms  mean 9.11 ms  min 8.48 ms  max 9.61 ms  per-lane-step
+rows 4: median 10.26 ms  mean 10.24 ms  min 10.11 ms  max 10.36 ms  per-lane-step
+rows 5: median 12.13 ms  mean 12.54 ms  min 12.01 ms  max 13.42 ms  per-lane-step
+rows 6: median 13.78 ms  mean 13.95 ms  min 13.67 ms  max 15.33 ms  per-lane-step
+rows 7: median 15.62 ms  mean 15.62 ms  min 15.50 ms  max 15.87 ms  per-lane-step
+rows 8: median 17.72 ms  mean 18.11 ms  min 17.51 ms  max 19.51 ms  per-lane-step
+--- per-row trunk (HIPFIRE_MAPLE_LANE_BATCHED=0) ---
+rows 2: median 7.87 ms  mean 7.87 ms  min 7.83 ms  max 7.96 ms  per-lane-step
+rows 3: median 10.79 ms  mean 10.80 ms  min 10.75 ms  max 10.92 ms  per-lane-step
+rows 4: median 14.46 ms  mean 14.31 ms  min 13.71 ms  max 15.06 ms  per-lane-step
+rows 5: median 16.73 ms  mean 16.73 ms  min 16.65 ms  max 16.85 ms  per-lane-step
+rows 6: median 19.78 ms  mean 19.79 ms  min 19.66 ms  max 20.09 ms  per-lane-step
+rows 7: median 22.91 ms  mean 22.99 ms  min 22.72 ms  max 23.76 ms  per-lane-step
+rows 8: median 26.60 ms  mean 26.32 ms  min 25.64 ms  max 26.88 ms  per-lane-step
+
+=== Issue table (HIPF-1297) for comparison, ms per lane step at 2/3/4 rows ===
+per-row trunk + shared head:        9.59 / 13.62 / 17.64
+per-row attn + batched MoE + head: 10.47 / 12.36 / 14.16
+singleton (1 row):                   5.54
+Batched trunk medians 6.68 / 9.07 / 10.26 ms are faster than both table rows at 2, 3 and 4 rows
+and faster than the same-log per-row trunk at every row count 2..=8.
