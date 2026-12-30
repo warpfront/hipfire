@@ -54,8 +54,15 @@
 //!   HIPFIRE_HIPCC=$HOME/.hipfire/rocm-merged/bin/hipcc \
 //!   HIPFIRE_COHERE2MOE_MODEL=$HOME/.hipfire/models/north-mini-code-1.0.mq4.hfq \
 //!   ./target/release/deps/hipfire_arch_cohere2moe-<hash> \
-//!   rows_exact_ties_hw -- --ignored --nocapture
+//!   --ignored --nocapture rows_exact_ties_hw
 //! ```
+//!
+//! The binary is a libtest executable, so its arguments go directly, with
+//! the filter last and no `--` separator: a `--` ends libtest option
+//! parsing, so `--ignored` and `--nocapture` behind it become name filters,
+//! the test stays ignored and the run exits 0 having run nothing (HIPF-2171).
+//! Check the output for `1 passed` — a libtest binary returns 0 also when it
+//! runs no test.
 
 use crate::cohere2moe::{Cohere2MoeState, Cohere2MoeWeights, Ffn};
 use crate::config::Cohere2MoeConfig;
