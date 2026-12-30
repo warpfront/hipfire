@@ -215,17 +215,20 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 | `seeded_sweep` | `--seeds` seeds at T=0.8 | the engine must give as many distinct outputs as legacy (it honours the seed); TVD of the first-8-token mix `<= --tvd-max` (0.35); `cached_tokens`/`prefill_tokens` exact |
 | `isolation` | the `cold` prompt again, after every scenario above | cross-arm like `cold`; within each arm its tokens and ids must equal `cold`'s (state-leak check) |
 
-When a route requires `abort_decode`, each A/B daemon uses a 4096-byte pipe
-and a one-line queue. If the reader stalls, the daemon blocks on output
-instead of decoding the full budget. The trigger and the gate stay the same.
+When a route requires `abort_decode`, each A/B daemon uses a 4096-byte stdout
+pipe and a one-line reader queue. The LFM3 bound on read-ahead assumes one
+`committed` record per token. The self-test stalls the reader after event 7
+and checks that the abort stops a burst within 8 to 128 events out of 256.
 
 For `abort_decode`, the receipt pairs each event's `recv_ms` with its daemon
 `t_ms` if present. `recv_ms` and `abort_send_ms` start at the generate request.
 If each visible event has one commit, the first commit past half the budget
 marks the end of the window. A later abort send indicates harness lag.
-The scenario stays unexercised and a required gate fails. An on-time send
-followed by decode past that window is a difference. The harness does not
-replace a failed run with a later result.
+The scenario stays unexercised and a required gate fails. On LFM3, a reader
+stall can also block the daemon. If the harness sends the abort on time but
+decode continues past the window, the harness reports `decode exceeded the
+window despite timely abort`, not `harness lag`. It counts this as a difference
+and does not replace a failed run with a later result.
 
 The aborted stream's length is not compared, because the abort lands
 asynchronously and a run may emit a few more tokens before it sees it. Done
