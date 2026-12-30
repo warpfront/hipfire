@@ -10,12 +10,14 @@
 //!
 //! 1. A prompt one token longer than `max_seq_len` fails the context bound.
 //! 2. Visual rows with one partial row fail the row-width bound.
-//! 3. A prompt that passes both bounds fails the tower check after the reset.
+//! 3. A prompt of exactly `max_seq_len` tokens passes both bounds and fails
+//!    the tower check after the reset.
 //!
 //! Each refusal must give its own error text and return the visual rows to the
-//! buffer pool. A freed buffer goes back to its pool bucket (LIFO), so the next
-//! allocation of the same size returns the same pointer. A leaked buffer cannot
-//! come back.
+//! buffer pool. A freed buffer goes back to its pool bucket, and the pool
+//! gives the best fit, newest first (`rdna_compute::pool`). Thus the next
+//! allocation of the same size returns the same pointer. A leaked buffer
+//! cannot come back.
 //!
 //! `#[ignore]`d: it needs one HIP GPU and the Flash-Next artifact named by
 //! `HIPFIRE_IMAGE_PROMPT_MODEL` (with its PLE sidecar). Run it under
@@ -154,6 +156,6 @@ fn image_prompt_refusals_free_the_visual_rows() {
     assert!(long.contains(BOUNDS), "context bound: {long}");
     let partial = refusal(&mut bundle, &mut gpus, &prompt(32), whole + 1);
     assert!(partial.contains(BOUNDS), "row-width bound: {partial}");
-    let tower = refusal(&mut bundle, &mut gpus, &prompt(32), whole);
+    let tower = refusal(&mut bundle, &mut gpus, &prompt(max_seq), whole);
     assert!(tower.contains(NO_TOWER), "tower check: {tower}");
 }
