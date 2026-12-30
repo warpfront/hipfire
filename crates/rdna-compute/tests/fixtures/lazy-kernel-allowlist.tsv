@@ -836,9 +836,11 @@ module	gemv_mq2g256_lloyd_moe_down_residual_scaled_k8_indexed_gfx942	non-target-
 module	gemv_mq2g256_lloyd_moe_down_residual_scaled_k8all_indexed	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/gemv.rs:21118-21126
 module	gemv_mq2g256_lloyd_moe_gate_up_indexed_batched_k4	non-core-family	Non-core family route: DeepSeek4, MiniMax/Maple; hipfire-dispatch/src/pipeline/mod.rs:2499
 module	gemv_mq2g256_lloyd_moe_gate_up_indexed_batched_k4096_lds	non-core-family	Non-core family route: DeepSeek4; hipfire-dispatch/src/pipeline/mod.rs:2485
+module	gemv_mq2g256_lloyd_moe_gate_up_indexed_rows	non-core-family	Non-core family route: MiniMax/Maple batched engine-lane decode MoE gate/up (HIPF-1297); rdna-compute/src/gemv.rs:25494
 module	gemv_mq2g256_lloyd_moe_gate_up_k8_indexed_gfx1201_ep	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/rdna/gfx1201.rs:132-149
 module	gemv_mq2g256_lloyd_moe_gate_up_k8_indexed_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/cdna/gfx942.rs:95-110
 module	gemv_mq2g256_lloyd_moe_gate_up_wave64x8_gfx942_candidate	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/cdna/gfx942.rs:95-110
+module	gemv_mq2g256_lloyd_rows	non-core-family	Non-core family route: MiniMax/Maple few-row batched engine-lane GEMV, plain + fused-residual symbols (HIPF-1297); rdna-compute/src/gemv.rs:1777
 module	gemv_mq2g256gl_moe_down_indexed	codec-outside-core-rungs	MQ2G256GL route absent from admitted core artifact rungs; docs/QUANTIZATION.md:151
 module	gemv_mq2g256gl_moe_gate_up_indexed	codec-outside-core-rungs	MQ2G256GL route absent from admitted core artifact rungs; docs/QUANTIZATION.md:151
 module	gemv_mq2g256v2_xbatch	config-opt-in	hipcc x-batch is reached only by multi-row MTP draft ranking (draft_rows_enqueue count>=2, mtp_gpu/rows.rs:1043, the multi-lane/multi-slot serve path; non-default serve.multi_slot) on arches without the gfx1201 PM module; the single-row draft ranks through project_weight when PM is inactive (draft_head.rs:809); hipfire-dispatch/src/pipeline/draft_head.rs:658
