@@ -1713,14 +1713,7 @@ pub(crate) fn rtn_record_with_modes(
 }
 
 /// RTN `tr(E H E^T)` of unfolded weights, for the baseline column.
-fn rtn_objective(
-    rotated: &[f32],
-    rows: usize,
-    k: usize,
-    h: &Dense,
-    bits: u8,
-    nl: bool,
-) -> f64 {
+fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense, bits: u8, nl: bool) -> f64 {
     if nl {
         let (scales, subs, codes) = nl_grid_fit(rotated, rows, k, bits);
         let q = nl_dequant(&scales_f32(&scales), &subs, &codes, bits);
@@ -1751,14 +1744,7 @@ fn folded_down_objective(
     );
     let mut hessian = fold_hessian(h, sd);
     rotation.rotate_symmetric(&mut hessian);
-    rtn_objective(
-        &rotated,
-        weights.hidden,
-        weights.inter,
-        &hessian,
-        bits,
-        nl,
-    )
+    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, bits, nl)
 }
 
 /// The `up` projection RTN objective under an AWQ fold `sd`: `up` rows are divided by `sd`,
@@ -1824,15 +1810,8 @@ pub(crate) fn solve_expert(
     let (base_up, base_dn) = if asymmetric {
         let ones = vec![1.0f32; inter];
         let u0 = folded_up_objective(weights, &gate_h, &ones, gu_bits, gu_nl).max(1e-30);
-        let d0 = folded_down_objective(
-            weights,
-            &train.down,
-            &ones,
-            &down_rotation,
-            dn_bits,
-            dn_nl,
-        )
-        .max(1e-30);
+        let d0 = folded_down_objective(weights, &train.down, &ones, &down_rotation, dn_bits, dn_nl)
+            .max(1e-30);
         (u0, d0)
     } else {
         (1.0, 1.0)
@@ -1988,25 +1967,11 @@ pub(crate) fn solve_expert(
         down_rotation.rotate_symmetric(&mut down_folded);
         SplitObjectives {
             gate_up: Objective {
-                rtn: rtn_objective(
-                    &unfolded_gate,
-                    gate_rows,
-                    hidden,
-                    &gate_h,
-                    gu_bits,
-                    gu_nl,
-                ),
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, gu_bits, gu_nl),
                 final_: trace_form(&gate_error_final, gate_rows, &gate_h),
             },
             down: Objective {
-                rtn: rtn_objective(
-                    &unfolded_down,
-                    hidden,
-                    inter,
-                    &down_plain,
-                    dn_bits,
-                    dn_nl,
-                ),
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits, dn_nl),
                 final_: trace_form(&down_error_final, hidden, &down_folded),
             },
         }
@@ -2311,14 +2276,7 @@ fn solve_down_reusing_gate_up(
     let mut down_plain = train.down.clone();
     down_rotation.rotate_symmetric(&mut down_plain);
     let down_error_final = weighted_error(&down_rotated, &down_final, hidden, None);
-    let dn_rtn = rtn_objective(
-        &unfolded_down,
-        hidden,
-        inter,
-        &down_plain,
-        dn_bits,
-        dn_nl,
-    );
+    let dn_rtn = rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits, dn_nl);
     let dn_fin = trace_form(&down_error_final, hidden, &down_h);
     let record = ExpertRecord {
         layer: prior.layer,
@@ -2393,11 +2351,10 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
                 .map_err(|e| format!("read reuse record {}: {e}", prior_path.display()))?;
             let prior = ExpertRecord::decode(&prior_bytes)
                 .map_err(|e| format!("decode reuse record {}: {e}", prior_path.display()))?;
-            let expected_gu_codec =
-                crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(
-                    ctx.config.bits,
-                    ctx.config.nl,
-                )?;
+            let expected_gu_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(
+                ctx.config.bits,
+                ctx.config.nl,
+            )?;
             let prior_gu_codec = prior.gate_up.codec();
             if prior_gu_codec != expected_gu_codec {
                 return Err(format!(

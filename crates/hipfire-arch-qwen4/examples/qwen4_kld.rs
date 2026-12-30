@@ -3619,11 +3619,21 @@ fn load_and_pack_qxc_side(
         if !path.exists() {
             // Fallback for rare dead/unvisited experts omitted by min-tokens filter:
             // emit canonical zero-scale expert of the exact wire byte size.
-            let (rows, k) = if is_gu { (1024usize, 2048usize) } else { (2048usize, 512usize) };
+            let (rows, k) = if is_gu {
+                (1024usize, 2048usize)
+            } else {
+                (2048usize, 512usize)
+            };
             let count = rows * k;
             let groups = count / 128;
             let byte_len = match codec_str {
-                "mq4" => if is_gu { (count / 256) * 136 } else { groups * 68 },
+                "mq4" => {
+                    if is_gu {
+                        (count / 256) * 136
+                    } else {
+                        groups * 68
+                    }
+                }
                 "w2" => count / 4 + groups * 2,
                 "w3" => count * 3 / 8 + groups * 2,
                 "w5" => count / 2 + count / 8 + groups * 2,
@@ -3659,7 +3669,8 @@ fn load_and_pack_qxc_side(
             match c {
                 2 => groups * 2 + count / 2 + count / 8,
                 1 => groups * 2 + count / 2 + count / 4,
-                6 | 7 => groups * 2 + count / 2 + groups * 4,
+                6 => groups * 2 + count * 3 / 8 + groups * 4,
+                7 => groups * 2 + count / 2 + groups * 4,
                 8 => groups * 2 + count / 4 + groups * 4,
                 _ => groups * 2 + count / 2,
             }
@@ -3702,9 +3713,8 @@ fn load_and_pack_qxc_side(
                     let mut out = vec![0u8; groups * 68];
                     for g in 0..groups {
                         let dst = &mut out[g * 68..(g + 1) * 68];
-                        let sb = u16::from_le_bytes(
-                            scales_bytes[g * 2..g * 2 + 2].try_into().unwrap(),
-                        );
+                        let sb =
+                            u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
                         let zb = rco_f16_neg8_bits(sb);
                         dst[0..2].copy_from_slice(&sb.to_le_bytes());
                         dst[2..4].copy_from_slice(&zb.to_le_bytes());
@@ -3732,7 +3742,10 @@ fn load_and_pack_qxc_side(
                             dst[q] = 0xAA;
                         } else {
                             let (b0, b1) = (nib[q * 2], nib[q * 2 + 1]);
-                            dst[q] = (b0 & 3) | (((b0 >> 4) & 3) << 2) | ((b1 & 3) << 4) | (((b1 >> 4) & 3) << 6);
+                            dst[q] = (b0 & 3)
+                                | (((b0 >> 4) & 3) << 2)
+                                | ((b1 & 3) << 4)
+                                | (((b1 >> 4) & 3) << 6);
                         }
                     }
                 }
@@ -3757,8 +3770,14 @@ fn load_and_pack_qxc_side(
                                 cs[p * 2 + 1] = u32::from((b >> 4) & 7);
                             }
                         }
-                        let v = cs[0] | (cs[1] << 3) | (cs[2] << 6) | (cs[3] << 9)
-                            | (cs[4] << 12) | (cs[5] << 15) | (cs[6] << 18) | (cs[7] << 21);
+                        let v = cs[0]
+                            | (cs[1] << 3)
+                            | (cs[2] << 6)
+                            | (cs[3] << 9)
+                            | (cs[4] << 12)
+                            | (cs[5] << 15)
+                            | (cs[6] << 18)
+                            | (cs[7] << 21);
                         dst[oct * 3] = (v & 0xFF) as u8;
                         dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
                         dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
@@ -3786,43 +3805,35 @@ fn load_and_pack_qxc_side(
             }
             "nl3" => {
                 if c != 6 {
-                    return Err(format!("expected NL3 codec=6 in {}, got {c}", path.display()));
+                    return Err(format!(
+                        "expected NL3 codec=6 in {}, got {c}",
+                        path.display()
+                    ));
                 }
-                let nibs = &buf[off..off + count / 2];
-                let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
                 let codes_bytes = groups * 48;
+                let codes = &buf[off..off + codes_bytes];
+                let subs = &buf[off + codes_bytes..off + codes_bytes + groups * 4];
                 let mut out = vec![0u8; codes_bytes + groups * 4 + groups * 2];
                 let (cp, rest) = out.split_at_mut(codes_bytes);
                 let (subp, sp) = rest.split_at_mut(groups * 4);
+                cp.copy_from_slice(codes);
                 subp.copy_from_slice(subs);
                 sp.copy_from_slice(scales_bytes);
                 for g in 0..groups {
                     let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
                     if sb == 0 {
+                        cp[g * 48..(g + 1) * 48].fill(0);
                         subp[g * 4..g * 4 + 4].fill(0);
-                        continue;
-                    }
-                    let nib = &nibs[g * 64..(g + 1) * 64];
-                    let dst = &mut cp[g * 48..(g + 1) * 48];
-                    for oct in 0..16 {
-                        let mut cs = [0u32; 8];
-                        for p in 0..4 {
-                            let b = nib[oct * 4 + p];
-                            cs[p * 2] = u32::from(b & 7);
-                            cs[p * 2 + 1] = u32::from((b >> 4) & 7);
-                        }
-                        let v = cs[0] | (cs[1] << 3) | (cs[2] << 6) | (cs[3] << 9)
-                            | (cs[4] << 12) | (cs[5] << 15) | (cs[6] << 18) | (cs[7] << 21);
-                        dst[oct * 3] = (v & 0xFF) as u8;
-                        dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
-                        dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
                     }
                 }
                 out
             }
             "nl4" => {
                 if c != 7 {
-                    return Err(format!("expected NL4 codec=7 in {}, got {c}", path.display()));
+                    return Err(format!(
+                        "expected NL4 codec=7 in {}, got {c}",
+                        path.display()
+                    ));
                 }
                 let nibs = &buf[off..off + count / 2];
                 let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
@@ -3834,7 +3845,10 @@ fn load_and_pack_qxc_side(
             }
             "nl2" => {
                 if c != 8 {
-                    return Err(format!("expected NL2 codec=8 in {}, got {c}", path.display()));
+                    return Err(format!(
+                        "expected NL2 codec=8 in {}, got {c}",
+                        path.display()
+                    ));
                 }
                 let codes = &buf[off..off + count / 4];
                 let subs = &buf[off + count / 4..off + count / 4 + groups * 4];
@@ -3937,11 +3951,16 @@ fn rco_probe(
     for spec in specs {
         let parts: Vec<&str> = spec.splitn(4, ':').collect();
         if parts.len() != 4 {
-            return Err(format!("bad --spec `{spec}`: expected LABEL:SIDE:CODEC:DIR"));
+            return Err(format!(
+                "bad --spec `{spec}`: expected LABEL:SIDE:CODEC:DIR"
+            ));
         }
         let (label, side, codec, dir_str) = (parts[0], parts[1], parts[2], parts[3]);
         if layer_entries.contains_key(label) {
-            eprintln!("  [{label}] already present in {}, skipping", output.display());
+            eprintln!(
+                "  [{label}] already present in {}, skipping",
+                output.display()
+            );
             continue;
         }
         let dir = Path::new(dir_str);
@@ -3973,7 +3992,10 @@ fn rco_probe(
             };
             let gu_tensor = match gu_raw_opt {
                 Some((raw, dtype)) => {
-                    let mut t = m.gpu.upload_raw(&raw, &[raw.len()]).map_err(|e| e.to_string())?;
+                    let mut t = m
+                        .gpu
+                        .upload_raw(&raw, &[raw.len()])
+                        .map_err(|e| e.to_string())?;
                     t.dtype = dtype;
                     Some(t)
                 }
@@ -3981,7 +4003,10 @@ fn rco_probe(
             };
             let dn_tensor = match dn_raw_opt {
                 Some((raw, dtype)) => {
-                    let mut t = m.gpu.upload_raw(&raw, &[raw.len()]).map_err(|e| e.to_string())?;
+                    let mut t = m
+                        .gpu
+                        .upload_raw(&raw, &[raw.len()])
+                        .map_err(|e| e.to_string())?;
                     t.dtype = dtype;
                     Some(t)
                 }
@@ -4041,7 +4066,10 @@ fn rco_probe(
             );
         }
         layer_entries.insert(label.to_string(), serde_json::Value::Object(per_layer));
-        results.insert("probes".into(), serde_json::Value::Object(layer_entries.clone()));
+        results.insert(
+            "probes".into(),
+            serde_json::Value::Object(layer_entries.clone()),
+        );
         let json = serde_json::to_string_pretty(&serde_json::Value::Object(results.clone()))
             .map_err(|e| e.to_string())?;
         std::fs::write(output, json).map_err(|e| e.to_string())?;
@@ -4058,14 +4086,24 @@ fn load_and_pack_qxc_single_expert(
     codec_str: &str,
 ) -> Result<Vec<u8>, String> {
     let is_gu = side == "gu";
-    let path = dir.join(format!("L{layer:02}")).join(format!("E{expert:03}.qxc"));
+    let path = dir
+        .join(format!("L{layer:02}"))
+        .join(format!("E{expert:03}.qxc"));
     if !path.exists() {
-        let (rows, k) = if is_gu { (1024usize, 2048usize) } else { (2048usize, 512usize) };
+        let (rows, k) = if is_gu {
+            (1024usize, 2048usize)
+        } else {
+            (2048usize, 512usize)
+        };
         let groups = (rows * k) / 128;
         let byte_len = match codec_str {
             "nl3" => groups * 54,
             "nl4" => groups * 70,
-            _ => return Err(format!("single-expert packer only supports nl3/nl4, got {codec_str}")),
+            _ => {
+                return Err(format!(
+                    "single-expert packer only supports nl3/nl4, got {codec_str}"
+                ))
+            }
         };
         return Ok(vec![0u8; byte_len]);
     }
@@ -4076,7 +4114,10 @@ fn load_and_pack_qxc_single_expert(
     let rd_u32 = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
     let ver = rd_u32(4);
     if ver != 5 {
-        return Err(format!("expected QXC1 v5 in {}, got v{ver}", path.display()));
+        return Err(format!(
+            "expected QXC1 v5 in {}, got v{ver}",
+            path.display()
+        ));
     }
     let gu_rows = rd_u32(24) as usize;
     let gu_k = rd_u32(28) as usize;
@@ -4084,68 +4125,72 @@ fn load_and_pack_qxc_single_expert(
     let dn_k = rd_u32(36) as usize;
     let (gu_c, dn_c) = (buf[40], buf[41]);
     let mut off = 42usize;
-    let matrix_len = |rows: usize, k: usize| -> usize {
+    let matrix_len = |rows: usize, k: usize, c: u8| -> Result<usize, String> {
         let count = rows * k;
         let groups = count / 128;
-        groups * 2 + count / 2 + groups * 4
+        match c {
+            6 => Ok(groups * 2 + groups * 48 + groups * 4),
+            7 => Ok(groups * 2 + count / 2 + groups * 4),
+            8 => Ok(groups * 2 + count / 4 + groups * 4),
+            _ => Err(format!(
+                "unsupported NL codec tag {c} in {}",
+                path.display()
+            )),
+        }
     };
+    let expected_len = 42 + matrix_len(gu_rows, gu_k, gu_c)? + matrix_len(dn_rows, dn_k, dn_c)?;
+    if buf.len() != expected_len {
+        return Err(format!(
+            "{} has {} bytes, expected {expected_len} for codec tags ({gu_c}, {dn_c})",
+            path.display(),
+            buf.len()
+        ));
+    }
     let (rows, k, c) = if is_gu {
         (gu_rows, gu_k, gu_c)
     } else {
-        off += matrix_len(gu_rows, gu_k);
+        off += matrix_len(gu_rows, gu_k, gu_c)?;
         (dn_rows, dn_k, dn_c)
     };
     let count = rows * k;
     let groups = count / 128;
     let scales_bytes = &buf[off..off + groups * 2];
     off += groups * 2;
-    let nibs = &buf[off..off + count / 2];
-    let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
     match codec_str {
         "nl3" => {
             if c != 6 {
-                return Err(format!("expected NL3 codec=6 in {}, got {c}", path.display()));
+                return Err(format!(
+                    "expected NL3 codec=6 in {}, got {c}",
+                    path.display()
+                ));
             }
             let codes_bytes = groups * 48;
+            let codes = &buf[off..off + codes_bytes];
+            let subs = &buf[off + codes_bytes..off + codes_bytes + groups * 4];
             let mut out = vec![0u8; codes_bytes + groups * 4 + groups * 2];
             let (cp, rest) = out.split_at_mut(codes_bytes);
             let (subp, sp) = rest.split_at_mut(groups * 4);
+            cp.copy_from_slice(codes);
             subp.copy_from_slice(subs);
             sp.copy_from_slice(scales_bytes);
             for g in 0..groups {
                 let sb = u16::from_le_bytes(scales_bytes[g * 2..g * 2 + 2].try_into().unwrap());
                 if sb == 0 {
+                    cp[g * 48..(g + 1) * 48].fill(0);
                     subp[g * 4..g * 4 + 4].fill(0);
-                    continue;
-                }
-                let nib = &nibs[g * 64..(g + 1) * 64];
-                let dst = &mut cp[g * 48..(g + 1) * 48];
-                for oct in 0..16 {
-                    let mut cs = [0u32; 8];
-                    for p in 0..4 {
-                        let b = nib[oct * 4 + p];
-                        cs[p * 2] = u32::from(b & 7);
-                        cs[p * 2 + 1] = u32::from((b >> 4) & 7);
-                    }
-                    let v = cs[0]
-                        | (cs[1] << 3)
-                        | (cs[2] << 6)
-                        | (cs[3] << 9)
-                        | (cs[4] << 12)
-                        | (cs[5] << 15)
-                        | (cs[6] << 18)
-                        | (cs[7] << 21);
-                    dst[oct * 3] = (v & 0xFF) as u8;
-                    dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
-                    dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
                 }
             }
             Ok(out)
         }
         "nl4" => {
             if c != 7 {
-                return Err(format!("expected NL4 codec=7 in {}, got {c}", path.display()));
+                return Err(format!(
+                    "expected NL4 codec=7 in {}, got {c}",
+                    path.display()
+                ));
             }
+            let nibs = &buf[off..off + count / 2];
+            let subs = &buf[off + count / 2..off + count / 2 + groups * 4];
             let mut out = Vec::with_capacity(count / 2 + groups * 4 + groups * 2);
             out.extend_from_slice(nibs);
             out.extend_from_slice(subs);
@@ -4292,10 +4337,14 @@ fn greedy_gate(
             }
             let (cand_gu, cand_dn) = match (gu_dt, dn_dt, mask_opt) {
                 (DType::NL34G256, DType::NL34G128, Some(mask)) => {
-                    let nl4_dir = nl4_dir_opt
-                        .as_deref()
-                        .ok_or_else(|| format!("L{layer:02} is NL34 but spec `{label}` has no NL4_DIR"))?;
-                    if !nl4_dir.join(format!("L{layer:02}")).join("E000.qxc").exists() {
+                    let nl4_dir = nl4_dir_opt.as_deref().ok_or_else(|| {
+                        format!("L{layer:02} is NL34 but spec `{label}` has no NL4_DIR")
+                    })?;
+                    if !nl4_dir
+                        .join(format!("L{layer:02}"))
+                        .join("E000.qxc")
+                        .exists()
+                    {
                         continue;
                     }
                     (
@@ -4499,8 +4548,7 @@ fn greedy_gate_shared(
             let load_or = |fname: &str, orig: &[u8]| -> Result<(Vec<u8>, bool), String> {
                 let p = ldir.join(fname);
                 if p.exists() {
-                    let b = std::fs::read(&p)
-                        .map_err(|e| format!("read {}: {e}", p.display()))?;
+                    let b = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
                     Ok((b, true))
                 } else {
                     Ok((orig.to_vec(), false))
@@ -4633,9 +4681,8 @@ fn dump_final_streams(
         let chunk_streams = m.bundle.download_final_streams_bf16(&m.gpu, chunk.len())?;
         // Write scored rows [from..to)
         let s_slice = &chunk_streams[from * wide..to * wide];
-        let s_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(s_slice.as_ptr() as *const u8, s_slice.len() * 2)
-        };
+        let s_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(s_slice.as_ptr() as *const u8, s_slice.len() * 2) };
         streams_f.write_all(s_bytes).map_err(|e| e.to_string())?;
 
         rows.truncate(to * m.vocab);
@@ -4658,7 +4705,9 @@ fn dump_final_streams(
 
             // teacher.bin record: f32 res_logp, u32 k, [u32 id; 256], [f32 logp; 256]
             let res_f32 = b.residual_logprob as f32;
-            teacher_f.write_all(&res_f32.to_le_bytes()).map_err(|e| e.to_string())?;
+            teacher_f
+                .write_all(&res_f32.to_le_bytes())
+                .map_err(|e| e.to_string())?;
             let mut ids = [0u32; 256];
             let mut lps = [-1e30f32; 256];
             let kk = b.top.len().min(256);
@@ -4667,10 +4716,14 @@ fn dump_final_streams(
                 lps[j] = b.top[j].1;
             }
             for x in &ids {
-                teacher_f.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+                teacher_f
+                    .write_all(&x.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
             }
             for x in &lps {
-                teacher_f.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+                teacher_f
+                    .write_all(&x.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
             }
         }
         if (c + 1) % 32 == 0 || c + 1 == n_chunk {
@@ -4743,7 +4796,10 @@ fn patch_hfq_tensors(model: &Path, specs: &[String]) -> Result<(), String> {
     for (tname, off, data) in patches {
         f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
         f.write_all(&data).map_err(|e| e.to_string())?;
-        eprintln!("patch-hfq: wrote `{tname}` ({} bytes at offset {off})", data.len());
+        eprintln!(
+            "patch-hfq: wrote `{tname}` ({} bytes at offset {off})",
+            data.len()
+        );
     }
     f.sync_all().map_err(|e| e.to_string())?;
     Ok(())

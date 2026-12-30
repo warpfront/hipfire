@@ -6457,7 +6457,10 @@ impl Qwen4MoeLayerRuntime {
                                rows: usize,
                                k: usize,
                                side_name: &str|
-         -> Result<Option<(Vec<usize>, Vec<usize>, Vec<u8>)>, Qwen4GpuForwardError> {
+         -> Result<
+            Option<(Vec<usize>, Vec<usize>, Vec<u8>)>,
+            Qwen4GpuForwardError,
+        > {
             let is_234 = src.dtype.is_nl234();
             if !src.dtype.is_nl34() && !is_234 {
                 return Ok(None);
@@ -6512,7 +6515,9 @@ impl Qwen4MoeLayerRuntime {
                 sizes.push(sz);
                 tags.push(tag);
                 cur = cur.checked_add(sz).ok_or_else(|| {
-                    invalid(format!("layer {layer_label} NL34/NL234 {side_name}: offset overflow"))
+                    invalid(format!(
+                        "layer {layer_label} NL34/NL234 {side_name}: offset overflow"
+                    ))
                 })?;
             }
             if cur > src.buf.size() {
@@ -7013,7 +7018,9 @@ impl Qwen4MoeLayerRuntime {
             .enumerate()
             .map(|(e, expert)| {
                 let ptr = expert.gate_up.tensor.buf.as_ptr() as usize;
-                let tag = nl34_gu.as_ref().map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
+                let tag = nl34_gu
+                    .as_ref()
+                    .map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
                 ptr | tag
             })
             .collect::<Vec<_>>();
@@ -7022,7 +7029,9 @@ impl Qwen4MoeLayerRuntime {
             .enumerate()
             .map(|(e, expert)| {
                 let ptr = expert.down.tensor.buf.as_ptr() as usize;
-                let tag = nl34_dn.as_ref().map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
+                let tag = nl34_dn
+                    .as_ref()
+                    .map_or(0usize, |(_, _, tags)| usize::from(tags[e]));
                 ptr | tag
             })
             .collect::<Vec<_>>();
@@ -14671,7 +14680,8 @@ impl Qwen4GpuForward {
                                 DType::NL4G256 => gu_nl4 += 1,
                                 DType::NL34G256 => gu_nl34 += 1,
                                 DType::NL234G256 => gu_nl234 += 1,
-                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
+                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d)
+                                    .is_non_mq4() =>
                                 {
                                     return Err(invalid(format!(
                                         "layer has invalid gate_up expert dtype {:?}",
@@ -14689,7 +14699,8 @@ impl Qwen4GpuForward {
                                 DType::NL4G128 => dn_nl4 += 1,
                                 DType::NL34G128 => dn_nl34 += 1,
                                 DType::NL234G128 => dn_nl234 += 1,
-                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d).is_non_mq4() =>
+                                d if rdna_compute::Qwen4ExpertLayout::from_dtype(d)
+                                    .is_non_mq4() =>
                                 {
                                     return Err(invalid(format!(
                                         "layer has invalid down expert dtype {:?}",
@@ -14717,24 +14728,10 @@ impl Qwen4GpuForward {
                     || dn_nl34 > 0
                     || gu_nl234 > 0
                     || dn_nl234 > 0;
-                let gu_total = gu_w3
-                    + gu_w5
-                    + gu_w6
-                    + gu_w2
-                    + gu_nl3
-                    + gu_nl4
-                    + gu_nl34
-                    + gu_nl234
-                    + gu_mq4;
-                let dn_total = dn_w3
-                    + dn_w5
-                    + dn_w6
-                    + dn_w2
-                    + dn_nl3
-                    + dn_nl4
-                    + dn_nl34
-                    + dn_nl234
-                    + dn_mq4;
+                let gu_total =
+                    gu_w3 + gu_w5 + gu_w6 + gu_w2 + gu_nl3 + gu_nl4 + gu_nl34 + gu_nl234 + gu_mq4;
+                let dn_total =
+                    dn_w3 + dn_w5 + dn_w6 + dn_w2 + dn_nl3 + dn_nl4 + dn_nl34 + dn_nl234 + dn_mq4;
                 let uniform_gu_w3 = gu_w3 > 0 && gu_w3 == gu_total;
                 let uniform_gu_w5 = gu_w5 > 0 && gu_w5 == gu_total;
                 let uniform_gu_w6 = gu_w6 > 0 && gu_w6 == gu_total;

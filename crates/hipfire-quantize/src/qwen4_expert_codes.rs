@@ -262,7 +262,10 @@ impl MatrixCodes {
             ));
         }
         if let Some(bad) = codes.iter().position(|&code| code > 3) {
-            return Err(format!("code {} at index {bad} exceeds max 3 for NL2", codes[bad]));
+            return Err(format!(
+                "code {} at index {bad} exceeds max 3 for NL2",
+                codes[bad]
+            ));
         }
         let nibbles = codes
             .chunks_exact(4)
@@ -283,7 +286,8 @@ impl MatrixCodes {
     }
 
     /// Build from unpacked 3-bit NL3 codes (`0..=7`), per-128 f16 super-scales, and per-128
-    /// `sub_u4` (`8 x u4` sub-scales for G=16).
+    /// `sub_u4` (`8 x u4` sub-scales for G=16). Packed 8 codes per 3 bytes (`count * 3 / 8` bytes)
+    /// so NL3 records are wire-compact and strictly distinct in length from 4-bit NL4 (`count / 2`).
     pub(crate) fn from_codes_nl3(
         rows: usize,
         k: usize,
@@ -291,7 +295,53 @@ impl MatrixCodes {
         sub_u4: &[u32],
         codes: &[u8],
     ) -> Result<Self, String> {
-        Self::from_nl_codes(rows, k, scales, sub_u4, codes, 7, MatrixCodec::Nl3)
+        let count = Self::checked_count(rows, k)?;
+        let groups = count / GROUP;
+        if scales.len() != groups || sub_u4.len() != groups {
+            return Err(format!(
+                "NL3 scales={} sub_u4={} for {rows}x{k}, expected {groups}",
+                scales.len(),
+                sub_u4.len()
+            ));
+        }
+        if codes.len() != count {
+            return Err(format!(
+                "{} codes for a {rows}x{k} matrix, expected {count}",
+                codes.len()
+            ));
+        }
+        if let Some(bad) = codes.iter().position(|&code| code > 7) {
+            return Err(format!(
+                "code {} at index {bad} exceeds max 7 for NL3",
+                codes[bad]
+            ));
+        }
+        let mut nibbles = Vec::with_capacity(count * 3 / 8);
+        for oct in codes.chunks_exact(8) {
+            let v = u32::from(oct[0])
+                | (u32::from(oct[1]) << 3)
+                | (u32::from(oct[2]) << 6)
+                | (u32::from(oct[3]) << 9)
+                | (u32::from(oct[4]) << 12)
+                | (u32::from(oct[5]) << 15)
+                | (u32::from(oct[6]) << 18)
+                | (u32::from(oct[7]) << 21);
+            nibbles.push((v & 0xFF) as u8);
+            nibbles.push(((v >> 8) & 0xFF) as u8);
+            nibbles.push(((v >> 16) & 0xFF) as u8);
+        }
+        let mut hi2 = Vec::with_capacity(groups * 4);
+        for &su in sub_u4 {
+            hi2.extend_from_slice(&su.to_le_bytes());
+        }
+        Ok(Self {
+            rows,
+            k,
+            codec: MatrixCodec::Nl3,
+            scales,
+            nibbles,
+            hi2,
+        })
     }
 
     /// Build from unpacked 4-bit NL4 sign-magnitude codes (`0..=15`), per-128 f16 super-scales,
@@ -837,6 +887,12 @@ impl MatrixCodes {
         let codes_bytes = groups * 48;
         let subs_bytes = groups * 4;
         let scales_bytes = groups * 2;
+        if self.nibbles.len() != codes_bytes {
+            return Err(format!(
+                "record has {} packed 3-bit bytes, expected {codes_bytes} for NL3",
+                self.nibbles.len()
+            ));
+        }
         if self.hi2.len() != subs_bytes {
             return Err(format!(
                 "record has {} sub_u4 bytes, expected {subs_bytes} for NL3",
@@ -846,6 +902,7 @@ impl MatrixCodes {
         let mut out = vec![0u8; codes_bytes + subs_bytes + scales_bytes];
         let (codes_plane, rest) = out.split_at_mut(codes_bytes);
         let (subs_plane, scales_plane) = rest.split_at_mut(subs_bytes);
+        codes_plane.copy_from_slice(&self.nibbles);
         subs_plane.copy_from_slice(&self.hi2);
         for group in 0..groups {
             let scale_bits = self.scales[group];
@@ -855,38 +912,9 @@ impl MatrixCodes {
                 ));
             }
             scales_plane[group * 2..group * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
-            let nib = &self.nibbles[group * 64..(group + 1) * 64];
-            let dst = &mut codes_plane[group * 48..(group + 1) * 48];
             if scale_bits == 0 {
+                codes_plane[group * 48..(group + 1) * 48].fill(0);
                 subs_plane[group * 4..group * 4 + 4].fill(0);
-                dst.fill(0);
-                continue;
-            }
-            for oct in 0..16 {
-                let mut c = [0u32; 8];
-                for p in 0..4 {
-                    let byte = nib[oct * 4 + p];
-                    let lo = u32::from(byte & 0x0f);
-                    let hi = u32::from(byte >> 4);
-                    if lo > 7 || hi > 7 {
-                        return Err(format!(
-                            "NL3 group {group} code exceeds 7 (lo={lo}, hi={hi})"
-                        ));
-                    }
-                    c[p * 2] = lo;
-                    c[p * 2 + 1] = hi;
-                }
-                let v = c[0]
-                    | (c[1] << 3)
-                    | (c[2] << 6)
-                    | (c[3] << 9)
-                    | (c[4] << 12)
-                    | (c[5] << 15)
-                    | (c[6] << 18)
-                    | (c[7] << 21);
-                dst[oct * 3] = (v & 0xFF) as u8;
-                dst[oct * 3 + 1] = ((v >> 8) & 0xFF) as u8;
-                dst[oct * 3 + 2] = ((v >> 16) & 0xFF) as u8;
             }
         }
         Ok(out)
@@ -1066,7 +1094,8 @@ impl ExpertRecord {
                 MatrixCodec::Mq4 | MatrixCodec::W3 | MatrixCodec::W2 => (count / 2, 0),
                 MatrixCodec::W6 => (count / 2, count / 4),
                 MatrixCodec::W5 => (count / 2, count / 8),
-                MatrixCodec::Nl3 | MatrixCodec::Nl4 => (count / 2, (count / GROUP) * 4),
+                MatrixCodec::Nl3 => (count * 3 / 8, (count / GROUP) * 4),
+                MatrixCodec::Nl4 => (count / 2, (count / GROUP) * 4),
                 MatrixCodec::Nl2 => (count / 4, (count / GROUP) * 4),
             };
             let end = position
@@ -1660,5 +1689,129 @@ mod tests {
             trailing.push(0);
             assert!(ExpertRecord::decode(&trailing).is_err());
         }
+    }
+
+    #[test]
+    fn nl3_and_nl4_records_roundtrip_and_reject_swapped_codec_tags() {
+        let gu_rows = 4;
+        let gu_k = 256;
+        let dn_rows = 2;
+        let dn_k = 256;
+        let make_nl2 = |rows: usize, k: usize| {
+            let count = rows * k;
+            let groups = count / GROUP;
+            let scales = vec![f32_to_f16(0.05); groups];
+            let subs = vec![0x7654_3210u32; groups];
+            let codes: Vec<u8> = (0..count).map(|i| (i % 4) as u8).collect();
+            MatrixCodes::from_codes_nl2(rows, k, scales, &subs, &codes).unwrap()
+        };
+        let make_nl3 = |rows: usize, k: usize| {
+            let count = rows * k;
+            let groups = count / GROUP;
+            let scales = vec![f32_to_f16(0.05); groups];
+            let subs = vec![0xFEDC_BA98u32; groups];
+            let codes: Vec<u8> = (0..count).map(|i| (i % 8) as u8).collect();
+            MatrixCodes::from_codes_nl3(rows, k, scales, &subs, &codes).unwrap()
+        };
+        let make_nl4 = |rows: usize, k: usize| {
+            let count = rows * k;
+            let groups = count / GROUP;
+            let scales = vec![f32_to_f16(0.05); groups];
+            let subs = vec![0x0123_4567u32; groups];
+            let codes: Vec<u8> = (0..count).map(|i| (i % 16) as u8).collect();
+            MatrixCodes::from_codes_nl4(rows, k, scales, &subs, &codes).unwrap()
+        };
+
+        let nl2_rec = ExpertRecord {
+            layer: 1,
+            expert: 2,
+            status: RecordStatus::Measured,
+            alpha: 0.25,
+            gate_up: make_nl2(gu_rows, gu_k),
+            down: make_nl2(dn_rows, dn_k),
+        };
+        let nl3_rec = ExpertRecord {
+            layer: 1,
+            expert: 3,
+            status: RecordStatus::Measured,
+            alpha: 0.25,
+            gate_up: make_nl3(gu_rows, gu_k),
+            down: make_nl3(dn_rows, dn_k),
+        };
+        let nl4_rec = ExpertRecord {
+            layer: 1,
+            expert: 4,
+            status: RecordStatus::Measured,
+            alpha: 0.25,
+            gate_up: make_nl4(gu_rows, gu_k),
+            down: make_nl4(dn_rows, dn_k),
+        };
+
+        // Roundtrip and wire packing sizes.
+        let nl2_bytes = nl2_rec.encode();
+        let nl3_bytes = nl3_rec.encode();
+        let nl4_bytes = nl4_rec.encode();
+        assert_eq!(ExpertRecord::decode(&nl2_bytes).unwrap(), nl2_rec);
+        assert_eq!(ExpertRecord::decode(&nl3_bytes).unwrap(), nl3_rec);
+        assert_eq!(ExpertRecord::decode(&nl4_bytes).unwrap(), nl4_rec);
+        assert_eq!(
+            nl3_rec.gate_up.pack_nl3().unwrap().len(),
+            (gu_rows * gu_k / GROUP) * 54
+        );
+        assert_eq!(
+            nl4_rec.gate_up.pack_nl4().unwrap().len(),
+            (gu_rows * gu_k / GROUP) * 70
+        );
+        assert!(nl3_rec.gate_up.pack_nl4().is_err());
+        assert!(nl4_rec.gate_up.pack_nl3().is_err());
+
+        // Direction 1: NL3 record with gate_up, down, or both tags swapped to NL4 must fail decode.
+        for (gu_tag, dn_tag) in [
+            (CODEC_NL4, CODEC_NL3),
+            (CODEC_NL3, CODEC_NL4),
+            (CODEC_NL4, CODEC_NL4),
+        ] {
+            let mut swapped = nl3_bytes.clone();
+            swapped[HEADER_BYTES] = gu_tag;
+            swapped[HEADER_BYTES + 1] = dn_tag;
+            assert!(
+                ExpertRecord::decode(&swapped).is_err(),
+                "NL3 record with swapped tags ({gu_tag}, {dn_tag}) must fail to decode"
+            );
+        }
+
+        // Direction 2: NL4 record with gate_up, down, or both tags swapped to NL3 must fail decode.
+        for (gu_tag, dn_tag) in [
+            (CODEC_NL3, CODEC_NL4),
+            (CODEC_NL4, CODEC_NL3),
+            (CODEC_NL3, CODEC_NL3),
+        ] {
+            let mut swapped = nl4_bytes.clone();
+            swapped[HEADER_BYTES] = gu_tag;
+            swapped[HEADER_BYTES + 1] = dn_tag;
+            assert!(
+                ExpertRecord::decode(&swapped).is_err(),
+                "NL4 record with swapped tags ({gu_tag}, {dn_tag}) must fail to decode"
+            );
+        }
+
+        // Mixed (NL3 gate_up, NL4 down) with swapped tags [NL4, NL3] also fails decode.
+        let mixed_rec = ExpertRecord {
+            layer: 1,
+            expert: 5,
+            status: RecordStatus::Measured,
+            alpha: 0.25,
+            gate_up: make_nl3(gu_rows, gu_k),
+            down: make_nl4(dn_rows, dn_k),
+        };
+        let mixed_bytes = mixed_rec.encode();
+        assert_eq!(ExpertRecord::decode(&mixed_bytes).unwrap(), mixed_rec);
+        let mut swapped_mixed = mixed_bytes;
+        swapped_mixed[HEADER_BYTES] = CODEC_NL4;
+        swapped_mixed[HEADER_BYTES + 1] = CODEC_NL3;
+        assert!(
+            ExpertRecord::decode(&swapped_mixed).is_err(),
+            "mixed (NL3, NL4) record with tags swapped to (NL4, NL3) must fail to decode"
+        );
     }
 }

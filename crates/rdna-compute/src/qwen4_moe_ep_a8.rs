@@ -1000,7 +1000,8 @@ impl Gpu {
                     ep_a8_nl234_gate_up_rot_symbol(nt),
                     ep_a8_nl234_gate_up_symbol(nt),
                 ] {
-                    let f = f.ok_or_else(|| err("prewarm: unbuilt nl234 gate/up tile-run width"))?;
+                    let f =
+                        f.ok_or_else(|| err("prewarm: unbuilt nl234 gate/up tile-run width"))?;
                     self.ensure_kernel(EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)?;
                 }
             }

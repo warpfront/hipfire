@@ -8909,8 +8909,7 @@ impl Qwen4Bundle {
             let mut raw = vec![0u8; t.buf.size()];
             gpu.memcpy_dtoh_auto(&mut raw, &t.buf)
                 .map_err(|e| format!("download {fname}: {e}"))?;
-            std::fs::write(out_dir.join(fname), &raw)
-                .map_err(|e| format!("write {fname}: {e}"))?;
+            std::fs::write(out_dir.join(fname), &raw).map_err(|e| format!("write {fname}: {e}"))?;
             eprintln!(
                 "  dumped {fname}: dtype={:?} shape={:?} bytes={}",
                 t.dtype,
