@@ -17,6 +17,7 @@ hipfire-arch-qwen35-vl = { path = "../hipfire-arch-qwen35-vl" }
 rdna-compute = { path = "../rdna-compute", features = ["deltanet"] }
 hipfire-dispatch = { path = "../hipfire-dispatch", features = ["deltanet"] }
 smallvec = { version = "1.15.2", features = ["const_generics"] }
+half.workspace = true
 sha2.workspace = true
 tracing = "0.1"
 peacemaker-npu = { path = "../peacemaker-npu" }
@@ -32,7 +33,6 @@ railgun = { path = "../railgun" }
 
 [dev-dependencies]
 image.workspace = true
-half.workspace = true
 memmap2.workspace = true
 # `mtp_head_reference_pin_hw` decodes the artifact head tensors the HIP head reads (qt44 / qt53 experts).
 hipfire-cpu = { path = "../hipfire-cpu" }

@@ -169,6 +169,7 @@ Full alias set and product-ladder controls. Common extras:
 | `--allow-mq*-lloyd` | Research gates (MQ2/MQ3 Lloyd) |
 | `--qwen4-flash-next` | Native Qwen4 / Qwen3.8-Flash-Next streaming producer; see [Qwen4 Flash-Next streaming producer](#qwen4-flash-next-streaming-producer). Reads no legacy recipe flag. |
 | `--qwen4-component-mode production\|compact-fixture` | Only with `--qwen4-flash-next`; default `production`. `compact-fixture` is a non-production bounded fixture mode. |
+| `--qwen4-expert-grid` / `--qwen4-expert-down-grid` / `--qwen4-expert-codes` / `--qwen4-layer-map` / `--qwen4-grid-codes` | Only with `--qwen4-flash-next` (`production` mode): routed-expert grid selection (`symmetric`, `w5`, `w6`, `hybrid-w6`), per-stage down grid override, calibrated `QXC1` code directories, and per-layer RCO grid/code maps; see [QWEN4-GPTQ3.md](QWEN4-GPTQ3.md). |
 | `ple-hot-rank` / `ple-hot-pack` / `trunk-overlay` | Standalone subcommands (first argument), not flags: PLE hot-row sidecars and the trunk overlay sidecar; see the sections below. |
 
 **Dense-only gate:** `mq{3,5,6}v2` refuse MoE `arch_id`s. Use legacy
@@ -449,8 +450,10 @@ thin `hipfire quantize` wrapper does not expose it. Source: `crates/hipfire-quan
   (shards, source tensors, output entries) not applied.
 - **No legacy recipe flags.** The recipe is fixed by the Qwen4 manifest. The route
   accepts only `--input`, `--output`, `--threads`, `--qwen4-component-mode` and the
-  routed-expert flags `--qwen4-expert-grid` / `--qwen4-expert-codes`
-  ([QWEN4-GPTQ3.md](QWEN4-GPTQ3.md)); any
+  routed-expert flags `--qwen4-expert-grid`, `--qwen4-expert-down-grid`,
+  `--qwen4-expert-codes`, `--qwen4-layer-map`, and `--qwen4-grid-codes`
+  ([QWEN4-GPTQ3.md](QWEN4-GPTQ3.md); layers not listed in `--qwen4-layer-map` fall back
+  to symmetric RTN unless supplied by `--qwen4-expert-codes` or `--qwen4-grid-codes`); any
   other flag given explicitly on the command line (`--format`, `--imatrix`, AWQ,
   symmetric-requant, `--tier`, `--fixed-tier`, `--hessian-dir`, …) is refused, not
   ignored, with `--<flag> has no effect with --qwen4-flash-next; remove it`. It also
