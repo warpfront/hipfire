@@ -749,6 +749,14 @@ pub enum LaneExpertRoute {
     /// proven on `qwen4-35b-a3b.fast`. Uniform W5 / MQ4+W5 bands without W3 stay
     /// `Unclassified` (`moe=lane`).
     ResidentPackedW3,
+    /// Resident packed NL34 routed experts: every owned MoE layer's gate_up / down
+    /// aggregates are VRAM-resident packed tables from `{NL3, NL4, NL34}` with at
+    /// least one `NL34` matrix and no `NL234` (no arena, no host mapping).
+    ResidentPackedNl34,
+    /// Resident packed NL234 routed experts: every owned MoE layer's gate_up / down
+    /// aggregates are VRAM-resident packed tables from `{NL3, NL4, NL34, NL234}` with
+    /// at least one `NL234` matrix (no arena, no host mapping).
+    ResidentPackedNl234,
     /// Stock-FP8 routed experts (`Qwen4TierRecipe::StockFp8`): every owned
     /// MoE layer's gate_up / down aggregates resident qt=55 `FP8E4M3B128`
     /// tables (no arena, no host mapping), run by the gfx942 FP8 grouped
