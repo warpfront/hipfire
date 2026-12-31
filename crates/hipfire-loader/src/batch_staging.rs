@@ -84,6 +84,24 @@ fn vmm_lane_request(
     (slots >= 2).then_some(slots)
 }
 
+/// The `(exact, window_block)` pair `vmm_lane_request` receives for a load.
+/// Raon passes the row-exact mode and the speculator block through only when
+/// the request windows (`req.spec`); every other family, and Raon without
+/// spec, gets `(Off, None)`, the AR control that divides by one row
+/// (HIPF-2071 S4).
+fn lane_row_exact_choice(
+    arch_id: u32,
+    spec: bool,
+    exact: hipfire_config::LaneRowExact,
+    window_block: Option<usize>,
+) -> (hipfire_config::LaneRowExact, Option<usize>) {
+    if arch_id == hipfire_arch_raon::ARCH_ID && spec {
+        (exact, window_block)
+    } else {
+        (hipfire_config::LaneRowExact::Off, None)
+    }
+}
+
 /// True when embedding and lm_head formats admit the batched decode kernels.
 pub fn qwen_batch_weight_formats_supported(
     weights: &hipfire_arch_qwen35::qwen35::Qwen35Weights,
@@ -123,17 +141,15 @@ pub fn stage_continuous_batch(
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
-        let (exact, window_block) = if m.arch_id == hipfire_arch_raon::ARCH_ID && req.spec {
-            (
-                hipfire_config::qwen4_lane_row_exact(),
-                m.speculator.as_ref().map(|spec| spec.block_size()),
-            )
-        } else {
-            (hipfire_config::LaneRowExact::Off, None)
-        };
-        if let Some(requested) =
-            vmm_lane_request(m.arch_id, requested, req.row_budget, exact, window_block)
-        {
+        let (exact, window_block) = lane_row_exact_choice(
+            m.arch_id,
+            req.spec,
+            hipfire_config::qwen4_lane_row_exact(),
+            m.speculator.as_ref().map(|spec| spec.block_size()),
+        );
+        let lane_request =
+            vmm_lane_request(m.arch_id, requested, req.row_budget, exact, window_block);
+        if let Some(requested) = lane_request {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
             // single-device DS4).
@@ -219,10 +235,15 @@ pub fn stage_continuous_batch(
             }
         }
         if m.arch_id == hipfire_arch_raon::ARCH_ID && requested > 1 {
-            eprintln!(
-                "[daemon] Raon engine lanes refused: requested={requested} row_budget={} exact={exact:?} block={window_block:?} — fallback to sequential",
-                req.row_budget
-            );
+            // Name the row budget only when it refused the lanes: the legacy
+            // loop, a declined load and a state without lane staging reach
+            // this return too (HIPF-2071 N1).
+            if lane_request.is_none() {
+                eprintln!(
+                    "[daemon] Raon engine lanes refused: requested={requested} row_budget={} exact={exact:?} block={window_block:?} — fallback to sequential",
+                    req.row_budget
+                );
+            }
             return Ok(out);
         }
         eprintln!(
@@ -1327,9 +1348,36 @@ fn stage_qwen_vmm_dflash(m: &mut LoadedModel, gpu: &mut Gpu, row_budget: usize) 
 mod tests {
     use super::{
         d2_single_card_lane_refusal, ds4_engine_lanes_allowed, ep_spec_lane_reservation,
-        qwen4_lane_capacity_refusal,
+        lane_row_exact_choice, qwen4_lane_capacity_refusal,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
+
+    /// The `(exact, window_block)` choice of the `stage_continuous_batch` call
+    /// site (HIPF-2071 S4): Raon passes the row-exact mode and the speculator
+    /// block through only under `req.spec`; every other load is the AR
+    /// control `(Off, None)`.
+    #[test]
+    fn raon_lane_row_choice_passes_mode_and_block_only_under_spec() {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        let raon = hipfire_arch_raon::ARCH_ID;
+        let other = hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID;
+        for mode in [Off, Greedy, GreedySeeded] {
+            assert_eq!(
+                lane_row_exact_choice(raon, true, mode, Some(5)),
+                (mode, Some(5))
+            );
+            assert_eq!(lane_row_exact_choice(raon, true, mode, None), (mode, None));
+            assert_eq!(
+                lane_row_exact_choice(raon, false, mode, Some(5)),
+                (Off, None)
+            );
+            assert_eq!(
+                lane_row_exact_choice(other, true, mode, Some(5)),
+                (Off, None)
+            );
+            assert_eq!(lane_row_exact_choice(other, false, mode, None), (Off, None));
+        }
+    }
 
     #[test]
     fn raon_stages_only_lanes_that_fit_one_epoch() {
