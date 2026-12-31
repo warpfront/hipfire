@@ -1239,10 +1239,11 @@ impl Drop for AdmissionGuard {
 
 /// Conservative batch eligibility for independent continuous-batch decode.
 ///
-/// Eligible for Qwen, dense LFM2, or DeepSeek4 when the daemon reports batch
-/// capability. Qwen admits tp=1 or pure expert-parallel tp=4; the other routes
-/// admit tp=1. Other arch/topology combinations use sequential service. Check
-/// the loaded arch when available, else the model name.
+/// Eligible for a family with a servable batch route (the loader's exact
+/// arch-label table, `arch_label_batch_servable`) when the daemon reports
+/// batch capability. Qwen admits tp=1 or pure expert-parallel tp=4; the other
+/// routes admit tp=1. Other arch/topology combinations use sequential
+/// service. Check the loaded arch when available, else the model name.
 ///
 /// Message shape follows the load ack. Routes without history capability admit
 /// one plain user turn. Routes with `continuous_batch_history_capable` admit
@@ -1258,28 +1259,34 @@ pub(crate) fn is_batch_eligible_request(
     if !daemon_batch_capable {
         return false;
     }
-    // Qwen, dense LFM2, or single-device DeepSeek4. Prefer the loaded arch.
-    let (is_qwen, is_lfm, is_deepseek4) = if let Some(arch) = current_arch {
-        let arch_l = arch.to_ascii_lowercase();
-        (
-            arch_l.contains("qwen"),
-            arch_l.contains("lfm"),
-            arch_l.contains("deepseek4"),
-        )
-    } else if let Some(model) = body.get("model").and_then(|v| v.as_str()) {
-        let model_l = model.to_ascii_lowercase();
-        (
-            model_l.contains("qwen"),
-            model_l.contains("lfm"),
-            model_l.contains("deepseek4"),
-        )
-    } else {
-        (false, false, false)
+    // The loaded arch label, else the model name, lowercased for the
+    // per-family policy matches below. Prefer the loaded arch.
+    let name_l = current_arch.map(str::to_ascii_lowercase).or_else(|| {
+        body.get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_ascii_lowercase)
+    });
+    // Batch-route allowlist: the loader's exact arch-label table, not a
+    // substring match. The old substring gate refused every engine-lane
+    // family whose label is not Qwen/LFM/DeepSeek4 (Raon, Gemma 4,
+    // Muse/Glimmer, Inkling-2, dots-ocr, MiniMax), so serve held those
+    // requests exclusive and never reached the staged lanes (HIPF-2097).
+    // With no loaded arch, fall back to the model name as before.
+    let servable = match current_arch {
+        Some(arch) => hipfire_loader::arch_label_batch_servable(arch),
+        None => name_l.as_deref().is_some_and(|model_l| {
+            model_l.contains("qwen") || model_l.contains("lfm") || model_l.contains("deepseek4")
+        }),
     };
-    if !is_qwen && !is_lfm && !is_deepseek4 {
+    if !servable {
         return false;
     }
-    // TP policy: Qwen tp=1 ordinary or tp=4 pure EP; dense LFM tp=1 only.
+    // Family flags for the per-family policies below (TP degree, stop
+    // sequences).
+    let (is_qwen, is_deepseek4) = name_l.as_deref().map_or((false, false), |n| {
+        (n.contains("qwen"), n.contains("deepseek4"))
+    });
+    // TP policy: Qwen tp=1 ordinary or tp=4 pure EP; every other route tp=1 only.
     let tp_degree = tp.unwrap_or(1);
     let tp_ok = if is_qwen {
         tp_degree == 1 || tp_degree == 4
@@ -4223,7 +4230,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4232,7 +4239,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4241,7 +4248,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4250,7 +4257,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4259,7 +4266,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4268,7 +4275,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4280,7 +4287,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4292,7 +4299,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4305,7 +4312,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4315,7 +4322,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(4),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4324,7 +4331,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(2),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4343,7 +4350,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             false,
             false
         ));
@@ -4353,7 +4360,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4362,7 +4369,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4371,7 +4378,7 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4383,7 +4390,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4395,7 +4402,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4408,7 +4415,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4420,7 +4427,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4430,7 +4437,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(4),
-            Some("lfm2"),
+            Some("lfm2moe"),
             true,
             false
         ));
@@ -4440,7 +4447,7 @@ mod tests {
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("lfm2"),
+            Some("lfm2moe"),
             false,
             false
         ));
@@ -4457,14 +4464,14 @@ mod tests {
         assert!(is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             true
         ));
         assert!(!is_batch_eligible_request(
             &body,
             Some(1),
-            Some("qwen35"),
+            Some("qwen3_5"),
             true,
             false
         ));
@@ -4509,6 +4516,69 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn batch_eligibility_lane_family_labels() {
+        // HIPF-2097: every engine-lane family is batch-eligible over serve
+        // when the daemon staged lanes, not only Qwen/LFM/DeepSeek4. Raon
+        // is the reported case; the other lane families had the same gap.
+        for arch in [
+            "raon1_mini",
+            "gemma4",
+            "muse_glimmer",
+            "inkling2",
+            "dots-ocr",
+            "minimax_m2",
+            "qwen3",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen2",
+            "qwen4",
+            "deepseek4",
+            "lfm2moe",
+        ] {
+            let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            assert!(
+                is_batch_eligible_request(&body, Some(1), Some(arch), true, false),
+                "lane family {arch} must be batch-eligible"
+            );
+        }
+        // A family with no batch route stays ineligible even when the daemon
+        // reports capability: the CLI must not invent concurrency.
+        for arch in [
+            "north_mini_code",
+            "qwen3_5_embed",
+            "embedding_gemma2",
+            "lfm3",
+            "flux_mmdit",
+        ] {
+            let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            assert!(
+                !is_batch_eligible_request(&body, Some(1), Some(arch), true, false),
+                "non-batch family {arch} must stay ineligible"
+            );
+        }
+        // Raon lanes are single-device: tp>1 stays ineligible.
+        let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        assert!(!is_batch_eligible_request(
+            &body,
+            Some(2),
+            Some("raon1_mini"),
+            true,
+            false
+        ));
+        // Strings that are not arch labels never admit, with or without a
+        // loaded arch.
+        let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        assert!(!is_batch_eligible_request(
+            &body,
+            Some(1),
+            Some("qwen35"),
+            true,
+            false
+        ));
+    }
+
     #[test]
     fn ack_history_capability_is_typed_not_route_named() {
         let fn_lanes = serde_json::json!({
