@@ -40,9 +40,10 @@ use crate::replay::{RecordedKernargSnapshot, ReplayController, ReplayState};
 use crate::Gpu;
 use redline_dispatch::aql::SerialPm4Queue;
 
-/// The MoE program a wide-hidden verify window runs, as part of its key's identity. The tape
-/// bakes the MoE launches, so a body recorded under one recipe must never replay for a window
-/// of another (a grouped greedy body for an exact sampled window, and the reverse).
+/// The MoE program a verify window runs, as part of its key's identity. The tape bakes the MoE
+/// launches, so a body recorded under one recipe must never replay for a window of another (a
+/// grouped greedy body for an exact sampled window, and the reverse), whatever the window
+/// captures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerifyRecipe {
     /// The grouped MoE over all window rows: approximate against AR, except where the load's
@@ -70,17 +71,20 @@ pub enum CaptureKind {
     WideHidden { recipe: VerifyRecipe },
     /// The DFlash2 layer capture: `layers` (zero-based trunk layers) of each
     /// row into the capture rows at `base` (the buffer address the tape
-    /// bakes, the running tile's row offset included).
+    /// bakes, the running tile's row offset included), under the MoE recipe
+    /// of the program the window runs.
     Layers {
         mixed_read: bool,
         layers: Vec<usize>,
         base: usize,
+        recipe: VerifyRecipe,
     },
 }
 
 impl CaptureKind {
     /// Whether `self` is a layer capture of the same drafter configuration as
-    /// `current` whose buffer has moved: the tape of `self` names freed memory.
+    /// `current` whose buffer has moved: the tape of `self` names freed memory,
+    /// whatever recipe either was recorded under.
     fn superseded_by(&self, current: &CaptureKind) -> bool {
         match (self, current) {
             (
@@ -88,11 +92,13 @@ impl CaptureKind {
                     mixed_read,
                     layers,
                     base,
+                    ..
                 },
                 CaptureKind::Layers {
                     mixed_read: current_mixed,
                     layers: current_layers,
                     base: current_base,
+                    ..
                 },
             ) => mixed_read == current_mixed && layers == current_layers && base != current_base,
             _ => false,
@@ -872,6 +878,7 @@ mod tests {
             mixed_read,
             layers: layers.to_vec(),
             base,
+            recipe: VerifyRecipe::Grouped,
         }
     }
 

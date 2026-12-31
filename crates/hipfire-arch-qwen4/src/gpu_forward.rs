@@ -1207,7 +1207,10 @@ pub(crate) struct VerifyWindowFacts {
     pub(crate) rows: usize,
     pub(crate) route_rows: usize,
     /// A whole window of one plain single-card forward: no argmax token, mesh segment or
-    /// lane step, no layer capture, tap or trace.
+    /// lane step, no tap or trace, and a DFlash2 layer capture (if any) of the whole window
+    /// from its row 0. The capture runs between the program's steps (before the mixer of the
+    /// layer after each captured one, and after the trunk for its last layer): it reads the
+    /// streams the window's MoE recipe wrote and adds no step, so it is part of a whole window.
     pub(crate) whole: bool,
 }
 
@@ -11804,15 +11807,18 @@ pub(crate) struct Qwen4LayerCapture {
 }
 
 /// The capture a verify forward carries, as its retained key sees it: the MTP
-/// wide hidden or the DFlash2 layer capture (mixed read, layers, capture buffer
-/// address). `None` when the forward captures nothing, captures both, or a
+/// wide hidden (`wide_hidden`) or the DFlash2 layer capture (mixed read, layers,
+/// capture buffer address), each under the MoE `recipe` of the program the
+/// window runs. `None` when the forward captures nothing, captures both, or a
 /// layer-capture tile starts past row 0 (a verify window never does; the tape
 /// would bake a shifted address): such a forward is not admitted.
 pub(crate) fn verify_capture_kind(
-    wide_hidden: Option<VerifyRecipe>,
+    recipe: VerifyRecipe,
+    wide_hidden: bool,
     layer_capture: Option<&Qwen4LayerCapture>,
 ) -> Option<CaptureKind> {
     verify_capture_kind_of(
+        recipe,
         wide_hidden,
         layer_capture.map(|capture| {
             (
@@ -11826,15 +11832,17 @@ pub(crate) fn verify_capture_kind(
 }
 
 fn verify_capture_kind_of(
-    wide_hidden: Option<VerifyRecipe>,
+    recipe: VerifyRecipe,
+    wide_hidden: bool,
     layers: Option<(bool, &[usize], usize, usize)>,
 ) -> Option<CaptureKind> {
     match (wide_hidden, layers) {
-        (Some(recipe), None) => Some(CaptureKind::WideHidden { recipe }),
-        (None, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
+        (true, None) => Some(CaptureKind::WideHidden { recipe }),
+        (false, Some((mixed_read, layers, base, 0))) => Some(CaptureKind::Layers {
             mixed_read,
             layers: layers.to_vec(),
             base,
+            recipe,
         }),
         _ => None,
     }
@@ -18456,7 +18464,10 @@ impl Qwen4GpuForward {
                 && self.mesh_segment.is_none()
                 && self.mesh_route_rows.is_none()
                 && !self.lane_scope
-                && self.layer_capture.is_none()
+                && self
+                    .layer_capture
+                    .as_ref()
+                    .is_none_or(|capture| capture.row == 0)
                 && self.qsa_tap.is_none()
                 && self.hessian.is_none()
                 && self.cut_layers.is_none()
@@ -19609,7 +19620,8 @@ impl Qwen4GpuForward {
             ))
         .then(|| {
             verify_capture_kind(
-                wide_hidden_capture.map(|_| recipe),
+                recipe,
+                wide_hidden_capture.is_some(),
                 self.layer_capture.as_ref(),
             )
         })
@@ -23519,43 +23531,47 @@ mod verify_capture_kind_tests {
     /// The MTP wide hidden and the DFlash2 layer capture are distinct key
     /// identities; a forward with no capture, both captures, or a layer-capture
     /// tile past row 0 is not admitted; every part of the layer capture
-    /// (mixed read, layers, buffer address) changes the identity.
+    /// (mixed read, layers, buffer address, MoE recipe) changes the identity.
     #[test]
     fn capture_kinds_are_distinct_and_fail_closed() {
+        let grouped = VerifyRecipe::Grouped;
         let layers = [19usize, 23, 27];
-        let dflash = verify_capture_kind_of(None, Some((true, &layers, 0x1000, 0)));
+        let dflash = verify_capture_kind_of(grouped, false, Some((true, &layers, 0x1000, 0)));
         assert_eq!(
             dflash,
             Some(CaptureKind::Layers {
                 mixed_read: true,
                 layers: layers.to_vec(),
-                base: 0x1000
+                base: 0x1000,
+                recipe: grouped,
             })
         );
-        let mtp = verify_capture_kind_of(Some(VerifyRecipe::Grouped), None);
-        assert_eq!(
-            mtp,
-            Some(CaptureKind::WideHidden {
-                recipe: VerifyRecipe::Grouped
-            })
-        );
+        let mtp = verify_capture_kind_of(grouped, true, None);
+        assert_eq!(mtp, Some(CaptureKind::WideHidden { recipe: grouped }));
         assert_ne!(mtp, dflash);
-        assert_eq!(verify_capture_kind_of(None, None), None);
+        assert_eq!(verify_capture_kind_of(grouped, false, None), None);
         assert_eq!(
-            verify_capture_kind_of(
-                Some(VerifyRecipe::Grouped),
-                Some((true, &layers, 0x1000, 0))
-            ),
+            verify_capture_kind_of(grouped, true, Some((true, &layers, 0x1000, 0))),
             None
         );
         assert_eq!(
-            verify_capture_kind_of(None, Some((true, &layers, 0x1000, 3))),
+            verify_capture_kind_of(grouped, false, Some((true, &layers, 0x1000, 3))),
             None
         );
         for other in [
-            verify_capture_kind_of(None, Some((false, &layers, 0x1000, 0))),
-            verify_capture_kind_of(None, Some((true, &layers[..2], 0x1000, 0))),
-            verify_capture_kind_of(None, Some((true, &layers, 0x2000, 0))),
+            verify_capture_kind_of(grouped, false, Some((false, &layers, 0x1000, 0))),
+            verify_capture_kind_of(grouped, false, Some((true, &layers[..2], 0x1000, 0))),
+            verify_capture_kind_of(grouped, false, Some((true, &layers, 0x2000, 0))),
+            verify_capture_kind_of(
+                VerifyRecipe::BatchedRows,
+                false,
+                Some((true, &layers, 0x1000, 0)),
+            ),
+            verify_capture_kind_of(
+                VerifyRecipe::DecodeRows,
+                false,
+                Some((true, &layers, 0x1000, 0)),
+            ),
         ] {
             assert_ne!(other, dflash);
         }
@@ -24126,9 +24142,9 @@ mod row_exact_verify_tests {
         let rows = Moe35bVerifyPlan::DecodeRows { max_rows: 8 };
         let recipe = |plan, intent, n| verify_recipe_decision(plan, intent, &window(n)).unwrap();
         let grouped =
-            verify_capture_kind_of(Some(recipe(rows, Qwen4TargetIntent::Ordinary, 4)), None);
+            verify_capture_kind_of(recipe(rows, Qwen4TargetIntent::Ordinary, 4), true, None);
         let exact =
-            verify_capture_kind_of(Some(recipe(rows, Qwen4TargetIntent::NativeExact, 4)), None);
+            verify_capture_kind_of(recipe(rows, Qwen4TargetIntent::NativeExact, 4), true, None);
         assert_eq!(
             grouped,
             Some(CaptureKind::WideHidden {
@@ -24145,11 +24161,12 @@ mod row_exact_verify_tests {
         // The same plan and rows, only the intent differs: only the intent moves the key.
         assert_eq!(
             verify_capture_kind_of(
-                Some(recipe(
+                recipe(
                     Moe35bVerifyPlan::Unqualified,
                     Qwen4TargetIntent::Ordinary,
                     4
-                )),
+                ),
+                true,
                 None
             ),
             grouped
@@ -24162,7 +24179,8 @@ mod row_exact_verify_tests {
     fn grouped_decode_rows_and_batched_rows_keys_are_distinct() {
         let key = |plan, intent| {
             verify_capture_kind_of(
-                Some(verify_recipe_decision(plan, intent, &window(4)).unwrap()),
+                verify_recipe_decision(plan, intent, &window(4)).unwrap(),
+                true,
                 None,
             )
             .unwrap()
@@ -24199,7 +24217,8 @@ mod row_exact_verify_tests {
         for rows in 2..=8 {
             let key = |intent| {
                 verify_capture_kind_of(
-                    Some(verify_recipe_decision(plan, intent, &window(rows)).unwrap()),
+                    verify_recipe_decision(plan, intent, &window(rows)).unwrap(),
+                    true,
                     None,
                 )
             };

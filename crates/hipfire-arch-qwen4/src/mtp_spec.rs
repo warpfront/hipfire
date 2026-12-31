@@ -36,7 +36,7 @@ use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{
     accept_greedy_prefix, terminal_prefix_replay, GreedyAccept, MtpDrafter, MtpRequestStats,
     MtpSpeculator, MtpWindow, PrefillOutcome, SpecAdvance, SpecGrammar, SpecRequestConfig,
-    SpecScratch, SpecStep, SpecTarget, Speculator,
+    SpecScratch, SpecStep, SpecTarget, Speculator, VerifyRows,
 };
 use hipfire_runtime::spec_economics::{
     batched_depth as economics_batched_depth, observe_agreement, observe_agreement_counts,
@@ -1848,6 +1848,25 @@ impl SpecTarget for Qwen4Bundle {
                 .map_err(|error| error.to_string())?;
         }
         Ok(logits)
+    }
+
+    fn verify_rows(&self, sampled: bool) -> VerifyRows {
+        drafter_verify_rows(
+            self.config.profile.is_moe_35b(),
+            self.sampled_mtp_decision(),
+            self.greedy_verify_exact(),
+            self.spec_verify_rows_cap(),
+            sampled,
+        )
+    }
+
+    fn set_exact_rows(&mut self, on: bool) -> bool {
+        let intent = if on {
+            Qwen4TargetIntent::NativeExact
+        } else {
+            Qwen4TargetIntent::Ordinary
+        };
+        self.set_target_intent(intent) == Qwen4TargetIntent::NativeExact
     }
 
     fn dflash_extract_layers(&self) -> Option<&[usize]> {
@@ -12042,6 +12061,32 @@ pub fn greedy_verify_exact_on(
         && recipe == Some(VerifyRecipe::BatchedRows)
 }
 
+/// The verify rows of an external drafter's (DFlash2) windows on a Qwen4 load
+/// ([`SpecTarget::verify_rows`]), the native-MTP contract applied to them. Every profile but the
+/// 35B-A3B (`moe_35b`) keeps the ordinary verify. On the 35B-A3B a sampled request verifies on
+/// the exact cell's rows (its `max_rows`, within the load's verify row cap `rows_cap`) where the
+/// cell is qualified ([`Qwen4SampledMtp::AllowedExact`]) and steps one row at a time (the AR
+/// decode) where it is not; a greedy request keeps the grouped rows unless the load's greedy
+/// text contract asks for the exact ones (`greedy_exact`: [`Qwen4Bundle::greedy_verify_exact`]).
+pub fn drafter_verify_rows(
+    moe_35b: bool,
+    decision: Qwen4SampledMtp,
+    greedy_exact: bool,
+    rows_cap: usize,
+    sampled: bool,
+) -> VerifyRows {
+    if !moe_35b {
+        return VerifyRows::Ordinary;
+    }
+    match decision.exact_rows() {
+        Some(max_rows) if sampled || greedy_exact => VerifyRows::Exact {
+            max_rows: max_rows.min(rows_cap),
+        },
+        None if sampled => VerifyRows::Refused,
+        _ => VerifyRows::Ordinary,
+    }
+}
+
 impl Qwen4Bundle {
     /// [`greedy_verify_exact_on`] for this load: its staged lanes, `serve.batch_exact` and the
     /// exact recipe of its sampled decision.
@@ -14354,6 +14399,60 @@ mod tests {
             Some(VerifyRecipe::Grouped)
         ));
         assert!(!greedy_verify_exact_on(true, Greedy, None));
+    }
+
+    /// DFlash2 windows on the 35B-A3B: sampled requests verify on the exact cell's rows (capped
+    /// by the load's verify rows) or, without a qualified cell, step one row at a time; greedy
+    /// keeps the grouped rows unless the greedy text contract asks for the exact ones; every
+    /// other profile keeps the ordinary verify.
+    #[test]
+    fn drafter_windows_follow_the_native_exact_contract() {
+        use Qwen4SampledMtp::{Allowed, AllowedExact, Refused};
+        use Qwen4SampledRefusal::{Moe35bToolchain, Moe35bUnqualified};
+        let batched = AllowedExact {
+            max_rows: 8,
+            recipe: VerifyRecipe::BatchedRows,
+        };
+        let grouped = AllowedExact {
+            max_rows: 8,
+            recipe: VerifyRecipe::Grouped,
+        };
+        for exact in [batched, grouped] {
+            assert_eq!(
+                drafter_verify_rows(true, exact, false, 16, true),
+                VerifyRows::Exact { max_rows: 8 }
+            );
+            assert_eq!(
+                drafter_verify_rows(true, exact, false, 4, true),
+                VerifyRows::Exact { max_rows: 4 }
+            );
+            assert_eq!(
+                drafter_verify_rows(true, exact, false, 16, false),
+                VerifyRows::Ordinary
+            );
+            assert_eq!(
+                drafter_verify_rows(true, exact, true, 16, false),
+                VerifyRows::Exact { max_rows: 8 }
+            );
+        }
+        for refused in [Refused(Moe35bUnqualified), Refused(Moe35bToolchain)] {
+            assert_eq!(
+                drafter_verify_rows(true, refused, false, 16, true),
+                VerifyRows::Refused
+            );
+            assert_eq!(
+                drafter_verify_rows(true, refused, true, 16, false),
+                VerifyRows::Ordinary
+            );
+        }
+        for decision in [Allowed, batched, Refused(Moe35bUnqualified)] {
+            for sampled in [false, true] {
+                assert_eq!(
+                    drafter_verify_rows(false, decision, true, 16, sampled),
+                    VerifyRows::Ordinary
+                );
+            }
+        }
     }
 
     fn sampled_cfg(temp: f32) -> SpecRequestConfig {

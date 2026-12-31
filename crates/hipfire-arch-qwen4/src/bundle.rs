@@ -3438,7 +3438,8 @@ impl Qwen4Bundle {
         )
         .unwrap_or(rdna_compute::retained_keys::VerifyRecipe::Grouped);
         let capture = crate::gpu_forward::verify_capture_kind(
-            layer_capture.is_none().then_some(recipe),
+            recipe,
+            layer_capture.is_none(),
             layer_capture.as_ref(),
         )?;
         let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {

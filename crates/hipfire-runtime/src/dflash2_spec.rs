@@ -46,7 +46,7 @@ use crate::mesh_family::LaneWindow;
 use crate::sampler::{apply_logit_policy_cpu, SamplerConfig};
 use crate::spec::{
     accept_greedy_prefix, terminal_prefix_replay, PrefillOutcome, RowPick, SpecAdvance,
-    SpecGrammar, SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator,
+    SpecGrammar, SpecRequestConfig, SpecScratch, SpecStep, SpecTarget, Speculator, VerifyRows,
 };
 use crate::spec_lookup::{
     choose_lookup, LookupAcceptance, LookupAction, LookupBudget, LookupController, LookupCosts,
@@ -935,113 +935,31 @@ impl Speculator for Dflash2Speculator {
             let result = self.step_one_token(gpu, target, position, seed);
             return self.settle(gpu, target, result);
         }
-        // Block of b rows: b-1 drafts + bonus never exceed the budget.
-        let b = self.block_size.min(max_emit).max(2);
-        let copy_offer = match self.lookup.as_mut() {
-            Some(lookup) => lookup.proposal(seed, emitted, b),
-            None => None,
-        };
-        if let (Some(lookup), Some(offer)) = (self.lookup.as_ref(), copy_offer.as_deref()) {
-            if let Some(take) = lookup.plan(offer.len(), b, max_emit, position, self.ctx_capacity) {
-                let result =
-                    self.lookup_window(gpu, target, position, seed, &offer[..take], max_emit);
+        // The target's verify rows for this request class: a load whose multi-row windows
+        // cannot keep the AR model's output for it steps one row (the AR decode) at a time;
+        // an exact one caps the block at its rows and runs the whole window (verify, rollback
+        // replay) under its exact latch.
+        let max_rows = match target.verify_rows(self.sampled()) {
+            VerifyRows::Refused => {
+                let result = self.step_one_token(gpu, target, position, seed);
                 return self.settle(gpu, target, result);
             }
-        }
-        let h = self.config.hidden;
-        let drafts_n = b - 1;
-        let traced = tracing_windows();
-        let t_draft = traced.then(|| {
-            let _ = gpu.hip.device_synchronize();
-            std::time::Instant::now()
-        });
-        draft_forward_block(
+            VerifyRows::Exact { max_rows } => Some(max_rows),
+            VerifyRows::Ordinary => None,
+        };
+        let prior = target.set_exact_rows(max_rows.is_some());
+        let result = self.window_step(
             gpu,
             target,
-            &self.weights,
-            &self.config,
-            &mut self.scratch,
-            &mut self.mask_row,
-            &self.target_hidden_host,
-            self.host_base,
             position,
             seed,
-            b,
-        )?;
-        let draft_ms = t_draft.map(|t| {
-            let _ = gpu.hip.device_synchronize();
-            t.elapsed().as_secs_f64() * 1e3
-        });
-        let t_selector = traced.then(std::time::Instant::now);
-
-        // Selector over the target head's logits of the draft rows 1..b.
-        let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
-        run_head_hook(gpu, target, &hidden_rows, drafts_n)?;
-        let sampled = self.sampled();
-        let uniforms: Vec<f32> = if sampled {
-            (0..drafts_n).map(|_| self.rng.next_f32()).collect()
-        } else {
-            Vec::new()
-        };
-        // The selector walks the rows with the verify rows' penalty history
-        // (base ‖ earlier selected drafts), so q follows the penalized p; a
-        // neutral request (or the kill switch) walks the raw scores.
-        let mut selector_penalty = (penalized && self.draft_penalty).then(|| SelectorPenalty {
-            cfg: &self.penalty_cfg,
-            history: &mut self.history,
-        });
-        let proposal = propose_over_head(
-            gpu,
-            target,
-            "Dflash2Speculator",
-            &self.weights,
-            &self.scratch,
-            &hidden_rows,
-            drafts_n,
-            seed,
-            if sampled { temp } else { 0.0 },
-            sampled.then_some(uniforms.as_slice()),
-            selector_penalty.as_mut(),
-        )?;
-        if let (Some(draft_ms), Some(t_selector)) = (draft_ms, t_selector) {
-            let selector_ms = t_selector.elapsed().as_secs_f64() * 1e3;
-            let hidden = gpu
-                .download_f32(&hidden_rows)
-                .map_err(|e| format!("Dflash2Speculator trace download: {e}"))?;
-            let trace = DraftWindowTrace {
-                position,
-                seed,
-                block: b,
-                tokens: proposal.tokens.clone(),
-                confidence_bits: proposal.confidence.iter().map(|c| c.to_bits()).collect(),
-                hidden_fnv: fnv1a_f32_bits(&hidden[..drafts_n * h]),
-                draft_ms,
-                selector_ms,
-            };
-            if let Some(log) = WINDOW_TRACE.lock().unwrap().as_mut() {
-                log.push(trace);
-            }
-        }
-        // Verify only the confident prefix of the drafts: an unconfident draft
-        // rarely survives the verify but still costs its target row. The cut is
-        // draft-side only, so greedy output stays AR's and sampled acceptance
-        // keeps AR's law.
-        let drafts = &proposal.tokens[..verify_depth(&proposal.confidence)];
-        let mut block = Vec::with_capacity(drafts.len() + 1);
-        block.push(seed);
-        block.extend_from_slice(drafts);
-        let result = self.verify_window(gpu, target, position, &block, Some(&proposal), max_emit);
-        let step = self.settle(gpu, target, result)?;
-        if let Some(lookup) = self.lookup.as_mut() {
-            lookup.observe_neural(
-                block.len(),
-                step.accepted,
-                &step.emit,
-                copy_offer.as_deref(),
-                position,
-            );
-        }
-        Ok(step)
+            emitted,
+            temp,
+            max_emit,
+            max_rows.unwrap_or(usize::MAX),
+        );
+        target.set_exact_rows(prior);
+        result
     }
 
     fn on_forced_advance(
@@ -1160,8 +1078,14 @@ impl Speculator for Dflash2Speculator {
         {
             return Ok(false);
         }
+        // The replay re-runs rows of the request's last window: on the rows that window
+        // verified on, so the kept state is the one those rows wrote.
+        let exact = matches!(target.verify_rows(self.sampled()), VerifyRows::Exact { .. });
         let vs = self.verify_scratch()?;
-        if !target.repair_committed_prefix(gpu, vs.as_mut(), window_start, &replay)? {
+        let prior = target.set_exact_rows(exact);
+        let repaired = target.repair_committed_prefix(gpu, vs.as_mut(), window_start, &replay);
+        target.set_exact_rows(prior);
+        if !repaired? {
             return Ok(false);
         }
         let row_elems = self.row_elems();
@@ -1259,6 +1183,131 @@ impl Speculator for Dflash2Speculator {
 }
 
 impl Dflash2Speculator {
+    /// One multi-row window of [`Speculator::step`]: a copy window or a drafted block, of at
+    /// most `max_rows` rows (the target's exact verify cap, `usize::MAX` without one).
+    #[allow(clippy::too_many_arguments)]
+    fn window_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+        temp: f32,
+        max_emit: usize,
+        max_rows: usize,
+    ) -> Result<SpecStep, String> {
+        let penalized = self.request.penalties_active();
+        // Block of b rows: b-1 drafts + bonus never exceed the budget or the
+        // target's exact verify rows.
+        let b = self.block_size.min(max_emit).min(max_rows).max(2);
+        let copy_offer = match self.lookup.as_mut() {
+            Some(lookup) => lookup.proposal(seed, emitted, b),
+            None => None,
+        };
+        if let (Some(lookup), Some(offer)) = (self.lookup.as_ref(), copy_offer.as_deref()) {
+            if let Some(take) = lookup.plan(offer.len(), b, max_emit, position, self.ctx_capacity) {
+                let result =
+                    self.lookup_window(gpu, target, position, seed, &offer[..take], max_emit);
+                return self.settle(gpu, target, result);
+            }
+        }
+        let h = self.config.hidden;
+        let drafts_n = b - 1;
+        let traced = tracing_windows();
+        let t_draft = traced.then(|| {
+            let _ = gpu.hip.device_synchronize();
+            std::time::Instant::now()
+        });
+        draft_forward_block(
+            gpu,
+            target,
+            &self.weights,
+            &self.config,
+            &mut self.scratch,
+            &mut self.mask_row,
+            &self.target_hidden_host,
+            self.host_base,
+            position,
+            seed,
+            b,
+        )?;
+        let draft_ms = t_draft.map(|t| {
+            let _ = gpu.hip.device_synchronize();
+            t.elapsed().as_secs_f64() * 1e3
+        });
+        let t_selector = traced.then(std::time::Instant::now);
+
+        // Selector over the target head's logits of the draft rows 1..b.
+        let hidden_rows = self.scratch.x.sub_offset(h, drafts_n * h);
+        run_head_hook(gpu, target, &hidden_rows, drafts_n)?;
+        let sampled = self.sampled();
+        let uniforms: Vec<f32> = if sampled {
+            (0..drafts_n).map(|_| self.rng.next_f32()).collect()
+        } else {
+            Vec::new()
+        };
+        // The selector walks the rows with the verify rows' penalty history
+        // (base ‖ earlier selected drafts), so q follows the penalized p; a
+        // neutral request (or the kill switch) walks the raw scores.
+        let mut selector_penalty = (penalized && self.draft_penalty).then(|| SelectorPenalty {
+            cfg: &self.penalty_cfg,
+            history: &mut self.history,
+        });
+        let proposal = propose_over_head(
+            gpu,
+            target,
+            "Dflash2Speculator",
+            &self.weights,
+            &self.scratch,
+            &hidden_rows,
+            drafts_n,
+            seed,
+            if sampled { temp } else { 0.0 },
+            sampled.then_some(uniforms.as_slice()),
+            selector_penalty.as_mut(),
+        )?;
+        if let (Some(draft_ms), Some(t_selector)) = (draft_ms, t_selector) {
+            let selector_ms = t_selector.elapsed().as_secs_f64() * 1e3;
+            let hidden = gpu
+                .download_f32(&hidden_rows)
+                .map_err(|e| format!("Dflash2Speculator trace download: {e}"))?;
+            let trace = DraftWindowTrace {
+                position,
+                seed,
+                block: b,
+                tokens: proposal.tokens.clone(),
+                confidence_bits: proposal.confidence.iter().map(|c| c.to_bits()).collect(),
+                hidden_fnv: fnv1a_f32_bits(&hidden[..drafts_n * h]),
+                draft_ms,
+                selector_ms,
+            };
+            if let Some(log) = WINDOW_TRACE.lock().unwrap().as_mut() {
+                log.push(trace);
+            }
+        }
+        // Verify only the confident prefix of the drafts: an unconfident draft
+        // rarely survives the verify but still costs its target row. The cut is
+        // draft-side only, so greedy output stays AR's and sampled acceptance
+        // keeps AR's law.
+        let drafts = &proposal.tokens[..verify_depth(&proposal.confidence)];
+        let mut block = Vec::with_capacity(drafts.len() + 1);
+        block.push(seed);
+        block.extend_from_slice(drafts);
+        let result = self.verify_window(gpu, target, position, &block, Some(&proposal), max_emit);
+        let step = self.settle(gpu, target, result)?;
+        if let Some(lookup) = self.lookup.as_mut() {
+            lookup.observe_neural(
+                block.len(),
+                step.accepted,
+                &step.emit,
+                copy_offer.as_deref(),
+                position,
+            );
+        }
+        Ok(step)
+    }
+
     /// Verify `block` (`[seed, drafts…]`), accept, commit the kept prefix
     /// and append its feature rows.
     fn verify_window(

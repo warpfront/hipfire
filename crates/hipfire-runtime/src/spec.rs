@@ -552,6 +552,22 @@ pub trait SpecTarget {
         Err("target does not expose verify_block_logits".into())
     }
 
+    /// How this load verifies the speculative windows of a request that is `sampled` (or
+    /// greedy) so the request keeps the AR model's output: a drafter calls it per window, before
+    /// it sizes the block. Default: the ordinary verify.
+    fn verify_rows(&self, sampled: bool) -> VerifyRows {
+        let _ = sampled;
+        VerifyRows::Ordinary
+    }
+
+    /// Latch the row-exact verify of [`VerifyRows::Exact`] (`on`) for every target forward that
+    /// follows (the verify, a rollback replay, a terminal repair), returning the prior latch. The
+    /// caller restores the prior value on every exit, success or error. Default: no latch.
+    fn set_exact_rows(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+
     /// One committed target row: feed `token` at `position` (a drafter's
     /// one-row step, whose row is always kept), capture its feature row into
     /// `hidden_out` as [`verify_block`](Self::verify_block) does, and return
@@ -899,6 +915,21 @@ pub trait SpecScratch {
 pub enum RowPick {
     Argmax(u32),
     Logits(Vec<f32>),
+}
+
+/// How a target's speculative windows for one request class keep the AR model's output
+/// ([`SpecTarget::verify_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyRows {
+    /// The ordinary verify.
+    Ordinary,
+    /// Row-exact windows, each the AR model's rows: at most `max_rows` rows (the seed
+    /// included) per window, every target forward of the window under
+    /// [`SpecTarget::set_exact_rows`].
+    Exact { max_rows: usize },
+    /// No multi-row window of this class keeps the AR model's output on this load: the drafter
+    /// steps one row (the AR decode) at a time.
+    Refused,
 }
 
 /// Outcome of [`SpecTarget::spec_advance`].

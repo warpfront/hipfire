@@ -95,7 +95,9 @@ use hipfire_dispatch::pipeline::gu_screen;
 use hipfire_loader::{load_qwen4_rank, Qwen4RankShared, Qwen4SessionSeed};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::loader_api::{ModelSource, SpecLoadCfg};
-use hipfire_runtime::spec::{MtpDrafter, SpecRequestConfig, SpecScratch, SpecTarget};
+use hipfire_runtime::spec::{
+    MtpDrafter, RowPick, SpecAdvance, SpecRequestConfig, SpecScratch, SpecTarget,
+};
 use hipfire_runtime::tokenizer::Tokenizer;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::collections::BTreeMap;
@@ -2214,4 +2216,268 @@ fn lab_exact_window_cost() {
         }
     }
     rig.finish("lab-cost");
+}
+
+// ------------------------------------------------------------------------------------------
+// DFlash2 capture (`g1_dflash2_capture_equals_one_row`)
+// ------------------------------------------------------------------------------------------
+
+/// The target layers of the 35B-A3B DFlash2 draft the product ships (`target_layer_ids`).
+const DFLASH2_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+impl Rig {
+    /// Arm the DFlash2 layer capture of [`DFLASH2_LAYERS`] and size a fresh verify scratch to
+    /// the draft block, as the DFlash2 drafter does (the capture rows are allocated with it).
+    fn arm_dflash2(&mut self) {
+        self.bundle.lab_arm_dflash(DFLASH2_LAYERS.to_vec());
+        let scratch = SpecTarget::new_spec_scratch(&mut self.bundle, &mut self.gpu, MAX_ROWS)
+            .expect("DFlash2 verify scratch");
+        std::mem::replace(&mut self.scratch, scratch).free(&mut self.gpu);
+    }
+
+    /// Fresh target state at `prefix` through the target's own advance (no drafter, no
+    /// capture); returns the greedy seed.
+    fn advance_fresh(&mut self, prefix: &[u32]) -> u32 {
+        match SpecTarget::spec_advance(
+            &mut self.bundle,
+            &mut self.gpu,
+            prefix,
+            0,
+            true,
+            &|| false,
+            None,
+        )
+        .expect("advance")
+        {
+            SpecAdvance::Ready { last_argmax, .. } => last_argmax,
+            SpecAdvance::Aborted => panic!("the prefix advance aborted"),
+        }
+    }
+
+    /// The single-token chain of DFlash2 (`commit_row`, the drafter's one-row step) over
+    /// `len` greedy tokens from a fresh `prefix`: per consumed token its logits and its
+    /// captured feature row (`layers x hidden` F32), as raw bits.
+    fn dflash2_one_row_chain(&mut self, prefix: &[u32], len: usize) -> ArChain {
+        let mut tokens = vec![self.advance_fresh(prefix)];
+        let mut chain = ArChain::default();
+        for i in 0..len {
+            let position = self.position();
+            let mut row = Vec::new();
+            let pick = SpecTarget::commit_row(
+                &mut self.bundle,
+                &mut self.gpu,
+                tokens[i],
+                position,
+                self.scratch.as_mut(),
+                Some(&mut row),
+                true,
+            )
+            .expect("one-row step");
+            let RowPick::Logits(logits) = pick else {
+                panic!("commit_row returned no logits");
+            };
+            if i + 1 < len {
+                tokens.push(argmax(&logits));
+            }
+            chain.logits.push(bits(&logits));
+            chain.hidden.push(bits(&row));
+        }
+        chain.tokens = tokens;
+        chain
+    }
+
+    /// One DFlash2 verify window of `block` (capture on) under the production exact latch when
+    /// `exact`, then committed at keep 1 (`commit`) or abandoned (the snapshot restored):
+    /// (logit bits, capture bits, class, ring half).
+    fn dflash2_window(
+        &mut self,
+        block: &[u32],
+        exact: bool,
+        commit: bool,
+    ) -> (Vec<u32>, Vec<u32>, Class, Option<u8>) {
+        let rows = block.len();
+        let position = self.position();
+        let half = self.bundle.state.lab_next_verify_ring_half();
+        let before = self.key_counts(rows);
+        let prior = SpecTarget::set_exact_rows(&mut self.bundle, exact);
+        let mut capture = Vec::new();
+        let logits = SpecTarget::verify_block_logits(
+            &mut self.bundle,
+            &mut self.gpu,
+            block,
+            position,
+            self.scratch.as_mut(),
+            Some(&mut capture),
+        );
+        SpecTarget::set_exact_rows(&mut self.bundle, prior);
+        let logits = logits.expect("DFlash2 verify");
+        self.intent_is_clear("DFlash2 window");
+        let after = self.key_counts(rows);
+        let class = if after.1 > before.1 {
+            Class::Replay
+        } else if after.0 > before.0 {
+            Class::Record
+        } else {
+            Class::Eager
+        };
+        if commit {
+            self.commit_keep_one(block, position);
+        } else {
+            self.bundle
+                .abandon_verify(&mut self.gpu, self.scratch.as_mut())
+                .expect("abandon");
+        }
+        (bits(&logits), bits(&capture), class, half)
+    }
+}
+
+/// The DFlash2 verify of a sampled request on the exact rows: for R = 2..=8 on both prefixes,
+/// windows with the DFlash2 layer capture (the shipped draft's layers, the profile's mixed read)
+/// under the exact latch, each committed at keep 1 (the in-place rollback of R - 1 rows), must
+/// equal the DFlash2 single-token chain (`commit_row`) of the same absolute positions bit for
+/// bit: every logit and every captured feature word. Each width runs once with the verify keys
+/// admitting, where every exact window follows a grouped window of the same block, rows,
+/// position and ring half that is then abandoned (so a grouped key of that identity records and
+/// replays next to the exact one: an exact window that replayed it would differ), and once with
+/// the keys paused (eager). Every (R, ring half) must record and replay an exact key and replay
+/// a grouped one. Negative control: grouped windows (or, on a grouped-exact plan, the incumbent
+/// split gate/up) differ.
+#[test]
+#[ignore = "needs a HIP GPU and the 35B-A3B artifact, inside a fabric hold"]
+fn g1_dflash2_capture_equals_one_row() {
+    let mut rig = rig("g1_dflash2_capture_equals_one_row");
+    rig.arm_dflash2();
+    let len = WINDOWS + MAX_ROWS;
+    let mut tally: BTreeMap<(usize, u8, Class), usize> = BTreeMap::new();
+    let mut grouped_tally: BTreeMap<(usize, u8, Class), usize> = BTreeMap::new();
+    for index in 0..rig.prefixes.len() {
+        let name = rig.prefixes[index].name;
+        let prefix = rig.prefixes[index].tokens.clone();
+        let chain = rig.dflash2_one_row_chain(&prefix, len);
+        let again = rig.dflash2_one_row_chain(&prefix, len);
+        let bad: usize = (0..len)
+            .map(|row| {
+                word_diffs(&again.logits[row], &chain.logits[row]).len()
+                    + word_diffs(&again.hidden[row], &chain.hidden[row]).len()
+            })
+            .sum();
+        rig.emit(format!(
+            "DF2-CHAIN prefix={name} rows={len} capture_words={} repeat_bad_words={bad} tokens={:?}",
+            chain.hidden[0].len(),
+            chain.tokens
+        ));
+        if bad != 0 || chain.hidden[0].len() != DFLASH2_LAYERS.len() * rig.bundle.config.hidden_size
+        {
+            rig.fail(format!(
+                "DFlash2 one-row chain {name}: repeat differs in {bad} words or wrong capture width"
+            ));
+        }
+        for rows in 2..=MAX_ROWS {
+            for paused in [false, true] {
+                let tag = if paused { "paused" } else { "keys" };
+                let seed = rig.advance_fresh(&prefix);
+                assert_eq!(seed, chain.tokens[0], "the prefix seed repeats");
+                let _ = rig.bundle.lab_pause_verify_keys(paused);
+                for w in 0..WINDOWS {
+                    let block = chain.tokens[w..w + rows].to_vec();
+                    if !paused {
+                        let (_, _, class, half) = rig.dflash2_window(&block, false, false);
+                        *grouped_tally
+                            .entry((rows, half.unwrap_or(2), class))
+                            .or_default() += 1;
+                    }
+                    let (logits, capture, class, half) = rig.dflash2_window(&block, true, true);
+                    let (mut bad_l, mut bad_c) = (0, 0);
+                    let vocab = rig.vocab;
+                    let width = chain.hidden[0].len();
+                    for r in 0..rows {
+                        bad_l +=
+                            word_diffs(&logits[r * vocab..(r + 1) * vocab], &chain.logits[w + r])
+                                .len();
+                        bad_c +=
+                            word_diffs(&capture[r * width..(r + 1) * width], &chain.hidden[w + r])
+                                .len();
+                    }
+                    let half = half.unwrap_or(2);
+                    if !paused {
+                        *tally.entry((rows, half, class)).or_default() += 1;
+                    }
+                    rig.emit(format!(
+                        "DF2 prefix={name} {tag} R={rows} window={w} half={half} class={class:?} logits_bad_words={bad_l} capture_bad_words={bad_c}"
+                    ));
+                    if bad_l != 0 || bad_c != 0 {
+                        rig.fail(format!(
+                            "DF2 {name} {tag} R={rows} window={w} half={half} {class:?}: logits {bad_l}/{} words, capture {bad_c}/{} words differ from the one-row chain",
+                            rows * vocab,
+                            rows * width
+                        ));
+                    }
+                }
+                let _ = rig.bundle.lab_pause_verify_keys(false);
+            }
+        }
+        if index == 0 {
+            // Negative control: the grouped rows (the incumbent split gate/up where the exact
+            // plan is the grouped program) must differ from the one-row chain.
+            let incumbent = rig.grouped_exact();
+            gu_screen::set_incumbent_control(incumbent);
+            let mut differing = 0usize;
+            for rows in [2usize, 4, 8] {
+                rig.advance_fresh(&prefix);
+                let _ = rig.bundle.lab_pause_verify_keys(true);
+                let block = chain.tokens[..rows].to_vec();
+                let (logits, capture, _, _) = rig.dflash2_window(&block, incumbent, true);
+                let width = chain.hidden[0].len();
+                let bad: usize = (0..rows)
+                    .map(|r| {
+                        word_diffs(
+                            &logits[r * rig.vocab..(r + 1) * rig.vocab],
+                            &chain.logits[r],
+                        )
+                        .len()
+                            + word_diffs(&capture[r * width..(r + 1) * width], &chain.hidden[r])
+                                .len()
+                    })
+                    .sum();
+                rig.emit(format!(
+                    "DF2-NEGATIVE-CONTROL incumbent_split={incumbent} R={rows} bad_words={bad}"
+                ));
+                differing += bad;
+                let _ = rig.bundle.lab_pause_verify_keys(false);
+            }
+            gu_screen::set_incumbent_control(false);
+            if differing == 0 {
+                rig.fail(
+                    "DF2 negative control matched the one-row chain: the oracle cannot fail".into(),
+                );
+            }
+        }
+    }
+    let summary: Vec<String> = tally
+        .iter()
+        .map(|((rows, half, class), n)| format!("R={rows}/half={half}/{class:?}={n}"))
+        .collect();
+    rig.emit(format!("DF2-CLASSES {}", summary.join(" ")));
+    let grouped_summary: Vec<String> = grouped_tally
+        .iter()
+        .map(|((rows, half, class), n)| format!("R={rows}/half={half}/{class:?}={n}"))
+        .collect();
+    rig.emit(format!("DF2-GROUPED-CLASSES {}", grouped_summary.join(" ")));
+    for rows in 2..=MAX_ROWS {
+        for half in 0..2u8 {
+            for class in [Class::Record, Class::Replay] {
+                if !tally.contains_key(&(rows, half, class)) {
+                    rig.fail(format!(
+                        "no exact DFlash2 {class:?} window at R={rows} ring half {half}"
+                    ));
+                }
+            }
+            if !grouped_tally.contains_key(&(rows, half, Class::Replay)) {
+                rig.fail(format!(
+                    "no grouped DFlash2 replay at R={rows} ring half {half}: the recipe split is untested"
+                ));
+            }
+        }
+    }
+    rig.finish("g1-dflash2");
 }

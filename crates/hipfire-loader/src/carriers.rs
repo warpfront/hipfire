@@ -1434,6 +1434,16 @@ fn qwen4_dflash2_speculator(
         "  qwen4 DFlash2 speculator: {draft} (block {block}, target layers {:?}, verify rows {verify_rows})",
         config.target_layer_ids
     );
+    // How sampled windows keep the AR model's output on this load (the 35B-A3B exact cell).
+    match hipfire_runtime::spec::SpecTarget::verify_rows(&*bundle, true) {
+        hipfire_runtime::spec::VerifyRows::Exact { max_rows } => eprintln!(
+            "  qwen4 DFlash2 sampled: windows verify on the row-exact cell (the AR model's rows), up to {max_rows} rows per window"
+        ),
+        hipfire_runtime::spec::VerifyRows::Refused => eprintln!(
+            "  qwen4 DFlash2 sampled: one row per step (AR decode): this load has no qualified 35B row-exact verify cell"
+        ),
+        hipfire_runtime::spec::VerifyRows::Ordinary => {}
+    }
     Ok(speculator)
 }
 
