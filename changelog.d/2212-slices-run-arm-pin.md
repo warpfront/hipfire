@@ -1,0 +1,3 @@
+### Fixes: CPU pin of the Slices::run arm mapping (HIPF-2212)
+
+- **Fixed: the arm mapping of `Slices::run` had no CPU pin (HIPF-2212, review HIPF-2210 S1).** Four mutants of `run` survived every CPU suite: the `Fits` arm returned `Whole`, the tile cursor update was dropped, `LostLayout` returned `Whole`, and the final slice returned `Pending`. The pre-GPU exit of each arm now sits in the pure `decide` plan, the cursor update sits in `Slices::hold_tile`, and the post-slice exit sits in `slice_exit`. The CPU tests pin all three, and each mutant dies when re-applied. The behavior does not change.
