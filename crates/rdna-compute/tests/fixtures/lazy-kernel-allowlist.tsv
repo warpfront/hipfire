@@ -930,7 +930,6 @@ module	hc_sinkhorn_4x4	non-core-family	Non-core family route: DeepSeek4; rdna-co
 module	hc_sinkhorn_4x4_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21011
 module	hc_split_finalize_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21052
 module	hfq4g256_dequantize_to_f16	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; rdna-compute/src/dispatch.rs:5031-5047
-module	indexed_attention_gathered_wmma_gfx1201	non-core-family	Non-core family route: Qwen4 gathered QSA attention, reached only when qsa_gathered_pm_fits rejects the shape; rdna-compute/src/tensor_ops.rs:12263
 module	indexed_attention_select_exact	developer-opt-in	Non-default developer override: HIPFIRE_QWEN4_QSA_SELECT_EXACT; rdna-compute/src/tensor_ops.rs:91-98
 module	indexer_relu_score_batched	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:21287
 module	indexer_relu_score_batched_f16	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:19597
