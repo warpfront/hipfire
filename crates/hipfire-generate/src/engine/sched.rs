@@ -2425,6 +2425,9 @@ mod tests {
             (4, [2, 2], None),
             (6, [3, 3], Some([2, 2])),
             (8, [4, 4], None),
+            // The two-block boundary of the exact DFlash2 admission: each
+            // lane keeps the full five-row singleton block (HIPF-2071 S3).
+            (10, [5, 5], None),
         ] {
             let mut b = fake(&[vec![1, 2], vec![3, 4]], 2, 2);
             b.row_budget = budget;
