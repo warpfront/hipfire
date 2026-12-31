@@ -6105,7 +6105,7 @@ mod tests {
                     ENGINE_DRAIN_FAULT.store(true, SeqCst);
                     assert_eq!(
                         ctx.step_lanes(&[(0, 2, false)]).err().unwrap(),
-                        "lane forward failed"
+                        "lane submission"
                     );
                     assert_quarantine(ctx);
                 });
