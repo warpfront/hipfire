@@ -1230,7 +1230,8 @@ prefill, independent of the share policy.
   The lane proof rows carry the toolchains their receipts ran under (`toolchains` of each
   `LANE_ROW_TWIN_PROOFS` row, data in `crates/hipfire-arch-qwen4/src/toolchain_receipts.rs`):
   the `hipcc --version` first line (`HIP version: 7.16.26385-0000000`; the gfx1151 35B
-  single-device rows also `HIP version: 7.17.26434-0000000`, ROCm 10.2.0), the digest of the
+  single-device rows also `HIP version: 7.17.26434-0000000`, ROCm 10.2.0, and halo's nixpkgs
+  `HIP version: 7.2.53211-9999`, HIPF-1902), the digest of the
   compile environment behind it (gfx1151, gfx1201) and, for the gfx1151 35B rows, the `.text`
   digests of the gate/up pair. A load whose hipcc kernels come from another compiler, another
   compile environment, a non-default compile recipe (`HIPFIRE_HIPCC_EXTRA_FLAGS`,
@@ -1238,7 +1239,13 @@ prefill, independent of the share policy.
   shared stage the row covers per lane, exact by construction at a throughput cost, and logs
   `qwen4 lanes: the shared lane stages run per lane because their row-twin proofs do not cover
   this device-code toolchain: ...`. A toolchain is qualified for the rows its
-  `fn_lane_oracle --g0 --controls` receipt covers by adding its entry to them.
+  `fn_lane_oracle --g0 --controls` receipt covers by adding its entry to them. The halo nixpkgs
+  rows are AR-shaped only: they admit F32 and Q8 AR stores, and a multi-row store (native-MTP
+  lanes or external-verify windows) or another GDN state format (q8_ef) keeps every stage they
+  admitted per lane, whatever the row-exact verify cell table says. On halo, login shells
+  export `HIPFIRE_HIPCC_EXTRA_FLAGS` (`/etc/set-environment`), which makes the recipe
+  non-default and keeps the per-lane fallback; run loads with
+  `env -u HIPFIRE_HIPCC_EXTRA_FLAGS` to take the shared policy.
 - **Under `topology.pp` / `topology.ep` (2..=8 cards):** the same exact
   **AR** fn-lanes route is staged across the cards, with these differences from
   the single-card route above. The lane store is budgeted per device: every
