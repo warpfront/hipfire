@@ -137,8 +137,8 @@ const GFX1201_INPUTS_721: &[&str] =
     &["99951832d9cb6caf3ec52210fb7d34b90a23dc7f4b32752442cae7e74d0085f1"];
 
 /// Compile-input digest of the ROCm 7.2.2 (`671d39a71e`) toolchain for gfx1201,
-/// read with `exactness_identity gfx1201` on the R9700 host where the W3+`.hc8`
-/// (`qwen4-35b-a3b.fast`) lane-oracle receipts ran.
+/// read with `exactness_identity gfx1201` on the R9700 host where the W3+`.hc8`,
+/// NL234+`Q8_0`, and NL34+`MQ6` lane-oracle receipts ran.
 const GFX1201_INPUTS_722: &[&str] =
     &["8a377d11bae117a25ff42db4ae20ad460018bf6e98fa6041a5d841adb1ac6b17"];
 
@@ -183,6 +183,67 @@ pub(crate) const GFX1201_HIP722_W3_BOUND: &[QualifiedToolchain] = &[QualifiedToo
     objects: GFX1201_W3_OBJECTS_722,
 }];
 
+/// The gfx1201 compiled NL234 + Q8_0 trunk + rows-router objects of `qwen4-35b-a3b.compact-qatA`
+/// as ROCm 7.2.2 (`671d39a71e`) builds them (`.text` digests from `exactness_identity gfx1201`).
+const GFX1201_NL234_OBJECTS_722: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_nl234_moe_k8_gfx12",
+        text_sha256: "ab5f6acb6d6cd47bc4932098005ffebe521b2fda9cb270a045f53ab033555634",
+    },
+    QualifiedObject {
+        module: "qwen4_moe_ep_a8_nl234_gfx12",
+        text_sha256: "a67e5fb1b07ea527509a30d52fc370a33b23c0a2596953c30f49ad5a1d22f3d3",
+    },
+    QualifiedObject {
+        module: "gemv_q8_0_x4",
+        text_sha256: "c29d5ef25dd2afc52aab5fcc1078925283b3de650d3ba96f8f9c0db179753b09",
+    },
+    QualifiedObject {
+        module: "gemv_q8_0",
+        text_sha256: "db146a9704755e166bb2de46766563369f434dafbf1f782a642112492b2b6284",
+    },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "ab00564bd7b80915109dfa058771fbf7e59c794ab95cdc9b2436c1d60bc1f2e1",
+    },
+];
+
+/// The gfx1201 35B single-device `NL234 + Q8_0 trunk` lane rows measured under ROCm 7.2.2
+/// (`671d39a71e`, compile-environment + compiled NL234/Q8_0/router `.text` object bound).
+pub(crate) const GFX1201_HIP722_NL234_BOUND: &[QualifiedToolchain] = &[QualifiedToolchain {
+    version: HIP_7_2_53211_671D,
+    inputs: QualifiedInputs::Digests(GFX1201_INPUTS_722),
+    objects: GFX1201_NL234_OBJECTS_722,
+}];
+
+/// The gfx1201 compiled NL34 + rows-router objects of `qwen4-35b-a3b.nl34-4125-mq6-qatFH`
+/// as ROCm 7.2.2 (`671d39a71e`) builds them (`.text` digests from `exactness_identity gfx1201`).
+const GFX1201_NL34_OBJECTS_722: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_nl34_moe_k8_gfx12",
+        text_sha256: "246ee17b0ec5a278d336a0d664e60b55ab7a9fdefb1337e358b03b66078808cc",
+    },
+    QualifiedObject {
+        module: "qwen4_moe_ep_a8_nl3_gfx12",
+        text_sha256: "d7c0de3539e6948a4ab03798cbcb7267f26a9133f8b2981153675ce7d719f34e",
+    },
+    QualifiedObject {
+        module: "qwen4_moe_ep_a8_nl4_gfx12",
+        text_sha256: "e14af1809c22737207f9644abafb488c4c699fe1e2fc34ee3cdf39c46c50f955",
+    },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "ab00564bd7b80915109dfa058771fbf7e59c794ab95cdc9b2436c1d60bc1f2e1",
+    },
+];
+
+/// The gfx1201 35B single-device `NL34 + MQ6 trunk` lane rows measured under ROCm 7.2.2
+/// (`671d39a71e`, compile-environment + compiled NL34/NL3/NL4/router `.text` object bound).
+pub(crate) const GFX1201_HIP722_NL34_BOUND: &[QualifiedToolchain] = &[QualifiedToolchain {
+    version: HIP_7_2_53211_671D,
+    inputs: QualifiedInputs::Digests(GFX1201_INPUTS_722),
+    objects: GFX1201_NL34_OBJECTS_722,
+}];
 /// The gfx1201 objects of [`GFX1201_PAIR`] as ROCm 7.2.0 and 7.2.1 build them (equal `.text`).
 const GFX1201_PAIR_72: &[QualifiedObject] = &[
     QualifiedObject {
@@ -479,15 +540,17 @@ mod tests {
             // Each toolchain binds the same modules as the 7.16 receipt of its arch.
             assert!(objects.iter().zip(base).all(|(a, b)| a.module == b.module));
         }
-        assert_eq!(GFX1201_W3_OBJECTS_722.len(), 6);
-        for (i, a) in GFX1201_W3_OBJECTS_722.iter().enumerate() {
-            assert!(GFX1201_W3_OBJECTS_722[i + 1..]
-                .iter()
-                .all(|b| a.module != b.module));
+        for (objects, len) in [
+            (GFX1201_W3_OBJECTS_722, 6),
+            (GFX1201_NL234_OBJECTS_722, 5),
+            (GFX1201_NL34_OBJECTS_722, 4),
+        ] {
+            assert_eq!(objects.len(), len);
+            for (i, a) in objects.iter().enumerate() {
+                assert!(objects[i + 1..].iter().all(|b| a.module != b.module));
+            }
+            assert!(objects.iter().all(|object| hex(object.text_sha256)));
         }
-        assert!(GFX1201_W3_OBJECTS_722
-            .iter()
-            .all(|object| hex(object.text_sha256)));
     }
 
     /// The gfx1201 cells take the verify window's few-row router and dedup modules only as each

@@ -544,6 +544,41 @@ const fn moe35b_gfx1201_w3_hc8_hip722(stage: StageName, route: StageRoute) -> Ro
     )
 }
 
+/// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B `NL234` + `Q8_0` trunk
+/// single-device rows (`qwen4-35b-a3b.compact-qatA.hfq`, 40,017,289,240 B: 40/40 layers
+/// `NL234G256`/`NL234G128`, `Q8_0` GDN/QSA trunk, `MQ6G256V2` `lm_head`, `Q8G256` HC/shared
+/// decode copies): `HIPFIRE_QWEN4_LANE_ROW_EXACT=on fn_lane_oracle --policy production --g0
+/// --g0-probe-ks 2,4,8 --controls --ks 1,2,4,8 --contexts 64,512,2048 --steps 64 --max-seq 4096`
+/// on both Q8 and F32 GDN states under `HIP version: 7.2.53211-671d39a71e`
+/// ([`crate::toolchain_receipts::GFX1201_HIP722_NL234_BOUND`], `oracle_nl234_q8` and
+/// `oracle_nl234_f32`). Every single-stage G0 probe, the combined production policy at
+/// `k=1,2,4,8` (`max_abs 0.0000e0`, 0 differing bytes across all logits, ids, and state
+/// checkpoints), and S1 prefill parity (`k=2`) passed bit-exact, and all 4 negative controls
+/// (`lane_swap_tokens`, `lane_swap_row_slot`, `lane_swap_rows`, `wrong_position`) were detected.
+/// Carries one row per all 13 stateless stages and binds the ROCm 7.2.2 compile environment
+/// plus the `.text` digests of all 5 compiled NL234/Q8_0/router modules
+/// (`gemv_nl234_moe_k8_gfx12`, `qwen4_moe_ep_a8_nl234_gfx12`, `gemv_q8_0_x4`, `gemv_q8_0`,
+/// `moe_router_softmax_topk_k8_wave64_bf16rt_rows`).
+pub const GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT: &str =
+    "R9700Lanes fn_lane_oracle g0+controls 2026-12-31 gfx1201 hip7.2.2-671d qwen4-35b-a3b compact nl234+q8trunk moe=once(batched-rows) q8+f32 gdn lanes1-8";
+
+/// Byte-oracle receipt behind the gfx1201 (one R9700) Qwen4-35B-A3B `NL34` + `MQ6G256V2` trunk
+/// single-device rows (`qwen4-35b-a3b.nl34-4125-mq6-qatFH.hfq`, 41,867,296,792 B: 40/40 layers
+/// `NL34G256`/`NL34G128`, `MQ6G256V2` GDN/QSA trunk and `lm_head`, `Q8G256` HC/shared decode
+/// copies): `HIPFIRE_QWEN4_LANE_ROW_EXACT=on fn_lane_oracle --policy production --g0
+/// --g0-probe-ks 2,4,8 --controls --ks 1,2,4,8 --contexts 64,512,2048 --steps 64 --max-seq 4096`
+/// on both Q8 and F32 GDN states under `HIP version: 7.2.53211-671d39a71e`
+/// ([`crate::toolchain_receipts::GFX1201_HIP722_NL34_BOUND`], `oracle_nl34_q8` and
+/// `oracle_nl34_f32`). Every single-stage G0 probe, the combined production policy at
+/// `k=1,2,4,8` (`max_abs 0.0000e0`, 0 differing bytes across all logits, ids, and state
+/// checkpoints), and S1 prefill parity (`k=2`) passed bit-exact, and all 4 negative controls
+/// were detected. Carries one row per all 13 stateless stages and binds the ROCm 7.2.2 compile
+/// environment plus the `.text` digests of all 4 compiled NL34/NL3/NL4/router modules
+/// (`gemv_nl34_moe_k8_gfx12`, `qwen4_moe_ep_a8_nl3_gfx12`, `qwen4_moe_ep_a8_nl4_gfx12`,
+/// `moe_router_softmax_topk_k8_wave64_bf16rt_rows`).
+pub const GFX1201_MOE35B_NL34_LANE_RECEIPT: &str =
+    "R9700Lanes fn_lane_oracle g0+controls 2026-12-31 gfx1201 hip7.2.2-671d qwen4-35b-a3b nl34+mq6 moe=once(batched-rows) q8+f32 gdn lanes1-8";
+
 /// Byte-oracle receipt behind the gfx1100 (one RX 7900 XTX) Qwen4-35B-A3B single-device rows:
 /// `fn_lane_oracle --policy per-lane --g0 --g0-probe-ks 2,4,8 --controls` on the 35B mq4-xts
 /// fixture, contexts 64/512/2048, on the F32 and the Q8 GDN state, with the forward on the
@@ -896,6 +931,37 @@ const MOE35B_PACKED_W3_ROUTE: StageRoute = StageRoute::Moe {
     decode_admitted: false,
 };
 
+/// The MoE route a Qwen4-35B-A3B `NL234` layer binds on one device (`qwen4-35b-a3b.compact-qatA`):
+/// resident packed `{NL3, NL4, NL34, NL234}` experts with at least one `NL234` matrix, BF16 router,
+/// Q8G256 shared-expert gate / up / down, BF16 shared-expert gate scalar (`decode_admitted = false`).
+const MOE35B_PACKED_NL234_ROUTE: StageRoute = StageRoute::Moe {
+    experts: LaneExpertRoute::ResidentPackedNl234,
+    dense: [
+        DType::BF16,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::BF16,
+    ],
+    decode_admitted: false,
+};
+
+/// The MoE route a Qwen4-35B-A3B `NL34` layer binds on one device (`qwen4-35b-a3b.nl34-4125-mq6`):
+/// resident packed `{NL3, NL4, NL34}` experts with at least one `NL34` matrix and no `NL234`, BF16
+/// router, Q8G256 shared-expert gate / up / down, BF16 shared-expert gate scalar
+/// (`decode_admitted = false`).
+const MOE35B_PACKED_NL34_ROUTE: StageRoute = StageRoute::Moe {
+    experts: LaneExpertRoute::ResidentPackedNl34,
+    dense: [
+        DType::BF16,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::Q8G256,
+        DType::BF16,
+    ],
+    decode_admitted: false,
+};
+
 /// The release toolchain the rows are qualified under ([`crate::toolchain_receipts`]): HIP
 /// 7.16 / clang 24 (ROCm 10.1.0 packages) on `arch`'s recorded compile environment. A row whose
 /// receipt ran under another toolchain lists that one instead; the list is per row so owners
@@ -940,6 +1006,38 @@ const fn with_toolchains(
     toolchains: &'static [rdna_compute::exactness_toolchain::QualifiedToolchain],
 ) -> RowTwinProof {
     RowTwinProof { toolchains, ..row }
+}
+
+/// One gfx1201 35B single-device row of [`GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT`]
+/// (ROCm 7.2.2 `671d39a71e`, compile-environment + compiled NL234/Q8_0/router `.text` bound).
+const fn moe35b_gfx1201_nl234_hip722(stage: StageName, route: StageRoute) -> RowTwinProof {
+    with_toolchains(
+        proof_for(
+            LANE_MOE35B_ONLY,
+            "gfx1201",
+            stage,
+            route,
+            LANE_SINGLE_ONLY,
+            GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT,
+        ),
+        crate::toolchain_receipts::GFX1201_HIP722_NL234_BOUND,
+    )
+}
+
+/// One gfx1201 35B single-device row of [`GFX1201_MOE35B_NL34_LANE_RECEIPT`]
+/// (ROCm 7.2.2 `671d39a71e`, compile-environment + compiled NL34/NL3/NL4/router `.text` bound).
+const fn moe35b_gfx1201_nl34_hip722(stage: StageName, route: StageRoute) -> RowTwinProof {
+    with_toolchains(
+        proof_for(
+            LANE_MOE35B_ONLY,
+            "gfx1201",
+            stage,
+            route,
+            LANE_SINGLE_ONLY,
+            GFX1201_MOE35B_NL34_LANE_RECEIPT,
+        ),
+        crate::toolchain_receipts::GFX1201_HIP722_NL34_BOUND,
+    )
 }
 
 const LANE_ALL_TOPOLOGIES: &[LaneTopology] =
@@ -1632,6 +1730,68 @@ pub static LANE_ROW_TWIN_PROOFS: &[RowTwinProof] = &[
     moe35b_gfx1201_w3_hc8_hip722(StageName::Head, StageRoute::Projection(DType::MQ6G256V2)),
     moe35b_gfx1201_w3_hc8_hip722(StageName::Argmax, StageRoute::Argmax(DType::F32)),
     moe35b_gfx1201_w3_hc8_hip722(
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
+    ),
+    // gfx1201 35B single-device ROCm 7.2.2 (`671d39a71e`) rows for `compact` (`NL234 + Q8_0`),
+    // one per shared stage, binding the ROCm 7.2.2 compile environment and the compiled
+    // NL234/Q8_0/router `.text` digests (`GFX1201_HIP722_NL234_BOUND`).
+    moe35b_gfx1201_nl234_hip722(StageName::Embed, StageRoute::Embed(DType::Q8_0)),
+    moe35b_gfx1201_nl234_hip722(StageName::PleRows, StageRoute::PleRows(DType::BF16)),
+    moe35b_gfx1201_nl234_hip722(
+        StageName::HcRead,
+        StageRoute::HyperRead([DType::BF16, DType::Q8G256, DType::Q8G256]),
+    ),
+    moe35b_gfx1201_nl234_hip722(StageName::HcWrite, StageRoute::HyperWrite(DType::BF16)),
+    moe35b_gfx1201_nl234_hip722(StageName::GdnInProj, StageRoute::GdnIn([DType::Q8_0; 4])),
+    moe35b_gfx1201_nl234_hip722(StageName::GdnOutProj, StageRoute::Projection(DType::Q8_0)),
+    moe35b_gfx1201_nl234_hip722(StageName::QsaInProj, StageRoute::QsaIn([DType::Q8_0; 4])),
+    moe35b_gfx1201_nl234_hip722(StageName::QsaOutProj, StageRoute::Projection(DType::Q8_0)),
+    moe35b_gfx1201_nl234_hip722(StageName::Moe, MOE35B_PACKED_NL234_ROUTE),
+    moe35b_gfx1201_nl234_hip722(
+        StageName::FinalHyper,
+        StageRoute::HyperRead([DType::BF16; 3]),
+    ),
+    moe35b_gfx1201_nl234_hip722(StageName::Head, StageRoute::Projection(DType::MQ6G256V2)),
+    moe35b_gfx1201_nl234_hip722(StageName::Argmax, StageRoute::Argmax(DType::F32)),
+    moe35b_gfx1201_nl234_hip722(
+        StageName::PleProject,
+        StageRoute::PleProject([DType::BF16; 2]),
+    ),
+    // gfx1201 35B single-device ROCm 7.2.2 (`671d39a71e`) rows for `nl34-4125-mq6`
+    // (`NL34 + MQ6`), one per shared stage, binding the ROCm 7.2.2 compile environment and
+    // the compiled NL34/NL3/NL4/router `.text` digests (`GFX1201_HIP722_NL34_BOUND`).
+    moe35b_gfx1201_nl34_hip722(StageName::Embed, StageRoute::Embed(DType::Q8_0)),
+    moe35b_gfx1201_nl34_hip722(StageName::PleRows, StageRoute::PleRows(DType::BF16)),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::HcRead,
+        StageRoute::HyperRead([DType::BF16, DType::Q8G256, DType::Q8G256]),
+    ),
+    moe35b_gfx1201_nl34_hip722(StageName::HcWrite, StageRoute::HyperWrite(DType::BF16)),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::GdnInProj,
+        StageRoute::GdnIn([DType::MQ6G256V2; 4]),
+    ),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::GdnOutProj,
+        StageRoute::Projection(DType::MQ6G256V2),
+    ),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::QsaInProj,
+        StageRoute::QsaIn([DType::MQ6G256V2; 4]),
+    ),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::QsaOutProj,
+        StageRoute::Projection(DType::MQ6G256V2),
+    ),
+    moe35b_gfx1201_nl34_hip722(StageName::Moe, MOE35B_PACKED_NL34_ROUTE),
+    moe35b_gfx1201_nl34_hip722(
+        StageName::FinalHyper,
+        StageRoute::HyperRead([DType::BF16; 3]),
+    ),
+    moe35b_gfx1201_nl34_hip722(StageName::Head, StageRoute::Projection(DType::MQ6G256V2)),
+    moe35b_gfx1201_nl34_hip722(StageName::Argmax, StageRoute::Argmax(DType::F32)),
+    moe35b_gfx1201_nl34_hip722(
         StageName::PleProject,
         StageRoute::PleProject([DType::BF16; 2]),
     ),
@@ -6542,7 +6702,9 @@ mod tests {
                 ("gfx1201", _)
                     if proof.receipt == GFX1201_MOE35B_LANE_RECEIPT
                         || proof.receipt == GFX1201_MOE35B_W3_HC8_LANE_RECEIPT
-                        || proof.receipt == GFX1201_MOE35B_W3_HC8_HIP722_LANE_RECEIPT =>
+                        || proof.receipt == GFX1201_MOE35B_W3_HC8_HIP722_LANE_RECEIPT
+                        || proof.receipt == GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT
+                        || proof.receipt == GFX1201_MOE35B_NL34_LANE_RECEIPT =>
                 {
                     &[LaneProofProfile::Moe35b]
                 }
@@ -6645,15 +6807,15 @@ mod tests {
         // single card: one row per shared stage but the MoE and `ple_project`, plus
         // the 35B's own HC read (Q8G256 copies), `ple_project` and MoE rows, the 35B
         // HIP 7.16 W3+HC8 rows (HC read HC8, final hyper HC8, and hybrid W3 MoE), and
-        // one 35B ROCm 7.2.2 (`671d39a71e`, object-bound) W3+HC8 row per shared stage.
-        // gfx1100 single card: the 35B's rows alone, one per shared stage but the MoE,
-        // plus the second HC read (BF16 trunk and Q8G256 copies).
+        // three object-bound 35B ROCm 7.2.2 (`671d39a71e`) sets of one row per shared stage
+        // (`fast` W3+HC8, `compact` NL234+Q8_0, and `nl34-4125-mq6` NL34+MQ6). gfx1100 single
+        // card: the 35B's rows alone, one per shared stage but the MoE, plus the second HC
+        // read (BF16 trunk and Q8G256 copies).
         assert_eq!(
             LANE_ROW_TWIN_PROOFS.len(),
             shared.len()
                 + 1
-                + shared.len()
-                + shared.len()
+                + 3 * shared.len()
                 + 2 * shared.len()
                 + 1
                 + 2
@@ -6663,8 +6825,7 @@ mod tests {
                 + (shared.len() - 2)
                 + 3
                 + 3
-                + shared.len()
-                + shared.len()
+                + 3 * shared.len()
                 + shared.len()
         );
         for arch in ["gfx1151", "gfx1201", "gfx942"] {
@@ -6719,9 +6880,11 @@ mod tests {
                                     StageName::HcRead | StageName::FinalHyper | StageName::Moe
                                 ),
                         )
-                        + usize::from(
-                            expected && arch == "gfx1201" && topology == LaneTopology::Single,
-                        )
+                        + if expected && arch == "gfx1201" && topology == LaneTopology::Single {
+                            3
+                        } else {
+                            0
+                        }
                         + usize::from(
                             expected
                                 && arch == "gfx1201"
@@ -6850,6 +7013,86 @@ mod tests {
                                         "no gfx1201 35B W3+HC8 HIP 7.2.2 row for {}",
                                         other.key()
                                     ),
+                                };
+                                assert_eq!(proof.route, route);
+                            }
+                            (_, LaneTopology::Single)
+                                if proof.receipt == GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT =>
+                            {
+                                assert_eq!(proof.domain, [LaneTopology::Single]);
+                                assert_eq!(proof.profiles, LANE_MOE35B_ONLY);
+                                assert_eq!(
+                                    proof.toolchains[0].version,
+                                    rdna_compute::exactness_toolchain::HIP_7_2_53211_671D
+                                );
+                                assert_eq!(proof.toolchains[0].objects.len(), 5);
+                                let route = match stage {
+                                    StageName::Embed => StageRoute::Embed(DType::Q8_0),
+                                    StageName::PleRows => StageRoute::PleRows(DType::BF16),
+                                    StageName::HcRead => StageRoute::HyperRead([
+                                        DType::BF16,
+                                        DType::Q8G256,
+                                        DType::Q8G256,
+                                    ]),
+                                    StageName::HcWrite => StageRoute::HyperWrite(DType::BF16),
+                                    StageName::GdnInProj => StageRoute::GdnIn([DType::Q8_0; 4]),
+                                    StageName::GdnOutProj => StageRoute::Projection(DType::Q8_0),
+                                    StageName::QsaInProj => StageRoute::QsaIn([DType::Q8_0; 4]),
+                                    StageName::QsaOutProj => StageRoute::Projection(DType::Q8_0),
+                                    StageName::Moe => MOE35B_PACKED_NL234_ROUTE,
+                                    StageName::FinalHyper => {
+                                        StageRoute::HyperRead([DType::BF16; 3])
+                                    }
+                                    StageName::Head => StageRoute::Projection(DType::MQ6G256V2),
+                                    StageName::Argmax => StageRoute::Argmax(DType::F32),
+                                    StageName::PleProject => {
+                                        StageRoute::PleProject([DType::BF16; 2])
+                                    }
+                                    other => {
+                                        panic!("no gfx1201 35B NL234 row for {}", other.key())
+                                    }
+                                };
+                                assert_eq!(proof.route, route);
+                            }
+                            (_, LaneTopology::Single)
+                                if proof.receipt == GFX1201_MOE35B_NL34_LANE_RECEIPT =>
+                            {
+                                assert_eq!(proof.domain, [LaneTopology::Single]);
+                                assert_eq!(proof.profiles, LANE_MOE35B_ONLY);
+                                assert_eq!(
+                                    proof.toolchains[0].version,
+                                    rdna_compute::exactness_toolchain::HIP_7_2_53211_671D
+                                );
+                                assert_eq!(proof.toolchains[0].objects.len(), 4);
+                                let route = match stage {
+                                    StageName::Embed => StageRoute::Embed(DType::Q8_0),
+                                    StageName::PleRows => StageRoute::PleRows(DType::BF16),
+                                    StageName::HcRead => StageRoute::HyperRead([
+                                        DType::BF16,
+                                        DType::Q8G256,
+                                        DType::Q8G256,
+                                    ]),
+                                    StageName::HcWrite => StageRoute::HyperWrite(DType::BF16),
+                                    StageName::GdnInProj => {
+                                        StageRoute::GdnIn([DType::MQ6G256V2; 4])
+                                    }
+                                    StageName::GdnOutProj
+                                    | StageName::QsaOutProj
+                                    | StageName::Head => StageRoute::Projection(DType::MQ6G256V2),
+                                    StageName::QsaInProj => {
+                                        StageRoute::QsaIn([DType::MQ6G256V2; 4])
+                                    }
+                                    StageName::Moe => MOE35B_PACKED_NL34_ROUTE,
+                                    StageName::FinalHyper => {
+                                        StageRoute::HyperRead([DType::BF16; 3])
+                                    }
+                                    StageName::Argmax => StageRoute::Argmax(DType::F32),
+                                    StageName::PleProject => {
+                                        StageRoute::PleProject([DType::BF16; 2])
+                                    }
+                                    other => {
+                                        panic!("no gfx1201 35B NL34 row for {}", other.key())
+                                    }
                                 };
                                 assert_eq!(proof.route, route);
                             }
@@ -7499,6 +7742,211 @@ mod tests {
             lane_object_modules("gfx1201", LaneTopology::Single, LaneProofProfile::Moe35b);
         assert!(bound_mods.contains(&"gemv_w3_moe_k8_gfx12"));
         assert!(bound_mods.contains(&"qwen4_moe_ep_a8_w3_gfx12"));
+    }
+
+    #[test]
+    fn gfx1201_35b_nl234_q8trunk_and_nl34_mq6_share_all_13_stages_under_hip722() {
+        use rdna_compute::exactness_toolchain::{ExactnessToolchain, HIP_7_2_53211_671D};
+
+        let bf16 = DType::BF16;
+        let q8g = DType::Q8G256;
+        let q8 = DType::Q8_0;
+        let mq6 = DType::MQ6G256V2;
+
+        let hip722_nl234 =
+            ExactnessToolchain::matching(&crate::toolchain_receipts::GFX1201_HIP722_NL234_BOUND[0]);
+        let hip722_nl34 =
+            ExactnessToolchain::matching(&crate::toolchain_receipts::GFX1201_HIP722_NL34_BOUND[0]);
+        let hip716 = crate::toolchain_receipts::release_identity("gfx1201");
+        let shadowed_722 = ExactnessToolchain::local_compiler(HIP_7_2_53211_671D, true)
+            .with_compile_inputs(Ok("e".repeat(64)));
+
+        let base_routes = || {
+            let mut r = LaneStageRoutes::default();
+            r[StageName::Embed.index()] = vec![StageRoute::Embed(q8)];
+            r[StageName::PleRows.index()] = vec![StageRoute::PleRows(bf16)];
+            r[StageName::PleProject.index()] = vec![StageRoute::PleProject([bf16; 2])];
+            r[StageName::HcRead.index()] = vec![StageRoute::HyperRead([bf16, q8g, q8g])];
+            r[StageName::HcWrite.index()] = vec![StageRoute::HyperWrite(bf16)];
+            r[StageName::FinalHyper.index()] = vec![StageRoute::HyperRead([bf16; 3])];
+            r[StageName::Head.index()] = vec![StageRoute::Projection(mq6)];
+            r[StageName::Argmax.index()] = vec![StageRoute::Argmax(DType::F32)];
+            r
+        };
+
+        // 1. compact-qatA: NL234 experts + Q8_0 GDN/QSA trunk + MQ6 lm_head.
+        let mut compact = base_routes();
+        compact[StageName::GdnInProj.index()] = vec![StageRoute::GdnIn([q8; 4])];
+        compact[StageName::GdnOutProj.index()] = vec![StageRoute::Projection(q8)];
+        compact[StageName::QsaInProj.index()] = vec![StageRoute::QsaIn([q8; 4])];
+        compact[StageName::QsaOutProj.index()] = vec![StageRoute::Projection(q8)];
+        compact[StageName::Moe.index()] = vec![MOE35B_PACKED_NL234_ROUTE];
+
+        let compact_res = LaneStagePolicy::for_bound_routes_under(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::Moe35b,
+            &compact,
+            &hip722_nl234,
+        );
+        assert_eq!(compact_res.toolchain_refusal, None);
+        assert_eq!(compact_res.policy, LaneStagePolicy::production());
+        assert!(fallback_stages(&compact_res).is_empty());
+        assert_stateful_reasons(&compact_res);
+        assert_eq!(
+            compact_res.receipts,
+            [GFX1201_MOE35B_NL234_Q8TRUNK_LANE_RECEIPT]
+        );
+
+        // Mutating any compiled NL234 or Q8_0 kernel `.text` digest invalidates the compact binding.
+        for module in [
+            "gemv_nl234_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl234_gfx12",
+            "gemv_q8_0_x4",
+            "gemv_q8_0",
+        ] {
+            let moved = hip722_nl234.clone().with_object(module, Ok("0".repeat(64)));
+            let moved_res = LaneStagePolicy::for_bound_routes_under(
+                "gfx1201",
+                LaneTopology::Single,
+                LaneProofProfile::Moe35b,
+                &compact,
+                &moved,
+            );
+            assert_eq!(
+                moved_res.policy,
+                LaneStagePolicy::all_per_lane(),
+                "{module}"
+            );
+            assert!(moved_res.toolchain_refusal.is_some(), "{module}");
+            let direct_refusal = moved
+                .admitted_by(crate::toolchain_receipts::GFX1201_HIP722_NL234_BOUND)
+                .expect_err("moved NL234/Q8_0 .text must refuse GFX1201_HIP722_NL234_BOUND");
+            assert!(
+                direct_refusal.reason().contains(module),
+                "{module}: {direct_refusal}"
+            );
+        }
+
+        // 2. nl34-4125-mq6: NL34 experts + MQ6G256V2 trunk.
+        let mut nl34 = base_routes();
+        nl34[StageName::GdnInProj.index()] = vec![StageRoute::GdnIn([mq6; 4])];
+        nl34[StageName::GdnOutProj.index()] = vec![StageRoute::Projection(mq6)];
+        nl34[StageName::QsaInProj.index()] = vec![StageRoute::QsaIn([mq6; 4])];
+        nl34[StageName::QsaOutProj.index()] = vec![StageRoute::Projection(mq6)];
+        nl34[StageName::Moe.index()] = vec![MOE35B_PACKED_NL34_ROUTE];
+
+        let nl34_res = LaneStagePolicy::for_bound_routes_under(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::Moe35b,
+            &nl34,
+            &hip722_nl34,
+        );
+        assert_eq!(nl34_res.toolchain_refusal, None);
+        assert_eq!(nl34_res.policy, LaneStagePolicy::production());
+        assert!(fallback_stages(&nl34_res).is_empty());
+        assert_stateful_reasons(&nl34_res);
+        assert_eq!(nl34_res.receipts, [GFX1201_MOE35B_NL34_LANE_RECEIPT]);
+
+        // Mutating any compiled NL34/NL3/NL4 kernel `.text` digest invalidates the NL34 binding.
+        for module in [
+            "gemv_nl34_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl3_gfx12",
+            "qwen4_moe_ep_a8_nl4_gfx12",
+        ] {
+            let moved = hip722_nl34.clone().with_object(module, Ok("0".repeat(64)));
+            let moved_res = LaneStagePolicy::for_bound_routes_under(
+                "gfx1201",
+                LaneTopology::Single,
+                LaneProofProfile::Moe35b,
+                &nl34,
+                &moved,
+            );
+            assert_eq!(
+                moved_res.policy,
+                LaneStagePolicy::all_per_lane(),
+                "{module}"
+            );
+            assert!(moved_res.toolchain_refusal.is_some(), "{module}");
+            let direct_refusal = moved
+                .admitted_by(crate::toolchain_receipts::GFX1201_HIP722_NL34_BOUND)
+                .expect_err("moved NL34/NL3/NL4 .text must refuse GFX1201_HIP722_NL34_BOUND");
+            assert!(
+                direct_refusal.reason().contains(module),
+                "{module}: {direct_refusal}"
+            );
+        }
+
+        // `lane_object_modules` asks for all bound NL234/NL34/Q8_0 modules on gfx1201 35B Single.
+        let bound_mods =
+            lane_object_modules("gfx1201", LaneTopology::Single, LaneProofProfile::Moe35b);
+        for module in [
+            "gemv_nl234_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl234_gfx12",
+            "gemv_q8_0_x4",
+            "gemv_q8_0",
+            "gemv_nl34_moe_k8_gfx12",
+            "qwen4_moe_ep_a8_nl3_gfx12",
+            "qwen4_moe_ep_a8_nl4_gfx12",
+        ] {
+            assert!(bound_mods.contains(&module), "missing {module}");
+        }
+
+        // 3. Neither receipt falsely claims HIP 7.16: under HIP 7.16 the NL234/NL34 MoE
+        // (and Q8_0 trunk on compact) stay PerLane.
+        let compact_716 = LaneStagePolicy::for_bound_routes_under(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::Moe35b,
+            &compact,
+            &hip716,
+        );
+        assert_eq!(
+            compact_716.policy.share(StageName::Moe),
+            StageShare::PerLane
+        );
+        assert_eq!(
+            compact_716.policy.share(StageName::GdnInProj),
+            StageShare::PerLane
+        );
+        let nl34_716 = LaneStagePolicy::for_bound_routes_under(
+            "gfx1201",
+            LaneTopology::Single,
+            LaneProofProfile::Moe35b,
+            &nl34,
+            &hip716,
+        );
+        assert_eq!(nl34_716.policy.share(StageName::Moe), StageShare::PerLane);
+
+        // 4. Shadowed compile environment under 7.2.2 refuses every stage, and FlashNext /
+        // PP / EP never inherit the 35B single-device 7.2.2 rows.
+        for (routes, tc) in [(&compact, &hip722_nl234), (&nl34, &hip722_nl34)] {
+            let shadowed = LaneStagePolicy::for_bound_routes_under(
+                "gfx1201",
+                LaneTopology::Single,
+                LaneProofProfile::Moe35b,
+                routes,
+                &shadowed_722,
+            );
+            assert_eq!(shadowed.policy, LaneStagePolicy::all_per_lane());
+            assert!(shadowed.toolchain_refusal.is_some());
+
+            for (topology, profile) in [
+                (LaneTopology::Single, LaneProofProfile::FlashNext),
+                (LaneTopology::Pp, LaneProofProfile::Moe35b),
+                (LaneTopology::Ep, LaneProofProfile::Moe35b),
+            ] {
+                let refused = LaneStagePolicy::for_bound_routes_under(
+                    "gfx1201", topology, profile, routes, tc,
+                );
+                assert_eq!(
+                    refused.policy,
+                    LaneStagePolicy::all_per_lane(),
+                    "{topology:?} {profile:?}"
+                );
+            }
+        }
     }
 
     /// The route instances an EP2 mq4-xts lane store registers, written out
