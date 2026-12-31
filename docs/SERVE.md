@@ -1364,6 +1364,13 @@ card (EP rank order; PP input band to output band); the scalar `fn_lanes_*`
 receipt is the root's (rank 0, or the output band), and
 `continuous_batch_promotion` is `true` only on a single card.
 
+**Follow-up turns.** A follow-up message continues from the state the earlier
+turns left in memory, not from a fresh read of the whole chat. Its greedy text
+can therefore differ from the same chat sent to a fresh server, on both loops,
+with or without lanes or MTP (see Live continuation in
+[ARCHITECTURE.md](ARCHITECTURE.md)). `memory.session_cache_bytes = 0` turns that
+reuse off, but every turn then reads the whole chat again.
+
 ## ROCm versions and the Qwen4-35B-A3B fast paths
 
 Two 35B fast paths are exact only under the compilers they were tested with:
