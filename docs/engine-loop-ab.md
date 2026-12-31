@@ -115,6 +115,14 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
 - `expect_engine` (default false): every engine-arm done envelope must carry
   `"loop": "engine"`. Set it on every route on the engine allowlist, so that
   an engine arm that silently fell back to legacy fails.
+- `expect_sampled_legacy` (default false): with `expect_engine`, the engine
+  arm's sampled scenarios (`seeded_repro`, `seeded_sweep`) must instead carry
+  `"loop": "legacy"` with a `fallback`. Set it only on a load whose load log
+  line reads `qwen4 native MTP sampled: off …` (sampled requests run AR and
+  fall back to legacy). Where the load logs `native MTP sampled: on`, the
+  drafter verifies the sampled windows and the engine serves them, so the
+  route omits the key and `expect_engine` requires `"loop": "engine"` on the
+  sampled scenarios too (HIPF-2195).
 - `tool_call`: send the specified `prompt` and `tools` on both arms. Check
   that each emits one call with `expected_name` and `expected_arguments`, with
   matching event and terminal payloads, a `tool_calls` finish, and no protocol
@@ -349,7 +357,13 @@ A run passes when all of these hold:
 - **Sampled:** both arms reproduce `seeded_repro`, and `seeded_sweep` passes.
 - **Loop:** every done envelope carries `loop` once an arm emits it at all;
   the value is `legacy` or the arm's own. With `expect_engine`, every
-  engine-arm done envelope is `engine`. A pre-engine binary emits no `loop`
+  engine-arm done envelope is `engine`, the sampled scenarios included:
+  where the load logs `qwen4 native MTP sampled: on`, the drafter verifies
+  the sampled windows and the engine serves them, so the route omits
+  `expect_sampled_legacy` (HIPF-2195). A route sets that key only for a load
+  whose load line logs `sampled: off`, and then the engine arm's
+  `seeded_repro` and `seeded_sweep` dones must carry `legacy` with a
+  `fallback`. A pre-engine binary emits no `loop`
   and passes. When the engine arm's load ack declares an engine route
   (`engine.ar` or `engine.verify` with `engine: true`), every engine-arm
   `legacy` done must carry `fallback`; only an aborted done with an explicit
