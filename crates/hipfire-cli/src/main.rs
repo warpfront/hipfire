@@ -482,7 +482,8 @@ struct ListArgs {
 #[derive(Args, Debug)]
 pub(crate) struct PullArgs {
     model: String,
-    /// Replace an existing target after downloading and verifying a new copy.
+    /// Replace an existing target after downloading and verifying a new copy,
+    /// and download even if this machine cannot run the model.
     #[arg(long)]
     force: bool,
     /// Which PLE row sidecar a split model pulls next to its base: `auto`
@@ -1699,6 +1700,9 @@ fn registry_command(paths: &Paths, args: RegistryArgs) -> Result<()> {
                         println!("file:         {}", entry.file);
                         println!("size:         {:.3} GB", entry.size_gb);
                         println!("minimum VRAM: {:.3} GB", entry.min_vram_gb);
+                        if let Some(need) = pull_select::gpu_requirement(entry) {
+                            println!("requires:     {}", need.describe(entry.min_vram_gb));
+                        }
                         if let Some(hash) = &entry.sha256 {
                             println!("sha256:       {hash}");
                         }
@@ -1739,7 +1743,13 @@ fn print_registry_list(loaded: &LoadedRegistry, json: bool) -> Result<()> {
         );
     } else {
         for (tag, model) in &loaded.registry.models {
-            println!("  {:<32} {:>7.2} GB  {}", tag, model.size_gb, model.desc);
+            println!(
+                "  {:<32} {:>7.2} GB  {}{}",
+                tag,
+                model.size_gb,
+                model.desc,
+                pull_select::gpu_only_suffix(model)
+            );
         }
     }
     Ok(())
@@ -1794,6 +1804,10 @@ fn list_command(paths: &Paths, args: ListArgs) -> Result<()> {
                     "name": entry.file,
                     "size_bytes": entry.size_bytes.unwrap_or_else(|| (entry.size_gb * 1e9).round() as u64),
                     "quant": entry.quant,
+                    "requires_gpu": pull_select::gpu_requirement(entry).map(|need| serde_json::json!({
+                        "arch": need.arch,
+                        "all_experts_in_vram": need.all_experts_in_vram,
+                    })),
                     "downloaded": local_files.contains(entry.file.as_str())
                         || grandfather_pin(entry).is_some_and(|pin| {
                             local_files.contains(pin.canonical_file)
@@ -1829,8 +1843,12 @@ fn list_command(paths: &Paths, args: ListArgs) -> Result<()> {
                 ""
             };
             println!(
-                "  {:<32} {:>7.2} GB  {}{}",
-                tag, entry.size_gb, entry.desc, status
+                "  {:<32} {:>7.2} GB  {}{}{}",
+                tag,
+                entry.size_gb,
+                entry.desc,
+                pull_select::gpu_only_suffix(entry),
+                status
             );
         }
     }
@@ -2032,6 +2050,20 @@ fn pull_with_all_pins(
             entry.file,
             paths.models.display()
         );
+    }
+    // A file pinned to specific GPUs is refused on a machine that cannot run it
+    // before the confirmation and the download, unless --force.
+    if !args.force && pull_select::gpu_requirement(entry).is_some() {
+        match pull_select::gpu_preflight(
+            &loaded.registry,
+            tag,
+            entry,
+            &pull_select::local_gpus(paths),
+        ) {
+            Ok(pull_select::GpuPreflight::Unknown(warning)) => eprintln!("{warning}"),
+            Ok(pull_select::GpuPreflight::Ok) => {}
+            Err(refusal) => bail!("{refusal}"),
+        }
     }
     fs::create_dir_all(&paths.models)
         .with_context(|| format!("failed to create {}", paths.models.display()))?;
@@ -22609,6 +22641,103 @@ effort = "high"
         );
         let _ = handle.join();
         fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    const R9700_VRAM: u64 = 34_208_743_424;
+    const RX7900XTX_VRAM: u64 = 25_753_026_560;
+
+    /// A one-file registry whose `w5-only` tag is GPU-pinned by
+    /// `pull_select::TEST_GPU_PINS`, and the file bytes it serves.
+    fn gpu_gated_registry(paths: &Paths, content: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(content);
+        let raw = format!(
+            r#"{{"schema_version":1,"generated_at":"2099-01-01T00:00:00Z","models":{{
+                "w5":{{"repo":"test/repo","file":"w5.mq4","size_gb":0.001,"min_vram_gb":1,"desc":"x"}},
+                "w5-only":{{"repo":"test/repo","file":"w5-only.mq4","size_gb":0.001,"min_vram_gb":32,
+                    "desc":"x","sha256":"{:x}","size_bytes":{}}}
+            }},"aliases":{{}}}}"#,
+            hasher.finalize(),
+            content.len()
+        );
+        write_test_registry_cache(paths, &raw);
+    }
+
+    #[test]
+    fn pull_refuses_unsupported_gpu_before_any_request() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _reg = EnvGuard::set("HIPFIRE_REGISTRY_URL", "https://example.com/test.json");
+        let paths = test_paths("pull-gpu-refused");
+        gpu_gated_registry(&paths, b"w5-bytes");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let _hf = EnvGuard::set("HIPFIRE_HF_BASE", &base);
+        for cards in [
+            vec![("gfx1100", Some(RX7900XTX_VRAM))],
+            vec![("gfx1151", Some(RX7900XTX_VRAM))],
+            vec![("gfx1201", Some(17_163_091_968))],
+            // Right arch on a 16 GB card, big memory on another arch.
+            vec![
+                ("gfx1201", Some(17_163_091_968)),
+                ("gfx1100", Some(RX7900XTX_VRAM)),
+            ],
+        ] {
+            let arches: Vec<&str> = cards.iter().map(|(arch, _)| *arch).collect();
+            let _gpus = pull_select::GpuOverride::set(&cards);
+            let error = pull_command(&paths, PullArgs::defaults("w5-only"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Nothing was downloaded"), "{error}");
+            assert!(error.contains("gfx1201"), "{error}");
+            assert!(error.contains("32 GB"), "{error}");
+            assert!(error.contains(arches[0]), "{error}");
+            assert!(error.contains("--force"), "{error}");
+        }
+        assert!(listener.accept().is_err(), "a refused pull made a request");
+        assert!(!paths.models.join("w5-only.mq4").exists());
+        fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn pull_downloads_on_matching_gpu_or_with_force() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _reg = EnvGuard::set("HIPFIRE_REGISTRY_URL", "https://example.com/test.json");
+        let content = b"w5-bytes";
+        for (name, cards, force) in [
+            ("pull-gpu-ok", vec![("gfx1201", Some(R9700_VRAM))], false),
+            (
+                "pull-gpu-mixed",
+                vec![
+                    ("gfx1100", Some(RX7900XTX_VRAM)),
+                    ("gfx1201", Some(R9700_VRAM)),
+                ],
+                false,
+            ),
+            (
+                "pull-gpu-force",
+                vec![("gfx1100", Some(RX7900XTX_VRAM))],
+                true,
+            ),
+            ("pull-gpu-none", vec![], false),
+        ] {
+            let paths = test_paths(name);
+            gpu_gated_registry(&paths, content);
+            let mut files = std::collections::HashMap::new();
+            files.insert("w5-only.mq4".to_string(), content.to_vec());
+            let (base, handle) = tiny_http_server(files);
+            let _hf = EnvGuard::set("HIPFIRE_HF_BASE", &base);
+            let _gpus = pull_select::GpuOverride::set(&cards);
+            let args = PullArgs {
+                force,
+                ..PullArgs::defaults("w5-only")
+            };
+            pull_command(&paths, args).unwrap();
+            assert_eq!(fs::read(paths.models.join("w5-only.mq4")).unwrap(), content);
+            let _ = handle.join();
+            fs::remove_dir_all(&paths.root).unwrap();
+        }
     }
 
     #[test]

@@ -608,6 +608,25 @@ fn preflight_findings(_: &crate::Paths) -> Vec<Finding> {
     Vec::new()
 }
 
+/// The GPUs of `machine` (already narrowed by `HIPFIRE_DEVICES`), each with its
+/// own arch and VRAM total.
+pub(crate) fn gpus_of(machine: &FitHost) -> Vec<crate::pull_select::PreflightGpu> {
+    machine
+        .devices
+        .iter()
+        .map(|device| crate::pull_select::PreflightGpu {
+            arch: device.arch.clone(),
+            vram_bytes: device.vram_total,
+        })
+        .collect()
+}
+
+/// The GPUs a load on this host can use, as `hipfire fit` sees them
+/// (`HIPFIRE_DEVICES` and inherited GPU filters applied).
+pub(crate) fn visible_gpus(paths: &crate::Paths) -> Vec<crate::pull_select::PreflightGpu> {
+    gpus_of(&host::detect_with_notes(paths).0)
+}
+
 fn analyze_model(
     paths: &crate::Paths,
     registry: &RegistryV1,
@@ -641,6 +660,25 @@ fn analyze_model(
         notes: Vec::new(),
         details: Vec::new(),
     };
+    // A tag pinned to specific GPUs is judged from the registry alone, the same
+    // check `hipfire pull` runs before any download, so a machine that cannot
+    // run it is told even when the header is not reachable.
+    if let Some(entry) = entry.filter(|entry| crate::pull_select::gpu_requirement(entry).is_some())
+    {
+        let gpus = gpus_of(machine);
+        if let Err(refusal) = crate::pull_select::gpu_preflight(registry, tag, entry, &gpus) {
+            let detail = refusal
+                .split_once(" Nothing was downloaded.")
+                .map_or(refusal.as_str(), |(head, _)| head)
+                .to_owned();
+            result.findings.push(Finding::fails(
+                "gpu",
+                detail,
+                "pick a tag this GPU can run (`hipfire registry show <tag>` prints its `requires:` line)",
+            ));
+            return Ok(result);
+        }
+    }
     let path = match local {
         Some(path) => path,
         None => {

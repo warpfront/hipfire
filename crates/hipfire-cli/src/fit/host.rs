@@ -1096,6 +1096,47 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
     }
 
+    /// The preflight sees only the cards `HIPFIRE_DEVICES` leaves visible, each
+    /// with its own arch and VRAM.
+    #[test]
+    fn pull_preflight_honours_the_device_selector() {
+        let registry = hipfire_registry::RegistryV1::parse(
+            r#"{"schema_version":1,"generated_at":"2099-01-01T00:00:00Z","models":{
+                "m":{"repo":"x","file":"m.mq4","size_gb":1,"min_vram_gb":32,"desc":"x"}
+            },"aliases":{}}"#,
+            "test",
+        )
+        .unwrap();
+        let (tag, entry) = registry.model("m").unwrap();
+        let need = hipfire_registry::GpuRequirement {
+            arch: &["gfx1201"],
+            all_experts_in_vram: true,
+        };
+        let root = mixed_root("preflight-selector");
+        let verdict = |spec: Option<&str>| {
+            let (host, _) = detect_at(
+                &root.0,
+                &HostInputs {
+                    devices_spec: spec.map(str::to_owned),
+                    ..HostInputs::default()
+                },
+            );
+            crate::pull_select::preflight_against(
+                &registry,
+                tag,
+                entry,
+                need,
+                &crate::fit::gpus_of(&host),
+            )
+        };
+        // The gfx1201 card (32 GiB) is visible: no selector, or selected.
+        assert!(verdict(None).is_ok());
+        assert!(verdict(Some("0")).is_ok());
+        // Hidden by the selector: only the gfx1151 carve-out remains.
+        let refused = verdict(Some("1")).unwrap_err();
+        assert!(refused.contains("gfx1151"), "{refused}");
+        assert!(!refused.contains("gfx1201 ("), "{refused}");
+    }
     #[test]
     fn hsa_override_changes_the_reported_arch() {
         let root = mixed_root("override");

@@ -225,6 +225,171 @@ impl HostFacts {
     }
 }
 
+/// One GPU the next load can land on: its arch and the VRAM total of that same
+/// card, so a requirement is judged against one card, not against the best arch
+/// of one card and the biggest memory of another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreflightGpu {
+    pub arch: String,
+    pub vram_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests pin the visible GPUs (the real ones come from sysfs).
+    static GPU_OVERRIDE: std::cell::RefCell<Option<Vec<PreflightGpu>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test guard: `local_gpus()` returns `gpus` on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct GpuOverride;
+
+#[cfg(test)]
+impl GpuOverride {
+    pub(crate) fn set(gpus: &[(&str, Option<u64>)]) -> Self {
+        let gpus = gpus
+            .iter()
+            .map(|(arch, vram_bytes)| PreflightGpu {
+                arch: (*arch).to_owned(),
+                vram_bytes: *vram_bytes,
+            })
+            .collect();
+        GPU_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(gpus));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for GpuOverride {
+    fn drop(&mut self) {
+        GPU_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// The GPUs a load on this host can use, with `HIPFIRE_DEVICES` (and an
+/// inherited ROCr/HIP filter) applied exactly as `hipfire fit` applies them, so
+/// a card the selector hides does not count.
+pub(crate) fn local_gpus(paths: &Paths) -> Vec<PreflightGpu> {
+    #[cfg(test)]
+    if let Some(gpus) = GPU_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return gpus;
+    }
+    crate::fit::visible_gpus(paths)
+}
+
+/// Test pin table: the `w5-only` entry of the pull tests (file bytes `w5-bytes`).
+#[cfg(test)]
+pub(crate) const TEST_GPU_PINS: &[hipfire_registry::GpuRequirementPin] =
+    &[hipfire_registry::GpuRequirementPin {
+        tag: "w5-only",
+        sha256: "ac97dda2c7e78c6c2fdace22d1caa155336894ab7b816546a7423fbd8f1a34f9",
+        size_bytes: 8,
+        arch: &["gfx1201"],
+        all_experts_in_vram: true,
+    }];
+
+/// The GPUs `entry`'s file loads on: the compiled-in pins (tests add
+/// [`TEST_GPU_PINS`]).
+pub(crate) fn gpu_requirement(entry: &ModelEntry) -> Option<hipfire_registry::GpuRequirement> {
+    #[cfg(test)]
+    if let Some(need) = hipfire_registry::gpu_requirement_in(entry, TEST_GPU_PINS) {
+        return Some(need);
+    }
+    entry.gpu_requirement()
+}
+
+/// ` [gfx1201 only]` for a model that needs specific GPUs, else empty.
+pub(crate) fn gpu_only_suffix(entry: &ModelEntry) -> String {
+    gpu_requirement(entry)
+        .map(|need| format!(" [{} only]", need.arch.join("/")))
+        .unwrap_or_default()
+}
+
+/// Outcome of [`gpu_preflight`] when the pull may go ahead.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GpuPreflight {
+    /// No requirement, or this machine meets it.
+    Ok,
+    /// No GPU was detected, so the requirement cannot be checked.
+    Unknown(String),
+}
+
+/// Refuse, before any download, a model whose GPU requirement this machine
+/// cannot meet. A host with no detected GPU is allowed (the pull cannot know
+/// where the model will run), like [`hc8_sidecar_wanted`]. One visible card
+/// must satisfy the arch and, with `all_experts_in_vram`, the `min_vram_gb`
+/// floor together; the floor tolerates 5% below it because a card reports its
+/// VRAM total net of firmware reservations (a 32 GB card reads about 31.9 GiB).
+pub(crate) fn gpu_preflight(
+    registry: &hipfire_registry::RegistryV1,
+    tag: &str,
+    entry: &ModelEntry,
+    gpus: &[PreflightGpu],
+) -> std::result::Result<GpuPreflight, String> {
+    match gpu_requirement(entry) {
+        Some(need) => preflight_against(registry, tag, entry, need, gpus),
+        None => Ok(GpuPreflight::Ok),
+    }
+}
+
+pub(crate) fn preflight_against(
+    registry: &hipfire_registry::RegistryV1,
+    tag: &str,
+    entry: &ModelEntry,
+    need: hipfire_registry::GpuRequirement,
+    gpus: &[PreflightGpu],
+) -> std::result::Result<GpuPreflight, String> {
+    if gpus.is_empty() {
+        return Ok(GpuPreflight::Unknown(format!(
+            "warning: could not detect a GPU; {tag} runs only on {} GPUs{}. Downloading anyway.",
+            need.arch.join(" or "),
+            floor_text(&need, entry)
+        )));
+    }
+    let card_ok = |gpu: &PreflightGpu| {
+        need.arch_matches(&gpu.arch)
+            && (!need.all_experts_in_vram
+                || gpu
+                    .vram_bytes
+                    .is_none_or(|vram| vram as f64 >= entry.min_vram_gb * GIB * 0.95))
+    };
+    if gpus.iter().any(card_ok) {
+        return Ok(GpuPreflight::Ok);
+    }
+    let have = gpus
+        .iter()
+        .map(|gpu| match gpu.vram_bytes {
+            Some(vram) => format!("{} ({:.0} GB)", gpu.arch, vram as f64 / GIB),
+            None => format!("{} (VRAM unknown)", gpu.arch),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let alternative = tag
+        .rsplit_once('-')
+        .and_then(|(base, _)| registry.model(base))
+        .filter(|(canonical, _)| *canonical != tag)
+        .map(|(canonical, _)| format!(" Use {canonical} instead."))
+        .unwrap_or_default();
+    Err(format!(
+        "{tag} runs only on {} GPUs{} on one card; this machine has {have}. Nothing was downloaded.{alternative} \
+         To download it anyway, run `hipfire pull {tag} --force`.",
+        need.arch.join(" or "),
+        floor_text(&need, entry),
+    ))
+}
+
+fn floor_text(need: &hipfire_registry::GpuRequirement, entry: &ModelEntry) -> String {
+    if need.all_experts_in_vram {
+        format!(
+            " with at least {} GB of VRAM",
+            hipfire_registry::format_gb(entry.min_vram_gb)
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Largest `cardN/device/mem_info_vram_total` under a DRM class directory.
 fn largest_vram_bytes(drm: &Path) -> Option<u64> {
     fs::read_dir(drm)
@@ -2412,5 +2577,83 @@ mod tests {
             "{}",
             host_line(&hipx)
         );
+    }
+
+    fn gated_registry() -> RegistryV1 {
+        RegistryV1::parse(
+            r#"{"schema_version":1,"generated_at":"2099-01-01T00:00:00Z","models":{
+                "q:35b":{"repo":"x","file":"a.mq4","size_gb":1,"min_vram_gb":22,"desc":"x"},
+                "q:35b-w5":{"repo":"x","file":"b.mq4","size_gb":1,"min_vram_gb":32,"desc":"x"}
+            },"aliases":{}}"#,
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn r9700_need() -> hipfire_registry::GpuRequirement {
+        hipfire_registry::GpuRequirement {
+            arch: &["gfx1201"],
+            all_experts_in_vram: true,
+        }
+    }
+
+    fn cards(cards: &[(&str, f64)]) -> Vec<PreflightGpu> {
+        cards
+            .iter()
+            .map(|(arch, gib)| PreflightGpu {
+                arch: (*arch).to_owned(),
+                vram_bytes: Some((gib * GIB) as u64),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gpu_preflight_judges_arch_and_vram_on_the_same_card() {
+        let registry = gated_registry();
+        let (tag, entry) = registry.model("q:35b-w5").unwrap();
+        let check = |gpus: &[(&str, f64)]| {
+            preflight_against(&registry, tag, entry, r9700_need(), &cards(gpus))
+        };
+        let refused = check(&[("gfx1100", 24.0)]).unwrap_err();
+        assert!(refused.contains("gfx1100 (24 GB)"), "{refused}");
+        assert!(refused.contains("at least 32 GB"), "{refused}");
+        assert!(refused.contains("Nothing was downloaded"), "{refused}");
+        assert!(refused.contains("Use q:35b instead"), "{refused}");
+        assert!(check(&[("gfx1151", 96.0)]).is_err());
+        assert!(check(&[("gfx1201", 16.0)]).is_err());
+        assert_eq!(check(&[("gfx1201", 32.0)]), Ok(GpuPreflight::Ok));
+        // A 32 GB card reports ~31.86 GiB.
+        assert_eq!(check(&[("gfx1201", 31.86)]), Ok(GpuPreflight::Ok));
+        // The right arch on a small card beside a big card of another arch:
+        // no single card qualifies.
+        let split = check(&[("gfx1201", 16.0), ("gfx1100", 24.0)]).unwrap_err();
+        assert!(split.contains("gfx1201 (16 GB)"), "{split}");
+        assert!(split.contains("gfx1100 (24 GB)"), "{split}");
+        assert!(check(&[("gfx1100", 48.0), ("gfx1201", 16.0)]).is_err());
+        // A qualifying card among others passes.
+        assert_eq!(
+            check(&[("gfx1100", 24.0), ("gfx1201", 32.0)]),
+            Ok(GpuPreflight::Ok)
+        );
+        // Unknown VRAM on a matching card cannot be judged: pass.
+        let unknown = [PreflightGpu {
+            arch: "gfx1201".into(),
+            vram_bytes: None,
+        }];
+        assert_eq!(
+            preflight_against(&registry, tag, entry, r9700_need(), &unknown),
+            Ok(GpuPreflight::Ok)
+        );
+        assert!(matches!(
+            preflight_against(&registry, tag, entry, r9700_need(), &[]),
+            Ok(GpuPreflight::Unknown(_))
+        ));
+        // An entry without a pinned requirement is never gated.
+        let (free_tag, free) = registry.model("q:35b").unwrap();
+        assert_eq!(
+            gpu_preflight(&registry, free_tag, free, &cards(&[("gfx1100", 1.0)])),
+            Ok(GpuPreflight::Ok)
+        );
+        assert_eq!(gpu_only_suffix(free), "");
     }
 }

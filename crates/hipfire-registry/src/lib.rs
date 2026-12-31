@@ -1093,6 +1093,81 @@ pub struct SamplingProfiles {
     pub instruct: Option<RecommendedSettings>,
 }
 
+/// A model file that loads only on specific GPUs, keyed by exact file identity.
+///
+/// The requirement lives in the client instead of a registry field so that
+/// older clients' strict `deny_unknown_fields` v1 parser keeps accepting the
+/// published registry (the same reason as [`TrunkOverlayPin`]). It applies only
+/// to an entry whose `sha256` and `size_bytes` equal the pin's, so a re-uploaded
+/// file under the same tag is never gated by a stale requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuRequirementPin {
+    /// Registry tag the pin was written for (documentation and tests; the
+    /// match itself is the file identity).
+    pub tag: &'static str,
+    /// SHA-256 of the artifact (the entry's `sha256`).
+    pub sha256: &'static str,
+    /// Size in bytes of the artifact (the entry's `size_bytes`).
+    pub size_bytes: u64,
+    /// Exact GPU architectures that load the file.
+    pub arch: &'static [&'static str],
+    /// The file has no host-RAM expert spill, so the entry's `min_vram_gb` is
+    /// a hard floor on the card that runs it.
+    pub all_experts_in_vram: bool,
+}
+
+/// Files that load only on specific GPUs, known to this client.
+pub const GPU_REQUIREMENT_PINS: &[GpuRequirementPin] = &[];
+
+/// Hardware a pinned model file loads on (see [`GpuRequirementPin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuRequirement {
+    pub arch: &'static [&'static str],
+    pub all_experts_in_vram: bool,
+}
+
+impl GpuRequirement {
+    /// Whether `gpu_arch` is one of the required architectures.
+    pub fn arch_matches(&self, gpu_arch: &str) -> bool {
+        self.arch.contains(&gpu_arch)
+    }
+
+    /// `exact gfx1201, all experts in VRAM (>= 32 GB)` for `registry show`.
+    pub fn describe(&self, min_vram_gb: f64) -> String {
+        let mut text = format!("exact {}", self.arch.join(" or "));
+        if self.all_experts_in_vram {
+            text.push_str(&format!(
+                ", all experts in VRAM (>= {} GB)",
+                format_gb(min_vram_gb)
+            ));
+        }
+        text
+    }
+}
+
+/// [`GpuRequirement`] of `entry` from `pins` (exact `sha256` and `size_bytes`).
+pub fn gpu_requirement_in(
+    entry: &ModelEntry,
+    pins: &[GpuRequirementPin],
+) -> Option<GpuRequirement> {
+    let (sha256, size_bytes) = (entry.sha256.as_deref()?, entry.size_bytes?);
+    pins.iter()
+        .find(|pin| pin.size_bytes == size_bytes && pin.sha256.eq_ignore_ascii_case(sha256))
+        .map(|pin| GpuRequirement {
+            arch: pin.arch,
+            all_experts_in_vram: pin.all_experts_in_vram,
+        })
+}
+
+/// `32` for a whole number, else the shortest decimal.
+pub fn format_gb(gb: f64) -> String {
+    if gb.fract() == 0.0 {
+        format!("{gb:.0}")
+    } else {
+        format!("{gb}")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
@@ -1206,6 +1281,13 @@ impl ModelEntry {
     /// the base download. `None` for every other entry.
     pub fn grandfathered_monolithic(&self) -> Option<&'static GrandfatheredMonolithic> {
         grandfathered_monolithic_in(self, GRANDFATHERED_MONOLITHICS)
+    }
+
+    /// The GPUs this file loads on, from the compiled-in
+    /// [`GPU_REQUIREMENT_PINS`]; `None` for an unpinned file (runs on every
+    /// supported GPU).
+    pub fn gpu_requirement(&self) -> Option<GpuRequirement> {
+        gpu_requirement_in(self, GPU_REQUIREMENT_PINS)
     }
 
     /// The Flash-Next trunk overlay sidecar of this entry's base artifact, from
@@ -5454,6 +5536,61 @@ mod tests {
         }
         let (_, mq6) = registry.model("qwen3.8:27b-mq6").unwrap();
         assert!(mq6.dflash.is_none());
+    }
+
+    #[test]
+    fn gpu_requirement_pins_match_exact_file_identity_only() {
+        const SHA: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
+        static PINS: &[GpuRequirementPin] = &[GpuRequirementPin {
+            tag: "m",
+            sha256: SHA,
+            size_bytes: 100,
+            arch: &["gfx1201"],
+            all_experts_in_vram: true,
+        }];
+        let entry = |sha: Option<&str>, size: Option<u64>| ModelEntry {
+            repo: "x".into(),
+            file: "m.mq4".into(),
+            size_gb: 1.0,
+            min_vram_gb: 32.0,
+            desc: "x".into(),
+            sha256: sha.map(str::to_owned),
+            size_bytes: size,
+            ..ModelEntry::default()
+        };
+        let need = gpu_requirement_in(&entry(Some(SHA), Some(100)), PINS).unwrap();
+        assert_eq!(need.arch, ["gfx1201"]);
+        assert!(need.all_experts_in_vram);
+        assert!(gpu_requirement_in(&entry(Some(&SHA.to_uppercase()), Some(100)), PINS).is_some());
+        // A replaced file (other hash or size) or an unhashed entry is not pinned.
+        assert!(gpu_requirement_in(&entry(Some(SHA), Some(101)), PINS).is_none());
+        assert!(gpu_requirement_in(&entry(Some(&"b".repeat(64)), Some(100)), PINS).is_none());
+        assert!(gpu_requirement_in(&entry(None, None), PINS).is_none());
+        assert!(gpu_requirement_in(&entry(Some(SHA), None), PINS).is_none());
+        assert_eq!(
+            need.describe(32.0),
+            "exact gfx1201, all experts in VRAM (>= 32 GB)"
+        );
+        assert!(need.arch_matches("gfx1201"));
+        assert!(!need.arch_matches("gfx1100"));
+    }
+
+    #[test]
+    fn compiled_in_gpu_requirement_pins_are_well_formed() {
+        let token = |arch: &str| {
+            arch.strip_prefix("gfx").is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+        for pin in GPU_REQUIREMENT_PINS {
+            assert!(!pin.arch.is_empty() && pin.arch.iter().all(|arch| token(arch)));
+            assert_eq!(pin.sha256.len(), 64, "{}", pin.tag);
+            assert!(pin.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(pin.size_bytes > 0);
+        }
     }
 
     #[test]
