@@ -955,7 +955,10 @@ pub(super) fn head_rows(
             }
         };
         let wt = &gw.unembed;
-        if w.sites.head && rows > 1 {
+        // HIPF-2014: the rows_x4 PeaceMaker tile is not bitwise the C1
+        // singleton on gfx1151 (site probe: logits off by 1 ULP at every
+        // width N >= 2). The head site takes the per-row C1 call there.
+        if w.sites.head && rows > 1 && !gpu.arch_caps.is_gfx1151() {
             hip(gpu.ensure_mq_signs(), "mq signs")?;
             let x_rot = ar.f32(gpu, rows * wt.k, "head_rot")?;
             hip(
