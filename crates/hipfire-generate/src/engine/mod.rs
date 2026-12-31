@@ -67,6 +67,24 @@ fn runs_on_engine_explicit_for(
     configured == Some(true) && ENGINE_ROUTES.contains(&route)
 }
 
+/// Why allowlisted routes keep the legacy loop for the loaded model, or
+/// `None` when they run on the engine loop: an explicit `legacy`, or an
+/// `auto` that decided legacy for this load ([`hipfire_runtime::config::engine_loop`]).
+fn legacy_loop_reason() -> Option<&'static str> {
+    let cfg = hipfire_runtime::config::get();
+    legacy_loop_reason_for(cfg.engine_loop, cfg.effective_engine_loop())
+}
+
+fn legacy_loop_reason_for(configured: Option<bool>, effective: bool) -> Option<&'static str> {
+    if effective {
+        None
+    } else if configured == Some(false) {
+        Some("generation.engine_loop is legacy")
+    } else {
+        Some("generation.engine_loop is auto and this load has no lane gate")
+    }
+}
+
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::QwenAr,
     crate::ar::GenerationRoute::QwenDflash,
@@ -160,8 +178,8 @@ pub fn load_admits_default_route(
     m: &mut hipfire_loader::LoadedModel,
     gpu: &mut rdna_compute::Gpu,
 ) -> Result<(), String> {
-    if !hipfire_runtime::config::engine_loop() {
-        return Err("generation.engine_loop is legacy".to_string());
+    if let Some(reason) = legacy_loop_reason() {
+        return Err(reason.to_string());
     }
     let greedy = serde_json::json!({
         "temperature": 0.0,
@@ -509,8 +527,8 @@ fn capabilities(
         Err(reason) => serde_json::json!({ "engine": false, "reason": reason }),
     };
     let on_engine = |route: GenerationRoute| {
-        if !hipfire_runtime::config::engine_loop() {
-            Err("generation.engine_loop is legacy".to_string())
+        if let Some(reason) = legacy_loop_reason() {
+            Err(reason.to_string())
         } else if runs_on_engine(route) {
             Ok(())
         } else {
@@ -1655,6 +1673,20 @@ impl<F, E: Emit + ?Sized> Emit for Both<'_, F, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_loop_reason_names_explicit_legacy_or_auto() {
+        assert_eq!(
+            legacy_loop_reason_for(Some(false), false),
+            Some("generation.engine_loop is legacy")
+        );
+        assert_eq!(
+            legacy_loop_reason_for(None, false),
+            Some("generation.engine_loop is auto and this load has no lane gate")
+        );
+        assert_eq!(legacy_loop_reason_for(None, true), None);
+        assert_eq!(legacy_loop_reason_for(Some(true), true), None);
+    }
 
     #[test]
     fn qwen4_35b_auto_only_admits_single_device_singleton_ar_and_dflash2() {
