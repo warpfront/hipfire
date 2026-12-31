@@ -551,7 +551,9 @@ pub fn arch_label(arch_id: u32) -> &'static str {
 /// Exact labels, no substring matching: a new lane family adds its label
 /// here in the same change that adds its route (HIPF-2097). `"qwen3"` is
 /// the default label of [`arch_label`] and covers the LLaMA-family ids
-/// (0, 1) and Maple (15), which stage engine lanes.
+/// (0, 1) and Maple (15), which stage engine lanes. `"lfm3"` (26) is
+/// deliberately absent: hipfire-arch-lfm3 has no lane code on beta;
+/// HIPF-1926 (LFM3 lanes) adds it here when it lands.
 pub fn arch_label_batch_servable(label: &str) -> bool {
     matches!(
         label,

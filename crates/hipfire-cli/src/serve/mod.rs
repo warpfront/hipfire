@@ -4545,6 +4545,10 @@ mod tests {
         }
         // A family with no batch route stays ineligible even when the daemon
         // reports capability: the CLI must not invent concurrency.
+        // "lfm3" (26) is deliberately absent from the servable table:
+        // hipfire-arch-lfm3 has no lane code on beta; HIPF-1926 (LFM3 lanes)
+        // adds it there when it lands. This list trips if that happens
+        // without updating the table.
         for arch in [
             "north_mini_code",
             "qwen3_5_embed",
@@ -4574,6 +4578,65 @@ mod tests {
             &body,
             Some(1),
             Some("qwen35"),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn batch_eligibility_policy_follows_loaded_arch_not_model_name() {
+        // With a loaded arch, the family policies (Qwen tp=4, DeepSeek4
+        // stops) key off the arch label; the request's model name is ignored.
+        let m = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        assert!(is_batch_eligible_request(
+            &m,
+            Some(4),
+            Some("qwen3_5"),
+            true,
+            false
+        ));
+        let q =
+            serde_json::json!({"model":"qwen3.5:7b","messages":[{"role":"user","content":"hi"}]});
+        assert!(!is_batch_eligible_request(
+            &q,
+            Some(4),
+            Some("gemma4"),
+            true,
+            false
+        ));
+        let stop = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["END"]});
+        assert!(!is_batch_eligible_request(
+            &stop,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            true
+        ));
+        let empty_stop = serde_json::json!({"model":"deepseek4:671b","messages":[{"role":"user","content":"hi"}],"stop":[]});
+        assert!(is_batch_eligible_request(
+            &empty_stop,
+            Some(1),
+            Some("deepseek4"),
+            true,
+            false
+        ));
+        assert!(!is_batch_eligible_request(
+            &empty_stop,
+            Some(1),
+            Some("raon1_mini"),
+            true,
+            false
+        ));
+        // Without a loaded arch, the model-name fallback keeps its substring
+        // match: Qwen/LFM/DeepSeek4 names admit, anything else does not.
+        assert!(is_batch_eligible_request(&q, Some(1), None, true, false));
+        assert!(!is_batch_eligible_request(&m, Some(1), None, true, false));
+        let raon =
+            serde_json::json!({"model":"raon-1-mini","messages":[{"role":"user","content":"hi"}]});
+        assert!(!is_batch_eligible_request(
+            &raon,
+            Some(1),
+            None,
             true,
             false
         ));
