@@ -524,11 +524,11 @@ fn adopt_promoted(
         slot,
         seed_emitted,
         max_tokens,
+        think_budget,
     } = promoted;
     let key = pending.key.clone();
     let admission = pending.admission;
     let started_in_think = pending.started_in_think;
-    let max_think_tokens = pending.max_think_tokens;
     let start = progress.created_at;
     // The request's decode began on the resident singleton at its prefill end,
     // not at adoption: the done-event decode rate spans the whole decode.
@@ -579,7 +579,7 @@ fn adopt_promoted(
         slot,
         semantic: Some(producer),
         bytes,
-        budget: ThinkBudget::new(max_think_tokens),
+        budget: think_budget,
         forced: VecDeque::new(),
         started_in_think,
         max_tokens,
@@ -2741,6 +2741,31 @@ mod tests {
         // reports, and nothing else changes.
         assert!(!turn_ends(false, false, true));
         assert!(!turn_ends(false, false, false));
+    }
+
+    #[test]
+    fn adopted_qwen4_lane_preserves_spent_think_budget_at_cap_boundary() {
+        use hipfire_runtime::emit_text::ThinkBudgetStep;
+        // Pre-promotion singleton spends max_think - 1 tokens inside <think>.
+        let mut pre = ThinkBudget::new(3);
+        assert_eq!(pre.observe(true), ThinkBudgetStep::Continue);
+        assert_eq!(pre.observe(true), ThinkBudgetStep::Continue);
+        // Promoted LaneCtl inherits `pre` directly instead of resetting via
+        // `ThinkBudget::new(max_think_tokens)`.
+        let mut ctl = lane_ctl(None);
+        ctl.budget = pre;
+        assert_eq!(ctl.budget.observe(true), ThinkBudgetStep::ForceClose);
+        // Source invariant: `adopt_promoted` transfers `think_budget` and
+        // never resets the cap with `ThinkBudget::new(...)`.
+        let src = include_str!("fn_batch.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let adopt_start = prod.find("fn adopt_promoted(").expect("adopt_promoted");
+        let adopt_end = prod[adopt_start..]
+            .find("fn lane_error_wire")
+            .expect("after adopt_promoted");
+        let adopt_body = &prod[adopt_start..adopt_start + adopt_end];
+        assert!(adopt_body.contains("budget: think_budget"));
+        assert!(!adopt_body.contains("ThinkBudget::new("));
     }
 
     #[test]

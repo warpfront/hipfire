@@ -6046,12 +6046,13 @@ pub fn generate_spec(
     // `SpecEmitRequest`; the arch's carrier turns it into the concrete
     // `Box<dyn SpecEmit>` (extracting its own grammar schema from `tools`).
     // VMM promotion needs a request whose spec emitter state an AR producer
-    // can reproduce: no tools/grammar, no stop strings, no `min_tokens`, no
-    // think budget.
-    let promo_shape_ok = emit_req.tools.is_none()
-        && emit_req.stop.is_empty()
-        && emit_req.min_tokens == 0
-        && emit_req.max_think == 0;
+    // can reproduce: no tools/grammar, no stop strings, no `min_tokens`. On
+    // Qwen3.5 VMM, a think budget moves as a replayed `ThinkCtl` into an AR
+    // lane while it has not acted; Qwen4 Flash-Next keeps its zero-budget
+    // guard below until promotion transfers emitter state.
+    let promo_shape_ok =
+        emit_req.tools.is_none() && emit_req.stop.is_empty() && emit_req.min_tokens == 0;
+    let promo_max_think = emit_req.max_think;
     let logprobs_top_k = emit_req.logprobs_top_k;
     // Logprob fields of emission token `index` (`tok`), from the target row
     // the speculator kept for it.
@@ -6361,9 +6362,11 @@ pub fn generate_spec(
                 .downcast_mut::<hipfire_arch_qwen4::bundle::Qwen4Bundle>()
                 .is_some_and(|b| b.lanes().is_some());
             if qwen4_lanes {
-                if let Some(permit) = crate::batch::promotion_permit()
-                    .filter(|p| p.sampling.temp <= 0.0 && crate::batch::promotion_wanted(generated))
-                {
+                if let Some(permit) = crate::batch::promotion_permit().filter(|p| {
+                    p.sampling.temp <= 0.0
+                        && qwen4_spec_promotion_allowed(promo_max_think, p.max_think_tokens)
+                        && crate::batch::promotion_wanted(generated)
+                }) {
                     let promoted = {
                         let drafter = spec
                             .drafter_any_mut()
@@ -6390,6 +6393,7 @@ pub fn generate_spec(
                                     seed_token,
                                     seed_emitted: true,
                                     max_tokens,
+                                    think_budget: hipfire_runtime::emit_text::ThinkBudget::new(0),
                                     created_at: t0,
                                     prefill_done_at: t_prefill,
                                 },
@@ -6429,7 +6433,37 @@ pub fn generate_spec(
             {
                 let attempt = hipfire_engine::terminal::active_attempt_id();
                 let rng_state = request_seed_for(&AttemptKey::new(id, attempt), permit.client_seed);
-                let promoted = crate::batch::replay_ar_producer(id, promo_started_in_think, &permit.original_msg, tokenizer, &emitted)
+                // The lane enforces the AR loop's think budget from here; it
+                // takes over only while the spec emitter's budget (the same
+                // span count) has not acted. Budgeted requests always route to
+                // an AR lane because MTP/DFlash lanes do not run `ThinkCtl`.
+                let think = (permit.max_think_tokens == promo_max_think)
+                    .then(|| {
+                        crate::vmm_conv::ThinkCtl::replay(
+                            promo_max_think,
+                            promo_started_in_think,
+                            tokenizer,
+                            &emitted,
+                        )
+                    })
+                    .flatten();
+                let think_budgeted = think
+                    .as_ref()
+                    .is_some_and(crate::vmm_conv::ThinkCtl::budgeted);
+                let allow_spec_lane = qwen35_promoted_spec_lane_allowed(think_budgeted);
+                let promoted = think
+                    .as_ref()
+                    .ok_or_else(|| SpecPromoteErr::Stay("think budget already acted".to_string()))
+                    .and_then(|_| {
+                        crate::batch::replay_ar_producer(
+                            id,
+                            promo_started_in_think,
+                            &permit.original_msg,
+                            tokenizer,
+                            &emitted,
+                        )
+                        .map_err(SpecPromoteErr::Stay)
+                    })
                     .and_then(|(producer, bytes_fed)| {
                         let s = &permit.sampling;
                         let sampler = SamplerConfig {
@@ -6446,14 +6480,21 @@ pub fn generate_spec(
                         let ms = slot
                             .as_any_mut()
                             .downcast_mut::<speculative::ModelSlot>()
-                            .ok_or("spec target is not a qwen35 ModelSlot")?;
+                            .ok_or_else(|| {
+                                SpecPromoteErr::Stay(
+                                    "spec target is not a qwen35 ModelSlot".to_string(),
+                                )
+                            })?;
                         // A DFlash drafter's lane (draft K/V, hidden ring,
-                        // checkpoints, cursors) moves into the batch lane.
-                        // Capture BEFORE the irreversible target transfer
-                        // below; a refused promotion restores it. The
-                        // singleton is left vacant (no replacement lane
-                        // state is allocated; its next prefill rebuilds it).
-                        let df_snap = if permit.dflash_lane {
+                        // checkpoints, cursors) moves into the batch lane for
+                        // unbudgeted promotions. Capture BEFORE the
+                        // irreversible target transfer below; a refused
+                        // promotion restores it (and a failed restore ends the
+                        // request fail-closed because the singleton has no
+                        // draft owner left). The singleton is left vacant (no
+                        // replacement lane state is allocated; its next
+                        // prefill rebuilds it).
+                        let df_snap = if permit.dflash_lane && allow_spec_lane {
                             match spec
                                 .drafter_any_mut()
                                 .and_then(|a| a.downcast_mut::<hipfire_arch_qwen35::dflash_spec::DflashSpeculator>())
@@ -6496,7 +6537,7 @@ pub fn generate_spec(
                         match crate::batch::promote_singleton(gpu, boundary) {
                             Ok(p) => Ok((p, producer, df_snap)),
                             Err(e) => {
-                                if let Some(snap) = df_snap {
+                                let restore_result = df_snap.map(|snap| {
                                     let restored = spec
                                         .drafter_any_mut()
                                         .and_then(|a| a.downcast_mut::<hipfire_arch_qwen35::dflash_spec::DflashSpeculator>())
@@ -6504,18 +6545,17 @@ pub fn generate_spec(
                                             "speculator is not a DFlashSpeculator".to_string()
                                         });
                                     match restored {
-                                        Ok(df) => {
-                                            if let Err(re) = df.restore_vmm_lane(gpu, snap) {
-                                                eprintln!("[vmm-promote] id={id} DFlash lane restore failed: {re}");
-                                            }
-                                        }
+                                        Ok(df) => df.restore_vmm_lane(gpu, snap),
                                         Err(re) => {
-                                            eprintln!("[vmm-promote] id={id} DFlash lane restore failed: {re}");
                                             snap.free_gpu(gpu);
+                                            Err(re)
                                         }
                                     }
+                                });
+                                if let Some(Err(re)) = &restore_result {
+                                    eprintln!("[vmm-promote] id={id} DFlash lane restore failed: {re}");
                                 }
-                                Err(e)
+                                Err(classify_dflash_promote_failure(e, restore_result))
                             }
                         }
                     });
@@ -6529,13 +6569,20 @@ pub fn generate_spec(
                         m.asst_turn_cache.clear();
                         free_checkpoints(&mut m.prefill_checkpoints, gpu);
                         free_checkpoints(&mut m.dflash_checkpoints, gpu);
-                        // A drafter's state continues in a spec lane: copy it
-                        // out before the reset below drops it. DFlash's lane
-                        // was already moved out before the transfer.
-                        let kind = if let Some(snap) = df_snap {
+                        // Unbudgeted drafter state continues in a spec lane:
+                        // copy MTP out before the reset below drops it (DFlash
+                        // was already moved out before the transfer). Budgeted
+                        // promotions always continue as AR so `ThinkCtl` holds.
+                        let kind = if !allow_spec_lane {
+                            crate::batch::PromotedDecode::Ar
+                        } else if let Some(snap) = df_snap {
                             crate::batch::PromotedDecode::Dflash(snap)
-                        } else if permit.dflash_lane && spec.name() == "dflash" {
-                            eprintln!("[vmm-promote] id={id} DFlash lane state unavailable; continues as AR");
+                        } else if spec.name() == "dflash" {
+                            // Without a staged DFlash lane engine
+                            // (`serve.batch_spec = false`) the lane is AR by design.
+                            if permit.dflash_lane {
+                                eprintln!("[vmm-promote] id={id} DFlash lane state unavailable; continues as AR");
+                            }
                             crate::batch::PromotedDecode::Ar
                         } else {
                             match hipfire_arch_qwen35::forward_slots::vmm::spec::MtpLaneSnapshot::capture(
@@ -6568,12 +6615,33 @@ pub fn generate_spec(
                             ),
                             kind,
                             seed_emitted: true,
-                            conv: Default::default(),
+                            conv: crate::vmm_conv::PromotedConv {
+                                think,
+                                ..Default::default()
+                            },
                         });
                         drop(guard);
                         return None;
                     }
-                    Err(e) => eprintln!("[vmm-promote] id={id} stays on spec: {e}"),
+                    Err(SpecPromoteErr::Stay(e)) => {
+                        eprintln!("[vmm-promote] id={id} stays on spec: {e}");
+                    }
+                    Err(SpecPromoteErr::FatalRestore(msg)) => {
+                        let ep = spec_rollback_live(
+                            &mut m.seq_pos,
+                            &mut m.conversation_tokens,
+                            &mut m.prefill_checkpoints,
+                            &mut m.dflash_checkpoints,
+                            &mut m.asst_turn_cache,
+                            gpu,
+                            pp.as_deref_mut(),
+                            slot,
+                            spec.as_mut(),
+                        );
+                        emit_fail_closed_error(stdout, Some(id), &msg, "gpu", true, &ep);
+                        drop(guard);
+                        return None;
+                    }
                 }
             }
         }
@@ -9409,12 +9477,86 @@ pub fn spec_qwen4_window_capped(qwen4_target: bool, spec_name: &str, mtp_drafter
     qwen4_target && (mtp_drafter || spec_name == "dflash2")
 }
 
+/// Whether a promoted Qwen3.5 speculative singleton may continue in a
+/// speculative VMM lane (DFlash / MTP) rather than an AR lane. Speculative VMM
+/// lanes do not run `ThinkCtl::step`, so any budgeted request routes to AR so
+/// the replayed think cap holds.
+fn qwen35_promoted_spec_lane_allowed(think_budgeted: bool) -> bool {
+    !think_budgeted
+}
+
+/// Whether a Qwen4 Flash-Next speculative singleton may promote into
+/// `fn_batch`: keeps the zero-budget guard until promotion transfers emitter
+/// state and window caps.
+fn qwen4_spec_promotion_allowed(promo_max_think: usize, permit_max_think: usize) -> bool {
+    promo_max_think == 0 && permit_max_think == 0
+}
+
+/// Outcome of a failed Qwen3.5 speculative singleton promotion attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum SpecPromoteErr {
+    /// Singleton state is intact (either untouched or cleanly restored);
+    /// continue on the singleton spec route.
+    Stay(String),
+    /// A moved-out DFlash lane snapshot failed to restore, leaving the
+    /// singleton vacant with no draft owner; the caller must roll back and end
+    /// the request fail-closed.
+    FatalRestore(String),
+}
+
+fn classify_dflash_promote_failure(
+    promote_err: String,
+    restore_result: Option<Result<(), String>>,
+) -> SpecPromoteErr {
+    match restore_result {
+        None | Some(Ok(())) => SpecPromoteErr::Stay(promote_err),
+        Some(Err(restore_err)) => SpecPromoteErr::FatalRestore(format!(
+            "promotion failed ({promote_err}) and DFlash lane restore failed ({restore_err})"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod spec_window_repair_tests {
     use super::{
-        spec_qwen4_window_capped, spec_strict_prefix_action, spec_window_emit_budget,
-        spec_window_repair_attempt, SpecStrictPrefixAction,
+        classify_dflash_promote_failure, qwen35_promoted_spec_lane_allowed,
+        qwen4_spec_promotion_allowed, spec_qwen4_window_capped, spec_strict_prefix_action,
+        spec_window_emit_budget, spec_window_repair_attempt, SpecPromoteErr,
+        SpecStrictPrefixAction,
     };
+
+    #[test]
+    fn qwen35_budgeted_spec_promotion_routes_to_ar_unbudgeted_keeps_spec() {
+        assert!(!qwen35_promoted_spec_lane_allowed(true));
+        assert!(qwen35_promoted_spec_lane_allowed(false));
+    }
+
+    #[test]
+    fn qwen4_spec_promotion_refuses_nonzero_think_budget() {
+        assert!(qwen4_spec_promotion_allowed(0, 0));
+        assert!(!qwen4_spec_promotion_allowed(1, 0));
+        assert!(!qwen4_spec_promotion_allowed(0, 1));
+        assert!(!qwen4_spec_promotion_allowed(1, 1));
+        assert!(!qwen4_spec_promotion_allowed(256, 256));
+    }
+
+    #[test]
+    fn dflash_promote_restore_failure_is_fatal() {
+        assert_eq!(
+            classify_dflash_promote_failure("no lane".into(), None),
+            SpecPromoteErr::Stay("no lane".into())
+        );
+        assert_eq!(
+            classify_dflash_promote_failure("no lane".into(), Some(Ok(()))),
+            SpecPromoteErr::Stay("no lane".into())
+        );
+        assert_eq!(
+            classify_dflash_promote_failure("no lane".into(), Some(Err("quiesce failed".into()))),
+            SpecPromoteErr::FatalRestore(
+                "promotion failed (no lane) and DFlash lane restore failed (quiesce failed)".into()
+            )
+        );
+    }
 
     #[test]
     fn window_cap_clamps_only_qwen4_capped_and_never_to_zero() {
