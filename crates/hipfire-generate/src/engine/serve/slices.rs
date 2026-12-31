@@ -166,7 +166,10 @@ impl Slices {
             eprintln!("[engine-prefill-slice] tag={} rows={tile:?} layers={next}..{end} of {layers} ms={ms:.1}", live.tag);
         }
         let units = n * (end - next) as f64;
-        let logits = if in_flight(end, layers) {
+        // One evaluation feeds both the side effects and the exit, so one
+        // edit cannot desynchronize them (HIPF-2225 S1).
+        let pending = in_flight(end, layers);
+        let logits = if pending {
             // The tile stays in flight with its cursor.
             self.row_layer_ms = Some(ms / units);
             None
@@ -189,7 +192,7 @@ impl Slices {
                 None
             }
         };
-        Ok(slice_exit(end, layers, tile.end, logits))
+        Ok(slice_exit(pending, tile.end, logits))
     }
 }
 
@@ -230,21 +233,23 @@ fn decide(layout: bool, next: usize, end: usize, layers: usize, tile_rows: usize
     SlicePlan::Run { end }
 }
 
-/// After a slice ran layers up to `end`: the tile stays in flight
-/// ([`PromptSlice::Pending`], cursor kept) while `end < layers` and
-/// completes ([`PromptSlice::Complete`], cursor released) at
-/// `end == layers`.
+/// After a slice ran layers up to `end`: the tile stays in flight while
+/// `end < layers` and completes at `end == layers`. `run()` evaluates
+/// this one time and uses the result for both the side effects (the
+/// complete arm releases the cursor there) and the exit, so one edit
+/// cannot desynchronize them (HIPF-2225 S1).
 fn in_flight(end: usize, layers: usize) -> bool {
     end < layers
 }
 
-/// The exit of a slice that ran layers up to `end` of `layers` (HIPF-2212
-/// R4): [`PromptSlice::Pending`] while the tile stays in flight, and
-/// [`PromptSlice::Complete`] at the last layer, which releases the cursor.
-/// `tile_end` and `logits` build the complete exit. Pure so the CPU tests
-/// pin both arms.
-fn slice_exit(end: usize, layers: usize, tile_end: usize, logits: Option<Vec<f32>>) -> PromptSlice {
-    if in_flight(end, layers) {
+/// The exit of a slice, from the disposition `run()` evaluated one time
+/// (HIPF-2212 R4, HIPF-2225 S1): [`PromptSlice::Pending`] while the tile
+/// stays in flight, and [`PromptSlice::Complete`] at the last layer.
+/// `tile_end` and `logits` build the complete exit. The cursor release
+/// happens in the complete arm of `run()`, not here. Pure so the CPU
+/// tests pin both arms.
+fn slice_exit(pending: bool, tile_end: usize, logits: Option<Vec<f32>>) -> PromptSlice {
+    if pending {
         PromptSlice::Pending
     } else {
         PromptSlice::Complete(tile_end, logits)
@@ -354,19 +359,20 @@ mod tests {
     #[test]
     fn a_slice_exit_pends_in_flight_and_completes_at_the_last_layer() {
         // HIPF-2212 R4: the final slice must complete, never pend.
-        assert_eq!(slice_exit(12, 40, 100, None), PromptSlice::Pending);
+        // HIPF-2225 S1: run() evaluates in_flight one time and passes the
+        // result to slice_exit, so the branch and the exit share one value.
+        assert!(in_flight(12, 40));
+        assert!(!in_flight(40, 40));
+        assert_eq!(slice_exit(true, 100, None), PromptSlice::Pending);
         assert_eq!(
-            slice_exit(40, 40, 100, None),
+            slice_exit(false, 100, None),
             PromptSlice::Complete(100, None)
         );
         assert_eq!(
-            slice_exit(40, 40, 100, Some(vec![1.0, 2.0])),
+            slice_exit(false, 100, Some(vec![1.0, 2.0])),
             PromptSlice::Complete(100, Some(vec![1.0, 2.0]))
         );
         // A pending exit ignores the complete payload.
-        assert_eq!(
-            slice_exit(12, 40, 100, Some(vec![1.0])),
-            PromptSlice::Pending
-        );
+        assert_eq!(slice_exit(true, 100, Some(vec![1.0])), PromptSlice::Pending);
     }
 }
