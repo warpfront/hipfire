@@ -224,7 +224,10 @@ Config and env owners for bind, idle, queue, and body limits:
    in its own mode (stop strings or a think budget on a speculative lane, or
    a prompt + `max_tokens` beyond the lane engine's cap, 32,768 for the MTP
    head) stays on the singleton route, never an AR substitute;
-   sampled speculative singletons are not promoted mid-generation. The load
+   sampled speculative singletons are not promoted mid-generation. A greedy
+   request with stop strings on an MTP or DFlash load runs as an AR lane when
+   it shares lanes, so its text is the AR text, which can differ from the text
+   the same request gets alone on the speculative route. The load
    ack reports `continuous_batch_sampling: "sampled"` and
    `continuous_batch_sampled_modes`; each batched request's
    `continuous_batch` receipt carries `spec_mode`, `sampling` and
