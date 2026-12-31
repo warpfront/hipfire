@@ -1134,6 +1134,14 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             // Batched Path1 sisters: same pointer set/modes; K_TOP scalar
@@ -1144,6 +1152,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w5g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_w3g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed_batched"
             | "gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100"
     ) {
@@ -1157,6 +1169,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w5g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_w3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201"
     ) {
         return Some(vec![read(0), read(8), read(16), write(24)]);
     }
@@ -1183,6 +1199,14 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "gemv_w3g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_w2g128_moe_ninepath_d4_gfx1201"
             | "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl3g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl4g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl34g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"
     ) {
@@ -1262,6 +1286,30 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_w2_gate_up_nt2"
             | "qwen4_moe_ep_a8_w2_down_nt1"
             | "qwen4_moe_ep_a8_w2_down_nt2"
+            | "qwen4_moe_ep_a8_nl3_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl3_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl3_down_nt1"
+            | "qwen4_moe_ep_a8_nl3_down_nt2"
+            | "qwen4_moe_ep_a8_nl4_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl4_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl4_down_nt1"
+            | "qwen4_moe_ep_a8_nl4_down_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_down_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_down_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_down_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_down_nt2"
     ) {
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
     }
@@ -1281,6 +1329,18 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             | "qwen4_moe_ep_a8_w3_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_w2_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_w2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl3_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl3_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl4_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl4_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2"
     ) {
         return Some(vec![
             read(0),
@@ -1290,6 +1350,21 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(32),
             read(40),
             read(48),
+        ]);
+    }
+    // Multi-projection fused Q8_0 GEMV (`gemv_q8_0_x4` / `gemv_q8_0_fast_x4_r2..r16`):
+    // A0..A3 @0..24, x @32, y0..y3 @40..64, M0..M3 @72..84, K @88 = 92 B (padded 96 B).
+    if kernel == "gemv_q8_0_x4" || kernel.starts_with("gemv_q8_0_fast_x4_r") {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            read(32),
+            write(40),
+            write(48),
+            write(56),
+            write(64),
         ]);
     }
     // PeaceMaker HC8 E4M3/I8 mixer GEMMs (`hc8_wmma_pm_gfx1201`):
@@ -2412,6 +2487,14 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_w3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
             | "gemv_mq4g256v2p_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             | "gemv_mq4g256v2_moe_ninepath_d4"
@@ -2434,6 +2517,14 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_w3g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_w2g128_moe_ninepath_d4_gfx1201"
             | "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl3g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl4g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl34g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_gfx1201"
+            | "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_gfx1201"
             | "gemv_mq4g128v2p_moe_ninepath_d4_bf16rt_gfx1201"
     ) {
@@ -2470,6 +2561,14 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_w3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201"
             | "gemv_w2g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201"
+            | "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201"
+            | "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed_batched"
             | "gemv_mq4g256v2_moe_gate_up_k8_slots_gfx1100"
             | "gemm_mq4g256v2_moe_grouped_wmma_k2"
@@ -2519,6 +2618,30 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_w2_gate_up_nt2"
             | "qwen4_moe_ep_a8_w2_down_nt1"
             | "qwen4_moe_ep_a8_w2_down_nt2"
+            | "qwen4_moe_ep_a8_nl3_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl3_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl3_down_nt1"
+            | "qwen4_moe_ep_a8_nl3_down_nt2"
+            | "qwen4_moe_ep_a8_nl4_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl4_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl4_down_nt1"
+            | "qwen4_moe_ep_a8_nl4_down_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_down_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_down_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_down_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_down_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_nt2"
+            | "qwen4_moe_ep_a8_nl234_down_nt1"
+            | "qwen4_moe_ep_a8_nl234_down_nt2"
     ) {
         return Some(64);
     }
@@ -2539,7 +2662,22 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "qwen4_moe_ep_a8_w3_gate_up_rot_nt2"
             | "qwen4_moe_ep_a8_w2_gate_up_rot_nt1"
             | "qwen4_moe_ep_a8_w2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl3_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl3_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl4_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl4_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1"
+            | "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2"
     ) {
+        return Some(96);
+    }
+    if kernel == "gemv_q8_0_x4" || kernel.starts_with("gemv_q8_0_fast_x4_r") {
         return Some(96);
     }
     // PeaceMaker HC8 E4M3/I8 mixer GEMMs (`hc8_wmma_pm_gfx1201`): 48 B / 56 B.

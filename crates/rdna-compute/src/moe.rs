@@ -4301,6 +4301,34 @@ impl Gpu {
                 1usize,
                 32u32,
             ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
+            crate::Qwen4ExpertLayout::Nl34 => (
+                "gemv_nl34_moe_k8_gfx12",
+                kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
+            crate::Qwen4ExpertLayout::Nl234 => (
+                "gemv_nl234_moe_k8_gfx12",
+                kernels::GEMV_NL234_MOE_K8_GFX12_SRC,
+                "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+                1usize,
+                32u32,
+            ),
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 (module, src, func, rows_per_block, block_threads)
             }

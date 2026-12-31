@@ -156,11 +156,19 @@ struct SolveArgs {
     /// 5 = W5 planar symmetric (`s*(q-16)`), 6 = W6 planar symmetric (`s*(q-32)`).
     #[arg(long, default_value_t = 4)]
     bits: u8,
+    /// Use non-uniform Gaussian Lloyd-Max + G=16 u4 sub-scale planar codec (`NL3` 3.375 bpw
+    /// with `--bits 3`, `NL4` 4.375 bpw with `--bits 4`).
+    #[arg(long)]
+    nl: bool,
     /// Optional separate bit-width for `down_proj` (defaults to `--bits`). Enables
     /// asymmetric expert pairs such as `W2G256 + MQ4G128V2` (`--bits 2 --down-bits 4`)
-    /// or `W3G256 + MQ4G128V2` (`--bits 3 --down-bits 4`), solved jointly under one AWQ fold.
+    /// or `NL3G256 + NL4G128` (`--bits 3 --nl --down-bits 4 --down-nl`), solved jointly under one AWQ fold.
     #[arg(long)]
     down_bits: Option<u8>,
+    /// Use non-uniform G=16 NL3/NL4 codec for `down_proj` (defaults to `--nl` when `--down-bits`
+    /// is omitted, or `false` when `--down-bits` is explicitly set).
+    #[arg(long)]
+    down_nl: bool,
     /// Reuse already-solved `gate_up` codes and stored `f32` AWQ `alpha` from an existing codes
     /// directory (`DIR/L{LL}/E{EEE}.qxc`), rebuilding `sd` from that `alpha` and the train
     /// Hessian (within 1 ulp of the original fold) and solving only `down_proj`.
@@ -942,6 +950,514 @@ fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> Result
     })
 }
 
+// ─── Non-Uniform Gaussian Lloyd-Max + G=16 u4_shift (`NL2` / `NL3` / `NL4`) ──
+
+const NL2_I8: [i8; 4] = [-127, -38, 38, 127];
+const NL2_NORM: [f32; 4] = [-1.0, -38.0 / 127.0, 38.0 / 127.0, 1.0];
+const NL2_MIDS: [f32; 3] = [-82.5 / 127.0, 0.0, 82.5 / 127.0];
+
+const NL3_I8: [i8; 8] = [-125, -78, -44, -14, 14, 44, 78, 125];
+const NL3_NORM: [f32; 8] = [
+    -1.0,
+    -78.0 / 125.0,
+    -44.0 / 125.0,
+    -14.0 / 125.0,
+    14.0 / 125.0,
+    44.0 / 125.0,
+    78.0 / 125.0,
+    1.0,
+];
+const NL3_MIDS: [f32; 7] = [
+    -101.5 / 125.0,
+    -61.0 / 125.0,
+    -29.0 / 125.0,
+    0.0,
+    29.0 / 125.0,
+    61.0 / 125.0,
+    101.5 / 125.0,
+];
+
+const NL4_MAG_I8: [i8; 8] = [6, 18, 31, 44, 58, 75, 96, 127];
+const NL4_MAG_NORM: [f32; 8] = [
+    6.0 / 127.0,
+    18.0 / 127.0,
+    31.0 / 127.0,
+    44.0 / 127.0,
+    58.0 / 127.0,
+    75.0 / 127.0,
+    96.0 / 127.0,
+    1.0,
+];
+const NL4_MAG_MIDS: [f32; 7] = [
+    12.0 / 127.0,
+    24.5 / 127.0,
+    37.5 / 127.0,
+    51.0 / 127.0,
+    66.5 / 127.0,
+    85.5 / 127.0,
+    111.5 / 127.0,
+];
+
+#[inline]
+fn nl_centroid(code: u8, bits: u8) -> f32 {
+    if bits == 2 {
+        NL2_NORM[(code & 3) as usize]
+    } else if bits == 3 {
+        NL3_NORM[(code & 7) as usize]
+    } else {
+        let mag = NL4_MAG_NORM[(code & 7) as usize];
+        if (code & 8) != 0 {
+            -mag
+        } else {
+            mag
+        }
+    }
+}
+
+#[inline]
+fn nl_snap(x_norm: f32, bits: u8) -> (u8, f32) {
+    if bits == 2 {
+        let mut idx = 0usize;
+        while idx < 3 && x_norm > NL2_MIDS[idx] {
+            idx += 1;
+        }
+        (idx as u8, NL2_NORM[idx])
+    } else if bits == 3 {
+        let mut idx = 0usize;
+        while idx < 7 && x_norm > NL3_MIDS[idx] {
+            idx += 1;
+        }
+        (idx as u8, NL3_NORM[idx])
+    } else {
+        let neg = x_norm < 0.0;
+        let a = x_norm.abs();
+        let mut idx = 0usize;
+        while idx < 7 && a > NL4_MAG_MIDS[idx] {
+            idx += 1;
+        }
+        let mag = NL4_MAG_NORM[idx];
+        if neg {
+            ((idx as u8) | 8, -mag)
+        } else {
+            (idx as u8, mag)
+        }
+    }
+}
+
+/// Fit per-128 f16 super-scale + 8 x u4 G=16 sub-scales + non-uniform codes (RTN / initial grid).
+pub(crate) fn nl_grid_fit_pub(
+    w: &[f32],
+    rows: usize,
+    k: usize,
+    bits: u8,
+) -> (Vec<u16>, Vec<u32>, Vec<u8>) {
+    nl_grid_fit(w, rows, k, bits)
+}
+
+fn nl_grid_fit(w: &[f32], rows: usize, k: usize, bits: u8) -> (Vec<u16>, Vec<u32>, Vec<u8>) {
+    let groups = rows * k / GROUP;
+    let mut scales = vec![0u16; groups];
+    let mut subs = vec![0u32; groups];
+    let mut codes = vec![0u8; rows * k];
+    for g in 0..groups {
+        let gw = &w[g * GROUP..(g + 1) * GROUP];
+        let gcodes = &mut codes[g * GROUP..(g + 1) * GROUP];
+        // Step 1: per-16 continuous L2-optimal sub-scale fit (3 alternating Lloyd-Max steps).
+        let mut s_cont = [0.0f32; 8];
+        let mut s_max = 0.0f32;
+        for sg in 0..8 {
+            let sw = &gw[sg * 16..(sg + 1) * 16];
+            let amax = sw.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            if amax == 0.0 || !amax.is_finite() {
+                continue;
+            }
+            let mut s = amax
+                * match bits {
+                    2 => 0.80,
+                    3 => 0.90,
+                    _ => 0.95,
+                };
+            for _ in 0..3 {
+                let inv = 1.0 / s.max(1e-30);
+                let (mut num, mut den) = (0.0f32, 0.0f32);
+                for &v in sw {
+                    let (_, c) = nl_snap(v * inv, bits);
+                    num += v * c;
+                    den += c * c;
+                }
+                if den > 0.0 {
+                    let s_next = (num / den).max(1e-30);
+                    if s_next.is_finite() {
+                        s = s_next;
+                    }
+                }
+            }
+            s_cont[sg] = s;
+            if s > s_max {
+                s_max = s;
+            }
+        }
+        if s_max == 0.0 || !s_max.is_finite() {
+            continue;
+        }
+        // Step 2: quantize D_f16 and 8 x u4 sub-scales `(nib + 1) / 16` with local neighborhood
+        // L2 search + closed-form super-scale refit.
+        let mut d_bits = f32_to_f16(s_max);
+        let mut d = f16_to_f32(d_bits);
+        if !(d.is_finite() && d > 0.0) {
+            continue;
+        }
+        let mut nibs = [0u8; 8];
+        for sg in 0..8 {
+            nibs[sg] = (16.0 * s_cont[sg] / d - 1.0).round().clamp(0.0, 15.0) as u8;
+        }
+        for pass in 0..2 {
+            // Refine each sub-group's u4 nibble over {nib-1, nib, nib+1} by exact L2 error.
+            let mut num_d = 0.0f64;
+            let mut den_d = 0.0f64;
+            for sg in 0..8 {
+                let sw = &gw[sg * 16..(sg + 1) * 16];
+                let lo = nibs[sg].saturating_sub(1);
+                let hi = (nibs[sg] + 1).min(15);
+                let mut best_nib = nibs[sg];
+                let mut best_err = f64::INFINITY;
+                for cand in lo..=hi {
+                    let eff = d * f32::from(cand + 1) * (1.0 / 16.0);
+                    let inv = 1.0 / eff;
+                    let mut err = 0.0f64;
+                    for &v in sw {
+                        let (_, c) = nl_snap(v * inv, bits);
+                        let diff = f64::from(v) - f64::from(eff * c);
+                        err += diff * diff;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_nib = cand;
+                    }
+                }
+                nibs[sg] = best_nib;
+                let sub_f = f32::from(best_nib + 1) * (1.0 / 16.0);
+                let eff = d * sub_f;
+                let inv = 1.0 / eff;
+                for (i, &v) in sw.iter().enumerate() {
+                    let (code, c) = nl_snap(v * inv, bits);
+                    gcodes[sg * 16 + i] = code;
+                    let sc = f64::from(sub_f * c);
+                    num_d += f64::from(v) * sc;
+                    den_d += sc * sc;
+                }
+            }
+            if pass == 0 && den_d > 0.0 {
+                let prop = f32_to_f16((num_d / den_d).max(0.0) as f32);
+                let prop_f = f16_to_f32(prop);
+                if prop_f.is_finite() && prop_f > 0.0 {
+                    d_bits = prop;
+                    d = prop_f;
+                }
+            }
+        }
+        let mut sub_u4 = 0u32;
+        for sg in 0..8 {
+            sub_u4 |= u32::from(nibs[sg] & 15) << (4 * sg);
+        }
+        scales[g] = d_bits;
+        subs[g] = sub_u4;
+    }
+    (scales, subs, codes)
+}
+
+fn nl_dequant(scales: &[f32], subs: &[u32], codes: &[u8], bits: u8) -> Vec<f32> {
+    let mut out = vec![0.0f32; codes.len()];
+    let inv_norm = if bits == 3 {
+        1.0f32 / (16.0 * 125.0)
+    } else {
+        1.0f32 / (16.0 * 127.0)
+    };
+    for (((gc, go), &d), &sub_u4) in codes
+        .chunks_exact(GROUP)
+        .zip(out.chunks_exact_mut(GROUP))
+        .zip(scales)
+        .zip(subs)
+    {
+        if d == 0.0 {
+            continue;
+        }
+        let d_base = d * inv_norm;
+        for sg in 0..8 {
+            let mul = d_base * f32::from(((sub_u4 >> (4 * sg)) & 15) as u8 + 1);
+            let sc = &gc[sg * 16..(sg + 1) * 16];
+            let so = &mut go[sg * 16..(sg + 1) * 16];
+            if bits == 2 {
+                for (dst, &c) in so.iter_mut().zip(sc) {
+                    *dst = mul * f32::from(NL2_I8[(c & 3) as usize]);
+                }
+            } else if bits == 3 {
+                for (dst, &c) in so.iter_mut().zip(sc) {
+                    *dst = mul * f32::from(NL3_I8[(c & 7) as usize]);
+                }
+            } else {
+                for (dst, &c) in so.iter_mut().zip(sc) {
+                    let mag = f32::from(NL4_MAG_I8[(c & 7) as usize]);
+                    *dst = mul * if (c & 8) != 0 { -mag } else { mag };
+                }
+            }
+        }
+    }
+    out
+}
+
+fn gptq_solve_nl(
+    w: &[f32],
+    rows: usize,
+    k: usize,
+    scales: &[f32],
+    subs: &[u32],
+    perm: &[usize],
+    u: &Dense,
+    bits: u8,
+) -> Vec<u8> {
+    let groups = k / GROUP;
+    let mut codes = vec![0u8; rows * k];
+    let mut residual = Dense::zeros(rows, k);
+    for r in 0..rows {
+        let src = &w[r * k..(r + 1) * k];
+        for (j, &p) in perm.iter().enumerate() {
+            residual.data[r * k + j] = f64::from(src[p]);
+        }
+    }
+    let mut errors = vec![0.0f64; rows * GPTQ_BLOCK];
+    let mut start = 0;
+    while start < k {
+        let end = (start + GPTQ_BLOCK).min(k);
+        let width = end - start;
+        for r in 0..rows {
+            let row = &mut residual.data[r * k..(r + 1) * k];
+            let row_scales = &scales[r * groups..(r + 1) * groups];
+            let row_subs = &subs[r * groups..(r + 1) * groups];
+            for j in start..end {
+                let col = perm[j];
+                let grp = col / GROUP;
+                let sg = (col % GROUP) / 16;
+                let d = row_scales[grp];
+                let value = row[j];
+                let (code, quantized) = if d == 0.0 {
+                    (0u8, 0.0f64)
+                } else {
+                    let nib = ((row_subs[grp] >> (4 * sg)) & 15) as u8;
+                    let eff = d * f32::from(nib + 1) * (1.0 / 16.0);
+                    let (c, cent) = nl_snap((value as f32) / eff, bits);
+                    (c, f64::from(eff * cent))
+                };
+                let diag = u.at(j, j);
+                let error = (value - quantized) / diag;
+                errors[r * GPTQ_BLOCK + (j - start)] = error;
+                codes[r * k + col] = code;
+                let u_row = u.row(j);
+                for t in j + 1..end {
+                    row[t] -= error * u_row[t];
+                }
+            }
+        }
+        if end < k {
+            let tail = k - end;
+            let lhs = MatRef::from_row_major_slice(&errors, rows, GPTQ_BLOCK).subcols(0, width);
+            matmul(
+                residual.mat_mut().submatrix_mut(0, end, rows, tail),
+                Accum::Add,
+                lhs,
+                u.mat().submatrix(start, end, width, tail),
+                -1.0,
+                Par::Seq,
+            );
+        }
+        start = end;
+    }
+    codes
+}
+
+/// Hessian-optimal refit of per-128 f16 super-scale and 8 x u4 G=16 sub-scales for fixed codes.
+fn refit_scales_nl(
+    w: &[f32],
+    codes: &[u8],
+    cur_scales: &[u16],
+    cur_subs: &[u32],
+    rows: usize,
+    k: usize,
+    h: &Dense,
+    bits: u8,
+) -> (Vec<u16>, Vec<u32>) {
+    let groups = k / GROUP;
+    let mut out_scales = cur_scales.to_vec();
+    let mut out_subs = cur_subs.to_vec();
+    let mut q_sub = vec![0.0f64; rows * GROUP];
+    let mut block_h = Dense::zeros(GROUP, GROUP);
+    let mut weighted = vec![0.0f64; rows * GROUP];
+    let mut resid = vec![0.0f64; rows * GROUP];
+    let mut resid_h = vec![0.0f64; rows * GROUP];
+    for b in 0..groups {
+        for i in 0..GROUP {
+            block_h.data[i * GROUP..(i + 1) * GROUP]
+                .copy_from_slice(&h.row(b * GROUP + i)[b * GROUP..(b + 1) * GROUP]);
+        }
+        // 1. Update each G=16 sub-scale nibble using exact 128x128 block residual against H_b.
+        for r in 0..rows {
+            let idx = r * groups + b;
+            let d = f64::from(f16_to_f32(cur_scales[idx]));
+            let su = cur_subs[idx];
+            for c in 0..GROUP {
+                let sg = c / 16;
+                let nib = ((su >> (4 * sg)) & 15) as u8;
+                let cent = f64::from(nl_centroid(codes[r * k + b * GROUP + c], bits));
+                let qv = d * (f64::from(nib + 1) / 16.0) * cent;
+                resid[r * GROUP + c] = f64::from(w[r * k + b * GROUP + c]) - qv;
+            }
+        }
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut resid_h, rows, GROUP),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&resid, rows, GROUP),
+            block_h.mat(),
+            1.0,
+            Par::Seq,
+        );
+        for r in 0..rows {
+            let idx = r * groups + b;
+            let d = f64::from(f16_to_f32(cur_scales[idx]));
+            if cur_scales[idx] == 0 || d <= 0.0 {
+                continue;
+            }
+            let cur_su = cur_subs[idx];
+            let mut new_su = 0u32;
+            for sg in 0..8 {
+                let old_nib = ((cur_su >> (4 * sg)) & 15) as u8;
+                let a_old = d * (f64::from(old_nib + 1) / 16.0);
+                let base = sg * 16;
+                let mut cs = [0.0f64; 16];
+                for i in 0..16 {
+                    cs[i] = f64::from(nl_centroid(codes[r * k + b * GROUP + base + i], bits));
+                }
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for i in 0..16 {
+                    num += resid_h[r * GROUP + base + i] * cs[i];
+                    let hrow =
+                        &block_h.data[(base + i) * GROUP + base..(base + i) * GROUP + base + 16];
+                    let mut hc = 0.0f64;
+                    for j in 0..16 {
+                        hc += hrow[j] * cs[j];
+                    }
+                    den += cs[i] * hc;
+                }
+                let nib = if den > 1e-30 {
+                    let a_new = (a_old + num / den).max(0.0);
+                    (16.0 * a_new / d - 1.0).round().clamp(0.0, 15.0) as u8
+                } else {
+                    old_nib
+                };
+                new_su |= u32::from(nib & 15) << (4 * sg);
+            }
+            out_subs[idx] = new_su;
+        }
+        // 2. Closed-form Hessian super-scale refit for the updated sub-scales.
+        for r in 0..rows {
+            let su = out_subs[r * groups + b];
+            for c in 0..GROUP {
+                let sg = c / 16;
+                let nib = ((su >> (4 * sg)) & 15) as u8;
+                let cent = f64::from(nl_centroid(codes[r * k + b * GROUP + c], bits));
+                q_sub[r * GROUP + c] = (f64::from(nib + 1) / 16.0) * cent;
+            }
+        }
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut weighted, rows, GROUP),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&q_sub, rows, GROUP),
+            block_h.mat(),
+            1.0,
+            Par::Seq,
+        );
+        for r in 0..rows {
+            let idx = r * groups + b;
+            if cur_scales[idx] == 0 {
+                continue;
+            }
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for c in 0..GROUP {
+                let hc = weighted[r * GROUP + c];
+                num += f64::from(w[r * k + b * GROUP + c]) * hc;
+                den += q_sub[r * GROUP + c] * hc;
+            }
+            if den > 0.0 {
+                let proposal = (num / den).max(0.0) as f32;
+                let bits16 = f32_to_f16(proposal);
+                if f16_to_f32(bits16).is_finite() {
+                    out_scales[idx] = bits16;
+                }
+            }
+        }
+    }
+    (out_scales, out_subs)
+}
+
+struct Gptq3Nl {
+    scales: Vec<u16>,
+    subs: Vec<u32>,
+    codes: Vec<u8>,
+    refit_rounds: usize,
+}
+
+fn gptq3_matrix_nl(
+    w: &[f32],
+    rows: usize,
+    k: usize,
+    h: &Dense,
+    bits: u8,
+) -> Result<Gptq3Nl, String> {
+    let (mut scales, mut subs, _rtn_codes) = nl_grid_fit(w, rows, k, bits);
+    let perm = argsort_descending_diagonal(h);
+    let u = {
+        let permuted = permute_symmetric(h, &perm);
+        inverse_cholesky_upper(&permuted)?
+    };
+    let objective = |q: &[f32]| trace_form(&weighted_error(w, q, rows, None), rows, h);
+    let mut codes = gptq_solve_nl(w, rows, k, &scales_f32(&scales), &subs, &perm, &u, bits);
+    let mut score = objective(&nl_dequant(&scales_f32(&scales), &subs, &codes, bits));
+    let mut accepted = 0;
+    for round in 1..=MAX_REFIT_ROUNDS {
+        let (prop_scales, prop_subs) = refit_scales_nl(w, &codes, &scales, &subs, rows, k, h, bits);
+        let cand_codes = gptq_solve_nl(
+            w,
+            rows,
+            k,
+            &scales_f32(&prop_scales),
+            &prop_subs,
+            &perm,
+            &u,
+            bits,
+        );
+        let cand_score = objective(&nl_dequant(
+            &scales_f32(&prop_scales),
+            &prop_subs,
+            &cand_codes,
+            bits,
+        ));
+        if cand_score >= score {
+            break;
+        }
+        scales = prop_scales;
+        subs = prop_subs;
+        codes = cand_codes;
+        score = cand_score;
+        accepted = round;
+    }
+    Ok(Gptq3Nl {
+        scales,
+        subs,
+        codes,
+        refit_rounds: accepted,
+    })
+}
+
 // ─── AWQ ───────────────────────────────────────────────────────────────────
 
 /// `s = max(stat, 1e-12)^(alpha/2) / geomean`, as the kill screen's helper.
@@ -1049,7 +1565,9 @@ pub(crate) struct SolverConfig {
     pub(crate) alphas: Vec<f64>,
     pub(crate) awq_groups: bool,
     pub(crate) bits: u8,
+    pub(crate) nl: bool,
     pub(crate) down_bits: u8,
+    pub(crate) down_nl: bool,
 }
 
 /// The weights of one expert (BF16 source widened to f32).
@@ -1125,6 +1643,19 @@ pub(crate) fn rtn_record_with_codecs(
     gu_bits: u8,
     dn_bits: u8,
 ) -> Result<ExpertRecord, String> {
+    rtn_record_with_modes(layer, expert, weights, gu_bits, false, dn_bits, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rtn_record_with_modes(
+    layer: u32,
+    expert: u32,
+    weights: &ExpertWeights<'_>,
+    gu_bits: u8,
+    gu_nl: bool,
+    dn_bits: u8,
+    dn_nl: bool,
+) -> Result<ExpertRecord, String> {
     weights.check()?;
     let gate_rows = weights.gate_up_rows();
     let gate = rotate_rows(
@@ -1141,17 +1672,36 @@ pub(crate) fn rtn_record_with_codecs(
         DOWN_ROTATION,
         DOWN_SEEDS,
     );
-    let (gate_scales, gate_codes) = sym_grid_for_bits(&gate, gate_rows, weights.hidden, gu_bits);
-    let gate_up = pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, gu_bits)?;
-    let (down_scales, down_codes) =
-        sym_grid_for_bits(&down, weights.hidden, weights.inter, dn_bits);
-    let down_packed = pack_matrix(
-        weights.hidden,
-        weights.inter,
-        down_scales,
-        &down_codes,
-        dn_bits,
-    )?;
+    let gate_up = if gu_nl {
+        let (sc, su, co) = nl_grid_fit(&gate, gate_rows, weights.hidden, gu_bits);
+        match gu_bits {
+            2 => MatrixCodes::from_codes_nl2(gate_rows, weights.hidden, sc, &su, &co)?,
+            3 => MatrixCodes::from_codes_nl3(gate_rows, weights.hidden, sc, &su, &co)?,
+            _ => MatrixCodes::from_codes_nl4(gate_rows, weights.hidden, sc, &su, &co)?,
+        }
+    } else {
+        let (gate_scales, gate_codes) =
+            sym_grid_for_bits(&gate, gate_rows, weights.hidden, gu_bits);
+        pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes, gu_bits)?
+    };
+    let down_packed = if dn_nl {
+        let (sc, su, co) = nl_grid_fit(&down, weights.hidden, weights.inter, dn_bits);
+        match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(weights.hidden, weights.inter, sc, &su, &co)?,
+            3 => MatrixCodes::from_codes_nl3(weights.hidden, weights.inter, sc, &su, &co)?,
+            _ => MatrixCodes::from_codes_nl4(weights.hidden, weights.inter, sc, &su, &co)?,
+        }
+    } else {
+        let (down_scales, down_codes) =
+            sym_grid_for_bits(&down, weights.hidden, weights.inter, dn_bits);
+        pack_matrix(
+            weights.hidden,
+            weights.inter,
+            down_scales,
+            &down_codes,
+            dn_bits,
+        )?
+    };
     Ok(ExpertRecord {
         layer,
         expert,
@@ -1163,7 +1713,12 @@ pub(crate) fn rtn_record_with_codecs(
 }
 
 /// RTN `tr(E H E^T)` of unfolded weights, for the baseline column.
-fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense, bits: u8) -> f64 {
+fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense, bits: u8, nl: bool) -> f64 {
+    if nl {
+        let (scales, subs, codes) = nl_grid_fit(rotated, rows, k, bits);
+        let q = nl_dequant(&scales_f32(&scales), &subs, &codes, bits);
+        return trace_form(&weighted_error(rotated, &q, rows, None), rows, h);
+    }
     let (scales, codes) = sym_grid_for_bits(rotated, rows, k, bits);
     let q = dequant_for_bits(&scales_f32(&scales), &codes, bits);
     trace_form(&weighted_error(rotated, &q, rows, None), rows, h)
@@ -1177,6 +1732,7 @@ fn folded_down_objective(
     sd: &[f32],
     rotation: &Fwht,
     bits: u8,
+    nl: bool,
 ) -> f64 {
     let folded = fold_down(weights.down, weights.hidden, weights.inter, sd);
     let rotated = rotate_rows(
@@ -1188,7 +1744,7 @@ fn folded_down_objective(
     );
     let mut hessian = fold_hessian(h, sd);
     rotation.rotate_symmetric(&mut hessian);
-    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, bits)
+    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian, bits, nl)
 }
 
 /// The `up` projection RTN objective under an AWQ fold `sd`: `up` rows are divided by `sd`,
@@ -1199,6 +1755,7 @@ fn folded_up_objective(
     gate_h_rot: &Dense,
     sd: &[f32],
     gu_bits: u8,
+    gu_nl: bool,
 ) -> f64 {
     let (hidden, inter) = (weights.hidden, weights.inter);
     let mut folded_up = vec![0.0f32; inter * hidden];
@@ -1211,8 +1768,13 @@ fn folded_up_objective(
         }
     }
     let rotated = rotate_rows(&folded_up, inter, hidden, GATE_UP_ROTATION, GATE_UP_SEEDS);
-    let (scales, codes) = sym_grid_for_bits(&rotated, inter, hidden, gu_bits);
-    let q = dequant_for_bits(&scales_f32(&scales), &codes, gu_bits);
+    let q = if gu_nl {
+        let (scales, subs, codes) = nl_grid_fit(&rotated, inter, hidden, gu_bits);
+        nl_dequant(&scales_f32(&scales), &subs, &codes, gu_bits)
+    } else {
+        let (scales, codes) = sym_grid_for_bits(&rotated, inter, hidden, gu_bits);
+        dequant_for_bits(&scales_f32(&scales), &codes, gu_bits)
+    };
     let err = weighted_error(&rotated, &q, inter, Some(sd));
     trace_form(&err, inter, gate_h_rot)
 }
@@ -1233,8 +1795,10 @@ pub(crate) fn solve_expert(
     let down_rotation = Fwht::new(DOWN_ROTATION, DOWN_SEEDS);
 
     let gu_bits = config.bits;
+    let gu_nl = config.nl;
     let dn_bits = config.down_bits;
-    let asymmetric = gu_bits != dn_bits;
+    let dn_nl = config.down_nl;
+    let asymmetric = gu_bits != dn_bits || gu_nl != dn_nl;
 
     let mut gate_h = train.gate_up.clone();
     gate_rotation.rotate_symmetric(&mut gate_h);
@@ -1245,17 +1809,18 @@ pub(crate) fn solve_expert(
     // normalized sum of `up` and `down` relative errors so folding balances both projections.
     let (base_up, base_dn) = if asymmetric {
         let ones = vec![1.0f32; inter];
-        let u0 = folded_up_objective(weights, &gate_h, &ones, gu_bits).max(1e-30);
-        let d0 =
-            folded_down_objective(weights, &train.down, &ones, &down_rotation, dn_bits).max(1e-30);
+        let u0 = folded_up_objective(weights, &gate_h, &ones, gu_bits, gu_nl).max(1e-30);
+        let d0 = folded_down_objective(weights, &train.down, &ones, &down_rotation, dn_bits, dn_nl)
+            .max(1e-30);
         (u0, d0)
     } else {
         (1.0, 1.0)
     };
     let score_fold = |sd: &[f32]| -> f64 {
-        let dn_loss = folded_down_objective(weights, &train.down, sd, &down_rotation, dn_bits);
+        let dn_loss =
+            folded_down_objective(weights, &train.down, sd, &down_rotation, dn_bits, dn_nl);
         if asymmetric {
-            let up_loss = folded_up_objective(weights, &gate_h, sd, gu_bits);
+            let up_loss = folded_up_objective(weights, &gate_h, sd, gu_bits, gu_nl);
             (up_loss / base_up) + (dn_loss / base_dn)
         } else {
             dn_loss
@@ -1319,35 +1884,62 @@ pub(crate) fn solve_expert(
     let mut down_h = fold_hessian(&train.down, &sd);
     down_rotation.rotate_symmetric(&mut down_h);
 
-    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, gu_bits)?;
-    let gate_final = dequant_for_bits(
-        &scales_f32(&gate_solved.scales),
-        &gate_solved.codes,
-        gu_bits,
-    );
-    let gate_codes_packed = pack_matrix(
-        gate_rows,
-        hidden,
-        gate_solved.scales,
-        &gate_solved.codes,
-        gu_bits,
-    )?;
-    let gate_refit_rounds = gate_solved.refit_rounds;
-
-    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
-    let down_final = dequant_for_bits(
-        &scales_f32(&down_solved.scales),
-        &down_solved.codes,
-        dn_bits,
-    );
-    let down_codes_packed = pack_matrix(
-        hidden,
-        inter,
-        down_solved.scales,
-        &down_solved.codes,
-        dn_bits,
-    )?;
-    let down_refit_rounds = down_solved.refit_rounds;
+    let (gate_codes_packed, gate_final, gate_refit_rounds) = if gu_nl {
+        let s = gptq3_matrix_nl(&gate_rotated, gate_rows, hidden, &gate_h, gu_bits)?;
+        let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, gu_bits);
+        let mc = match gu_bits {
+            2 => MatrixCodes::from_codes_nl2(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(gate_rows, hidden, s.scales, &s.subs, &s.codes)?,
+        };
+        (mc, dq, s.refit_rounds)
+    } else {
+        let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h, gu_bits)?;
+        let gate_dq = dequant_for_bits(
+            &scales_f32(&gate_solved.scales),
+            &gate_solved.codes,
+            gu_bits,
+        );
+        (
+            pack_matrix(
+                gate_rows,
+                hidden,
+                gate_solved.scales,
+                &gate_solved.codes,
+                gu_bits,
+            )?,
+            gate_dq,
+            gate_solved.refit_rounds,
+        )
+    };
+    let (down_codes_packed, down_final, down_refit_rounds) = if dn_nl {
+        let s = gptq3_matrix_nl(&down_rotated, hidden, inter, &down_h, dn_bits)?;
+        let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, dn_bits);
+        let mc = match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?,
+        };
+        (mc, dq, s.refit_rounds)
+    } else {
+        let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
+        let down_dq = dequant_for_bits(
+            &scales_f32(&down_solved.scales),
+            &down_solved.codes,
+            dn_bits,
+        );
+        (
+            pack_matrix(
+                hidden,
+                inter,
+                down_solved.scales,
+                &down_solved.codes,
+                dn_bits,
+            )?,
+            down_dq,
+            down_solved.refit_rounds,
+        )
+    };
     drop(gate_h);
     drop(down_h);
 
@@ -1375,11 +1967,11 @@ pub(crate) fn solve_expert(
         down_rotation.rotate_symmetric(&mut down_folded);
         SplitObjectives {
             gate_up: Objective {
-                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, gu_bits),
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h, gu_bits, gu_nl),
                 final_: trace_form(&gate_error_final, gate_rows, &gate_h),
             },
             down: Objective {
-                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits),
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits, dn_nl),
                 final_: trace_form(&down_error_final, hidden, &down_folded),
             },
         }
@@ -1639,6 +2231,7 @@ fn solve_down_reusing_gate_up(
     weights: &ExpertWeights<'_>,
     train: &ExpertHessians,
     dn_bits: u8,
+    dn_nl: bool,
 ) -> Result<(ExpertRecord, ExpertReport), String> {
     weights.check()?;
     let (hidden, inter) = (weights.hidden, weights.inter);
@@ -1651,25 +2244,39 @@ fn solve_down_reusing_gate_up(
     let mut down_h = fold_hessian(&train.down, &sd);
     down_rotation.rotate_symmetric(&mut down_h);
 
-    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
-    let down_final = dequant_for_bits(
-        &scales_f32(&down_solved.scales),
-        &down_solved.codes,
-        dn_bits,
-    );
-    let down_codes_packed = pack_matrix(
-        hidden,
-        inter,
-        down_solved.scales,
-        &down_solved.codes,
-        dn_bits,
-    )?;
-    let down_refit_rounds = down_solved.refit_rounds;
+    let (down_codes_packed, down_final, down_refit_rounds) = if dn_nl {
+        let s = gptq3_matrix_nl(&down_rotated, hidden, inter, &down_h, dn_bits)?;
+        let dq = nl_dequant(&scales_f32(&s.scales), &s.subs, &s.codes, dn_bits);
+        let mc = match dn_bits {
+            2 => MatrixCodes::from_codes_nl2(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            3 => MatrixCodes::from_codes_nl3(hidden, inter, s.scales, &s.subs, &s.codes)?,
+            _ => MatrixCodes::from_codes_nl4(hidden, inter, s.scales, &s.subs, &s.codes)?,
+        };
+        (mc, dq, s.refit_rounds)
+    } else {
+        let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h, dn_bits)?;
+        let down_dq = dequant_for_bits(
+            &scales_f32(&down_solved.scales),
+            &down_solved.codes,
+            dn_bits,
+        );
+        (
+            pack_matrix(
+                hidden,
+                inter,
+                down_solved.scales,
+                &down_solved.codes,
+                dn_bits,
+            )?,
+            down_dq,
+            down_solved.refit_rounds,
+        )
+    };
     let unfolded_down = rotate_rows(weights.down, hidden, inter, DOWN_ROTATION, DOWN_SEEDS);
     let mut down_plain = train.down.clone();
     down_rotation.rotate_symmetric(&mut down_plain);
     let down_error_final = weighted_error(&down_rotated, &down_final, hidden, None);
-    let dn_rtn = rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits);
+    let dn_rtn = rtn_objective(&unfolded_down, hidden, inter, &down_plain, dn_bits, dn_nl);
     let dn_fin = trace_form(&down_error_final, hidden, &down_h);
     let record = ExpertRecord {
         layer: prior.layer,
@@ -1744,16 +2351,19 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
                 .map_err(|e| format!("read reuse record {}: {e}", prior_path.display()))?;
             let prior = ExpertRecord::decode(&prior_bytes)
                 .map_err(|e| format!("decode reuse record {}: {e}", prior_path.display()))?;
-            let expected_gu_codec =
-                crate::qwen4_expert_codes::MatrixCodec::from_bits(ctx.config.bits)?;
+            let expected_gu_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(
+                ctx.config.bits,
+                ctx.config.nl,
+            )?;
             let prior_gu_codec = prior.gate_up.codec();
             if prior_gu_codec != expected_gu_codec {
                 return Err(format!(
-                    "reuse record {} has {} gate_up, expected {} (--bits {})",
+                    "reuse record {} has {} gate_up, expected {} (--bits {} --nl={})",
                     prior_path.display(),
                     prior_gu_codec.name(),
                     expected_gu_codec.name(),
-                    ctx.config.bits
+                    ctx.config.bits,
+                    ctx.config.nl
                 ));
             }
             Some(prior)
@@ -1782,7 +2392,13 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
                 _ => None,
             };
             if let Some(prior) = prior_reuse.as_ref() {
-                return solve_down_reusing_gate_up(prior, &weights, &train, ctx.config.down_bits);
+                return solve_down_reusing_gate_up(
+                    prior,
+                    &weights,
+                    &train,
+                    ctx.config.down_bits,
+                    ctx.config.down_nl,
+                );
             }
             solve_expert(
                 layer as u32,
@@ -1806,12 +2422,14 @@ fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String
     let (record, report) = match solved {
         Some(done) => done,
         None => {
-            let record = rtn_record_with_codecs(
+            let record = rtn_record_with_modes(
                 layer as u32,
                 expert as u32,
                 &weights,
                 ctx.config.bits,
+                ctx.config.nl,
                 ctx.config.down_bits,
+                ctx.config.down_nl,
             )?;
             let report = ExpertReport {
                 status: RecordStatus::RtnFallback,
@@ -1866,10 +2484,26 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             args.bits
         ));
     }
+    if args.nl && !matches!(args.bits, 2 | 3 | 4) {
+        return Err(format!(
+            "--nl requires --bits 2, 3, or 4, got bits={}",
+            args.bits
+        ));
+    }
     let down_bits = args.down_bits.unwrap_or(args.bits);
     if !matches!(down_bits, 2 | 3 | 4 | 5 | 6) {
         return Err(format!(
             "--down-bits must be 2, 3, 4, 5, or 6, got {down_bits}"
+        ));
+    }
+    let down_nl = if args.down_bits.is_some() {
+        args.down_nl
+    } else {
+        args.nl || args.down_nl
+    };
+    if down_nl && !matches!(down_bits, 2 | 3 | 4) {
+        return Err(format!(
+            "--down-nl requires --down-bits 2, 3, or 4, got down_bits={down_bits}"
         ));
     }
     if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
@@ -1896,6 +2530,7 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             layer,
             &train.json_sha256,
             args.bits,
+            args.nl,
             args.awq_groups,
         )?;
     }
@@ -2001,7 +2636,9 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
             alphas: args.alphas.clone(),
             awq_groups: args.awq_groups,
             bits: args.bits,
+            nl: args.nl,
             down_bits,
+            down_nl,
         },
         train,
         test,
@@ -2013,8 +2650,10 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         out_dir: &args.out,
         reuse_gate_up: args.reuse_gate_up.as_deref(),
     };
-    let expected_gu_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits(args.bits)?;
-    let expected_dn_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits(down_bits)?;
+    let expected_gu_codec =
+        crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(args.bits, args.nl)?;
+    let expected_dn_codec =
+        crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(down_bits, down_nl)?;
     let mut pending = Vec::new();
     for &e in &selected {
         let rec_path = layer_dir.join(record_file_name(e));
@@ -2130,10 +2769,10 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
     };
     let train_run = &ctx.train;
     let (gu_format, down_format, grid_desc, qxc1_version) =
-        receipt_format_and_grid(args.bits, down_bits)?;
+        receipt_format_and_grid(args.bits, args.nl, down_bits, down_nl)?;
     let awq_score = if args.reuse_gate_up.is_some() {
         "reused alpha and gate_up from --reuse-gate-up"
-    } else if down_bits != args.bits {
+    } else if down_bits != args.bits || down_nl != args.nl {
         "asymmetric combined gate_up + down unfolded objective"
     } else {
         "train down quadratic form"
@@ -2151,14 +2790,18 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         "layer": layer,
         "experts": experts,
         "bits": args.bits,
+        "nl": args.nl,
         "down_bits": down_bits,
+        "down_nl": down_nl,
         "qxc1_version": qxc1_version,
         "gate_up": {"rows": 2 * inter, "k": hidden, "format": gu_format, "rotation": GATE_UP_ROTATION},
         "down": {"rows": hidden, "k": inter, "format": down_format, "rotation": DOWN_ROTATION},
         "grid": grid_desc,
         "method": {
             "bits": args.bits,
+            "nl": args.nl,
             "down_bits": down_bits,
+            "down_nl": down_nl,
             "reuse_gate_up": args.reuse_gate_up.is_some(),
             "awq": awq_desc,
             "awq_score": awq_score,
@@ -2198,16 +2841,21 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
 
 fn receipt_format_and_grid(
     gu_bits: u8,
+    gu_nl: bool,
     down_bits: u8,
+    down_nl: bool,
 ) -> Result<(&'static str, &'static str, String, u32), String> {
-    let gu_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits(gu_bits)?;
-    let dn_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits(down_bits)?;
+    let gu_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(gu_bits, gu_nl)?;
+    let dn_codec = crate::qwen4_expert_codes::MatrixCodec::from_bits_mode(down_bits, down_nl)?;
     let (gu_fmt, gu_zp) = match gu_codec {
         crate::qwen4_expert_codes::MatrixCodec::W2 => ("W2G256", "2-bit symmetric planar"),
         crate::qwen4_expert_codes::MatrixCodec::W3 => ("W3G256", "3-bit symmetric planar"),
         crate::qwen4_expert_codes::MatrixCodec::Mq4 => ("MQ4G256V2", "z = f16(-8 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W5 => ("W5G256", "z = f16(-16 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W6 => ("W6G256", "z = f16(-32 s)"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl2 => ("NL2G256", "2.375-bit NL2 G=16 planar"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl3 => ("NL3G256", "3.375-bit NL3 G=16 planar"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl4 => ("NL4G256", "4.375-bit NL4 G=16 planar"),
     };
     let (dn_fmt, dn_zp) = match dn_codec {
         crate::qwen4_expert_codes::MatrixCodec::W2 => ("W2G128", "2-bit symmetric planar"),
@@ -2215,6 +2863,9 @@ fn receipt_format_and_grid(
         crate::qwen4_expert_codes::MatrixCodec::Mq4 => ("MQ4G128V2", "z = f16(-8 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W5 => ("W5G128", "z = f16(-16 s)"),
         crate::qwen4_expert_codes::MatrixCodec::W6 => ("W6G128", "z = f16(-32 s)"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl2 => ("NL2G128", "2.375-bit NL2 G=16 planar"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl3 => ("NL3G128", "3.375-bit NL3 G=16 planar"),
+        crate::qwen4_expert_codes::MatrixCodec::Nl4 => ("NL4G128", "4.375-bit NL4 G=16 planar"),
     };
     let (grid, qxc1_version) = if gu_codec == dn_codec {
         let ver = match gu_codec {
@@ -2228,7 +2879,10 @@ fn receipt_format_and_grid(
                 crate::qwen4_expert_codes::RECORD_VERSION_W5
             }
             crate::qwen4_expert_codes::MatrixCodec::W3
-            | crate::qwen4_expert_codes::MatrixCodec::W2 => {
+            | crate::qwen4_expert_codes::MatrixCodec::W2
+            | crate::qwen4_expert_codes::MatrixCodec::Nl2
+            | crate::qwen4_expert_codes::MatrixCodec::Nl3
+            | crate::qwen4_expert_codes::MatrixCodec::Nl4 => {
                 crate::qwen4_expert_codes::RECORD_VERSION_MIXED
             }
         };
@@ -2252,6 +2906,7 @@ fn validate_reuse_layer_receipt(
     layer: usize,
     train_receipt_sha256: &str,
     expected_gu_bits: u8,
+    expected_gu_nl: bool,
     current_awq_groups: bool,
 ) -> Result<(), String> {
     if current_awq_groups {
@@ -2296,7 +2951,12 @@ fn validate_reuse_layer_receipt(
             receipt_path.display()
         ));
     }
-    let (expected_gu_fmt, _, _, _) = receipt_format_and_grid(expected_gu_bits, expected_gu_bits)?;
+    let (expected_gu_fmt, _, _, _) = receipt_format_and_grid(
+        expected_gu_bits,
+        expected_gu_nl,
+        expected_gu_bits,
+        expected_gu_nl,
+    )?;
     if let Some(prior_gu_bits) = prior["bits"]
         .as_u64()
         .or_else(|| prior["method"]["bits"].as_u64())

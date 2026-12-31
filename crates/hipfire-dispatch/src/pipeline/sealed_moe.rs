@@ -1296,15 +1296,59 @@ struct LiveMoeBinding {
 }
 
 /// The live gate/up and down buffer pointers of `experts`, in order.
+/// For `NL34` / `NL234` mixed-precision experts (recorded on the table's resource dtype),
+/// bits `[1:0]` carry the codec tag (`0` = NL3 54 B/128, `1` = NL4 70 B/128, `2` = NL2 38 B/128).
+fn live_entry_ptr(w: &LiveWeightIdentity, is_nl34: bool, is_nl234: bool) -> usize {
+    let nl3_bytes = w.m.saturating_mul(w.k / 128).saturating_mul(54);
+    let tag = if is_nl234 {
+        if w.buffer.byte_capacity > nl3_bytes {
+            1usize
+        } else if w.buffer.byte_capacity < nl3_bytes {
+            2usize
+        } else {
+            0usize
+        }
+    } else if is_nl34 && w.buffer.byte_capacity > nl3_bytes {
+        1usize
+    } else {
+        0usize
+    };
+    w.buffer.ptr | tag
+}
+
 fn live_entry_ptrs(
+    table: &ExpertTable,
     experts: &[(LiveWeightIdentity, LiveWeightIdentity)],
 ) -> (Box<[usize]>, Box<[usize]>) {
     (
         experts
             .iter()
-            .map(|(gate_up, _)| gate_up.buffer.ptr)
+            .enumerate()
+            .map(|(i, (gate_up, _))| {
+                let dt = table
+                    .experts
+                    .get(i)
+                    .and_then(|m| m.resources().gate_up())
+                    .map(|r| r.dtype());
+                live_entry_ptr(
+                    gate_up,
+                    dt.is_some_and(DType::is_nl34),
+                    dt.is_some_and(DType::is_nl234),
+                )
+            })
             .collect(),
-        experts.iter().map(|(_, down)| down.buffer.ptr).collect(),
+        experts
+            .iter()
+            .enumerate()
+            .map(|(i, (_, down))| {
+                let dt = table.experts.get(i).map(|m| m.resources().down().dtype());
+                live_entry_ptr(
+                    down,
+                    dt.is_some_and(DType::is_nl34),
+                    dt.is_some_and(DType::is_nl234),
+                )
+            })
+            .collect(),
     )
 }
 
@@ -5375,7 +5419,7 @@ fn build_live_binding(
         canonical.push('|');
         canonical.push_str(residency.stable_fingerprint());
     }
-    let (gate_up_entries, down_entries) = live_entry_ptrs(&live_experts);
+    let (gate_up_entries, down_entries) = live_entry_ptrs(table, &live_experts);
     if let Some(tier) = &tier {
         for index in 0..n_experts {
             if tier.gate_up_entries()[index] != gate_up_entries[index]
@@ -5631,7 +5675,7 @@ fn build_compact_live_binding(
         None => canonical.push_str("none;"),
     }
 
-    let (gate_up_entries, down_entries) = live_entry_ptrs(&live_experts);
+    let (gate_up_entries, down_entries) = live_entry_ptrs(table, &live_experts);
     Ok(LiveMoeBinding {
         table_identity: table.identity,
         table_ptr: table.experts.as_ptr() as usize,
@@ -6038,17 +6082,17 @@ fn validate_live_binding(
         // compare instead of a walk over every expert identity. The walk only
         // runs to name the first mismatch.
         if entries.gate_up != &live.gate_up_entries[..] || entries.down != &live.down_entries[..] {
-            for (index, (expected_gate_up, expected_down)) in live.experts.iter().enumerate() {
-                if entries.gate_up[index] != expected_gate_up.buffer.ptr {
+            for index in 0..live.experts.len() {
+                if entries.gate_up[index] != live.gate_up_entries[index] {
                     return Err(invalid(format!(
                         "expert {index} gate/up table entry {:x} does not point at its live tensor {:x}",
-                        entries.gate_up[index], expected_gate_up.buffer.ptr
+                        entries.gate_up[index], live.gate_up_entries[index]
                     )));
                 }
-                if entries.down[index] != expected_down.buffer.ptr {
+                if entries.down[index] != live.down_entries[index] {
                     return Err(invalid(format!(
                         "expert {index} down table entry {:x} does not point at its live tensor {:x}",
-                        entries.down[index], expected_down.buffer.ptr
+                        entries.down[index], live.down_entries[index]
                     )));
                 }
             }
@@ -6273,8 +6317,13 @@ fn validate_resource_header(
         }
     }
     let rows = checked_product(&shape[..shape.len() - 1], "expert source row count")?;
+    let min_row_stride = if dtype.is_nl234() {
+        (shape.last().copied().unwrap_or(0) / 128) * 38
+    } else {
+        row_stride
+    };
     let minimum = rows
-        .checked_mul(row_stride)
+        .checked_mul(min_row_stride)
         .ok_or_else(|| invalid(format!("expert source '{source_name}' row range overflows")))?;
     if encoded_bytes < minimum {
         return Err(invalid(format!(

@@ -8567,6 +8567,358 @@ impl Qwen4Bundle {
         self.spec_host_top1 = vec![0; top1_len];
         Ok(())
     }
+
+    /// Temporarily swap one layer's routed-expert `(gate_up, down)` runtime in VRAM
+    /// for in-place sensitivity probing (`qwen4_kld rco-probe`). Restores the original
+    /// layer and frees the temporary pointer tables before returning.
+    pub fn with_moe_layer_override<T>(
+        &mut self,
+        gpu: &mut Gpu,
+        layer: usize,
+        gate_up_override: Option<&GpuTensor>,
+        down_override: Option<&GpuTensor>,
+        f: impl FnOnce(&mut Self, &mut Gpu) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = match gate_up_override {
+            Some(t) => t,
+            None => self
+                .weights
+                .resident(&moe_w.experts_gate_up)
+                .map_err(|e| e.to_string())?,
+        };
+        let dn = match down_override {
+            Some(t) => t,
+            None => self
+                .weights
+                .resident(&moe_w.experts_down)
+                .map_err(|e| e.to_string())?,
+        };
+        let new_rt = crate::gpu_forward::Qwen4MoeLayerRuntime::from_moe_override(
+            gpu,
+            &self.weights,
+            moe_w,
+            layer,
+            &self.config,
+            gu,
+            dn,
+        )
+        .map_err(|e| e.to_string())?;
+        let old_rt = {
+            let exec = self
+                .execution
+                .as_mut()
+                .ok_or_else(|| "Qwen4Bundle execution is not initialized".to_string())?;
+            exec.moe[layer].replace(new_rt)
+        };
+        let result = f(self, gpu);
+        if let Some(exec) = self.execution.as_mut() {
+            let tmp = match old_rt {
+                Some(prev) => exec.moe[layer].replace(prev),
+                None => exec.moe[layer].take(),
+            };
+            if let Some(t) = tmp {
+                let _ = t.free_gpu(gpu);
+            }
+        }
+        result
+    }
+
+    /// Return the resident `(gate_up, down)` dtypes for trunk MoE `layer`.
+    pub fn moe_layer_dtypes(
+        &self,
+        layer: usize,
+    ) -> Result<(rdna_compute::DType, rdna_compute::DType), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        Ok((gu.dtype, dn.dtype))
+    }
+
+    /// If layer `layer` uses NL34 mixed per-expert precision, read its 256-bit
+    /// hot-expert mask `[u32; 8]` directly from the first 32 bytes of `experts_gate_up`.
+    pub fn moe_layer_nl34_mask(&self, gpu: &Gpu, layer: usize) -> Result<Option<[u32; 8]>, String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        if !gu.dtype.is_nl34() {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 32];
+        gpu.memcpy_dtoh_auto(&mut hdr, &gu.buf)
+            .map_err(|e| format!("read NL34 header L{layer:02}: {e}"))?;
+        let mut mask = [0u32; 8];
+        for w in 0..8 {
+            mask[w] = u32::from_le_bytes(hdr[w * 4..w * 4 + 4].try_into().unwrap());
+        }
+        Ok(Some(mask))
+    }
+
+    /// Snapshot the resident `(gate_up, down)` raw bytes of trunk MoE `layer` to host RAM.
+    pub fn snapshot_moe_layer_bytes(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        let mut gu_bytes = vec![0u8; gu.buf.size()];
+        gpu.memcpy_dtoh_auto(&mut gu_bytes, &gu.buf)
+            .map_err(|e| e.to_string())?;
+        let mut dn_bytes = vec![0u8; dn.buf.size()];
+        gpu.memcpy_dtoh_auto(&mut dn_bytes, &dn.buf)
+            .map_err(|e| e.to_string())?;
+        Ok((gu_bytes, dn_bytes))
+    }
+
+    /// Overwrite the resident `(gate_up, down)` tensors of trunk MoE `layer` in-place.
+    /// Requires exact byte-length match (same layout & NL34 hot mask), allocating zero extra VRAM.
+    pub fn overwrite_moe_layer_bytes(
+        &mut self,
+        gpu: &Gpu,
+        layer: usize,
+        gu_raw: &[u8],
+        dn_raw: &[u8],
+    ) -> Result<(), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gu = self
+            .weights
+            .resident(&moe_w.experts_gate_up)
+            .map_err(|e| e.to_string())?;
+        let dn = self
+            .weights
+            .resident(&moe_w.experts_down)
+            .map_err(|e| e.to_string())?;
+        if gu_raw.len() != gu.buf.size() {
+            return Err(format!(
+                "L{layer:02} gate_up overwrite size {} != resident {}",
+                gu_raw.len(),
+                gu.buf.size()
+            ));
+        }
+        if dn_raw.len() != dn.buf.size() {
+            return Err(format!(
+                "L{layer:02} down overwrite size {} != resident {}",
+                dn_raw.len(),
+                dn.buf.size()
+            ));
+        }
+        gpu.memcpy_htod_auto(&gu.buf, gu_raw)
+            .map_err(|e| format!("L{layer:02} gate_up h2d: {e}"))?;
+        gpu.memcpy_htod_auto(&dn.buf, dn_raw)
+            .map_err(|e| format!("L{layer:02} down h2d: {e}"))?;
+        Ok(())
+    }
+
+    /// Snapshot the resident BF16 `(gate, up, down, gate_scalar)` raw bytes of trunk MoE
+    /// `layer`'s `shared_expert` to host RAM.
+    pub fn snapshot_shared_expert_bytes(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let download = |tref: &crate::weights::TensorRef, name: &str| -> Result<Vec<u8>, String> {
+            let t = self.weights.resident(tref).map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; t.buf.size()];
+            gpu.memcpy_dtoh_auto(&mut raw, &t.buf)
+                .map_err(|e| format!("L{layer:02} shared {name} d2h: {e}"))?;
+            Ok(raw)
+        };
+        Ok((
+            download(&moe_w.shared_gate, "gate")?,
+            download(&moe_w.shared_up, "up")?,
+            download(&moe_w.shared_down, "down")?,
+            download(&moe_w.shared_gate_scalar, "gate_scalar")?,
+        ))
+    }
+
+    /// Overwrite the resident BF16 `shared_expert` tensors of trunk MoE `layer` in-place
+    /// and refresh any cached INT8 (`shared_i8`) and F16 (`fp16_shadow_cache`) shadows in-place.
+    /// Allocates zero extra VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn overwrite_shared_expert_bytes(
+        &mut self,
+        gpu: &mut Gpu,
+        layer: usize,
+        gate_raw: &[u8],
+        up_raw: &[u8],
+        down_raw: &[u8],
+        scalar_raw: &[u8],
+    ) -> Result<(), String> {
+        let moe_w = self
+            .weights
+            .layer_refs
+            .get(layer)
+            .and_then(|lr| lr.ffn.moe())
+            .ok_or_else(|| format!("layer {layer} has no MoE weights"))?;
+        let gate = self
+            .weights
+            .resident(&moe_w.shared_gate)
+            .map_err(|e| e.to_string())?;
+        let up = self
+            .weights
+            .resident(&moe_w.shared_up)
+            .map_err(|e| e.to_string())?;
+        let down = self
+            .weights
+            .resident(&moe_w.shared_down)
+            .map_err(|e| e.to_string())?;
+        let scalar = self
+            .weights
+            .resident(&moe_w.shared_gate_scalar)
+            .map_err(|e| e.to_string())?;
+        for (name, raw, t) in [
+            ("gate", gate_raw, gate),
+            ("up", up_raw, up),
+            ("down", down_raw, down),
+            ("gate_scalar", scalar_raw, scalar),
+        ] {
+            if raw.len() != t.buf.size() {
+                return Err(format!(
+                    "L{layer:02} shared {name} overwrite size {} != resident {}",
+                    raw.len(),
+                    t.buf.size()
+                ));
+            }
+            gpu.memcpy_htod_auto(&t.buf, raw)
+                .map_err(|e| format!("L{layer:02} shared {name} h2d: {e}"))?;
+        }
+        let shared_inter = self.config.shared_expert_intermediate_size;
+        let hidden = self.config.hidden_size;
+        if gpu.qwen4_shared_i8_enabled() {
+            let sw = rdna_compute::shared_i8::SharedI8Weights {
+                gate,
+                up,
+                down,
+                intermediate: shared_inter,
+                hidden,
+                down_rows: hidden,
+            };
+            gpu.refresh_shared_i8_shadow(&sw)
+                .map_err(|e| format!("L{layer:02} refresh_shared_i8_shadow: {e}"))?;
+        }
+        gpu.refresh_bf16_f16_shadow(gate, shared_inter, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(gate): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(up, shared_inter, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(up): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(down, hidden, shared_inter)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(down): {e}"))?;
+        gpu.refresh_bf16_f16_shadow(scalar, 1, hidden)
+            .map_err(|e| format!("L{layer:02} refresh_bf16_f16_shadow(scalar): {e}"))?;
+        Ok(())
+    }
+
+    /// Download the final residual streams `[rows, branches * hidden]` left in
+    /// `execution.scratch.streams` after `forward_chunk`, returning packed BF16 `u16`s.
+    pub fn download_final_streams_bf16(&self, gpu: &Gpu, rows: usize) -> Result<Vec<u16>, String> {
+        let exec = self
+            .execution
+            .as_ref()
+            .ok_or_else(|| "Qwen4Bundle execution is not initialized".to_string())?;
+        let wide = self.config.hidden_size * self.config.hc_count;
+        let elems = rows * wide;
+        let bf16_state = gpu.qwen4_bf16_streams(rows);
+        if bf16_state {
+            let mut raw = vec![0u8; elems * 2];
+            gpu.memcpy_dtoh_auto(&mut raw, &exec.scratch.streams.buf)
+                .map_err(|e| format!("download bf16 streams: {e}"))?;
+            let out: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Ok(out)
+        } else {
+            let mut raw = vec![0u8; elems * 4];
+            gpu.memcpy_dtoh_auto(&mut raw, &exec.scratch.streams.buf)
+                .map_err(|e| format!("download f32 streams: {e}"))?;
+            let out: Vec<u16> = raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let rounded = bits.wrapping_add(0x7FFF).wrapping_add((bits >> 16) & 1);
+                    (rounded >> 16) as u16
+                })
+                .collect();
+            Ok(out)
+        }
+    }
+
+    /// Dump resident `final_hyper` (`hc_norm`, `input_mix_down`, `input_mix_up`) and
+    /// `lm_head` raw device bytes into `out_dir` for external pure-HIP KL tuning.
+    pub fn dump_final_hyper_and_lm_head(
+        &self,
+        gpu: &Gpu,
+        out_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let roots = &self.weights.root;
+        let items: &[(&str, &crate::weights::TensorRef)] = &[
+            ("hc_norm.bf16", &roots.final_hyper.hc_norm),
+            ("w_down.bf16", &roots.final_hyper.input_mix_down),
+            ("w_up.bf16", &roots.final_hyper.input_mix_up),
+            ("lm_head.raw", &roots.lm_head),
+        ];
+        for (fname, tref) in items {
+            let t = self.weights.resident(tref).map_err(|e| e.to_string())?;
+            let mut raw = vec![0u8; t.buf.size()];
+            gpu.memcpy_dtoh_auto(&mut raw, &t.buf)
+                .map_err(|e| format!("download {fname}: {e}"))?;
+            std::fs::write(out_dir.join(fname), &raw).map_err(|e| format!("write {fname}: {e}"))?;
+            eprintln!(
+                "  dumped {fname}: dtype={:?} shape={:?} bytes={}",
+                t.dtype,
+                t.shape,
+                raw.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

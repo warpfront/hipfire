@@ -60,6 +60,14 @@ pub const EP_A8_W6_MODULE: &str = "qwen4_moe_ep_a8_w6_gfx12";
 pub const EP_A8_W5_MODULE: &str = "qwen4_moe_ep_a8_w5_gfx12";
 /// Module of the 2.125 bpw symmetric planar W2 (`W2G256` / `W2G128`) A8 MoE WMMA entries.
 pub const EP_A8_W2_MODULE: &str = "qwen4_moe_ep_a8_w2_gfx12";
+/// Module of the 3.375 bpw non-uniform G=16 planar NL3 (`NL3G256` / `NL3G128`) A8 MoE WMMA entries.
+pub const EP_A8_NL3_MODULE: &str = "qwen4_moe_ep_a8_nl3_gfx12";
+/// Module of the 4.375 bpw non-uniform G=16 planar NL4 (`NL4G256` / `NL4G128`) A8 MoE WMMA entries.
+pub const EP_A8_NL4_MODULE: &str = "qwen4_moe_ep_a8_nl4_gfx12";
+/// Module of the 2.375 bpw non-uniform G=16 planar NL2 (`NL234` tag==2) A8 MoE WMMA entries.
+pub const EP_A8_NL2_MODULE: &str = "qwen4_moe_ep_a8_nl2_gfx12";
+/// Module of the single-pass 3-tier mixed NL2/NL3/NL4 (`NL34`/`NL234`) A8 MoE WMMA entries.
+pub const EP_A8_NL234_MODULE: &str = "qwen4_moe_ep_a8_nl234_gfx12";
 
 /// Developer kill switch for the optimized fused gate/up + rotate128 + b128 down A8 route
 /// (`=0` disables for A/B comparison against the legacy unfused A8 chain; default on).
@@ -257,6 +265,149 @@ pub fn ep_a8_w2_down_symbol(nt: usize) -> Option<&'static str> {
     Some(match nt {
         1 => "qwen4_moe_ep_a8_w2_down_nt1",
         2 => "qwen4_moe_ep_a8_w2_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_nl3_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar unfused gate/up entry.
+pub fn ep_a8_nl3_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL3 planar down entry.
+pub fn ep_a8_nl3_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl3_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl3_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar fused gate/up + rotate128 entry.
+pub fn ep_a8_nl4_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar unfused gate/up entry.
+pub fn ep_a8_nl4_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_gate_up_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbols of the NL34 mixed cold (bit-0 == 0, NL3) and hot (bit-0 == 1, NL4) entries.
+pub fn ep_a8_nl34_cold_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_cold_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl34_hot_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_hot_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl34_cold_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_cold_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_cold_gate_up_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl34_hot_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_hot_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_hot_gate_up_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl34_cold_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_cold_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_cold_down_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl34_hot_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl34_hot_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl34_hot_down_nt2",
+        _ => return None,
+    })
+}
+/// Symbols of the NL234 cold-NL2 pass (bits [1:0] == 2, 2.375 bpw NL2).
+pub fn ep_a8_nl234_nl2_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_nl2_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl234_nl2_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_nl2_gate_up_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl234_nl2_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_nl2_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_nl2_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbols of the single-pass 3-tier mixed NL34/NL234 A8 MoE WMMA entries (dispatches on pointer tag).
+pub fn ep_a8_nl234_gate_up_rot_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_gate_up_rot_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_gate_up_rot_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl234_gate_up_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_gate_up_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_gate_up_nt2",
+        _ => return None,
+    })
+}
+pub fn ep_a8_nl234_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl234_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl234_down_nt2",
+        _ => return None,
+    })
+}
+
+/// Symbol of the NL4 planar down entry.
+pub fn ep_a8_nl4_down_symbol(nt: usize) -> Option<&'static str> {
+    Some(match nt {
+        1 => "qwen4_moe_ep_a8_nl4_down_nt1",
+        2 => "qwen4_moe_ep_a8_nl4_down_nt2",
         _ => return None,
     })
 }
@@ -584,14 +735,24 @@ impl Gpu {
         for (k, n) in ep_a8_reserve_shapes(max_rows, k_top, hidden, intermediate) {
             self.reserve_int8_mmq(k, n)?;
         }
-        // X8c: the rotate-fold gate/up launch (glue fold sub-fold `c`, wide-verify rows
-        // only) writes its down sidecar to a dedicated buffer: reserve it for the largest wide-verify
-        // chain now, so no decode step grows it.
+        // X8c: the rotate-fold gate/up launch writes its down sidecar to a dedicated buffer:
+        // keep the wide-verify bound on MQ4/W* (leaving the audited MQ4 VRAM reserve census
+        // unchanged), and reserve the full prefill chunk (`max_rows * k_top`) on NL3/NL4/NL34/
+        // NL234 loads (which always run the A8 chain for prefill, unlocking fused `gate_up_rot`
+        // and avoiding the BF16 VRAM round-trip + standalone `qwen4_moe_rotate128_i8`).
         if gu_a8_enabled(&self.arch) && intermediate % 128 == 0 {
-            self.reserve_int8_mmq_down(
-                intermediate,
-                crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS.saturating_mul(k_top),
-            )?;
+            let down_rows = if matches!(
+                self.expert_layout,
+                crate::Qwen4ExpertLayout::Nl3
+                    | crate::Qwen4ExpertLayout::Nl4
+                    | crate::Qwen4ExpertLayout::Nl34
+                    | crate::Qwen4ExpertLayout::Nl234
+            ) {
+                max_rows
+            } else {
+                crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS
+            };
+            self.reserve_int8_mmq_down(intermediate, down_rows.saturating_mul(k_top))?;
         }
         // Everything the chain would otherwise compile, load or upload on first use (module
         // builds, the FWHT sign tables) happens here, never inside a Redline recording window.
@@ -646,21 +807,26 @@ impl Gpu {
             has_layout(crate::Qwen4ExpertLayout::W5),
             has_layout(crate::Qwen4ExpertLayout::W6),
             has_layout(crate::Qwen4ExpertLayout::W2),
+            has_layout(crate::Qwen4ExpertLayout::Nl3),
+            has_layout(crate::Qwen4ExpertLayout::Nl4),
         )?;
         self.prewarm_moe_down_combine()
     }
 
-    /// Prewarm non-MQ4 routed-expert A8 WMMA and K8 GEMV modules (`W3`/`W5`/`W6`/`W2`) from
+    /// Prewarm non-MQ4 routed-expert A8 WMMA and K8 GEMV modules (`W3`/`W5`/`W6`/`W2`/`NL3`/`NL4`) from
     /// the layer dtypes actually present in the model (including hybrid/asymmetric loads where
     /// uniform device flags are false). Exact gfx1201 only.
+    #[allow(clippy::too_many_arguments)]
     pub fn prewarm_qwen4_moe_non_mq4_experts(
         &mut self,
         w3: bool,
         w5: bool,
         w6: bool,
         w2: bool,
+        nl3: bool,
+        nl4: bool,
     ) -> HipResult<()> {
-        if !self.arch_caps.is_gfx1201() || (!w3 && !w5 && !w6 && !w2) {
+        if !self.arch_caps.is_gfx1201() || (!w3 && !w5 && !w6 && !w2 && !nl3 && !nl4) {
             return Ok(());
         }
         self.bind_thread()?;
@@ -776,6 +942,109 @@ impl Gpu {
                 self.ensure_kernel(
                     "gemv_w2_moe_k8_gfx12",
                     kernels::GEMV_W2_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if nl3 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_nl3_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_rot)?;
+                let f_gu = ep_a8_nl3_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_nl3_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl3 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl3g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl3g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl3_moe_k8_gfx12",
+                    kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if nl4 {
+            for nt in EP_A8_GATE_UP_NTS {
+                let f_rot = ep_a8_nl4_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 gate/up rot tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_rot)?;
+                let f_gu = ep_a8_nl4_gate_up_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_gu)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f_dn = ep_a8_nl4_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl4 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f_dn)?;
+            }
+            for func in [
+                "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl4g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl4g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl4_moe_k8_gfx12",
+                    kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+        }
+        if nl3 && nl4 {
+            for nt in EP_A8_GATE_UP_NTS {
+                for f in [
+                    ep_a8_nl234_gate_up_rot_symbol(nt),
+                    ep_a8_nl234_gate_up_symbol(nt),
+                ] {
+                    let f =
+                        f.ok_or_else(|| err("prewarm: unbuilt nl234 gate/up tile-run width"))?;
+                    self.ensure_kernel(EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)?;
+                }
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let f = ep_a8_nl234_down_symbol(nt)
+                    .ok_or_else(|| err("prewarm: unbuilt nl234 down tile-run width"))?;
+                self.ensure_kernel(EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)?;
+            }
+            for func in [
+                "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl34g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl34g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl34_moe_k8_gfx12",
+                    kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                    func,
+                )?;
+            }
+            for func in [
+                "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201",
+                "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201",
+                "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201",
+                "gemv_nl234g128_moe_ninepath_d4_gfx1201",
+                "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201",
+                "gemv_nl234g128_moe_down_top10_indexed_batched_expanded_gfx1201",
+            ] {
+                self.ensure_kernel(
+                    "gemv_nl234_moe_k8_gfx12",
+                    kernels::GEMV_NL234_MOE_K8_GFX12_SRC,
                     func,
                 )?;
             }
@@ -1081,12 +1350,29 @@ impl Gpu {
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
             }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = ep_a8_nl3_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = ep_a8_nl4_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl34 | crate::Qwen4ExpertLayout::Nl234 => {
+                let f = ep_a8_nl234_gate_up_rot_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)
+            }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = ep_a8_opt_gate_up_rot_symbol(planar, nt)
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
             }
         };
+        let second_pass: Option<&'static str> = None;
+        let third_pass: Option<&'static str> = None;
         self.ensure_kernel(module, src, func)?;
         self.scratch.int8_mmq_down_pending = None;
         let reservation = self.reserve_int8_mmq_down(m / 2, total_slots)?;
@@ -1158,6 +1444,52 @@ impl Gpu {
             b.push_i32(lv);
             b
         });
+        let result = match (result, second_pass) {
+            (Ok(()), Some(f2)) => {
+                self.launch_maybe_blob(f2, grid, [256, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(dp);
+                    b.push_ptr(s1);
+                    b.push_ptr(s2);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b.push_i32(lv);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
+        let result = match (result, third_pass) {
+            (Ok(()), Some(f3)) => {
+                self.launch_maybe_blob(f3, grid, [256, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(dp);
+                    b.push_ptr(s1);
+                    b.push_ptr(s2);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b.push_i32(lv);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -1225,12 +1557,29 @@ impl Gpu {
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
             }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = ep_a8_nl3_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = ep_a8_nl4_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl34 | crate::Qwen4ExpertLayout::Nl234 => {
+                let f = ep_a8_nl234_down_symbol(nt)
+                    .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
+                (EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)
+            }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = ep_a8_opt_down_symbol(planar, nt)
                     .ok_or_else(|| err(&format!("{WHAT}: unbuilt tile-run width")))?;
                 (EP_A8_OPT_MODULE, kernels::QWEN4_MOE_EP_A8_OPT_SRC, f)
             }
         };
+        let second_pass: Option<&'static str> = None;
+        let third_pass: Option<&'static str> = None;
         self.ensure_kernel(module, src, func)?;
         let ep = ptrs.buf.as_ptr();
         let tp = tiles.buf.as_ptr();
@@ -1285,6 +1634,46 @@ impl Gpu {
             b.push_i32(nev);
             b
         });
+        let result = match (result, second_pass) {
+            (Ok(()), Some(f2)) => {
+                self.launch_maybe_blob(f2, grid, [128, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(yp);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
+        let result = match (result, third_pass) {
+            (Ok(()), Some(f3)) => {
+                self.launch_maybe_blob(f3, grid, [128, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(yp);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -1526,6 +1915,33 @@ impl Gpu {
                 .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
                 (EP_A8_W2_MODULE, kernels::QWEN4_MOE_EP_A8_W2_SRC, f)
             }
+            crate::Qwen4ExpertLayout::Nl3 => {
+                let f = if down {
+                    ep_a8_nl3_down_symbol(nt)
+                } else {
+                    ep_a8_nl3_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_NL3_MODULE, kernels::QWEN4_MOE_EP_A8_NL3_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl4 => {
+                let f = if down {
+                    ep_a8_nl4_down_symbol(nt)
+                } else {
+                    ep_a8_nl4_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_NL4_MODULE, kernels::QWEN4_MOE_EP_A8_NL4_SRC, f)
+            }
+            crate::Qwen4ExpertLayout::Nl34 | crate::Qwen4ExpertLayout::Nl234 => {
+                let f = if down {
+                    ep_a8_nl234_down_symbol(nt)
+                } else {
+                    ep_a8_nl234_gate_up_symbol(nt)
+                }
+                .ok_or_else(|| err(&format!("{what}: unbuilt tile-run width")))?;
+                (EP_A8_NL234_MODULE, kernels::QWEN4_MOE_EP_A8_NL234_SRC, f)
+            }
             crate::Qwen4ExpertLayout::Mq4 | crate::Qwen4ExpertLayout::Mq4Planar => {
                 let f = if down {
                     ep_a8_down_symbol(planar, nt)
@@ -1536,6 +1952,8 @@ impl Gpu {
                 (EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, f)
             }
         };
+        let second_pass: Option<&'static str> = None;
+        let third_pass: Option<&'static str> = None;
         self.ensure_kernel(module, src, func)?;
         let ep = ptrs.buf.as_ptr();
         let tp = tiles.buf.as_ptr();
@@ -1598,6 +2016,46 @@ impl Gpu {
             b.push_i32(nev);
             b
         });
+        let result = match (result, second_pass) {
+            (Ok(()), Some(f2)) => {
+                self.launch_maybe_blob(f2, grid, [128, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(yp);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
+        let result = match (result, third_pass) {
+            (Ok(()), Some(f3)) => {
+                self.launch_maybe_blob(f3, grid, [128, 1, 1], 0, &mut params, || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ep);
+                    b.push_ptr(tp);
+                    b.push_ptr(sp);
+                    b.push_ptr(xp);
+                    b.push_ptr(yp);
+                    b.push_i32(mv);
+                    b.push_i32(kv);
+                    b.push_i32(dv);
+                    b.push_i32(mt);
+                    b.push_i32(xs);
+                    b.push_i32(nev);
+                    b
+                })
+            }
+            (r, _) => r,
+        };
         if let Some(t) = timer {
             t.finish(&self.hip);
         }

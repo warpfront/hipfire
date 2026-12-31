@@ -2819,21 +2819,26 @@ fn qwen4_residency_first_arch_eligible(
 }
 
 /// Label for a non-MQ4 planar expert codec that requires VRAM residency (`W3` qt=60/61,
-/// `W6` qt=62/63, `W5` qt=64/65, `W2` qt=66/67).
+/// `W6` qt=62/63, `W5` qt=64/65, `W2` qt=66/67, `NL3` qt=68/69, `NL4` qt=70/71, `NL34` qt=72/73,
+/// `NL234` qt=74/75).
 fn qwen4_non_mq4_expert_codec(quant_type: Option<u8>) -> Option<&'static str> {
     match quant_type {
         Some(60 | 61) => Some("W3"),
         Some(62 | 63) => Some("W6"),
         Some(64 | 65) => Some("W5"),
         Some(66 | 67) => Some("W2"),
+        Some(68 | 69) => Some("NL3"),
+        Some(70 | 71) => Some("NL4"),
+        Some(72 | 73) => Some("NL34"),
+        Some(74 | 75) => Some("NL234"),
         _ => None,
     }
 }
 
-/// If any native MTP routed expert uses a non-MQ4 planar codec (`W3`/`W6`/`W5`/`W2`),
-/// return its codec label regardless of current residency. Under whole-layer host-mapped placement
-/// (where MTP head experts are always moved to host RAM), native MTP must be declined and trunk
-/// placement replanned without the MTP reserve.
+/// If any native MTP routed expert uses a non-MQ4 planar codec (`W3`/`W6`/`W5`/`W2`/`NL3`/`NL4`/
+/// `NL34`/`NL234`), return its codec label regardless of current residency. Under whole-layer
+/// host-mapped placement (where MTP head experts are always moved to host RAM), native MTP must be
+/// declined and trunk placement replanned without the MTP reserve.
 fn qwen4_mtp_non_mq4_codec(
     entries: &[hipfire_runtime::weight_manifest::WeightEntry],
     quant_type_of: impl Fn(&str) -> Option<u8>,
@@ -2853,8 +2858,8 @@ fn qwen4_mtp_non_mq4_codec(
 }
 
 /// If any host-mapped native MTP routed expert uses a non-MQ4 planar codec
-/// (`W3`/`W6`/`W5`/`W2`), return its codec label so the loader can decline native MTP with a
-/// log line instead of failing the whole model load in `attach_mtp`.
+/// (`W3`/`W6`/`W5`/`W2`/`NL3`/`NL4`/`NL34`/`NL234`), return its codec label so the loader can
+/// decline native MTP with a log line instead of failing the whole model load in `attach_mtp`.
 fn qwen4_mtp_host_mapped_non_mq4(
     entries: &[hipfire_runtime::weight_manifest::WeightEntry],
     quant_type_of: impl Fn(&str) -> Option<u8>,

@@ -213,6 +213,37 @@ impl Gpu {
         Ok((gu_ptr, dn_ptr))
     }
 
+    /// Rebuild an existing shared-expert INT8 shadow in place after its BF16 source weights
+    /// were overwritten in place (diagnostic / greedy-gate tool only). No-op if not cached.
+    pub fn refresh_shared_i8_shadow(&mut self, w: &SharedI8Weights<'_>) -> HipResult<()> {
+        self.bind_thread()?;
+        Self::shared_i8_check_weights(w)?;
+        let key = w.gate.buf.as_ptr() as usize;
+        let dsts = if let Some(state) = self.shadow_borrow.as_ref() {
+            state
+                .i8_lookup(key, w.intermediate, w.hidden, w.down_rows)
+                .ok()
+                .map(|(gu, dn)| (gu as *mut c_void, dn as *mut c_void))
+        } else {
+            self.shared_i8_shadows
+                .get(&key)
+                .map(|s| (s.gate_up.buf.as_ptr(), s.down.buf.as_ptr()))
+        };
+        if let Some((gu_dst, dn_dst)) = dsts {
+            self.shared_i8_build_planes(
+                w.gate.buf.as_ptr(),
+                w.up.buf.as_ptr(),
+                w.down.buf.as_ptr(),
+                w.intermediate,
+                w.hidden,
+                w.down_rows,
+                gu_dst,
+                dn_dst,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Quantize one layer's BF16 shared-expert weights into the INT8 planes at
     /// `gu_dst` / `dn_dst` (caller-owned; sized by [`shared_i8_shadow_plane_bytes`]) on the
     /// current stream. Shared by the lazy builder and the borrowed-region rebuild.

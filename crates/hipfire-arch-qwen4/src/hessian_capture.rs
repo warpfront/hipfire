@@ -862,6 +862,12 @@ impl HessianCapture {
         Ok(())
     }
 
+    /// Whether this capture needs the SwiGLU tap (false for raw `acts` capture, which only
+    /// reads `hc_mixed`, `topk_indices`, and `topk_weights` and can run on the native A8 route).
+    pub fn needs_swiglu_tap(&self) -> bool {
+        !lock(&self.inner).cfg.weights.acts()
+    }
+
     /// Install the SwiGLU tap on this thread until the guard drops.
     pub fn install_tap(&self) -> Result<SwigluTapGuard, String> {
         install_swiglu_tap(Box::new(CaptureTap {

@@ -522,6 +522,31 @@ fn q8_0_fast_symbol(rows: usize) -> Option<&'static str> {
         .copied()
 }
 
+/// `gemv_q8_0_fast_x4_r2` ..= `_r16` (index `rows - 2`): 4-matrix fused twins of `gemv_q8_0_fast_r*`.
+const Q8_0_FAST_X4_SYMBOLS: [&str; Q8_0_ROWS_EXACT_KERNELS - 1] = [
+    "gemv_q8_0_fast_x4_r2",
+    "gemv_q8_0_fast_x4_r3",
+    "gemv_q8_0_fast_x4_r4",
+    "gemv_q8_0_fast_x4_r5",
+    "gemv_q8_0_fast_x4_r6",
+    "gemv_q8_0_fast_x4_r7",
+    "gemv_q8_0_fast_x4_r8",
+    "gemv_q8_0_fast_x4_r9",
+    "gemv_q8_0_fast_x4_r10",
+    "gemv_q8_0_fast_x4_r11",
+    "gemv_q8_0_fast_x4_r12",
+    "gemv_q8_0_fast_x4_r13",
+    "gemv_q8_0_fast_x4_r14",
+    "gemv_q8_0_fast_x4_r15",
+    "gemv_q8_0_fast_x4_r16",
+];
+
+fn q8_0_fast_x4_symbol(rows: usize) -> Option<&'static str> {
+    rows.checked_sub(2)
+        .and_then(|i| Q8_0_FAST_X4_SYMBOLS.get(i))
+        .copied()
+}
+
 /// `gemv_q8_0_wide_rows_exact_r1` ..= `_r16` (index `rows - 1`).
 const Q8_0_WIDE_ROWS_EXACT_SYMBOLS: [&str; Q8_0_ROWS_EXACT_KERNELS] = [
     "gemv_q8_0_wide_rows_exact_r1",
@@ -17091,6 +17116,42 @@ impl Gpu {
                     "gemv_w2g256_moe_gate_up_k8_indexed_gfx1201"
                 },
             ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl3g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl4g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl34 => (
+                "gemv_nl34_moe_k8_gfx12",
+                kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl34g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl34g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl234 => (
+                "gemv_nl234_moe_k8_gfx12",
+                kernels::GEMV_NL234_MOE_K8_GFX12_SRC,
+                if bf16rt {
+                    "gemv_nl234g256_moe_gate_up_k8_indexed_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl234g256_moe_gate_up_k8_indexed_gfx1201"
+                },
+            ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
                 "gemv_mq4p_moe_k8_gfx12",
                 kernels::GEMV_MQ4P_MOE_K8_GFX12_SRC,
@@ -17438,6 +17499,26 @@ impl Gpu {
                 "gemv_w2_moe_k8_gfx12",
                 kernels::GEMV_W2_MOE_K8_GFX12_SRC,
                 "gemv_w2g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                "gemv_nl3g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                "gemv_nl4g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl34 => (
+                "gemv_nl34_moe_k8_gfx12",
+                kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                "gemv_nl34g256_moe_gate_up_k8_indexed_batched_gfx1201",
+            ),
+            crate::Qwen4ExpertLayout::Nl234 => (
+                "gemv_nl234_moe_k8_gfx12",
+                kernels::GEMV_NL234_MOE_K8_GFX12_SRC,
+                "gemv_nl234g256_moe_gate_up_k8_indexed_batched_gfx1201",
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
                 "gemv_mq4g256v2p_moe_gate_up_k8_indexed_batched",
@@ -18758,6 +18839,42 @@ impl Gpu {
                     "gemv_w2g128_moe_ninepath_d4_bf16rt_gfx1201"
                 } else {
                     "gemv_w2g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl3 => (
+                "gemv_nl3_moe_k8_gfx12",
+                kernels::GEMV_NL3_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl3g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl3g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl4 => (
+                "gemv_nl4_moe_k8_gfx12",
+                kernels::GEMV_NL4_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl4g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl4g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl34 => (
+                "gemv_nl34_moe_k8_gfx12",
+                kernels::GEMV_NL34_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl34g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl34g128_moe_ninepath_d4_gfx1201"
+                },
+            ),
+            crate::Qwen4ExpertLayout::Nl234 => (
+                "gemv_nl234_moe_k8_gfx12",
+                kernels::GEMV_NL234_MOE_K8_GFX12_SRC,
+                if func.contains("bf16rt") {
+                    "gemv_nl234g128_moe_ninepath_d4_bf16rt_gfx1201"
+                } else {
+                    "gemv_nl234g128_moe_ninepath_d4_gfx1201"
                 },
             ),
             crate::Qwen4ExpertLayout::Mq4Planar => (
@@ -20336,6 +20453,182 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+
+    /// Multi-projection (up to 4) fused Q8_0 decode GEMV (`rows == 1`, `K > 1536`,
+    /// bit-identical to four separate `gemv_q8_0` launches). Unused slots carry `m = 0`.
+    pub fn gemv_q8_0_x4(
+        &mut self,
+        parts: [(&GpuTensor, &GpuTensor, usize); 4],
+        x: &GpuTensor,
+        k: usize,
+    ) -> HipResult<()> {
+        let m_total: usize = parts.iter().map(|(_, _, m)| *m).sum();
+        if m_total == 0 {
+            return Ok(());
+        }
+        if k == 0 || !k.is_multiple_of(32) || k <= Q8_0_DECODE_WIDE_MAX_K {
+            for (w, y, m) in parts {
+                if m > 0 {
+                    self.gemv_q8_0(w, x, y, m, k)?;
+                }
+            }
+            return Ok(());
+        }
+        self.bind_thread()?;
+        self.ensure_kernel("gemv_q8_0_x4", kernels::GEMV_Q8_0_X4_SRC, "gemv_q8_0_x4")?;
+        let a = parts.map(|(w, _, _)| w.buf.as_ptr());
+        let y = parts.map(|(_, y, _)| y.buf.as_ptr());
+        let m = parts.map(|(_, _, m)| m as i32);
+        let x_ptr = x.buf.as_ptr();
+        let k_val = k as i32;
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(14);
+        for p in &a {
+            params.push(p as *const _ as *mut c_void);
+        }
+        params.push(&x_ptr as *const _ as *mut c_void);
+        for p in &y {
+            params.push(p as *const _ as *mut c_void);
+        }
+        for v in &m {
+            params.push(v as *const _ as *mut c_void);
+        }
+        params.push(&k_val as *const _ as *mut c_void);
+        let bytes = m_total * (k / 32) * 34 + k * 4 + m_total * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", "gemv_q8_0_x4", bytes);
+        let result = self.launch_maybe_blob(
+            "gemv_q8_0_x4",
+            [m_total as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                for p in a {
+                    b.push_ptr(p);
+                }
+                b.push_ptr(x_ptr);
+                for p in y {
+                    b.push_ptr(p);
+                }
+                for v in m {
+                    b.push_i32(v);
+                }
+                b.push_i32(k_val);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
+    /// Multi-projection (up to 4) fused row-exact Q8_0 GEMV for `rows >= 2` on gfx1100/gfx1201
+    /// (`gemv_q8_0_fast_x4_r2..r16`, bit-identical to `gemv_q8_0_fast_r*` and `gemv_q8_0`).
+    /// Falls back cleanly per part when any alignment or shape prerequisite is unmet.
+    pub fn gemv_q8_0_rows_exact_x4(
+        &mut self,
+        parts: [(&GpuTensor, &GpuTensor, usize); 4],
+        x: &GpuTensor,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows == 1 {
+            return self.gemv_q8_0_x4(parts, x, k);
+        }
+        let all_fast_ok = x.dtype == DType::F32
+            && parts.iter().all(|(w, y, m)| {
+                *m == 0
+                    || (y.dtype == DType::F32
+                        && self.q8_0_fast_narrow_ok(
+                            k,
+                            w.buf.as_ptr() as usize,
+                            x.buf.as_ptr() as usize,
+                        ))
+            });
+        if !all_fast_ok {
+            for (w, y, m) in parts {
+                if m > 0 {
+                    self.gemv_q8_0_rows_exact(w, x, y, m, k, rows)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut first = 0;
+        while first < rows {
+            let n = (rows - first).min(Q8_0_ROWS_EXACT_KERNELS);
+            let x_group = x.sub_offset(first * k, n * k);
+            let ys = x4_group_ys(&parts, first, n);
+            let pg = x4_group_parts(&parts, &ys);
+            if n == 1 {
+                self.gemv_q8_0_x4(pg, &x_group, k)?;
+            } else {
+                let func = q8_0_fast_x4_symbol(n).ok_or_else(|| {
+                    hip_bridge::HipError::new(
+                        1,
+                        "gemv_q8_0_fast_x4: row count outside the kernel set",
+                    )
+                })?;
+                self.bind_thread()?;
+                self.ensure_kernel("gemv_q8_0_x4", kernels::GEMV_Q8_0_X4_SRC, func)?;
+                let a = pg.map(|(w, _, _)| w.buf.as_ptr());
+                let y = pg.map(|(_, y, _)| y.buf.as_ptr());
+                let m = pg.map(|(_, _, m)| m as i32);
+                let x_ptr = x_group.buf.as_ptr();
+                let k_val = k as i32;
+                let blocks: usize = pg
+                    .iter()
+                    .map(|(_, _, mi)| mi.div_ceil(Q8_0_FAST_ROWS_PER_BLOCK))
+                    .sum();
+                let mut params: Vec<*mut c_void> = Vec::with_capacity(14);
+                for p in &a {
+                    params.push(p as *const _ as *mut c_void);
+                }
+                params.push(&x_ptr as *const _ as *mut c_void);
+                for p in &y {
+                    params.push(p as *const _ as *mut c_void);
+                }
+                for v in &m {
+                    params.push(v as *const _ as *mut c_void);
+                }
+                params.push(&k_val as *const _ as *mut c_void);
+                let m_total: usize = pg.iter().map(|(_, _, mi)| *mi).sum();
+                let bytes = m_total * (k / 32) * 34 + n * k * 4 + n * m_total * 4;
+                let timer = crate::profile::begin_timer(&self.hip, "gemv", func, bytes);
+                let result = self.launch_maybe_blob(
+                    func,
+                    [blocks as u32, 1, 1],
+                    [Q8_0_FAST_THREADS as u32, 1, 1],
+                    0,
+                    &mut params,
+                    || {
+                        let mut b = hip_bridge::KernargBlob::new();
+                        for p in a {
+                            b.push_ptr(p);
+                        }
+                        b.push_ptr(x_ptr);
+                        for p in y {
+                            b.push_ptr(p);
+                        }
+                        for v in m {
+                            b.push_i32(v);
+                        }
+                        b.push_i32(k_val);
+                        b
+                    },
+                );
+                if let Some(t) = timer {
+                    t.finish(&self.hip);
+                }
+                result?;
+            }
+            first += n;
+        }
+        Ok(())
     }
 
     /// [`Gpu::gemv_q8_0`] of two `[m x k]` weights over the same `x`
