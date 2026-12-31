@@ -210,7 +210,9 @@ Config and env owners for bind, idle, queue, and body limits:
    `vmm_batch_max_seq_bound`). By default it runs the **exact** route
    (per request byte-identical to the singleton route; prefill uses the
    singleton's own chunking, so a long prompt prefills in singleton-sized
-   chunks), staged only where the executor admits it (gfx1201, uniform
+   chunks; those chunks run off the trunk on the singleton's scratch, so one
+   longer than `serve.max_batch_tokens` still runs, at least one per step),
+   staged only where the executor admits it (gfx1201, uniform
    MQ4G256V2 dense layers); the ack reports `continuous_batch_exact: true`.
    `serve.batch_nonexact` / `HIPFIRE_SERVE_BATCH_NONEXACT=1` selects the
    non-exact shared slots body instead (`continuous_batch_nonexact: true`).
