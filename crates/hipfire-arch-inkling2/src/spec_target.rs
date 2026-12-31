@@ -791,7 +791,9 @@ pub struct BundleTapForward<B = Box<Inkling2Bundle>> {
 }
 
 /// The exact-window sites of the copy lane: every site on its N-row tile
-/// (each bit-equal to the one-row C1 site, `B3-REPORT`).
+/// (each bit-equal to the one-row C1 site, `B3-REPORT`), except on gfx1151,
+/// where the window gates the dense and head tiles off (HIPF-2014, #1567) and
+/// those sites take the per-row C1 call, so every row is still bitwise C1.
 pub(crate) const COPY_WINDOW_SITES: WindowSites = WindowSites {
     dense: true,
     experts: true,

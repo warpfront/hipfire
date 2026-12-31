@@ -23,9 +23,11 @@
 //! to [`LaneStateFamily::verify_window_lanes`]. With `serve.batch_exact = off`
 //! and 2+ lanes, all blocks run as one window forward
 //! ([`forward_window_lanes`]): each row is bitwise the row of that lane's
-//! singleton window, but a block the singleton walks by C1 rows (every DSpark
-//! learned block, every one-row block) drifts, as on gfx1151 the window is not
-//! C1 (HIPF-2014). Otherwise each lane verifies as its singleton does, exactly.
+//! singleton window, and since HIPF-2014 (#1567) bitwise the C1 row on gfx1151
+//! too, where the window's dense and head sites take the per-row C1 call (the
+//! `rows_x4` tile is not bitwise C1 there), so a block the singleton walks by
+//! C1 rows (every DSpark learned block, every one-row block) no longer drifts
+//! on that card. Otherwise each lane verifies as its singleton does, exactly.
 //! Each lane keeps its accepted prefix from its journal or its walk.
 //!
 //! A lane is never a conversation record: decode rows are not prefill rows
