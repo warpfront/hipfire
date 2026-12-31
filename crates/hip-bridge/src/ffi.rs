@@ -5092,6 +5092,9 @@ impl PinnedTransferBuffer {
         size: usize,
         stream: Option<&Stream>,
     ) -> HipResult<()> {
+        // Plan mode refuses host transfers before anything is enqueued (as `memcpy_dtoh_async`
+        // does): a submitted copy would stay pending behind the refused `complete`.
+        hip.plan_deny("hipMemcpyAsync D2H pinned")?;
         self.check_span(offset, size)?;
         if size > src.size() {
             return Err(HipError::new(0, "pinned download exceeds device buffer"));
@@ -5126,6 +5129,7 @@ impl PinnedTransferBuffer {
         size: usize,
         stream: Option<&Stream>,
     ) -> HipResult<()> {
+        hip.plan_deny("hipMemcpyAsync H2D pinned")?;
         self.check_span(offset, size)?;
         if size > dst.size() {
             return Err(HipError::new(0, "pinned upload exceeds device buffer"));

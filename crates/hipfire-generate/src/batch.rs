@@ -1662,6 +1662,10 @@ pub struct Qwen4PromotedRequest {
     /// emits at pick); the lane must not emit it again when it forwards it.
     pub seed_emitted: bool,
     pub max_tokens: usize,
+    /// Live think-budget state from the singleton (`ThinkBudget::new(0)` when
+    /// unbudgeted), installed on the adopted lane without resetting the spent
+    /// token count.
+    pub think_budget: hipfire_runtime::emit_text::ThinkBudget,
 }
 
 /// Decode mode of one VMM batch lane.
@@ -2491,8 +2495,40 @@ pub(crate) struct Qwen4Boundary<'a> {
     /// streams it after its first forward, like any lane pick.
     pub seed_emitted: bool,
     pub max_tokens: usize,
+    pub think_budget: hipfire_runtime::emit_text::ThinkBudget,
     pub created_at: Instant,
     pub prefill_done_at: Instant,
+}
+
+/// Whether Qwen4 Flash-Next promotion is permitted for this think budget:
+/// speculative singletons (`seed_emitted == true`) keep the zero-budget guard
+/// until promotion transfers emitter state and window caps; AR singletons
+/// (`seed_emitted == false`) pass their live [`ThinkBudget`] directly.
+fn qwen4_promotion_think_allowed(seed_emitted: bool, max_think_tokens: usize) -> bool {
+    !seed_emitted || max_think_tokens == 0
+}
+
+/// Whether a promoted Qwen3.5 MTP / DFlash lane snapshot may continue in a
+/// speculative VMM lane (`VmmLaneDecode::Mtp` / `VmmLaneDecode::Dflash`)
+/// rather than falling back to `VmmLaneDecode::Ar`. Speculative VMM lanes do
+/// not run `ThinkCtl::step`, so any budgeted request must adopt as AR so the
+/// replayed think cap continues to hold.
+fn promoted_vmm_spec_lane_fits(
+    sampling_temp: f32,
+    think_budgeted: bool,
+    generated: usize,
+    position: usize,
+    remaining: usize,
+    margin: usize,
+    cap: usize,
+) -> bool {
+    sampling_temp <= 0.0
+        && !think_budgeted
+        && generated != usize::MAX
+        && position
+            .checked_add(remaining)
+            .and_then(|n| n.checked_add(margin))
+            .is_some_and(|end| end <= cap)
 }
 
 /// Move a Qwen4 singleton generation into an exact lane: replay its AR
@@ -2509,6 +2545,12 @@ pub(crate) fn promote_qwen4_singleton(
     drafter: Option<&hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>,
     b: Qwen4Boundary<'_>,
 ) -> Result<Qwen4PromotedRequest, String> {
+    if !qwen4_promotion_think_allowed(b.seed_emitted, b.permit.max_think_tokens) {
+        return Err(
+            "qwen4 speculative promotion requires max_think_tokens == 0 until emitter state transfers"
+                .into(),
+        );
+    }
     if b.seed_emitted && b.emitted.last() != Some(&b.seed_token) {
         return Err("pending seed is not the last committed token".into());
     }
@@ -2610,6 +2652,7 @@ pub(crate) fn promote_qwen4_singleton(
         slot,
         seed_emitted: b.seed_emitted,
         max_tokens: b.max_tokens,
+        think_budget: b.think_budget,
     })
 }
 
@@ -4104,9 +4147,15 @@ pub fn drive_qwen_vmm_continuous_batch(
             };
             if installed.is_ok() {
                 epochs[lane] = epoch;
+                let conv = conv.take().expect("installed once");
+                let think = conv
+                    .think
+                    .unwrap_or_else(|| crate::vmm_conv::ThinkCtl::new(max_think_tokens));
+                let think_budgeted = think.budgeted();
                 // A promoted MTP / DFlash singleton continues as a spec lane
-                // when one can take it (greedy, whole budget within the
-                // engine's cap); otherwise AR from the pending seed.
+                // when one can take it (greedy, unbudgeted, whole budget
+                // within the engine's cap); otherwise AR from the pending seed
+                // so `ThinkCtl::step` enforces any active think cap.
                 let generated = match &sched.lanes[lane] {
                     BatchLane::Running(l) => l.streamed_tokens.len(),
                     _ => usize::MAX,
@@ -4116,9 +4165,15 @@ pub fn drive_qwen_vmm_continuous_batch(
                     PromotedDecode::Ar => VmmLaneDecode::Ar,
                     PromotedDecode::Mtp(snap) => {
                         let fits = spec_engine.is_some_and(|(k, cap)| {
-                            sampling.temp <= 0.0
-                                && generated != usize::MAX
-                                && position + remaining + k + 1 <= cap
+                            promoted_vmm_spec_lane_fits(
+                                sampling.temp,
+                                think_budgeted,
+                                generated,
+                                position,
+                                remaining,
+                                k + 1,
+                                cap,
+                            )
                         });
                         let b = vmm_bundle(&mut model.state);
                         match (fits, b) {
@@ -4153,9 +4208,15 @@ pub fn drive_qwen_vmm_continuous_batch(
                     }
                     PromotedDecode::Dflash(snap) => {
                         let fits = dflash_engine.is_some_and(|(block, cap)| {
-                            sampling.temp <= 0.0
-                                && generated != usize::MAX
-                                && position + remaining + block <= cap
+                            promoted_vmm_spec_lane_fits(
+                                sampling.temp,
+                                think_budgeted,
+                                generated,
+                                position,
+                                remaining,
+                                block,
+                                cap,
+                            )
                         });
                         let store = vmm_bundle(&mut model.state).and_then(|b| b.vmm_store.as_mut());
                         match (fits, store) {
@@ -4193,12 +4254,9 @@ pub fn drive_qwen_vmm_continuous_batch(
                 };
                 loop_guards[lane] = loop_guard;
                 producers[lane] = Some(producer);
-                let conv = conv.take().expect("installed once");
                 ctl[lane] = VmmLaneCtl {
                     started_in_think,
-                    think: conv
-                        .think
-                        .unwrap_or_else(|| crate::vmm_conv::ThinkCtl::new(max_think_tokens)),
+                    think,
                     keep: keep_conversations && !adopted,
                     checkpoints: conv.checkpoints,
                     cached: conv.cached_tokens,
@@ -9077,6 +9135,53 @@ mod tests {
         assert!(dflash_lane_fits(100, 50, 16, 166));
         assert!(!dflash_lane_fits(100, 50, 16, 165));
         assert!(!dflash_lane_fits(32768, 1, 16, 32768));
+    }
+
+    #[test]
+    fn promoted_vmm_spec_lane_refuses_budgeted_requests_and_forces_ar() {
+        // Unbudgeted greedy request fits at exact boundary (MTP margin k+1=4,
+        // DFlash margin block=16).
+        assert!(promoted_vmm_spec_lane_fits(0.0, false, 5, 100, 50, 4, 154));
+        assert!(!promoted_vmm_spec_lane_fits(0.0, false, 5, 100, 50, 4, 153));
+        assert!(promoted_vmm_spec_lane_fits(0.0, false, 5, 100, 50, 16, 166));
+        assert!(!promoted_vmm_spec_lane_fits(
+            0.0, false, 5, 100, 50, 16, 165
+        ));
+        // Any think budget forces AR lane adoption (even greedy and within cap)
+        // because MTP/DFlash lanes do not run `ThinkCtl::step`.
+        assert!(!promoted_vmm_spec_lane_fits(
+            0.0, true, 5, 100, 50, 4, 32768
+        ));
+        assert!(!promoted_vmm_spec_lane_fits(
+            0.0, true, 5, 100, 50, 16, 32768
+        ));
+        // Sampled or unknown generated count never adopts as spec.
+        assert!(!promoted_vmm_spec_lane_fits(
+            0.7, false, 5, 100, 50, 4, 32768
+        ));
+        assert!(!promoted_vmm_spec_lane_fits(
+            0.0,
+            false,
+            usize::MAX,
+            100,
+            50,
+            4,
+            32768
+        ));
+    }
+
+    #[test]
+    fn qwen4_promotion_think_guard_blocks_spec_with_budget_and_allows_ar() {
+        // Speculative Qwen4 singletons (`seed_emitted == true`) keep the
+        // zero-budget guard until emitter state transfers.
+        assert!(qwen4_promotion_think_allowed(true, 0));
+        assert!(!qwen4_promotion_think_allowed(true, 1));
+        assert!(!qwen4_promotion_think_allowed(true, 256));
+        // AR Qwen4 singletons (`seed_emitted == false`) transfer their live
+        // `ThinkBudget` into `fn_batch::adopt_promoted`.
+        assert!(qwen4_promotion_think_allowed(false, 0));
+        assert!(qwen4_promotion_think_allowed(false, 1));
+        assert!(qwen4_promotion_think_allowed(false, 256));
     }
 
     #[test]

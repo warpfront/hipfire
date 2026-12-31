@@ -2447,6 +2447,7 @@ pub fn generate_ar_with_forward<Prefill, Decode, Commit>(
                                 seed_token: seed,
                                 seed_emitted: false,
                                 max_tokens,
+                                think_budget: think_budget.clone(),
                                 created_at: t0,
                                 prefill_done_at: t_prefill,
                             },

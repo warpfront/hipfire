@@ -3390,6 +3390,20 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemm_mq6sym_i8_set_bf16_gfx1201",
                 ]
             );
+            // QSA gathered F16 WMMA attention (`tensor_ops::qsa_gathered_wmma_launch_with`):
+            // on gfx1201, Q8 QSA prefill launches `indexed_attention_kv_f16vb_q8_gfx1201`
+            // from this HIP module even when the PM image serves the attend kernel, and
+            // hipcc fallback uses the attend/fp8 entries. Registering it in the gfx1201
+            // inventory compiles it before ready instead of on the first q8 prompt.
+            add!(
+                "indexed_attention_gathered_wmma_gfx1201",
+                crate::tensor_ops::INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
+                [
+                    "indexed_attention_gathered_wmma_f16_gfx1201",
+                    "indexed_attention_kv_f16vb_fp8_gfx1201",
+                    "indexed_attention_kv_f16vb_q8_gfx1201",
+                ]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",
@@ -14311,6 +14325,10 @@ mod tests {
             "gemv_mq6sym_i8_gfx1201",
             "gemm_mq6sym_i8_gfx1201",
         ];
+        // Q8 QSA prefill gathered F16 WMMA converter/attend module on exact gfx1201:
+        // compiled before ready so the first q8 prompt does not JIT-compile it lazily.
+        const QSA_GATHERED_Q8_GFX1201_ADDED_MODULES: [&str; 1] =
+            ["indexed_attention_gathered_wmma_gfx1201"];
         // Lane-batched CB verify recurrences planned by the 27B native-MTP route.
         const LANE_VERIFY_ADDED_MODULES: [&str; 2] = [
             "gated_delta_net_q8_fast_lanes_varrows",
@@ -14323,6 +14341,7 @@ mod tests {
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
             .chain(&EP_A8_CHAIN_ADDED_MODULES)
             .chain(&QWEN4_W5_W6_OPT_ADDED_MODULES)
+            .chain(&QSA_GATHERED_Q8_GFX1201_ADDED_MODULES)
             .chain(&LANE_VERIFY_ADDED_MODULES)
         {
             assert!(
@@ -14409,6 +14428,7 @@ mod tests {
                 + QSA_SPLITK_FP8_ADDED_MODULES.len()
                 + EP_A8_CHAIN_ADDED_MODULES.len()
                 + QWEN4_W5_W6_OPT_ADDED_MODULES.len()
+                + QSA_GATHERED_Q8_GFX1201_ADDED_MODULES.len()
                 + LANE_VERIFY_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
@@ -15504,6 +15524,51 @@ mod tests {
             assert!(
                 lookup(arch, "indexed_attention_gathered_wmma", "").is_err(),
                 "{arch}: gathered QSA module leaked"
+            );
+        }
+    }
+
+    /// The gfx1201 QSA gathered F16 WMMA module (`tensor_ops::qsa_gathered_wmma_launch_with`)
+    /// serves the Q8 converter (`indexed_attention_kv_f16vb_q8_gfx1201`) and the hipcc
+    /// fallback on exact gfx1201; its source, recipe and every exported symbol are packaged
+    /// in the gfx1201 inventory, and no other arch carries it.
+    #[test]
+    fn qsa_gathered_wmma_gfx1201_is_packaged_on_gfx1201() {
+        for extra_flags in ["", "-DIU4_A4_CANDIDATES=2"] {
+            let entry = lookup(
+                "gfx1201",
+                "indexed_attention_gathered_wmma_gfx1201",
+                extra_flags,
+            )
+            .unwrap_or_else(|e| panic!("gfx1201 gathered QSA module not packaged: {e:?}"));
+            assert_eq!(
+                entry.symbols,
+                [
+                    "indexed_attention_gathered_wmma_f16_gfx1201",
+                    "indexed_attention_kv_f16vb_fp8_gfx1201",
+                    "indexed_attention_kv_f16vb_q8_gfx1201",
+                ]
+            );
+            assert_eq!(
+                entry.source(),
+                crate::tensor_ops::INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC
+            );
+            let recipe = KernelCompiler::recipe_for_source(
+                "gfx1201",
+                "indexed_attention_gathered_wmma_gfx1201",
+                crate::tensor_ops::INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC,
+                extra_flags,
+            );
+            assert_eq!(entry.flags, recipe.flags, "{extra_flags}");
+            assert_eq!(
+                entry.scheduler_profile, recipe.scheduler_profile,
+                "{extra_flags}"
+            );
+        }
+        for arch in SUPPORTED_ARCHES.iter().filter(|arch| **arch != "gfx1201") {
+            assert!(
+                lookup(arch, "indexed_attention_gathered_wmma_gfx1201", "").is_err(),
+                "{arch}: gfx1201 gathered QSA module leaked"
             );
         }
     }
