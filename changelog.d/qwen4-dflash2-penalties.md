@@ -1,0 +1,3 @@
+### Qwen4-35B-A3B: keep DFlash2 active for requests with token penalties
+
+- **Perf: single-card Qwen4-35B-A3B with `--spec dflash` now stays on DFlash2 when `presence_penalty`, `repeat_penalty`, or `frequency_penalty` is set instead of falling back to plain AR decode.** `Dflash2Speculator` already applies token penalties to every target verify row (`apply_logit_policy_cpu` over `PenaltyHistory`) and draft-side candidate selection (`SelectorPenalty`) and reports `supports_penalties() == true`, matching the Raon DFlash2 route; `qwen4_spec_declines` now checks `speculator_supports_penalties` instead of unconditionally demoting penalized Qwen4 DFlash2 requests to AR.

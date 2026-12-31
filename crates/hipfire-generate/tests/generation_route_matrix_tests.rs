@@ -1212,10 +1212,12 @@ fn non_mtp_speculators_on_qwen4_stay_on_ar() {
 }
 
 /// DFlash2 on Qwen4: greedy and sampled requests take the spec route on one
-/// card; any token penalty (DFlash2 applies none), pipeline parallelism,
-/// adaptive KV and the force-AR switches keep the AR producer.
+/// card, including penalized requests when the drafter reports
+/// `speculator_supports_penalties`; a drafter without penalty support,
+/// pipeline parallelism, adaptive KV, and the force-AR switches keep the AR
+/// producer.
 #[test]
-fn qwen4_dflash2_takes_the_spec_route_single_card_without_penalties() {
+fn qwen4_dflash2_takes_the_spec_route_single_card_and_penalized_when_supported() {
     let dflash2 = GenerationRouteInputs {
         arch_id: 16,
         has_speculator: true,
@@ -1231,9 +1233,20 @@ fn qwen4_dflash2_takes_the_spec_route_single_card_without_penalties() {
             GenerationRoute::Qwen4Spec,
             "{request:?}"
         );
+        let penalized_supported = GenerationRouteInputs {
+            nonneutral_penalties: true,
+            speculator_supports_penalties: true,
+            ..request
+        };
+        assert_eq!(
+            select_generation_route(&penalized_supported),
+            GenerationRoute::Qwen4Spec,
+            "{penalized_supported:?}"
+        );
         for refused in [
             GenerationRouteInputs {
                 nonneutral_penalties: true,
+                speculator_supports_penalties: false,
                 ..request
             },
             GenerationRouteInputs { pp: 2, ..request },
