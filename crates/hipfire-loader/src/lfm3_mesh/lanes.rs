@@ -263,7 +263,7 @@ impl LaneStateFamily for Lfm3Bundle {
         }
         if self.prefill_scratch.is_none() {
             self.prefill_scratch = Some(
-                lfm3::prefill::PrefillScratch::new(gpu, &self.config)
+                lfm3::prefill::PrefillScratch::new(gpu, &self.config, slots.lane_capacity)
                     .map_err(LaneTransferError::Refused)?,
             );
         }

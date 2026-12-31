@@ -558,6 +558,7 @@ impl MeshStepBindings for Lfm3MeshBindings<'_> {
                 bundle.prefill_scratch = Some(crate::lfm3::prefill::PrefillScratch::new(
                     gpu,
                     &bundle.config,
+                    bundle.state.max_seq,
                 )?);
             }
             let scratch = bundle

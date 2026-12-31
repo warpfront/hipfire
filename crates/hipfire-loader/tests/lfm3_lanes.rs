@@ -7,7 +7,9 @@ use hipfire_arch_lfm3::{
     config::MixerKind,
     forward,
     lfm3::{Lfm3State, Mixer},
-    prefill::PREFILL_CHUNK,
+    prefill::{
+        prefill_resident_chunk_ops, PrefillOps, PrefillProject, PrefillScratch, PREFILL_CHUNK,
+    },
 };
 use hipfire_loader::Lfm3Bundle;
 use hipfire_runtime::{
@@ -846,6 +848,25 @@ fn singleton_prefill(
     Ok((reference, logits))
 }
 
+/// Compare the conv rings of two states elementwise bitwise (HIPF-2221:
+/// mode off must reproduce the singleton replay exactly).
+fn assert_conv_equal(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State, label: &str) {
+    assert_eq!(
+        actual.conv_states.len(),
+        expected.conv_states.len(),
+        "{label}: conv layer count"
+    );
+    for (a, e) in actual.conv_states.iter().zip(&expected.conv_states) {
+        let av = gpu.download_f32(a).unwrap();
+        let ev = gpu.download_f32(e).unwrap();
+        assert_eq!(av.len(), ev.len(), "{label}: conv ring width");
+        assert!(
+            av.iter().zip(&ev).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{label}: conv rings differ"
+        );
+    }
+}
+
 /// Compare the conv rings of two states elementwise within the pinned
 /// chunked-prefill tolerance.
 fn assert_conv_close(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State, label: &str) {
@@ -903,7 +924,12 @@ fn decode_step_close(
     let DecodeOut::Logits(row) = out else {
         return Err(format!("{label}: expected logits"));
     };
-    assert_logits_close(&row, &expected, label, exact, SharedPair::SameInput);
+    if exact == hipfire_config::LaneRowExact::Off {
+        // HIPF-2221: mode off must reproduce the singleton replay bitwise.
+        assert_logits_equal(&row, &expected, label);
+    } else {
+        assert_logits_close(&row, &expected, label, exact, SharedPair::SameInput);
+    }
     assert_eq!(argmax(&row), argmax(&expected), "{label}: greedy token");
     Ok(argmax(&expected))
 }
@@ -1000,23 +1026,40 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
     }
     let actual_logits = actual_logits.ok_or("chunked prefill returned no logits")?;
     assert_eq!(bundle.state.n_tokens, prompt.len(), "prefill position");
-    assert_logits_close(
-        &actual_logits,
-        &expected_logits,
-        "chunked prefill logits",
-        exact,
-        SharedPair::SameInput,
-    );
+    if exact == hipfire_config::LaneRowExact::Off {
+        // HIPF-2221: mode off must reproduce the singleton replay bitwise.
+        assert_logits_equal(&actual_logits, &expected_logits, "chunked prefill logits");
+        assert_conv_equal(
+            &gpus.devices[0],
+            &bundle.state,
+            &reference,
+            "chunked prefill conv",
+        );
+        assert_state_equal(
+            &gpus.devices[0],
+            &bundle.state,
+            &reference,
+            "chunked prefill state",
+        );
+    } else {
+        assert_logits_close(
+            &actual_logits,
+            &expected_logits,
+            "chunked prefill logits",
+            exact,
+            SharedPair::SameInput,
+        );
+        assert_conv_close(
+            &gpus.devices[0],
+            &bundle.state,
+            &reference,
+            "chunked prefill conv",
+        );
+    }
     assert_eq!(
         argmax(&actual_logits),
         argmax(&expected_logits),
         "chunked prefill greedy token"
-    );
-    assert_conv_close(
-        &gpus.devices[0],
-        &bundle.state,
-        &reference,
-        "chunked prefill conv",
     );
 
     // Continued decode reads the chunk-written KV at every position,
@@ -1078,12 +1121,11 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
             let DecodeOut::Logits(row) = out else {
                 return Err(format!("joint prefill lane {i}: expected logits"));
             };
-            assert_logits_close(
+            // HIPF-2221: mode off must reproduce the singleton replay bitwise.
+            assert_logits_equal(
                 row,
                 &expecteds[i],
                 &format!("joint prefill lane {i} logits"),
-                exact,
-                SharedPair::SameInput,
             );
             assert_eq!(
                 argmax(row),
@@ -1101,11 +1143,18 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
                 prompts[i].len(),
                 "joint lane {i} unparked position"
             );
-            assert_conv_close(
+            // HIPF-2221: mode off must reproduce the singleton replay bitwise.
+            assert_conv_equal(
                 &gpus.devices[0],
                 &bundle.state,
                 &references[i],
                 &format!("joint lane {i} conv"),
+            );
+            assert_state_equal(
+                &gpus.devices[0],
+                &bundle.state,
+                &references[i],
+                &format!("joint lane {i} state"),
             );
             let mut token = argmax(&expecteds[i]);
             for step in 0..3 {
@@ -1174,5 +1223,153 @@ fn lfm3_chunked_prefill_oracle() -> Result<(), String> {
     }
 
     runner.end(request, &mut gpus)?;
+    hipfire_loader::unload_model(model, &mut gpus.devices[0])
+}
+
+/// Largest absolute difference between two equal-length f32 rows.
+fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
+    actual
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+/// Largest absolute difference between the conv rings of two states.
+fn conv_max_abs_diff(gpu: &Gpu, actual: &Lfm3State, expected: &Lfm3State) -> f32 {
+    let mut max_abs = 0.0_f32;
+    for (a, e) in actual.conv_states.iter().zip(&expected.conv_states) {
+        let av = gpu.download_f32(a).unwrap();
+        let ev = gpu.download_f32(e).unwrap();
+        max_abs = max_abs.max(max_abs_diff(&av, &ev));
+    }
+    max_abs
+}
+
+/// HIPF-2221 probe: attribute the chunked-prefill drift to single ops.
+///
+/// Each config runs the resident chunked prefill of one 300-token prompt on a
+/// fresh state and compares the last row's logits, the conv rings and the KV
+/// digest against the cold singleton replay. The configs sweep one batched op
+/// group at a time over the all-singleton base, so a config that shows
+/// max_abs == 0 everywhere proves its op group batched is bitwise per row,
+/// and a config that drifts names the op group that must replay the singleton.
+#[test]
+#[ignore = "requires gfx1151 and LFM3_MODEL pointing to lfm3-1.7b.mq4p"]
+fn lfm3_prefill_ops_probe() -> Result<(), String> {
+    let mut gpu = Gpu::init().unwrap();
+    assert_eq!(gpu.arch, "gfx1151", "this probe targets gfx1151");
+    let mut model = hipfire_loader::load_model(
+        &std::env::var("LFM3_MODEL").unwrap(),
+        MAX_SEQ,
+        None,
+        None,
+        None,
+        None,
+        1,
+        Default::default(),
+        &mut gpu,
+    )?;
+    let bundle = model.lfm3_mut().expect("LFM3 bundle");
+    let mut gpus = Gpus::single(gpu, bundle.config.num_hidden_layers);
+
+    // A 300-token prompt crosses the 256 sliding-window edge.
+    let prompt: Vec<u32> = (0..300).map(|i| input_at(900, i)).collect();
+    let (reference, expected_logits) = singleton_prefill(bundle, &mut gpus, &prompt)?;
+    let reference_digest = state_digest(&gpus.devices[0], &reference);
+
+    let base = PrefillOps::ALL_SINGLETON;
+    let configs: Vec<(&str, PrefillOps)> = vec![
+        ("all-batched (HIPF-2149 route)", PrefillOps::ALL_BATCHED),
+        ("all-singleton", base),
+        (
+            "all-singleton + batched project (gemm ladder)",
+            PrefillOps {
+                project: PrefillProject::Batched,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + rows-exact project",
+            PrefillOps {
+                project: PrefillProject::RowsExact,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + batched attention",
+            PrefillOps {
+                batched_attention: true,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + batched rope",
+            PrefillOps {
+                batched_rope: true,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + batched kv write",
+            PrefillOps {
+                batched_kv_write: true,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + batched norms",
+            PrefillOps {
+                batched_norms: true,
+                ..base
+            },
+        ),
+        (
+            "all-singleton + batched embed",
+            PrefillOps {
+                batched_embed: true,
+                ..base
+            },
+        ),
+        ("default route", PrefillOps::default()),
+    ];
+
+    for (label, ops) in configs {
+        let mut state = Lfm3State::new_with_max_seq(&mut gpus.devices[0], &bundle.config, MAX_SEQ)?;
+        let scratch = PrefillScratch::new(&mut gpus.devices[0], &bundle.config, MAX_SEQ)?;
+        let logits_buf = gpus.devices[0]
+            .alloc_tensor(&[bundle.config.vocab_size], rdna_compute::DType::F32)
+            .map_err(|e| format!("probe logits alloc: {e:?}"))?;
+        let mut start = 0usize;
+        while start < prompt.len() {
+            let end = (start + PREFILL_CHUNK).min(prompt.len());
+            prefill_resident_chunk_ops(
+                &bundle.config,
+                &bundle.weights,
+                &mut state,
+                &scratch,
+                &mut gpus.devices[0],
+                &prompt[start..end],
+                start,
+                Some(&logits_buf),
+                ops,
+            )?;
+            start = end;
+        }
+        let actual_logits = gpus.devices[0]
+            .download_f32(&logits_buf)
+            .map_err(|e| format!("probe logits download: {e:?}"))?;
+        let logits_max = max_abs_diff(&actual_logits, &expected_logits);
+        let conv_max = conv_max_abs_diff(&gpus.devices[0], &state, &reference);
+        let kv_equal = state_digest(&gpus.devices[0], &state) == reference_digest;
+        eprintln!(
+            "PROBE {label}: logits_max_abs={logits_max:e} conv_max_abs={conv_max:e} kv_digest_equal={kv_equal}"
+        );
+        state.free_gpu(&mut gpus.devices[0]);
+        scratch.free_gpu(&mut gpus.devices[0]);
+        let _ = gpus.devices[0].free_tensor(logits_buf);
+    }
+
+    reference.free_gpu(&mut gpus.devices[0]);
     hipfire_loader::unload_model(model, &mut gpus.devices[0])
 }

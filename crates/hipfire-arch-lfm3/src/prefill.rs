@@ -3,12 +3,12 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Chunked multi-row prefill for LFM3. One shared forward runs a prompt
-//! chunk of up to [`PREFILL_CHUNK`] rows: batched projections, per-row RoPE
+//! chunk of up to [`PREFILL_CHUNK`] rows: projections, per-row RoPE
 //! (HIPF-1626), windowed Q8 KV append + attention with per-row causal bounds,
 //! and a sequential short-conv scan that advances each row's lane ring one
 //! token per row. Rows of one lane must be contiguous with consecutive
 //! ascending positions, so the conv scan and the causal attention reproduce
-//! the singleton prefill up to the batched-GEMM numerics.
+//! the singleton prefill.
 //!
 //! Two drivers use the same forward:
 //! * [`prefill_resident_chunk`] runs a chunk on the resident state (engine
@@ -19,23 +19,110 @@
 //! Exact modes (`serve.batch_exact` other than off) keep the singleton
 //! cadence: the engine loop cuts prompt epochs at one row there, and the
 //! runtime admits joint prefill only with the exact mode off.
+//!
+//! HIPF-2221: in mode `off` the forward must reproduce the singleton decode
+//! arithmetic bitwise per row, because the conc lane gate keeps k=1 engine
+//! tokens token-exact against legacy. [`PrefillOps`] routes each op either
+//! through its batched kernel or through a per-row replay of the singleton
+//! decode op; the oracle proves which batched ops hold the bitwise property
+//! and the default route keeps only those batched.
 
 use crate::config::{Lfm3Config, MixerKind};
 use crate::lanes::{batched_project, full_mask, i32_bytes, LaneState};
 use crate::lfm3::{AttnWeights, ConvWeights, Lfm3State, Lfm3Weights, Mixer};
 use hipfire_dispatch::context::DispatchCtx;
-use hipfire_dispatch::pipeline::batched::{
-    execute_dense_layer_sequence, DenseLayerBatch, DenseLayerBatchScratch,
+use hipfire_dispatch::families::attention::AttnParams;
+use hipfire_dispatch::families::kv_tier::{KvTierInputs, KvTierPlan};
+use hipfire_dispatch::pipeline::{execute_steps, Step};
+use hipfire_runtime::llama::{
+    embedding_lookup_dispatch, weight_gemv, weight_gemv_rows_exact, EmbeddingFormat, KvCache,
+    KvCacheExt, WeightTensor,
 };
-use hipfire_dispatch::types::DispatchError;
-use hipfire_runtime::llama::{EmbeddingFormat, KvCache};
 use hipfire_runtime::mesh_family::DecodeOut;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Maximum rows of one chunked prefill forward (64-bit active-mask bound).
 pub const PREFILL_CHUNK: usize = 64;
 
+/// Flash-partials rows the scratch holds per head-tile strand, mirroring
+/// `Lfm3State`'s allocation (lfm3.rs `FLASH_PREFILL_SUBBATCH`).
+const FLASH_PREFILL_SUBBATCH: usize = 64;
+
 type Result<T> = std::result::Result<T, String>;
+
+/// How one chunked-prefill projection runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrefillProject {
+    /// The dispatcher-entry batched GEMM ladder (the HIPF-2149 route).
+    Batched,
+    /// Row-exact multi-row GEMV: Q8_0 weights share one weight read across up
+    /// to 16 rows (`gemv_q8_0_rows_exact`); every other dtype replays the
+    /// singleton GEMV per row. Each output row is bitwise the singleton
+    /// decode row for that input row.
+    RowsExact,
+    /// The singleton GEMV once per row.
+    Singleton,
+}
+
+/// Op routing of one chunked prefill forward.
+///
+/// Every mode that keeps an op batched must reproduce the singleton decode
+/// arithmetic bitwise per row. The modes exist so the oracle can prove which
+/// batched ops hold that property (HIPF-2221); the default route keeps only
+/// the proven ones batched.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillOps {
+    pub project: PrefillProject,
+    /// Batched masked windowed attention over the whole chunk, or a per-row
+    /// replay of the singleton flash route.
+    pub batched_attention: bool,
+    /// Batched RoPE over the chunk, or the singleton RoPE per row.
+    pub batched_rope: bool,
+    /// Batched masked Q8 KV write, or the singleton KV write per row.
+    pub batched_kv_write: bool,
+    /// Batched trunk norms and residuals, or the singleton norm + add per row.
+    pub batched_norms: bool,
+    /// Batched embedding gather, or the singleton lookup per row.
+    pub batched_embed: bool,
+}
+
+impl PrefillOps {
+    /// Every op batched: the HIPF-2149 route.
+    pub const ALL_BATCHED: Self = Self {
+        project: PrefillProject::Batched,
+        batched_attention: true,
+        batched_rope: true,
+        batched_kv_write: true,
+        batched_norms: true,
+        batched_embed: true,
+    };
+
+    /// Every op replays the singleton decode per row: bitwise by construction.
+    pub const ALL_SINGLETON: Self = Self {
+        project: PrefillProject::Singleton,
+        batched_attention: false,
+        batched_rope: false,
+        batched_kv_write: false,
+        batched_norms: false,
+        batched_embed: false,
+    };
+}
+
+impl Default for PrefillOps {
+    fn default() -> Self {
+        // HIPF-2221 fix route. Each batched op below is proven bitwise per row
+        // against the singleton replay by `lfm3_chunked_prefill_oracle` in
+        // mode off (max_abs == 0 for logits, conv rings and KV state).
+        Self {
+            project: PrefillProject::RowsExact,
+            batched_attention: false,
+            batched_rope: true,
+            batched_kv_write: true,
+            batched_norms: true,
+            batched_embed: true,
+        }
+    }
+}
 
 /// Scratch for one chunked prefill forward, sized for [`PREFILL_CHUNK`] rows.
 ///
@@ -64,6 +151,13 @@ pub struct PrefillScratch {
     final_norm_buf: GpuTensor,
     rotation: GpuTensor,
     logits: GpuTensor,
+    /// Device i32 position scalar for the per-row singleton replays.
+    pos_buf: hip_bridge::DeviceBuffer,
+    /// Flash-attention partials for the per-row singleton attention replay,
+    /// sized like `Lfm3State`'s for `kv_capacity` rows.
+    flash_partials: GpuTensor,
+    /// The KV row capacity the scratch was sized for.
+    kv_capacity: usize,
 }
 
 /// Per-row width of the rotation scratch.
@@ -73,7 +167,11 @@ fn rotation_width(cfg: &Lfm3Config) -> usize {
 
 impl PrefillScratch {
     /// Allocate the chunk scratch. Frees the whole prefix on failure.
-    pub fn new(gpu: &mut Gpu, cfg: &Lfm3Config) -> Result<Self> {
+    ///
+    /// `kv_capacity` is the KV row capacity of the states the scratch serves
+    /// (the resident state's `max_seq`, equal to the lane capacity); it sizes
+    /// the flash-partials buffer of the per-row attention replay.
+    pub fn new(gpu: &mut Gpu, cfg: &Lfm3Config, kv_capacity: usize) -> Result<Self> {
         if cfg.hidden_size == 0
             || cfg.vocab_size == 0
             || cfg.head_dim == 0
@@ -81,6 +179,7 @@ impl PrefillScratch {
             || cfg.num_key_value_heads == 0
             || cfg.intermediate_size == 0
             || !(2..=8).contains(&cfg.conv_kernel_size)
+            || kv_capacity == 0
         {
             return Err("lfm3 prefill scratch has invalid model geometry".into());
         }
@@ -103,6 +202,19 @@ impl PrefillScratch {
             }};
         }
         let build = (|| -> Result<Self> {
+            let pos_buf = gpu
+                .hip
+                .malloc(4)
+                .map_err(|e| format!("lfm3 prefill scratch pos_buf: {e:?}"))?;
+            let partials_elems = cfg
+                .num_attention_heads
+                .checked_mul(kv_capacity.div_ceil(128))
+                .and_then(|n| n.checked_mul(2 + cfg.head_dim))
+                .and_then(|n| n.checked_mul(FLASH_PREFILL_SUBBATCH))
+                .ok_or("lfm3 prefill scratch partials extent overflow")?;
+            let flash_partials = gpu
+                .zeros(&[partials_elems], DType::F32)
+                .map_err(|e| format!("lfm3 prefill scratch partials: {e:?}"))?;
             Ok(Self {
                 tokens: alloc!(1)?,
                 positions: alloc!(1)?,
@@ -132,6 +244,9 @@ impl PrefillScratch {
                     owned.push(owner);
                     view
                 },
+                pos_buf,
+                flash_partials,
+                kv_capacity,
                 owned: Vec::new(),
             })
         })();
@@ -154,6 +269,8 @@ impl PrefillScratch {
         for tensor in self.owned {
             let _ = gpu.free_tensor(tensor);
         }
+        let _ = gpu.free_tensor(self.flash_partials);
+        let _ = gpu.hip.free(self.pos_buf);
     }
 }
 
@@ -243,11 +360,50 @@ fn validate_prefill_rows(
     Ok(())
 }
 
+/// One projection of the chunk forward, routed by [`PrefillOps::project`].
+///
+/// `input` and `output` are row-major `[rows, k]` / `[rows, m]` planes;
+/// `rotation` is the FWHT rotation scratch the batched ladder needs.
+#[allow(clippy::too_many_arguments)]
+fn prefill_project(
+    gpu: &mut Gpu,
+    ops: PrefillOps,
+    weight: &WeightTensor,
+    input: &GpuTensor,
+    output: &GpuTensor,
+    rotation: &GpuTensor,
+    rows: usize,
+    layer: usize,
+    label: &str,
+) -> Result<()> {
+    match ops.project {
+        PrefillProject::Batched => {
+            let ctx = DispatchCtx::new(gpu);
+            batched_project(
+                gpu, &ctx, weight, input, output, rotation, rows, layer, label,
+            )
+        }
+        PrefillProject::RowsExact => weight_gemv_rows_exact(gpu, weight, input, output, rows)
+            .map_err(|e| format!("lfm3 prefill L{layer} {label}: {e:?}")),
+        PrefillProject::Singleton => {
+            for row in 0..rows {
+                let x_row = input.try_sub_offset(row * weight.k, weight.k)?;
+                let y_row = output.try_sub_offset(row * weight.m, weight.m)?;
+                weight_gemv(gpu, weight, &x_row, &y_row)
+                    .map_err(|e| format!("lfm3 prefill L{layer} {label} row {row}: {e}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Run the trunk of one chunk forward: embed, all layers, no head.
 ///
 /// `kv` is the cache the rows append into (resident cache or lane arena);
 /// `lane_capacity` is its per-lane row count. `conv` holds the rings the rows
-/// advance. All rows are active.
+/// advance. All rows are active. The layer loop mirrors `decode_step_inner`
+/// op for op so the per-row replay modes reproduce the singleton decode
+/// arithmetic bitwise.
 #[allow(clippy::too_many_arguments)]
 fn prefill_forward(
     cfg: &Lfm3Config,
@@ -260,6 +416,7 @@ fn prefill_forward(
     kv: &KvCache,
     lane_capacity: usize,
     conv: &PrefillConv<'_>,
+    ops: PrefillOps,
 ) -> Result<()> {
     let n = tokens.len();
     validate_prefill_rows(
@@ -270,7 +427,14 @@ fn prefill_forward(
         lane_capacity,
         conv.lane_count(),
     )?;
+    if lane_capacity > scratch.kv_capacity {
+        return Err(format!(
+            "lfm3 prefill lane capacity {lane_capacity} exceeds the scratch capacity {}",
+            scratch.kv_capacity
+        ));
+    }
     let hidden = cfg.hidden_size;
+    let eps = cfg.rms_norm_eps;
     let max_ctx_len = positions.iter().max().map(|p| p + 1).unwrap_or(1);
 
     let host_tokens: Vec<i32> = tokens
@@ -299,20 +463,35 @@ fn prefill_forward(
         .map_err(|e| format!("lfm3 prefill lane upload: {e:?}"))?;
 
     let h = scratch.h.try_sub_offset(0, n * hidden)?;
-    match weights.embed_format {
-        EmbeddingFormat::Q8_0 => gpu
-            .embedding_lookup_q8_batched(&weights.embed, &h, &tokens_v, n, hidden)
-            .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
-        EmbeddingFormat::HFQ4G256 => gpu
-            .embedding_lookup_hfq4g256_batched(&weights.embed, &h, &tokens_v, n, hidden)
-            .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
-        EmbeddingFormat::F32 => gpu
-            .embedding_lookup_f32_batched(&weights.embed, &h, &tokens_v, n, hidden)
-            .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
-        other => {
-            return Err(format!(
-                "lfm3 prefill embedding format {other:?} is unsupported"
-            ))
+    if ops.batched_embed {
+        match weights.embed_format {
+            EmbeddingFormat::Q8_0 => gpu
+                .embedding_lookup_q8_batched(&weights.embed, &h, &tokens_v, n, hidden)
+                .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
+            EmbeddingFormat::HFQ4G256 => gpu
+                .embedding_lookup_hfq4g256_batched(&weights.embed, &h, &tokens_v, n, hidden)
+                .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
+            EmbeddingFormat::F32 => gpu
+                .embedding_lookup_f32_batched(&weights.embed, &h, &tokens_v, n, hidden)
+                .map_err(|e| format!("lfm3 prefill embedding lookup: {e:?}"))?,
+            other => {
+                return Err(format!(
+                    "lfm3 prefill embedding format {other:?} is unsupported"
+                ))
+            }
+        }
+    } else {
+        for row in 0..n {
+            let h_row = h.try_sub_offset(row * hidden, hidden)?;
+            embedding_lookup_dispatch(
+                gpu,
+                weights.embed_format,
+                &weights.embed,
+                &h_row,
+                tokens[row],
+                hidden,
+            )
+            .map_err(|e| format!("lfm3 prefill embedding row {row}: {e:?}"))?;
         }
     }
 
@@ -333,66 +512,166 @@ fn prefill_forward(
         .rotation
         .try_sub_offset(0, n * rotation_width(cfg))?;
 
-    let ctx = DispatchCtx::new(gpu);
-    let layers = weights.layers.iter().map(|layer| DenseLayerBatch {
-        operator_norm: &layer.operator_norm,
-        post_operator_norm: layer.post_operator_norm.as_ref(),
-        mixer: &layer.mixer,
-        ffn_norm: &layer.ffn_norm,
-        post_ffn_norm: layer.post_ffn_norm.as_ref(),
-        w1: layer.ffn.w1.dispatch_ref(),
-        w3: layer.ffn.w3.dispatch_ref(),
-        w2: layer.ffn.w2.dispatch_ref(),
-    });
-    execute_dense_layer_sequence(
-        gpu,
-        &ctx,
-        layers,
-        DenseLayerBatchScratch {
-            rows: n,
-            hidden,
-            eps: cfg.rms_norm_eps,
-            sandwich_norm: cfg.use_sandwich_norm,
-            x: &h,
-            mixer_input: &tmp,
-            ffn_input: &ffn_tmp,
-            gate: &dense_gate,
-            up: &dense_up,
-            act: &dense_act,
-            output: &proj_out,
-            sandwich: &sandwich,
-            rotation: &rotation,
-        },
-        |gpu, ctx, layer_idx, mixer, input, output| {
-            let result = match mixer {
-                Mixer::Conv(conv_w) => prefill_conv(
-                    cfg, conv_w, ctx, gpu, scratch, n, layer_idx, row_lanes, conv, input, output,
-                ),
-                Mixer::Attention(attn) => prefill_attention(
-                    cfg,
-                    attn,
-                    ctx,
-                    gpu,
-                    scratch,
-                    n,
-                    layer_idx,
-                    &positions_v,
-                    &row_lanes_v,
-                    kv,
-                    lane_capacity,
-                    max_ctx_len,
-                    input,
-                    output,
-                ),
-            };
-            result.map_err(DispatchError::Hip)
-        },
-    )
-    .map_err(|e| format!("lfm3 prefill layer sequence: {e}"))?;
+    for (l, layer) in weights.layers.iter().enumerate() {
+        // Operator norm (pre-mixer). The singleton runs `rmsnorm_f32` on one
+        // row; the batched route runs the same kernel symbol over the plane.
+        if ops.batched_norms {
+            gpu.rmsnorm_batched(&h, &layer.operator_norm, &tmp, n, hidden, eps)
+                .map_err(|e| format!("lfm3 prefill L{l} operator norm: {e:?}"))?;
+        } else {
+            for row in 0..n {
+                let h_row = h.try_sub_offset(row * hidden, hidden)?;
+                let tmp_row = tmp.try_sub_offset(row * hidden, hidden)?;
+                gpu.rmsnorm_f32(&h_row, &layer.operator_norm, &tmp_row, eps)
+                    .map_err(|e| format!("lfm3 prefill L{l} operator norm row {row}: {e:?}"))?;
+            }
+        }
+
+        match &layer.mixer {
+            Mixer::Conv(conv_w) => prefill_conv(
+                cfg, conv_w, gpu, scratch, n, l, row_lanes, conv, &tmp, &proj_out, &rotation, ops,
+            )?,
+            Mixer::Attention(attn) => prefill_attention(
+                cfg,
+                attn,
+                gpu,
+                scratch,
+                n,
+                l,
+                positions,
+                row_lanes,
+                &positions_v,
+                &row_lanes_v,
+                kv,
+                lane_capacity,
+                max_ctx_len,
+                &tmp,
+                &proj_out,
+                &rotation,
+                ops,
+            )?,
+        }
+
+        // Sandwich norm + residual (mixer), mirroring `apply_sandwich_residual`.
+        apply_prefill_residual(
+            gpu,
+            cfg,
+            ops,
+            layer.post_operator_norm.as_ref(),
+            &proj_out,
+            &sandwich,
+            &h,
+            n,
+            l,
+            "operator",
+        )?;
+
+        // FFN block (pre-norm), mirroring `decode_step_inner`.
+        if ops.batched_norms {
+            gpu.rmsnorm_batched(&h, &layer.ffn_norm, &ffn_tmp, n, hidden, eps)
+                .map_err(|e| format!("lfm3 prefill L{l} ffn norm: {e:?}"))?;
+        } else {
+            for row in 0..n {
+                let h_row = h.try_sub_offset(row * hidden, hidden)?;
+                let ffn_row = ffn_tmp.try_sub_offset(row * hidden, hidden)?;
+                gpu.rmsnorm_f32(&h_row, &layer.ffn_norm, &ffn_row, eps)
+                    .map_err(|e| format!("lfm3 prefill L{l} ffn norm row {row}: {e:?}"))?;
+            }
+        }
+        let d = &layer.ffn;
+        prefill_project(
+            gpu,
+            ops,
+            &d.w1,
+            &ffn_tmp,
+            &dense_gate,
+            &rotation,
+            n,
+            l,
+            "ffn w1",
+        )?;
+        prefill_project(
+            gpu, ops, &d.w3, &ffn_tmp, &dense_up, &rotation, n, l, "ffn w3",
+        )?;
+        gpu.silu_mul_f32(&dense_gate, &dense_up, &dense_act)
+            .map_err(|e| format!("lfm3 prefill L{l} silu mul: {e:?}"))?;
+        prefill_project(
+            gpu, ops, &d.w2, &dense_act, &proj_out, &rotation, n, l, "ffn w2",
+        )?;
+
+        // Sandwich norm + residual (FFN).
+        apply_prefill_residual(
+            gpu,
+            cfg,
+            ops,
+            layer.post_ffn_norm.as_ref(),
+            &proj_out,
+            &sandwich,
+            &h,
+            n,
+            l,
+            "ffn",
+        )?;
+    }
     Ok(())
 }
 
-/// One conv layer of the chunk: batched in_proj, then the sequential scan.
+/// Sandwich norm (when configured) plus the residual add, mirroring
+/// `apply_sandwich_residual` in `forward.rs`.
+#[allow(clippy::too_many_arguments)]
+fn apply_prefill_residual(
+    gpu: &mut Gpu,
+    cfg: &Lfm3Config,
+    ops: PrefillOps,
+    post_norm: Option<&GpuTensor>,
+    proj_out: &GpuTensor,
+    sandwich: &GpuTensor,
+    h: &GpuTensor,
+    n: usize,
+    layer: usize,
+    label: &str,
+) -> Result<()> {
+    let hidden = cfg.hidden_size;
+    let eps = cfg.rms_norm_eps;
+    if cfg.use_sandwich_norm {
+        let norm_w = post_norm.ok_or_else(|| {
+            format!("lfm3 prefill L{layer} sandwich norm on but post_{label}_norm missing")
+        })?;
+        if ops.batched_norms {
+            gpu.rmsnorm_batched(proj_out, norm_w, sandwich, n, hidden, eps)
+                .map_err(|e| format!("lfm3 prefill L{layer} post_{label} norm: {e:?}"))?;
+            gpu.add_inplace_f32(h, sandwich)
+                .map_err(|e| format!("lfm3 prefill L{layer} post_{label} residual: {e:?}"))
+        } else {
+            for row in 0..n {
+                let proj_row = proj_out.try_sub_offset(row * hidden, hidden)?;
+                let sand_row = sandwich.try_sub_offset(row * hidden, hidden)?;
+                let h_row = h.try_sub_offset(row * hidden, hidden)?;
+                gpu.rmsnorm_f32(&proj_row, norm_w, &sand_row, eps)
+                    .map_err(|e| {
+                        format!("lfm3 prefill L{layer} post_{label} norm row {row}: {e:?}")
+                    })?;
+                gpu.add_f32(&sand_row, &h_row, &h_row).map_err(|e| {
+                    format!("lfm3 prefill L{layer} post_{label} add row {row}: {e:?}")
+                })?;
+            }
+            Ok(())
+        }
+    } else if ops.batched_norms {
+        gpu.add_inplace_f32(h, proj_out)
+            .map_err(|e| format!("lfm3 prefill L{layer} {label} residual: {e:?}"))
+    } else {
+        for row in 0..n {
+            let proj_row = proj_out.try_sub_offset(row * hidden, hidden)?;
+            let h_row = h.try_sub_offset(row * hidden, hidden)?;
+            gpu.add_f32(&proj_row, &h_row, &h_row)
+                .map_err(|e| format!("lfm3 prefill L{layer} {label} add row {row}: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// One conv layer of the chunk: projections, then the sequential scan.
 ///
 /// Each row advances its lane's ring by exactly one token through the same
 /// fused kernel the singleton decode uses (`rows = 1` per call, row views
@@ -402,7 +681,6 @@ fn prefill_forward(
 fn prefill_conv(
     cfg: &Lfm3Config,
     conv: &ConvWeights,
-    ctx: &DispatchCtx,
     gpu: &mut Gpu,
     scratch: &PrefillScratch,
     n: usize,
@@ -411,20 +689,19 @@ fn prefill_conv(
     rings: &PrefillConv<'_>,
     input: &GpuTensor,
     output: &GpuTensor,
+    rotation: &GpuTensor,
+    ops: PrefillOps,
 ) -> Result<()> {
     let hidden = cfg.hidden_size;
     let bcx = scratch.conv_bcx.try_sub_offset(0, n * 3 * hidden)?;
     let y = scratch.conv_y.try_sub_offset(0, n * hidden)?;
-    let rotation = scratch
-        .rotation
-        .try_sub_offset(0, n * rotation_width(cfg))?;
-    batched_project(
+    prefill_project(
         gpu,
-        ctx,
+        ops,
         &conv.in_proj,
         input,
         &bcx,
-        &rotation,
+        rotation,
         n,
         layer,
         "conv in_proj",
@@ -444,34 +721,54 @@ fn prefill_conv(
         )
         .map_err(|e| format!("lfm3 prefill conv L{layer} row {row}: {e:?}"))?;
     }
-    batched_project(
+    prefill_project(
         gpu,
-        ctx,
+        ops,
         &conv.out_proj,
         &y,
         output,
-        &rotation,
+        rotation,
         n,
         layer,
         "conv out_proj",
     )
 }
 
-/// One attention layer of the chunk: batched projections, per-row QK-norm and
-/// RoPE, masked Q8 KV append, then the windowed attention. Every row carries
-/// its own absolute position, so the per-row causal bound `positions[row] + 1`
-/// makes same-lane rows a correct causal prefill: the KV writes of the whole
-/// chunk complete on the stream before the attention launch, and rows at
-/// higher positions sit beyond a lower row's bound.
+/// A view of one lane's KV slab inside `cache` (the resident cache or the
+/// lane arena), `lane_capacity` rows of `row_words` 4-byte words each.
+fn lane_kv_view(
+    cache: &GpuTensor,
+    lane: usize,
+    lane_capacity: usize,
+    row_words: usize,
+) -> Result<GpuTensor> {
+    let words = lane_capacity
+        .checked_mul(row_words)
+        .ok_or("lfm3 prefill lane KV view size overflow")?;
+    let offset = lane
+        .checked_mul(words)
+        .ok_or("lfm3 prefill lane KV view offset overflow")?;
+    cache
+        .try_sub_offset(offset, words)
+        .map_err(|e| format!("lfm3 prefill lane KV view: {e}"))
+}
+
+/// One attention layer of the chunk.
+///
+/// The batched route keeps the HIPF-2149 kernels (batched projections,
+/// per-row QK-norm and RoPE, masked Q8 KV append, masked windowed attention).
+/// The per-row routes replay the singleton `attn_mixer` ops one row at a time
+/// so every row is bitwise the singleton decode row (HIPF-2221).
 #[allow(clippy::too_many_arguments)]
 fn prefill_attention(
     cfg: &Lfm3Config,
     attn: &AttnWeights,
-    ctx: &DispatchCtx,
     gpu: &mut Gpu,
     scratch: &PrefillScratch,
     n: usize,
     layer: usize,
+    positions_host: &[usize],
+    row_lanes_host: &[usize],
     positions: &GpuTensor,
     row_lanes: &GpuTensor,
     kv: &KvCache,
@@ -479,75 +776,97 @@ fn prefill_attention(
     max_ctx_len: usize,
     input: &GpuTensor,
     output: &GpuTensor,
+    rotation: &GpuTensor,
+    ops: PrefillOps,
 ) -> Result<()> {
-    let fa_q = scratch.fa_q.try_sub_offset(0, n * cfg.q_dim())?;
-    let fa_k = scratch.fa_k.try_sub_offset(0, n * cfg.kv_dim())?;
-    let fa_v = scratch.fa_v.try_sub_offset(0, n * cfg.kv_dim())?;
-    let fa_attn_out = scratch.fa_attn_out.try_sub_offset(0, n * cfg.q_dim())?;
-    let fa_gate = scratch
-        .fa_gate
-        .try_sub_offset(0, n * cfg.num_attention_heads)?;
-    let rotation = scratch
-        .rotation
-        .try_sub_offset(0, n * rotation_width(cfg))?;
-    batched_project(
-        gpu, ctx, &attn.wq, input, &fa_q, &rotation, n, layer, "q proj",
+    let head_dim = cfg.head_dim;
+    let n_heads = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let eps = cfg.rms_norm_eps;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    let fa_q = scratch.fa_q.try_sub_offset(0, n * q_dim)?;
+    let fa_k = scratch.fa_k.try_sub_offset(0, n * kv_dim)?;
+    let fa_v = scratch.fa_v.try_sub_offset(0, n * kv_dim)?;
+    let fa_attn_out = scratch.fa_attn_out.try_sub_offset(0, n * q_dim)?;
+    let fa_gate = scratch.fa_gate.try_sub_offset(0, n * n_heads)?;
+
+    prefill_project(
+        gpu, ops, &attn.wq, input, &fa_q, rotation, n, layer, "q proj",
     )?;
-    batched_project(
-        gpu, ctx, &attn.wk, input, &fa_k, &rotation, n, layer, "k proj",
+    prefill_project(
+        gpu, ops, &attn.wk, input, &fa_k, rotation, n, layer, "k proj",
     )?;
-    batched_project(
-        gpu, ctx, &attn.wv, input, &fa_v, &rotation, n, layer, "v proj",
+    prefill_project(
+        gpu, ops, &attn.wv, input, &fa_v, rotation, n, layer, "v proj",
     )?;
-    gpu.rmsnorm_batched(
-        &fa_q,
-        &attn.q_norm,
-        &fa_q,
-        n * cfg.num_attention_heads,
-        cfg.head_dim,
-        cfg.rms_norm_eps,
-    )
-    .map_err(|e| format!("lfm3 prefill L{layer} q norm: {e:?}"))?;
-    gpu.rmsnorm_batched(
-        &fa_k,
-        &attn.k_norm,
-        &fa_k,
-        n * cfg.num_key_value_heads,
-        cfg.head_dim,
-        cfg.rms_norm_eps,
-    )
-    .map_err(|e| format!("lfm3 prefill L{layer} k norm: {e:?}"))?;
+
+    // Per-head QK-norm: both routes call `rmsnorm_batched` (the singleton
+    // `attn_mixer` uses the same launcher), one workgroup per head row.
+    gpu.rmsnorm_batched(&fa_q, &attn.q_norm, &fa_q, n * n_heads, head_dim, eps)
+        .map_err(|e| format!("lfm3 prefill L{layer} q norm: {e:?}"))?;
+    gpu.rmsnorm_batched(&fa_k, &attn.k_norm, &fa_k, n * n_kv, head_dim, eps)
+        .map_err(|e| format!("lfm3 prefill L{layer} k norm: {e:?}"))?;
 
     let rope = cfg.rope_for(layer);
-    let n_rot = rope.n_rot(cfg.head_dim);
-    if rope.partial_rotary_factor < 1.0 {
-        gpu.rope_zero_tail_f32_batched(
-            &fa_q,
-            &fa_k,
-            positions,
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            n_rot / 2,
-            rope.theta,
-            n,
-            0,
-        )
-        .map_err(|e| format!("lfm3 prefill L{layer} zero-tail RoPE: {e:?}"))?;
+    let n_rot = rope.n_rot(head_dim);
+    if ops.batched_rope {
+        if rope.partial_rotary_factor < 1.0 {
+            gpu.rope_zero_tail_f32_batched(
+                &fa_q,
+                &fa_k,
+                positions,
+                n_heads,
+                n_kv,
+                head_dim,
+                n_rot / 2,
+                rope.theta,
+                n,
+                0,
+            )
+            .map_err(|e| format!("lfm3 prefill L{layer} zero-tail RoPE: {e:?}"))?;
+        } else {
+            gpu.rope_partial_interleaved_f32_batched(
+                &fa_q, &fa_k, positions, n_heads, n_kv, head_dim, n_rot, rope.theta, n, 0,
+            )
+            .map_err(|e| format!("lfm3 prefill L{layer} RoPE: {e:?}"))?;
+        }
     } else {
-        gpu.rope_partial_interleaved_f32_batched(
-            &fa_q,
-            &fa_k,
-            positions,
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            n_rot,
-            rope.theta,
-            n,
-            0,
-        )
-        .map_err(|e| format!("lfm3 prefill L{layer} RoPE: {e:?}"))?;
+        for row in 0..n {
+            gpu.hip
+                .memcpy_htod(
+                    &scratch.pos_buf,
+                    &(positions_host[row] as i32).to_ne_bytes(),
+                )
+                .map_err(|e| format!("lfm3 prefill L{layer} rope pos upload: {e:?}"))?;
+            let q_row = fa_q.try_sub_offset(row * q_dim, q_dim)?;
+            let k_row = fa_k.try_sub_offset(row * kv_dim, kv_dim)?;
+            if rope.partial_rotary_factor < 1.0 {
+                gpu.rope_zero_tail_f32(
+                    &q_row,
+                    &k_row,
+                    &scratch.pos_buf,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    n_rot / 2,
+                    rope.theta,
+                )
+                .map_err(|e| format!("lfm3 prefill L{layer} rope row {row}: {e:?}"))?;
+            } else {
+                gpu.rope_partial_interleaved_f32(
+                    &q_row,
+                    &k_row,
+                    &scratch.pos_buf,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    n_rot,
+                    rope.theta,
+                )
+                .map_err(|e| format!("lfm3 prefill L{layer} rope row {row}: {e:?}"))?;
+            }
+        }
     }
 
     let k_cache = kv
@@ -558,74 +877,167 @@ fn prefill_attention(
         .v_gpu
         .get(attn.kv_idx)
         .ok_or_else(|| format!("lfm3 prefill L{layer} has no V slot {}", attn.kv_idx))?;
-    let mask = full_mask(n);
-    // `row_lanes` is always Some: the full-mask reroute would map lane = row.
-    gpu.kv_cache_write_q8_0_independent_masked(
-        k_cache,
-        &fa_k,
-        positions,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-        n,
-        lane_capacity,
-        mask,
-        Some(row_lanes),
-    )
-    .map_err(|e| format!("lfm3 prefill L{layer} K write: {e:?}"))?;
-    gpu.kv_cache_write_q8_0_independent_masked(
-        v_cache,
-        &fa_v,
-        positions,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-        n,
-        lane_capacity,
-        mask,
-        Some(row_lanes),
-    )
-    .map_err(|e| format!("lfm3 prefill L{layer} V write: {e:?}"))?;
+    // 4-byte words per KV row: n_kv * head_dim / 32 Q8_0 blocks of 34 bytes.
+    let row_words = n_kv * (head_dim / 32) * 34 / 4;
+
+    if ops.batched_kv_write {
+        let mask = full_mask(n);
+        // `row_lanes` is always Some: the full-mask reroute would map lane = row.
+        gpu.kv_cache_write_q8_0_independent_masked(
+            k_cache,
+            &fa_k,
+            positions,
+            n_kv,
+            head_dim,
+            n,
+            lane_capacity,
+            mask,
+            Some(row_lanes),
+        )
+        .map_err(|e| format!("lfm3 prefill L{layer} K write: {e:?}"))?;
+        gpu.kv_cache_write_q8_0_independent_masked(
+            v_cache,
+            &fa_v,
+            positions,
+            n_kv,
+            head_dim,
+            n,
+            lane_capacity,
+            mask,
+            Some(row_lanes),
+        )
+        .map_err(|e| format!("lfm3 prefill L{layer} V write: {e:?}"))?;
+    } else {
+        for row in 0..n {
+            gpu.hip
+                .memcpy_htod(
+                    &scratch.pos_buf,
+                    &(positions_host[row] as i32).to_ne_bytes(),
+                )
+                .map_err(|e| format!("lfm3 prefill L{layer} kv pos upload: {e:?}"))?;
+            let lane = row_lanes_host[row];
+            let k_view = lane_kv_view(k_cache, lane, lane_capacity, row_words)?;
+            let v_view = lane_kv_view(v_cache, lane, lane_capacity, row_words)?;
+            let k_row = fa_k.try_sub_offset(row * kv_dim, kv_dim)?;
+            let v_row = fa_v.try_sub_offset(row * kv_dim, kv_dim)?;
+            gpu.kv_cache_write_q8_0(&k_view, &k_row, &scratch.pos_buf, n_kv, head_dim)
+                .map_err(|e| format!("lfm3 prefill L{layer} K write row {row}: {e:?}"))?;
+            gpu.kv_cache_write_q8_0(&v_view, &v_row, &scratch.pos_buf, n_kv, head_dim)
+                .map_err(|e| format!("lfm3 prefill L{layer} V write row {row}: {e:?}"))?;
+        }
+    }
+
     let window = if cfg.mixer(layer) == MixerKind::SlidingAttention {
         cfg.sliding_window
     } else {
         0
     };
-    gpu.attention_q8_0_kv_independent_masked_windowed(
-        &fa_q,
-        k_cache,
-        v_cache,
-        &fa_attn_out,
-        positions,
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-        lane_capacity,
-        max_ctx_len,
-        n,
-        mask,
-        window,
-        Some(row_lanes),
-    )
-    .map_err(|e| format!("lfm3 prefill L{layer} Q8 attention: {e:?}"))?;
-    batched_project(
+    if ops.batched_attention {
+        let mask = full_mask(n);
+        gpu.attention_q8_0_kv_independent_masked_windowed(
+            &fa_q,
+            k_cache,
+            v_cache,
+            &fa_attn_out,
+            positions,
+            n_heads,
+            n_kv,
+            head_dim,
+            lane_capacity,
+            max_ctx_len,
+            n,
+            mask,
+            window,
+            Some(row_lanes),
+        )
+        .map_err(|e| format!("lfm3 prefill L{layer} Q8 attention: {e:?}"))?;
+    } else {
+        // Per-row replay of the singleton flash route (`attn_mixer`): the same
+        // KvTierPlan derivation and the same Step::Attend launch on the row's
+        // own lane slab, so each row's output is bitwise the singleton decode
+        // row at that position.
+        let row_elems = n_heads
+            .checked_mul(lane_capacity.div_ceil(128))
+            .and_then(|n| n.checked_mul(2 + head_dim))
+            .ok_or("lfm3 prefill partials extent overflow")?;
+        if scratch.flash_partials.shape.first().copied().unwrap_or(0) < row_elems {
+            return Err(format!(
+                "lfm3 prefill L{layer} flash partials hold less than one row for capacity {lane_capacity}"
+            ));
+        }
+        let ctx = DispatchCtx::new(gpu);
+        for row in 0..n {
+            let pos = positions_host[row];
+            let lane = row_lanes_host[row];
+            gpu.hip
+                .memcpy_htod(&scratch.pos_buf, &(pos as i32).to_ne_bytes())
+                .map_err(|e| format!("lfm3 prefill L{layer} attn pos upload: {e:?}"))?;
+            let k_view = lane_kv_view(k_cache, lane, lane_capacity, row_words)?;
+            let v_view = lane_kv_view(v_cache, lane, lane_capacity, row_words)?;
+            let q_row = fa_q.try_sub_offset(row * q_dim, q_dim)?;
+            let k_row = fa_k.try_sub_offset(row * kv_dim, kv_dim)?;
+            let v_row = fa_v.try_sub_offset(row * kv_dim, kv_dim)?;
+            let out_row = fa_attn_out.try_sub_offset(row * q_dim, q_dim)?;
+            let plan = KvTierPlan::derive(KvTierInputs {
+                pos,
+                q8_windowed: true,
+                window: window as i32,
+                ..kv.tier_inputs()
+            })
+            .map_err(|e| format!("lfm3 prefill L{layer} kv tier: {e}"))?;
+            let io = AttnParams {
+                q: &q_row,
+                k: &k_row,
+                v: &v_row,
+                k_cache: &k_view,
+                v_cache: &v_view,
+                k_scales: None,
+                v_scales: None,
+                pos_buf: &scratch.pos_buf,
+                pos,
+                positions: None,
+                n_heads,
+                n_kv_heads: n_kv,
+                head_dim,
+                physical_cap: lane_capacity,
+                batch_size: 1,
+                max_ctx_len: 0,
+                flash_partials: Some(&scratch.flash_partials),
+                givens_cos: None,
+                givens_sin: None,
+                tree_bias: None,
+                block_start: 0,
+                block_cols: 0,
+                output_gate: None,
+                output_awq_scale: None,
+                output: &out_row,
+                slots: None,
+            };
+            execute_steps(gpu, &ctx, &[Step::Attend { plan, io }])
+                .map_err(|e| format!("lfm3 prefill L{layer} attention row {row}: {e:?}"))?;
+        }
+    }
+
+    prefill_project(
         gpu,
-        ctx,
+        ops,
         &attn.gate_proj,
         input,
         &fa_gate,
-        &rotation,
+        rotation,
         n,
         layer,
         "gate proj",
     )?;
-    gpu.sigmoid_head_gate_mul_f32(&fa_attn_out, &fa_gate, cfg.head_dim)
+    gpu.sigmoid_head_gate_mul_f32(&fa_attn_out, &fa_gate, head_dim)
         .map_err(|e| format!("lfm3 prefill L{layer} sigmoid gate: {e:?}"))?;
-    batched_project(
+    prefill_project(
         gpu,
-        ctx,
+        ops,
         &attn.wo,
         &fa_attn_out,
         output,
-        &rotation,
+        rotation,
         n,
         layer,
         "o proj",
@@ -641,24 +1053,29 @@ fn prefill_head_row(
     gpu: &mut Gpu,
     row: usize,
     out: &GpuTensor,
+    ops: PrefillOps,
 ) -> Result<()> {
     let hidden = cfg.hidden_size;
     let h_row = scratch.h.try_sub_offset(row * hidden, hidden)?;
     let normed = scratch.final_norm_buf.try_sub_offset(0, hidden)?;
     let rotation = scratch.rotation.try_sub_offset(0, rotation_width(cfg))?;
-    gpu.rmsnorm_batched(
-        &h_row,
-        &weights.embedding_norm,
-        &normed,
-        1,
-        hidden,
-        cfg.rms_norm_eps,
-    )
-    .map_err(|e| format!("lfm3 prefill head norm: {e:?}"))?;
-    let ctx = DispatchCtx::new(gpu);
-    batched_project(
+    if ops.batched_norms {
+        gpu.rmsnorm_batched(
+            &h_row,
+            &weights.embedding_norm,
+            &normed,
+            1,
+            hidden,
+            cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("lfm3 prefill head norm: {e:?}"))?;
+    } else {
+        gpu.rmsnorm_f32(&h_row, &weights.embedding_norm, &normed, cfg.rms_norm_eps)
+            .map_err(|e| format!("lfm3 prefill head norm: {e:?}"))?;
+    }
+    prefill_project(
         gpu,
-        &ctx,
+        ops,
         &weights.lm_head,
         &normed,
         out,
@@ -669,12 +1086,13 @@ fn prefill_head_row(
     )
 }
 
-/// Run one prompt chunk on the resident state.
+/// Run one prompt chunk on the resident state with the default op route.
 ///
 /// `tokens` are the rows at `start_position` (the state's position); the
 /// state advances by `tokens.len()`. When `head` is set, the last row's
 /// logits land in it. The KV must not be compacted (`compact_offset == 0`):
 /// the batched RoPE and KV write use absolute positions.
+#[allow(clippy::too_many_arguments)]
 pub fn prefill_resident_chunk(
     cfg: &Lfm3Config,
     weights: &Lfm3Weights,
@@ -684,6 +1102,32 @@ pub fn prefill_resident_chunk(
     tokens: &[u32],
     start_position: usize,
     head: Option<&GpuTensor>,
+) -> Result<()> {
+    prefill_resident_chunk_ops(
+        cfg,
+        weights,
+        state,
+        scratch,
+        gpu,
+        tokens,
+        start_position,
+        head,
+        PrefillOps::default(),
+    )
+}
+
+/// [`prefill_resident_chunk`] with an explicit op route (the oracle's probe).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_resident_chunk_ops(
+    cfg: &Lfm3Config,
+    weights: &Lfm3Weights,
+    state: &mut Lfm3State,
+    scratch: &PrefillScratch,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    start_position: usize,
+    head: Option<&GpuTensor>,
+    ops: PrefillOps,
 ) -> Result<()> {
     let n = tokens.len();
     if start_position != state.n_tokens {
@@ -719,23 +1163,25 @@ pub fn prefill_resident_chunk(
             &state.kv,
             lane_capacity,
             &conv,
+            ops,
         )?;
     }
     if let Some(logits) = head {
-        prefill_head_row(cfg, weights, scratch, gpu, n - 1, logits)?;
+        prefill_head_row(cfg, weights, scratch, gpu, n - 1, logits, ops)?;
     }
     state.n_tokens = start_position + n;
     Ok(())
 }
 
 /// Prefill cold prompts directly into their own lanes, several lanes per
-/// shared forward. Each lane starts from a zeroed conv ring; its KV rows are
-/// all written by this prefill, so no KV zeroing is needed. Returns one
-/// output per prompt in order: the final row's logits (downloaded) or its
-/// device argmax when `top1`.
+/// shared forward, with the default op route. Each lane starts from a zeroed
+/// conv ring; its KV rows are all written by this prefill, so no KV zeroing
+/// is needed. Returns one output per prompt in order: the final row's logits
+/// (downloaded) or its device argmax when `top1`.
 ///
 /// The caller validates every input before the first GPU mutation and maps
 /// errors after it to a transferred failure.
+#[allow(clippy::too_many_arguments)]
 pub fn prefill_joint(
     cfg: &Lfm3Config,
     weights: &Lfm3Weights,
@@ -745,6 +1191,32 @@ pub fn prefill_joint(
     lane_capacity: usize,
     prompts: &[(usize, &[u32])],
     top1: bool,
+) -> Result<Vec<DecodeOut>> {
+    prefill_joint_ops(
+        cfg,
+        weights,
+        lanes,
+        scratch,
+        gpu,
+        lane_capacity,
+        prompts,
+        top1,
+        PrefillOps::default(),
+    )
+}
+
+/// [`prefill_joint`] with an explicit op route (the oracle's probe).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_joint_ops(
+    cfg: &Lfm3Config,
+    weights: &Lfm3Weights,
+    lanes: &LaneState,
+    scratch: &PrefillScratch,
+    gpu: &mut Gpu,
+    lane_capacity: usize,
+    prompts: &[(usize, &[u32])],
+    top1: bool,
+    ops: PrefillOps,
 ) -> Result<Vec<DecodeOut>> {
     let n_lanes = prompts.len();
     if n_lanes == 0 {
@@ -829,10 +1301,11 @@ pub fn prefill_joint(
             lanes.kv_arena(),
             lane_capacity,
             &conv,
+            ops,
         )?;
 
         for &(lane_idx, row) in &finished {
-            prefill_head_row(cfg, weights, scratch, gpu, row, &scratch.logits)?;
+            prefill_head_row(cfg, weights, scratch, gpu, row, &scratch.logits, ops)?;
             let out = if top1 {
                 DecodeOut::Top1(
                     gpu.argmax_f32(&scratch.logits, cfg.vocab_size)
