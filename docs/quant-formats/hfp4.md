@@ -23,12 +23,13 @@ Those reference formats target non-AMD silicon and do not exploit RDNA-specific
 ISA levers (`v_ldexp_f32` for UE8M0 dequant, native FP8 WMMA on gfx12,
 `V_PERMLANE16` scale broadcast, VOPD dual-issue on RDNA3+).
 
-HFP4 keeps the **OCP E2M1** nibble lattice (same sixteen codes). There is
-**no** implemented MXFP4 or NVFP4 checkpoint importer in the quantizer today —
-foreign checkpoints require full **re-quantization** into HFP4/MFP4. NVFP4’s
-G16 / E4M3 scaling cannot generally become HFP4 G32 / UE8M0 by transforming
-scales while preserving codes. Documented so other AMD-side projects can adopt
-the layout.
+HFP4 keeps the **OCP E2M1** nibble lattice (same sixteen codes). The quantizer
+has a source-exact MXFP4 importer for the NemoChonk layout: 32-logical-column
+blocks and a logical width divisible by 256 are repacked into HFP4G32 with a
+1.0 row scale, preserving every decoded value. Other MXFP4 layouts still need
+re-quantization. NVFP4’s G16 / E4M3 scaling cannot generally become HFP4 G32 /
+UE8M0 by transforming scales while preserving codes, so NVFP4 also needs
+re-quantization. Documented so other AMD-side projects can adopt the layout.
 
 ## Format taxonomy
 

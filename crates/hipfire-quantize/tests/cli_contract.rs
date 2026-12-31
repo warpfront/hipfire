@@ -389,6 +389,36 @@ fn flags_a_route_never_reads_are_rejected() {
             "lm_head:q8",
         ][..],
         &["--input", "x", "--output", o, "--head-only"][..],
+        &[
+            "--input",
+            "x",
+            "--output",
+            o,
+            "--format",
+            "q8",
+            "--trunk-quant",
+            "bf16",
+        ][..],
+        &[
+            "--input",
+            "x",
+            "--output",
+            o,
+            "--format",
+            "maple",
+            "--trunk-quant",
+            "bf16",
+        ][..],
+        &[
+            "--input",
+            "x",
+            "--output",
+            o,
+            "--format",
+            "nemochonk",
+            "--head-quant",
+            "q8",
+        ][..],
     ] {
         let out = quantize(argv, &[]);
         assert_eq!(out.status.code(), Some(2), "{argv:?}: {}", stderr(&out));

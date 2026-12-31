@@ -38,6 +38,7 @@ hipfire-arch-qwen2 = { path = "../hipfire-arch-qwen2", optional = true }
 hipfire-arch-deepseek4 = { path = "../hipfire-arch-deepseek4", optional = true }
 # Non-optional arch deps — LoadedModel struct references these types.
 hipfire-arch-lfm2moe = { path = "../hipfire-arch-lfm2moe" }
+hipfire-arch-nemochonk = { path = "../hipfire-arch-nemochonk" }
 hipfire-arch-lfm3 = { path = "../hipfire-arch-lfm3" }
 hipfire-arch-lfm3-vl = { path = "../hipfire-arch-lfm3-vl" }
 hipfire-arch-lfm3-audio = { path = "../hipfire-arch-lfm3-audio" }
