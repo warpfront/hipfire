@@ -31,7 +31,7 @@ The default `qwen3.8:27b` is `qwen3.8:27b-mq4-xts` (14.99 GB). On the 27B tiers
 that pair a DFlash draft (`mq3*`, `mq4*`), `dflash_mode` resolves to `auto`, so
 a pulled draft (1.21 GB for mq4, 0.98 GB for mq3) loads beside the weights and
 takes context room. The `mq3*` tiers pair their draft only on a card with at
-least 18 GiB of VRAM (`dflash_min_vram_gb`): a 16 GB card loads them without it.
+least 18 GiB of VRAM (their DFlash VRAM floor): a 16 GB card loads them without it.
 Each result below is one load running an 8-turn document
 chain that grows to a 35.5K-token prompt (greedy, thinking off, default KV). The
 card's capacity was emulated with `HIPFIRE_EMU` on a 7900 XTX (gfx1100) or an

@@ -1168,6 +1168,95 @@ pub fn format_gb(gb: f64) -> String {
     }
 }
 
+/// The smallest device on which `speculation.dflash = auto` pairs a model
+/// file with its `dflash` draft, keyed by exact file identity.
+///
+/// Smallest total device VRAM, in GiB (the unit of `min_vram_gb`). The CLI
+/// sends it beside the registry draft it wires and the daemon checks it
+/// against the device it loads on: below it `auto` skips the draft, an
+/// explicit `on` still loads it with a warning (`hipfire_config::dflash_floor`).
+/// Set where the draft and KV growth outgrow a smaller card (Qwen3.8-27B MQ3V2
+/// and MQ5V2, #1151).
+///
+/// The floor lives in the client instead of a registry field so that older
+/// clients' strict `deny_unknown_fields` v1 parser keeps accepting the
+/// published registry (the same reason as [`GpuRequirementPin`]). It applies
+/// only to an entry whose `sha256` and `size_bytes` equal the pin's and that
+/// declares a `dflash` draft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DflashFloorPin {
+    /// Registry tag the pin was written for (documentation and tests; the
+    /// match itself is the file identity).
+    pub tag: &'static str,
+    /// SHA-256 of the artifact (the entry's `sha256`).
+    pub sha256: &'static str,
+    /// Size in bytes of the artifact (the entry's `size_bytes`).
+    pub size_bytes: u64,
+    /// Smallest total device VRAM, in GiB, on which `auto` pairs the draft.
+    pub min_vram_gb: f64,
+}
+
+/// DFlash VRAM floors known to this client.
+pub const DFLASH_FLOOR_PINS: &[DflashFloorPin] = &[
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq3",
+        sha256: "09c3544690aceca29e1822d79adab6ffcc8fd9e4b58359fe8dfb185ef49811c9",
+        size_bytes: 12_618_796_032,
+        min_vram_gb: 18.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq3-pro",
+        sha256: "394c50966bf4f68172df8eb34cd7ded8f9d0576c9ef24ea6ba639a88c184f795",
+        size_bytes: 13_184_433_152,
+        min_vram_gb: 18.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq3-xt",
+        sha256: "3e04fc8db80bda557b965ec60ac876cf2500fced7f340624f3fcbeae134af5c5",
+        size_bytes: 11_777_616_896,
+        min_vram_gb: 18.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq3-xts",
+        sha256: "68d5e6b98570201d21b53674d1b4d791f330fbdccc7bb89393dacf38363bbfe7",
+        size_bytes: 11_784_440_832,
+        min_vram_gb: 18.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq5",
+        sha256: "c018a0d7510bffbb3788844d5d8f72694464244e16f128b7e34804045324cf25",
+        size_bytes: 18_706_435_072,
+        min_vram_gb: 28.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq5-pro",
+        sha256: "7a46204f5ce16b260ebb028359a945c8c02f5abe87c040df063db782a99ee7cd",
+        size_bytes: 19_319_258_112,
+        min_vram_gb: 28.0,
+    },
+    DflashFloorPin {
+        tag: "qwen3.8:27b-mq5-xt",
+        sha256: "f4760c159f80d5d3ca237593a191dd553790cba0f89de59827f430b23109b39b",
+        size_bytes: 18_183_105_536,
+        min_vram_gb: 28.0,
+    },
+];
+
+/// DFlash VRAM floor of `entry` from `pins` (exact `sha256` and `size_bytes`,
+/// and a declared `dflash` draft).
+pub fn dflash_floor_in(entry: &ModelEntry, pins: &[DflashFloorPin]) -> Option<f64> {
+    entry.dflash.as_ref()?;
+    let (sha256, size_bytes) = (entry.sha256.as_deref()?, entry.size_bytes?);
+    pins.iter()
+        .find(|pin| pin.size_bytes == size_bytes && pin.sha256.eq_ignore_ascii_case(sha256))
+        .map(|pin| pin.min_vram_gb)
+}
+
+/// Reads and discards a value (see `ModelEntry::legacy_dflash_min_vram_gb`).
+fn discard<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
@@ -1197,16 +1286,18 @@ pub struct ModelEntry {
     pub vae: Option<Sidecar>,
     #[serde(default)]
     pub dflash: Option<Sidecar>,
-    /// Smallest total device VRAM, in GiB (the unit of `min_vram_gb`), on
-    /// which `speculation.dflash = auto` pairs the `dflash` draft. Absent:
-    /// always pair. The CLI sends it beside the registry draft it wires and
-    /// the daemon checks it against the device it loads on: below it `auto`
-    /// skips the draft, an explicit `on` still loads it with a warning
-    /// (`hipfire_config::dflash_floor`). Set where the draft and KV growth
-    /// outgrow a smaller card (Qwen3.8-27B MQ5V2, #1151). Requires
-    /// `dflash`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dflash_min_vram_gb: Option<f64>,
+    /// Beta builds before [`DFLASH_FLOOR_PINS`] wrote a per-entry
+    /// `dflash_min_vram_gb`; a registry cached by one still parses and the
+    /// value is discarded (the pin supplies the floor, see
+    /// [`ModelEntry::dflash_min_vram_gb`]). Never written.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        rename = "dflash_min_vram_gb",
+        skip_serializing,
+        deserialize_with = "discard"
+    )]
+    pub legacy_dflash_min_vram_gb: (),
     /// Opt-in gfx1151 XDNA NPU spillover sidecar (`.xdna.zip` with manifest
     /// v1). Capability data only: `kernel.npu_spillover` must also be on, the
     /// archive must verify, and the host arch must be exactly `gfx1151`.
@@ -1288,6 +1379,13 @@ impl ModelEntry {
     /// supported GPU).
     pub fn gpu_requirement(&self) -> Option<GpuRequirement> {
         gpu_requirement_in(self, GPU_REQUIREMENT_PINS)
+    }
+
+    /// Smallest total device VRAM, in GiB, on which `speculation.dflash =
+    /// auto` pairs this file with its `dflash` draft, from the compiled-in
+    /// [`DFLASH_FLOOR_PINS`]; `None`: always pair.
+    pub fn dflash_min_vram_gb(&self) -> Option<f64> {
+        dflash_floor_in(self, DFLASH_FLOOR_PINS)
     }
 
     /// The Flash-Next trunk overlay sidecar of this entry's base artifact, from
@@ -1663,18 +1761,6 @@ impl RegistryV1 {
                     return Err(fail(format!("model '{tag}' has an empty sidecar file")));
                 }
                 validate_digest(sidecar.sha256.as_deref(), tag).map_err(fail)?;
-            }
-            if let Some(floor) = entry.dflash_min_vram_gb {
-                if !floor.is_finite() || floor <= 0.0 {
-                    return Err(fail(format!(
-                        "model '{tag}' has invalid dflash_min_vram_gb {floor}"
-                    )));
-                }
-                if entry.dflash.is_none() {
-                    return Err(fail(format!(
-                        "model '{tag}' sets dflash_min_vram_gb without a dflash draft"
-                    )));
-                }
             }
             for (key, sidecar) in &entry.ple {
                 let slot = format!("ple.{key}");
@@ -5456,7 +5542,7 @@ mod tests {
         let floored: Vec<&str> = registry
             .models
             .iter()
-            .filter(|(_, entry)| entry.dflash_min_vram_gb.is_some())
+            .filter(|(_, entry)| entry.dflash_min_vram_gb().is_some())
             .map(|(tag, _)| tag.as_str())
             .collect();
         assert_eq!(
@@ -5496,7 +5582,7 @@ mod tests {
                 draft.sha256.is_some() && draft.size_bytes.is_some(),
                 "{tag}"
             );
-            let floor = entry.dflash_min_vram_gb;
+            let floor = entry.dflash_min_vram_gb();
             assert_eq!(floor, Some(want), "{tag}");
             // Below the floor `auto` skips the draft, `on` forces it with a warning.
             assert!(
@@ -5530,7 +5616,7 @@ mod tests {
         ] {
             let (_, mq4) = registry.model(tag).unwrap();
             assert!(
-                mq4.dflash.is_some() && mq4.dflash_min_vram_gb.is_none(),
+                mq4.dflash.is_some() && mq4.dflash_min_vram_gb().is_none(),
                 "{tag}"
             );
         }
@@ -5594,41 +5680,76 @@ mod tests {
     }
 
     #[test]
-    fn dflash_min_vram_gb_must_be_positive_and_needs_a_draft() {
-        let parse = |extra: &str| {
-            RegistryV1::parse(
-                &format!(
-                    r#"{{"schema_version":1,"generated_at":"2026-09-01T00:00:00Z","models":{{
-                        "qwen3.8:27b-mq5":{{"repo":"x","file":"qwen3.8-27b.mq5","size_gb":1,"min_vram_gb":1,"desc":"x"{extra}}}}},"aliases":{{}}}}"#
-                ),
-                "test",
-            )
+    fn dflash_floor_pins_match_exact_file_identity_with_a_draft_only() {
+        const SHA: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
+        static PINS: &[DflashFloorPin] = &[DflashFloorPin {
+            tag: "m",
+            sha256: SHA,
+            size_bytes: 100,
+            min_vram_gb: 28.0,
+        }];
+        let entry = |sha: Option<&str>, size: Option<u64>, draft: bool| ModelEntry {
+            repo: "x".into(),
+            file: "m.mq5".into(),
+            size_gb: 1.0,
+            min_vram_gb: 16.0,
+            desc: "x".into(),
+            dflash: draft.then(|| Sidecar {
+                file: "d.hfq".into(),
+                ..Sidecar::default()
+            }),
+            sha256: sha.map(str::to_owned),
+            size_bytes: size,
+            ..ModelEntry::default()
         };
-        let draft = r#","dflash":{"file":"qwen38-27b-dflash-mq5.hfq"}"#;
-        let ok = parse(&format!(r#"{draft},"dflash_min_vram_gb":28"#)).unwrap();
-        assert_eq!(ok.models["qwen3.8:27b-mq5"].dflash_min_vram_gb, Some(28.0));
-        for (extra, needle) in [
-            (
-                r#","dflash_min_vram_gb":28"#.to_owned(),
-                "without a dflash draft",
-            ),
-            (
-                format!(r#"{draft},"dflash_min_vram_gb":0"#),
-                "invalid dflash_min_vram_gb",
-            ),
-            (
-                format!(r#"{draft},"dflash_min_vram_gb":-4"#),
-                "invalid dflash_min_vram_gb",
-            ),
-        ] {
-            let error = parse(&extra).unwrap_err().to_string();
-            assert!(error.contains(needle), "{extra}: {error}");
-        }
-        // Serializing an entry without a floor writes no key, so a cache an
-        // older client reads back parses under its strict schema.
+        assert_eq!(
+            dflash_floor_in(&entry(Some(SHA), Some(100), true), PINS),
+            Some(28.0)
+        );
+        assert_eq!(
+            dflash_floor_in(&entry(Some(&SHA.to_uppercase()), Some(100), true), PINS),
+            Some(28.0)
+        );
+        // A replaced file, an unhashed entry or an entry without a draft: no floor.
+        assert!(dflash_floor_in(&entry(Some(SHA), Some(101), true), PINS).is_none());
+        assert!(dflash_floor_in(&entry(None, None, true), PINS).is_none());
+        assert!(dflash_floor_in(&entry(Some(SHA), Some(100), false), PINS).is_none());
+    }
+
+    #[test]
+    fn compiled_in_dflash_floor_pins_are_well_formed_and_bundled() {
         let registry = bundled().unwrap();
-        let mq4 = &registry.models["qwen3.8:27b-mq4"];
-        assert!(!serde_json::to_string(mq4)
+        for pin in DFLASH_FLOOR_PINS {
+            assert!(
+                pin.min_vram_gb.is_finite() && pin.min_vram_gb > 0.0,
+                "{}",
+                pin.tag
+            );
+            let entry = &registry.models[pin.tag];
+            assert_eq!(entry.sha256.as_deref(), Some(pin.sha256), "{}", pin.tag);
+            assert_eq!(entry.size_bytes, Some(pin.size_bytes), "{}", pin.tag);
+            assert!(entry.dflash.is_some(), "{}", pin.tag);
+        }
+    }
+
+    #[test]
+    fn a_cached_beta_entry_with_dflash_min_vram_gb_still_parses() {
+        // Beta builds before DFLASH_FLOOR_PINS cached entries carrying the key.
+        // The cached value is discarded (even a stale one): the pin decides.
+        let registry = bundled().unwrap();
+        let mut value = serde_json::to_value(&registry).unwrap();
+        value["models"]["qwen3.8:27b-mq5"]["dflash_min_vram_gb"] = 99.into();
+        value["models"]["qwen3.8:27b-mq4"]["dflash_min_vram_gb"] = 28.into();
+        let cached = RegistryV1::parse(&value.to_string(), "cache").unwrap();
+        assert_eq!(
+            cached.models["qwen3.8:27b-mq5"].dflash_min_vram_gb(),
+            Some(28.0)
+        );
+        assert_eq!(cached.models["qwen3.8:27b-mq4"].dflash_min_vram_gb(), None);
+        assert_eq!(cached, registry);
+        // Writing the registry back never emits the key, so a cache an older
+        // client reads parses under its strict schema.
+        assert!(!serde_json::to_string(&cached)
             .unwrap()
             .contains("dflash_min_vram_gb"));
     }

@@ -1284,7 +1284,7 @@ fn speculation_owners(
         inputs,
         params,
         missing,
-        entry.and_then(|entry| entry.dflash_min_vram_gb),
+        entry.and_then(|entry| entry.dflash_min_vram_gb()),
         device,
     );
     // The checkpoint rings exist whenever the source is a Qwen3.5 manifest; a

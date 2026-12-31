@@ -6,8 +6,8 @@
 //!
 //! Some registry tiers pair a DFlash draft that only fits next to the trunk's
 //! KV growth on larger cards: the Qwen3.8-27B MQ5V2 tiers plus their draft
-//! run out of memory at ~5k context on a 24 GB card. Such a card sets
-//! `dflash_min_vram_gb`; the CLI forwards it as the
+//! run out of memory at ~5k context on a 24 GB card. Such a file has a floor
+//! pinned in the client (`hipfire_registry::DFLASH_FLOOR_PINS`); the CLI forwards it as the
 //! [`DFLASH_MIN_VRAM_PARAM`] load param beside the registry draft it wires, and
 //! the daemon checks it against the total VRAM of the device it loads on.
 //! Below the floor `speculation.dflash = auto` skips the draft; an explicit

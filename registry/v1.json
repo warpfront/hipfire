@@ -831,7 +831,6 @@
         "sha256": "dd335fb2634c371d120077c2fe754643c91b27f32d0c32668278fe4b8f1ca319",
         "size_bytes": 984978432
       },
-      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -881,7 +880,6 @@
         "sha256": "dd335fb2634c371d120077c2fe754643c91b27f32d0c32668278fe4b8f1ca319",
         "size_bytes": 984978432
       },
-      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -927,7 +925,6 @@
         "sha256": "dd335fb2634c371d120077c2fe754643c91b27f32d0c32668278fe4b8f1ca319",
         "size_bytes": 984978432
       },
-      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -975,7 +972,6 @@
         "sha256": "dd335fb2634c371d120077c2fe754643c91b27f32d0c32668278fe4b8f1ca319",
         "size_bytes": 984978432
       },
-      "dflash_min_vram_gb": 18,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -1211,7 +1207,6 @@
         "sha256": "8a8d3daeaa3788743ef9aedfa1a6cd9961395ecbd88e9b5e2eb981e0506a861f",
         "size_bytes": 1434227712
       },
-      "dflash_min_vram_gb": 28,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -1259,7 +1254,6 @@
         "sha256": "8a8d3daeaa3788743ef9aedfa1a6cd9961395ecbd88e9b5e2eb981e0506a861f",
         "size_bytes": 1434227712
       },
-      "dflash_min_vram_gb": 28,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",
@@ -1307,7 +1301,6 @@
         "sha256": "8a8d3daeaa3788743ef9aedfa1a6cd9961395ecbd88e9b5e2eb981e0506a861f",
         "size_bytes": 1434227712
       },
-      "dflash_min_vram_gb": 28,
       "mtp": {
         "file": "qwen3.8-27b.mtp",
         "sha256": "f0d46d07ded75abc095ebfdbccc167c68418a6515b187bf810395faa460bd32e",

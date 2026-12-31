@@ -138,33 +138,39 @@ struct RegistryV1 {
     aliases: BTreeMap<String, String>,
 }
 
-/// Entry keys already in `v1.json` that v0.4.8 rejects. They predate this test:
-/// `dflash_min_vram_gb` is on beta but not yet on `master`, so no released
-/// client reads it today. The list must only shrink; adding a key here ships a
-/// registry that older clients cannot parse once it reaches `master`.
-const KNOWN_POST_048_ENTRY_KEYS: &[&str] = &["dflash_min_vram_gb"];
+/// Parses `raw` with the v0.4.8 shape; the error names the pin rule.
+fn check_v048_strict(raw: &str) -> Result<(), String> {
+    serde_json::from_str::<RegistryV1>(raw)
+        .map(drop)
+        .map_err(|error| {
+            format!(
+                "registry/v1.json is not parseable by v0.4.7/v0.4.8 clients: {error}. New \
+             per-entry data must be a client-side pin in crates/hipfire-registry/src/lib.rs \
+             (GPU_REQUIREMENT_PINS, DFLASH_FLOOR_PINS, TRUNK_OVERLAY_PINS, ...), never a \
+             v1.json key"
+            )
+        })
+}
 
 #[test]
 fn bundled_registry_parses_with_the_v0_4_8_strict_shape() {
+    if let Err(message) = check_v048_strict(include_str!("../../../registry/v1.json")) {
+        panic!("{message}");
+    }
+}
+
+#[test]
+fn a_new_entry_key_fails_naming_the_pin_rule() {
     let raw = include_str!("../../../registry/v1.json");
     let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
-    let mut stripped = std::collections::BTreeSet::new();
-    for entry in value["models"].as_object_mut().unwrap().values_mut() {
-        let entry = entry.as_object_mut().unwrap();
-        for key in KNOWN_POST_048_ENTRY_KEYS {
-            if entry.remove(*key).is_some() {
-                stripped.insert(*key);
-            }
-        }
-    }
-    // A known exception that no entry uses any more must be dropped from the list.
-    assert_eq!(
-        stripped.len(),
-        KNOWN_POST_048_ENTRY_KEYS.len(),
-        "remove unused KNOWN_POST_048_ENTRY_KEYS entries"
-    );
-    let parsed: Result<RegistryV1, _> = serde_json::from_value(value);
-    if let Err(error) = parsed {
-        panic!("registry/v1.json is not parseable by v0.4.7/v0.4.8 clients: {error}");
-    }
+    let entry = value["models"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    entry["future_key"] = 1.into();
+    let message = check_v048_strict(&value.to_string()).unwrap_err();
+    assert!(message.contains("unknown field `future_key`"), "{message}");
+    assert!(message.contains("client-side pin"), "{message}");
 }

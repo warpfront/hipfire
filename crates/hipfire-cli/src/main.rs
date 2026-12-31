@@ -5655,8 +5655,9 @@ pub(crate) fn resolve_dflash_sidecar(
 }
 
 /// Wire a found registry DFlash draft into `params["draft"]`, beside the
-/// card's `dflash_min_vram_gb` (as `hipfire_config::dflash_floor::DFLASH_MIN_VRAM_PARAM`):
-/// the daemon checks that floor against the device it loads on, so `auto`
+/// file's pinned DFlash floor (`ModelEntry::dflash_min_vram_gb`, sent as
+/// `hipfire_config::dflash_floor::DFLASH_MIN_VRAM_PARAM`): the daemon checks
+/// that floor against the device it loads on, so `auto`
 /// skips the draft on a smaller card (#1151). An explicit draft never carries
 /// a floor.
 pub(crate) fn wire_registry_draft(
@@ -5665,7 +5666,7 @@ pub(crate) fn wire_registry_draft(
     entry: Option<&ModelEntry>,
 ) {
     params["draft"] = serde_json::json!(draft.display().to_string());
-    if let Some(floor) = entry.and_then(|entry| entry.dflash_min_vram_gb) {
+    if let Some(floor) = entry.and_then(ModelEntry::dflash_min_vram_gb) {
         params[hipfire_config::dflash_floor::DFLASH_MIN_VRAM_PARAM] = serde_json::json!(floor);
     }
 }
@@ -14500,7 +14501,7 @@ effort = "high"
 
     #[test]
     pub(crate) fn registry_dflash_draft_carries_its_vram_floor_and_an_explicit_one_does_not() {
-        // #1151: the card's dflash_min_vram_gb rides beside the registry
+        // #1151: the file's pinned DFlash floor rides beside the registry
         // draft for the daemon's device check; a developer draft is unfloored.
         let paths = test_paths("dflash-sidecar-floor");
         fs::create_dir_all(&paths.models).unwrap();
@@ -14509,7 +14510,12 @@ effort = "high"
         let draft_path = paths.models.join("qwen35-9b-dflash-mq4.hfq");
         fs::write(&draft_path, b"draft").unwrap();
         let mut entry = dflash_sidecar_entry("qwen35-9b-dflash-mq4.hfq");
-        entry.dflash_min_vram_gb = Some(28.0);
+        let pin = hipfire_registry::DFLASH_FLOOR_PINS
+            .iter()
+            .find(|pin| pin.tag == "qwen3.8:27b-mq5")
+            .unwrap();
+        entry.sha256 = Some(pin.sha256.into());
+        entry.size_bytes = Some(pin.size_bytes);
         let params_for = |entry: &ModelEntry, explicit: Option<&str>| {
             load_params(
                 &resolved_with_dflash_mode("auto", explicit),
@@ -14532,8 +14538,8 @@ effort = "high"
         let explicit = params_for(&entry, Some("/models/custom-draft.hfq"));
         assert_eq!(explicit["draft"], "/models/custom-draft.hfq");
         assert!(explicit.get(floor_key).is_none());
-        // A card without a floor sends none.
-        entry.dflash_min_vram_gb = None;
+        // A file without a floor pin sends none.
+        entry.size_bytes = Some(pin.size_bytes + 1);
         assert!(params_for(&entry, None).get(floor_key).is_none());
         fs::remove_dir_all(&paths.root).unwrap();
     }
