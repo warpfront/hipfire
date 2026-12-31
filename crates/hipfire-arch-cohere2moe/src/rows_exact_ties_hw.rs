@@ -31,21 +31,38 @@
 //! cargo test --release -p hipfire-arch-cohere2moe --lib --no-run
 //! ```
 //!
-//! Then run the test in one hold of `halo-gpu-run` (the old
+//! `--no-run` prints the test executable
+//! (`target/release/deps/hipfire_arch_cohere2moe-<hash>`); the hold runs
+//! THAT binary from the repo root, not `cargo test`, so the hold never
+//! starts a build. Then run the test in one hold of `halo-gpu-run` (the old
 //! `flock ~/.halo-gpu.lock` path is closed since HIPF-1072 and exits 66).
 //! From a multica-wrapped shell, unset the wrapper env first; it segfaulted
-//! every GPU process in the unsanitized HIPF-1999 attempts:
+//! every GPU process in the unsanitized HIPF-1999 attempts. The hold must
+//! also export `HIPFIRE_ROCM_PATH` and `HIPFIRE_HIPCC` pointing at the
+//! merged ROCm: without them the resolver walks PATH, finds the nix clr
+//! hipcc (`/run/current-system/sw/bin/hipcc`), takes that store as the ROCm
+//! root and gpu init fails with a dlopen error (HIPF-2146 S1, the
+//! implementor's attempt 1, rc=101):
 //!
 //! ```text
 //! env -u LD_LIBRARY_PATH -u HIP_PATH -u HIPFIRE_HIPCC_EXTRA_FLAGS \
 //!   -u NIX_LD -u NIX_LD_LIBRARY_PATH -u ROCM_PATH -u HIP_CLANG_PATH \
 //!   -u HSA_PATH -u DEVICE_LIB_PATH \
 //!   /run/current-system/sw/bin/bash ~/.local/bin/halo-gpu-run \
-//!   --issue HIPF-2136 --class short --device gfx1151 --phase s3-ties -- \
-//!   env HIPFIRE_COHERE2MOE_MODEL=$HOME/.hipfire/models/north-mini-code-1.0.mq4.hfq \
-//!   cargo test --release -p hipfire-arch-cohere2moe --lib \
-//!   rows_exact_ties_hw -- --ignored --nocapture
+//!   --issue HIPF-2152 --class short --device gfx1151 --phase s3-ties -- \
+//!   env HIPFIRE_ROCM_PATH=$HOME/.hipfire/rocm-merged \
+//!   HIPFIRE_HIPCC=$HOME/.hipfire/rocm-merged/bin/hipcc \
+//!   HIPFIRE_COHERE2MOE_MODEL=$HOME/.hipfire/models/north-mini-code-1.0.mq4.hfq \
+//!   ./target/release/deps/hipfire_arch_cohere2moe-<hash> \
+//!   --ignored --nocapture rows_exact_ties_hw
 //! ```
+//!
+//! The binary is a libtest executable, so its arguments go directly, with
+//! the filter last and no `--` separator: a `--` ends libtest option
+//! parsing, so `--ignored` and `--nocapture` behind it become name filters,
+//! the test stays ignored and the run exits 0 having run nothing (HIPF-2171).
+//! Check the output for `1 passed` — a libtest binary returns 0 also when it
+//! runs no test.
 
 use crate::cohere2moe::{Cohere2MoeState, Cohere2MoeWeights, Ffn};
 use crate::config::Cohere2MoeConfig;
@@ -606,6 +623,84 @@ fn seal_rows_exact_matches_per_row_decode_on_tied_rows_body() {
             (di, dw, dh),
             (0, 0, 0),
             "rand layer {l}: RowsExact must be bitwise the per-row decode route"
+        );
+
+        // ---- S2 (HIPF-2152, fold-in HIPF-2171): a second seeded random
+        // block with n = 12 = 8 + 4 rows ----
+        // The block adds 8+4 group-offset coverage of
+        // `gemv_q8_0_rows_exact`: on gfx1151 that launcher serves at most
+        // `few_row_limit` (8) rows per launch, so n = 12 runs one full
+        // group plus a 4-row offset group (n = 3 never leaves the first
+        // group). The HIPF-2146 mutant R1 (the RowsExact router arm routed
+        // to `project_weight`) survived the n = 3 block: on North
+        // hidden = K = 2048 > Q8_0_DECODE_WIDE_MAX_K (1536,
+        // rdna-compute/src/gemv.rs:373), so for 2..=8 rows
+        // `project_weight` reaches the same `gemv_q8_0_rows_exact` kernel
+        // as `run_rows_exact` and R1 is an equivalent mutant there. At
+        // n = 12 it survives WITHOUT the flag too: the scalar
+        // `gemm_q8_0_batched` kernel of `gemm_q8_0_batched_f32_chunked`
+        // computes each row bitwise the narrow `gemv_q8_0` on gfx1151
+        // (Loki-Opus, HIPF-2169 S2 / HIPF-2176). What kills R1 is the
+        // `gpu.qwen4_q8_prefill_wmma` declaration around this prefill
+        // below: with it set, R1's `project_weight` sends the 12 router
+        // rows (route 12 > few_row_limit 8, the guard at
+        // layer_ops.rs:1322) to the F16 WMMA or W8A8 GEMM, which is not
+        // row-exact. The head never reads the flag on this path:
+        // `run_rows_exact` launches `gemv_q8_0_rows_exact` directly, the
+        // flag's only reader is layer_ops.rs:1322, North MoE has
+        // `shared: None` and decode is 1 row, so H0 still passes. The
+        // HIPF-1985 seal_probe measured 0 id/weight/h diffs for RowsExact
+        // at n = 1..16.
+        let nr2 = 12usize;
+        let mut s2 = 0x5EED_0001_u64 + l as u64;
+        let xr2: Vec<f32> = (0..nr2 * hidden)
+            .map(|_| {
+                s2 = s2
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s2 >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let refs_r2: Vec<Out> = (0..nr2)
+            .map(|r| {
+                decode_row(
+                    &mut gpu,
+                    &cfg,
+                    &weights,
+                    &st,
+                    l,
+                    &xr2[r * hidden..(r + 1) * hidden],
+                )
+                .expect("decode row")
+            })
+            .collect();
+        // HIPF-2171 S2 fold-in: declare the Q8 trunk prefill WMMA route
+        // around the n = 12 prefill only, so R1's `project_weight` router
+        // arm takes the F16 WMMA / W8A8 GEMM (layer_ops.rs:1322) and dies
+        // at the assert below. Restored before the `expect`, so the Err
+        // path resets it too (a panic unwinds the whole test thread, so no
+        // later code runs with it set); the head's `run_rows_exact` arm
+        // never reads the flag.
+        gpu.qwen4_q8_prefill_wmma = true;
+        let res2 = prefill(&mut gpu, &cfg, &weights, &st, l, &xr2, nr2, true);
+        gpu.qwen4_q8_prefill_wmma = false;
+        let (rxr2, _) = res2.expect("rand prefill n>8");
+        let (di2, dw2) = compare(&refs_r2, &rxr2, k_top);
+        let dh2: usize = refs_r2
+            .iter()
+            .enumerate()
+            .map(|(r, rf)| {
+                rf.h.iter()
+                    .zip(&rxr2.h[r * hidden..(r + 1) * hidden])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            })
+            .sum();
+        eprintln!("[s3] layer {l}: rand n={nr2} diffs ids {di2} w {dw2} h {dh2}");
+        assert_eq!(
+            (di2, dw2, dh2),
+            (0, 0, 0),
+            "rand n>8 layer {l}: RowsExact must be bitwise the per-row decode route"
         );
     }
     eprintln!("[s3] all layers done ({:.1}s)", t0.elapsed().as_secs_f64());
