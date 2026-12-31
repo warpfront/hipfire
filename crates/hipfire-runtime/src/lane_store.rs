@@ -2086,6 +2086,33 @@ mod tests {
             "rollback must restore the resident drafter"
         );
 
+        // Case 1b (HIPF-2074): 8 committed rows + 57 remaining exceed the
+        // 64-row lane, so both parks refuse at the seam, before the transfer.
+        let over = family
+            .park_window(
+                &mut gpus,
+                7,
+                &prompt,
+                &emitted,
+                &mut spec,
+                57,
+                RequestClass::Greedy,
+            )
+            .expect_err("a window park past the lane end refuses");
+        assert!(
+            matches!(&over, LaneTransferError::Refused(m) if m.contains("lane capacity 64")),
+            "expected the capacity refusal, got {over:?}"
+        );
+        let over = family
+            .park(&mut gpus, 7, &prompt, &emitted[..2], emitted[2], 57)
+            .expect_err("an AR park past the lane end refuses");
+        assert!(
+            matches!(&over, LaneTransferError::Refused(m) if m.contains("lane capacity 64")),
+            "expected the capacity refusal, got {over:?}"
+        );
+        assert_eq!(family.free_lanes(), 1);
+        assert_eq!(spec.drafter_mut().propose(&emitted, 12, 3), [13, 14, 15]);
+
         // Case 2: transfer_to_lane refuses and rollback unpark fails -> Transferred.
         family.fail_unpark = true;
         let lost = family
