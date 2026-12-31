@@ -1,0 +1,3 @@
+### Fixes
+
+- Qwen3.5-family VMM lanes (`serve.vmm_batch`, AR): a greedy request that shared lanes with other requests could drift from the text it gets alone after a few tokens, although the load ack reports `continuous_batch_exact: true`. The lane prefill did not finish the DeltaNet state at the end of the prompt the way the single-request route does. Lanes now finish it, and a lane refuses to decode from an unfinished state. As a result, the text of shared AR requests changes once: it now matches the request alone again. Broken since 2026-11-11 (after v0.4.8). Lanes now also emit `committed` token ids under the token-id probe, so `hipfire-conformance --card` can check them.

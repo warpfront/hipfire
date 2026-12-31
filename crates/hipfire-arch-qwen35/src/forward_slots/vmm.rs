@@ -437,6 +437,10 @@ pub struct Qwen35RequestState {
     /// when error feedback is off; the exact route swaps it in around this
     /// request's recurrence so its frame sequence is its own).
     pub gdn_frame: u32,
+    /// Actual prompt end of an exact-route prompt whose last prefill chunk
+    /// ran but whose GDN stream is not sealed yet
+    /// ([`Qwen35VmmStore::seal_completed_prompts`]).
+    pub(super) seal_at: Option<usize>,
     /// Ids that finish the request with `finish = Some("stop")`.
     pub stop_ids: Vec<u32>,
     /// The singleton route's sampler config for this request. The driver
@@ -562,6 +566,7 @@ impl Qwen35RequestState {
             pending_seed: None,
             reserve_end: 0,
             gdn_frame: rdna_compute::norm::gdn_requant_frame_checkpoint(),
+            seal_at: None,
             poisoned: false,
             prompt_len: init.prompt_len,
             stop_ids: init.stop_ids,
@@ -1042,6 +1047,34 @@ impl Qwen35VmmStore {
 
     pub fn request_state_mut(&mut self, epoch: &RequestEpoch) -> Option<&mut Qwen35RequestState> {
         self.slots.iter_mut().flatten().find(|s| s.epoch == *epoch)
+    }
+
+    /// The prefill -> decode fence of every exact-route prompt that completed
+    /// since the last call: `DeltaNetState::seal_streams` at its actual prompt
+    /// end, under the request's own GDN requant frame. The driver calls it
+    /// after storing the prompt-end resume checkpoint (the singleton's
+    /// `prompt_rows_done` order: checkpoint of the Open stream, then seal);
+    /// every step calls it again before its decode rows, so no lane decodes
+    /// from an Open stream whatever the driver did. Idempotent.
+    pub fn seal_completed_prompts(&mut self, gpu: &mut Gpu) -> HipResult<()> {
+        for req in self.slots.iter_mut().flatten() {
+            let Some(end) = req.seal_at else {
+                continue;
+            };
+            let frame = req.dn.s_ef_residual.is_empty().then(|| {
+                let g = rdna_compute::norm::gdn_requant_frame_checkpoint();
+                rdna_compute::norm::restore_gdn_requant_frame_checkpoint(req.gdn_frame);
+                g
+            });
+            let result = req.dn.seal_streams(gpu, end);
+            if let Some(g) = frame {
+                req.gdn_frame = rdna_compute::norm::gdn_requant_frame_checkpoint();
+                rdna_compute::norm::restore_gdn_requant_frame_checkpoint(g);
+            }
+            result?;
+            req.seal_at = None;
+        }
+        Ok(())
     }
 
     /// Abandon a provisioned/forwarded step. A forwarded step already wrote
@@ -1709,6 +1742,7 @@ impl Qwen35VmmExecutor<'_> {
         let mut picks = vec![u32::MAX; plan.total_rows()];
         if st.route == VmmRoute::Exact {
             st.hidden_split = false;
+            st.seal_completed_prompts(gpu)?;
             exact::decode(gpu, st, weights, config, s, plan, &decode, &mut picks)?;
             for &i in &prefill {
                 exact::prefill(gpu, st, weights, config, s, plan, i)?;

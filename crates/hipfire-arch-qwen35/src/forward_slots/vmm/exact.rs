@@ -894,6 +894,15 @@ pub(super) fn decode(
             )
         })
         .collect();
+    // Decode rows read each request's Q8/EF DeltaNet planes directly, as the
+    // singleton's `forward_scratch` does: refuse a state whose prompt-end seal
+    // never ran (a stale plane would decode silently different tokens).
+    for &(slot, _) in &rows {
+        let req = st.slots[slot]
+            .as_ref()
+            .ok_or_else(|| HipError::new(0, "exact VMM step: unprovisioned slot"))?;
+        crate::qwen35::forward::refuse_open_gdn_stream(&req.dn, "exact VMM step")?;
+    }
     let tokens: Vec<i32> = members
         .iter()
         .map(|&i| pb.tokens[plan.requests[i].rows.begin] as i32)
@@ -1514,6 +1523,14 @@ pub(super) fn prefill(
             rdna_compute::norm::restore_gdn_requant_frame_checkpoint(g);
         }
         result?;
+        // The prompt is complete: the singleton's one prefill -> decode fence
+        // (`seal_streams` at the actual prompt end) runs later, from
+        // `Qwen35VmmStore::seal_completed_prompts`, after the driver stored
+        // its prompt-end resume checkpoint of the still-Open stream, as the
+        // singleton's `prompt_rows_done` does.
+        if head {
+            req.seal_at = Some(pos + tokens.len());
+        }
     }
     if head {
         let view = st

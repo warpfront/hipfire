@@ -2687,7 +2687,9 @@ fn vmm_emit_token(
     if lane.first_token_at.is_none() {
         lane.first_token_at = Some(Instant::now());
     }
-    let (conv, stream, seq, fed) = (
+    let elapsed = lane.created_at.elapsed().as_millis() as u64;
+    let (id, conv, stream, seq, fed) = (
+        &lane.key.id,
         &mut lane.conversation_tokens,
         &mut lane.streamed_tokens,
         &mut lane.seq_pos,
@@ -2708,7 +2710,7 @@ fn vmm_emit_token(
                 *fed = all_len;
                 (pos, token_bytes.clone())
             },
-            |_, _| {},
+            |pos, output| crate::common::emit_committed_event(output, id, token, pos, elapsed),
         )
         .map_err(|e| e.to_string())
 }
@@ -5778,6 +5780,22 @@ pub fn drive_qwen_vmm_continuous_batch(
                     }
                     ctl[idx].reset(gpu);
                 }
+            }
+        }
+        // The prefill -> decode fence of prompts that completed this step,
+        // after their prompt-end resume checkpoint above (the singleton's
+        // order: checkpoint the Open stream, then seal), kept lanes or not.
+        if let Some(store) = vmm_bundle(&mut model.state).and_then(|b| b.vmm_store.as_mut()) {
+            if let Err(e) = store.seal_completed_prompts(gpu) {
+                return fail_all(
+                    sched,
+                    gpu,
+                    model,
+                    &mut epochs,
+                    &mut ctl,
+                    stdout,
+                    format!("prompt-end GDN seal: {e}"),
+                );
             }
         }
         for adv in &advances {
