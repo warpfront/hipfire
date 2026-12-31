@@ -4072,6 +4072,11 @@ impl DflashSpeculator {
     /// reference; a live one frees the state it holds (today's behaviour). A
     /// snapshot that does not match this speculator's shared assets is freed
     /// and refused (never installed).
+    ///
+    /// On any `Err` (asset mismatch or failed GPU quiesce), `snap` is freed
+    /// and a vacant speculator remains vacant ([`Self::is_vacant`] is true:
+    /// no draft owner). An in-flight singleton request MUST roll back and end
+    /// fail-closed on `Err` rather than continuing to step.
     pub fn restore_vmm_lane(
         &mut self,
         gpu: &mut Gpu,
