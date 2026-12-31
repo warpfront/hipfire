@@ -77,7 +77,7 @@
 use rdna_compute::exactness_toolchain::ExactnessToolchain;
 use rdna_compute::exactness_toolchain::{
     QualifiedInputs, QualifiedObject, QualifiedToolchain, HIP_7_16_26385, HIP_7_17_26434,
-    HIP_7_2_26015, HIP_7_2_53211,
+    HIP_7_2_26015, HIP_7_2_53211, HIP_7_2_53211_NIXPKGS,
 };
 use rdna_compute::moe_decode_lanes::{QWEN4_DEDUP_MODULE, QWEN4_ROUTER_BF16RT_ROWS};
 
@@ -247,6 +247,37 @@ pub(crate) const GFX1151_HIP716_BOUND: &[QualifiedToolchain] = &[GFX1151_716];
 /// oracle ran the 35B alone, so these rows are the 35B's own.
 pub(crate) const GFX1151_HIP717_BOUND: &[QualifiedToolchain] = &[GFX1151_717];
 
+/// Compile-input digest of halo's nixpkgs HIP 7.2.53211-9999 toolchain for gfx1151
+/// (`exactness_identity gfx1151` on halo, 2026-12-26, HIPF-1902).
+const GFX1151_INPUTS_NIXPKGS: &[&str] =
+    &["f81ca0212eb854a03239188edd9d6d643b7ff1a1ba32cf11300addbcb5fdd38c"];
+
+/// The gfx1151 gate/up pair as halo's nixpkgs HIP 7.2.53211-9999 compiler builds it
+/// (`.text` digests from `exactness_identity gfx1151`, HIPF-1902). Both digests differ from
+/// the HIP 7.16 and the HIP 7.17 pairs.
+const GFX1151_PAIR_NIXPKGS: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+        text_sha256: "12b6ded311dc7dcda155ca4cd7a9336a794ed46ec4d65cc9985477b8b0e2cd63",
+    },
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_split_rows_bf16rt",
+        text_sha256: "498f563ca281f501a1337a50e741867306500ac4c7f6add775ff0df7570a54ab",
+    },
+];
+
+const GFX1151_NIXPKGS: QualifiedToolchain = QualifiedToolchain {
+    version: HIP_7_2_53211_NIXPKGS,
+    inputs: QualifiedInputs::Digests(GFX1151_INPUTS_NIXPKGS),
+    objects: GFX1151_PAIR_NIXPKGS,
+};
+
+/// The 35B single-device lane rows of the halo nixpkgs receipt (object-bound, HIPF-1902).
+/// The receipt ran the AR lane oracle on both GDN states; the native-MTP window runs could
+/// not run on halo (the row-exact verify cell is not qualified for this toolchain), so
+/// multi-row stores keep every stage per lane while the cell is refused.
+pub(crate) const GFX1151_NIXPKGS_BOUND: &[QualifiedToolchain] = &[GFX1151_NIXPKGS];
+
 const GFX1151_ENV_ONLY: &[QualifiedToolchain] = &[QualifiedToolchain {
     version: HIP_7_16_26385,
     inputs: QualifiedInputs::Digests(GFX1151_INPUTS),
@@ -371,6 +402,9 @@ mod tests {
             GFX1201_INPUTS_721,
             GFX1201_INPUTS_717,
             GFX1100_INPUTS,
+            // GFX1151_INPUTS_72N (HIPF-1879) and GFX1151_INPUTS_NIXPKGS (HIPF-1902)
+            // bind the same halo nixpkgs identity (HIP 7.2.53211-9999, digest f81ca021…);
+            // listed once so the distinctness assertion below holds.
             GFX1151_INPUTS_72N,
         ];
         for listed in inputs {
@@ -385,6 +419,8 @@ mod tests {
             (GFX1151_PAIR_717, GFX1151_PAIR, 2),
             (GFX1201_PAIR_72, GFX1201_PAIR, 4),
             (GFX1201_PAIR_717, GFX1201_PAIR, 4),
+            // GFX1151_PAIR_72N and GFX1151_PAIR_NIXPKGS are the same gate/up pair
+            // (see the inputs note above); listed once.
             (GFX1151_PAIR_72N, GFX1151_PAIR, 2),
         ] {
             assert_eq!(objects.len(), len);
@@ -517,6 +553,57 @@ mod tests {
             release_toolchains("gfx942", true)[0].inputs,
             QualifiedInputs::VersionOnly
         ));
+    }
+
+    /// Halo's nixpkgs HIP 7.2.53211-9999 is admitted by its own bound (the HIPF-1902
+    /// lane rows) and, since HIPF-1879, by the object-bound gfx1151 cell toolchains
+    /// through their `GFX1151_72N` entry, which binds this same identity (the row-exact
+    /// verify cell): not by the 7.16 or 7.17 bounds, not by the env-only rows, not on
+    /// gfx1201; its own gate/up objects are required, and the classic ROCm 7.2.1 line
+    /// ([`HIP_7_2_53211`]) is a different identity that admits nothing here.
+    #[test]
+    fn nixpkgs_7_2_53211_is_admitted_only_by_its_own_bound() {
+        let nix = ExactnessToolchain::matching(&GFX1151_NIXPKGS);
+        assert_eq!(nix.admitted_by(GFX1151_NIXPKGS_BOUND), Ok(()));
+        assert!(nix.admitted_by(GFX1151_HIP717_BOUND).is_err());
+        assert!(nix.admitted_by(GFX1151_HIP716_BOUND).is_err());
+        assert!(nix
+            .admitted_by(release_toolchains("gfx1151", false))
+            .is_err());
+        // HIPF-1879's GFX1151_72N cell entry binds this same identity, so the
+        // object-bound gfx1151 cells admit it (rebase resolution of the
+        // HIPF-1902/HIPF-1879 semantic conflict; the env-only rows, the 7.16/7.17
+        // bounds and the gfx1201 refusals below still hold).
+        assert_eq!(nix.admitted_by(release_toolchains("gfx1151", true)), Ok(()));
+        for bind in [false, true] {
+            assert!(nix
+                .admitted_by(release_toolchains("gfx1201", bind))
+                .is_err());
+        }
+        // The classic ROCm 7.2.1 line is not this compiler, even under the same version
+        // number: with the nixpkgs environment and objects it is refused on the version
+        // line alone.
+        let mut classic = ExactnessToolchain::local_compiler(HIP_7_2_53211, true)
+            .with_compile_inputs(Ok(GFX1151_INPUTS_NIXPKGS[0].to_owned()));
+        for object in GFX1151_PAIR_NIXPKGS {
+            classic = classic.with_object(object.module, Ok(object.text_sha256.to_owned()));
+        }
+        assert!(classic.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
+        // Another compile environment under the nixpkgs line, with the receipts' objects,
+        // shares nothing.
+        let other_env =
+            ExactnessToolchain::matching(&GFX1151_NIXPKGS).with_compile_inputs(Ok("0".repeat(64)));
+        assert!(other_env.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
+        // A moved gate/up object under the nixpkgs line shares nothing.
+        let object = GFX1151_PAIR_NIXPKGS[0];
+        let moved = nix.with_object(object.module, Ok("0".repeat(64)));
+        assert!(moved.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
+        // The 7.16 and 7.17 identities are not admitted by the nixpkgs bound either.
+        assert!(release_identity("gfx1151")
+            .admitted_by(GFX1151_NIXPKGS_BOUND)
+            .is_err());
+        let hip717 = ExactnessToolchain::matching(&GFX1151_717);
+        assert!(hip717.admitted_by(GFX1151_NIXPKGS_BOUND).is_err());
     }
 
     /// HIP 7.17 on gfx1151 is admitted by the gfx1151 cells (object-bound) and the 35B-only
