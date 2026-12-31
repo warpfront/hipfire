@@ -874,13 +874,13 @@ pub fn glimmer_lm_head_device(
     }
     if batch > GLIMMER_MAX_SPEC_BLOCK {
         return Err(format!(
-            "glimmer lm_head_picks: batch {batch} exceeds GLIMMER_MAX_SPEC_BLOCK {GLIMMER_MAX_SPEC_BLOCK}"
+            "glimmer lm_head_device: batch {batch} exceeds GLIMMER_MAX_SPEC_BLOCK {GLIMMER_MAX_SPEC_BLOCK}"
         ));
     }
     let batched = glimmer_batched_logits_available(cfg, weights);
     if logits_out.is_some() && !batched {
         return Err(format!(
-            "glimmer lm_head_picks: logits_out requires a Q8/F32/BF16 lm_head (lm_head dtype {:?})",
+            "glimmer lm_head_device: logits_out requires a Q8/F32/BF16 lm_head (lm_head dtype {:?})",
             weights.lm_head.gpu_dtype
         ));
     }
@@ -911,7 +911,7 @@ pub fn glimmer_lm_head_device(
                 &program::logit_steps(cfg, &logits_b, batch * vocab),
             )
         })
-        .map_err(|e| format!("glimmer lm_head_picks batched: {e:?}"))?;
+        .map_err(|e| format!("glimmer lm_head_device batched: {e:?}"))?;
         if let Some(sink) = logits_out.as_mut() {
             sink.clear();
             sink.resize(batch * vocab, 0.0);
@@ -920,10 +920,10 @@ pub fn glimmer_lm_head_device(
             };
             gpu.hip
                 .memcpy_dtoh(bytes, &logits_b.buf)
-                .map_err(|e| format!("glimmer lm_head_picks logits dtoh: {e:?}"))?;
+                .map_err(|e| format!("glimmer lm_head_device logits dtoh: {e:?}"))?;
         }
         gpu.argmax_f32_batched(&logits_b, &argmax_view, vocab, batch)
-            .map_err(|e| format!("glimmer lm_head_picks argmax_batched: {e:?}"))?;
+            .map_err(|e| format!("glimmer lm_head_device argmax_batched: {e:?}"))?;
     } else {
         // Re-streams lm_head B times. Vocab-width MQ4 batched GEMM stays off:
         // the gfx12 path faults at this output width (same as gemma4). Each
@@ -935,9 +935,9 @@ pub fn glimmer_lm_head_device(
                 &ctx,
                 &program::lm_head_steps(cfg, &lm_head, &hidden_row, logits_scratch),
             )
-            .map_err(|e| format!("glimmer lm_head_picks row {i}: {e:?}"))?;
+            .map_err(|e| format!("glimmer lm_head_device row {i}: {e:?}"))?;
             gpu.argmax_f32_batched(logits_scratch, &argmax_batch.sub_offset(i, 1), vocab, 1)
-                .map_err(|e| format!("glimmer lm_head_picks argmax row {i}: {e:?}"))?;
+                .map_err(|e| format!("glimmer lm_head_device argmax row {i}: {e:?}"))?;
         }
     }
     Ok(())
