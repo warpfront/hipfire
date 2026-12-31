@@ -447,21 +447,22 @@ pub const GFX1151_MOE35B_HIP717_LANE_RECEIPT: &str =
 
 /// Byte-oracle receipt behind the gfx1151 35B single-device rows under halo's nixpkgs
 /// HIP 7.2.53211-9999 compiler (nixpkgs-AMD clang 22.0.0, rocm-7.2.3; HIPF-1902,
-/// 2026-12-26/27): `fn_lane_oracle --policy production --g0 --controls` on the 35B mq4-xts
+/// 2026-12-26): `fn_lane_oracle --policy production --g0 --controls` on the 35B mq4-xts
 /// fixture at lanes 1/2/4/8, contexts 64/512/2048 on the F32 GDN state and 64/512 on the Q8
 /// GDN state, 64 steps. Every per-stage probe was identical at probe k=2 and k=8, the
 /// combined production policy passed at every k with zero differing bytes, and the negative
-/// controls were detected, on both GDN states. The native-MTP window runs of the L1 and
-/// Qualify717 receipts could not run on halo: native-MTP lane stores are refused there (the
-/// row-exact verify cell is not qualified for this toolchain). These rows therefore bind
-/// AR-shaped steps only, on the F32 and Q8 GDN states: a multi-row store (native-MTP lanes
-/// or external-verify windows) or another state format keeps every stage they admitted per
-/// lane, whatever the cell table says for the load's toolchain
+/// controls were detected, on both GDN states. These rows bind AR-shaped steps only, on the
+/// F32 and Q8 GDN states: the receipt's native-MTP window runs could not run on halo when it
+/// was taken (the row-exact verify cell did not yet admit this toolchain); they ran later
+/// under HIPF-2160 (2026-12-30/31) and passed, and
+/// [`GFX1151_MOE35B_NIXPKGS_MTP_LANE_RECEIPT`] admits the native-MTP store shape. An
+/// external-verify window store or another state format keeps every stage these rows
+/// admitted per lane, whatever the cell table says for the load's toolchain
 /// ([`apply_receipt_store_scope`], called from `Qwen4LaneStore::new`). The receipt evidences
 /// lanes 1..=8 of `MAX_LANES` (64) — the oracle ran the lane counts 1, 2, 4 and 8 — the same
 /// scope as the 7.16/7.17 rows.
 pub const GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT: &str =
-    "QualifyHalo723 fn_lane_oracle production+g0+controls 2026-12-27 gfx1151 qwen4-35b-a3b mq4-xts hip7.2.53211-9999-nixpkgs q8+f32 gdn lanes1,2,4,8 ar-shape-only";
+    "QualifyHalo723 fn_lane_oracle production+g0+controls 2026-12-26 gfx1151 qwen4-35b-a3b mq4-xts hip7.2.53211-9999-nixpkgs q8+f32 gdn lanes1,2,4,8 ar-shape-only";
 
 /// Byte-oracle receipt behind the gfx1151 35B single-device rows for the native-MTP
 /// multi-row store under halo's nixpkgs HIP 7.2.53211-9999 compiler (nixpkgs-AMD clang
@@ -587,8 +588,9 @@ const fn moe35b_hip717(stage: StageName, route: StageRoute) -> RowTwinProof {
 }
 
 /// One gfx1151 35B single-device row of the halo nixpkgs HIP 7.2.53211-9999 receipt
-/// (HIPF-1902). AR-shaped steps only, on the F32 and Q8 GDN states: multi-row stores and
-/// other state formats keep every stage these rows admitted per lane
+/// (HIPF-1902). AR-shaped steps only, on the F32 and Q8 GDN states: an external-verify
+/// window store or another state format keeps every stage these rows admitted per lane, and
+/// a native-MTP store keeps only the share the native-MTP rows also admit
 /// ([`apply_receipt_store_scope`]).
 const fn moe35b_nixpkgs(stage: StageName, route: StageRoute) -> RowTwinProof {
     with_toolchains(
