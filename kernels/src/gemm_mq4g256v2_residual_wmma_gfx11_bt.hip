@@ -14,7 +14,8 @@
 // Caller pre-inits Y with the residual stream.
 //
 // Grid: [ceil(M/16), ceil(N/(16*B))]. Block: [32]. LDS: 0.
-// Instantiated: bt4/6/8 (64/96/128 batch columns). Production policy on exact
+// Instantiated: bt2/bt4/bt6/bt8 (bt2: HIPF-1670 default on (17..=32 rows, exact gfx1151), opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0;
+// bt4/6/8 = 64/96/128 batch columns, production policy on exact
 // gfx1100 selects among these by batch size; screen-only 10/12/14/16 removed.
 // Exact gfx1100 launch_bounds(32,2) — no gfx1151 admission branch.
 // Output: acc[j] = C[2*j + (tid>>4)][tid & 15] (interleaved).
@@ -108,6 +109,7 @@ extern "C" __launch_bounds__(32, 2) __global__ void gemm_mq4g256v2_residual_wmma
     } \
 }
 
+GEN_RESID_BT(2)
 GEN_RESID_BT(4)
 GEN_RESID_BT(6)
 GEN_RESID_BT(8)

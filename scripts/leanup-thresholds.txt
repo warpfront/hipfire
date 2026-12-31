@@ -111,6 +111,8 @@ daemon_lines                <= 5850
 # the branch's measurement runs invoked it bare. Resolved at merge prep:
 # `tmp_lloyd_gfx11_t0` gated behind `lab` (run with `--features lab`), ceiling
 # restored to 68. Lowering a ceiling is routine (no trade).
+# `test_mq4v2_bt2_verify_rows_gfx1151` (HIPF-1670) gated behind `lab` (run
+# with `--features lab`); ceiling stays 68 (HIPF-2175 B1).
 ungated_examples            <= 68
 
 # --- layering, derived from the Cargo graph (scripts/check-layering.py) ---

@@ -15,7 +15,7 @@
 // Preserves four weight/output routing regions (QKV/Z/beta/alpha) and overwrite semantics.
 //
 // Grid: [ceil((qkv_m+z_m+beta_m+alpha_m)/16), ceil(N/(16*B))]. Block: [32]. LDS: 0.
-// Instantiated: bt4/bt12 (production policy tiles only)
+// Instantiated: bt2/bt4/bt12 (bt2: HIPF-1670 default on (17..=32 rows, exact gfx1151), opt-out HIPFIRE_MQ4V2_GFX1151_BT2=0; rest production policy)
 // Exact gfx1100 launch_bounds(32, 2) — no gfx1151 admission branch.
 // Output: acc[j] = C[2*j + (tid>>4)][tid & 15].
 
@@ -174,5 +174,6 @@ extern "C" __launch_bounds__(32, 2) __global__ void gemm_qkvza_mq4g256v2_wmma_gf
     } \
 }
 
+GEN_QKVZA_BT(2)
 GEN_QKVZA_BT(4)
 GEN_QKVZA_BT(12)
