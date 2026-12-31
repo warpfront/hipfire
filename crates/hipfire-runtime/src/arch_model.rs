@@ -243,6 +243,15 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
+    /// Whether the engine's N-request scheduler serves this load's image
+    /// requests beside its text ones: the family begins an image prompt on
+    /// its resident state from [`crate::vision::PrefillMedia`] and its lanes
+    /// carry an image conversation. `false` keeps image requests on the
+    /// singleton vision route.
+    fn engine_lanes_take_images(&self) -> bool {
+        false
+    }
+
     /// The `serve.batch_exact` ack of the staged engine lanes
     /// ([`crate::batch_exact::ExactAck::of`] over the family's row-exact
     /// predicate, steps of at most `row_budget` rows). `None` when no engine

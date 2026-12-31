@@ -52,7 +52,7 @@ use hipfire_generate::ar::{
 use hipfire_generate::batch::{
     attach_qwen_ep_batch_receipt_evidence, drive_qwen35_ep_continuous_batch,
     drive_qwen_continuous_batch, emit_batch_admission_error, emit_uncorrelated_error,
-    is_batch_request_eligible, is_qwen_ep_batch_request_eligible,
+    image_joins_batch, is_batch_request_eligible, is_qwen_ep_batch_request_eligible,
 };
 use hipfire_generate::lanes::drive_lane_continuous_batch;
 use hipfire_generate::redline::{
@@ -3816,14 +3816,16 @@ fn main() {
                     continue;
                 }
 
-                if has_image {
+                let image_lanes = (has_image && !singleton_handoff && batch_scheduler.is_some())
+                    && image_joins_batch(&msg, m, vmm_batch, continuous_batch_size);
+                if has_image && !image_lanes {
                     let _ =
                         batch_transfer_abort_to_singleton_and_clear(id, gen_attempt_id, admission);
                     batch_scope.rebind_for(gen_attempt_id);
                 }
                 if has_image && !has_vl {
                     refuse_image_without_vision(&mut stdout, id, vision_gated_off.as_deref());
-                } else if has_image && has_vl {
+                } else if has_image && !image_lanes {
                     // A vision turn reads or resets the live state itself; feed a
                     // deferred terminal seed first.
                     hipfire_generate::qwen::settle_deferred_spec_seed(m, &mut gpu);

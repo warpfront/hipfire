@@ -199,6 +199,9 @@ pub struct Item {
     /// JSON array of `{role, content}` messages.
     pub messages: Value,
     pub max_tokens: u64,
+    /// The wire `images_base64` of an image request (a corpus line's
+    /// `images_base64`), one per image slot of `messages`; sent on every turn.
+    pub images: Option<Value>,
 }
 
 /// Sampling sent on every request. Penalties are always neutral.
@@ -278,6 +281,7 @@ fn steady_warmup(warm: &[String]) -> Vec<Item> {
         .map(|t| Item {
             messages: user_turn(t),
             max_tokens: WARMUP_TOKENS,
+            images: None,
         })
         .collect()
 }
@@ -299,6 +303,7 @@ pub fn steady_workload(n: Option<usize>, max_tokens: u64) -> Result<Workload> {
             .map(|t| Item {
                 messages: user_turn(t),
                 max_tokens,
+                images: None,
             })
             .collect(),
         warmup: steady_warmup(&warm),
@@ -351,6 +356,7 @@ pub fn betterbench_workload(dir: &Path, n: Option<usize>) -> Result<Workload> {
             flat.push(Item {
                 messages,
                 max_tokens,
+                images: o.get("images_base64").cloned(),
             });
         }
         raw.extend_from_slice(&bytes);
@@ -737,13 +743,16 @@ fn closed_loop_inner(
                 turn: usize,
                 messages: &Value,
                 t: f64| {
-        let req = d.request(
+        let mut req = d.request(
             messages,
             items[conv].max_tokens,
             sampling,
             &id_of(conv),
             turn as u64 + 1,
         );
+        if let Some(images) = &items[conv].images {
+            req["images_base64"] = images.clone();
+        }
         records.push(RequestRecord {
             conv,
             turn,

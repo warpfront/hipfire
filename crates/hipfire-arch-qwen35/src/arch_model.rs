@@ -131,6 +131,10 @@ impl ArchModel for Qwen35Bundle {
         Qwen35Bundle::engine_lanes_sampled(self)
     }
 
+    fn engine_lanes_take_images(&self) -> bool {
+        self.vision_encoder().is_some()
+    }
+
     fn engine_lanes_exact(&self, row_budget: usize) -> Option<ExactAck> {
         Qwen35Bundle::engine_lanes_exact(self, row_budget)
     }

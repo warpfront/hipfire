@@ -28,6 +28,7 @@ use super::maple::{MapleStream, MapleWire};
 use super::plain::PlainStream;
 use super::sched::{Batch, Ended, Place, PromptSlice, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
+use super::vision::{prepare_prefill_media, MediaPrep};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
 use crate::batch::{
@@ -53,6 +54,7 @@ use hipfire_runtime::sampler::SamplerConfig;
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::Speculator;
 use hipfire_runtime::tokenizer::Tokenizer;
+use hipfire_runtime::vision::{ExpandedPrompt, ImagePayload, MediaIdentity, PrefillMedia};
 use std::io::{Stdout, Write};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -166,9 +168,33 @@ struct Live {
     lane_spec: Option<SpecDone>,
     /// The steps by which it left the route it asked for, once each.
     fallback: Vec<(Fallback, String)>,
+    /// An image request: its prompt's images, encoded at its begin.
+    media: Option<LiveMedia>,
+    /// The image encode at its begin was cancelled or found an invalid
+    /// image: its terminal needs no rollback ([`Ctx::settle`]).
+    media_end: Option<MediaEnd>,
+}
+
+/// An image request's expanded prompt and decoded images.
+struct LiveMedia {
+    expanded: ExpandedPrompt,
+    payloads: Vec<ImagePayload>,
+}
+
+/// How an image encode ended a request before its prompt ran.
+enum MediaEnd {
+    Cancelled,
+    Invalid(String),
 }
 
 impl Live {
+    /// The images of its prompt (none for a text request).
+    fn media_identity(&self) -> MediaIdentity {
+        self.media
+            .as_ref()
+            .map_or_else(MediaIdentity::empty, |m| m.expanded.media.clone())
+    }
+
     fn fell_back(&mut self, step: Fallback, reason: &str) {
         if self.fallback.iter().all(|(s, _)| *s != step) {
             eprintln!("[engine] {}: {} ({reason})", self.key.id, step.kind());
@@ -806,7 +832,22 @@ impl Driver {
                 },
             );
         };
+        // An image request (eligible only on a family that opts in,
+        // `ArchModel::engine_lanes_take_images`): the singleton vision render.
+        let mut media = None;
         let rendered = match route {
+            _ if hipfire_engine::prompt::wire_has_image(&req.original_msg) => {
+                crate::vision::qwen_vl_lane_prompt(m, &req.original_msg, req.max_think_tokens)
+                    .map(|vl| {
+                        let ids = vl.expanded.tokens.clone();
+                        media = Some(LiveMedia {
+                            expanded: vl.expanded,
+                            payloads: vl.payloads,
+                        });
+                        (ids, vl.started_in_think)
+                    })
+                    .map_err(|message| (message, "validation"))
+            }
             GenerationRoute::RaonAr | GenerationRoute::RaonSpec => {
                 crate::raon::render_engine_request(m, &req)
             }
@@ -863,7 +904,8 @@ impl Driver {
         }
         // A running speculative request holds the load's drafter.
         let drafter = m.speculator.as_deref().or(self.core.drafter());
-        let qwen_inputs = (routes_per_request(route) && drafter.is_some())
+        // An image request decodes AR, as the singleton vision route does.
+        let qwen_inputs = (media.is_none() && routes_per_request(route) && drafter.is_some())
             .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
         let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
@@ -1006,13 +1048,25 @@ impl Driver {
                 },
             }
         } else {
+            // The vision route caps an image turn's thinking at 256 tokens
+            // when the client sets no cap.
+            let max_think_tokens = match (&media, req.max_think_tokens) {
+                (Some(_), 0) => 256,
+                (_, cap) => cap,
+            };
             let min_tokens = hipfire_runtime::stop_sequence::parse_min_tokens_field(
                 req.original_msg.get("min_tokens"),
                 req.max_tokens,
             );
-            let stop =
-                hipfire_runtime::stop_sequence::parse_stop_field(req.original_msg.get("stop"))
-                    .map_err(|e| e.to_string());
+            // An image request keeps the singleton vision route's wire: no
+            // stop sequences.
+            let stop = match &media {
+                Some(_) => Ok(Vec::new()),
+                None => {
+                    hipfire_runtime::stop_sequence::parse_stop_field(req.original_msg.get("stop"))
+                        .map_err(|e| e.to_string())
+                }
+            };
             let (min_tokens, stop) = match (min_tokens, stop) {
                 (Ok(min_tokens), Ok(stop)) => (min_tokens, stop),
                 (Err(message), _) | (_, Err(message)) => {
@@ -1074,7 +1128,7 @@ impl Driver {
                     tools,
                     stop: &stop,
                     min_tokens,
-                    max_think_tokens: req.max_think_tokens,
+                    max_think_tokens,
                     eos: &eos,
                     skip_eos_commit,
                 },
@@ -1085,7 +1139,7 @@ impl Driver {
                 tools,
                 stop,
                 min_tokens,
-                max_think_tokens: req.max_think_tokens,
+                max_think_tokens,
                 eos,
                 relative_pos,
                 skip_eos_commit,
@@ -1097,7 +1151,7 @@ impl Driver {
         } else {
             None
         };
-        let Some(sampler) = admission_sampler(route, &req, raon_defaults, budget) else {
+        let Some(mut sampler) = admission_sampler(route, &req, raon_defaults, budget) else {
             refuse(
                 sched,
                 stdout,
@@ -1106,27 +1160,38 @@ impl Driver {
             );
             return Ok(());
         };
+        if media.is_some() {
+            // The singleton vision route's sampler: no subtractive penalties,
+            // top-k or min-p.
+            sampler.presence_penalty = 0.0;
+            sampler.frequency_penalty = 0.0;
+            sampler.top_k = None;
+            sampler.min_p = None;
+        }
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
         let logprobs = crate::common::logprobs_top_k(&req.original_msg).is_some();
-        let spec = speculative(
-            m,
-            request_route,
-            qwen_inputs.as_ref(),
-            &sampler,
-            seed,
-            prompt.len(),
-            budget,
-            stops,
-            logprobs,
-            &self.gpu_arch,
-            drafter,
-            req.original_msg
-                .get("cactus_delta")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as f32,
-        );
+        let spec = match &media {
+            Some(_) => Err(None),
+            None => speculative(
+                m,
+                request_route,
+                qwen_inputs.as_ref(),
+                &sampler,
+                seed,
+                prompt.len(),
+                budget,
+                stops,
+                logprobs,
+                &self.gpu_arch,
+                drafter,
+                req.original_msg
+                    .get("cactus_delta")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32,
+            ),
+        };
         let (spec, declined) = match spec {
             Ok(spec) => (Some(spec), None),
             Err(declined) => (None, declined),
@@ -1146,8 +1211,8 @@ impl Driver {
         let t0 = Instant::now();
         // A client can abort on gen_start. Do not leave the request queued
         // for the peer timeout after that signal.
-        if let Some((peer, inbox)) =
-            wait.filter(|_| spec.is_none() && prompt.len() < self.max_batch_tokens)
+        if let Some((peer, inbox)) = wait
+            .filter(|_| spec.is_none() && media.is_none() && prompt.len() < self.max_batch_tokens)
         {
             if let Some(state) = m.state.as_deref_mut() {
                 if let Some(lanes) = state.engine_lanes() {
@@ -1196,6 +1261,8 @@ impl Driver {
             invalidated: false,
             lane_spec: None,
             fallback: Vec::new(),
+            media,
+            media_end: None,
         };
         let live = self.lives[idx].insert(live);
         if let Some(reason) = declined {
@@ -1283,6 +1350,7 @@ impl Driver {
                             live.spec.is_some(),
                             live.tag,
                             &live.prompt,
+                            &live.media_identity(),
                             &live.history,
                             fed,
                             None,
@@ -1290,7 +1358,13 @@ impl Driver {
                     }
                     _ => {
                         if let Some(lanes) = lanes_of(m) {
-                            cancel_lane(lanes, &mut runner.records, live.tag, &live.prompt);
+                            cancel_lane(
+                                lanes,
+                                &mut runner.records,
+                                live.tag,
+                                &live.prompt,
+                                &live.media_identity(),
+                            );
                         }
                         Ok(())
                     }
@@ -1317,7 +1391,9 @@ impl Driver {
                 live.prompt.len(),
                 repeated,
                 live.history,
-                hipfire_runtime::vision::MediaIdentity::empty(),
+                live.media
+                    .as_ref()
+                    .map_or_else(MediaIdentity::empty, |mm| mm.expanded.media.clone()),
             );
             match live.held {
                 Some(Place::Resident) => {
@@ -2029,17 +2105,82 @@ fn plan_resident_reuse(
     Ok(plan(&*state, drafter.as_deref()))
 }
 
+/// An image prompt's reuse and the encode of the images it leaves, before
+/// its state changes, as the singleton (`engine::run`) plans it: the estimate
+/// picks the images to encode, then a record may move onto the resident
+/// state; a move that changed the reuse encodes again. A cancel or an invalid
+/// image sets `media_end` (its terminal needs no rollback); `transfer_failed`
+/// holds a move that left state unattested.
+#[allow(clippy::too_many_arguments)]
+fn plan_media(
+    state: &mut dyn ArchModel,
+    records: &mut Vec<LaneRecord>,
+    gpus: &mut Gpus,
+    stdout: &mut Stdout,
+    prompt: &[u32],
+    mm: &LiveMedia,
+    id: &str,
+    aborted: &dyn Fn() -> bool,
+    media_end: &mut Option<MediaEnd>,
+    transfer_failed: &mut Option<String>,
+) -> Result<(usize, PrefillMedia), String> {
+    let identity = &mm.expanded.media;
+    let mut encode =
+        |state: &dyn ArchModel, gpu: &mut rdna_compute::Gpu, reused| match prepare_prefill_media(
+            state,
+            gpu,
+            stdout,
+            &mm.expanded,
+            &mm.payloads,
+            reused,
+            id,
+            aborted,
+        ) {
+            MediaPrep::Ready(media) => Ok(*media),
+            MediaPrep::Aborted => {
+                *media_end = Some(MediaEnd::Cancelled);
+                Err("image encode cancelled".to_string())
+            }
+            MediaPrep::Validation(error) => {
+                *media_end = Some(MediaEnd::Invalid(error.clone()));
+                Err(error)
+            }
+            MediaPrep::DeviceError(error) => Err(error),
+        };
+    let estimate = peek_reuse_media(&*state, records, prompt, Some(identity), None);
+    let mut media = encode(&*state, &mut gpus.devices[0], estimate)?;
+    let reused =
+        match plan_reuse_media_with_resume(state, records, gpus, prompt, Some(identity), None) {
+            Ok((reused, _)) => reused,
+            Err(error) => {
+                media.free_gpu(&mut gpus.devices[0]);
+                return Err(transfer_failure(transfer_failed, error));
+            }
+        };
+    if reused != estimate {
+        media.free_gpu(&mut gpus.devices[0]);
+        media = encode(&*state, &mut gpus.devices[0], reused)?;
+    }
+    Ok((reused, media))
+}
+
 /// A cancelled lane request: its lane rewinds to its turn start and stays its
-/// conversation's record, as a resident cancel rolls back to the prior turn;
-/// a lane that cannot rewind is freed.
-fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u64, prompt: &[u32]) {
+/// conversation's record (with the images of the kept rows), as a resident
+/// cancel rolls back to the prior turn; a lane that cannot rewind is freed.
+fn cancel_lane(
+    lanes: &mut dyn MeshLanes,
+    records: &mut Vec<LaneRecord>,
+    tag: u64,
+    prompt: &[u32],
+    media: &MediaIdentity,
+) {
     match lanes.rewind_point(tag) {
         Some(at) if lanes.keeps_records() && at < prompt.len() => records.push(LaneRecord {
             tag,
             required: at,
             tokens: prompt[..at].to_vec(),
             prompt_len: 0,
-            media: hipfire_runtime::vision::MediaIdentity::empty(),
+            media: media.truncate_to(at),
         }),
         _ => lanes.free_lane(tag),
     }
@@ -2360,6 +2501,7 @@ fn release_cancelled(
     spec: bool,
     tag: u64,
     prompt: &[u32],
+    media: &MediaIdentity,
     history: &[u32],
     fed: usize,
     mut request: Option<MeshRequest>,
@@ -2374,7 +2516,17 @@ fn release_cancelled(
     };
     let drafter = speculator.as_deref_mut().filter(|_| spec);
     let parked = state.engine_lanes().and_then(|lanes| {
-        park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
+        park_cancelled(
+            lanes,
+            runner,
+            gpus,
+            tag,
+            prompt,
+            media,
+            ran,
+            &mut request,
+            drafter,
+        )
     });
     if let Some(parked) = parked {
         return parked;
@@ -2425,6 +2577,7 @@ fn park_cancelled(
     gpus: &mut Gpus,
     tag: u64,
     prompt: &[u32],
+    media: &MediaIdentity,
     ran: &[u32],
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
@@ -2451,10 +2604,10 @@ fn park_cancelled(
             required: ran.len(),
             tokens: ran.to_vec(),
             prompt_len: 0,
-            media: hipfire_runtime::vision::MediaIdentity::empty(),
+            media: media.truncate_to(ran.len()),
         });
     } else {
-        cancel_lane(lanes, &mut runner.records, tag, prompt);
+        cancel_lane(lanes, &mut runner.records, tag, prompt, media);
     }
     Some(Ok(()))
 }
@@ -2864,10 +3017,35 @@ impl TickBatch for Ctx<'_> {
             },
             end => end,
         };
-        let live = self.lives[idx]
+        let mut live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
         live.publish_fallback();
+        // The image encode at its begin ended it: no row of its prompt ran,
+        // so the state needs no rollback (a record it moved stays live).
+        if let Some(end) = live.media_end.take() {
+            if place == Place::Resident {
+                core.release_resident();
+            }
+            let retire = || self.sched.abort_lane(idx, &key, admission);
+            return match end {
+                MediaEnd::Cancelled => cancel(self.route, self.stdout, &key.id, 0, Ok(()), retire),
+                MediaEnd::Invalid(message) => {
+                    publish_terminal(self.stdout, retire, |out| {
+                        emit_generation_error(
+                            self.route,
+                            out,
+                            Some(&key.id),
+                            &message,
+                            "validation",
+                            false,
+                            true,
+                        );
+                    });
+                    Ok(())
+                }
+            };
+        }
         let released = match place {
             Place::Resident => {
                 match resident_release(self.slices.has_partial_tile(), &end, spec_reset) {
@@ -2892,6 +3070,7 @@ impl TickBatch for Ctx<'_> {
                             spec_reset,
                             live.tag,
                             &live.prompt,
+                            &live.media_identity(),
                             history,
                             fed,
                             live.request,
@@ -2910,7 +3089,13 @@ impl TickBatch for Ctx<'_> {
             }
             Place::Lane if matches!(end, End::Aborted) => match self.state.engine_lanes() {
                 Some(lanes) => {
-                    cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
+                    cancel_lane(
+                        lanes,
+                        &mut self.runner.records,
+                        live.tag,
+                        &live.prompt,
+                        &live.media_identity(),
+                    );
                     Ok(())
                 }
                 None => Err("the load staged no engine lanes".to_string()),
@@ -3095,14 +3280,35 @@ impl Batch for Ctx<'_> {
             (Some(_), Some(drafter)) => Some(&mut **drafter),
             _ => None,
         };
-        let reused = plan_reuse(
-            &mut *self.state,
-            &mut self.runner.records,
-            self.gpus,
-            prompt,
-            drafter,
-        )
-        .map_err(|error| transfer_failure(&mut self.transfer_failure, error))?;
+        let (reused, prefill_media) = match &live.media {
+            None => (
+                plan_reuse(
+                    &mut *self.state,
+                    &mut self.runner.records,
+                    self.gpus,
+                    prompt,
+                    drafter,
+                )
+                .map_err(|error| transfer_failure(&mut self.transfer_failure, error))?,
+                None,
+            ),
+            Some(mm) => {
+                let (key, admission) = (&live.key, live.admission);
+                let (reused, media) = plan_media(
+                    &mut *self.state,
+                    &mut self.runner.records,
+                    self.gpus,
+                    self.stdout,
+                    prompt,
+                    mm,
+                    &key.id,
+                    &|| batch_check_abort(&key.id, key.attempt_id, admission),
+                    &mut live.media_end,
+                    &mut self.transfer_failure,
+                )?;
+                (reused, Some(media))
+            }
+        };
         if self.route == GenerationRoute::Deepseek4Ar {
             let gpu = &mut self.gpus.devices[0];
             let b = g9(self.state)?;
@@ -3163,21 +3369,39 @@ impl Batch for Ctx<'_> {
             .mesh_family()
             .ok_or("the model declares no engine family")?;
         // Kept from here on: a failed begin rolls back through it.
-        live.request = Some(self.runner.begin(&*family, self.gpus)?);
-        if concurrent {
-            family.begin_concurrent_prompt(self.gpus, &live.prompt, reused)?;
-        } else {
-            family.begin_prompt(self.gpus, &live.prompt, reused)?;
+        let request = match self.runner.begin(&*family, self.gpus) {
+            Ok(request) => request,
+            Err(error) => {
+                if let Some(media) = prefill_media {
+                    media.free_gpu(&mut self.gpus.devices[0]);
+                }
+                return Err(error);
+            }
+        };
+        live.request = Some(request);
+        match prefill_media {
+            Some(media) => {
+                family.begin_multimodal_prompt(self.gpus, &live.prompt, reused, Some(media))?
+            }
+            None if concurrent => {
+                family.begin_concurrent_prompt(self.gpus, &live.prompt, reused)?
+            }
+            None => family.begin_prompt(self.gpus, &live.prompt, reused)?,
         }
         live.reused = reused;
-        Ok(request_run_for_route(
+        let run = request_run_for_route(
             self.route,
             live.prompt.len(),
             reused,
             budget,
             live.sampler.clone(),
             live.seed,
-        ))
+        );
+        // Penalties see the generated tokens only, as on the vision route.
+        Ok(match live.media {
+            Some(_) => run.with_generated_only_penalties(true),
+            None => run,
+        })
     }
 
     fn prefill_slice(
@@ -3501,7 +3725,11 @@ impl Batch for Ctx<'_> {
     /// load's drafter is home (no resident request owns the drafter or the
     /// capture the joint wave writes).
     fn joins(&mut self, idx: usize) -> Option<usize> {
-        let live = self.lives[idx].as_ref()?;
+        // An image prompt prefills on the resident state (its images splice
+        // into its rows there).
+        let live = self.lives[idx]
+            .as_ref()
+            .filter(|live| live.media.is_none())?;
         let rows = live.prompt.len();
         let takes = match &live.spec {
             None => cold_ar(self.state, &self.runner.records, &live.prompt),
@@ -3529,7 +3757,7 @@ impl Batch for Ctx<'_> {
     }
 
     fn joins_with_peers(&mut self, idx: usize) -> bool {
-        let Some(live) = self.lives[idx].as_ref() else {
+        let Some(live) = self.lives[idx].as_ref().filter(|live| live.media.is_none()) else {
             return false;
         };
         self.state.engine_lanes().is_some_and(|lanes| {
