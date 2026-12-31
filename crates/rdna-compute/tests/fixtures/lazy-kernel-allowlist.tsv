@@ -302,8 +302,6 @@ module	gated_delta_net_q8_compact2_dpp_gfx1151	developer-opt-in	Non-default deve
 module	gated_delta_net_q8_compact2_r4x2_gfx1151	developer-opt-in	Non-default developer override: HIPFIRE_GFX1151_GDN_R4X2; rdna-compute/src/norm.rs:3472-3560
 module	gated_delta_net_q8_compact2_r8_gfx1151	developer-opt-in	Non-default developer override: HIPFIRE_GFX1151_GDN_R8; rdna-compute/src/norm.rs:3472-3560
 module	gated_delta_net_q8_fast_independent_masked	config-opt-in	Non-default configuration: serve.continuous_batch_size; rdna-compute/src/norm.rs:3977-4021
-module	gated_delta_net_q8_fast_lanes_varrows	config-opt-in	Non-default configuration: serve.vmm_batch; dflash_cb.rs:1003
-module	gated_delta_net_q8_fast_lanes_varrows_from	config-opt-in	Non-default configuration: serve.vmm_batch; dflash_cb.rs:1003
 module	gated_delta_net_q8_fast_tape_lanes_from	config-opt-in	Qwen3.5 GDN tape rollback builds this source-derived lane module only for an explicit multi-lane rollback; rdna-compute/src/gdn_tape_lanes.rs:154
 module	gated_delta_net_q8_independent_masked	developer-opt-in	Non-default developer override: HIPFIRE_DN_REQUANT_PER_TOKEN; rdna-compute/src/norm.rs:58-74
 module	gated_delta_net_vector_serial	non-core-family	Vector GDN (head_dim 128 serial) reached by Raon RDA via dispatch delta_net op; hipfire-dispatch/src/ops/delta_net.rs:462
