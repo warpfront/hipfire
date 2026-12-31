@@ -83,6 +83,8 @@ pub enum Place {
 pub enum PromptSlice {
     /// Leave the whole prompt epoch to the standard request step.
     Whole,
+    /// The slicer estimates that this many rows fit in one forward.
+    Fits(usize),
     /// The prompt is still in flight; keep the resident request in place.
     Pending,
     /// A completed prompt forward, applied like a normal prefill result.
@@ -589,7 +591,7 @@ impl Scheduler {
             _ => None,
         };
         let row_budget = b.row_budget();
-        let cap = if has_lanes {
+        let mut cap = if has_lanes {
             if has_window_lanes || resident_spec {
                 row_budget.max(1)
             } else {
@@ -708,10 +710,18 @@ impl Scheduler {
             let rows = prompt_range
                 .as_ref()
                 .expect("an AR prefill has prompt rows");
-            let rows = rows.start..rows.end.min(rows.start.saturating_add(cap));
+            // Offer the operator limit to the slicer. Keep the adaptive cap
+            // on refusal and the remaining budget after earlier prompts.
+            let tile_cap = if has_lanes && !later {
+                row_budget.max(1)
+            } else {
+                cap
+            };
+            let rows = rows.start..rows.end.min(rows.start.saturating_add(tile_cap));
             let _phase = hipfire_runtime::prefill_progress::prompt_phase();
             match b.prefill_slice(idx, rows, has_lanes) {
                 Ok(PromptSlice::Whole) => {}
+                Ok(PromptSlice::Fits(count)) => cap = count,
                 Ok(PromptSlice::Pending) => return false,
                 Ok(PromptSlice::Complete(end, logits)) => {
                     if logits.is_some() {
@@ -1305,6 +1315,7 @@ mod tests {
         asks: Vec<(usize, usize)>,
         /// Target request and number of pending results for the slice test.
         slice_pending: Option<(usize, usize)>,
+        slice_fits: Option<usize>,
         /// `(idx, rows, peers)` passed to `prefill_slice`.
         slice_calls: Vec<(usize, Range<usize>, bool)>,
         /// `prefill_slice` of this request fails.
@@ -1517,6 +1528,9 @@ mod tests {
             if self.slice_fails == Some(idx) {
                 self.quarantine = Some("slice sync failed");
                 return Err("slice failed".into());
+            }
+            if let Some(count) = self.slice_fits {
+                return Ok(PromptSlice::Fits(count));
             }
             let Some((waiting, left)) = self.slice_pending.as_mut() else {
                 return Ok(PromptSlice::Whole);
@@ -1883,6 +1897,38 @@ mod tests {
         s.admit(1);
         assert!(s.tick(&mut b).is_empty());
         (s, b)
+    }
+
+    #[test]
+    fn sliced_join_uses_operator_rows_but_whole_fallback_keeps_the_dynamic_cap() {
+        let prompts = vec![vec![1], vec![2], (10..20).collect()];
+        for (sliced, fits) in [(true, None), (false, Some(3)), (false, None)] {
+            let mut b = fake(&prompts, 3, 3);
+            b.joint = true;
+            b.eos = u32::MAX;
+            b.row_budget = 8;
+            b.prompt_budget_override = Some(2);
+            b.slice_pending = sliced.then_some((2, 1));
+            b.slice_fits = fits;
+            let mut s = Scheduler::default();
+            s.admit(0);
+            s.admit(1);
+            s.tick(&mut b);
+            b.calls.clear();
+            s.admit(2);
+            s.tick(&mut b);
+
+            assert!(b.calls.contains(&Call::Lanes(vec![0, 1])));
+            if sliced {
+                assert!(b.slice_calls.contains(&(2, 0..8, true)));
+                assert!(b.state[&2].is_empty());
+            } else if fits.is_some() {
+                assert_eq!(b.asks.last(), Some(&(2, 3)));
+                assert_eq!(b.state[&2], [10, 11, 12]);
+            } else {
+                assert_eq!(b.state[&2], [10, 11]);
+            }
+        }
     }
 
     #[test]
