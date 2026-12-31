@@ -141,6 +141,47 @@ const GFX1201_INPUTS_721: &[&str] =
 const GFX1201_INPUTS_722_671D: &[&str] =
     &["8a377d11bae117a25ff42db4ae20ad460018bf6e98fa6041a5d841adb1ac6b17"];
 
+/// The gfx1201 compiled MoE objects of `qwen4-35b-a3b.fast` (hybrid W3/W5/MQ4) as ROCm 7.2.2
+/// (`671d39a71e`) builds them (`.text` digests from `exactness_identity gfx1201`): the W3 and
+/// W5 decode GEMV and A8 WMMA modules plus the MQ4 decode gate/up and rows router modules.
+/// Any later change to any of these compiled kernels shifts its `.text` digest and drops the
+/// ROCm 7.2.2 lane proof until re-verified. (`.hc8` runs on compiler-independent PeaceMaker
+/// `.hxaco` images and carries no hipcc object digest.)
+const GFX1201_W3_OBJECTS_722: &[QualifiedObject] = &[
+    QualifiedObject {
+        module: "gemv_w3_moe_k8_gfx12",
+        text_sha256: "d3193c98bbb210213c19da4fbd855ebb60200131efeb1703dd2a915898d5b9b7",
+    },
+    QualifiedObject {
+        module: "qwen4_moe_ep_a8_w3_gfx12",
+        text_sha256: "3af78c83dcd170d7b98708c1f51fc939b9afe026a316b670402a27c27f5d9b68",
+    },
+    QualifiedObject {
+        module: "gemv_w5_moe_k8_gfx12",
+        text_sha256: "839ae9f23ff5376d5741e575b68a8868555228dc219a3bb9c487a6ba4ecf05e3",
+    },
+    QualifiedObject {
+        module: "qwen4_moe_ep_a8_w5_gfx12",
+        text_sha256: "b363501ebec0a6fd5298f1eb9e26e19b80d5eeb7afd040ae887c53886528ddfc",
+    },
+    QualifiedObject {
+        module: "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+        text_sha256: "3b71af0690eb3b106e55c3c172d0edd94feecc5bec815c30a7d6a114e6ac3a67",
+    },
+    QualifiedObject {
+        module: QWEN4_ROUTER_BF16RT_ROWS,
+        text_sha256: "ab00564bd7b80915109dfa058771fbf7e59c794ab95cdc9b2436c1d60bc1f2e1",
+    },
+];
+
+/// The gfx1201 35B single-device `fast` (W3 + `.hc8`) lane rows measured under ROCm 7.2.2
+/// (`671d39a71e`, compile-environment + compiled W3/W5/MQ4/router `.text` object bound).
+pub(crate) const GFX1201_HIP722_W3_BOUND: &[QualifiedToolchain] = &[QualifiedToolchain {
+    version: HIP_7_2_53211_671D,
+    inputs: QualifiedInputs::Digests(GFX1201_INPUTS_722_671D),
+    objects: GFX1201_W3_OBJECTS_722,
+}];
+
 /// The gfx1201 objects of [`GFX1201_PAIR`] as ROCm 7.2.0, 7.2.1 and 7.2.2 build them (equal
 /// `.text`).
 const GFX1201_PAIR_72: &[QualifiedObject] = &[
@@ -443,6 +484,15 @@ mod tests {
             // Each toolchain binds the same modules as the 7.16 receipt of its arch.
             assert!(objects.iter().zip(base).all(|(a, b)| a.module == b.module));
         }
+        assert_eq!(GFX1201_W3_OBJECTS_722.len(), 6);
+        for (i, a) in GFX1201_W3_OBJECTS_722.iter().enumerate() {
+            assert!(GFX1201_W3_OBJECTS_722[i + 1..]
+                .iter()
+                .all(|b| a.module != b.module));
+        }
+        assert!(GFX1201_W3_OBJECTS_722
+            .iter()
+            .all(|object| hex(object.text_sha256)));
     }
 
     /// The gfx1201 cells take the verify window's few-row router and dedup modules only as each

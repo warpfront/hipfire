@@ -62,7 +62,7 @@ pub const HIP_7_2_26015: &str = "HIP version: 7.2.26015-fc0010cf6a";
 pub const HIP_7_2_53211: &str = "HIP version: 7.2.53211-e1a6bc5663";
 
 /// `hipcc --version` first line of ROCm 7.2.2 build `671d39a71e` (HIP 7.2.53211, AMD clang 22
-/// `roc-7.2.2`).
+/// `roc-7.2.2`). Distinct from [`HIP_7_2_53211`] (`e1a6bc5663`) and [`HIP_7_2_53211_NIXPKGS`].
 pub const HIP_7_2_53211_671D: &str = "HIP version: 7.2.53211-671d39a71e";
 
 /// `hipcc --version` first line of halo's nixpkgs ROCm 7.2.3 build (HIP 7.2.53211, AMD clang

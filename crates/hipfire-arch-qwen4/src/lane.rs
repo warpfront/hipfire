@@ -145,28 +145,40 @@ fn lane_expert_route(bundle: &Qwen4Bundle) -> LaneExpertRoute {
 enum PackedLayerCodec {
     /// Uniform MQ4G256V2 gate/up + MQ4G128V2 down.
     Mq4,
-    /// Resident non-MQ4 / hybrid-asymmetric pair drawn from `{MQ4, W3, W5}` on
-    /// `gate_up` and `{MQ4, W3, W5}` on `down` (at least one non-MQ4 matrix),
-    /// as shipped in `qwen4-35b-a3b.fast` (`W3`/`MQ4` gate/up, `MQ4`/`W5` down).
-    W3Hybrid,
+    /// Resident pair containing at least one W3 matrix (`W3G256` or `W3G128`),
+    /// with the other matrix drawn from `{MQ4, W3, W5}`.
+    W3,
+    /// Resident pair drawn from `{MQ4, W5}` with at least one W5 matrix and no W3.
+    /// Admitted into `ResidentPackedW3` ONLY when the band also contains at least
+    /// one `W3` layer (as in `qwen4-35b-a3b.fast`: `W3`/`MQ4` gate/up, `MQ4`/`W5`
+    /// down); uniform W5 or MQ4+W5 bands without W3 stay `Unclassified` (`moe=lane`).
+    W5NoW3,
 }
 
 fn classify_packed_dtypes(gate_up: DType, down: DType) -> Option<PackedLayerCodec> {
     match (gate_up, down) {
         (DType::MQ4G256V2, DType::MQ4G128V2) => Some(PackedLayerCodec::Mq4),
-        (
-            DType::MQ4G256V2 | DType::W3G256 | DType::W5G256,
-            DType::MQ4G128V2 | DType::W3G128 | DType::W5G128,
-        ) => Some(PackedLayerCodec::W3Hybrid),
+        (DType::W3G256, DType::MQ4G128V2 | DType::W3G128 | DType::W5G128)
+        | (DType::MQ4G256V2 | DType::W5G256, DType::W3G128) => Some(PackedLayerCodec::W3),
+        (DType::W5G256, DType::MQ4G128V2 | DType::W5G128) | (DType::MQ4G256V2, DType::W5G128) => {
+            Some(PackedLayerCodec::W5NoW3)
+        }
         _ => None,
     }
 }
 
-fn resolve_packed_band(mq4_layers: usize, w3_hybrid_layers: usize) -> LaneExpertRoute {
-    match (mq4_layers > 0, w3_hybrid_layers > 0) {
-        (true, false) => LaneExpertRoute::ResidentPacked,
-        (_, true) => LaneExpertRoute::ResidentPackedW3,
-        (false, false) => LaneExpertRoute::Unclassified,
+fn resolve_packed_band(
+    mq4_layers: usize,
+    w3_layers: usize,
+    w5_no_w3_layers: usize,
+) -> LaneExpertRoute {
+    if w3_layers > 0 {
+        LaneExpertRoute::ResidentPackedW3
+    } else if mq4_layers > 0 && w5_no_w3_layers == 0 {
+        LaneExpertRoute::ResidentPacked
+    } else {
+        // Uniform W5 or MQ4+W5 without W3 has no lane receipt yet: keep `moe=lane`.
+        LaneExpertRoute::Unclassified
     }
 }
 
@@ -202,7 +214,8 @@ fn classify_owned_experts(weights: &Qwen4Weights, config: &Qwen4Config) -> LaneE
         mut mq3_experts,
         mut packed_mq4_layers,
         mut packed_w3_layers,
-    ) = (false, false, 0usize, 0usize, 0usize, 0usize);
+        mut packed_w5_no_w3_layers,
+    ) = (false, false, 0usize, 0usize, 0usize, 0usize, 0usize);
     for absolute in band {
         match classify_owned_layer(weights, config, arenas, absolute) {
             Ok(layer) => {
@@ -211,7 +224,8 @@ fn classify_owned_experts(weights: &Qwen4Weights, config: &Qwen4Config) -> LaneE
                 mq3_experts += layer.mq3_experts;
                 match layer.packed_codec {
                     Some(PackedLayerCodec::Mq4) => packed_mq4_layers += 1,
-                    Some(PackedLayerCodec::W3Hybrid) => packed_w3_layers += 1,
+                    Some(PackedLayerCodec::W3) => packed_w3_layers += 1,
+                    Some(PackedLayerCodec::W5NoW3) => packed_w5_no_w3_layers += 1,
                     None => {}
                 }
             }
@@ -223,7 +237,7 @@ fn classify_owned_experts(weights: &Qwen4Weights, config: &Qwen4Config) -> LaneE
     } else if refused {
         LaneExpertRoute::Unclassified
     } else if arenas.is_none() {
-        resolve_packed_band(packed_mq4_layers, packed_w3_layers)
+        resolve_packed_band(packed_mq4_layers, packed_w3_layers, packed_w5_no_w3_layers)
     } else if e8p_experts > 0 && mq3_experts == 0 {
         // The strict mq2 family: MQ4-XTS plus E8P experts, at least one E8P.
         LaneExpertRoute::ResidentMq2Slab
@@ -5026,28 +5040,40 @@ mod tests {
     }
 
     #[test]
-    fn resident_packed_w3_classifies_hybrid_w3_w5_mq4_and_refuses_w2_w6() {
+    fn resident_packed_w3_classifies_hybrid_w3_w5_mq4_and_refuses_w2_w5_only_w6() {
         assert_eq!(
             classify_packed_dtypes(DType::MQ4G256V2, DType::MQ4G128V2),
             Some(PackedLayerCodec::Mq4)
         );
         assert_eq!(
             classify_packed_dtypes(DType::W3G256, DType::W3G128),
-            Some(PackedLayerCodec::W3Hybrid)
+            Some(PackedLayerCodec::W3)
         );
-        // Hybrid/asymmetric {MQ4, W3, W5} pairs (e.g. qwen4-35b-a3b.fast: W3/MQ4 gate_up,
-        // MQ4/W5 down) classify into W3Hybrid.
+        // Layers carrying at least one W3 matrix classify as W3.
         assert_eq!(
             classify_packed_dtypes(DType::W3G256, DType::MQ4G128V2),
-            Some(PackedLayerCodec::W3Hybrid)
-        );
-        assert_eq!(
-            classify_packed_dtypes(DType::MQ4G256V2, DType::W5G128),
-            Some(PackedLayerCodec::W3Hybrid)
+            Some(PackedLayerCodec::W3)
         );
         assert_eq!(
             classify_packed_dtypes(DType::W3G256, DType::W5G128),
-            Some(PackedLayerCodec::W3Hybrid)
+            Some(PackedLayerCodec::W3)
+        );
+        assert_eq!(
+            classify_packed_dtypes(DType::MQ4G256V2, DType::W3G128),
+            Some(PackedLayerCodec::W3)
+        );
+        // W5/MQ4 layers without W3 classify as W5NoW3 (never admitted without a W3 layer).
+        assert_eq!(
+            classify_packed_dtypes(DType::W5G256, DType::W5G128),
+            Some(PackedLayerCodec::W5NoW3)
+        );
+        assert_eq!(
+            classify_packed_dtypes(DType::MQ4G256V2, DType::W5G128),
+            Some(PackedLayerCodec::W5NoW3)
+        );
+        assert_eq!(
+            classify_packed_dtypes(DType::W5G256, DType::MQ4G128V2),
+            Some(PackedLayerCodec::W5NoW3)
         );
         // W2 and W6 stay unclassified until proved with their own receipts.
         assert_eq!(classify_packed_dtypes(DType::W2G256, DType::W2G128), None);
@@ -5061,17 +5087,28 @@ mod tests {
             None
         );
 
-        assert_eq!(resolve_packed_band(40, 0), LaneExpertRoute::ResidentPacked);
         assert_eq!(
-            resolve_packed_band(0, 40),
+            resolve_packed_band(40, 0, 0),
+            LaneExpertRoute::ResidentPacked
+        );
+        assert_eq!(
+            resolve_packed_band(0, 40, 0),
             LaneExpertRoute::ResidentPackedW3
         );
-        // Hybrid fast band (e.g. 4 MQ4/MQ4 layers + 36 W3/W5-hybrid layers) -> ResidentPackedW3.
+        // Hybrid fast band (4 MQ4/MQ4 + 31 W3/MQ4 + 5 MQ4/W5) -> ResidentPackedW3.
         assert_eq!(
-            resolve_packed_band(4, 36),
+            resolve_packed_band(4, 31, 5),
             LaneExpertRoute::ResidentPackedW3
         );
-        assert_eq!(resolve_packed_band(0, 0), LaneExpertRoute::Unclassified);
+        // Uniform W5 (e.g. the W5 default file) and MQ4+W5 without W3 MUST stay
+        // Unclassified so their MoE remains per-lane (moe=lane) unchanged from beta.
+        assert_eq!(resolve_packed_band(0, 0, 40), LaneExpertRoute::Unclassified);
+        assert_eq!(resolve_packed_band(35, 0, 5), LaneExpertRoute::Unclassified);
+        assert_eq!(
+            resolve_packed_band(20, 0, 20),
+            LaneExpertRoute::Unclassified
+        );
+        assert_eq!(resolve_packed_band(0, 0, 0), LaneExpertRoute::Unclassified);
 
         // Single-device W3 keeps its class in moe_route (with decode_admitted = false).
         let mut facts = stage_facts();
