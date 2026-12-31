@@ -2490,8 +2490,8 @@ pub struct Qwen4LaneStore {
 }
 
 /// The receipt store scope rule applied to a resolved policy, from the store's raw shape:
-/// native-MTP lanes (`spec`) or external-verify windows (`external_rows` > 0) make the store
-/// multi-row, and the GDN state format scopes the ar-shape-only receipts
+/// native-MTP lanes (`spec`), external-verify windows (`external_rows` > 0) or plain AR
+/// lanes make the store shape, and the GDN state format scopes the shape-bound receipts
 /// ([`crate::gpu_forward_lanes::apply_receipt_store_scope`]). Pure: no GPU, no bundle, so
 /// the store-policy tests drive it directly.
 fn apply_store_scope(
@@ -2500,11 +2500,14 @@ fn apply_store_scope(
     external_rows: usize,
     gdn_format: crate::GdnStateFormat,
 ) -> Result<(), String> {
-    crate::gpu_forward_lanes::apply_receipt_store_scope(
-        resolution,
-        spec.is_some() || external_rows > 0,
-        gdn_format,
-    )
+    let shape = if spec.is_some() {
+        crate::gpu_forward_lanes::LaneStoreShape::NativeMtp
+    } else if external_rows > 0 {
+        crate::gpu_forward_lanes::LaneStoreShape::ExternalVerify
+    } else {
+        crate::gpu_forward_lanes::LaneStoreShape::Ar
+    };
+    crate::gpu_forward_lanes::apply_receipt_store_scope(resolution, shape, gdn_format)
 }
 
 impl Qwen4LaneStore {
@@ -5870,27 +5873,30 @@ mod lane_sampling_tests {
 #[cfg(test)]
 mod store_scope_tests {
     use super::*;
-    use crate::gpu_forward_lanes::{LanePolicyResolution, GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT};
+    use crate::gpu_forward_lanes::{
+        LanePolicyResolution, GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT,
+        GFX1151_MOE35B_NIXPKGS_MTP_LANE_RECEIPT,
+    };
 
     const NIXPKGS: &str = GFX1151_MOE35B_NIXPKGS_LANE_RECEIPT;
+    const NIXPKGS_MTP: &str = GFX1151_MOE35B_NIXPKGS_MTP_LANE_RECEIPT;
 
     /// A resolution as the halo nixpkgs load leaves it: three stages shared under the
-    /// ar-shape-only receipt alone.
-    fn resolution() -> LanePolicyResolution {
+    /// given receipts.
+    fn resolution(receipts: &[&'static str]) -> LanePolicyResolution {
         let mut policy = LaneStagePolicy::all_per_lane();
         for stage in [StageName::Embed, StageName::Moe, StageName::Head] {
             policy = policy.with(stage, StageShare::OnceAllRows).unwrap();
         }
         LanePolicyResolution {
             policy,
-            receipts: vec![NIXPKGS],
+            receipts: receipts.to_vec(),
             per_lane: Vec::new(),
             toolchain_refusal: None,
-            stage_receipts: vec![
-                (StageName::Embed, vec![NIXPKGS]),
-                (StageName::Moe, vec![NIXPKGS]),
-                (StageName::Head, vec![NIXPKGS]),
-            ],
+            stage_receipts: [StageName::Embed, StageName::Moe, StageName::Head]
+                .into_iter()
+                .map(|stage| (stage, receipts.to_vec()))
+                .collect(),
         }
     }
 
@@ -5903,9 +5909,11 @@ mod store_scope_tests {
 
     /// The final store policy over the whole shape matrix: F32, Q8 and q8_ef GDN states
     /// against AR-only stores, native-MTP lanes (spec) and DFlash2 external-verify windows
-    /// (external_rows). The ar-shape-only rows admit F32 and Q8 AR stores and nothing else.
+    /// (external_rows). The ar-shape-only rows admit F32 and Q8 AR stores, the native-MTP
+    /// rows admit F32 and Q8 native-MTP stores, and no scoped row admits an
+    /// external-verify window store or the q8_ef state.
     #[test]
-    fn store_shape_matrix_scopes_the_ar_shape_only_rows() {
+    fn store_shape_matrix_scopes_the_shape_bound_rows() {
         let spec = LaneSpecConfig {
             k: 3,
             end_of_turn: None,
@@ -5916,34 +5924,57 @@ mod store_scope_tests {
             crate::GdnStateFormat::Q8,
             crate::GdnStateFormat::Q8Ef,
         ];
-        // AR-only stores on the evidenced formats keep the shared stages and the receipt.
+        // AR-only stores on the evidenced formats keep the shared stages; the evidence
+        // cites the ar-shape-only receipt and drops the native-MTP one.
         for format in [crate::GdnStateFormat::F32, crate::GdnStateFormat::Q8] {
-            let mut r = resolution();
+            let mut r = resolution(&[NIXPKGS, NIXPKGS_MTP]);
             apply_store_scope(&mut r, None, 0, format).unwrap();
             assert_eq!(shared(&r), 3, "{format:?}");
             assert_eq!(r.receipts, [NIXPKGS], "{format:?}");
             assert!(r.per_lane.is_empty(), "{format:?}");
         }
-        // A q8_ef AR store is outside the receipt's evidence (it ran f32 and q8 only).
-        let mut r = resolution();
+        // A q8_ef AR store is outside the receipts' evidence (they ran f32 and q8 only).
+        let mut r = resolution(&[NIXPKGS, NIXPKGS_MTP]);
         apply_store_scope(&mut r, None, 0, crate::GdnStateFormat::Q8Ef).unwrap();
         assert_eq!(shared(&r), 0);
         assert!(r.receipts.is_empty(), "{:?}", r.receipts);
         assert_eq!(r.per_lane.len(), 3);
-        // Native-MTP lanes (spec) are multi-row on every format.
-        for format in formats {
-            let mut r = resolution();
+        // Native-MTP lanes (spec) on the evidenced formats keep the shared stages; the
+        // evidence cites the native-MTP receipt and drops the ar-shape-only one.
+        for format in [crate::GdnStateFormat::F32, crate::GdnStateFormat::Q8] {
+            let mut r = resolution(&[NIXPKGS, NIXPKGS_MTP]);
             apply_store_scope(&mut r, Some(&spec), 0, format).unwrap();
-            assert_eq!(shared(&r), 0, "spec {format:?}");
-            assert!(r.receipts.is_empty(), "spec {format:?}");
+            assert_eq!(shared(&r), 3, "spec {format:?}");
+            assert_eq!(r.receipts, [NIXPKGS_MTP], "spec {format:?}");
+            assert!(r.per_lane.is_empty(), "spec {format:?}");
         }
-        // DFlash2 external-verify windows (external_rows, no spec) are multi-row too.
+        // A native-MTP store on q8_ef is outside the receipts' evidence.
+        let mut r = resolution(&[NIXPKGS, NIXPKGS_MTP]);
+        apply_store_scope(&mut r, Some(&spec), 0, crate::GdnStateFormat::Q8Ef).unwrap();
+        assert_eq!(shared(&r), 0, "spec q8_ef");
+        assert!(r.receipts.is_empty(), "spec q8_ef: {:?}", r.receipts);
+        assert_eq!(r.per_lane.len(), 3, "spec q8_ef");
+        // A stage the ar-shape-only receipt admitted alone stays per lane on a
+        // native-MTP store.
+        let mut r = resolution(&[NIXPKGS]);
+        apply_store_scope(&mut r, Some(&spec), 0, crate::GdnStateFormat::F32).unwrap();
+        assert_eq!(shared(&r), 0, "spec ar-only");
+        assert_eq!(r.per_lane.len(), 3, "spec ar-only");
+        // DFlash2 external-verify windows (external_rows, no spec) are outside every
+        // scoped receipt's evidence on every format.
         for format in formats {
-            let mut r = resolution();
+            let mut r = resolution(&[NIXPKGS, NIXPKGS_MTP]);
             apply_store_scope(&mut r, None, 4, format).unwrap();
             assert_eq!(shared(&r), 0, "external_rows {format:?}");
             assert!(r.receipts.is_empty(), "external_rows {format:?}");
             assert_eq!(r.per_lane.len(), 3, "external_rows {format:?}");
+            assert!(
+                r.per_lane
+                    .iter()
+                    .all(|(_, why)| why.contains("external-verify")),
+                "external_rows {format:?}: {:?}",
+                r.per_lane
+            );
         }
     }
 }
