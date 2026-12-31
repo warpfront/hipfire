@@ -37,7 +37,8 @@ use crate::batch::moe_grouped_m_total_bound;
 use crate::config::MapleConfig;
 use crate::maple::{MapleState, MapleWeights};
 use crate::program::{
-    head_steps, lm_head_ref, rows_head_steps, Bufs, LayerRefs, MoeRow, MoeRows, Route,
+    head_steps, lane_attend_step, lm_head_ref, rows_head_steps, Bufs, LayerRefs, MoeRow, MoeRows,
+    Route,
 };
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::execute_steps;
@@ -102,20 +103,31 @@ pub fn decode_step_device(
 }
 
 /// One decode row for each `(kv, position)` lane in one forward, layer by
-/// layer: each layer runs every row's one-row decode attention (on the row's
-/// own lane KV), then every row's decode MoE, so the layer's weights serve
-/// all rows while they are still in the GPU cache; then one LM head
-/// projection reads the head weight (the largest weight of a token) once for
-/// all rows. Leaves the `[rows, vocab]` logits in `logits`. Every row runs
-/// the kernels of [`decode_step`] on its own data. `state.kv` is not touched.
+/// layer. Leaves the `[rows, vocab]` logits in `logits`. `state.kv` is not
+/// touched.
+///
+/// Two trunks serve the layers:
+///
+/// - **Batched** ([`forward_lane_rows_batched`], HIPF-1297): every layer runs
+///   the input norm, the q/k/v projections, the QK-norms, the o-projection
+///   residual and the routed-only decode MoE over ALL rows in one launch per
+///   stage, so each weight is read once per lane epoch instead of once per
+///   row. Only RoPE and the attention stay per row (each row attends its own
+///   lane KV at its own position). Every batched stage is bitwise the one-row
+///   decode stage's per row — `maple_lane_parity` proves it end to end.
+/// - **Per-row** (the HIPF-1284 trunk): each row runs [`decode_step`]'s
+///   kernels on its own data, layer by layer, so the layer's weights serve
+///   all rows while they are still in the GPU cache. Taken when the batched
+///   admission gate refuses (rows above `MAPLE_LANE_MAX_ROWS`, a non-qt51
+///   weight, a non-BF16 router) or `HIPFIRE_MAPLE_LANE_BATCHED=0`.
+///
+/// Either way one LM head projection reads the head weight (the largest
+/// weight of a token) once for all rows.
 ///
 /// Measured on halo (HIPF-1284, conc k=2 stateless): layer by layer 202.7
 /// out tok/s, row by row (each row's whole trunk in turn) 166.1. The batched
 /// (prefill) MoE for 3+ rows was slower than the per-row decode MoE with
 /// distinct tokens and drifted rows.
-///
-/// ponytail: the projections still launch once per row: no few-row
-/// MQ2G256LloydU GEMV exists. Batch them once HIPF-1297 lands.
 pub fn forward_lane_rows(
     cfg: &MapleConfig,
     weights: &MapleWeights,
@@ -156,27 +168,32 @@ pub fn forward_lane_rows(
     for (h, &token) in h_rows.iter().zip(tokens) {
         embed_lookup(gpu, weights, hidden, token, h)?;
     }
-    let row_bufs: Vec<Bufs<'_>> = lanes
-        .iter()
-        .enumerate()
-        .map(|(r, &(kv, at))| decode_bufs(state, kv, &pos_bufs[r], &h_rows[r], at))
-        .collect();
-    for (l, layer) in weights.layers.iter().enumerate() {
-        let refs = LayerRefs::new(layer);
-        for rb in &row_bufs {
-            let ctx = DispatchCtx::new(gpu);
-            let attn = refs
-                .attention_steps(cfg, rb, l)
-                .map_err(|e| format!("maple L{l}: lane attention: {e}"))?;
-            execute_steps(gpu, &ctx, &attn)
-                .map_err(|e| format!("maple L{l}: lane attention: {e:?}"))?;
-        }
-        for rb in &row_bufs {
-            let ctx = DispatchCtx::new(gpu);
-            let moe = refs
-                .moe_steps(cfg, &ctx, rb, l)
-                .map_err(|e| format!("maple L{l}: lane moe: {e}"))?;
-            execute_steps(gpu, &ctx, &moe).map_err(|e| format!("maple L{l}: lane moe: {e:?}"))?;
+    if lane_batched_admitted(weights, b) {
+        forward_lane_rows_batched(cfg, weights, state, gpu, &pos_bufs, lanes, b)?;
+    } else {
+        let row_bufs: Vec<Bufs<'_>> = lanes
+            .iter()
+            .enumerate()
+            .map(|(r, &(kv, at))| decode_bufs(state, kv, &pos_bufs[r], &h_rows[r], at))
+            .collect();
+        for (l, layer) in weights.layers.iter().enumerate() {
+            let refs = LayerRefs::new(layer);
+            for rb in &row_bufs {
+                let ctx = DispatchCtx::new(gpu);
+                let attn = refs
+                    .attention_steps(cfg, rb, l)
+                    .map_err(|e| format!("maple L{l}: lane attention: {e}"))?;
+                execute_steps(gpu, &ctx, &attn)
+                    .map_err(|e| format!("maple L{l}: lane attention: {e:?}"))?;
+            }
+            for rb in &row_bufs {
+                let ctx = DispatchCtx::new(gpu);
+                let moe = refs
+                    .moe_steps(cfg, &ctx, rb, l)
+                    .map_err(|e| format!("maple L{l}: lane moe: {e}"))?;
+                execute_steps(gpu, &ctx, &moe)
+                    .map_err(|e| format!("maple L{l}: lane moe: {e:?}"))?;
+            }
         }
     }
     let normed_rows: Vec<GpuTensor> = (0..b)
@@ -186,6 +203,267 @@ pub fn forward_lane_rows(
     let ctx = DispatchCtx::new(gpu);
     let head = rows_head_steps(cfg, weights, &h_rows, &normed_rows, &normed, logits);
     execute_steps(gpu, &ctx, &head).map_err(|e| format!("maple: lane head: {e:?}"))
+}
+
+/// Admission gate of the batched lane trunk: the few-row MQ2G256LloydU GEMV
+/// and the routed-only batched decode MoE need uniform qt51 projections and
+/// experts with K % 256 == 0, a BF16 router (the BF16 few-row exact GEMV) and
+/// at most [`crate::batch::MAPLE_LANE_MAX_ROWS`] rows. `HIPFIRE_MAPLE_LANE_BATCHED=0`
+/// forces the per-row trunk (the pre-HIPF-1297 behaviour) for A/B measurement.
+fn lane_batched_admitted(weights: &MapleWeights, rows: usize) -> bool {
+    if hipfire_config::developer_var("HIPFIRE_MAPLE_LANE_BATCHED").as_deref() == Ok("0") {
+        return false;
+    }
+    if !(2..=crate::batch::MAPLE_LANE_MAX_ROWS).contains(&rows) {
+        return false;
+    }
+    weights.layers.iter().all(|l| {
+        [&l.wq, &l.wk, &l.wv, &l.wo]
+            .iter()
+            .all(|w| w.gpu_dtype == DType::MQ2G256LloydU && w.k.is_multiple_of(256))
+            && l.moe.router.gpu_dtype == DType::BF16
+            && l.moe.router.k.is_multiple_of(8)
+            && l.moe.experts.first().is_some_and(|e| {
+                e.gate_up.gpu_dtype == DType::MQ2G256LloydU
+                    && e.down.gpu_dtype == DType::MQ2G256LloydU
+                    && e.gate_up.k.is_multiple_of(256)
+                    && e.down.k.is_multiple_of(256)
+            })
+    })
+}
+
+/// The batched engine-lane trunk (HIPF-1297). Every stage is bitwise the
+/// one-row decode stage's per row:
+///
+/// - the norms run `rmsnorm_batched`, the QK-norm step's own kernel (one
+///   workgroup per row/group, independent);
+/// - the q/k/v projections and the o-projection residual run the few-row
+///   MQ2G256LloydU GEMV, which repeats the one-row kernel's per-group
+///   expression and shuffle reduction verbatim per activation row;
+/// - RoPE stays per row on the singleton launcher (the batched rope launcher
+///   is a different kernel);
+/// - the attention is the decode-shaped `Step::Attend` per row on the row's
+///   own lane KV;
+/// - the router runs the BF16 few-row exact GEMV (bitwise the one-row
+///   `gemv_bf16_xf32` per row);
+/// - the route keeps the singleton's own kernels: `softmax_f32` on the
+///   `[rows, n_exp]` view (the same kernel binary, one workgroup per row) and
+///   the one-row `moe_topk_renorm_k8` per row;
+/// - the gate/up runs the singleton kernel's body verbatim under a
+///   blockIdx.z row dimension; the clamped SwiGLU, the expanded down and the
+///   combine are the singleton's own kernels launched with batch = rows.
+#[allow(clippy::too_many_arguments)]
+fn forward_lane_rows_batched(
+    cfg: &MapleConfig,
+    weights: &MapleWeights,
+    state: &MapleState,
+    gpu: &mut Gpu,
+    pos_bufs: &[hip_bridge::DeviceBuffer],
+    lanes: &[(&KvCache, usize)],
+    b: usize,
+) -> Result<(), String> {
+    let hidden = cfg.hidden_size;
+    let (q_dim, kv_dim, mi) = (cfg.q_dim(), cfg.kv_dim(), cfg.moe_intermediate_size);
+    let (n_heads, n_kv, head_dim) = (
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    );
+    let (n_exp, k_top) = (cfg.num_experts, cfg.num_experts_per_tok);
+    let h_all = view(&state.b_h, 0, &[b * hidden]);
+    let normed_all = view(&state.b_normed, 0, &[b * hidden]);
+    let q_all = view(&state.b_q, 0, &[b * q_dim]);
+    let k_all = view(&state.b_k, 0, &[b * kv_dim]);
+    let v_all = view(&state.b_v, 0, &[b * kv_dim]);
+    let attn_out_all = view(&state.b_attn_out, 0, &[b * q_dim]);
+    let router_logits_all = view(&state.b_router_logits, 0, &[b, n_exp]);
+    let topk_idx_all = view(&state.b_topk_indices, 0, &[b * k_top]);
+    let topk_w_all = view(&state.b_topk_weights, 0, &[b * k_top]);
+    let gate_all = view(&state.lane_gate, 0, &[b * k_top * mi]);
+    let up_all = view(&state.lane_up, 0, &[b * k_top * mi]);
+    let act_all = view(&state.lane_act, 0, &[b * k_top * mi]);
+    let down_exp_all = view(&state.lane_down_expanded, 0, &[b * k_top * hidden]);
+    for (l, layer) in weights.layers.iter().enumerate() {
+        // Input norm over all rows.
+        gpu.rmsnorm_batched(
+            &h_all,
+            &layer.input_norm,
+            &normed_all,
+            b,
+            hidden,
+            cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("maple L{l}: lane norm: {e:?}"))?;
+        // q/k/v projections: one few-row launch each, the weight read once.
+        gpu.gemv_mq2g256_lloyd_rows_exact(
+            &layer.wq.buf,
+            &normed_all,
+            &q_all,
+            layer.wq.m,
+            layer.wq.k,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane q proj: {e:?}"))?;
+        gpu.gemv_mq2g256_lloyd_rows_exact(
+            &layer.wk.buf,
+            &normed_all,
+            &k_all,
+            layer.wk.m,
+            layer.wk.k,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane k proj: {e:?}"))?;
+        gpu.gemv_mq2g256_lloyd_rows_exact(
+            &layer.wv.buf,
+            &normed_all,
+            &v_all,
+            layer.wv.m,
+            layer.wv.k,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane v proj: {e:?}"))?;
+        // QK-norm BEFORE RoPE, batched over heads*rows groups, in place (the
+        // QkNorm step's own kernel).
+        gpu.rmsnorm_batched(
+            &q_all,
+            &layer.q_norm,
+            &q_all,
+            n_heads * b,
+            head_dim,
+            cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("maple L{l}: lane q norm: {e:?}"))?;
+        gpu.rmsnorm_batched(
+            &k_all,
+            &layer.k_norm,
+            &k_all,
+            n_kv * b,
+            head_dim,
+            cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("maple L{l}: lane k norm: {e:?}"))?;
+        // RoPE stays per row on the singleton launcher, on the row views.
+        // Full (NoPE) layers skip it, as in attention_steps.
+        if cfg.applies_rope(l) {
+            for r in 0..b {
+                let q_row = view(&state.b_q, r * q_dim, &[q_dim]);
+                let k_row = view(&state.b_k, r * kv_dim, &[kv_dim]);
+                gpu.rope_partial_interleaved_f32(
+                    &q_row,
+                    &k_row,
+                    &pos_bufs[r],
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    cfg.rotary_dim(),
+                    cfg.rope_theta,
+                )
+                .map_err(|e| format!("maple L{l}: lane rope: {e:?}"))?;
+            }
+        }
+        // Attention per row on the row's own lane KV.
+        for (r, &(kv, at)) in lanes.iter().enumerate() {
+            let q_row = view(&state.b_q, r * q_dim, &[q_dim]);
+            let k_row = view(&state.b_k, r * kv_dim, &[kv_dim]);
+            let v_row = view(&state.b_v, r * kv_dim, &[kv_dim]);
+            let attn_out_row = view(&state.b_attn_out, r * q_dim, &[q_dim]);
+            let step = lane_attend_step(
+                cfg,
+                l,
+                kv,
+                &pos_bufs[r],
+                &q_row,
+                &k_row,
+                &v_row,
+                &attn_out_row,
+                &state.flash_partials,
+                at,
+            )
+            .map_err(|e| format!("maple L{l}: lane attend: {e}"))?;
+            let ctx = DispatchCtx::new(gpu);
+            execute_steps(gpu, &ctx, &[step])
+                .map_err(|e| format!("maple L{l}: lane attend: {e:?}"))?;
+        }
+        // o-projection: one fused few-row residual launch, h += wo · attn_out.
+        gpu.gemv_mq2g256_lloyd_rows_residual_exact(
+            &layer.wo.buf,
+            &attn_out_all,
+            &h_all,
+            layer.wo.m,
+            layer.wo.k,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane o proj: {e:?}"))?;
+        // ── routed-only decode MoE over all rows ──
+        gpu.rmsnorm_batched(
+            &h_all,
+            &layer.post_attn_norm,
+            &normed_all,
+            b,
+            hidden,
+            cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("maple L{l}: lane moe norm: {e:?}"))?;
+        // Router: the BF16 few-row exact GEMV, one launch, weight read once.
+        let router = &layer.moe.router;
+        let part = (&router.buf, &router_logits_all, router.m);
+        let none = (&router.buf, &router_logits_all, 0usize);
+        gpu.gemv_bf16_xf32_x4_rows_exact([part, none, none, none], &normed_all, router.k, b)
+            .map_err(|e| format!("maple L{l}: lane router: {e:?}"))?;
+        // Route: the singleton's own kernels — softmax over the [b, n_exp]
+        // view (same kernel binary, one workgroup per row), then the one-row
+        // top-k per row.
+        gpu.softmax_f32(&router_logits_all)
+            .map_err(|e| format!("maple L{l}: lane softmax: {e:?}"))?;
+        for r in 0..b {
+            let logits_row = view(&state.b_router_logits, r * n_exp, &[n_exp]);
+            let idx_row = view(&state.b_topk_indices, r * k_top, &[k_top]);
+            let w_row = view(&state.b_topk_weights, r * k_top, &[k_top]);
+            gpu.moe_topk_renorm_k8(&logits_row, &idx_row, &w_row, n_exp, cfg.norm_topk_prob)
+                .map_err(|e| format!("maple L{l}: lane topk: {e:?}"))?;
+        }
+        // Gate/up: the singleton kernel's body verbatim under a row dimension.
+        gpu.deepseek4_gemv_mq2g256_lloyd_moe_gate_up_indexed_rows(
+            &layer.moe.expert_gate_up_ptrs,
+            &topk_idx_all,
+            &normed_all,
+            &gate_all,
+            &up_all,
+            2 * mi,
+            hidden,
+            k_top,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane gate_up: {e:?}"))?;
+        // Clamped SwiGLU over all slots; the unrotated (U) experts take NO
+        // FWHT rotate, exactly as the singleton's activation stage.
+        gpu.deepseek4_silu_mul_clamp_f32_batched(
+            &gate_all,
+            &up_all,
+            &act_all,
+            mi,
+            b * k_top,
+            cfg.swiglu_clamp,
+        )
+        .map_err(|e| format!("maple L{l}: lane swiglu: {e:?}"))?;
+        // Down: the singleton's expanded kernel with batch = rows (its grid
+        // already carries the row dimension).
+        gpu.deepseek4_gemv_mq2g256_lloyd_moe_down_expanded_k4(
+            &layer.moe.expert_down_ptrs,
+            &topk_idx_all,
+            &act_all,
+            &down_exp_all,
+            hidden,
+            mi,
+            k_top,
+            b,
+        )
+        .map_err(|e| format!("maple L{l}: lane down: {e:?}"))?;
+        // Combine into the residual, batched over rows.
+        gpu.moe_down_combine_k8_batched(&down_exp_all, &topk_w_all, &h_all, hidden, k_top, b)
+            .map_err(|e| format!("maple L{l}: lane combine: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// Every layer of one decode row: `token` at `position` (the device I32 in
