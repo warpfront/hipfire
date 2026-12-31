@@ -1300,11 +1300,13 @@ mod hw {
                     .unwrap()
                     .swap_request_state(&mut reference);
                 let taps = gpu.alloc_tensor(&[TAP_ROW], DType::F32).unwrap();
-                let (mut picks, mut tap_rows, mut kept) = (Vec::new(), Vec::new(), None);
+                let (mut picks, mut tap_rows, mut kept, mut c1_logits) =
+                    (Vec::new(), Vec::new(), None, Vec::new());
                 for (i, &token) in block.iter().enumerate() {
                     let logits = forward_decode_gpu_taps(&mut b, &mut gpu, token, p + i, &taps)
                         .expect("C1 row");
                     picks.push(hipfire_runtime::llama::argmax(&logits));
+                    c1_logits.push(logits);
                     tap_rows.extend(gpu.download_f32(&taps).unwrap());
                     if i + 1 == keep {
                         kept = Some(snapshot(&mut gpu, b.gpu_state.as_ref().unwrap()));
@@ -1314,7 +1316,7 @@ mod hw {
                     .as_mut()
                     .unwrap()
                     .swap_request_state(&mut reference);
-                want.push((picks, tap_rows, kept.expect("keep <= rows")));
+                want.push((picks, tap_rows, kept.expect("keep <= rows"), c1_logits));
                 let _ = gpu.free_tensor(taps);
                 reference.free_gpu(&mut gpu);
                 tests.push((prefilled(&mut b, &mut gpu, &prompt), block, keep));
@@ -1378,12 +1380,27 @@ mod hw {
                 let rows = block.len();
                 w.lane_ran(state, ticket).unwrap();
                 w.lane_publish(&mut gpu, state, ticket, *keep).unwrap();
-                let (want_picks, want_taps, want_state) = &want[l];
+                let (want_picks, want_taps, want_state, want_logits) = &want[l];
                 if picks[row0..row0 + rows] != want_picks[..] {
                     bad.push(format!(
                         "{codec:?} lane {l} picks {:?} != C1 {want_picks:?}",
                         &picks[row0..row0 + rows]
                     ));
+                }
+                // The head site: every row's post-softcap logits bitwise C1
+                // (a 1 ULP head drift almost never flips a pick).
+                let mut row = Vec::new();
+                for (i, c1) in want_logits.iter().enumerate() {
+                    head.read_row(&gpu, row0 + i, &mut row).unwrap();
+                    let n = c1.len().min(row.len());
+                    if row.len() != c1.len() || (0..n).any(|j| row[j].to_bits() != c1[j].to_bits())
+                    {
+                        bad.push(format!(
+                            "{codec:?} lane {l} row {i} logits differ from C1 (len {} vs {})",
+                            row.len(),
+                            c1.len()
+                        ));
+                    }
                 }
                 let got_taps = gpu.download_f32(&taps[l]).unwrap();
                 if let Some(i) = got_taps
