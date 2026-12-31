@@ -36,7 +36,8 @@ use hipfire_dispatch::pipeline::latent_attention::{
     RowRange,
 };
 use hipfire_dispatch::pipeline::rda::{
-    RdaLayer, RdaLayerState, RdaOp, RdaProjected, RdaStage, RdaTape,
+    RdaLanesOp, RdaLayer, RdaLayerState, RdaOp, RdaProjected, RdaSlabLayer, RdaStage, RdaTape,
+    RecLane,
 };
 use hipfire_dispatch::pipeline::stream_mix::{
     StreamChart, StreamMixOp, StreamMixStage, StreamNorm, StreamRounding,
@@ -316,21 +317,14 @@ pub(crate) fn advance_step(s: &RaonState, rows: usize) -> Step<'_> {
     })
 }
 
-/// RDA layer `ri`: projections of `scratch.branch_in` (BF16-rounded), the RDA
-/// core, then the `o` projection into `scratch.branch_out`. With a `tape` the
-/// raw q/k/v projections and the prepare outputs land in its planes (same
-/// launches, different pointers).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rda_steps<'a>(
+fn rda_projection_steps<'a>(
     w: &'a RdaWeights,
-    ri: usize,
-    s: &'a RaonState,
     scratch: &'a RaonPrefillScratch,
-    work: &'a RaonWork,
+    work: &RaonWork,
     rows: usize,
     route: RowsRoute,
     tape: Option<&'a RdaTape>,
-) -> Vec<Step<'a>> {
+) -> (RdaProjected<'a>, [Step<'a>; 3], OutRound) {
     let x = &scratch.branch_in;
     let b = OutRound::Bf16;
     let (q_raw, k_raw, v_raw) = match tape {
@@ -345,7 +339,7 @@ pub(crate) fn rda_steps<'a>(
         Some(plane) => ProjectShare::F16 { plane, tier: f16 },
         None => ProjectShare::Own,
     };
-    vec![
+    let projections = [
         // One A8 quantization of `x` serves q/k/v/g (same tier, same input).
         project(
             x,
@@ -379,6 +373,62 @@ pub(crate) fn rda_steps<'a>(
             b,
             f16,
         ),
+    ];
+    (
+        RdaProjected {
+            q_raw,
+            k_raw,
+            v_raw,
+            z: &scratch.rda_z,
+            b: &scratch.rda_b,
+            delta: &scratch.rda_delta,
+            f: &scratch.rda_f,
+        },
+        projections,
+        b,
+    )
+}
+
+fn rda_o_projection<'a>(
+    w: &'a RdaWeights,
+    scratch: &'a RaonPrefillScratch,
+    work: &RaonWork,
+    rows: usize,
+    route: RowsRoute,
+    round: OutRound,
+) -> Step<'a> {
+    project_one(
+        &w.o_proj,
+        &scratch.rda_gated,
+        &scratch.branch_out,
+        rows,
+        route,
+        round,
+        work.site_tiers.get(RaonPrecisionSite::RdaO),
+    )
+}
+
+/// RDA layer `ri`: projections of `scratch.branch_in` (BF16-rounded), the RDA
+/// core, then the `o` projection into `scratch.branch_out`. With a `tape` the
+/// raw q/k/v projections and the prepare outputs land in its planes (same
+/// launches, different pointers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rda_steps<'a>(
+    w: &'a RdaWeights,
+    ri: usize,
+    s: &'a RaonState,
+    scratch: &'a RaonPrefillScratch,
+    work: &'a RaonWork,
+    rows: usize,
+    route: RowsRoute,
+    tape: Option<&'a RdaTape>,
+) -> Vec<Step<'a>> {
+    let (projected, [qkvg, bwf, f_b], b) =
+        rda_projection_steps(w, scratch, work, rows, route, tape);
+    vec![
+        qkvg,
+        bwf,
+        f_b,
         Step::Rda(RdaStage::Layer(RdaOp {
             geom: work.rda_geom,
             layer: RdaLayer {
@@ -397,30 +447,95 @@ pub(crate) fn rda_steps<'a>(
                 slot: 0,
                 state_slot_stride: work.rda_geom.state_elems(),
             },
-            x: RdaProjected {
-                q_raw,
-                k_raw,
-                v_raw,
-                z: &scratch.rda_z,
-                b: &scratch.rda_b,
-                delta: &scratch.rda_delta,
-                f: &scratch.rda_f,
-            },
+            x: projected,
             scratch: &work.rda,
             gated: &scratch.rda_gated,
             rows,
             tape,
         })),
-        project_one(
-            &w.o_proj,
-            &scratch.rda_gated,
-            &scratch.branch_out,
-            rows,
-            route,
-            b,
-            work.site_tiers.get(RaonPrecisionSite::RdaO),
-        ),
+        rda_o_projection(w, scratch, work, rows, route, b),
     ]
+}
+
+/// One RDA layer over packed rows from multiple slots. The projections share
+/// the same packed planes; the recurrence and convolution histories use each
+/// lane's persistent slab.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rda_lane_steps<'a>(
+    w: &'a RdaWeights,
+    slab: RdaSlabLayer,
+    lanes: &'a [RecLane<'a>],
+    scratch: &'a RaonPrefillScratch,
+    work: &'a RaonWork,
+    rows: usize,
+    route: RowsRoute,
+    tape: Option<&'a RdaTape>,
+) -> Vec<Step<'a>> {
+    let (projected, [qkvg, bwf, f_b], b) =
+        rda_projection_steps(w, scratch, work, rows, route, tape);
+    vec![
+        qkvg,
+        bwf,
+        f_b,
+        Step::Rda(RdaStage::Lanes(RdaLanesOp {
+            geom: work.rda_geom,
+            layer: RdaLayer {
+                conv_w_q: &w.q_conv,
+                conv_w_k: &w.k_conv,
+                conv_w_v: &w.v_conv,
+                a_log: &w.a_log,
+                dt_bias: &w.dt_bias,
+                o_norm_gamma: &w.o_norm,
+            },
+            slab,
+            lanes,
+            x: projected,
+            scratch: &work.rda,
+            gated: &scratch.rda_gated,
+            rows,
+            tape,
+        })),
+        rda_o_projection(w, scratch, work, rows, route, b),
+    ]
+}
+
+/// Byte offsets for one RDA layer in every lane's persistent slab.
+pub(crate) fn rda_lane_slab(s: &RaonState, ri: usize) -> Result<RdaSlabLayer, String> {
+    if ri >= s.dims().n_rda {
+        return Err(format!("raon1_mini: RDA lane layer {ri} is out of range"));
+    }
+    let persist = s.persist_layout();
+    let conv = s.conv_slab_layout()?;
+    let state = persist
+        .rda_off
+        .checked_add(
+            ri.checked_mul(persist.rda_stride)
+                .ok_or_else(|| "raon1_mini: RDA lane state offset overflow".to_string())?,
+        )
+        .ok_or_else(|| "raon1_mini: RDA lane state offset overflow".to_string())?;
+    let hist = conv
+        .conv_off
+        .checked_add(
+            ri.checked_mul(conv.layer_stride)
+                .ok_or_else(|| "raon1_mini: RDA lane history offset overflow".to_string())?,
+        )
+        .ok_or_else(|| "raon1_mini: RDA lane history offset overflow".to_string())?;
+    let hist_k = hist
+        .checked_add(conv.plane_pitch)
+        .ok_or_else(|| "raon1_mini: RDA lane history offset overflow".to_string())?;
+    let hist_v = hist
+        .checked_add(
+            conv.plane_pitch
+                .checked_mul(2)
+                .ok_or_else(|| "raon1_mini: RDA lane history offset overflow".to_string())?,
+        )
+        .ok_or_else(|| "raon1_mini: RDA lane history offset overflow".to_string())?;
+    Ok(RdaSlabLayer {
+        state,
+        hist_q: hist,
+        hist_k,
+        hist_v,
+    })
 }
 
 pub(crate) fn latent_geometry(cfg: &RaonConfig) -> LatentGeometry {

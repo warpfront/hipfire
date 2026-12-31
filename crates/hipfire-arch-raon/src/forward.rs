@@ -44,8 +44,11 @@ use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::pipeline::latent_attention::{
     ExpandedMirror as DMirror, LatentCache, RowRange,
 };
-use hipfire_dispatch::pipeline::rda::{RdaGeometry, RdaScratch, RdaTape};
+use hipfire_dispatch::pipeline::rda::{
+    rda_lanes_supported, RdaGeometry, RdaScratch, RdaTape, RecLane, RDA_WAVE_MIN_ROWS,
+};
 use hipfire_dispatch::pipeline::{execute_steps, RowsRoute, Step};
+use rdna_compute::recurrent_lanes::REC_LANES_MAX;
 use rdna_compute::{Gpu, GpuTensor};
 
 use crate::config::{LayerKind, RaonConfig};
@@ -990,6 +993,7 @@ fn forward_impl(
         rows,
         start,
         want_logits,
+        None,
         &mut tap,
         capture,
         ring,
@@ -1075,6 +1079,7 @@ pub fn decode_body(
         1,
         s.n_tokens(),
         w.band.is_last(),
+        None,
         &mut None,
         None,
         None,
@@ -1122,6 +1127,7 @@ pub(crate) fn verify_body(
         rows,
         s.n_tokens(),
         false,
+        None,
         &mut None,
         capture,
         ring,
@@ -1204,6 +1210,7 @@ fn forward_body(
     rows: usize,
     start: usize,
     want_logits: bool,
+    packed: Option<(&[program::MlaLane<'_>], &[RecLane<'_>], MlaRoute)>,
     tap: &mut Option<LayerTap<'_>>,
     capture: Option<&DflashCapture<'_>>,
     ring: Option<&RdaRing<'_>>,
@@ -1278,8 +1285,21 @@ fn forward_body(
                         .rda_index(l)
                         .ok_or_else(|| format!("raon1_mini: layer {l} has no RDA slot"))?;
                     let tape: Option<RdaTape> = ring.map(|r| r.tape(ri, &work.rda_geom));
-                    let mixer =
-                        program::rda_steps(rw, ri, s, scratch, work, rows, route, tape.as_ref());
+                    let mixer = if let Some((_, lanes, _)) = packed {
+                        let slab = program::rda_lane_slab(s, ri)?;
+                        program::rda_lane_steps(
+                            rw,
+                            slab,
+                            lanes,
+                            scratch,
+                            work,
+                            rows,
+                            route,
+                            tape.as_ref(),
+                        )
+                    } else {
+                        program::rda_steps(rw, ri, s, scratch, work, rows, route, tape.as_ref())
+                    };
                     run(gpu, &ctx, &mixer).map_err(|e| format!("raon1_mini L{l} rda: {e}"))?;
                     stage_rda(tap, gpu, l, rows, scratch, work, ring, ri)?;
                 }
@@ -1287,18 +1307,24 @@ fn forward_body(
                     let mi = cfg
                         .mla_index(l)
                         .ok_or_else(|| format!("raon1_mini: layer {l} has no MLA slot"))?;
-                    let mixer = program::mla_steps(
-                        &arch,
-                        cfg,
-                        mw,
-                        mi,
-                        s,
-                        scratch,
-                        work,
-                        rows,
-                        start,
-                        mla_route(work, s, start + rows),
-                    )
+                    let mixer = if let Some((lanes, _, lane_route)) = packed {
+                        program::mla_lane_steps(
+                            &arch, cfg, mw, mi, lanes, scratch, work, lane_route,
+                        )
+                    } else {
+                        program::mla_steps(
+                            &arch,
+                            cfg,
+                            mw,
+                            mi,
+                            s,
+                            scratch,
+                            work,
+                            rows,
+                            start,
+                            mla_route(work, s, start + rows),
+                        )
+                    }
                     .and_then(|mixer| run(gpu, &ctx, &mixer))
                     .map_err(|e| format!("raon1_mini L{l} mla: {e}"));
                     mixer?;
@@ -1617,6 +1643,161 @@ pub fn forward_rows_verify_tapped(
     )
 }
 
+/// One shared forward over the packed rows of every active lane. This leaves
+/// the carrier in `scratch.stream_a` and advances each lane's position.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_lanes(
+    gpu: &mut Gpu,
+    cfg: &RaonConfig,
+    w: &RaonWeights,
+    scratch: &mut RaonPrefillScratch,
+    work: &mut RaonWork,
+    states: &mut [RaonState],
+    spans: &[(usize, usize, usize)],
+    tokens: &[u32],
+    capture: Option<DflashCapture<'_>>,
+    ring: Option<RdaRing<'_>>,
+) -> Result<(), String> {
+    require_whole_band(w, "packed lane forward")?;
+    let rows = tokens.len();
+    if rows == 0 || rows > scratch.rows || rows > work.rows {
+        return Err(format!(
+            "raon1_mini: {rows} packed rows outside 1..={} (scratch rows {}, work rows {})",
+            scratch.rows.min(work.rows),
+            scratch.rows,
+            work.rows
+        ));
+    }
+
+    if cfg.n_mla() > 0 && rows > MLA_TILE_ROWS {
+        return Err(format!(
+            "raon1_mini: {rows} packed MLA rows exceed the lane tile {MLA_TILE_ROWS}"
+        ));
+    }
+    if w.layers.len() != cfg.n_layers {
+        return Err(format!(
+            "raon1_mini: weights hold {} layers, config {}",
+            w.layers.len(),
+            cfg.n_layers
+        ));
+    }
+    if cfg.n_rda() > 0 {
+        if !rda_lanes_supported(&gpu.arch_caps) {
+            return Err(format!(
+                "raon1_mini: packed RDA lane forward is unsupported on {}",
+                gpu.arch
+            ));
+        }
+        if spans.len() > REC_LANES_MAX {
+            return Err(format!(
+                "raon1_mini: {} packed RDA lanes exceed the limit of {REC_LANES_MAX}",
+                spans.len()
+            ));
+        }
+        if let Some((lane, _, count)) = spans
+            .iter()
+            .find(|&&(_, _, count)| count >= RDA_WAVE_MIN_ROWS)
+        {
+            return Err(format!(
+                "raon1_mini: packed RDA lane {lane} has {count} rows; each lane must have fewer than {RDA_WAVE_MIN_ROWS}"
+            ));
+        }
+    }
+    let dims = states[spans[0].0].dims();
+    if spans
+        .iter()
+        .any(|&(lane, _, _)| states[lane].dims() != dims)
+    {
+        return Err("raon1_mini: packed lane states have different dimensions".into());
+    }
+    if let Some(cap) = capture.as_ref() {
+        cap.check(cfg, rows)?;
+    }
+    if let Some(r) = ring.as_ref() {
+        r.check(&work.rda_geom, cfg.n_rda(), rows)?;
+    }
+    for &(lane, _, count) in spans {
+        let end = states[lane]
+            .n_tokens()
+            .checked_add(count)
+            .ok_or_else(|| format!("raon1_mini: lane {lane} position overflows"))?;
+        if end > i32::MAX as usize {
+            return Err(format!(
+                "raon1_mini: lane {lane} position {end} exceeds the device length range"
+            ));
+        }
+    }
+
+    // A shared MLA op has one route. If one lane exceeds its mirror budget,
+    // use absorbed attention for every lane and avoid needless mirror growth.
+    let mla_route = if cfg.n_mla() > 0
+        && spans.iter().any(|&(lane, _, count)| {
+            let state = &states[lane];
+            mla_route(work, state, state.n_tokens() + count) == MlaRoute::Absorbed
+        }) {
+        MlaRoute::Absorbed
+    } else {
+        MlaRoute::Decompressed
+    };
+    if cfg.n_mla() > 0 && mla_route == MlaRoute::Absorbed && !work.mla.absorbed_ready() {
+        return Err(
+            "raon1_mini: absorbed MLA route selected but its packed weights are not built".into(),
+        );
+    }
+    for &(lane, _, count) in spans {
+        let start = states[lane].n_tokens();
+        let end = start + count;
+        if cfg.n_mla() > 0 && mla_route == MlaRoute::Absorbed {
+            states[lane].ensure_capacity(gpu, end)?;
+            states[lane].clamp_mirror_valid_rows(start);
+        } else {
+            ensure_context(cfg, w, &mut states[lane], scratch, work, gpu, end)?;
+        }
+    }
+    stage_tokens(cfg, scratch, gpu, tokens)?;
+
+    {
+        let mla_lanes: Vec<_> = spans
+            .iter()
+            .map(|&(lane, row_start, lane_rows)| program::MlaLane {
+                row_start,
+                state: &states[lane],
+                start: states[lane].n_tokens(),
+                rows: lane_rows,
+            })
+            .collect();
+        let rda_lanes: Vec<_> = spans
+            .iter()
+            .map(|&(lane, row0, lane_rows)| RecLane {
+                src: states[lane].persist_tensor(),
+                dst: states[lane].persist_tensor(),
+                row0,
+                rows: lane_rows,
+            })
+            .collect();
+        forward_body(
+            cfg,
+            w,
+            mla_lanes[0].state,
+            scratch,
+            work,
+            gpu,
+            rows,
+            mla_lanes[0].start,
+            false,
+            Some((&mla_lanes, &rda_lanes, mla_route)),
+            &mut None,
+            capture.as_ref(),
+            ring.as_ref(),
+        )?;
+    }
+    for &(lane, _, count) in spans {
+        let end = states[lane].n_tokens() + count;
+        states[lane].set_n_tokens(gpu, end)?;
+    }
+    Ok(())
+}
+
 // ───────────────────────── band forward ─────────────────────────
 //
 // A band ([`crate::band::RaonBand`]) runs its layers only: the first band
@@ -1751,6 +1932,7 @@ pub fn band_body(
         rows,
         s.n_tokens(),
         want_logits,
+        None,
         &mut None,
         None,
         None,

@@ -468,7 +468,18 @@ still hold it after its bench returned.
 - `target`: the arm an engine arm must match at k>1 (Qwen4: legacy fn-lanes;
   Gemma4, which has no batched route: legacy-noslots). Omitted, no
   throughput/TTFT gate.
-  A route with no lanes (Raon, HIPF-523) serializes its k>1 requests on both
+  For Raon on one gfx1151, use `raon-ar.json` and `raon-dflash2.json` in
+  `benchmarks/engine-loop-ab/` with `--conc`. Both compare engine lanes
+  with `legacy-noslots` at k=1,2,3,4. The DFlash2 route keeps the singleton
+  proposal width. Compare window counts and tau per request, not just
+  the mean tau. The exact modes use singleton kernels for exact rows.
+  `HIPFIRE_QWEN4_LANE_ROW_EXACT` controls the shared lane store, including
+  Raon. For the seeded check, omit top-k, top-p, min-p and penalty controls
+  so that the request uses the model defaults. An accepted EOS ends the
+  window. The target and the drafter keep the input rows before EOS.
+  The `auto` policy still selects legacy for Raon.
+
+  A route with no lanes serializes its k>1 requests on both
   loops, so the aggregate out tok/s of one sample varies by more than the 2 %
   tolerance. For such a route, run the k>1 cells in both arm orders (AB and
   BA). Judge them on the engine/legacy ratio of each request's daemon

@@ -101,8 +101,7 @@ pub fn pp_option_refusal(
 }
 
 /// The proposal width of a Raon DFlash2 load: an explicit
-/// `speculation.dflash_block`, else the `auto` width of an unbatched load
-/// (Raon has no continuous batching).
+/// `speculation.dflash_block`, else the singleton width on both loops.
 fn dflash_block_for(spec: SpecLoadCfg) -> usize {
     match spec.dflash_block {
         Some(block) if !spec.dflash_block_auto => block,

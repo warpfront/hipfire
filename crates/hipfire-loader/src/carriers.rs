@@ -20961,10 +20961,11 @@ mod raon_carrier_tests {
     }
 
     /// DFlash2 is carried by the speculator (route `RaonSpec` reads
-    /// `speculator_is_dflash2`), not by a legacy Qwen/Llama DFlash kind, and
-    /// Raon never batches.
+    /// `speculator_is_dflash2`), not by a legacy Qwen/Llama DFlash kind. The
+    /// carrier declares no legacy continuous-batch route; engine lanes are an
+    /// opt-in `ArchModel` capability.
     #[test]
-    fn caps_declare_no_legacy_dflash_kind_and_no_batching() {
+    fn caps_declare_no_legacy_dflash_kind_or_legacy_batching() {
         let caps = RaonCarrier.caps();
         assert!(caps.dflash.is_none());
         assert!(!caps.supports_continuous_batch);

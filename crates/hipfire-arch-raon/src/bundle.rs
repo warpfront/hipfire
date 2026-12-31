@@ -173,6 +173,7 @@ pub struct RaonBundle {
     /// The per-layer state the engine loop's one-owner mesh plans
     /// ([`crate::mesh::raon_state_manifest`]).
     pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    pub(crate) lanes: crate::lanes::RaonLanes,
 }
 
 impl RaonBundle {
@@ -244,6 +245,7 @@ impl RaonBundle {
                     session: None,
                     railgun: None,
                     mesh_state,
+                    lanes: Default::default(),
                 };
                 bundle.railgun = RaonRailgunOwner::from_config(&bundle, gpu);
                 Ok(bundle)
@@ -1098,6 +1100,7 @@ impl RaonBundle {
             session,
             railgun,
             mesh_state: _,
+            lanes,
         } = self;
         if railgun.as_ref().is_some_and(|o| o.is_quarantined()) {
             // The railgun queue may still be executing against these tensors:
@@ -1107,7 +1110,9 @@ impl RaonBundle {
                 "raon1_mini: free_all: the railgun decode owner is quarantined; leaking the \
                  bundle's device tensors instead of freeing them"
             );
-            std::mem::forget((weights, state, scratch, work, graph, spec, session, railgun));
+            std::mem::forget((
+                weights, state, scratch, work, graph, spec, session, railgun, lanes,
+            ));
             return;
         }
         if let Some(mut session) = session {
@@ -1119,6 +1124,7 @@ impl RaonBundle {
         }
         work.free(gpu);
         spec.free(gpu);
+        lanes.free(gpu);
         if let Err(e) = scratch.free_gpu(gpu) {
             eprintln!("raon1_mini: scratch free: {e}");
         }

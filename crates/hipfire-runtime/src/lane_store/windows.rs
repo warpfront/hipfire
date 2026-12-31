@@ -986,6 +986,37 @@ mod tests {
     }
 
     #[test]
+    fn accepted_eos_keeps_only_the_seed_input_row() {
+        let mut store = window_store(&[Some(11)], false);
+        store.lanes[0].position = 15;
+        store.lanes[0].seed = 3;
+        let mut pool = store.windows.take().unwrap();
+        pool.drafters.push(Box::new(StubDrafter));
+        let (kept, windows) = store
+            .commit_shared_windows(
+                &mut pool.drafters,
+                &mut pool.last_windows,
+                &[(0, 3)],
+                &[3, 9, 6],
+                &[9, 6, 8],
+                Some(9),
+                |_, committed, _, _| {
+                    assert_eq!(committed, [9]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(windows[0].committed, [9]);
+        assert_eq!(windows[0].accepted, 1);
+        assert_eq!(kept, [(0, 0, 3, 1)]);
+        assert_eq!(store.lanes[0].position, 16);
+        assert_eq!(store.lanes[0].seed, 9);
+        let last = pool.last_windows[0].as_ref().unwrap();
+        assert_eq!(last.block, [3, 9, 6]);
+        assert_eq!(last.committed, [9]);
+    }
+
+    #[test]
     fn exact_window_pool_acknowledges_store_rows_as_exact() {
         let store = window_store(&[Some(11)], true);
         for rows in [1, 2, 64] {

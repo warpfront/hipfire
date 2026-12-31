@@ -12,6 +12,7 @@ pub mod census;
 pub mod config;
 mod engine;
 pub mod forward;
+mod lanes;
 pub mod mesh;
 pub mod mhc;
 pub mod mla;

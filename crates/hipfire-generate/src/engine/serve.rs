@@ -807,6 +807,9 @@ impl Driver {
             );
         };
         let rendered = match route {
+            GenerationRoute::RaonAr | GenerationRoute::RaonSpec => {
+                crate::raon::render_engine_request(m, &req)
+            }
             GenerationRoute::Gemma4Ar => {
                 super::gemma::render_request(m, &req).map(|ids| (ids, false))
             }
@@ -1034,7 +1037,9 @@ impl Driver {
                 || route == GenerationRoute::QwenAr
                 || matches!(
                     request_route,
-                    GenerationRoute::MiniMaxSpec | GenerationRoute::LfmSpec
+                    GenerationRoute::MiniMaxSpec
+                        | GenerationRoute::LfmSpec
+                        | GenerationRoute::RaonSpec
                 )
             {
                 if let Some(tok) = m.tokenizer.as_ref() {
@@ -1055,7 +1060,7 @@ impl Driver {
                         }
                     }
                 }
-            } else {
+            } else if !matches!(route, GenerationRoute::RaonAr | GenerationRoute::RaonSpec) {
                 eos.truncate(1);
             }
             let tools = matches!(
@@ -1087,7 +1092,20 @@ impl Driver {
                 stream: Box::new(stream),
             }
         };
-        let sampler = lane_sampler(route, &req.sampling);
+        let raon_defaults = if route == GenerationRoute::RaonAr {
+            m.raon().map(|bundle| &bundle.config.generation)
+        } else {
+            None
+        };
+        let Some(sampler) = admission_sampler(route, &req, raon_defaults, budget) else {
+            refuse(
+                sched,
+                stdout,
+                "Raon bundle missing on engine lane route",
+                "internal",
+            );
+            return Ok(());
+        };
         let seed = request_seed_for(&key, req.client_seed);
         let client_seeded = req.client_seed.is_some();
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
@@ -1439,7 +1457,9 @@ fn admit_lane_budget(
                 fit_max_tokens_if(fit, n, prompt_len, cap).min(cap.saturating_sub(used))
             }
             // The singleton fits on the prompt alone; admission still checks the trailer.
-            GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
+            GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec => {
+                fit_max_tokens_if(fit, n, prompt_len, physical_cap)
+            }
             _ => fit_max_tokens_if(fit, n, used, cap),
         },
     )
@@ -1462,6 +1482,156 @@ fn lane_sampler(route: GenerationRoute, s: &BatchSampling) -> SamplerConfig {
             top_k: s.top_k,
             min_p: s.min_p,
         },
+    }
+}
+
+/// Build the sampler that an admitted lane request uses, including Raon's
+/// generation-config defaults when the request leaves sampled controls unset.
+fn admission_sampler(
+    route: GenerationRoute,
+    request: &BatchPendingRequest,
+    raon_defaults: Option<&hipfire_arch_raon::GenerationDefaults>,
+    budget: usize,
+) -> Option<SamplerConfig> {
+    let sampling = &request.sampling;
+    let mut sampler = lane_sampler(route, sampling);
+    if route == GenerationRoute::RaonAr {
+        let resolved = crate::batch::raon_sampling(
+            sampling,
+            crate::batch::explicit_sampling(&request.original_msg),
+        )
+        .resolve(raon_defaults?, budget);
+        sampler.repeat_window = resolved.repeat_window;
+        sampler.presence_penalty = resolved.presence_penalty;
+        sampler.top_k = resolved.top_k;
+    }
+    Some(sampler)
+}
+
+/// Build the resident request run with the singleton route's sampling rules.
+fn request_run_for_route(
+    route: GenerationRoute,
+    prompt_len: usize,
+    reused: usize,
+    budget: usize,
+    sampler: SamplerConfig,
+    seed: u32,
+) -> RequestRun {
+    RequestRun::new(prompt_len, reused, budget, sampler, seed)
+        .with_route(route, seed)
+        .with_generated_only_penalties(matches!(
+            route,
+            GenerationRoute::RaonAr | GenerationRoute::RaonSpec
+        ))
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use crate::engine::Work;
+
+    #[test]
+    fn raon_admission_resolves_explicit_request_controls() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("raon-admission-controls", 1);
+        let admission =
+            batch_announce_terminal(&key.id, key.attempt_id).expect("Raon request admission");
+        let sampling = BatchSampling {
+            temp: 0.7,
+            top_p: 0.85,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_window: 2,
+        };
+        let mut request = BatchPendingRequest {
+            key: key.clone(),
+            admission,
+            original_msg: serde_json::json!({}),
+            prompt: String::new(),
+            prompt_tokens: Vec::new(),
+            started_in_think: false,
+            system: None,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            max_think_tokens: 0,
+            max_tokens: 96,
+            client_seed: None,
+            sampling,
+        };
+        let defaults = hipfire_arch_raon::GenerationDefaults {
+            do_sample: true,
+            temperature: 0.9,
+            top_p: 0.95,
+            top_k: 23,
+            presence_penalty: 0.4,
+        };
+        let resolved = admission_sampler(GenerationRoute::RaonAr, &request, Some(&defaults), 96)
+            .expect("Raon admission has its loaded bundle defaults");
+
+        assert_eq!(resolved.temperature, 0.7);
+        assert_eq!(resolved.top_p, 0.85);
+        assert_eq!(resolved.top_k, Some(23));
+        assert_eq!(resolved.presence_penalty, 0.4);
+        assert_eq!(resolved.repeat_window, 96);
+
+        for control in [
+            serde_json::json!({"top_k": null}),
+            serde_json::json!({"top_p": 0.85}),
+            serde_json::json!({"min_p": 0.1}),
+            serde_json::json!({"repeat_penalty": 1.0}),
+            serde_json::json!({"presence_penalty": 0.0}),
+            serde_json::json!({"frequency_penalty": 0.0}),
+        ] {
+            request.original_msg = control;
+            let resolved =
+                admission_sampler(GenerationRoute::RaonAr, &request, Some(&defaults), 96)
+                    .expect("Raon admission has its loaded bundle defaults");
+            assert_eq!(resolved.top_k, None, "{}", request.original_msg);
+            assert_eq!(resolved.presence_penalty, 0.0, "{}", request.original_msg);
+        }
+        assert!(batch_clear_terminal_at_generation(
+            &key.id,
+            key.attempt_id,
+            admission
+        ));
+    }
+
+    fn penalty_sampler() -> SamplerConfig {
+        SamplerConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            repeat_penalty: 100.0,
+            repeat_window: 8,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: None,
+            min_p: None,
+        }
+    }
+
+    fn logits() -> Vec<f32> {
+        let mut row = vec![0.0; 4];
+        row[3] = 0.9;
+        row[2] = 0.8;
+        row
+    }
+
+    #[test]
+    fn resident_raon_run_penalizes_generated_tokens_not_prompt_tokens() {
+        let mut run = request_run_for_route(GenerationRoute::RaonAr, 1, 0, 4, penalty_sampler(), 1);
+        run.apply_prefill(1, Some(logits()), &[3]).unwrap();
+        assert_eq!(run.next_work(), Work::Decode { token: Some(3) });
+
+        run.apply_decode(Next::Logits(logits()), Verdict::Continue, &[], &[3, 3]);
+        assert_eq!(run.next_work(), Work::Decode { token: Some(2) });
+
+        let mut other =
+            request_run_for_route(GenerationRoute::Qwen4Ar, 1, 0, 4, penalty_sampler(), 1);
+        other.apply_prefill(1, Some(logits()), &[3]).unwrap();
+        assert_eq!(other.next_work(), Work::Decode { token: Some(2) });
     }
 }
 
@@ -1601,7 +1771,8 @@ fn speculative(
         GenerationRoute::Qwen4Spec
         | GenerationRoute::MiniMaxSpec
         | GenerationRoute::LfmSpec
-        | GenerationRoute::QwenDflash => {
+        | GenerationRoute::QwenDflash
+        | GenerationRoute::RaonSpec => {
             if let Err(reason) = ngram_only_spec_gate(route, drafter.name(), sampler.temperature) {
                 return Err(Some(reason));
             }
@@ -1609,7 +1780,7 @@ fn speculative(
             let config = crate::qwen::qwen_spec_config(
                 m.arch_id,
                 false,
-                false,
+                route == GenerationRoute::RaonSpec,
                 drafter,
                 gpu_arch,
                 sampler,
@@ -2014,7 +2185,7 @@ fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
 }
 
 /// AR routes whose loaded drafter picks each request's route as the singleton
-/// selector does; Qwen3.5 DFlash and MTP windows since HIPF-1597.
+/// selector does: Qwen3.5 DFlash and MTP windows, and Raon DFlash2.
 fn routes_per_request(route: GenerationRoute) -> bool {
     matches!(
         route,
@@ -2022,6 +2193,7 @@ fn routes_per_request(route: GenerationRoute) -> bool {
             | GenerationRoute::MiniMaxAr
             | GenerationRoute::LfmAr
             | GenerationRoute::QwenAr
+            | GenerationRoute::RaonAr
     )
 }
 
@@ -2606,6 +2778,16 @@ impl<'a> Ctx<'a> {
             .ok_or_else(|| "the load staged no engine lanes".to_string())
     }
 
+    fn trim_lane(&mut self, tag: u64, kept: usize) -> Result<(), String> {
+        let trimmed = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?
+            .trim_window(self.gpus, tag, kept);
+        drain_raon_partial_submission(self.route, trimmed, self.runner, self.gpus, "trim")
+    }
+
     fn live(&mut self, idx: usize) -> &mut Live {
         self.lives[idx]
             .as_mut()
@@ -2963,7 +3145,8 @@ impl Batch for Ctx<'_> {
             let drafter = self.speculator.take().expect("checked above");
             live.reused = plan.reused;
             live.spec_route = plan.route;
-            return Ok(RequestRun::new(
+            return Ok(request_run_for_route(
+                self.route,
                 prompt.len(),
                 plan.reused,
                 budget,
@@ -2987,14 +3170,14 @@ impl Batch for Ctx<'_> {
             family.begin_prompt(self.gpus, &live.prompt, reused)?;
         }
         live.reused = reused;
-        Ok(RequestRun::new(
+        Ok(request_run_for_route(
+            self.route,
             live.prompt.len(),
             reused,
             budget,
             live.sampler.clone(),
             live.seed,
-        )
-        .with_route(self.route, live.seed))
+        ))
     }
 
     fn prefill_slice(
@@ -3550,15 +3733,17 @@ impl Batch for Ctx<'_> {
             .state
             .engine_lanes()
             .ok_or("the load staged no engine lanes")?
-            .step_lanes(gpus, &tagged)
-            .inspect_err(|_| {
-                if matches!(
-                    self.route,
-                    GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
-                ) {
-                    let _ = drain_forward(self.runner, gpus, "lane");
-                }
-            })?;
+            .step_lanes(gpus, &tagged);
+        let outs = if matches!(
+            self.route,
+            GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+        ) {
+            outs.inspect_err(|_| {
+                let _ = drain_forward(self.runner, gpus, "lane");
+            })
+        } else {
+            drain_raon_partial_submission(self.route, outs, self.runner, gpus, "lane")
+        }?;
         if self.route == GenerationRoute::Qwen4Ar && self.slices.step_ms != 0 {
             self.slices.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
         }
@@ -3601,7 +3786,9 @@ impl Batch for Ctx<'_> {
             }
             tagged.push((live.tag, drafts));
         }
-        let windows = lanes.step_windows(self.gpus, &tagged)?;
+        let windows = lanes.step_windows(self.gpus, &tagged);
+        let windows =
+            drain_raon_partial_submission(self.route, windows, self.runner, self.gpus, "window")?;
         Ok(rows
             .iter()
             .zip(windows)
@@ -3628,11 +3815,7 @@ impl Batch for Ctx<'_> {
             return Ok(());
         }
         let tag = live.tag;
-        self.state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
-            .ok_or("the load staged no engine lanes")?
-            .trim_window(self.gpus, tag, kept)
+        self.trim_lane(tag, kept)
     }
 
     fn commit_prompt(&mut self, idx: usize) {
@@ -3746,6 +3929,92 @@ impl Batch for Ctx<'_> {
             prompt_done: &mut live.prompt_done,
             batch_admission: Some((&live.key, live.admission)),
         })
+    }
+}
+
+fn finish_raon_submission<T, G>(
+    route: GenerationRoute,
+    result: Result<T, String>,
+    gpus: &mut G,
+    drain: impl FnOnce(&mut G) -> Result<(), String>,
+    quarantine: impl FnOnce(&mut G, String),
+) -> Result<T, String> {
+    result.inspect_err(|_| {
+        if matches!(route, GenerationRoute::RaonAr | GenerationRoute::RaonSpec) {
+            if let Err(error) = drain(gpus) {
+                quarantine(gpus, error);
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static LANE_SYNC_PROBE: std::cell::Cell<Option<Result<(), String>>> = const { std::cell::Cell::new(None) };
+}
+
+fn drain_raon_partial_submission<T>(
+    route: GenerationRoute,
+    result: Result<T, String>,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    operation: &str,
+) -> Result<T, String> {
+    finish_raon_submission(
+        route,
+        result,
+        gpus,
+        |gpus| {
+            // A resident prompt may still own the mesh. Draining its edges
+            // would erase the peer's epoch and output owner.
+            gpus.devices[0]
+                .hip
+                .device_synchronize()
+                .map_err(|error| format!("{error:?}"))?;
+            #[cfg(test)]
+            if let Some(result) = LANE_SYNC_PROBE.take() {
+                return result;
+            }
+            Ok(())
+        },
+        |gpus, error| {
+            let reason = format!("Raon {operation} drain: {error}");
+            gpus.devices[0].quarantine_retained_replay_owners(&reason);
+            runner.quarantine(gpus, reason);
+        },
+    )
+}
+
+#[test]
+fn raon_partial_drain_precedes_reuse_and_quarantines_only_on_sync_failure() {
+    use GenerationRoute::*;
+    for (route, result, sync_failed, expected) in [
+        (RaonAr, Ok(()), false, vec![]),
+        (RaonAr, Err("submit"), false, vec!["drain"]),
+        (RaonSpec, Err("trim"), true, vec!["drain", "quarantine"]),
+        (Qwen4Spec, Err("submit"), true, vec![]),
+    ] {
+        let mut events = Vec::new();
+        let result = result.map_err(String::from);
+        let actual = finish_raon_submission(
+            route,
+            result.clone(),
+            &mut events,
+            |events| {
+                events.push("drain");
+                if sync_failed {
+                    Err("sync".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |events, error| {
+                assert_eq!(error, "sync");
+                events.push("quarantine");
+            },
+        );
+        assert_eq!(actual, result);
+        assert_eq!(events, expected);
     }
 }
 
@@ -4290,6 +4559,8 @@ mod tests {
             GenerationRoute::Qwen4Ar,
             GenerationRoute::Gemma4Ar,
             GenerationRoute::LlamaAr,
+            GenerationRoute::RaonAr,
+            GenerationRoute::RaonSpec,
         ] {
             assert_eq!(view(lane_sampler(route, &s)), full, "{route:?}");
         }
@@ -4680,10 +4951,20 @@ mod tests {
             ..SamplerConfig::default()
         };
         let config = hipfire_runtime::spec::SpecRequestConfig::default();
-        let parks = LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Lane);
+        let parks = LaneFit::of(
+            Some(&TakingLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(parks.windows && parks.drafter_takes);
         assert_eq!(parks.declined(), None);
-        let declined = LaneFit::of(Some(&DecliningLanes), Some(&config), &greedy, WindowStops::Lane);
+        let declined = LaneFit::of(
+            Some(&DecliningLanes),
+            Some(&config),
+            &greedy,
+            WindowStops::Lane,
+        );
         assert!(declined.windows && !declined.drafter_takes);
         assert_eq!(
             declined.declined(),
@@ -4711,15 +4992,30 @@ mod tests {
         for (case, fit) in [
             (
                 "sampled",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &sampled, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &sampled,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "penalties",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &penalized, WindowStops::Lane),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &penalized,
+                    WindowStops::Lane,
+                ),
             ),
             (
                 "forced tokens",
-                LaneFit::of(Some(&TakingLanes), Some(&config), &greedy, WindowStops::Resident),
+                LaneFit::of(
+                    Some(&TakingLanes),
+                    Some(&config),
+                    &greedy,
+                    WindowStops::Resident,
+                ),
             ),
         ] {
             assert!(fit.declined().is_some(), "{case}");
@@ -4770,12 +5066,13 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_ar_routes_per_request_with_its_drafter() {
+    fn ar_routes_per_request_with_its_drafter() {
         for route in [
             GenerationRoute::QwenAr,
             GenerationRoute::Qwen4Ar,
             GenerationRoute::MiniMaxAr,
             GenerationRoute::LfmAr,
+            GenerationRoute::RaonAr,
         ] {
             assert!(routes_per_request(route), "{route:?}");
         }
@@ -4794,22 +5091,26 @@ mod tests {
     }
 
     #[test]
-    fn qwen_spec_lane_budget_at_the_fit_margin() {
-        let admit = |prompt_len, ceiling, fit| {
-            admit_lane_budget(
-                GenerationRoute::Qwen4Spec,
-                fit,
-                prompt_len,
-                ceiling,
-                512,
-                512,
-            )
-        };
-        assert_eq!(admit(447, 4096, true), Ok(1));
-        assert_eq!(admit(446, 4096, true), Ok(2));
-        assert_eq!(admit(447, 1, false), Ok(1));
-        assert!(admit(447, 4096, false).is_err());
-        assert!(admit(511, 1, false).is_err());
+    fn spec_lane_budget_at_the_fit_margin() {
+        for route in [GenerationRoute::Qwen4Spec, GenerationRoute::RaonSpec] {
+            let admit = |prompt_len, ceiling, fit| {
+                admit_lane_budget(route, fit, prompt_len, ceiling, 2048, 2048)
+            };
+            for (prompt, budget) in [(1920, 64), (1982, 2), (1983, 1)] {
+                assert_eq!(
+                    admit(prompt, 4096, true),
+                    Ok(budget),
+                    "{route:?} at {prompt}"
+                );
+            }
+            assert_eq!(
+                admit_lane_budget(route, true, 1983, 4096, 4096, 2048),
+                Ok(1)
+            );
+            assert_eq!(admit(1983, 1, false), Ok(1));
+            assert!(admit(1983, 4096, false).is_err());
+            assert!(admit(2047, 1, false).is_err());
+        }
     }
 
     struct RetryAtTerminal<'a> {
@@ -4983,6 +5284,7 @@ mod tests {
         extra: serde_json::Value,
         abort: bool,
         eligible: crate::batch::QwenBatchEligibility,
+        route: GenerationRoute,
     ) -> (ContinuousBatchScheduler, BatchGeneration) {
         let key = out.key;
         let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
@@ -5016,7 +5318,7 @@ mod tests {
             eligible,
             model.tokenizer.as_ref().unwrap(),
             None,
-            GenerationRoute::Qwen4Ar,
+            route,
             out,
             &mut inbox,
             true,
@@ -5024,6 +5326,46 @@ mod tests {
         .unwrap()
         .is_none());
         (sched, admission)
+    }
+
+    #[test]
+    fn raon_inbox_keeps_the_prompt_when_messages_are_empty() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("raon-empty-messages", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (mut sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({"prompt": "hello", "messages": [], "temperature": 0.0}),
+            false,
+            |_, _, _, _| true,
+            GenerationRoute::RaonAr,
+        );
+        let request = sched
+            .pending
+            .get(&key)
+            .expect("Raon prompt must reach assignment");
+        assert_eq!(request.prompt, "hello");
+        assert!(
+            request.prompt_tokens.is_empty(),
+            "Raon renders at assignment"
+        );
+        let tokenizer = Tokenizer::from_hf_json(
+            r#"{"model":{"type":"BPE","vocab":{"h":0,"e":1,"l":2,"o":3},"merges":[]}}"#,
+        )
+        .unwrap();
+        let model = LoadedModel::skeleton(
+            hipfire_arch_raon::ARCH_ID,
+            tokenizer,
+            128,
+            128,
+            String::new(),
+            Some("{{ messages[-1].content }}".into()),
+            None,
+        );
+        let (tokens, _) = crate::raon::render_engine_request(&model, request).unwrap();
+        assert_eq!(tokens, [0, 1, 2, 2, 3]);
+        batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        assert!(sched.abort_queued(&key, admission));
     }
 
     #[test]
@@ -5036,6 +5378,7 @@ mod tests {
             serde_json::json!({}),
             true,
             is_vmm_batch_request_eligible,
+            GenerationRoute::Qwen4Ar,
         );
 
         let wire = lines(&out.wire);
@@ -5063,6 +5406,7 @@ mod tests {
             serde_json::json!({"seed": -1}),
             false,
             |_, _, _, _| true,
+            GenerationRoute::Qwen4Ar,
         );
 
         let wire = lines(&out.wire);
@@ -5504,7 +5848,10 @@ mod tests {
                 _: &mut Gpus,
                 _: &[(u64, u32, LanePick)],
             ) -> Result<Vec<DecodeOut>, String> {
-                Err("lane forward failed".into())
+                Err("lane submission".into())
+            }
+            fn trim_window(&mut self, _: &mut Gpus, _: u64, _: usize) -> Result<(), String> {
+                Err("trim submission".into())
             }
             fn free_lane(&mut self, _: u64) {}
         }
@@ -5806,6 +6153,114 @@ mod tests {
                     assert!(error.contains("injected engine reset fault"), "{error}");
                 });
             }
+        }
+
+        #[test]
+        #[ignore = "needs a GPU; injects a failed drain and quarantines the device"]
+        fn live_prompt_survives_lane_drain() {
+            use hipfire_runtime::mesh_placement::{AdmittedMesh, AdmittedRank, BandPlacement};
+            use hipfire_runtime::multi_gpu::executor::ForwardEpoch;
+
+            let mut gpus = Gpus::single(rdna_compute::Gpu::init().unwrap(), 1);
+            let mesh = gpus.mesh.clone();
+            let mut runner = MeshRunner::new(mesh.clone()).unwrap();
+            let admitted = AdmittedMesh {
+                mesh: mesh.clone(),
+                ranks: vec![AdmittedRank {
+                    logical: 0,
+                    device_ordinal: gpus.devices[0].device_id,
+                    pci_bus_id: None,
+                    arch: gpus.devices[0].arch.clone(),
+                }],
+                edges: vec![],
+                family: "raon".into(),
+                numerical_policy: "one-owner".into(),
+            };
+            gpus.provision_mesh_edges(&admitted, &BandPlacement::uniform(&mesh, 1).unwrap(), 16)
+                .unwrap();
+            let mut peer = ForwardEpoch {
+                mesh_epoch: mesh.epoch(),
+                load_id: 1,
+                request_id: 2,
+                op_id: 3,
+                route: MeshRoute::Prefill,
+                start_position: 0,
+                actual_rows: 1,
+                route_rows: 1,
+                policy_id: 4,
+            };
+            gpus.admit_mesh_epoch(&peer).unwrap();
+            let tokenizer =
+                Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                    .unwrap();
+            let mut model = LoadedModel::skeleton(
+                0,
+                tokenizer,
+                128,
+                128,
+                String::new(),
+                Some("xx".into()),
+                None,
+            );
+            model.state = Some(Box::new(StubModel {
+                has_mesh: true,
+                bounds: None,
+                supports_mixed: false,
+                admits_mixed: false,
+            }));
+            let mut sched = ContinuousBatchScheduler::new(2, 128);
+            let mut stdout = std::io::stdout();
+            let mut tick = None;
+            let mut slices = Slices::default();
+            let mut ctx = Ctx::of(
+                &mut [],
+                128,
+                GenerationRoute::RaonAr,
+                &mut sched,
+                &mut model,
+                &mut runner,
+                &mut gpus,
+                &mut stdout,
+                &mut tick,
+                &mut slices,
+            )
+            .unwrap();
+            let mut poisoned = false;
+            for operation in ["lane", "window", "trim"] {
+                LANE_SYNC_PROBE.set(Some(Ok(())));
+                match operation {
+                    "lane" => assert!(ctx.step_lanes(&[]).is_err()),
+                    "window" => {
+                        ctx.route = GenerationRoute::RaonSpec;
+                        assert!(ctx.step_windows(&[]).is_err());
+                    }
+                    _ => assert!(ctx.trim_lane(1, 1).is_err()),
+                }
+                assert!(
+                    LANE_SYNC_PROBE.take().is_none(),
+                    "{operation} never drained"
+                );
+                if let Some(error) = ctx.runner.quarantined() {
+                    poisoned = true;
+                    panic!("unexpected quarantine after {operation}: {error}");
+                }
+                peer.start_position += 1;
+                peer.op_id += 1;
+                ctx.gpus.admit_mesh_epoch(&peer).unwrap();
+                assert_eq!(ctx.gpus.mesh_output_owner(), Some(0));
+            }
+            LANE_SYNC_PROBE.set(Some(Err("injected sync failure".into())));
+            assert!(ctx.step_windows(&[]).is_err());
+            if let Some(error) = ctx.runner.quarantined() {
+                poisoned = true;
+                let _ = error;
+            } else {
+                panic!("expected quarantine after injected sync failure");
+            }
+            assert!(poisoned);
+            assert!(ctx.gpus.devices[0]
+                .zeros(&[1], rdna_compute::DType::F32)
+                .is_err());
         }
 
         #[test]
@@ -6319,5 +6774,50 @@ mod tests {
                 cap
             ))
         );
+    }
+
+    #[test]
+    fn raon_spec_request_uses_generated_only_penalties() {
+        let model = LoadedModel::skeleton(
+            hipfire_arch_raon::ARCH_ID,
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .expect("test tokenizer"),
+            4096,
+            4096,
+            String::new(),
+            None,
+            None,
+        );
+        let sampler = SamplerConfig {
+            temperature: 0.7,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            repeat_window: 64,
+            presence_penalty: 0.25,
+            frequency_penalty: 0.0,
+            blocked_tokens: Vec::new(),
+            top_k: Some(17),
+            min_p: Some(0.05),
+        };
+        let drafter = NoDrafter;
+        let spec = speculative(
+            &model,
+            GenerationRoute::RaonSpec,
+            None,
+            &sampler,
+            7,
+            8,
+            16,
+            false,
+            false,
+            "gfx1151",
+            Some(&drafter),
+            0.0,
+        )
+        .expect("Raon speculative route");
+
+        assert_eq!(spec.config.top_k, Some(17));
+        assert_eq!(spec.config.presence_penalty, 0.25);
+        assert!(spec.config.penalty_generated_only);
     }
 }

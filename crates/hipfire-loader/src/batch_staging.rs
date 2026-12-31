@@ -64,6 +64,26 @@ pub struct VmmStagingRequest {
     pub sampled: bool,
 }
 
+fn vmm_lane_request(
+    arch_id: u32,
+    requested: usize,
+    row_budget: usize,
+    exact: hipfire_config::LaneRowExact,
+    window_block: Option<usize>,
+) -> Option<usize> {
+    let slots = if arch_id == hipfire_arch_raon::ARCH_ID {
+        // Shorter Raon verifies can change tokens. Exact lanes need the singleton block.
+        let rows = match exact {
+            hipfire_config::LaneRowExact::Off => 1,
+            _ => window_block.unwrap_or(1),
+        };
+        requested.min(row_budget.checked_div(rows)?)
+    } else {
+        requested
+    };
+    (slots >= 2).then_some(slots)
+}
+
 /// True when embedding and lm_head formats admit the batched decode kernels.
 pub fn qwen_batch_weight_formats_supported(
     weights: &hipfire_arch_qwen35::qwen35::Qwen35Weights,
@@ -103,7 +123,17 @@ pub fn stage_continuous_batch(
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
-        if requested > 1 {
+        let (exact, window_block) = if m.arch_id == hipfire_arch_raon::ARCH_ID && req.spec {
+            (
+                hipfire_config::qwen4_lane_row_exact(),
+                m.speculator.as_ref().map(|spec| spec.block_size()),
+            )
+        } else {
+            (hipfire_config::LaneRowExact::Off, None)
+        };
+        if let Some(requested) =
+            vmm_lane_request(m.arch_id, requested, req.row_budget, exact, window_block)
+        {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
             // single-device DS4).
@@ -187,6 +217,13 @@ pub fn stage_continuous_batch(
                 }
                 _ => {}
             }
+        }
+        if m.arch_id == hipfire_arch_raon::ARCH_ID && requested > 1 {
+            eprintln!(
+                "[daemon] Raon engine lanes refused: requested={requested} row_budget={} exact={exact:?} block={window_block:?} — fallback to sequential",
+                req.row_budget
+            );
+            return Ok(out);
         }
         eprintln!(
             "[daemon] VMM continuous batch requested but unsupported (arch_id={} pp={} ep={}) — existing route",
@@ -1293,6 +1330,35 @@ mod tests {
         qwen4_lane_capacity_refusal,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
+
+    #[test]
+    fn raon_stages_only_lanes_that_fit_one_epoch() {
+        use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
+        let slots = |requested, budget, mode, block| {
+            super::vmm_lane_request(hipfire_arch_raon::ARCH_ID, requested, budget, mode, block)
+        };
+        assert_eq!(slots(2, 1, Off, None), None);
+        assert_eq!(slots(2, 2, Greedy, None), Some(2));
+        assert_eq!(slots(4, 2, Off, Some(5)), Some(2));
+        assert_eq!(slots(2, 4, Off, None), Some(2));
+        for mode in [Greedy, GreedySeeded] {
+            assert_eq!(slots(2, 2, mode, Some(5)), None);
+            assert_eq!(slots(3, 3, mode, Some(5)), None);
+            assert_eq!(slots(2, 9, mode, Some(5)), None);
+            assert_eq!(slots(4, 10, mode, Some(5)), Some(2));
+            assert_eq!(slots(4, 12, mode, Some(3)), Some(4));
+        }
+        assert_eq!(
+            super::vmm_lane_request(
+                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
+                4,
+                2,
+                Greedy,
+                None
+            ),
+            Some(4)
+        );
+    }
 
     /// Lane counts past the store capacity (64) are refused up front with the cause named;
     /// 32 and 64 (the gfx942 stock-FP8 serve widths) pass.

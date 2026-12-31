@@ -8,10 +8,9 @@
 //! legacy loop does. The runner (`hipfire_runtime::mesh_family`) plans,
 //! submits, drains and resets.
 //!
-//! Every epoch calls the same bundle entry the legacy loop calls for those
-//! rows (a prefill chunk on the session grid, one decode step on the graph or
-//! railgun route) with its logits left on the device, so the engine's tokens
-//! are the legacy loop's. A pipeline load (partial bands) declares no family.
+//! Resident epochs use the legacy entries. The runtime lane store binds
+//! packed decode rows or exact singleton rows on independent states.
+//! A pipeline load (partial bands) declares no family.
 //!
 //! The session cache keeps cold-exact prompt snapshots only: a committed or
 //! cancelled turn publishes its snapshots, never decoded rows
@@ -24,7 +23,7 @@ use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StepGraph,
 };
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::mesh_family::{EpochHead, EpochInput, MeshFamily};
+use hipfire_runtime::mesh_family::{EpochHead, EpochInput, LaneRows, MeshFamily, MeshLanes};
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
     BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
@@ -138,6 +137,11 @@ impl MeshFamily for RaonBundle {
         Ok(rows)
     }
 
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        self.lanes.store.as_ref()?;
+        Some(self)
+    }
+
     fn with_bindings(
         &mut self,
         input: EpochInput<'_>,
@@ -150,6 +154,7 @@ impl MeshFamily for RaonBundle {
             bundle: self,
             tokens: input.tokens,
             head: input.head,
+            lanes: input.lanes,
             prepared: None,
             ran: false,
         })
@@ -163,6 +168,7 @@ struct RaonEngineBindings<'a> {
     bundle: &'a mut RaonBundle,
     tokens: &'a [u32],
     head: Option<EpochHead<'a>>,
+    lanes: Option<LaneRows<'a>>,
     prepared: Option<ForwardEpoch>,
     ran: bool,
 }
@@ -184,10 +190,14 @@ impl MeshStepBindings for RaonEngineBindings<'_> {
         if rows == 0
             || epoch.route_rows != rows
             || self.tokens.len() != rows
-            || epoch.route == MeshRoute::Verify
-            || (epoch.route == MeshRoute::Decode && rows != 1)
-            || epoch.start_position != at
-            || at + rows > self.bundle.max_seq()
+            || if self.lanes.is_some() {
+                epoch.route != MeshRoute::Decode
+            } else {
+                epoch.route == MeshRoute::Verify
+                    || (epoch.route == MeshRoute::Decode && rows != 1)
+                    || epoch.start_position != at
+                    || at + rows > self.bundle.max_seq()
+            }
         {
             return Err(format!(
                 "invalid Raon mesh epoch: {:?} of {rows} rows at {} (state at {at}, capacity {})",
@@ -220,6 +230,14 @@ impl MeshStepBindings for RaonEngineBindings<'_> {
             return Err("the Raon trunk runs once, on owner 0".into());
         }
         self.ran = true;
+        if let Some(rows) = &self.lanes {
+            return hipfire_runtime::lane_store::packed::decode(
+                self.bundle,
+                gpu,
+                self.tokens,
+                rows,
+            );
+        }
         match (epoch.route, self.tokens) {
             (MeshRoute::Decode, &[token]) => self.bundle.decode_step(gpu, token)?,
             (_, tokens) => self

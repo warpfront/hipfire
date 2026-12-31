@@ -318,7 +318,7 @@ impl RaonBundle {
     }
 
     /// Size the per-row verify head for `rows` positions.
-    fn ensure_head_buffers(&mut self, gpu: &mut Gpu, rows: usize) -> Result<(), String> {
+    pub(crate) fn ensure_head_buffers(&mut self, gpu: &mut Gpu, rows: usize) -> Result<(), String> {
         if self.spec.head.as_ref().is_some_and(|h| h.rows >= rows) {
             return Ok(());
         }
@@ -468,7 +468,7 @@ impl RaonBundle {
     /// Per-row argmax of the last verify's `rows` (the AR greedy token's
     /// kernel, one launch over every row, unless a recorded verify graph
     /// already ran it).
-    fn verify_picks(
+    pub(crate) fn verify_picks(
         &mut self,
         gpu: &mut Gpu,
         rows: usize,
