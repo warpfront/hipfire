@@ -698,17 +698,22 @@ pub fn naive_sample_chain(
     unreachable!("naive_sample_chain loop always returns at i == depth");
 }
 
-/// Xorshift64* → uniform [0, 1). Bit-compatible with the qwen35 spec sampler's
-/// RNG (`speculative::xorshift_next_unit`) so the chain accept walk is
-/// deterministic given a seed and consistent with the qwen35 DFlash path.
+/// Xorshift64* → uniform [0, 1): the qwen35 spec sampler's RNG
+/// (`speculative::xorshift_next_unit` re-exports it) and the chain accept
+/// walk's, deterministic given a seed.
+///
+/// The uniform comes from the multiplied output, never the raw state: a
+/// request state is a 32-bit seed (`request_rng_state`), and one plain
+/// xorshift step from it stays below 2^62, so its top 24 bits fell in
+/// `[0, 0.25)` and the first draw of every request was biased.
 #[inline]
-fn xorshift_unit(state: &mut u64) -> f32 {
+pub fn xorshift_unit(state: &mut u64) -> f32 {
     let mut s = *state;
     s ^= s << 13;
     s ^= s >> 7;
     s ^= s << 17;
     *state = s;
-    ((s >> 40) as f32) * (1.0 / 16_777_216.0)
+    ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) * (1.0 / 16_777_216.0)
 }
 
 /// Temperature softmax of one logits row into `out`.
