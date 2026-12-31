@@ -62,15 +62,16 @@
 //! **Local rocm-merged (HIP 7.2.53211-9999)** (frozen nixpkgs ROCm 7.2.3 wrapper on the Halo
 //! host, clang 22 rocm-7.2.3; the `-9999` suffix is the nixpkgs build marker, distinct from
 //! the classic ROCm 7.2.1 line [`HIP_7_2_53211`]): the gfx1151 35B cells (F32 and Q8 GDN)
-//! passed G1/G2 with controls, the sampled law and the greedy/digest checks on the
-//! registry-pinned `qwen4-35b-a3b.mq4-xts-rtn-sym` artifact (sha256 `cbae21ee…`, verified
-//! through `hipfire pull` against the registry pin), each with this toolchain's own compile
-//! environment and gate/up pair ([`GFX1151_72N`]). The gate binaries were built from a local
-//! staging of this entry (never landed before the proofs passed, per the gate tests' own
-//! workflow); the host proof binaries were rebuilt on 2026-12-28 with identical fingerprints
-//! after a cargo environment mismatch had wiped `target/`, and the bound digests are
-//! environment-derived (the compile-inputs probe in `rdna-compute`), so the rebuild did not
-//! change them.
+//! passed G1/G2 with controls under both replay backends, the sampled law and the digest
+//! binding on the registry-pinned `qwen4-35b-a3b.mq4-xts-rtn-sym` artifact (sha256
+//! `cbae21ee…`, verified through `hipfire pull` against the registry pin), each with this
+//! toolchain's own compile environment and gate/up pair ([`GFX1151_72N`]). G1's bit-exact
+//! logits cover greedy identity; `greedy_mtp_identity_hw` is Flash-Next-only and did not run
+//! for this entry. The gate binaries were built from a local staging of this entry. The
+//! PR #1563 head `5fef6fc178` was rerun on 2026-12-30 on gfx1151: the guard, the smoke
+//! canary, G1/G2 in q8 and fp32 under both replay backends, and the neutral sampled probe of
+//! shard 0..1000 with byte-equal ids. The t07, t08minp and penalty configs, shard 1000..2000
+//! and the chi-square verdict carry from the staged campaign.
 
 #[cfg(test)]
 use rdna_compute::exactness_toolchain::ExactnessToolchain;
@@ -593,5 +594,34 @@ mod tests {
         assert!(ExactnessToolchain::matching(&GFX1151_717)
             .admitted_by(&[GFX1151_72N])
             .is_err());
+    }
+
+    /// Each component of the local entry is required on its own: the classic ROCm 7.2.1 line
+    /// with this toolchain's environment and objects, another compile environment under this
+    /// line, and a load with either one of the two objects moved are all refused.
+    #[test]
+    fn local72n_binds_its_line_its_environment_and_each_object() {
+        let classic_line = ExactnessToolchain::matching(&QualifiedToolchain {
+            version: HIP_7_2_53211,
+            ..GFX1151_72N
+        });
+        assert!(classic_line.admitted_by(GFX1151_WITH_OBJECTS).is_err());
+        for env in [
+            "0".repeat(64),
+            GFX1151_INPUTS_717[0].to_owned(),
+            GFX1151_INPUTS[0].to_owned(),
+        ] {
+            let other_env = ExactnessToolchain::matching(&GFX1151_72N).with_compile_inputs(Ok(env));
+            assert!(other_env.admitted_by(GFX1151_WITH_OBJECTS).is_err());
+        }
+        for object in GFX1151_PAIR_72N {
+            let moved = ExactnessToolchain::matching(&GFX1151_72N)
+                .with_object(object.module, Ok("0".repeat(64)));
+            assert!(
+                moved.admitted_by(GFX1151_WITH_OBJECTS).is_err(),
+                "{}",
+                object.module
+            );
+        }
     }
 }
