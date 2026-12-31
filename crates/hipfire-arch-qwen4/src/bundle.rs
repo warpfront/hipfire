@@ -36,8 +36,9 @@ use hipfire_runtime::model_source::{SourceFormat, SourceRangeDescriptor};
 use hipfire_runtime::ple_hot_store::HotRowStore;
 use hipfire_runtime::sampler::{apply_logit_policy_cpu, PenaltyTable, SamplerConfig};
 use hipfire_runtime::session_cache::{
-    stride_boundaries, SessionCache, SessionDriver, SessionPieceKey, SessionRoute, SessionState,
-    SnapshotParts, StateLayout, StatePart,
+    prev_progressive_boundary, progressive_stride_boundaries, SessionCache, SessionDriver,
+    SessionPieceKey, SessionRoute, SessionState, SnapshotChaining, SnapshotParts, StateLayout,
+    StatePart,
 };
 use hipfire_runtime::spec_sampling::{SampleSpec, SparseDist};
 use hipfire_runtime::weight_manifest::{WeightEntry, WeightResidency};
@@ -499,6 +500,40 @@ pub(crate) fn session_scope(
     scope
 }
 
+/// Lineage split (tail resident) position for Qwen4's progressive checkpoint
+/// cadence: the final `token` strictly inside `(after, up_to)` when it clears
+/// `min_gap` above `after` and the preceding progressive boundary, no
+/// progressive boundary lies in `(p, up_to]`, and `p` is not already a
+/// progressive boundary or an active message-end boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4_lineage_boundary(
+    chunk: usize,
+    prompt: &[u32],
+    token: u32,
+    turn_end_active: Option<u32>,
+    min_gap: usize,
+    min_prompt: usize,
+    after: usize,
+    up_to: usize,
+) -> Option<usize> {
+    if chunk == 0 {
+        return None;
+    }
+    let p = prompt[..up_to].iter().rposition(|&id| id == token)?;
+    let prev_b = prev_progressive_boundary(chunk, p);
+    let up_to_b = prev_progressive_boundary(chunk, up_to);
+    if p <= after
+        || prompt.len() < min_prompt
+        || p - after.max(prev_b) < min_gap
+        || up_to_b > prev_b
+        || prev_b == p
+        || turn_end_active == Some(prompt[p - 1])
+    {
+        return None;
+    }
+    Some(p)
+}
+
 /// First metadata word of the record a prompt-end snapshot appends after the
 /// MTP head's words; the second is the greedy seed the prefill picked.
 const PROMPT_END_TAG: u64 = u64::from_le_bytes(*b"q4p-end1");
@@ -598,23 +633,21 @@ impl SessionState for Qwen4Bundle {
         let Some(chunk) = self.session_cadence_rows() else {
             return Vec::new();
         };
-        stride_boundaries(chunk, prompt, self.turn_end_token_active(), after, up_to)
+        progressive_stride_boundaries(chunk, prompt, self.turn_end_token_active(), after, up_to)
     }
 
     fn lineage_boundary(&self, prompt: &[u32], after: usize, up_to: usize) -> Option<usize> {
         let chunk = self.session_cadence_rows()?;
-        let token = self.turn_end_token?;
-        let p = prompt[..up_to].iter().rposition(|&id| id == token)?;
-        if p <= after
-            || prompt.len() < self.tail_snapshot_min_prompt
-            || p - after.max((p / chunk) * chunk) < self.tail_snapshot_min_gap
-            || up_to / chunk > p / chunk
-            || p % chunk == 0
-            || self.turn_end_token_active() == Some(prompt[p - 1])
-        {
-            return None;
-        }
-        Some(p)
+        qwen4_lineage_boundary(
+            chunk,
+            prompt,
+            self.turn_end_token?,
+            self.turn_end_token_active(),
+            self.tail_snapshot_min_gap,
+            self.tail_snapshot_min_prompt,
+            after,
+            up_to,
+        )
     }
 
     fn snapshot_parts(
@@ -5376,11 +5409,24 @@ impl Qwen4Bundle {
     /// Attach the session cache (`hipfire_runtime::session_cache`): prefill
     /// then restores and captures whole-chunk snapshots through it.
     pub fn attach_session_cache(&mut self, mut cache: SessionCache) {
-        if let Some(policy) = session_pair::pressure_host_snapshot_policy(
+        // Qwen4 checkpoints carry large fixed GDN recurrent state (~190 MiB)
+        // relative to append-only QSA rows (~2 KiB/token), so standalone
+        // snapshots avoid pinning long ancestor chains in VRAM or host RAM.
+        // Slow-link S1 loads keep their existing chained policy.
+        if self.slowlink.profile.is_none() {
+            cache.set_snapshot_chaining(SnapshotChaining::Standalone);
+        }
+        let single_card = self.pp.is_none()
+            && self.pp_band.is_none()
+            && self.ep.is_none()
+            && self.ep_seal.is_none();
+        if let Some(policy) = session_pair::session_host_snapshot_policy(
             self.slowlink
                 .profile
                 .map(|profile| profile.device_snapshot_budget_bytes),
-            || cache.usage().budget_bytes,
+            single_card,
+            cache.usage().budget_bytes,
+            hipfire_config::memory::session_cache_host_bytes,
         ) {
             cache.enable_pressure_host_snapshots(policy);
         }
@@ -9092,6 +9138,91 @@ mod tests {
         let error = admit_executable_profile(&moe).unwrap_err();
         assert!(matches!(error, BundleError::Weights(_)), "{error}");
         assert!(error.to_string().contains("no sealed MoE route"), "{error}");
+    }
+
+    #[test]
+    fn qwen4_progressive_boundaries_and_lineage_boundary_stay_consistent_at_deep_context() {
+        const CHUNK: usize = 4096;
+        const IM_END: u32 = 151_645;
+        const MIN_GAP: usize = 1024;
+        const MIN_PROMPT: usize = 16_384;
+
+        // Progressive cadence across all four octaves (0..32K step 4K, 32K..64K
+        // step 8K, 64K..128K step 16K, >128K step 32K).
+        let long = vec![7u32; 40 * CHUNK];
+        let bounds = progressive_stride_boundaries(CHUNK, &long, None, 0, long.len());
+        assert_eq!(
+            bounds,
+            vec![
+                4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536,
+                81920, 98304, 114688, 131072, 163840,
+            ]
+        );
+
+        // Deep context: between 128K (131,072) and 160K (163,840), there is NO
+        // regular boundary at 36*4096 = 147,456. A turn end at 145,000 inside a
+        // 150,000-token prompt MUST still get a lineage tail boundary.
+        let mut p150k = vec![1u32; 150_000];
+        p150k[145_000] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(CHUNK, &p150k, IM_END, None, MIN_GAP, MIN_PROMPT, 0, 150_000),
+            Some(145_000)
+        );
+
+        // Even when the turn end sits on a former fixed-4K multiple (147,456 =
+        // 36 * 4096) that is no longer a progressive boundary, lineage_boundary
+        // must still capture it.
+        let mut p148k = vec![1u32; 148_000];
+        p148k[36 * CHUNK] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(CHUNK, &p148k, IM_END, None, MIN_GAP, MIN_PROMPT, 0, 148_000),
+            Some(36 * CHUNK)
+        );
+
+        // On an actual progressive boundary (163,840 = 40 * 4096), lineage
+        // returns None because the regular boundary already captures it.
+        let mut p165k = vec![1u32; 165_000];
+        p165k[40 * CHUNK] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(CHUNK, &p165k, IM_END, None, MIN_GAP, MIN_PROMPT, 0, 165_000),
+            None
+        );
+
+        // When a progressive boundary (163,840) sits between the turn end
+        // (145,000) and up_to (165,000), lineage returns None because 163,840
+        // is already closer to up_to.
+        let mut p165k_early = vec![1u32; 165_000];
+        p165k_early[145_000] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(
+                CHUNK,
+                &p165k_early,
+                IM_END,
+                None,
+                MIN_GAP,
+                MIN_PROMPT,
+                0,
+                165_000,
+            ),
+            None
+        );
+
+        // Within MIN_GAP of the preceding progressive boundary (131,072),
+        // lineage skips the tail split.
+        let mut p133k = vec![1u32; 133_000];
+        p133k[32 * CHUNK + 512] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(CHUNK, &p133k, IM_END, None, MIN_GAP, MIN_PROMPT, 0, 133_000),
+            None
+        );
+
+        // Below 32K, behavior matches the original 4K chunk grid.
+        let mut p20k = vec![1u32; 20_000];
+        p20k[18_000] = IM_END;
+        assert_eq!(
+            qwen4_lineage_boundary(CHUNK, &p20k, IM_END, None, MIN_GAP, MIN_PROMPT, 0, 20_000),
+            Some(18_000)
+        );
     }
 }
 

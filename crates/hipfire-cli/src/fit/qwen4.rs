@@ -484,6 +484,24 @@ fn host_findings(report: &mut ArchFit, lower: u64, upper: u64, host: &FitHost) {
             Err(_) => Finding::undetermined("gtt", range(), None),
         },
     });
+    let host_cache_cfg = hipfire_config::memory::session_cache_host_bytes();
+    if host_cache_cfg == 0 {
+        report
+            .notes
+            .push("session-cache host spill: off (memory.session_cache_host_bytes = 0)".into());
+    } else {
+        let cap = hipfire_runtime::session_cache::effective_host_budget(
+            host_cache_cfg,
+            0,
+            host.mem_available,
+            host.ram_total,
+        );
+        report.notes.push(format!(
+            "session-cache host spill cap: {} now (configured ceiling {}, re-checked against free RAM before each snapshot)",
+            gib(cap),
+            gib(host_cache_cfg),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -732,6 +750,37 @@ mod tests {
         assert!(report.placement.expert_layers_resident.is_none());
         assert_eq!(report.placement.host_mapped_bytes, Some(32 * GIB));
         assert!(report.placement.decided_at_load);
+    }
+
+    #[test]
+    fn host_findings_reports_dynamic_session_cache_host_spill_cap() {
+        let inv = flash_sized();
+        let cfg = hipfire_config::memory::session_cache_host_bytes();
+        if cfg == 0 {
+            return;
+        }
+        let mut small_host = host(16 * GIB, None);
+        small_host.mem_available = Some(10 * GIB);
+        let small = decide(&inv, &device(Some(32 * GIB)), &small_host, 0, None);
+        assert!(
+            small
+                .notes
+                .iter()
+                .any(|n| n.contains("session-cache host spill cap: 5.0 GiB now")),
+            "notes: {:?}",
+            small.notes
+        );
+        let mut large_host = host(128 * GIB, None);
+        large_host.mem_available = Some(100 * GIB);
+        let large = decide(&inv, &device(Some(32 * GIB)), &large_host, 0, None);
+        assert!(
+            large
+                .notes
+                .iter()
+                .any(|n| n.contains("session-cache host spill cap: 16.0 GiB now")),
+            "notes: {:?}",
+            large.notes
+        );
     }
 
     /// Optional source census only; never run in the CPU unit-test suite.

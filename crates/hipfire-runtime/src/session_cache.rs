@@ -705,6 +705,24 @@ impl Parked {
     }
 }
 
+/// Whether pool snapshots chain onto an earlier snapshot of the same prefix
+/// (storing only delta rows above the parent and pinning every ancestor) or
+/// store full rows `[0, live)` standalone with no parent pin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotChaining {
+    /// Store only row deltas above the deepest ancestor still in memory and
+    /// pin that ancestor against eviction (default; optimal for pure
+    /// transformer KV caches where rows dominate and fixed state is tiny).
+    #[default]
+    Chained,
+    /// Store fixed state plus all rows `[0, live)` with `parent = None`.
+    /// Never pins any ancestor, so earlier checkpoints remain freely evictable
+    /// by LRU and can be demoted or stored on host independently. Optimal for
+    /// hybrid recurrent/attention models (such as Qwen4 GDN + QSA) where
+    /// per-checkpoint fixed state dwarfs incremental row growth.
+    Standalone,
+}
+
 /// Opt-in policy of the pressure-selected pinned-host snapshot tier
 /// ([`SessionCache::enable_pressure_host_snapshots`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -861,6 +879,8 @@ pub struct SessionCache {
     /// host pool cannot be iterated, and the context-growth planner must find
     /// the host descendants that pin a device owner.
     host_index: Vec<Key>,
+    /// Whether pool captures chain onto ancestors or store standalone full rows.
+    chaining: SnapshotChaining,
 }
 
 /// Offsets of `part_bytes` packed at [`PART_ALIGN`], and the total size.
@@ -1512,6 +1532,32 @@ fn memory_fits(gpu: &Gpu, need: u64, growth: u64) -> Option<bool> {
 }
 
 /// Whether the disk tier's host bounce buffer of `bytes` may be allocated now:
+/// Effective pinned host-RAM budget for session-cache snapshots: capped by
+/// `configured_budget` (16 GiB by default), by half of
+/// `MemAvailable + owned_host`, and by `MemAvailable + owned_host - headroom`
+/// where `headroom` is `clamp(MemTotal / 16, 2 GiB, 8 GiB)` (`8 GiB` when
+/// `MemTotal` is unreadable). Returns `0` when `configured_budget == 0` or
+/// `mem_available` is `None` (fail-closed).
+pub fn effective_host_budget(
+    configured_budget: u64,
+    owned_host: u64,
+    mem_available: Option<u64>,
+    mem_total: Option<u64>,
+) -> u64 {
+    if configured_budget == 0 {
+        return 0;
+    }
+    let Some(available) = mem_available else {
+        return 0;
+    };
+    let free_pool = available.saturating_add(owned_host);
+    let headroom = uma_headroom(mem_total);
+    configured_budget
+        .min(free_pool / 2)
+        .min(free_pool.saturating_sub(headroom))
+}
+
+/// Whether a host staging allocation of `bytes` fits beside the live state:
 /// host `MemAvailable` (less the CMA region, no TTM credit: pageable memory is not
 /// GTT) must hold it plus the headroom and, on unified memory where the live
 /// state's `growth` comes out of the same RAM, that reserve. An unreadable
@@ -1558,7 +1604,20 @@ impl SessionCache {
             backing_granule: None,
             quarantine: None,
             host_index: Vec::new(),
+            chaining: SnapshotChaining::Chained,
         }
+    }
+
+    /// Configure whether future pool snapshots chain as row deltas onto
+    /// ancestors ([`SnapshotChaining::Chained`], the default) or store full
+    /// standalone rows with `parent = None` ([`SnapshotChaining::Standalone`]).
+    pub fn set_snapshot_chaining(&mut self, chaining: SnapshotChaining) {
+        self.chaining = chaining;
+    }
+
+    /// Current pool snapshot chaining policy.
+    pub fn snapshot_chaining(&self) -> SnapshotChaining {
+        self.chaining
     }
 
     /// Attach a disk tier in `dir` with `budget_bytes` (0 = none), bound to
@@ -2024,7 +2083,11 @@ impl SessionCache {
         let physical = self.physical_need(need);
         let tier = self.pick_tier(need, pooled, || self.device_fits(gpu, physical, growth))?;
         if tier == Tier::Host {
-            self.make_host_room(gpu, need)?;
+            let budget = self.current_host_budget();
+            self.make_host_room_to(gpu, need, budget)?;
+            if !host_staging_fits(gpu, need, growth) {
+                return Err("memory guard");
+            }
         }
         Ok(tier)
     }
@@ -2037,12 +2100,23 @@ impl SessionCache {
         self.host_evictions_total = self.host_evictions_total.saturating_add(1);
     }
 
+    /// Effective host budget re-checked against live `MemAvailable` before
+    /// every new host allocation on both discrete and unified-memory GPUs.
+    fn current_host_budget(&self) -> u64 {
+        let configured = self.pressure.map_or(0, |policy| policy.host_budget_bytes);
+        effective_host_budget(
+            configured,
+            self.owned().host,
+            rdna_compute::uma_memory::mem_available_bytes(),
+            rdna_compute::uma_memory::host_total_bytes(),
+        )
+    }
+
     /// Pure bookkeeping of host eviction: pop the least recently used
-    /// unpinned host snapshots until `need` more pinned bytes fit the host
-    /// budget beside every other owner. Returns what left the pool (to free)
-    /// and whether `need` now fits.
-    fn evict_host_for(&mut self, need: u64) -> (Vec<Store>, bool) {
-        let budget = self.pressure.map_or(0, |policy| policy.host_budget_bytes);
+    /// unpinned host snapshots until `need` more pinned bytes fit `budget`
+    /// beside every other owner. Returns what left the pool (to free) and
+    /// whether `need` now fits.
+    fn evict_host_for_budget(&mut self, need: u64, budget: u64) -> (Vec<Store>, bool) {
         let mut evicted = Vec::new();
         loop {
             if self.owned().host.saturating_add(need) <= budget {
@@ -2057,6 +2131,13 @@ impl SessionCache {
                 None => return (evicted, false),
             }
         }
+    }
+
+    /// Pure bookkeeping of host eviction against the configured host budget.
+    #[cfg(test)]
+    fn evict_host_for(&mut self, need: u64) -> (Vec<Store>, bool) {
+        let budget = self.pressure.map_or(0, |policy| policy.host_budget_bytes);
+        self.evict_host_for_budget(need, budget)
     }
 
     /// Whether `parent`'s ancestor chain (through published or pending
@@ -2125,9 +2206,15 @@ impl SessionCache {
         }
     }
 
-    /// Evict published host snapshots until `need` more pinned bytes fit.
-    fn make_host_room(&mut self, gpu: &mut Gpu, need: u64) -> Result<(), &'static str> {
-        let (evicted, fits) = self.evict_host_for(need);
+    /// Evict published host snapshots until `need` more pinned bytes fit
+    /// `budget`.
+    fn make_host_room_to(
+        &mut self,
+        gpu: &mut Gpu,
+        need: u64,
+        budget: u64,
+    ) -> Result<(), &'static str> {
+        let (evicted, fits) = self.evict_host_for_budget(need, budget);
         for store in evicted {
             free_store(gpu, store);
         }
@@ -2988,7 +3075,7 @@ impl SessionCache {
         let capture_domain = capture_domain(&domain, cold_exact);
         let in_pool = lineage || self.present(&capture_domain, p as u64, fp);
         let growth = state.growth_reserve_bytes(gpu, end);
-        let ancestors: Vec<Key> = if in_pool {
+        let ancestors: Vec<Key> = if in_pool || self.chaining == SnapshotChaining::Standalone {
             Vec::new()
         } else {
             let boundaries = if deferred {
@@ -3150,17 +3237,20 @@ impl SessionCache {
         fixed_bytes: Vec<usize>,
         rows: &[(usize, usize)],
     ) -> (Option<Key>, ParkPlan) {
-        let parent = ancestors.into_iter().find_map(|key| {
-            let segments = &self.entry(&key)?.segments;
-            let fits = segments.len() == rows.len()
-                && segments
-                    .iter()
-                    .zip(rows)
-                    .all(|(segment, &(row_bytes, live))| {
-                        segment.row_bytes == row_bytes && segment.to <= live
-                    });
-            fits.then(|| (key, segments.iter().map(|s| s.to).collect::<Vec<_>>()))
-        });
+        let parent = match self.chaining {
+            SnapshotChaining::Standalone => None,
+            SnapshotChaining::Chained => ancestors.into_iter().find_map(|key| {
+                let segments = &self.entry(&key)?.segments;
+                let fits = segments.len() == rows.len()
+                    && segments
+                        .iter()
+                        .zip(rows)
+                        .all(|(segment, &(row_bytes, live))| {
+                            segment.row_bytes == row_bytes && segment.to <= live
+                        });
+                fits.then(|| (key, segments.iter().map(|s| s.to).collect::<Vec<_>>()))
+            }),
+        };
         let plan = ParkPlan::delta(
             fixed_bytes,
             rows,
@@ -3253,9 +3343,16 @@ impl SessionCache {
             ResidentPlan::Allocate(tier) => {
                 // The previous capture stays owned (and counted) until the
                 // new one exists, so a refusal leaves it in place.
-                if tier == Tier::Host && self.make_host_room(gpu, total as u64).is_err() {
-                    skip(self, "host budget");
-                    return Ok(());
+                if tier == Tier::Host {
+                    let budget = self.current_host_budget();
+                    if self.make_host_room_to(gpu, total as u64, budget).is_err() {
+                        skip(self, "host budget");
+                        return Ok(());
+                    }
+                    if !host_staging_fits(gpu, total as u64, growth) {
+                        skip(self, "memory guard");
+                        return Ok(());
+                    }
                 }
                 match alloc_store(gpu, tier, total, self.quarantine.as_ref()) {
                     Ok(store) => {
@@ -3840,6 +3937,83 @@ pub fn stride_boundaries(
     boundaries
 }
 
+/// Largest progressive checkpoint boundary `<= pos` for base `stride` (or `0`
+/// if none):
+/// - `<= 8 * stride`: multiples of `stride`
+/// - `(8 * stride, 16 * stride]`: multiples of `2 * stride`
+/// - `(16 * stride, 32 * stride]`: multiples of `4 * stride`
+/// - `> 32 * stride`: multiples of `8 * stride`
+pub fn prev_progressive_boundary(stride: usize, pos: usize) -> usize {
+    if stride == 0 || pos == 0 {
+        return 0;
+    }
+    let step = if pos <= stride.saturating_mul(8) {
+        stride
+    } else if pos <= stride.saturating_mul(16) {
+        stride.saturating_mul(2)
+    } else if pos <= stride.saturating_mul(32) {
+        stride.saturating_mul(4)
+    } else {
+        stride.saturating_mul(8)
+    };
+    if step == 0 {
+        return 0;
+    }
+    (pos / step) * step
+}
+
+/// Ascending progressive snapshot boundaries in `(after, up_to]`: keeps
+/// `stride` cadence up to `8 * stride`, then coarsens by 2× per octave
+/// (`<= 16 * stride` step `2 * stride`, `<= 32 * stride` step `4 * stride`,
+/// `> 32 * stride` step `8 * stride`), plus the position after every
+/// `turn_end` token of `prompt` when `Some`. Every stride boundary remains an
+/// exact multiple of `stride`.
+pub fn progressive_stride_boundaries(
+    stride: usize,
+    prompt: &[u32],
+    turn_end: Option<u32>,
+    after: usize,
+    up_to: usize,
+) -> Vec<usize> {
+    if stride == 0 || after >= up_to {
+        return Vec::new();
+    }
+    let b8 = stride.saturating_mul(8);
+    let b16 = stride.saturating_mul(16);
+    let b32 = stride.saturating_mul(32);
+    let bands: [(usize, usize, usize); 4] = [
+        (0, b8, stride),
+        (b8, b16, stride.saturating_mul(2)),
+        (b16, b32, stride.saturating_mul(4)),
+        (b32, usize::MAX, stride.saturating_mul(8)),
+    ];
+    let mut boundaries = Vec::new();
+    for (lo, hi, step) in bands {
+        if step == 0 {
+            continue;
+        }
+        let band_after = after.max(lo);
+        let band_up_to = up_to.min(hi);
+        if band_after >= band_up_to {
+            continue;
+        }
+        let first = band_after / step + 1;
+        let last = band_up_to / step;
+        boundaries.extend((first..=last).map(|k| k * step));
+    }
+    if let Some(turn_end) = turn_end {
+        let end = up_to.min(prompt.len());
+        boundaries.extend(
+            (after.min(end)..end)
+                .filter(|&i| prompt[i] == turn_end)
+                .map(|i| i + 1),
+        );
+        boundaries.sort_unstable();
+        boundaries.dedup();
+    }
+    boundaries
+}
+
 /// Host record of the committed live state: the consumed history it holds and
 /// the route that produced it. A live continuation is *session-exact* (its
 /// state descends from decode, as in a continuous conversation), not
@@ -4008,6 +4182,12 @@ impl SessionDriver {
     /// (callable before or after the cache holds snapshots).
     pub fn enable_pressure_host_snapshots(&mut self, policy: PressureHostSnapshotPolicy) {
         self.cache.enable_pressure_host_snapshots(policy);
+    }
+
+    /// [`SessionCache::set_snapshot_chaining`]: configure whether pool
+    /// snapshots chain onto ancestors or store standalone full rows.
+    pub fn set_snapshot_chaining(&mut self, chaining: SnapshotChaining) {
+        self.cache.set_snapshot_chaining(chaining);
     }
 
     /// Bound the next [`Self::begin`]'s request: its prompt plus every row
@@ -9582,5 +9762,359 @@ mod tests {
         driver.clear(gpu);
         gpu.free_tensor(toy.fixed).unwrap();
         gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    #[test]
+    fn standalone_chaining_40_step_growth_never_pins_ancestors_and_restores_in_one_step() {
+        let drops = counter();
+        let stride = 4096usize;
+        let max_pos = 40 * stride; // 163,840 tokens (160K)
+        let hist = prompt(1, max_pos + 1);
+        let mut cache = policy_cache(HUGE, HUGE);
+        assert_eq!(cache.snapshot_chaining(), SnapshotChaining::Chained);
+        cache.set_snapshot_chaining(SnapshotChaining::Standalone);
+        assert_eq!(cache.snapshot_chaining(), SnapshotChaining::Standalone);
+
+        // Simulate Qwen4-like proportions: ~190 MiB fixed GDN state + ~2 KiB/token QSA rows.
+        let fixed_gdn = 190usize << 20;
+        let qsa_row_bytes = 2048usize;
+        let rows_at = |p: usize| vec![(qsa_row_bytes, p)];
+
+        let mut cuts = Vec::new();
+        for step in 1..=40 {
+            let p = step * stride;
+            let tier = stage_cut(
+                &mut cache,
+                &hist,
+                &cuts,
+                p,
+                vec![fixed_gdn],
+                &rows_at(p),
+                Some(true),
+                &drops,
+            )
+            .unwrap();
+            assert_eq!(tier, Tier::Device);
+            cuts.push(p);
+
+            let key = cut_key(&cache, &hist, p);
+            let entry = cache.entry(&key).unwrap();
+            assert!(
+                entry.parent.is_none(),
+                "standalone snapshot at {p} must have no parent"
+            );
+            assert_eq!(
+                entry.segments,
+                vec![Segment {
+                    row_bytes: qsa_row_bytes,
+                    from: 0,
+                    to: p,
+                }]
+            );
+            assert!(
+                cache.children.is_empty(),
+                "standalone snapshots must never pin any ancestor (step {step})"
+            );
+        }
+
+        // Every published checkpoint is unpinned and freely evictable in LRU order.
+        for &p in &cuts {
+            let key = cut_key(&cache, &hist, p);
+            assert!(!cache.pool.is_pinned(&key.0, key.1, key.2));
+            assert!(cache.demotable(cache.entry(&key).unwrap()));
+        }
+
+        // Evict the first 39 checkpoints by LRU: only the 160K snapshot remains,
+        // and it still restores rows [0, 160K) + fixed state in a single pass.
+        for expected_step in 1..=39 {
+            let (evicted_key, evicted) = cache
+                .pool
+                .pop_lru()
+                .expect("every earlier standalone snapshot must be LRU-evictable");
+            assert_eq!(evicted_key.1, (expected_step * stride) as u64);
+            assert!(evicted.parent.is_none());
+        }
+        assert_eq!(cache.pool.len(), 1);
+
+        let domain = capture_domain(&cache.domain.scoped("scope"), true);
+        let keys = cache.chain_keys(&domain, &hist[..max_pos]).unwrap();
+        assert_eq!(keys.len(), 1, "standalone restore is a single link");
+        assert_eq!(keys[0], cut_key(&cache, &hist, max_pos));
+
+        let chain = cache.chain_sources(&keys, &[], "missing").unwrap();
+        assert_eq!(chain.len(), 1);
+        let links: Vec<&StoredSnapshot> = chain.iter().map(|(s, _)| *s).collect();
+        let copies = plan_chain_restore(&links, &[(0, fixed_gdn)], &rows_at(max_pos)).unwrap();
+        assert_eq!(coverage(&copies, 0), vec![(0, fixed_gdn)]);
+        assert_eq!(coverage(&copies, 1), vec![(0, max_pos * qsa_row_bytes)]);
+        assert!(copies.iter().all(|c| c.link == 0));
+    }
+
+    #[test]
+    fn single_card_pressure_policy_spills_standalone_snapshots_and_residents_to_host_and_restores()
+    {
+        let drops = counter();
+        let stride = 4096usize;
+        let hist = prompt(7, 4 * stride + 1);
+        let fixed_bytes = 64 * 1024usize;
+        let row_bytes = 128usize;
+        let rows_at = |p: usize| vec![(row_bytes, p)];
+
+        // Single-card policy: device_budget = session_cache_bytes, host_budget = 16 GiB.
+        let device_budget = 4 * (fixed_bytes as u64 + (4 * stride * row_bytes) as u64);
+        let host_budget = 16 * GIB;
+        let mut cache = SessionCache::new(domain(), device_budget);
+        cache.backing_granule = Some(1);
+        cache.set_snapshot_chaining(SnapshotChaining::Standalone);
+        cache.enable_pressure_host_snapshots(PressureHostSnapshotPolicy {
+            host_budget_bytes: host_budget,
+            device_budget_bytes: device_budget,
+        });
+
+        // Under no VRAM pressure, captures land on device (zero regression).
+        assert_eq!(
+            stage_cut(
+                &mut cache,
+                &hist,
+                &[],
+                stride,
+                vec![fixed_bytes],
+                &rows_at(stride),
+                Some(true),
+                &drops,
+            ),
+            Ok(Tier::Device)
+        );
+        assert_eq!(cache.usage().host_pool_bytes, 0);
+        assert!(cache.usage().pool_bytes > 0);
+
+        // Under simulated VRAM pressure (memory guard returns Some(false)),
+        // pool captures spill to pinned host RAM instead of skipping.
+        assert_eq!(
+            stage_cut(
+                &mut cache,
+                &hist,
+                &[stride],
+                2 * stride,
+                vec![fixed_bytes],
+                &rows_at(2 * stride),
+                Some(false),
+                &drops,
+            ),
+            Ok(Tier::Host)
+        );
+        assert_eq!(
+            stage_cut(
+                &mut cache,
+                &hist,
+                &[stride, 2 * stride],
+                3 * stride,
+                vec![fixed_bytes],
+                &rows_at(3 * stride),
+                Some(false),
+                &drops,
+            ),
+            Ok(Tier::Host)
+        );
+        assert!(cache.children.is_empty());
+        assert!(cache.usage().host_pool_bytes > 0);
+
+        // Residents ALSO spill to host RAM under VRAM pressure instead of skipping.
+        assert_eq!(
+            resident_plan(
+                cache.pressure.as_ref(),
+                None,
+                fixed_bytes,
+                cache.owned(),
+                cache.backing_granule,
+                || Some(false),
+            ),
+            ResidentPlan::Allocate(Tier::Host)
+        );
+        // And land on device when VRAM fits.
+        assert_eq!(
+            resident_plan(
+                cache.pressure.as_ref(),
+                None,
+                fixed_bytes,
+                cache.owned(),
+                cache.backing_granule,
+                || Some(true),
+            ),
+            ResidentPlan::Allocate(Tier::Device)
+        );
+
+        // Restoring the 3*stride snapshot from host RAM succeeds in one pass,
+        // reading solely from Tier::Host.
+        let domain = capture_domain(&cache.domain.scoped("scope"), true);
+        let keys = cache.chain_keys(&domain, &hist[..3 * stride]).unwrap();
+        assert_eq!(keys.len(), 1);
+        let chain = cache.chain_sources(&keys, &[], "missing").unwrap();
+        assert!(matches!(chain[0].1, Src::Host(_)));
+        let links: Vec<&StoredSnapshot> = chain.iter().map(|(s, _)| *s).collect();
+        let copies = plan_chain_restore(&links, &[(0, fixed_bytes)], &rows_at(3 * stride)).unwrap();
+        assert_eq!(coverage(&copies, 0), vec![(0, fixed_bytes)]);
+        assert_eq!(coverage(&copies, 1), vec![(0, 3 * stride * row_bytes)]);
+
+        // Because snapshots are standalone, the device snapshot at `stride` is
+        // completely independent of host snapshots and remains demotable to disk.
+        let dev_key = cut_key(&cache, &hist, stride);
+        assert!(cache.demotable(cache.entry(&dev_key).unwrap()));
+        assert!(!cache.pool.is_pinned(&dev_key.0, dev_key.1, dev_key.2));
+
+        // Dropping host pool releases every host allocation exactly once.
+        drop(cache.take_all_stores());
+        assert_eq!(released(&drops), 2);
+    }
+
+    #[test]
+    fn progressive_stride_boundaries_coarsens_past_32k_and_matches_single_point_probes() {
+        let chunk = 4096usize;
+        let max_len = 64 * chunk; // 262,144 tokens (256K)
+        let prompt = vec![1u32; max_len];
+
+        let all = progressive_stride_boundaries(chunk, &prompt, None, 0, max_len);
+        let expected: Vec<usize> = [
+            // <= 8 * chunk (32K): step 4K (8 checkpoints)
+            1, 2, 3, 4, 5, 6, 7, 8, // <= 16 * chunk (64K): step 8K (4 checkpoints)
+            10, 12, 14, 16, // <= 32 * chunk (128K): step 16K (4 checkpoints)
+            20, 24, 28, 32, // > 32 * chunk (>128K): step 32K (4 checkpoints up to 256K)
+            40, 48, 56, 64,
+        ]
+        .into_iter()
+        .map(|k| k * chunk)
+        .collect();
+        assert_eq!(all, expected);
+
+        // 160K (40 * 4096) has 17 checkpoints (down from 40 fixed-4K checkpoints).
+        let up_to_160k = progressive_stride_boundaries(chunk, &prompt, None, 0, 40 * chunk);
+        assert_eq!(up_to_160k.len(), 17);
+        assert_eq!(up_to_160k.last(), Some(&(40 * chunk)));
+
+        // Every band slice matches filtering the full sequence.
+        for (after, up_to) in [
+            (0, 8 * chunk),
+            (8 * chunk, 16 * chunk),
+            (16 * chunk, 32 * chunk),
+            (32 * chunk, 64 * chunk),
+            (5 * chunk + 123, 42 * chunk + 7),
+        ] {
+            let sliced = progressive_stride_boundaries(chunk, &prompt, None, after, up_to);
+            let filtered: Vec<usize> = expected
+                .iter()
+                .copied()
+                .filter(|&b| b > after && b <= up_to)
+                .collect();
+            assert_eq!(sliced, filtered, "range ({after}, {up_to}]");
+        }
+
+        // Single-point probes (as used by `SessionCache::plan_capped`) must agree
+        // at every chunk multiple and transition point.
+        for k in 1..=64 {
+            let p = k * chunk;
+            let hit = progressive_stride_boundaries(chunk, &prompt[..p], None, p - 1, p);
+            if expected.contains(&p) {
+                assert_eq!(hit, vec![p], "expected boundary at {k} * chunk");
+                assert_eq!(prev_progressive_boundary(chunk, p), p);
+            } else {
+                assert!(hit.is_empty(), "unexpected boundary at {k} * chunk");
+                assert!(prev_progressive_boundary(chunk, p) < p);
+            }
+            assert!(
+                progressive_stride_boundaries(chunk, &prompt[..p - 1], None, p - 2, p - 1)
+                    .is_empty()
+            );
+        }
+
+        // `prev_progressive_boundary` returns the exact preceding boundary across octaves.
+        assert_eq!(prev_progressive_boundary(chunk, 0), 0);
+        assert_eq!(prev_progressive_boundary(chunk, chunk - 1), 0);
+        assert_eq!(prev_progressive_boundary(chunk, 8 * chunk), 8 * chunk);
+        assert_eq!(prev_progressive_boundary(chunk, 9 * chunk), 8 * chunk);
+        assert_eq!(prev_progressive_boundary(chunk, 10 * chunk), 10 * chunk);
+        assert_eq!(prev_progressive_boundary(chunk, 18 * chunk), 16 * chunk);
+        assert_eq!(prev_progressive_boundary(chunk, 36 * chunk), 32 * chunk);
+        assert_eq!(prev_progressive_boundary(chunk, 40 * chunk), 40 * chunk);
+
+        // `turn_end` tokens still union with the progressive cadence.
+        let mut with_turn = vec![1u32; 42 * chunk];
+        const END: u32 = 999;
+        with_turn[35 * chunk + 50] = END;
+        let with_ends =
+            progressive_stride_boundaries(chunk, &with_turn, Some(END), 32 * chunk, 42 * chunk);
+        assert_eq!(with_ends, vec![35 * chunk + 51, 40 * chunk]);
+    }
+
+    #[test]
+    fn effective_host_budget_caps_by_free_ram_and_evicts_on_shrink() {
+        const GIB: u64 = 1 << 30;
+        let default_cap = 16 * GIB;
+
+        // 16 GiB PC: headroom = 2 GiB.
+        assert_eq!(
+            effective_host_budget(default_cap, 0, Some(10 * GIB), Some(16 * GIB)),
+            5 * GIB
+        );
+        assert_eq!(
+            effective_host_budget(default_cap, 0, Some(2 * GIB + GIB / 2), Some(16 * GIB)),
+            GIB / 2
+        );
+        assert_eq!(
+            effective_host_budget(default_cap, 0, Some(GIB + GIB / 2), Some(16 * GIB)),
+            0
+        );
+
+        // 128 GiB machine: capped at configured 16 GiB ceiling.
+        assert_eq!(
+            effective_host_budget(default_cap, 0, Some(100 * GIB), Some(128 * GIB)),
+            16 * GIB
+        );
+
+        // Unreadable MemAvailable fails closed; configured 0 disables completely.
+        assert_eq!(
+            effective_host_budget(default_cap, 4 * GIB, None, Some(64 * GIB)),
+            0
+        );
+        assert_eq!(
+            effective_host_budget(0, 0, Some(100 * GIB), Some(128 * GIB)),
+            0
+        );
+
+        // Multi-daemon / shrinking free RAM: evict LRU unpinned host snapshots
+        // down to the lowered dynamic budget (and all when budget drops to 0).
+        let drops = counter();
+        let hist = prompt(1, 300);
+        let mut cache = SessionCache::new(domain(), 0);
+        cache.enable_pressure_host_snapshots(PressureHostSnapshotPolicy {
+            host_budget_bytes: default_cap,
+            device_budget_bytes: 0,
+        });
+        for cut in [64usize, 128, 192] {
+            publish_cut(&mut cache, &hist, cut, host_snapshot(4 * GIB, None, &drops));
+        }
+        assert_eq!(cache.owned().host, 12 * GIB);
+
+        // MemAvailable drops to 4 GiB on 64 GiB host -> free_pool = 16 GiB, headroom = 4 GiB -> cap = 8 GiB.
+        let lowered = effective_host_budget(
+            default_cap,
+            cache.owned().host,
+            Some(4 * GIB),
+            Some(64 * GIB),
+        );
+        assert_eq!(lowered, 8 * GIB);
+        let (evicted, fits) = cache.evict_host_for_budget(0, lowered);
+        assert!(fits);
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+        assert_eq!(released(&drops), 1);
+        assert_eq!(cache.owned().host, 8 * GIB);
+
+        // Budget drops to 0 -> evict remaining unpinned host snapshots.
+        let (evicted_all, fits_zero) = cache.evict_host_for_budget(0, 0);
+        assert!(fits_zero);
+        assert_eq!(evicted_all.len(), 2);
+        drop(evicted_all);
+        assert_eq!(released(&drops), 3);
+        assert_eq!(cache.owned().host, 0);
     }
 }
