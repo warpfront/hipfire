@@ -8,6 +8,7 @@ use std::ffi::c_void;
 
 use crate::dispatch::{DType, Gpu, GpuTensor};
 use crate::kernels;
+use crate::norm::{nemo_expect_f32, nemo_f32_bytes, nemo_overlaps, nemo_tensor_len};
 use hip_bridge::HipResult;
 
 /// Rows the wide router + scatter fold ([`Gpu::moe_route_scatter_top10_wide_f32`]) serves: the g32
@@ -64,6 +65,172 @@ pub(crate) fn require_span(tensor: &GpuTensor, dims: &[usize], what: &str) -> Hi
     Ok(())
 }
 
+fn nemo_expect_u32(t: &GpuTensor, expected: usize, what: &str) -> Result<(), String> {
+    let actual = nemo_tensor_len(t).map_err(|error| format!("{what}: {error}"))?;
+    if t.dtype != DType::Raw && t.dtype != DType::F32 {
+        return Err(format!("{what} must be a 32-bit raw or F32 storage tensor"));
+    }
+    let bytes = expected
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what}: byte extent overflows"))?;
+    let raw_byte_shape = t.dtype == DType::Raw && actual == bytes;
+    if actual != expected && !raw_byte_shape {
+        return Err(format!(
+            "{what} holds {actual} elements, expected {expected} 32-bit words"
+        ));
+    }
+    if t.buf.size() < bytes {
+        return Err(format!(
+            "{what} buffer holds {} bytes, needs {bytes}",
+            t.buf.size()
+        ));
+    }
+    Ok(())
+}
+
+fn nemo_disjoint_bytes(
+    op: &str,
+    a: &GpuTensor,
+    a_bytes: usize,
+    b: &GpuTensor,
+    b_bytes: usize,
+    what: &str,
+) -> Result<(), String> {
+    if nemo_overlaps(a.buf.as_ptr(), a_bytes, b.buf.as_ptr(), b_bytes) {
+        return Err(format!("{op}: {what} overlaps"));
+    }
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_router_top10`].
+pub fn nemochonk_router_top10_check(
+    logits: &GpuTensor,
+    bias: &GpuTensor,
+    ids: &GpuTensor,
+    wts: &GpuTensor,
+    n_tokens: usize,
+) -> Result<(), String> {
+    let experts = nemo_tensor_len(bias).map_err(|error| format!("bias: {error}"))?;
+    if !(10..=512).contains(&experts) {
+        return Err("nemochonk_router_top10: expert count must be in 10..=512".to_string());
+    }
+    if n_tokens > i32::MAX as usize {
+        return Err("nemochonk_router_top10: T exceeds i32".to_string());
+    }
+    let logits_len = n_tokens
+        .checked_mul(experts)
+        .ok_or_else(|| "nemochonk_router_top10: T*experts overflows".to_string())?;
+    let routes = n_tokens
+        .checked_mul(10)
+        .ok_or_else(|| "nemochonk_router_top10: T*10 overflows".to_string())?;
+    nemo_expect_f32(logits, logits_len, "logits")?;
+    nemo_expect_f32(bias, experts, "bias")?;
+    nemo_expect_u32(ids, routes, "ids")?;
+    nemo_expect_f32(wts, routes, "wts")?;
+    if n_tokens == 0 {
+        return Ok(());
+    }
+
+    let logits_bytes = nemo_f32_bytes(logits_len)?;
+    let bias_bytes = nemo_f32_bytes(experts)?;
+    let routes_bytes = nemo_f32_bytes(routes)?;
+    for (input, input_bytes) in [(logits, logits_bytes), (bias, bias_bytes)] {
+        nemo_disjoint_bytes(
+            "nemochonk_router_top10",
+            ids,
+            routes_bytes,
+            input,
+            input_bytes,
+            "ids and input",
+        )?;
+        nemo_disjoint_bytes(
+            "nemochonk_router_top10",
+            wts,
+            routes_bytes,
+            input,
+            input_bytes,
+            "weights and input",
+        )?;
+    }
+    nemo_disjoint_bytes(
+        "nemochonk_router_top10",
+        ids,
+        routes_bytes,
+        wts,
+        routes_bytes,
+        "ids and weights",
+    )?;
+    Ok(())
+}
+
+/// Pure host validation for [`Gpu::nemochonk_comb_norm`].
+pub fn nemochonk_comb_norm_check(
+    dn: &GpuTensor,
+    wts: &GpuTensor,
+    latent_norm: &GpuTensor,
+    out: &GpuTensor,
+    routed_scale: f32,
+    eps: f32,
+    n_tokens: usize,
+) -> Result<(), String> {
+    if n_tokens == 0 {
+        return Err("nemochonk_comb_norm: T=0".to_string());
+    }
+    if !routed_scale.is_finite() {
+        return Err("nemochonk_comb_norm: routed_scale must be finite".to_string());
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err("nemochonk_comb_norm: eps must be finite and > 0".to_string());
+    }
+    let dim = nemo_tensor_len(latent_norm).map_err(|error| format!("latent_norm: {error}"))?;
+    if dim == 0 {
+        return Err("nemochonk_comb_norm: dim=0".to_string());
+    }
+    if n_tokens > i32::MAX as usize || dim > i32::MAX as usize {
+        return Err("nemochonk_comb_norm: T or dim exceeds i32".to_string());
+    }
+    let routes = n_tokens
+        .checked_mul(10)
+        .ok_or_else(|| "nemochonk_comb_norm: T*10 overflows".to_string())?;
+    let dn_len = routes
+        .checked_mul(dim)
+        .ok_or_else(|| "nemochonk_comb_norm: T*10*dim overflows".to_string())?;
+    let out_len = n_tokens
+        .checked_mul(dim)
+        .ok_or_else(|| "nemochonk_comb_norm: T*dim overflows".to_string())?;
+    let shared_bytes = dim
+        .checked_add(1)
+        .and_then(|value| value.checked_mul(4))
+        .ok_or_else(|| "nemochonk_comb_norm: shared extent overflows".to_string())?;
+    if shared_bytes > u32::MAX as usize {
+        return Err("nemochonk_comb_norm: shared extent exceeds u32".to_string());
+    }
+    nemo_expect_f32(dn, dn_len, "dn")?;
+    nemo_expect_f32(wts, routes, "wts")?;
+    nemo_expect_f32(latent_norm, dim, "latent_norm")?;
+    nemo_expect_f32(out, out_len, "out")?;
+
+    let dn_bytes = nemo_f32_bytes(dn_len)?;
+    let routes_bytes = nemo_f32_bytes(routes)?;
+    let norm_bytes = nemo_f32_bytes(dim)?;
+    let out_bytes = nemo_f32_bytes(out_len)?;
+    for (input, input_bytes, what) in [
+        (dn, dn_bytes, "dn"),
+        (wts, routes_bytes, "wts"),
+        (latent_norm, norm_bytes, "latent_norm"),
+    ] {
+        nemo_disjoint_bytes(
+            "nemochonk_comb_norm",
+            out,
+            out_bytes,
+            input,
+            input_bytes,
+            what,
+        )?;
+    }
+    Ok(())
+}
+
 /// Kernel behind the Qwen4 grouped QT53 down launcher
 /// ([`Gpu::gemm_mq4g128v2_moe_grouped_top10`]); all three are bitwise equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +247,122 @@ enum MoeDownKernel {
 }
 
 impl Gpu {
+    /// NemoChonk score-biased top-10 router with normalized sigmoid weights.
+    pub fn nemochonk_router_top10(
+        &mut self,
+        logits: &GpuTensor,
+        bias: &GpuTensor,
+        ids: &GpuTensor,
+        wts: &GpuTensor,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_router_top10_check(logits, bias, ids, wts, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        self.ensure_kernel(
+            "nemochonk_router_top10",
+            kernels::NEMOCHONK_ROUTER_TOP10_SRC,
+            "nemochonk_router_top10",
+        )?;
+
+        let experts = bias.numel();
+        let mut logits_ptr = logits.buf.as_ptr();
+        let mut bias_ptr = bias.buf.as_ptr();
+        let mut ids_ptr = ids.buf.as_ptr();
+        let mut wts_ptr = wts.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut experts_val = experts as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut logits_ptr as *mut _ as *mut c_void,
+            &mut bias_ptr as *mut _ as *mut c_void,
+            &mut ids_ptr as *mut _ as *mut c_void,
+            &mut wts_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut experts_val as *mut _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "nemochonk_router_top10",
+            [n_tokens as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(logits_ptr);
+                blob.push_ptr(bias_ptr);
+                blob.push_ptr(ids_ptr);
+                blob.push_ptr(wts_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(experts_val);
+                blob
+            },
+        )
+    }
+
+    /// Route-order F32 combine, routed scale, and latent RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemochonk_comb_norm(
+        &mut self,
+        dn: &GpuTensor,
+        wts: &GpuTensor,
+        latent_norm: &GpuTensor,
+        out: &GpuTensor,
+        routed_scale: f32,
+        eps: f32,
+        n_tokens: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        nemochonk_comb_norm_check(dn, wts, latent_norm, out, routed_scale, eps, n_tokens)
+            .map_err(|error| hip_bridge::HipError::new(1, &error))?;
+        self.ensure_kernel(
+            "nemochonk_comb_norm",
+            kernels::NEMOCHONK_COMB_NORM_SRC,
+            "nemochonk_comb_norm",
+        )?;
+
+        let dim = latent_norm.numel();
+        let mut dn_ptr = dn.buf.as_ptr();
+        let mut wts_ptr = wts.buf.as_ptr();
+        let mut norm_ptr = latent_norm.buf.as_ptr();
+        let mut out_ptr = out.buf.as_ptr();
+        let mut n_tokens_val = n_tokens as i32;
+        let mut dim_val = dim as i32;
+        let mut routed_scale_val = routed_scale;
+        let mut eps_val = eps;
+        let mut params: Vec<*mut c_void> = vec![
+            &mut dn_ptr as *mut _ as *mut c_void,
+            &mut wts_ptr as *mut _ as *mut c_void,
+            &mut norm_ptr as *mut _ as *mut c_void,
+            &mut out_ptr as *mut _ as *mut c_void,
+            &mut n_tokens_val as *mut _ as *mut c_void,
+            &mut dim_val as *mut _ as *mut c_void,
+            &mut routed_scale_val as *mut _ as *mut c_void,
+            &mut eps_val as *mut _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "nemochonk_comb_norm",
+            [n_tokens as u32, 1, 1],
+            [256, 1, 1],
+            ((dim + 1) * 4) as u32,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(dn_ptr);
+                blob.push_ptr(wts_ptr);
+                blob.push_ptr(norm_ptr);
+                blob.push_ptr(out_ptr);
+                blob.push_i32(n_tokens_val);
+                blob.push_i32(dim_val);
+                blob.push_f32(routed_scale_val);
+                blob.push_f32(eps_val);
+                blob
+            },
+        )
+    }
+
     /// Combine pass for the atomic-free MoE down path. Sums K_TOP expert
     /// outputs per (token, m) weighted by topk_weights, accumulates into
     /// the residual stream. No cross-token contention — each token writes

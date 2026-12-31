@@ -155,6 +155,80 @@ pub(crate) fn quantize_hfp4g32_2d(f32_data: &[f32], m: usize, k: usize) -> Vec<u
     out
 }
 
+/// Repack a source MXFP4 weight/scale pair as HFP4G32 without changing a
+/// single decoded value.
+///
+/// `cols` is the LOGICAL width (two E2M1 codes per stored byte). The source
+/// weight therefore has `rows * cols / 2` bytes and the scale has one UE8M0
+/// byte per 32 logical columns. HFP4G32 adds a 16-byte row header whose row
+/// scale is exactly 1.0; the source code bytes and scale bytes are copied
+/// directly into the corresponding 32-element blocks.
+pub(crate) fn repack_mxfp4_to_hfp4g32(
+    weight: &[u8],
+    scale: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, String> {
+    if !cols.is_multiple_of(256) {
+        return Err(format!(
+            "logical cols {cols} is not a multiple of 256 for HFP4G32"
+        ));
+    }
+    let stored_cols = cols / 2;
+    let blocks_per_row = cols / 32;
+    let block_count = u16::try_from(blocks_per_row)
+        .map_err(|_| format!("HFP4G32 block count {blocks_per_row} does not fit u16"))?;
+    let expected_weight = rows
+        .checked_mul(stored_cols)
+        .ok_or_else(|| "MXFP4 weight length overflows".to_string())?;
+    let expected_scale = rows
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| "MXFP4 scale length overflows".to_string())?;
+    if weight.len() != expected_weight {
+        return Err(format!(
+            "MXFP4 weight length {} does not match rows={rows} logical cols={cols} (expected {expected_weight})",
+            weight.len()
+        ));
+    }
+    if scale.len() != expected_scale {
+        return Err(format!(
+            "MXFP4 scale length {} does not match rows={rows} logical cols={cols} (expected {expected_scale})",
+            scale.len()
+        ));
+    }
+
+    let row_bytes = 16usize
+        .checked_add(
+            blocks_per_row
+                .checked_mul(17)
+                .ok_or_else(|| "HFP4G32 row size overflows".to_string())?,
+        )
+        .ok_or_else(|| "HFP4G32 row size overflows".to_string())?;
+    let output_len = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "HFP4G32 output size overflows".to_string())?;
+    let mut out = Vec::with_capacity(output_len);
+    for row in 0..rows {
+        let header = out.len();
+        out.resize(header + 16, 0);
+        // f16 1.0, row_scale_b = 0, block_count, flags = 0, reserved = 0.
+        out[header..header + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        out[header + 4..header + 6].copy_from_slice(&block_count.to_le_bytes());
+        for block in 0..blocks_per_row {
+            let scale_byte = scale[row * blocks_per_row + block];
+            if scale_byte == 255 {
+                return Err(format!(
+                    "row {row}, block {block}: UE8M0 scale byte 255 is NaN"
+                ));
+            }
+            out.push(scale_byte);
+            let code_start = row * stored_cols + block * 16;
+            out.extend_from_slice(&weight[code_start..code_start + 16]);
+        }
+    }
+    Ok(out)
+}
+
 /// MFP4G32 = HFP4G32 + offline FWHT rotation. Drop-in MQ4 replacement.
 ///
 /// Applies the same per-256-element FWHT as `cpu_fwht_256` (used by MQ4) to the
@@ -297,4 +371,129 @@ pub(crate) fn dequant_mfp4g32_p(packed: &[u8], m: usize, k: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod mxfp4_repack_tests {
+    use super::*;
+    use crate::dequant::dequantize_e2m1_ue8m0_to_f32;
+
+    // Independent decoder for the table in docs/quant-formats/hfp4.md. Keeping
+    // this separate from the production HFP4 encoder makes the exactness test
+    // capable of catching a nibble-order or block-layout mistake.
+    const TEST_E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+
+    fn decode_packed(packed: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+        let blocks = cols / 32;
+        let row_bytes = 16 + blocks * 17;
+        assert_eq!(packed.len(), rows * row_bytes);
+        let mut out = vec![0.0f32; rows * cols];
+        for row in 0..rows {
+            let row_start = row * row_bytes;
+            let row_scale = f16_to_f32(u16::from_le_bytes([
+                packed[row_start],
+                packed[row_start + 1],
+            ]));
+            for block in 0..blocks {
+                let block_start = row_start + 16 + block * 17;
+                let scale = row_scale * 2.0f32.powi(packed[block_start] as i32 - 127);
+                for i in 0..16 {
+                    let byte = packed[block_start + 1 + i];
+                    let even = TEST_E2M1[(byte & 0x0f) as usize];
+                    let odd = TEST_E2M1[(byte >> 4) as usize];
+                    out[row * cols + block * 32 + 2 * i] = even * scale;
+                    out[row * cols + block * 32 + 2 * i + 1] = odd * scale;
+                }
+            }
+        }
+        out
+    }
+
+    fn random_byte(state: &mut u64) -> u8 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state as u8
+    }
+
+    #[test]
+    fn repack_is_exact() {
+        for (rows, cols) in [(7usize, 256usize), (3, 768)] {
+            let mut state = 0x9e3779b97f4a7c15u64 ^ (rows as u64) << 32 ^ cols as u64;
+            let mut weight = vec![0u8; rows * (cols / 2)];
+            let mut scale = vec![0u8; rows * (cols / 32)];
+            let mut seen_codes = [false; 16];
+            for byte in &mut weight {
+                *byte = random_byte(&mut state);
+                seen_codes[(*byte & 0x0f) as usize] = true;
+                seen_codes[(*byte >> 4) as usize] = true;
+            }
+            assert!(seen_codes.into_iter().all(|seen| seen));
+            for byte in &mut scale {
+                *byte = random_byte(&mut state) % 250 + 1;
+            }
+
+            let packed = repack_mxfp4_to_hfp4g32(&weight, &scale, rows, cols).unwrap();
+            let (expected, expected_shape) = dequantize_e2m1_ue8m0_to_f32(
+                &weight,
+                &[rows, cols / 2],
+                &scale,
+                &[rows, cols / 32],
+            );
+            assert_eq!(expected_shape, vec![rows, cols]);
+            let actual = decode_packed(&packed, rows, cols);
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "bit mismatch at row {}, logical col {} (actual {actual:?}, expected {expected:?})",
+                    i / cols,
+                    i % cols
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repack_known_bytes() {
+        let weight: Vec<u8> = (0..128).collect();
+        let scale: Vec<u8> = (127..135).collect();
+        let packed = repack_mxfp4_to_hfp4g32(&weight, &scale, 1, 256).unwrap();
+        let expected = [
+            0x00, 0x3c, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x7f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+            0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x81, 0x20, 0x21, 0x22, 0x23, 0x24,
+            0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x82, 0x30, 0x31,
+            0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+            0x83, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c,
+            0x4d, 0x4e, 0x4f, 0x84, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+            0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x85, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+            0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x86, 0x70, 0x71, 0x72, 0x73,
+            0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f,
+        ];
+        assert_eq!(expected.len(), 152);
+        assert_eq!(packed, expected);
+    }
+
+    #[test]
+    fn repack_refuses() {
+        let err = repack_mxfp4_to_hfp4g32(&[0; 127], &[127; 8], 1, 256).unwrap_err();
+        assert!(err.contains("weight length"), "{err}");
+
+        let err = repack_mxfp4_to_hfp4g32(&[0; 128], &[127; 7], 1, 256).unwrap_err();
+        assert!(err.contains("scale length"), "{err}");
+
+        let err = repack_mxfp4_to_hfp4g32(&[0; 144], &[127; 9], 1, 288).unwrap_err();
+        assert!(err.contains("multiple of 256"), "{err}");
+
+        let mut scale = [127u8; 8];
+        scale[3] = 255;
+        let err = repack_mxfp4_to_hfp4g32(&[0; 128], &scale, 1, 256).unwrap_err();
+        assert!(err.contains("row 0") && err.contains("block 3"), "{err}");
+        assert!(err.contains("255"), "{err}");
+    }
 }

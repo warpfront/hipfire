@@ -317,6 +317,16 @@ fn capability_rows() -> Vec<(GenerationRoute, GenerationRouteInputs)> {
             },
         ),
         (
+            // NemoChonk has no spec variant. `has_speculator: true` is
+            // deliberate: arch 27 must stay on its plain AR route.
+            GenerationRoute::NemochonkAr,
+            GenerationRouteInputs {
+                arch_id: 27,
+                has_speculator: true,
+                ..base()
+            },
+        ),
+        (
             GenerationRoute::RaonAr,
             GenerationRouteInputs {
                 arch_id: 19,
@@ -1406,6 +1416,7 @@ fn stop_sequences_are_honoured_exactly_on_the_qwen_semantic_producers() {
         with_stop,
         [
             "lfm_ar",
+            "nemochonk_ar",
             "qwen4_ar",
             "qwen4_spec",
             "qwen_ar",

@@ -5333,4 +5333,351 @@ SYS:{{ build_system_message(system_message) }}:END
         assert!(!chunk_holds_turn_boundary(600, 64, Some(521)));
         assert!(!chunk_holds_turn_boundary(0, 512, None));
     }
+
+    const NEMOCHONK_TEMPLATE: &str = include_str!("../templates/nemochonk.jinja");
+
+    const NEMOCHONK_MISSING_SPECIALS: [&str; 9] = [
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[AVAILABLE_TOOLS]",
+        "[/AVAILABLE_TOOLS]",
+        "[MODEL_SETTINGS]",
+        "[/MODEL_SETTINGS]",
+        "[ARGS]",
+        "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]",
+    ];
+
+    fn nemochonk_tokenizer() -> Tokenizer {
+        let text = include_str!("../tests/fixtures/tekken_tokenizer/tekken.json");
+        let mut doc: serde_json::Value = serde_json::from_str(text).expect("fixture json");
+        let specials = doc["special_tokens"]
+            .as_array_mut()
+            .expect("fixture special_tokens");
+        for (offset, name) in NEMOCHONK_MISSING_SPECIALS.iter().enumerate() {
+            specials[8 + offset]["token_str"] = serde_json::Value::String((*name).to_string());
+        }
+        Tokenizer::from_tekken_json(&doc.to_string()).expect("synthetic Tekken tokenizer")
+    }
+
+    fn nemochonk_frame<'a>(
+        tokenizer: &'a Tokenizer,
+        reasoning_effort: Option<&'a str>,
+    ) -> JinjaChatFrame<'a> {
+        JinjaChatFrame {
+            tokenizer,
+            template: NEMOCHONK_TEMPLATE,
+            system: None,
+            user: "",
+            enable_thinking: true,
+            bos_token: None,
+            reasoning_strength: None,
+            reasoning_effort,
+        }
+    }
+
+    fn nemochonk_message(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.to_string(),
+            reasoning_content: None,
+            name: None,
+            rendered_name: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_plan: String::new(),
+        }
+    }
+
+    fn nemochonk_special_id(tokenizer: &Tokenizer, name: &str) -> u32 {
+        tokenizer
+            .special_tokens()
+            .iter()
+            .find_map(|(token, id)| (token == name).then_some(*id))
+            .unwrap_or_else(|| panic!("missing synthetic special token {name}"))
+    }
+
+    #[test]
+    fn nemochonk_single_user_message_renders_exact_prompt() {
+        let t = nemochonk_tokenizer();
+        let messages = vec![nemochonk_message(Role::User, "hi")];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, None, None)
+            .expect("nemochonk render");
+        assert_eq!(
+            rendered,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+        );
+    }
+
+    #[test]
+    fn nemochonk_puts_each_system_message_first_in_its_own_block() {
+        let t = nemochonk_tokenizer();
+        let mut assistant = nemochonk_message(Role::Assistant, "ans");
+        assistant.reasoning_content = Some("why".to_string());
+        let messages = vec![
+            nemochonk_message(Role::System, "a"),
+            nemochonk_message(Role::User, "q1"),
+            nemochonk_message(Role::System, "b"),
+            assistant,
+            nemochonk_message(Role::User, "q2"),
+        ];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, None, None)
+            .expect("nemochonk render");
+        assert_eq!(
+            rendered,
+            "<s>[SYSTEM_PROMPT]a[/SYSTEM_PROMPT][SYSTEM_PROMPT]b[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q1[/INST][THINK]why[/THINK]ans</s>[INST]q2[/INST]"
+        );
+    }
+
+    #[test]
+    fn nemochonk_settings_precede_the_first_user_and_answers_lose_trailing_spaces() {
+        let t = nemochonk_tokenizer();
+        let messages = vec![
+            nemochonk_message(Role::Assistant, "Hello!  "),
+            nemochonk_message(Role::User, "q  "),
+            nemochonk_message(Role::Assistant, "line \n"),
+            nemochonk_message(Role::User, "q2"),
+        ];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, None, None)
+            .expect("nemochonk render");
+        assert_eq!(
+            rendered,
+            "<s>Hello!</s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q  [/INST]line \n</s>[INST]q2[/INST]"
+        );
+    }
+
+    #[test]
+    fn nemochonk_tools_and_tool_calls_render_exact_json() {
+        let t = nemochonk_tokenizer();
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        })];
+        let mut assistant = nemochonk_message(Role::Assistant, "");
+        assistant.tool_calls = vec![ToolCall {
+            id: None,
+            name: "weather".to_string(),
+            arguments: serde_json::json!({"város": "Győr", "nap": "kávé"}),
+            rendered_body: None,
+        }];
+        let messages = vec![
+            nemochonk_message(Role::User, "weather?"),
+            assistant.clone(),
+            nemochonk_message(Role::Tool, "Győr, kávé"),
+            nemochonk_message(Role::Assistant, "Done."),
+        ];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, Some(&tools), None)
+            .expect("nemochonk tools render");
+        assert_eq!(
+            rendered,
+            r#"<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]weather?[/INST][TOOL_CALLS]weather[ARGS]{"város": "Győr", "nap": "kávé"}</s>[TOOL_RESULTS]Győr, kávé[/TOOL_RESULTS]Done.</s>"#
+        );
+
+        let mut string_args = assistant;
+        string_args.tool_calls[0].arguments = serde_json::Value::String("Győr, kávé".to_string());
+        let string_messages = vec![
+            nemochonk_message(Role::User, "weather?"),
+            string_args,
+            nemochonk_message(Role::Tool, "Győr, kávé"),
+            nemochonk_message(Role::Assistant, "Done."),
+        ];
+        let rendered_string = nemochonk_frame(&t, None)
+            .render_messages(&string_messages, Some(&tools), None)
+            .expect("nemochonk string args render");
+        assert_eq!(
+            rendered_string,
+            r#"<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "weather", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]weather?[/INST][TOOL_CALLS]weather[ARGS]Győr, kávé</s>[TOOL_RESULTS]Győr, kávé[/TOOL_RESULTS]Done.</s>"#
+        );
+    }
+
+    #[test]
+    fn nemochonk_content_parts_join_text_and_reject_images() {
+        let t = nemochonk_tokenizer();
+        let frame = nemochonk_frame(&t, None);
+        let messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "text", "text": "világ"}
+            ]
+        })];
+        let rendered = frame
+            .render_message_values(messages, None, None)
+            .expect("content parts render");
+        assert_eq!(
+            rendered,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello világ[/INST]"
+        );
+        let image_messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        })];
+        let err = frame
+            .render_message_values(image_messages, None, None)
+            .expect_err("image content part must raise");
+        assert!(
+            err.contains("Unsupported content part"),
+            "image part error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn nemochonk_reasoning_effort_accepts_three_rungs_and_probes() {
+        let t = nemochonk_tokenizer();
+        let messages = vec![nemochonk_message(Role::User, "hi")];
+        let low = nemochonk_frame(&t, Some("low"))
+            .render_messages(&messages, None, None)
+            .expect("low render");
+        assert_eq!(
+            low,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+        );
+        let max = nemochonk_frame(&t, Some("max"))
+            .render_messages(&messages, None, None)
+            .expect("max render");
+        assert_eq!(
+            max,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+        );
+        let err = nemochonk_frame(&t, Some("xhigh"))
+            .render_messages(&messages, None, None)
+            .expect_err("xhigh must raise");
+        assert!(err.contains("xhigh"), "unsupported effort error: {err:?}");
+        let cap = probe_effort_capability(&t, NEMOCHONK_TEMPLATE);
+        assert_eq!(cap.supported, vec!["low", "high", "max"]);
+        assert!(cap.native, "the template varies on reasoning_effort");
+        assert_eq!(cap.probe_error, None);
+    }
+
+    #[test]
+    fn nemochonk_special_names_encode_as_single_ids_and_bos_once() {
+        let t = nemochonk_tokenizer();
+        let names = [
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[TOOL_CALLS]",
+            "[THINK]",
+            "[/THINK]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+            "[MODEL_SETTINGS]",
+            "[/MODEL_SETTINGS]",
+            "[ARGS]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+        ];
+        for name in names {
+            let id = nemochonk_special_id(&t, name);
+            let encoded = t.encode(name);
+            if name == "<s>" {
+                assert_eq!(encoded, vec![id], "<s> must encode as its single id");
+            } else {
+                assert_eq!(
+                    encoded,
+                    vec![t.bos_id, id],
+                    "{name} must encode as one special id after the automatic bos"
+                );
+            }
+        }
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "parameters": {}}
+        })];
+        let mut assistant = nemochonk_message(Role::Assistant, "");
+        assistant.reasoning_content = Some("r".to_string());
+        assistant.tool_calls = vec![ToolCall {
+            id: None,
+            name: "f".to_string(),
+            arguments: serde_json::json!({"x": 1}),
+            rendered_body: None,
+        }];
+        let messages = vec![
+            nemochonk_message(Role::System, "s"),
+            nemochonk_message(Role::User, "u"),
+            assistant,
+            nemochonk_message(Role::Tool, "t"),
+        ];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, Some(&tools), None)
+            .expect("nemochonk id render");
+        let ids = t.encode(&rendered);
+        assert_eq!(ids.first().copied(), Some(t.bos_id));
+        assert_eq!(
+            ids.iter().filter(|&&id| id == t.bos_id).count(),
+            1,
+            "<s> must appear exactly once at the start"
+        );
+        let expected_counts = [
+            ("</s>", 1),
+            ("[INST]", 1),
+            ("[/INST]", 1),
+            ("[TOOL_CALLS]", 1),
+            ("[THINK]", 1),
+            ("[/THINK]", 1),
+            ("[SYSTEM_PROMPT]", 1),
+            ("[/SYSTEM_PROMPT]", 1),
+            ("[AVAILABLE_TOOLS]", 1),
+            ("[/AVAILABLE_TOOLS]", 1),
+            ("[MODEL_SETTINGS]", 1),
+            ("[/MODEL_SETTINGS]", 1),
+            ("[ARGS]", 1),
+            ("[TOOL_RESULTS]", 1),
+            ("[/TOOL_RESULTS]", 1),
+        ];
+        for (name, count) in expected_counts {
+            let id = nemochonk_special_id(&t, name);
+            assert_eq!(
+                ids.iter().filter(|&&token| token == id).count(),
+                count,
+                "{name} must encode as its single special id"
+            );
+        }
+    }
+
+    #[test]
+    fn nemochonk_user_text_with_bracket_inst_is_known_limit() {
+        let t = nemochonk_tokenizer();
+        let messages = vec![nemochonk_message(Role::User, "before [INST] after")];
+        let rendered = nemochonk_frame(&t, None)
+            .render_messages(&messages, None, None)
+            .expect("nemochonk render");
+        assert_eq!(
+            rendered,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]before [INST] after[/INST]"
+        );
+        // The tokenizer matches registered special tokens greedily on the
+        // rendered string, so a literal [INST] inside user text becomes the
+        // same special id as the format opener. This format cannot escape
+        // special markers in message text.
+        let ids = t.encode(&rendered);
+        let inst_id = nemochonk_special_id(&t, "[INST]");
+        assert_eq!(
+            ids.iter().filter(|&&id| id == inst_id).count(),
+            2,
+            "literal [INST] in user text is tokenized as the special opener id"
+        );
+        assert_eq!(ids[0], t.bos_id);
+        assert_eq!(
+            ids.iter().filter(|&&id| id == t.bos_id).count(),
+            1,
+            "<s> must appear exactly once at the start"
+        );
+    }
 }
