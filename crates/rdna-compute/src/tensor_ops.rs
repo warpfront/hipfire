@@ -112,7 +112,7 @@ pub(crate) const INDEXED_ATTENTION_DENSE_WMMA_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_dense_wmma.gfx1151.hip");
 pub(crate) const INDEXED_ATTENTION_GATHERED_WMMA_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_gathered_wmma.gfx1151.hip");
-const INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC: &str =
+pub(crate) const INDEXED_ATTENTION_GATHERED_WMMA_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_gathered_wmma.gfx1201.hip");
 const INDEXED_ATTENTION_SELECT_EXACT_SRC: &str =
     include_str!("../../../kernels/src/indexed_attention_select_exact.hip");
@@ -13552,7 +13552,8 @@ fn qsa_q8_gfx1201_gathered_receipt(rows: usize) {
 /// WMMA route: `HIPFIRE_QWEN4_QSA_WMMA_GATHER` / `attention.qwen4_qsa_wmma_gather`
 /// (`FeatureFlags::qwen4_qsa_wmma_gather`, on unless `0`; read first, so with it
 /// off nothing else is consulted) and an arch with a kernel for the state
-/// format (gfx1151: F32 and q8, gfx1201: fp8).
+/// format (gfx1151: F32 and q8, gfx1201: fp8 and q8 unless
+/// `HIPFIRE_QWEN4_QSA_Q8_GATHER_GFX1201=0`).
 /// Prefill chunks (rows >= QWEN4_F16_WMMA_MIN_TOKENS) the full-window dense
 /// route does not take run the gathered kernels; not bit-exact against the hg4
 /// kernel, admitted because its error against an f64 reference is no worse than
