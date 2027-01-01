@@ -1,0 +1,3 @@
+### Fixes: gfx1012 (RX 5500 XT) speed-gate arch detection
+
+- **Fixed:** `scripts/speed-gate.sh` and `scripts/_detect-gpu.sh` now resolve RDNA1.1 `gfx1012` (RX 5500 XT / Navi 14) instead of failing with `cannot detect GPU arch`: strip the `:xnack-` target-feature suffix from `amdgpu-arch`/`offload-arch`/`rocminfo` output, map KFD `gfx_target_version` `100102` to `gfx1012`, and map `HSA_OVERRIDE_GFX_VERSION=10.1.2` to `gfx1012`. Adds the first `tests/speed-baselines/gfx1012.txt` MQ4 speed floor and a GPU-free detection regression test (`scripts/test-speed-gate-arch-detection.sh`, run by `scripts/no-gpu-ci.sh`).

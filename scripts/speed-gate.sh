@@ -48,7 +48,7 @@ else
                  /opt/rocm/bin/amdgpu-arch /opt/rocm/bin/offload-arch \
                  /opt/rocm/llvm/bin/amdgpu-arch; do
         if command -v "$probe" >/dev/null 2>&1 || [ -x "$probe" ]; then
-            BASELINE_ARCH="$("$probe" 2>/dev/null | head -1)"
+            BASELINE_ARCH="$("$probe" 2>/dev/null | head -1 | sed 's/:.*$//')"
             if [ -n "$BASELINE_ARCH" ]; then break; fi
         fi
     done
@@ -60,6 +60,7 @@ else
                 90006)          BASELINE_ARCH="gfx906";  break ;;
                 90008)          BASELINE_ARCH="gfx908";  break ;;
                 100100)         BASELINE_ARCH="gfx1010"; break ;;
+                100102)         BASELINE_ARCH="gfx1012"; break ;;
                 100300|100302)  BASELINE_ARCH="gfx1030"; break ;;
                 100303)         BASELINE_ARCH="gfx1033"; break ;;
                 100304)         BASELINE_ARCH="gfx1034"; break ;;
@@ -73,12 +74,13 @@ else
         done
     fi
     if [ -z "$BASELINE_ARCH" ] && command -v rocminfo >/dev/null 2>&1; then
-        BASELINE_ARCH="$(rocminfo 2>/dev/null | awk '/^  Name:/ && $2 ~ /^gfx/ {print $2; exit}')"
+        BASELINE_ARCH="$(rocminfo 2>/dev/null | awk '/^  Name:/ && $2 ~ /^gfx/ {sub(/:.*$/, "", $2); print $2; exit}')"
     fi
 fi
 case "${HSA_OVERRIDE_GFX_VERSION:-}" in
     9.0.6|9.0) BASELINE_ARCH="gfx906" ;;
     10.1.0|10.1) BASELINE_ARCH="gfx1010" ;;
+    10.1.2)      BASELINE_ARCH="gfx1012" ;;
     10.3.0|10.3) BASELINE_ARCH="gfx1030" ;;
     11.0.0|11.0) BASELINE_ARCH="gfx1100" ;;
 esac
