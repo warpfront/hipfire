@@ -2425,11 +2425,17 @@ mod tests {
             (4, [2, 2], None),
             (6, [3, 3], Some([2, 2])),
             (8, [4, 4], None),
-            // The two-block boundary of the exact DFlash2 admission: each
-            // lane keeps the full five-row singleton block (HIPF-2071 S3).
+            // Row-budget boundaries for two window lanes. At 10 each lane
+            // keeps five rows (one seed + four drafts), which kills a draft
+            // cap at three (HIPF-2071 S3). At 32 each lane keeps the full
+            // sixteen-row Raon DFlash2 singleton block (one seed + fifteen
+            // drafts), pinning the real block width (HIPF-2231 S2; the
+            // HIPF-2071 text said five, which was wrong).
             (10, [5, 5], None),
+            (32, [16, 16], None),
         ] {
             let mut b = fake(&[vec![1, 2], vec![3, 4]], 2, 2);
+            b.budget = b.budget.max(budget);
             b.row_budget = budget;
             b.sampled.clear();
             b.spec = vec![0, 1];
