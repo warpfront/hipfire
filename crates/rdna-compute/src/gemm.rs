@@ -2146,6 +2146,15 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
     }
 }
 
+/// Parse of the `HIPFIRE_MQ4V2_GFX1151_BT2` developer variable, pure so the
+/// polarity is CPU-testable (HIPF-2232 S1, HIPF-2175 G4): the policy is on
+/// unless the trimmed value is exactly `0` — unset (`None`) and any other
+/// value (`"1"`, `""`) keep the default-on route, while `"0"` (also `" 0 "`)
+/// is the opt-out.
+fn bt2_policy_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| v.trim() == "0")
+}
+
 /// HIPF-1670 (default on): exact gfx1151 MQ4V2 launches of 17..=32 rows take
 /// the BT2 batch tiles (one weight pass, two 16-row tiles, no wasted compute)
 /// instead of the base one-tile kernel; 33..=95 rows keep the base route and
@@ -2156,7 +2165,11 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
 /// the legacy target) with k=1 unchanged. Developer opt-out
 /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` keeps the base route for A/B. Read once.
 static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_ok_and(|v| v.trim() == "0")
+    bt2_policy_on(
+        hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2")
+            .ok()
+            .as_deref(),
+    )
 });
 
 /// HIPF-1670 BT2 admission window, pure core: an exact-gfx1151 MQ4V2
@@ -2189,9 +2202,9 @@ fn mq4v2_bt2_tile(window: &std::ops::RangeInclusive<usize>, rows: usize) -> Opti
 /// is not admitted (any other architecture, any other width, or the
 /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` developer opt-out). This is the single
 /// source of truth for the BT2 condition: `Gpu::mqv2_prefill_tile` (the BT2
-/// route itself) and pack-cap callers in the arch crates (the HIPF-1670
-/// 32-row chunk cap) both read the window here instead of restating the
-/// arch/flag condition.
+/// route itself) reads the window here, and pack-cap callers in the arch
+/// crates (the HIPF-1670 32-row chunk cap, arriving with #1570) will too,
+/// instead of restating the arch/flag condition.
 pub fn mq4v2_bt2_window(gpu: &Gpu, bits: u8) -> Option<std::ops::RangeInclusive<usize>> {
     mq4v2_bt2_window_rows(gpu.arch_caps.is_gfx1151(), bits, *MQ4V2_GFX1151_BT2)
 }
@@ -2303,7 +2316,7 @@ mod mqv2_prefill_batch_tile_tests {
 
 #[cfg(test)]
 mod mq4v2_bt2_window_tests {
-    use super::{mq4v2_bt2_tile, mq4v2_bt2_window_rows};
+    use super::{bt2_policy_on, mq4v2_bt2_tile, mq4v2_bt2_window_rows};
     use crate::arch_caps::ArchCaps;
     use crate::feature_flags::FeatureFlags;
     use std::sync::Arc;
@@ -2335,8 +2348,9 @@ mod mq4v2_bt2_window_tests {
     /// G3 kill: every other arch keeps the production table, so a launcher
     /// without a `2` match arm (the `*_gfx1100_bt` launchers) can never be
     /// handed tile 2 — dropping the arch condition turns this test red.
-    /// Also kills the policy-polarity mutant (G4): the `=0` opt-out keeps
-    /// the table on exact gfx1151 too.
+    /// Also kills the bool-form policy-polarity mutant (G4 at the core): the
+    /// `=0` opt-out keeps the table on exact gfx1151 too. The env-parse form
+    /// of G4 is pinned by `bt2_policy_parse_is_default_on_and_opts_out_only_on_zero`.
     #[test]
     fn bt2_window_keeps_the_table_on_other_arches_widths_and_policy_off() {
         for arch in ["gfx1100", "gfx1150", "gfx1201"] {
@@ -2354,6 +2368,20 @@ mod mq4v2_bt2_window_tests {
             );
         }
         assert_eq!(window_for("gfx1151", 4, false), None);
+    }
+
+    /// HIPF-2232 S1 / HIPF-2175 G4 (env-parse form): the parse of
+    /// `HIPFIRE_MQ4V2_GFX1151_BT2` itself is pinned, not only the bool it
+    /// feeds. The policy is default-on unless the trimmed value is exactly
+    /// `0`; a polarity flip of the parse (`== "0"` -> `== "1"`) or a dropped
+    /// negation turns this test red.
+    #[test]
+    fn bt2_policy_parse_is_default_on_and_opts_out_only_on_zero() {
+        assert!(bt2_policy_on(None));
+        assert!(!bt2_policy_on(Some("0")));
+        assert!(!bt2_policy_on(Some(" 0 ")));
+        assert!(bt2_policy_on(Some("1")));
+        assert!(bt2_policy_on(Some("")));
     }
 }
 
