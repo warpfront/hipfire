@@ -10582,6 +10582,7 @@ fn walked_arch_images(arch: &str) -> &'static [&'static [u8]] {
             kernels::GEMM_MQ4G256V2_RESIDUAL_IU4_PM_V2B_GFX1151,
             kernels::GEMM_MQ4G256V2_GATE_UP_SILU_A4_IU4_PM_V2B_GFX1151,
             kernels::MOE_SLOT_OPS_PM_GFX1151,
+            kernels::MOE_SLOT_OPS_V2_PM_GFX1151,
         ],
         "gfx1201" => &[
             kernels::QWEN4_MOE_IU4_SYM_PM_GFX1201,
