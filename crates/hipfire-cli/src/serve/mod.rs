@@ -2742,13 +2742,9 @@ impl ServeRuntime {
                     let reloaded = self
                         .restart_engine_for(model, &path, meta, &error)
                         .and_then(|()| Ok(self.engine.load(&path, params)?));
-                    let mut meta = meta.lock().unwrap_or_else(|error| error.into_inner());
-                    meta.loading_model = None;
-                    // A daemon that did not start stays `restarting` until the
-                    // supervisor or the next request has replaced it.
-                    if !self.engine.exited() {
-                        meta.engine_state = EngineState::Up;
-                    }
+                    meta.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .loading_model = None;
                     reloaded
                 }
                 loaded => loaded.map_err(anyhow::Error::from),
@@ -3012,6 +3008,11 @@ impl ServeRuntime {
             )
         })?;
         self.engine = engine;
+        // `restarting` covers only the daemon swap: the load that follows
+        // reads as any other load (`ok` with `loading_model`), so health
+        // checks never take a loading server for a dead one. A daemon that
+        // did not start stays `restarting` until it is replaced.
+        set_engine_state(meta, EngineState::Up);
         eprintln!(
             "[hipfire] daemon restarted for {model} in {:.1}s",
             started.elapsed().as_secs_f64()

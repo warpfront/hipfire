@@ -675,6 +675,8 @@ for line in sys.stdin:
                  "attempt_id": 0})
             continue
         MODEL_PATH = requested
+        if "needs-armed-slow" in MODEL_PATH:
+            time.sleep(1.5)
         if "load-fail" in MODEL_PATH:
             # The real daemon unloads the resident model before a tp<=1 load.
             MODEL_PATH = ""

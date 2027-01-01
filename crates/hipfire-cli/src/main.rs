@@ -18464,15 +18464,17 @@ effort = "high"
             thread::sleep(Duration::from_millis(10));
         }
         let switch = thread::spawn(move || capture_stream(port, armed_body));
-        let mut saw_loading = false;
+        let (mut saw_restarting, mut saw_loading) = (false, false);
         while !switch.is_finished() {
             let (status, health) = serve_health(port);
+            let names_it = health["loading_model"] == serde_json::json!(armed);
             if status == 200 {
                 assert_eq!(health["status"], "ok", "{health}");
+                saw_loading |= names_it;
             } else {
                 assert_eq!(status, 503, "{health}");
                 assert_eq!(health["status"], "restarting", "{health}");
-                saw_loading |= health["loading_model"] == serde_json::json!(armed);
+                saw_restarting |= names_it;
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -18484,8 +18486,12 @@ effort = "high"
             .expect("the switch streams an answer");
         assert!(cap.saw_done);
         assert!(
+            saw_restarting,
+            "/health reads restarting while the daemon is replaced"
+        );
+        assert!(
             saw_loading,
-            "/health names the model while the daemon restarts"
+            "/health reads ok with loading_model during the load after it"
         );
 
         let log = h.read_requests_log();
