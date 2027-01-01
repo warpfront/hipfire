@@ -239,6 +239,11 @@ Config and env owners for bind, idle, queue, and body limits:
    one AR-sampler draw), so seeded output equals the AR singleton's wherever
    the logits match. Sampled Qwen4 requests are never promoted from a running
    singleton, and `false` keeps them on the singleton route.
+   When the staged engine lanes take image requests (Qwen3.5-VL with an
+   explicit `generation.engine_loop = "engine"`), the loaded ack reports
+   `continuous_batch_images: true`. The gateway then also batches image chats
+   (`image_url` parts in `messages`, or `image_base64`); tools, logprobs and
+   adaptive KV still keep a request sequential.
    Greedy requests (and sampled ones under `serve.batch_sampled`) batch with
    penalties applied as on the singleton route; `serve.batch_spec`
    (`HIPFIRE_SERVE_BATCH_SPEC=0` disables it) lets lanes decode as

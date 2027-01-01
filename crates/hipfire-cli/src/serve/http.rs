@@ -1421,6 +1421,7 @@ async fn handle_generation(
         let arch = runtime.current_arch.clone();
         let batch_capable = runtime.continuous_batch_capable;
         let batch_history = runtime.continuous_batch_history;
+        let batch_images = runtime.continuous_batch_images;
         let multi_slot = runtime.multi_slot_enabled;
         drop(runtime);
         // The admission gate is transport concurrency, not a batch-mode
@@ -1433,6 +1434,7 @@ async fn handle_generation(
                 arch.as_deref(),
                 batch_capable,
                 batch_history,
+                batch_images,
             );
         let model = body_val
             .get("model")

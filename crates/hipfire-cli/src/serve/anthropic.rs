@@ -823,7 +823,10 @@ mod tests {
         }))
         .unwrap();
         assert!(crate::serve::batch_messages_are_single_user(&lowered.chat));
-        assert!(crate::serve::batch_messages_are_text_chat(&lowered.chat));
+        assert!(crate::serve::batch_messages_are_text_chat(
+            &lowered.chat,
+            false
+        ));
         assert!(
             lowered.chat.get("stop").is_none(),
             "empty stop list is not forwarded"
@@ -833,6 +836,7 @@ mod tests {
             None,
             Some("qwen3_5"),
             true,
+            false,
             false
         ));
     }
@@ -897,7 +901,8 @@ mod tests {
             None,
             Some("qwen3_5"),
             true,
-            true
+            true,
+            false
         ));
     }
 
