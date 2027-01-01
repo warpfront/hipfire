@@ -89,7 +89,7 @@ fn vmm_lane_request(
 /// the request windows (`req.spec`); every other family, and Raon without
 /// spec, gets `(Off, None)`, the AR control that divides by one row
 /// (HIPF-2071 S4). The request travels by reference so the call site cannot
-/// pass a flipped `spec` flag (HIPF-2231 S1).
+/// flip the `spec` flag with a one-token edit (HIPF-2231 S1, HIPF-2242 N1).
 fn lane_row_exact_choice(
     arch_id: u32,
     req: &VmmStagingRequest,
@@ -1364,7 +1364,8 @@ mod tests {
     /// site (HIPF-2071 S4): Raon passes the row-exact mode and the speculator
     /// block through only under `req.spec`; every other load is the AR
     /// control `(Off, None)`. The request goes by reference, so a call site
-    /// that flips `spec` (mutant C3 of HIPF-2231 S1) has nothing to flip.
+    /// cannot flip `spec` with a one-token edit (mutant C3 of HIPF-2231 S1);
+    /// the struct-update forms (HIPF-2242 C3/C4) stay deliberate rewrites.
     #[test]
     fn raon_lane_row_choice_passes_mode_and_block_only_under_spec() {
         use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
