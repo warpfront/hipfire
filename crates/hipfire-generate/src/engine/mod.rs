@@ -85,6 +85,32 @@ fn legacy_loop_reason_for(configured: Option<bool>, effective: bool) -> Option<&
     }
 }
 
+/// Whether `route` with `drafter` runs on the engine loop for every
+/// `generation.engine_loop` value: Muse Glimmer 1.5 DFlash-2 speculation has
+/// no legacy loop, because the legacy Glimmer loop drives only the arch-23
+/// bundle drafter.
+pub fn engine_only(route: crate::ar::GenerationRoute, drafter: Option<&str>) -> bool {
+    route == crate::ar::GenerationRoute::GlimmerSpec && drafter == Some("dflash2")
+}
+
+/// Whether `route` with `drafter` runs on the engine loop, or why not, when
+/// [`legacy_loop_reason`] is `legacy_reason`. Pure form of the ack's loop check.
+fn route_on_engine_for(
+    legacy_reason: Option<&str>,
+    route: crate::ar::GenerationRoute,
+    drafter: Option<&str>,
+) -> Result<(), String> {
+    if engine_only(route, drafter) {
+        Ok(())
+    } else if let Some(reason) = legacy_reason {
+        Err(reason.to_string())
+    } else if ENGINE_ROUTES.contains(&route) {
+        Ok(())
+    } else {
+        Err(format!("route {} has no engine loop", route.name()))
+    }
+}
+
 const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::QwenAr,
     crate::ar::GenerationRoute::QwenDflash,
@@ -526,17 +552,12 @@ fn capabilities(
         Ok(()) => serde_json::json!({ "engine": true }),
         Err(reason) => serde_json::json!({ "engine": false, "reason": reason }),
     };
-    let on_engine = |route: GenerationRoute| {
-        if let Some(reason) = legacy_loop_reason() {
-            Err(reason.to_string())
-        } else if runs_on_engine(route) {
-            Ok(())
-        } else {
-            Err(format!("route {} has no engine loop", route.name()))
-        }
+    let on_engine = |route: GenerationRoute, drafter: Option<&str>| {
+        route_on_engine_for(legacy_loop_reason(), route, drafter)
     };
     let ar_route = route(m, None);
-    let ar = on_engine(ar_route).and_then(|()| load_admits_for_route(m, gpu, ar_route, false));
+    let ar =
+        on_engine(ar_route, None).and_then(|()| load_admits_for_route(m, gpu, ar_route, false));
     let mut ar = decision(ar);
     ar["route"] = ar_route.name().into();
     let drafter = m.speculator.as_deref().map(|drafter| {
@@ -583,7 +604,7 @@ fn capabilities(
         None => serde_json::Value::Null,
         Some((name, spec_route, admits)) => {
             let verify = admits
-                .and_then(|()| on_engine(spec_route))
+                .and_then(|()| on_engine(spec_route, Some(&name)))
                 .and_then(|()| run::load_admits(m, gpu, true));
             let mut verify = decision(verify);
             verify["drafter"] = name.into();
@@ -1686,6 +1707,42 @@ mod tests {
         );
         assert_eq!(legacy_loop_reason_for(None, true), None);
         assert_eq!(legacy_loop_reason_for(Some(true), true), None);
+    }
+
+    #[test]
+    fn glimmer_dflash2_verify_acks_engine_under_auto_and_legacy() {
+        use crate::ar::GenerationRoute::{GlimmerAr, GlimmerSpec, Qwen4Spec};
+        for (configured, reason) in [
+            (Some(false), "generation.engine_loop is legacy"),
+            (
+                None,
+                "generation.engine_loop is auto and this load has no lane gate",
+            ),
+        ] {
+            let legacy = legacy_loop_reason_for(configured, false);
+            assert_eq!(legacy, Some(reason));
+            // dense.rs runs Glimmer 1.5 DFlash-2 speculation on the engine for every loop.
+            assert_eq!(
+                route_on_engine_for(legacy, GlimmerSpec, Some("dflash2")),
+                Ok(())
+            );
+            // Other drafters, the AR route and other families keep the legacy loop.
+            for (route, drafter) in [
+                (GlimmerSpec, Some("ngram")),
+                (GlimmerSpec, None),
+                (GlimmerAr, Some("dflash2")),
+                (Qwen4Spec, Some("dflash2")),
+            ] {
+                assert_eq!(
+                    route_on_engine_for(legacy, route, drafter),
+                    Err(reason.to_string())
+                );
+            }
+        }
+        assert_eq!(
+            route_on_engine_for(None, GlimmerSpec, Some("ngram")),
+            Ok(())
+        );
     }
 
     #[test]

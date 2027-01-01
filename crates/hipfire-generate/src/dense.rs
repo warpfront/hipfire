@@ -4571,7 +4571,7 @@ pub fn generate_muse_glimmer(
         crate::ar::GenerationRoute::GlimmerSpec
     };
     let use_engine = crate::engine::runs_on_engine(engine_route)
-        || (has_dflash2 && spec_mode != GlimmerSpecMode::Off);
+        || crate::engine::engine_only(engine_route, m.speculator.as_deref().map(|s| s.name()));
     // The engine reserves a trailer row that the legacy loop does not need: a
     // request that may reach the last context row keeps the legacy loop.
     let last_row = prompt_ids.len().saturating_add(max_tokens) >= m.max_seq;
