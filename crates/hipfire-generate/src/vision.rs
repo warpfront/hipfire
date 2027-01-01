@@ -791,9 +791,10 @@ pub(crate) struct VlRenderInputs<'a> {
     pub assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix,
     /// `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>`.
     pub image_ids: [u32; 3],
-    /// The resident conversation: assistant turns replay their emitted tokens
-    /// (instead of a template re-render) only when there is one to continue.
-    pub resident_tokens: &'a [u32],
+    /// Assistant turns replay their emitted tokens (instead of a template
+    /// re-render): only when there is a conversation to continue (the
+    /// resident one, or an engine lane record).
+    pub replay_turns: bool,
 }
 
 /// Render the conversation a vision request carries.
@@ -894,7 +895,7 @@ pub(crate) fn vl_render_prompt(
         .map_err(|e| format!("jinja render: {e}"))?;
     let started_in_think = hipfire_engine::emit::render_tail_opens_think(&rendered);
     let cold = tokenizer.encode(&rendered);
-    let tokens = if !inputs.resident_tokens.is_empty() {
+    let tokens = if inputs.replay_turns {
         match crate::qwen::qwen_jinja_cached_history_tokens(
             &frame,
             asst_turn_cache,
@@ -1112,7 +1113,7 @@ pub fn generate_vl(
                     reasoning_effort,
                     assistant_prefix,
                     image_ids,
-                    resident_tokens: &m.conversation_tokens,
+                    replay_turns: !m.conversation_tokens.is_empty(),
                 },
                 &mut m.asst_turn_cache,
             )
@@ -2364,6 +2365,134 @@ pub fn generate_vl(
     }
 }
 
+/// Decode a Qwen3.5-VL request's images and widen each `<|image_pad|>` of its
+/// render to the image's visual rows (the render already framed each image).
+fn qwen_vl_expand(
+    encoder: &dyn hipfire_runtime::vision::VisionEncoder,
+    pad_token: u32,
+    image_sources: &[ImageSource<'_>],
+    rendered: &[u32],
+) -> Result<
+    (
+        Vec<hipfire_runtime::vision::ImagePayload>,
+        hipfire_runtime::vision::ExpandedPrompt,
+    ),
+    String,
+> {
+    use hipfire_runtime::vision::{expand_placeholders, VisionPlaceholderSpec};
+    let payloads =
+        crate::engine::vision::decode_image_payloads(image_sources, encoder.max_images())?;
+    let geometries = payloads
+        .iter()
+        .map(|p| encoder.probe(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fingerprints: Vec<_> = payloads.iter().map(|p| p.fingerprint).collect();
+    let pad_only = VisionPlaceholderSpec::Framed {
+        start_token: None,
+        pad_token,
+        end_token: None,
+    };
+    let expanded = expand_placeholders(
+        rendered,
+        pad_token,
+        &pad_only,
+        &geometries,
+        &fingerprints,
+        |_, _| Err("Qwen VL images are not tiled".into()),
+    )?;
+    Ok((payloads, expanded))
+}
+
+/// A Qwen3.5-VL request the engine scheduler serves (`engine::serve`): its
+/// expanded prompt, decoded images and whether the turn opens in `<think>`.
+pub(crate) struct QwenVlLanePrompt {
+    pub payloads: Vec<hipfire_runtime::vision::ImagePayload>,
+    pub expanded: hipfire_runtime::vision::ExpandedPrompt,
+    pub started_in_think: bool,
+}
+
+/// Render a Qwen3.5-VL request for the engine scheduler from its wire message:
+/// the singleton's render ([`generate_vl`]) and image expansion. Assistant
+/// turns always replay their emitted tokens, as the text lanes do (a lane
+/// record can continue the conversation).
+pub(crate) fn qwen_vl_lane_prompt(
+    m: &mut LoadedModel,
+    msg: &serde_json::Value,
+    max_think_tokens: usize,
+) -> Result<QwenVlLanePrompt, String> {
+    use hipfire_runtime::prompt_frame::AssistantPrefix;
+    use hipfire_runtime::vision::VisionPlaceholderSpec;
+    // The daemon's image fields, in its precedence: `images_base64`, then
+    // `image_base64`, then an `image` path.
+    let image_sources: Vec<ImageSource<'_>> = match msg.get("images_base64") {
+        Some(serde_json::Value::Array(list)) if !list.is_empty() => list
+            .iter()
+            .map(|v| v.as_str().map(ImageSource::Base64))
+            .collect::<Option<_>>()
+            .ok_or("invalid images_base64 field: every entry must be a base64 string")?,
+        _ => match (
+            msg.get("image_base64").and_then(|v| v.as_str()),
+            msg.get("image").and_then(|v| v.as_str()),
+        ) {
+            (Some(b64), _) => vec![ImageSource::Base64(b64)],
+            (None, Some(path)) => vec![ImageSource::Path(path)],
+            (None, None) => Vec::new(),
+        },
+    };
+    let history = hipfire_engine::prompt::parse_generate_messages(msg)
+        .map_err(|e| format!("invalid messages field: {e}"))?;
+    let (enable_thinking, reasoning_effort) = hipfire_engine::prompt::qwen_jinja_reasoning(
+        msg.get("thinking_enabled").and_then(|v| v.as_bool()),
+        msg.get("reasoning_effort")
+            .or_else(|| msg.get("thinking_mode"))
+            .and_then(|v| v.as_str()),
+        max_think_tokens,
+    );
+    let assistant_prefix = match msg.get("assistant_prefix").and_then(|v| v.as_str()) {
+        Some("open_think") => AssistantPrefix::OpenThink,
+        Some("closed_think") => AssistantPrefix::ClosedThink,
+        _ => AssistantPrefix::Plain,
+    };
+    let prompt = hipfire_engine::prompt::generate_prompt(msg);
+    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    let encoder = m
+        .state
+        .as_deref()
+        .and_then(|s| s.vision_encoder())
+        .ok_or("the model declares no vision encoder")?;
+    let VisionPlaceholderSpec::Framed {
+        start_token: Some(start),
+        pad_token,
+        end_token: Some(end),
+    } = encoder.spec()
+    else {
+        return Err("the Qwen vision encoder is not framed".into());
+    };
+    let rendered = vl_render_prompt(
+        &VlRenderInputs {
+            tokenizer,
+            chat_template: m.chat_template.as_deref(),
+            history: history.as_deref(),
+            n_images: image_sources.len(),
+            system: msg.get("system").and_then(|v| v.as_str()),
+            prompt: &prompt,
+            enable_thinking,
+            reasoning_effort: reasoning_effort.as_deref(),
+            assistant_prefix,
+            image_ids: [start, pad_token, end],
+            replay_turns: true,
+        },
+        &mut m.asst_turn_cache,
+    )?;
+    let (payloads, expanded) =
+        qwen_vl_expand(encoder, pad_token, &image_sources, &rendered.tokens)?;
+    Ok(QwenVlLanePrompt {
+        payloads,
+        expanded,
+        started_in_think: rendered.started_in_think,
+    })
+}
+
 /// A Qwen3.5-VL image turn on the shared engine vision seam: the legacy
 /// render (`rendered`, one `<|image_pad|>` per image, whole conversation when
 /// `whole_conversation`) widens each pad to its image's visual rows, and
@@ -2379,7 +2508,7 @@ fn qwen_vl_on_engine(
     started_in_think: bool,
 ) -> crate::engine::run::Outcome {
     use crate::engine::run::Outcome;
-    use hipfire_runtime::vision::{expand_placeholders, VisionPlaceholderSpec};
+    use hipfire_runtime::vision::VisionPlaceholderSpec;
     let id = params.id;
     let prepared = {
         let Some(encoder) = m.state.as_deref().and_then(|s| s.vision_encoder()) else {
@@ -2388,29 +2517,7 @@ fn qwen_vl_on_engine(
         let VisionPlaceholderSpec::Framed { pad_token, .. } = encoder.spec() else {
             return Outcome::Declined("the vision encoder is not framed".into());
         };
-        crate::engine::vision::decode_image_payloads(&params.image_sources, encoder.max_images())
-            .and_then(|payloads| {
-                let geometries = payloads
-                    .iter()
-                    .map(|p| encoder.probe(p))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fingerprints: Vec<_> = payloads.iter().map(|p| p.fingerprint).collect();
-                // The render already framed each image; only its pad widens.
-                let pad_only = VisionPlaceholderSpec::Framed {
-                    start_token: None,
-                    pad_token,
-                    end_token: None,
-                };
-                let expanded = expand_placeholders(
-                    rendered,
-                    pad_token,
-                    &pad_only,
-                    &geometries,
-                    &fingerprints,
-                    |_, _| Err("Qwen VL images are not tiled".into()),
-                )?;
-                Ok((payloads, expanded))
-            })
+        qwen_vl_expand(encoder, pad_token, &params.image_sources, rendered)
     };
     let (payloads, expanded) = match prepared {
         Ok(prepared) => prepared,
@@ -4485,7 +4592,7 @@ mod vl_history_tests {
                 reasoning_effort: None,
                 assistant_prefix: AssistantPrefix::Plain,
                 image_ids: [VS, PAD, VE],
-                resident_tokens: resident,
+                replay_turns: !resident.is_empty(),
             },
             cache,
         )

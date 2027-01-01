@@ -20,7 +20,7 @@ use crate::common::{
     RollbackEpilogue,
 };
 use hipfire_engine::emit::{emit_active_attempt_error, stage_terminal_tool_calls};
-use hipfire_engine::terminal::{await_client_terminal_commit, ClientTerminalDecision};
+use hipfire_engine::terminal::{await_client_terminal_commit, check_abort, ClientTerminalDecision};
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::mesh_family::{LaneRecord, LaneTransferError, MeshRunner};
@@ -168,6 +168,7 @@ fn prepare_reuse(
                     mm.payloads,
                     estimate,
                     id,
+                    &|| check_abort(id),
                 ),
                 route,
                 stdout,
@@ -542,6 +543,7 @@ impl Job<'_> {
                         mm.payloads,
                         reused,
                         id,
+                        &|| check_abort(id),
                     ),
                     route,
                     stdout,
@@ -846,6 +848,7 @@ impl Job<'_> {
                         mm.payloads,
                         reused,
                         id,
+                        &|| check_abort(id),
                     ),
                     route,
                     stdout,
