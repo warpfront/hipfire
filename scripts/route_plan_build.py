@@ -122,6 +122,11 @@ def parse_axes_line(text):
     return fields
 
 
+def loaded_max_seq(walk):
+    """The context a walk resolved when its load request had no max_seq, from the walk's own `loaded` response."""
+    return int(json.loads((walk / "result.json").read_text())["results"][0]["resp"]["max_seq"])
+
+
 def summarize(walk, accept_partial=False):
     """(arch, hip, embedded, direct, policy, facts, command) observed by one walk.
     `facts` is the Qwen3.5 axes line's fields, None for a Flash-Next walk."""
@@ -340,7 +345,8 @@ def main():
         # An automatic-context walk (`route_plan_walk.py --auto-max-seq`, no max_seq in the request) is the
         # default load: its plan resolved at the loader's automatic ceiling, the model's trained context.
         requested = command["load"]["params"].get("max_seq")
-        max_seq.add(int(facts["max_seq"]) if requested is None and facts is not None else requested)
+        max_seq.add(requested if requested is not None
+                    else int(facts["max_seq"]) if facts is not None else loaded_max_seq(walk))
         for name, value in policy.items():
             axes.setdefault(name, set()).add(value)
         direct_total += len(direct)
