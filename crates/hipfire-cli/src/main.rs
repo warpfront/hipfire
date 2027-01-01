@@ -18430,6 +18430,124 @@ effort = "high"
         );
     }
 
+    /// Models of the fake daemon's `needs-armed` kind load only in a daemon
+    /// started for one (a Qwen4 model and the host-memory switches the HIP
+    /// runtime reads once). A switch to one restarts the daemon for it after
+    /// the running request finished, `/health` names it as loading meanwhile,
+    /// and a daemon started for it serves every other model without another
+    /// restart.
+    #[cfg(unix)]
+    #[test]
+    fn serve_restarts_the_daemon_for_a_model_needing_startup_switches() {
+        let h = Task11HttpHarness::spawn("startup-switch");
+        let armed = "t11-needs-armed-slow.hfq";
+        fs::write(h.paths.models.join(armed), b"x").unwrap();
+        let mut armed_body = h.base_body("t11-stop-text", true);
+        armed_body["model"] = serde_json::json!(armed);
+        assert_eq!(
+            post_status(h.port(), &h.base_body("t11-stop-text", false)).0,
+            200
+        );
+
+        let port = h.port();
+        let running = thread::spawn({
+            let body = h.base_body("t-slow-gen", false);
+            move || post_status(port, &body)
+        });
+        // The slow request holds the daemon before the switch is asked for.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Task11HttpHarness::ops_of_type(&h.read_requests_log(), "generate").len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slow generate never reached the daemon"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let switch = thread::spawn(move || capture_stream(port, armed_body));
+        let mut saw_loading = false;
+        while !switch.is_finished() {
+            let (status, health) = serve_health(port);
+            assert_eq!(status, 200, "{health}");
+            saw_loading |= health["loading_model"] == serde_json::json!(armed);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (status, _, text) = running.join().unwrap();
+        assert_eq!(status, 200, "the running request finishes: {text}");
+        let cap = switch
+            .join()
+            .unwrap()
+            .expect("the switch streams an answer");
+        assert!(cap.saw_done);
+        assert!(
+            saw_loading,
+            "/health names the model while the daemon restarts"
+        );
+
+        let log = h.read_requests_log();
+        let configures = Task11HttpHarness::ops_of_type(&log, "configure");
+        assert_eq!(configures.len(), 2, "one restart");
+        assert!(configures[1]["model"].as_str().unwrap().ends_with(armed));
+        let generates = Task11HttpHarness::ops_of_type(&log, "generate").len();
+        let restart = log
+            .iter()
+            .rposition(|row| row["type"] == "configure")
+            .unwrap();
+        assert_eq!(
+            Task11HttpHarness::ops_of_type(&log[..restart], "generate").len(),
+            generates - 1,
+            "the old daemon finished the running request before it was replaced"
+        );
+
+        // Started armed, the daemon fits both models: switching back and forth
+        // never restarts it again.
+        for _ in 0..2 {
+            assert_eq!(
+                post_status(h.port(), &h.base_body("t11-stop-text", false)).0,
+                200
+            );
+            let mut body = h.base_body("t11-stop-text", false);
+            body["model"] = serde_json::json!(armed);
+            assert_eq!(post_status(h.port(), &body).0, 200);
+        }
+        let log = h.read_requests_log();
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "configure").len(), 2);
+        assert_eq!(
+            serve_health(h.port()).1["loading_model"],
+            serde_json::Value::Null
+        );
+    }
+
+    /// A restart for a model needing startup switches that cannot start its
+    /// daemon, or whose load then fails, returns an error naming the cause and
+    /// leaves serve answering the next request.
+    #[cfg(unix)]
+    #[test]
+    fn serve_recovers_from_a_failed_restart_for_startup_switches() {
+        let h = Task11HttpHarness::spawn("startup-switch-fail");
+        let ok = h.base_body("t11-stop-text", false);
+        assert_eq!(post_status(h.port(), &ok).0, 200);
+        for (model, cause) in [
+            (
+                "t11-needs-armed-spawn-fail.hfq",
+                "needs a daemon started for it",
+            ),
+            ("t11-needs-armed-load-fail.hfq", "load failed: fixture"),
+        ] {
+            fs::write(h.paths.models.join(model), b"x").unwrap();
+            let mut body = ok.clone();
+            body["model"] = serde_json::json!(model);
+            let (status, _, text) = post_status(h.port(), &body);
+            assert_ne!(status, 200, "{model}: {text}");
+            assert!(text.contains(cause), "{model}: {text}");
+            let (status, _, text) = post_status(h.port(), &ok);
+            assert_eq!(status, 200, "after {model}: {text}");
+            let (status, health) = serve_health(h.port());
+            assert_eq!(status, 200);
+            assert_eq!(health["model"], serde_json::json!(h.model()));
+            assert_eq!(health["loading_model"], serde_json::Value::Null);
+        }
+    }
+
     /// A daemon that exits (crash, or a sticky GPU fault after which it exits
     /// 75) is respawned and the next request is served. A daemon whose load is
     /// quarantined or poisoned stays up but refuses every generate: serve

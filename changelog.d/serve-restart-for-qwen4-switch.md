@@ -1,0 +1,7 @@
+### `hipfire serve` can load a Qwen4 model after another model, or with none
+
+- Since v0.4.5, a chat request for Flash-Next or another Qwen4 model on a discrete GPU (R9700, 7900 XTX, MI300X) failed with HTTP 500 when `hipfire serve` had been started for another model or for no model, or after the idle unload of a model started another way. The error said `materialize failed` or `manifest fulfillment failed` and `refusing a ...-byte hipHostMalloc for Qwen4 host-mapped pages`. The model needs host-memory settings that the GPU runtime reads only once, when the daemon starts. Strix Halo was not affected.
+- Serve now restarts the daemon for that model and then loads it. The request waits like any other model switch, streams get keepalives, and `/health` stays `ok` and names the model under `loading_model`. The restart adds about a second.
+- The switch waits for requests that are already running, as any switch does. If the new daemon cannot start, the request gets an error that names the cause, and the next request starts a daemon again.
+- A daemon started for a Qwen4 model keeps these settings for every later model, so switching back and forth restarts it only once. Other models run at the same speed with these settings.
+- Workaround for v0.4.5 to v0.4.8: start serve for the Qwen4 model, with `hipfire serve --model qwen3.8:flash-next` or with `serve.default_model` set to it (`hipfire config set serve.default_model qwen3.8:flash-next`). Later switches to other models and back then work.

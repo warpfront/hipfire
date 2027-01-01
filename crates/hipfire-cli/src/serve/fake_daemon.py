@@ -6,6 +6,8 @@ generate_count = 0
 LAST_SCENARIO = ""
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requests.log")
 MODEL_PATH = ""
+# The model the client started this daemon for (`configure`'s `model`).
+STARTED_FOR = ""
 
 def log_req(req):
     try:
@@ -166,6 +168,9 @@ def handle_generate(req):
     rid, aid = echo_ids(req)
     scenario = scenario_from(req)
     LAST_SCENARIO = scenario
+    # A request still running while another one waits to switch models.
+    if "t-slow-gen" in json.dumps(req):
+        time.sleep(1.5)
 
     if scenario == "lfm3-orphan" and "lfm3-orphan-think-retry" in MODEL_PATH and generate_count == 1:
         emit_typed_error(rid, aid, "transient before first event")
@@ -650,11 +655,25 @@ for line in sys.stdin:
     log_req(req)
     ty = req.get("type")
     if ty == "configure":
+        # Stands in for the host-memory switches a real daemon reads once, at
+        # HIP runtime load: armed when started for a "needs-armed" model.
+        STARTED_FOR = str(req.get("model") or "")
+        if "needs-armed-spawn-fail" in STARTED_FOR:
+            sys.exit(1)
+        if "needs-armed-slow" in STARTED_FOR:
+            time.sleep(1.5)
         out({"type": "configured"})
     elif ty == "ping":
         out({"type": "pong"})
     elif ty == "load":
-        MODEL_PATH = str(req.get("model") or "")
+        requested = str(req.get("model") or "")
+        if "needs-armed" in requested and "needs-armed" not in STARTED_FOR:
+            # Refused before any teardown: the resident model stays.
+            out({"type": "error", "message": "load refused: fixture needs a restart",
+                 "class": "restart_required", "retryable": False, "rolled_back": False,
+                 "attempt_id": 0})
+            continue
+        MODEL_PATH = requested
         if "load-fail" in MODEL_PATH:
             # The real daemon unloads the resident model before a tp<=1 load.
             MODEL_PATH = ""
