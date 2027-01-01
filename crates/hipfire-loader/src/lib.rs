@@ -543,6 +543,36 @@ pub fn arch_label(arch_id: u32) -> &'static str {
     }
 }
 
+/// Arch labels with a servable continuous-batch route, exactly as
+/// [`arch_label`] reports them. The daemon stages the lanes and advertises
+/// `continuous_batch_capable` in the load ack; this table only says which
+/// families have a batch route at all, so `hipfire serve` admits their
+/// concurrent requests (`is_batch_eligible_request` in hipfire-cli).
+/// Exact labels, no substring matching: a new lane family adds its label
+/// here in the same change that adds its route (HIPF-2097). `"qwen3"` is
+/// the default label of [`arch_label`] and covers the LLaMA-family ids
+/// (0, 1) and Maple (15), which stage engine lanes. `"lfm3"` (26) is
+/// deliberately absent: hipfire-arch-lfm3 has no lane code on beta;
+/// HIPF-1926 (LFM3 lanes) adds it here when it lands.
+pub fn arch_label_batch_servable(label: &str) -> bool {
+    matches!(
+        label,
+        "qwen3"
+            | "qwen3_5"
+            | "qwen3_5_moe"
+            | "qwen2"
+            | "qwen4"
+            | "dots-ocr"
+            | "deepseek4"
+            | "minimax_m2"
+            | "lfm2moe"
+            | "gemma4"
+            | "muse_glimmer"
+            | "raon1_mini"
+            | "inkling2"
+    )
+}
+
 /// Vision route. `None` = no vision encoder (text-only). The daemon still
 /// gates on `has_image`/`has_vl`; this route only selects the per-arch
 /// vision implementation.
@@ -7382,6 +7412,55 @@ mod ep_admission_tests {
         assert_eq!(effects, LoadEffects::default());
         assert_eq!(active.request(), before);
         let _ = std::fs::remove_file(candidate);
+    }
+}
+
+#[cfg(test)]
+mod arch_label_batch_servable_tests {
+    #[test]
+    fn lane_family_labels_are_servable_and_others_are_not() {
+        use super::{arch_label, arch_label_batch_servable};
+        // Every family that stages engine lanes or has a batch route.
+        for label in [
+            "qwen3",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen2",
+            "qwen4",
+            "dots-ocr",
+            "deepseek4",
+            "minimax_m2",
+            "lfm2moe",
+            "gemma4",
+            "muse_glimmer",
+            "raon1_mini",
+            "inkling2",
+        ] {
+            assert!(arch_label_batch_servable(label), "label {label}");
+        }
+        // Families with no batch route, and strings that are not labels:
+        // substring matches must not leak into the table (HIPF-2097).
+        for label in [
+            "north_mini_code",
+            "qwen3_5_embed",
+            "embedding_gemma2",
+            "lfm3",
+            "flux_mmdit",
+            "flux2_mmdit",
+            "qwen35",
+            "RAON1_MINI",
+        ] {
+            assert!(!arch_label_batch_servable(label), "label {label}");
+        }
+        // The ids behind the labels keep their meaning: Raon (19) is
+        // servable, Maple (15) reports the default label and stays
+        // servable, cohere2moe (12) has no batch route.
+        assert_eq!(arch_label(19), "raon1_mini");
+        assert!(arch_label_batch_servable(arch_label(19)));
+        assert_eq!(arch_label(15), "qwen3");
+        assert!(arch_label_batch_servable(arch_label(15)));
+        assert_eq!(arch_label(12), "north_mini_code");
+        assert!(!arch_label_batch_servable(arch_label(12)));
     }
 }
 
