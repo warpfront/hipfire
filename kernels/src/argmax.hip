@@ -3,7 +3,7 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 #include <hip/hip_runtime.h>
-extern "C" __global__ void argmax_f32(
+extern "C" __global__ void argmax_f32_single_row(
     const float* __restrict__ data, int* __restrict__ result, int n
 ) {
     extern __shared__ float s[];
@@ -22,3 +22,8 @@ extern "C" __global__ void argmax_f32(
     }
     if (threadIdx.x == 0) result[0] = si[0];
 }
+
+// The symbol name differs from the multi-row `argmax_f32` of tensor_ops.hip on
+// purpose: the rdna-compute function cache keys a loaded kernel by its symbol
+// name alone, and the two kernels have different argument lists (HIPF-2098).
+// Keep the lines above stable: comments in other files cite them by number.

@@ -9,7 +9,7 @@ module	act_quant_fp4_ue8m0_g32_inplace_gfx942	non-target-arch	Only non-target gf
 module	act_quant_fp8_ue8m0_inplace_gfx942	non-target-arch	Only non-target gfx906/gfx942/gfx10 or non-admitted synthetic shapes reach this path; dispatch.rs:2936-2941
 module	add_peer_residual	config-opt-in	Requires tp>1 / --tp; default single-device load uses tp=1; hipfire-runtime/src/multi_gpu.rs:3050
 module	apply_rope_2d_vision	config-opt-in	Non-default configuration: attention.rs / vision.mode; rdna-compute/src/attention.rs:16826
-module	argmax_f32	config-opt-in	Non-default configuration: serve.multi_slot / vision.rs; rdna-compute/src/sampling.rs:208-211
+module	argmax	config-opt-in	Non-default configuration: serve.multi_slot / vision.rs; rdna-compute/src/sampling.rs:217
 module	attention	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:1034
 module	attention_band_mask	non-core-family	Non-core family route: EmbeddingGemma; rdna-compute/src/attention.rs:3277
 module	attention_bf16_kv	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:15724

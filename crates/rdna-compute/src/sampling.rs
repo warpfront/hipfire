@@ -206,10 +206,16 @@ impl Gpu {
     }
 
     /// GPU-side argmax: returns index of max value. Avoids downloading full logits.
+    ///
+    /// The kernel loads as module `argmax`, symbol `argmax_f32_single_row`
+    /// ([`kernels::ARGMAX_SRC`]). The symbol name must stay distinct from the
+    /// multi-row `argmax_f32` of `tensor_ops.hip`: the function cache keys a
+    /// loaded kernel by its symbol name alone, and the two kernels take
+    /// different argument lists (HIPF-2098).
     pub fn argmax_f32(&mut self, data: &GpuTensor, n: usize) -> HipResult<u32> {
         self.bind_thread()?;
-        self.ensure_kernel("argmax_f32", kernels::ARGMAX_SRC, "argmax_f32")?;
-        let func = &self.functions["argmax_f32"];
+        self.ensure_kernel("argmax", kernels::ARGMAX_SRC, "argmax_f32_single_row")?;
+        let func = &self.functions["argmax_f32_single_row"];
 
         let result_buf = self.hip.malloc(4)?; // single int
         self.hip.memset(&result_buf, 0, 4)?;

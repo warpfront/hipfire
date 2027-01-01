@@ -16702,6 +16702,58 @@ mod tests {
         }
     }
 
+    /// The two `argmax_f32` entry points keep distinct kernels in the function
+    /// cache, in either load order. [`argmax_f32`] (this module, four kernel
+    /// arguments) and `Gpu::argmax_f32` (`argmax.hip`, three arguments) shared
+    /// one cache key before HIPF-2098, so the second call launched the first
+    /// kernel with the wrong argument list. Each order below starts from a
+    /// fresh [`Gpu`], so its function cache is empty. The row has one unique
+    /// maximum: both kernels must return it, whatever loaded first.
+    #[test]
+    fn argmax_entry_points_keep_distinct_cache_identities() {
+        let mut values = vec![0.5f32; 4096];
+        values[1234] = 9.0;
+        let expected = 1234u32;
+
+        // Order 1: the tensor_ops host path loads first, then the sampling path.
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let logits = gpu.upload_f32(&values, &[values.len()]).unwrap();
+        assert_eq!(
+            argmax_f32_host_stream_ordered(&mut gpu, &logits).unwrap(),
+            expected
+        );
+        assert_eq!(gpu.argmax_f32(&logits, values.len()).unwrap(), expected);
+        // Both bindings stay in the cache: repeat both calls.
+        assert_eq!(
+            argmax_f32_host_stream_ordered(&mut gpu, &logits).unwrap(),
+            expected
+        );
+        assert_eq!(gpu.argmax_f32(&logits, values.len()).unwrap(), expected);
+        gpu.free_tensor(logits).unwrap();
+        drop(gpu);
+
+        // Order 2: the sampling path loads first, then the tensor_ops host path.
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let logits = gpu.upload_f32(&values, &[values.len()]).unwrap();
+        assert_eq!(gpu.argmax_f32(&logits, values.len()).unwrap(), expected);
+        assert_eq!(
+            argmax_f32_host_stream_ordered(&mut gpu, &logits).unwrap(),
+            expected
+        );
+        assert_eq!(gpu.argmax_f32(&logits, values.len()).unwrap(), expected);
+        assert_eq!(
+            argmax_f32_host_stream_ordered(&mut gpu, &logits).unwrap(),
+            expected
+        );
+        gpu.free_tensor(logits).unwrap();
+    }
+
     #[test]
     fn raw_index_outputs_require_i32_byte_capacity() {
         let Some(mut gpu) = try_gpu() else {
