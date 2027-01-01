@@ -1021,10 +1021,16 @@ provisioning, prefill rungs, the session cache) reads `Gpu::device_mem_info`
 A discrete GPU, or an APU whose device pool is its BIOS carve-out, gets
 `hipMemGetInfo` unchanged. An APU that allocates from GTT (device pool larger
 than `mem_info_vram_total`, e.g. Strix Halo with a 1 GiB carve-out and a
-120 GiB `ttm.pages_limit`) gets `min(hipMemGetInfo free, MemAvailable - CMA
-+ TTM page-pool estimate)`: `hipMemGetInfo` there is TTM's cap minus live GTT
-and ignores host RAM pressure, while freed GTT pages parked in TTM's pool are
-outside `MemAvailable` but are what the next GTT allocation takes first.
+120 GiB `ttm.pages_limit`) gets `min(hipMemGetInfo free + TTM page-pool
+estimate, MemAvailable - CMA + TTM page-pool estimate)`, the hip side capped
+at the device total. `hipMemGetInfo` there counts the freed GTT pages parked
+in TTM's pool as used (HIPF-2209 measured 37017 MB free of 124398 MB total
+with ~78 GiB parked and no live GTT), so the hip side credits back the same
+pool estimate the host side adds: a new GTT allocation takes those parked
+pages first. The host side still subtracts CMA and binds under host RAM
+pressure, so the guard does not weaken. `hipfire fit` rebuilds the hip
+figure from amdgpu's counters, where `mem_info_gtt_used` already excludes
+the parked pages, so it passes no pool credit.
 The CMA region (the larger of `CmaFree` and the CMA pageblocks, `CmaTotal` or
 the sum of `/proc/zoneinfo` `cma` lines; `MemAvailable` counts both free pages
 and page cache in them, but they serve only movable allocations, never pinned

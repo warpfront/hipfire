@@ -396,14 +396,23 @@ impl Gpu {
                 .device_pci_bus_id(device_id)
                 .ok()
                 .and_then(|bdf| crate::uma_memory::carveout_total_bytes(&bdf));
+            // One /proc/meminfo read for both host figures, as
+            // `Gpu::device_mem_info` does: the host side and the pool bytes
+            // hipMemGetInfo still counts as used.
+            let (host_available, ttm_pool) =
+                if crate::uma_memory::gtt_backed(total as u64, carveout_total) {
+                    crate::uma_memory::host_available_and_pool_bytes()
+                        .map_or((None, 0), |(available, pool)| (Some(available), pool))
+                } else {
+                    (None, 0)
+                };
             let memory = crate::uma_memory::DeviceMemory {
                 device_free: free as u64,
                 device_total: total as u64,
                 uma: true,
                 carveout_total,
-                host_available: crate::uma_memory::gtt_backed(total as u64, carveout_total)
-                    .then(crate::uma_memory::host_available_bytes)
-                    .flatten(),
+                host_available,
+                ttm_pool_counted_used: ttm_pool,
             };
             let free = crate::uma_memory::device_free_from(memory).ok_or_else(|| {
                 HipError::new(

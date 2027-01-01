@@ -13,9 +13,13 @@
 //! [`device_free_from`] is the one rule every free-memory sizing site uses
 //! (through `Gpu::device_mem_info`): a discrete GPU, or an APU whose device
 //! pool is its carve-out, keeps `hipMemGetInfo`'s figure; a GTT-backed APU
-//! takes `min(hipMemGetInfo free, MemAvailable - CMA + TTM pool estimate)`,
-//! where CMA is the larger of `CmaFree` and the CMA pageblocks (`CmaTotal`
-//! or `/proc/zoneinfo` `cma`, which includes KHO scratch).
+//! takes `min(hipMemGetInfo free + TTM pool estimate, MemAvailable - CMA +
+//! TTM pool estimate)`, where CMA is the larger of `CmaFree` and the CMA
+//! pageblocks (`CmaTotal` or `/proc/zoneinfo` `cma`, which includes KHO
+//! scratch). `hipMemGetInfo` counts the freed GTT pages parked in TTM's
+//! pool as used, so the hip side credits back the same pool estimate the
+//! host side already adds: a new GTT allocation takes those parked pages
+//! first.
 
 use std::path::Path;
 
@@ -243,15 +247,22 @@ pub fn host_available_from(
 /// an unreadable TTM pool counts as empty, unreadable zoneinfo as no extra
 /// CMA region.
 pub fn host_available_bytes() -> Option<u64> {
+    host_available_and_pool_bytes().map(|(available, _)| available)
+}
+
+/// Live [`host_available_from`] and the TTM pool estimate of the same
+/// `/proc/meminfo` read: `(host available, pool bytes)`. `None` when
+/// `MemAvailable` is unreadable; an unreadable TTM pool counts as empty,
+/// unreadable zoneinfo as no extra CMA region. One read keeps the two
+/// figures consistent for [`device_free_from`], which credits the pool on
+/// both sides of its `min`.
+pub fn host_available_and_pool_bytes() -> Option<(u64, u64)> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let pool_size_pages = read_sysfs_u64(TTM_PAGE_POOL_SIZE.as_ref()).unwrap_or(0);
     let gtt_used = amdgpu_gtt_used_bytes().unwrap_or(0);
-    host_available_from(
-        &meminfo,
-        read_zoneinfo().as_deref(),
-        gtt_used,
-        pool_size_pages,
-    )
+    let available = meminfo_available_bytes(&meminfo, read_zoneinfo().as_deref())?;
+    let pool = ttm_pool_estimate_from(&meminfo, gtt_used, pool_size_pages).unwrap_or(0);
+    Some((available.saturating_add(pool), pool))
 }
 
 /// The amdgpu carve-out (`mem_info_vram_total`) of the PCI device
@@ -279,6 +290,14 @@ pub struct DeviceMemory {
     pub carveout_total: Option<u64>,
     /// `MemAvailable - CMA` plus TTM's pool estimate ([`host_available_from`]).
     pub host_available: Option<u64>,
+    /// Freed GTT pages parked in TTM's page pool that `device_free` still
+    /// counts as used. `hipMemGetInfo` counts the parked pages as used, so
+    /// `Gpu::device_mem_info` passes the live pool estimate here; amdgpu's
+    /// `mem_info_gtt_used` drops them when their buffer frees, so a sysfs
+    /// rebuild of the hip figure passes 0. On a GTT-backed APU a new GTT
+    /// allocation takes the parked pages first, so [`device_free_from`]
+    /// credits them back on the hip side.
+    pub ttm_pool_counted_used: u64,
 }
 
 /// Whether a unified-memory device allocates from GTT (system RAM shared
@@ -290,13 +309,22 @@ pub fn gtt_backed(device_total: u64, carveout_total: Option<u64>) -> bool {
 
 /// Free bytes a device allocation can take. Discrete GPUs and carve-out
 /// APUs: `hipMemGetInfo`'s free figure. GTT-backed APUs:
-/// `min(hipMemGetInfo free, MemAvailable - CMA + TTM pool)`; `None` when the host
-/// side is unreadable there (callers refuse rather than size blind).
+/// `min(hipMemGetInfo free + TTM pool, MemAvailable - CMA + TTM pool)`;
+/// `None` when the host side is unreadable there (callers refuse rather than
+/// size blind). `hipMemGetInfo` counts the freed GTT pages parked in TTM's
+/// pool as used, so the hip side credits back the pool bytes
+/// [`DeviceMemory::ttm_pool_counted_used`] declares, never above the device
+/// total; the host side already counts the same pool in `host_available`,
+/// and the `min` keeps both bounds.
 pub fn device_free_from(memory: DeviceMemory) -> Option<u64> {
     if !memory.uma || !gtt_backed(memory.device_total, memory.carveout_total) {
         return Some(memory.device_free);
     }
-    Some(memory.device_free.min(memory.host_available?))
+    let hip_free = memory
+        .device_free
+        .saturating_add(memory.ttm_pool_counted_used)
+        .min(memory.device_total);
+    Some(hip_free.min(memory.host_available?))
 }
 
 /// Apply the emu capacity cap (EMU-DESIGN.md §3) to a raw `(free, total)`
@@ -556,6 +584,9 @@ Node 0, zone   Device
             uma: true,
             carveout_total: Some(HALO_CARVEOUT),
             host_available: host_available_from(meminfo, None, live_gtt, HALO_POOL_PAGES),
+            // hipMemGetInfo counts the parked pool pages as used.
+            ttm_pool_counted_used: ttm_pool_estimate_from(meminfo, live_gtt, HALO_POOL_PAGES)
+                .unwrap_or(0),
         }
     }
 
@@ -592,6 +623,7 @@ Node 0, zone   Device
             uma: false,
             carveout_total: Some(32 * GIB),
             host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
+            ttm_pool_counted_used: 0,
         };
         assert_eq!(device_free_from(memory), Some(30 * GIB));
         // Unreadable host memory does not matter there either.
@@ -614,6 +646,7 @@ Node 0, zone   Device
             uma: true,
             carveout_total: Some(96 * GIB),
             host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
+            ttm_pool_counted_used: 0,
         };
         assert_eq!(device_free_from(memory), Some(90 * GIB));
     }
@@ -631,14 +664,44 @@ Node 0, zone   Device
     fn gtt_apu_counts_freed_gtt_parked_in_the_ttm_pool() {
         // After a Flash-Next process exits: MemAvailable 28 GiB, ~79 GiB of
         // its GTT parked in TTM's pool. The pool is room a GTT allocation
-        // takes first.
+        // takes first, so both sides of the min credit it.
         let pool_mib = 79 << 10;
         let host = halo_host(28 << 10, 2 << 10, pool_mib, 0);
-        let free = device_free_from(halo(118 * GIB, &host, 0)).unwrap();
+        // hipMemGetInfo counts the parked pages as used: the 120 GiB cap
+        // minus the pool minus ~13 GiB of driver state.
+        let free = device_free_from(halo(28 * GIB, &host, 0)).unwrap();
+        // Hip side: 28 + 79 = 107 GiB. Host side: 28 + 79 = 107 GiB.
         assert_eq!(free, (28 << 30) + (pool_mib << 20));
-        // The clamp never exceeds what hipMemGetInfo reports.
-        let tight = device_free_from(halo(100 * GIB, &host, 0)).unwrap();
-        assert_eq!(tight, 100 * GIB);
+        // The credited hip side never exceeds the device total, even when
+        // the host side would allow more.
+        let roomy = halo_host(50 << 10, 2 << 10, pool_mib, 0);
+        let capped = device_free_from(halo(118 * GIB, &roomy, 0)).unwrap();
+        assert_eq!(capped, HALO_DEVICE_TOTAL);
+    }
+
+    #[test]
+    fn gtt_apu_second_load_fits_once_the_first_arm_parks_its_gtt() {
+        // HIPF-2209 on halo (gfx1151): arm 1's 80+ GB load exits and ~78 GiB
+        // of its GTT parks in TTM's pool. Arm 2 needs 83848 MiB. Measured at
+        // the refusal: hipMemGetInfo 37017 MB free of 124398 MB total (the
+        // parked pages count as used), MemAvailable ~35 GiB, host side
+        // ~114 GiB. The uncredited min took the hip side and refused.
+        let host = halo_host(35 << 10, 2 << 10, 78 << 10, 0);
+        let memory = DeviceMemory {
+            device_free: 35 * GIB,
+            device_total: HALO_DEVICE_TOTAL,
+            uma: true,
+            carveout_total: Some(HALO_CARVEOUT),
+            host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
+            ttm_pool_counted_used: ttm_pool_estimate_from(&host, 0, HALO_POOL_PAGES).unwrap_or(0),
+        };
+        let free = device_free_from(memory).unwrap();
+        // Both sides credit the pool: min(35 + 78, 120) against 35 + 78.
+        assert_eq!(free, 113 * GIB);
+        // The raw hip figure alone refuses the second arm; the credited
+        // guard admits it.
+        assert!(memory.device_free < 83_848 << 20);
+        assert!(free >= 83_848 << 20);
     }
 
     #[test]

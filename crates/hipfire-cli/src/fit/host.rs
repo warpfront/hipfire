@@ -190,15 +190,22 @@ fn detect_hip(
                     .pci_bus_id
                     .as_deref()
                     .and_then(uma_memory::carveout_total_bytes);
+                // hipMemGetInfo counts TTM's parked pool pages as used; read
+                // the host side and the pool credit from one meminfo read.
+                let gtt_backed = unified_memory && uma_memory::gtt_backed(total, carveout_total);
+                let (host_available, pool) = if gtt_backed {
+                    uma_memory::host_available_and_pool_bytes()
+                        .map_or((None, 0), |(available, pool)| (Some(available), pool))
+                } else {
+                    (None, 0)
+                };
                 uma_memory::device_free_from(DeviceMemory {
                     device_free: free,
                     device_total: total,
                     uma: unified_memory,
                     carveout_total,
-                    host_available: (unified_memory
-                        && uma_memory::gtt_backed(total, carveout_total))
-                    .then(uma_memory::host_available_bytes)
-                    .flatten(),
+                    host_available,
+                    ttm_pool_counted_used: pool,
                 })
             });
             match (gpu.mem_info, free) {
@@ -615,10 +622,12 @@ fn fit_device(
 /// whose pool is its carve-out, reports `vram_total - vram_used`; an APU whose
 /// GTT is larger than the carve-out reports TTM's cap minus live GTT
 /// (`gtt_total - gtt_used`; docs/CONFIG.md:824-830). Those two numbers go
-/// through `uma_memory::device_free_from`, the clamp `device_mem_info` applies
-/// (dispatch.rs:1763-1777): a GTT-backed APU takes
-/// `min(that, MemAvailable - CMA + TTM pool)`. HIP's own figure is slightly
-/// lower once a process has opened the GPU (its context allocations).
+/// through `uma_memory::device_free_from`, the clamp `device_mem_info` applies:
+/// a GTT-backed APU takes `min(that, MemAvailable - CMA + TTM pool)`. This
+/// sysfs figure already counts the parked pool pages as free (`mem_info_gtt_used`
+/// drops them when their buffer frees), unlike `hipMemGetInfo`, so it passes no
+/// pool credit. HIP's own figure is slightly lower once a process has opened
+/// the GPU (its context allocations).
 #[cfg_attr(windows, allow(dead_code))]
 fn device_free(
     sysfs: &Path,
@@ -645,6 +654,9 @@ fn device_free(
             None => return (vram_total, None),
         },
     };
+    // amdgpu's `mem_info_gtt_used` already excludes the pages parked in
+    // TTM's pool, so this rebuilt hip figure credits them; there is no pool
+    // bytes left for `device_free_from` to add back.
     let free = uma_memory::device_free_from(DeviceMemory {
         device_free,
         device_total,
@@ -653,6 +665,7 @@ fn device_free(
         host_available: uma_memory::gtt_backed(device_total, vram_total)
             .then_some(apu_available)
             .flatten(),
+        ttm_pool_counted_used: 0,
     });
     (vram_total, free)
 }
