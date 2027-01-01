@@ -84,6 +84,33 @@ fn vmm_lane_request(
     (slots >= 2).then_some(slots)
 }
 
+/// The Raon lane-cap decision, pure so a CPU test pins the whole staging call
+/// site: the `(exact, window_block)` selection and the budget cap, routed
+/// through with no override between them. An exact mode on Raon with `spec`
+/// keeps the singleton window block; a non-Raon arch or `spec` off selects
+/// `Off` with no block (one row per lane, the accepted non-exact drift).
+/// Returns the capped lane count (`None` when the lanes are refused) with the
+/// pair the refusal log names.
+fn raon_lane_rows(
+    arch_id: u32,
+    spec: bool,
+    mode: hipfire_config::LaneRowExact,
+    block: Option<usize>,
+    requested: usize,
+    row_budget: usize,
+) -> (Option<usize>, hipfire_config::LaneRowExact, Option<usize>) {
+    let (exact, window_block) = if arch_id == hipfire_arch_raon::ARCH_ID && spec {
+        (mode, block)
+    } else {
+        (hipfire_config::LaneRowExact::Off, None)
+    };
+    (
+        vmm_lane_request(arch_id, requested, row_budget, exact, window_block),
+        exact,
+        window_block,
+    )
+}
+
 /// True when embedding and lm_head formats admit the batched decode kernels.
 pub fn qwen_batch_weight_formats_supported(
     weights: &hipfire_arch_qwen35::qwen35::Qwen35Weights,
@@ -123,17 +150,15 @@ pub fn stage_continuous_batch(
 ) -> Result<BatchStaging, String> {
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
-        let (exact, window_block) = if m.arch_id == hipfire_arch_raon::ARCH_ID && req.spec {
-            (
-                hipfire_config::qwen4_lane_row_exact(),
-                m.speculator.as_ref().map(|spec| spec.block_size()),
-            )
-        } else {
-            (hipfire_config::LaneRowExact::Off, None)
-        };
-        if let Some(requested) =
-            vmm_lane_request(m.arch_id, requested, req.row_budget, exact, window_block)
-        {
+        let (lanes, exact, window_block) = raon_lane_rows(
+            m.arch_id,
+            req.spec,
+            hipfire_config::qwen4_lane_row_exact(),
+            m.speculator.as_ref().map(|spec| spec.block_size()),
+            requested,
+            req.row_budget,
+        );
+        if let Some(requested) = lanes {
             // Engine-loop families that stage lanes through `ArchModel`
             // (Gemma 4, LLaMA, Qwen2, dots-ocr, Inkling-2 and eligible
             // single-device DS4).
@@ -1357,6 +1382,64 @@ mod tests {
                 None
             ),
             Some(4)
+        );
+
+        // The staging call site, pinned through the same pure helper it routes
+        // through: the (exact, window_block) selection and the cap, with no
+        // override between them.
+        let staged = |spec, mode, block, requested, budget| {
+            super::raon_lane_rows(
+                hipfire_arch_raon::ARCH_ID,
+                spec,
+                mode,
+                block,
+                requested,
+                budget,
+            )
+            .0
+        };
+        // spec = false: the gate selects (Off, None); one row per lane stages.
+        assert_eq!(staged(false, Greedy, Some(5), 2, 2), Some(2));
+        assert_eq!(staged(false, Greedy, Some(5), 2, 1), None);
+        // block = None: an exact mode with no window block falls back to one row.
+        assert_eq!(staged(true, Greedy, None, 2, 2), Some(2));
+        // mode = Off: one row per lane even when a window block is present.
+        assert_eq!(staged(true, Off, Some(5), 2, 2), Some(2));
+        // The exact modes keep the singleton block through the gate and refuse.
+        for mode in [Greedy, GreedySeeded] {
+            assert_eq!(staged(true, mode, Some(5), 2, 2), None);
+            assert_eq!(staged(true, mode, Some(5), 3, 3), None);
+            assert_eq!(staged(true, mode, Some(5), 2, 9), None);
+            assert_eq!(staged(true, mode, Some(5), 4, 10), Some(2));
+        }
+        // The gate itself: Raon with spec passes the mode and block through;
+        // a non-Raon arch or spec off selects (Off, None).
+        assert_eq!(
+            super::raon_lane_rows(hipfire_arch_raon::ARCH_ID, true, Greedy, Some(5), 2, 2),
+            (None, Greedy, Some(5))
+        );
+        assert_eq!(
+            super::raon_lane_rows(hipfire_arch_raon::ARCH_ID, true, Off, Some(5), 2, 2),
+            (Some(2), Off, Some(5))
+        );
+        assert_eq!(
+            super::raon_lane_rows(hipfire_arch_raon::ARCH_ID, true, Greedy, None, 2, 2),
+            (Some(2), Greedy, None)
+        );
+        assert_eq!(
+            super::raon_lane_rows(hipfire_arch_raon::ARCH_ID, false, Greedy, Some(5), 2, 2),
+            (Some(2), Off, None)
+        );
+        assert_eq!(
+            super::raon_lane_rows(
+                hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID,
+                true,
+                Greedy,
+                Some(5),
+                4,
+                2
+            ),
+            (Some(4), Off, None)
         );
     }
 

@@ -1,0 +1,3 @@
+### Fixes: CPU test for the Raon exact-lane cap call site (HIPF-2216)
+
+- **Fixed: the call site of the Raon exact-lane cap had no CPU pin (HIPF-2216, review HIPF-2213 S1).** The selection of the exact mode and the window block sat in a gate at the staging call site, and no CPU test reached that gate. Four mutants of the gate survived every CPU suite, and each mutant staged exact Raon DFlash2 lanes at a row budget of 2 or 3. The selection and the cap now sit in the pure helper `raon_lane_rows`, and the staging call site routes through its result. The test `raon_stages_only_lanes_that_fit_one_epoch` pins the helper over the gate cases. The behavior does not change.
