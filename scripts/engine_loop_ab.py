@@ -1762,12 +1762,15 @@ def self_test():
     batch_occupancy_self_test()
     fixture_sha256_self_test()
     mem_wait_self_test()
+    mem_reader_self_test()
     print("self-test ok")
 
 
 def mem_wait_self_test():
-    """The device-memory wait (HIPF-2209): the loader's host-available formula, the back
-    condition and the wait loop, on synthetic counters. GPU-free."""
+    """The device-memory wait (HIPF-2209, should-fixes HIPF-2269 S1-S4): the loader's
+    host-available formula, the back condition and the wait loop on synthetic counters,
+    the lock-wait wiring, the baseline sample in main, and an opt-out that holds on
+    hosts without amdgpu sysfs. GPU-free."""
     from unittest import mock
     gib = 1 << 30
     fields = meminfo_bytes("\n".join([
@@ -1794,11 +1797,27 @@ def mem_wait_self_test():
     assert host_available_bytes(fields, 4 * gib, 79 * gib, 32000000) == 36 * gib  # CMA out
     assert host_available_bytes({"MemTotal": 128 * gib}, 0, 0, 0) is None  # no MemAvailable
     assert zoneinfo_cma_bytes("Node 0, zone DMA\n  cma      0\nNode 0, zone DMA32\n  cma 262144\n") == 262144 * 4096
-    base = {"gtt_used": 1 * gib, "host_available": 100 * gib}
-    assert not mem_back(base, {"gtt_used": 80 * gib, "host_available": 40 * gib})  # arm resident
-    assert mem_back(base, {"gtt_used": 2 * gib, "host_available": 97 * gib})  # back within margins
-    assert not mem_back(base, {"gtt_used": 3 * gib, "host_available": 97 * gib})  # GTT margin
-    assert not mem_back(base, {"gtt_used": 2 * gib, "host_available": 90 * gib})  # host margin
+    # every tracked field counts (F8/F9: a field dropped from MEMINFO_TRACKED fails here)
+    assert set(MEMINFO_TRACKED) == {"MemFree", "Buffers", "Cached", "SwapCached", "AnonPages", "Slab",
+                                   "KernelStack", "ShadowCallStack", "PageTables", "SecPageTables",
+                                   "VmallocUsed", "Percpu", "Hugetlb", "Zswap", "Unaccepted", "Balloon"}
+    full = {k: gib for k in MEMINFO_TRACKED}
+    full.update({"MemTotal": 128 * gib, "KReclaimable": 2 * gib, "SReclaimable": gib})
+    pool_all = ttm_pool_estimate_bytes(full, 0, 1 << 40)
+    for k in MEMINFO_TRACKED:
+        dropped = dict(full)
+        dropped[k] = 0
+        assert ttm_pool_estimate_bytes(dropped, 0, 1 << 40) == pool_all + gib, k
+    base = {"gtt_used": 1 * gib, "vram_used": 1 * gib, "host_available": 100 * gib}
+    assert not mem_back(base, {"gtt_used": 80 * gib, "vram_used": 1 * gib, "host_available": 40 * gib})  # arm resident
+    # back within the margins; the host figure is logged, not gated (HIPF-2269 S1)
+    assert mem_back(base, {"gtt_used": 2 * gib, "vram_used": 2 * gib, "host_available": 1 * gib})
+    assert not mem_back(base, {"gtt_used": 3 * gib, "vram_used": 2 * gib, "host_available": 97 * gib})  # GTT margin
+    assert not mem_back(base, {"gtt_used": 2 * gib, "vram_used": 3 * gib, "host_available": 97 * gib})  # VRAM margin (S2)
+    # exactly at a margin passes, one byte above fails (the B4/B7 boundary class)
+    assert mem_back(base, {"gtt_used": 2 * gib, "vram_used": 2 * gib, "host_available": 97 * gib})
+    assert not mem_back(base, {"gtt_used": 2 * gib + 1, "vram_used": 2 * gib, "host_available": 97 * gib})
+    assert not mem_back(base, {"gtt_used": 2 * gib, "vram_used": 2 * gib + 1, "host_available": 97 * gib})
     # the wait loop over a scripted state sequence, without real sleeping
     saved_baseline = globals().get("_MEM_BASELINE")
     lines = []
@@ -1818,14 +1837,116 @@ def mem_wait_self_test():
             wait_device_memory(limit_s=0, log=lines.append)
         assert len(lines) == 2 and "expired" in lines[-1], lines
         lines.clear()
-        with mock.patch.dict(os.environ, {"AB_MEM_WAIT": "0"}):
+        reader = mock.Mock(side_effect=AssertionError("counter read despite AB_MEM_WAIT=0"))
+        with mock.patch.dict(os.environ, {"AB_MEM_WAIT": "0"}), \
+                mock.patch.dict(globals(), {"device_memory_state": reader}):
             wait_device_memory(limit_s=60, log=lines.append)
-        assert lines == [], lines
+        assert lines == [] and not reader.called, lines  # the opt-out holds with no amdgpu sysfs (O1/O2)
+        lines.clear()
+        states = iter([busy, None])
+        with mock.patch.object(time, "sleep", lambda *_: None), \
+                mock.patch.dict(globals(), {"device_memory_state": lambda: next(states)}):
+            wait_device_memory(limit_s=60, log=lines.append)
+        assert len(lines) == 1 and "back=False" in lines[0], lines  # a mid-wait counter loss ends the wait
+        lines.clear()
         with mock.patch.dict(globals(), {"device_memory_state": lambda: None}):
             wait_device_memory(limit_s=60, log=lines.append)
         assert lines == [], lines
     finally:
         globals()["_MEM_BASELINE"] = saved_baseline
+    # W1/S3: wait_gpu_released wires the lock wait to the memory wait, and logs the skip
+    calls, lines = [], []
+    with mock.patch.dict(globals(), {"_wait_gpu_lock": lambda timeout_s: True,
+                                     "wait_device_memory": lambda **kw: calls.append(kw)}):
+        wait_gpu_released(timeout_s=7, log=lines.append)
+    assert len(calls) == 1 and lines == [], (calls, lines)
+    calls.clear()
+    with mock.patch.dict(globals(), {"_wait_gpu_lock": lambda timeout_s: False,
+                                     "wait_device_memory": lambda **kw: calls.append(kw)}):
+        wait_gpu_released(timeout_s=7, log=lines.append)
+    assert calls == [] and len(lines) == 1 and "expired" in lines[0] and "skip" in lines[0], lines
+    # P1: main samples the baseline before any arm loads
+    saved_argv = sys.argv
+    fake = dict(busy)
+    try:
+        globals()["_MEM_BASELINE"] = None
+        sys.argv = ["engine_loop_ab.py", "--daemon", "d", "--route", "/nonexistent-route.json", "--out", "o"]
+        with mock.patch.dict(globals(), {"device_memory_state": lambda: fake}):
+            try:
+                main()
+            except OSError:
+                pass  # the route file is missing; the baseline was sampled before that read
+            assert globals()["_MEM_BASELINE"] is fake, "main must sample the memory baseline before the arms"
+    finally:
+        sys.argv = saved_argv
+        globals()["_MEM_BASELINE"] = saved_baseline
+
+
+def mem_reader_self_test():
+    """The live memory reader (HIPF-2269 S4) on a fake sysfs tree: every card counts,
+    the CMA term is the max of its three sources, and unreadable counters skip instead
+    of raising. GPU-free; no real /proc or /sys read."""
+    from unittest import mock
+    gib = 1 << 30
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        drm = root / "drm"
+        for name, gtt, vram in [("card0", 2 * gib, 3 * gib), ("card1", 5 * gib, 7 * gib)]:
+            dev = drm / name / "device"
+            dev.mkdir(parents=True)
+            (dev / "mem_info_gtt_used").write_text(f"{gtt}\n")
+            (dev / "mem_info_vram_used").write_text(f"{vram}\n")
+        bad = drm / "card2" / "device"      # an unreadable counter skips the card, never raises
+        bad.mkdir(parents=True)
+        (bad / "mem_info_gtt_used").write_text("garbage\n")
+        (bad / "mem_info_vram_used").write_text(f"{11 * gib}\n")
+        meminfo = root / "meminfo"
+        meminfo.write_text("\n".join([
+            "MemTotal:       134217728 kB",   # 128 GiB
+            "MemFree:          8388608 kB",   # 8 GiB
+            "MemAvailable:    25165824 kB",   # 24 GiB
+            "Cached:          16777216 kB",   # 16 GiB
+            "AnonPages:        2097152 kB",   # 2 GiB
+            "Slab:             2097152 kB",   # 2 GiB
+            "SReclaimable:     1048576 kB",   # 1 GiB
+            "KReclaimable:     2097152 kB",   # 2 GiB
+            "CmaFree:               0 kB",
+            "CmaTotal:         4194304 kB",   # 4 GiB
+        ]))
+        zoneinfo = root / "zoneinfo"
+        zoneinfo.write_text("Node 0, zone DMA\n  cma 2097152\n")  # 8 GiB, the max CMA source here
+        pool = root / "page_pool_size"
+        pool.write_text("32000000\n")
+        paths = {"DRM_ROOT": str(drm), "MEMINFO_PATH": str(meminfo),
+                 "ZONEINFO_PATH": str(zoneinfo), "TTM_POOL_SIZE_PATH": str(pool)}
+        with mock.patch.dict(globals(), paths):
+            cards = amdgpu_memory()
+            assert [c[1] for c in cards] == [2 * gib, 5 * gib], cards  # every card counts (F13)
+            assert sum(v for _, _, v in cards) == 10 * gib, cards      # the garbage card is skipped
+            st = device_memory_state()
+        assert st is not None
+        assert st["gtt_used"] == 7 * gib and st["vram_used"] == 10 * gib, st
+        # tracked = 8 + 16 + 2 + 2 + (2 - 1) = 29 GiB; pool = 128 - 29 - 7 - 4 = 88 GiB
+        assert st["pool_estimate"] == 88 * gib, st
+        # CMA is the max of CmaFree (0), CmaTotal (4 GiB) and zoneinfo (8 GiB) -> 8 GiB (F12)
+        assert st["host_available"] == (24 - 8) * gib + 88 * gib, st
+        assert st["mem_available"] == 24 * gib, st
+        # CmaTotal as the max source: a reader that ignores it computes a different host figure
+        meminfo2 = root / "meminfo2"
+        meminfo2.write_text(meminfo.read_text().replace("4194304", "16777216"))  # CmaTotal 16 GiB
+        with mock.patch.dict(globals(), dict(paths, MEMINFO_PATH=str(meminfo2))):
+            st2 = device_memory_state()
+        assert st2["host_available"] == (24 - 16) * gib + 88 * gib, st2
+        # no card exposes the counters: the wait skips (N1)
+        with mock.patch.dict(globals(), dict(paths, DRM_ROOT=str(root / "no-cards"))):
+            assert amdgpu_memory() == []
+            assert device_memory_state() is None
+        # unreadable meminfo, zoneinfo or pool size: None, never an exception (N4)
+        for key in ("MEMINFO_PATH", "ZONEINFO_PATH", "TTM_POOL_SIZE_PATH"):
+            with mock.patch.dict(globals(), dict(paths, **{key: str(root / "missing")})):
+                assert device_memory_state() is None, key
+        with mock.patch.dict(globals(), dict(paths, TTM_POOL_SIZE_PATH=str(meminfo))):
+            assert device_memory_state() is None  # an unparseable pool size
 
 
 def tool_call_self_test():
@@ -3531,13 +3652,16 @@ def _wait_gpu_lock(timeout_s):
 # page-pool estimate) (crates/rdna-compute/src/uma_memory.rs). The pool parks freed GTT
 # pages outside every /proc/meminfo counter, so MemAvailable alone understates what a
 # GTT allocation can take, and mem_info_gtt_used alone says nothing about the host side.
-# The wait polls both figures until they are back at the run's baseline (sampled before
-# any arm loaded) and logs every sample.
+# The wait polls the amdgpu GTT and VRAM counters until they are back at the run's
+# baseline (sampled before any arm loaded) and logs every sample, host-available
+# included. The host figure is logged but not gated (HIPF-2269 S1): it drifts with
+# foreign host load against a run-start baseline and would stall every wait on a busy
+# box, and on a unified-memory card it is redundant with the GTT term.
 
 MEM_WAIT_LIMIT_S = 600.0        # cap of one wait; AB_MEM_WAIT_LIMIT_S overrides
 MEM_WAIT_POLL_S = 1.0
 MEM_WAIT_GTT_MARGIN = 1 << 30    # live GTT may stay this far above the baseline
-MEM_WAIT_HOST_MARGIN = 4 << 30   # host-available may stay this far below the baseline
+MEM_WAIT_VRAM_MARGIN = 1 << 30   # live VRAM may stay this far above the baseline (HIPF-2269 S2)
 UNTRACKED_KERNEL_BYTES = 4 << 30  # kernel memory in no meminfo counter (uma_memory.rs)
 TTM_PAGE_BYTES = 4096
 MEMINFO_TRACKED = ("MemFree", "Buffers", "Cached", "SwapCached", "AnonPages", "Slab",
@@ -3584,12 +3708,18 @@ def host_available_bytes(fields, cma_bytes, gtt_used, pool_size_pages):
         fields, gtt_used, pool_size_pages)
 
 
+MEMINFO_PATH = "/proc/meminfo"
+ZONEINFO_PATH = "/proc/zoneinfo"
+TTM_POOL_SIZE_PATH = "/sys/module/ttm/parameters/page_pool_size"
+DRM_ROOT = "/sys/class/drm"
+
+
 def amdgpu_memory():
     """[(pci, gtt_used, vram_used)] of every amdgpu card, like amdgpu_gtt_used_bytes
     (uma_memory.rs): a host allocation can count against another card than the one the
     process runs on. [] when no card exposes the counters."""
     cards = []
-    for card in sorted(Path("/sys/class/drm").glob("card*")):
+    for card in sorted(Path(DRM_ROOT).glob("card*")):
         if not card.name[4:].isdigit():
             continue
         dev = card / "device"
@@ -3607,10 +3737,10 @@ def device_memory_state():
     """One snapshot of the memory the loader's guard sees, or None when the counters
     are unreadable (no amdgpu card, no meminfo): the wait then skips."""
     try:
-        fields = meminfo_bytes(Path("/proc/meminfo").read_text())
+        fields = meminfo_bytes(Path(MEMINFO_PATH).read_text())
         cma = max(fields.get("CmaFree", 0), fields.get("CmaTotal", 0),
-                  zoneinfo_cma_bytes(Path("/proc/zoneinfo").read_text()))
-        pool_pages = int(Path("/sys/module/ttm/parameters/page_pool_size").read_text().strip())
+                  zoneinfo_cma_bytes(Path(ZONEINFO_PATH).read_text()))
+        pool_pages = int(Path(TTM_POOL_SIZE_PATH).read_text().strip())
     except (OSError, ValueError):
         return None
     cards = amdgpu_memory()
@@ -3637,11 +3767,12 @@ def mem_baseline_sample():
 
 
 def mem_back(baseline, state):
-    """Whether the device memory is back at its baseline: the live GTT is back (the
-    previous arm's daemon has released it) and the host RAM a GTT allocation can take
-    is back."""
+    """Whether the device memory is back at its baseline: the live GTT and VRAM are back
+    (the previous arm's daemon has released them). The host-available figure is logged
+    but not gated (HIPF-2269 S1): foreign host load drifts it against the run-start
+    baseline and would stall every wait for the full limit on a busy box."""
     return (state["gtt_used"] <= baseline["gtt_used"] + MEM_WAIT_GTT_MARGIN
-            and state["host_available"] >= baseline["host_available"] - MEM_WAIT_HOST_MARGIN)
+            and state["vram_used"] <= baseline["vram_used"] + MEM_WAIT_VRAM_MARGIN)
 
 
 def wait_device_memory(limit_s=None, log=None):
@@ -3683,12 +3814,16 @@ def wait_device_memory(limit_s=None, log=None):
             return
 
 
-def wait_gpu_released(timeout_s=120):
+def wait_gpu_released(timeout_s=120, log=None):
     """Wait until no hipfire GPU reservation lock is held: the previous arm's daemon can still
     hold it after its bench returned (`FATAL ... already reserved`, Loki HIPF-557 N3).
-    Then wait until that daemon's device memory is back (HIPF-2209)."""
+    Then wait until that daemon's device memory is back (HIPF-2209). When the lock wait
+    itself expires, log the expiry and the skipped memory wait (HIPF-2269 S3)."""
+    log = log or (lambda line: print(line, file=sys.stderr))
     if _wait_gpu_lock(timeout_s):
-        wait_device_memory()
+        wait_device_memory(log=log)
+    else:
+        log(f"gpu-lock wait {timeout_s:g}s expired; skipping the device-memory wait")
 
 
 PERF_EPS = 1e-9  # float noise only: a ratio of exactly 98 % passes, 97.9996 % does not
