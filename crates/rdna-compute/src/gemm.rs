@@ -2146,6 +2146,15 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
     }
 }
 
+/// Parse of the `HIPFIRE_MQ4V2_GFX1151_BT2` developer variable, pure so the
+/// polarity is CPU-testable (HIPF-2232 S1, HIPF-2175 G4): the policy is on
+/// unless the trimmed value is exactly `0` — unset (`None`) and any other
+/// value (`"1"`, `""`) keep the default-on route, while `"0"` (also `" 0 "`)
+/// is the opt-out.
+fn bt2_policy_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| v.trim() == "0")
+}
+
 /// HIPF-1670 (default on): exact gfx1151 MQ4V2 launches of 17..=32 rows take
 /// the BT2 batch tiles (one weight pass, two 16-row tiles, no wasted compute)
 /// instead of the base one-tile kernel; 33..=95 rows keep the base route and
@@ -2156,8 +2165,49 @@ fn mq6_x4_halo_entry(tile: [u8; 3], kind: Mq6X4Kind) -> (&'static str, usize, u3
 /// the legacy target) with k=1 unchanged. Developer opt-out
 /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` keeps the base route for A/B. Read once.
 static MQ4V2_GFX1151_BT2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_ok_and(|v| v.trim() == "0")
+    bt2_policy_on(
+        hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2")
+            .ok()
+            .as_deref(),
+    )
 });
+
+/// HIPF-1670 BT2 admission window, pure core: an exact-gfx1151 MQ4V2
+/// (`bits == 4`) launch takes the BT2 batch tiles for routed rows in 17..=32
+/// when the policy is on. Any other architecture, any other width, or the
+/// `HIPFIRE_MQ4V2_GFX1151_BT2=0` opt-out returns `None` and keeps the
+/// production table. The arch fact arrives as `ArchCaps::is_gfx1151()` (the
+/// string match lives in the arch-capability owner, once). The arch
+/// condition is load-bearing (HIPF-2175 G3): without it an eager gfx1100
+/// launch of 17..=32 rows would select tile 2, which the `*_gfx1100_bt`
+/// launchers have no match arm for. Pure (no GPU, no env read) so the gate
+/// is CPU-testable.
+fn mq4v2_bt2_window_rows(
+    is_exact_gfx1151: bool,
+    bits: u8,
+    bt2_on: bool,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    (is_exact_gfx1151 && bits == 4 && bt2_on).then_some(17..=32)
+}
+
+/// The BT2 batch tile for a launch of `rows` routed rows inside an admitted
+/// window: `Some(2)` (one weight pass over two 16-row tiles) when `rows`
+/// falls in the window, `None` otherwise, keeping the production table.
+fn mq4v2_bt2_tile(window: &std::ops::RangeInclusive<usize>, rows: usize) -> Option<usize> {
+    window.contains(&rows).then_some(2)
+}
+
+/// HIPF-1670 BT2 admission for one launch: the row window in which this GPU
+/// takes the BT2 batch tiles at MagnumQuant width `bits`, or `None` when BT2
+/// is not admitted (any other architecture, any other width, or the
+/// `HIPFIRE_MQ4V2_GFX1151_BT2=0` developer opt-out). This is the single
+/// source of truth for the BT2 condition: `Gpu::mqv2_prefill_tile` (the BT2
+/// route itself) reads the window here, and pack-cap callers in the arch
+/// crates (the HIPF-1670 32-row chunk cap, arriving with #1570) will too,
+/// instead of restating the arch/flag condition.
+pub fn mq4v2_bt2_window(gpu: &Gpu, bits: u8) -> Option<std::ops::RangeInclusive<usize>> {
+    mq4v2_bt2_window_rows(gpu.arch_caps.is_gfx1151(), bits, *MQ4V2_GFX1151_BT2)
+}
 
 /// Measured MQ V2 weight-reuse policy for the exact RDNA architecture.
 ///
@@ -2261,6 +2311,77 @@ mod mqv2_prefill_batch_tile_tests {
         assert_eq!(mqv2_prefill_batch_tile("gfx1150", 6, Residual, 96), Some(8));
         assert_eq!(mqv2_prefill_batch_tile("gfx1150", 6, GateUp, 96), None);
         assert_eq!(mqv2_prefill_batch_tile("gfx1150", 3, Qkv, 96), None);
+    }
+}
+
+#[cfg(test)]
+mod mq4v2_bt2_window_tests {
+    use super::{bt2_policy_on, mq4v2_bt2_tile, mq4v2_bt2_window_rows};
+    use crate::arch_caps::ArchCaps;
+    use crate::feature_flags::FeatureFlags;
+    use std::sync::Arc;
+
+    /// The BT2 window for an arch string, through the same `ArchCaps` query
+    /// production uses (`Gpu::arch_caps.is_gfx1151()`), so the
+    /// string -> caps -> window chain is pinned on CPU.
+    fn window_for(arch: &str, bits: u8, bt2_on: bool) -> Option<std::ops::RangeInclusive<usize>> {
+        let caps = ArchCaps::new(arch, Arc::new(FeatureFlags::for_test(arch)));
+        mq4v2_bt2_window_rows(caps.is_gfx1151(), bits, bt2_on)
+    }
+
+    /// HIPF-2175 S3: the default-on BT2 gate as a pure function. Exact
+    /// gfx1151 at bits 4 with the policy on admits exactly the 17..=32
+    /// routed-row window — 16 rows -> None, 17 -> 2, 32 -> 2, 33 -> None.
+    /// Kills the window-bound mutants (G1 17..=48, G2 16..=32) and the
+    /// tile-value mutant (G5 `Some(2)` -> `Some(4)`).
+    #[test]
+    fn bt2_window_is_17_to_32_rows_on_exact_gfx1151_bits4() {
+        let window = window_for("gfx1151", 4, true)
+            .expect("exact gfx1151 bits 4 with the policy on admits the BT2 window");
+        assert_eq!(window, 17..=32);
+        assert_eq!(mq4v2_bt2_tile(&window, 16), None);
+        assert_eq!(mq4v2_bt2_tile(&window, 17), Some(2));
+        assert_eq!(mq4v2_bt2_tile(&window, 32), Some(2));
+        assert_eq!(mq4v2_bt2_tile(&window, 33), None);
+    }
+
+    /// G3 kill: every other arch keeps the production table, so a launcher
+    /// without a `2` match arm (the `*_gfx1100_bt` launchers) can never be
+    /// handed tile 2 — dropping the arch condition turns this test red.
+    /// Also kills the bool-form policy-polarity mutant (G4 at the core): the
+    /// `=0` opt-out keeps the table on exact gfx1151 too. The env-parse form
+    /// of G4 is pinned by `bt2_policy_parse_is_default_on_and_opts_out_only_on_zero`.
+    #[test]
+    fn bt2_window_keeps_the_table_on_other_arches_widths_and_policy_off() {
+        for arch in ["gfx1100", "gfx1150", "gfx1201"] {
+            assert_eq!(
+                window_for(arch, 4, true),
+                None,
+                "{arch} bits 4 must keep the production table"
+            );
+        }
+        for bits in [2u8, 3, 5, 6] {
+            assert_eq!(
+                window_for("gfx1151", bits, true),
+                None,
+                "gfx1151 bits {bits} must keep the production table"
+            );
+        }
+        assert_eq!(window_for("gfx1151", 4, false), None);
+    }
+
+    /// HIPF-2232 S1 / HIPF-2175 G4 (env-parse form): the parse of
+    /// `HIPFIRE_MQ4V2_GFX1151_BT2` itself is pinned, not only the bool it
+    /// feeds. The policy is default-on unless the trimmed value is exactly
+    /// `0`; a polarity flip of the parse (`== "0"` -> `== "1"`) or a dropped
+    /// negation turns this test red.
+    #[test]
+    fn bt2_policy_parse_is_default_on_and_opts_out_only_on_zero() {
+        assert!(bt2_policy_on(None));
+        assert!(!bt2_policy_on(Some("0")));
+        assert!(!bt2_policy_on(Some(" 0 ")));
+        assert!(bt2_policy_on(Some("1")));
+        assert!(bt2_policy_on(Some("")));
     }
 }
 
@@ -40223,10 +40344,10 @@ impl Gpu {
     /// Thin wrapper over [`mqv2_prefill_batch_tile`]: the table is keyed by
     /// arch string, and this closes the gfx1150 qt44 row when
     /// `HIPFIRE_MQ4V2_GFX1150_BT=0` so the dispatchers fall through to the
-    /// base WMMA kernel instead. On exact gfx1151 it first admits the
-    /// HIPF-1670 BT2 tiles for 17..=32-row MQ4V2 launches (default on;
-    /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` opt-out), which the table has no row
-    /// for.
+    /// base WMMA kernel instead. On exact gfx1151 it first admits, via
+    /// [`mq4v2_bt2_window`], the HIPF-1670 BT2 tiles for 17..=32-row MQ4V2
+    /// launches (default on; `HIPFIRE_MQ4V2_GFX1151_BT2=0` opt-out), which
+    /// the table has no row for.
     fn mqv2_prefill_tile(
         &self,
         bits: u8,
@@ -40236,10 +40357,9 @@ impl Gpu {
         if self.arch == "gfx1150" && !self.flags.mq4v2_gfx1150_bt {
             return None;
         }
-        if self.arch_caps.is_gfx1151() && bits == 4 && *MQ4V2_GFX1151_BT2 {
-            let rows = self.route_rows(batch_size);
-            if (17..=32).contains(&rows) {
-                return Some(2);
+        if let Some(window) = mq4v2_bt2_window(self, bits) {
+            if let Some(tile) = mq4v2_bt2_tile(&window, self.route_rows(batch_size)) {
+                return Some(tile);
             }
         }
         mqv2_prefill_batch_tile(
