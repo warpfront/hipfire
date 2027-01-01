@@ -199,8 +199,16 @@ Config and env owners for bind, idle, queue, and body limits:
    load error, answers `/health` with 503 `unhealthy`, and exits 1.
 4. **HTTP.** The native server accepts traffic. Serve is single-stream by
    default: one generation holds the daemon at a time and later requests wait
-   in a bounded queue (`serve.max_queue`). Continuous batching covers only
-   thinking-off, single-turn Qwen requests (`serve.continuous_batch_size`).
+   in a bounded queue (`serve.max_queue`). Continuous batching
+   (`serve.continuous_batch_size`) covers the families that stage lanes:
+   Qwen3, Qwen3.5, Qwen2, Qwen4 (Flash-Next), dots-ocr, DeepSeek V4,
+   MiniMax M2, LFM2-MoE, Gemma 4, Muse Glimmer, Raon and Inkling-2.
+   With `serve.vmm_batch`, Gemma 4 and Muse Glimmer requests that decode
+   together share one batched forward. At `serve.batch_exact = off` (Gemma
+   4; Muse Glimmer always) a greedy request can then differ from the same
+   request alone where its two best tokens are nearly tied; sampled requests
+   keep the model's distribution. For Gemma 4, `serve.batch_exact = greedy`
+   gives the single-request tokens.
    The VMM continuous-batching route (`serve.vmm_batch`,
    `HIPFIRE_SERVE_VMM_BATCH`, **default off, experimental**) instead batches
    eligible TP1 Qwen3.5-family requests over the one resident weight set with

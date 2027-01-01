@@ -1,0 +1,3 @@
+### Documentation
+
+- **Docs (`hipfire serve`): which models batch, and when shared greedy text can differ.** docs/SERVE.md no longer says continuous batching covers only Qwen requests; it names every family that stages lanes. It also states that Gemma 4 (at the default `serve.batch_exact = off`) and Muse Glimmer lanes share one batched forward, so a greedy request can differ from the same request alone where its two best tokens are nearly tied, while sampled requests keep the model's distribution. `serve.batch_exact = greedy` gives Gemma 4 the single-request tokens. Measured on an R9700: about 1 in 3 requests per 128 tokens differed, always at a near tie.
