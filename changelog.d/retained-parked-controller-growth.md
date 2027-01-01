@@ -1,0 +1,3 @@
+### Fixes
+
+- **Fixed (retained decode routes): a route that was set aside while a shared GPU work buffer was reallocated now checks its buffers before it runs again.** The DFlash verify and DSpark verify routes are set aside between their steps, and a shared work buffer could be reallocated meanwhile. The same gap applied when the reallocation happened while the route was being recorded. The route could then run again with the old buffer addresses. It now re-checks every buffer it uses first. If a buffer moved, the step runs on the regular path instead. Output and speed are otherwise unchanged.

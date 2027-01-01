@@ -6645,6 +6645,13 @@ pub struct ReplayController {
     /// active; drained by the post-growth refresh before the next launch or
     /// replay. A replay that observes it armed fails closed (route re-armed).
     binding_refresh_pending: bool,
+    /// [`crate::scratch::scratch_growth_epoch`] the prepared PM4 bindings were
+    /// last resolved at: the capture start (a growth inside the recording
+    /// window arms nothing, yet may free a slot an earlier recorded launch
+    /// names), then each refresh. A controller parked outside `gpu.replay`
+    /// misses the growth arm; the epoch still tells it. Only allocations that
+    /// go through `Gpu::invalidate_for_scratch_growth` move the epoch.
+    bindings_epoch: u64,
     /// This thread's [`memory_effects`] tally when the open capture window
     /// began, and the memory operations issued inside the last closed window.
     window_effects_base: MemoryEffects,
@@ -6760,6 +6767,7 @@ impl ReplayController {
             binding_revision: BindingRevision(0),
             tape_resources: BTreeMap::new(),
             binding_refresh_pending: false,
+            bindings_epoch: 0,
             window_effects_base: MemoryEffects::default(),
             window_effects: MemoryEffects::default(),
             g0_observation: None,
@@ -8725,6 +8733,7 @@ impl ReplayController {
         self.binding_revision = BindingRevision(0);
         self.tape_resources.clear();
         self.binding_refresh_pending = false;
+        self.bindings_epoch = crate::scratch::scratch_growth_epoch();
         self.window_effects_base = memory_effects::snapshot();
         self.window_effects = MemoryEffects::default();
         if let Some(shadow) = self.railgun_shadow.as_mut() {
@@ -9225,6 +9234,13 @@ impl ReplayController {
         self.binding_refresh_pending
     }
 
+    /// A scratch growth happened after the prepared bindings were resolved
+    /// and this controller was not re-resolved since (it was parked outside
+    /// `gpu.replay`, or the growth did not arm it).
+    pub fn bindings_missed_scratch_growth(&self) -> bool {
+        self.prepared_pm4.is_some() && self.bindings_epoch != crate::scratch::scratch_growth_epoch()
+    }
+
     /// Route half of scratch-growth handling: keep the retained PM4 route and
     /// defer the binding re-resolve until after the growth completes.
     /// `Gpu::settle_binding_refresh` drains it (funnel launches and retained
@@ -9251,6 +9267,9 @@ impl ReplayController {
             return Ok(BindingRefreshReport::NoRoute);
         }
         let next_revision = self.binding_revision.next();
+        // Read before the probes: a growth that lands mid-probe leaves the
+        // epoch ahead of this one, so the next replay entry probes again.
+        let probed_epoch = crate::scratch::scratch_growth_epoch();
         // Probe first, mutate second: a failed probe leaves every binding at
         // the old revision so the fail-closed re-arm sees coherent state.
         let mut probed: Vec<(ResourceId, u64, u64)> = Vec::with_capacity(self.tape_resources.len());
@@ -9344,6 +9363,7 @@ impl ReplayController {
         }
         prepared.encoded_revision = next_revision;
         self.binding_refresh_pending = false;
+        self.bindings_epoch = probed_epoch;
         if self.route_proof_log {
             eprintln!(
                 "HIPFIRE_REPLAY_ROUTE_PROOF transport=pm4 revision={} \
@@ -9610,7 +9630,7 @@ impl ReplayController {
     /// unverified. Drop the route via the recoverable re-arm and refuse this
     /// replay so HIP runs instead of stale pointers.
     fn fail_if_bindings_stale(&mut self) -> Result<(), String> {
-        if self.binding_refresh_pending {
+        if self.binding_refresh_pending || self.bindings_missed_scratch_growth() {
             self.rearm_after_layout_growth();
             return Err(
                 "retained PM4 bindings were not re-resolved after scratch growth; route re-armed"

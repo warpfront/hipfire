@@ -11433,13 +11433,19 @@ impl Gpu {
     }
 
     /// Re-resolve the retained PM4 bindings after a completed scratch growth.
-    /// No-op (one branch) unless [`Self::invalidate_for_scratch_growth`]
-    /// armed a refresh. A tape resource that moved or no longer resolves
-    /// drops the retained route (`rearm_after_layout_growth`), so the caller's
-    /// route check then selects HIP. Call before every retained replay: the
-    /// growing allocation (e.g. the sampler's partials) may be followed only
-    /// by direct launches that never reach the launch funnel.
+    /// No-op (one flag check and one epoch compare) unless
+    /// [`Self::invalidate_for_scratch_growth`] armed a refresh, or a growth
+    /// happened while this controller was parked outside `gpu.replay` (the
+    /// DFlash verify and DSpark controllers swap in only around their body).
+    /// A tape resource that moved or no longer resolves drops the retained
+    /// route (`rearm_after_layout_growth`), so the caller's route check then
+    /// selects HIP. Call before every retained replay: the growing allocation
+    /// (e.g. the sampler's partials) may be followed only by direct launches
+    /// that never reach the launch funnel.
     pub fn settle_binding_refresh(&mut self) {
+        if self.replay.bindings_missed_scratch_growth() {
+            self.replay.arm_binding_refresh_for_scratch_growth();
+        }
         if self.replay.binding_refresh_pending() {
             if let Err(reason) = self.replay.refresh_bindings_after_growth(&self.hip) {
                 eprintln!("[redline] PM4 binding refresh failed ({reason}); route re-armed");

@@ -25401,6 +25401,37 @@ mod tests {
         for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
             assert_eq!(a, b, "post-growth replay buffer {i} (layer {})", i / 3);
         }
+        // A controller parked outside `gpu.replay` (the DFlash verify and DSpark controllers
+        // swap in only around their body) misses the growth arm: the growth must still be
+        // re-resolved when it is swapped back in, not replayed on the old bindings.
+        let mut parked = ReplayController::new(ReplayBackendRequest::Hip);
+        std::mem::swap(&mut gpu.replay, &mut parked);
+        let revision = parked.binding_revision();
+        gpu.invalidate_for_scratch_growth();
+        let g: &mut Gpu = &mut gpu;
+        let grown = g.scratch.sample_partials_bytes + (1 << 20);
+        g.scratch
+            .ensure_sample_partials(&g.hip, grown)
+            .expect("grow sampler partials while parked");
+        assert!(
+            !parked.binding_refresh_pending(),
+            "a parked controller is not armed"
+        );
+        std::mem::swap(&mut gpu.replay, &mut parked);
+        restore(&gpu);
+        poison(&gpu);
+        // SAFETY: as above.
+        unsafe { gpu.replay_pm4_routed(replay_position) }
+            .expect("routed PM4 replay after a growth while parked");
+        assert!(
+            gpu.replay.binding_revision() > revision,
+            "the swapped-in controller replayed without re-resolving the missed growth"
+        );
+        gpu.hip.device_synchronize().expect("sync");
+        let replayed = fetch(&gpu);
+        for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
+            assert_eq!(a, b, "parked-growth replay buffer {i} (layer {})", i / 3);
+        }
         gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
         eprintln!("gdn_step_pair: {n} launches recorded, retained PM4 body replayed bytewise");
         for l in layers {
