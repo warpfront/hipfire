@@ -17,6 +17,11 @@
 
 - **Fixed: Qwen4 models (Flash-Next) on ROCm 10.2.0 no longer load wrong weights or hang (#1409, beta ba0d0f3f91).** In a Qwen4 process on discrete GPUs, hipfire sets `HSA_USERPTR_FOR_PAGED_MEM=0` to keep host memory the GPU reads out of reclaim. ROCm 10.2.0 changed that setting to back such memory with SVM instead of GTT buffers. Small weight uploads (norms, biases) could then silently arrive as zeros, and the first replayed command buffer never started, so generation stopped after a few tokens with "HSA signal did not complete within 5s" and HIP error 700. hipfire now also sets `HSA_SVM_FOR_PAGED_MEM=0` wherever `HSA_USERPTR_FOR_PAGED_MEM=0` is in effect, unless you set it yourself. ROCm 10.1 and earlier ignore the variable, so nothing changes there. Thanks to @HUSRCF for the report and the device readback (#1409).
 
+### Fixes: crashes and wrong output
+
+- **Fixed: switching one daemon from Flash-Next to another model no longer crashes it (beta 7bfd2512f1).** Two different `argmax_f32` kernels (one row for most model families, several rows for Qwen4) shared one entry in the loaded-kernel cache. After a Qwen4 model, the next model launched the wrong kernel and the daemon segfaulted; a wrong token index was also possible. Seen on R9700 with Flash-Next followed by Muse Glimmer in one daemon. The one-row kernel now loads under its own name. Kernel code and output are unchanged.
+- **Fixed: garbage or empty output from small MQ4 models on gfx906, gfx908 and gfx94x (MI50/MI100/MI300) (beta c71f8aa4ec).** Two-rows-per-block wave64 GEMV kernels were launched with 32 threads, so every odd output row kept stale values. Seen with `qwen2.5-0.5b` and `lfm2.5-1.2b` MQ4 on an MI50. The launch is now 64 threads. Other GPUs are unaffected. Thanks to Björn Bösel for both fixes.
+
 ## v0.4.8 — 2026-11-25
 
 0.4.8 is a bug-fix patch release on top of 0.4.7. It backports fixes from beta for bugs that 0.4.7 users can hit; it removes nothing and changes no default numerics. Every entry names its beta commit.
