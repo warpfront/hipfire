@@ -12012,7 +12012,7 @@ impl Gpu {
             };
             self.ensure_kernel(kname, ksrc, kname)?;
             let grid = ((m as u32) + 1) / 2;
-            return self.launch_maybe_blob(kname, [grid, 1, 1], [32, 1, 1], 0, &mut params, blob);
+            return self.launch_maybe_blob(kname, [grid, 1, 1], [64, 1, 1], 0, &mut params, blob);
         }
 
         self.ensure_kernel(
@@ -12083,7 +12083,7 @@ impl Gpu {
             };
             self.ensure_kernel(kname, ksrc, kname)?;
             let grid = ((m as u32) + 1) / 2;
-            return self.launch_maybe_blob(kname, [grid, 1, 1], [32, 1, 1], 0, &mut params, blob);
+            return self.launch_maybe_blob(kname, [grid, 1, 1], [64, 1, 1], 0, &mut params, blob);
         }
 
         self.ensure_kernel(
@@ -13020,8 +13020,9 @@ impl Gpu {
                 };
                 self.ensure_kernel(module, ksrc, kname)?;
                 let grid = ((m as u32) + 1) / 2;
-                let block = if gfx1151_wave64 { 64 } else { 32 };
-                self.launch_maybe_blob(kname, [grid, 1, 1], [block, 1, 1], 0, &mut params, || {
+                // warp_id 0/1 own the two rows of each block: a 32-thread
+                // launch skips every odd row (HIPF-1577).
+                self.launch_maybe_blob(kname, [grid, 1, 1], [64, 1, 1], 0, &mut params, || {
                     let mut b = hip_bridge::KernargBlob::new();
                     b.push_ptr(a_ptr);
                     b.push_ptr(x_ptr);
@@ -17847,7 +17848,7 @@ impl Gpu {
             )?;
             (
                 "gemv_hfq4g256_moe_gate_up_k8_indexed_batched_wave64",
-                [32, 1, 1],
+                [64, 1, 1],
                 2,
             )
         } else {
@@ -17962,7 +17963,7 @@ impl Gpu {
             )?;
             (
                 "gemv_hfq4g256_moe_down_residual_scaled_k8_indexed_batched_wave64",
-                [32, 1, 1],
+                [64, 1, 1],
                 2,
             )
         } else {
