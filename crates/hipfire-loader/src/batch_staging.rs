@@ -88,14 +88,15 @@ fn vmm_lane_request(
 /// Raon passes the row-exact mode and the speculator block through only when
 /// the request windows (`req.spec`); every other family, and Raon without
 /// spec, gets `(Off, None)`, the AR control that divides by one row
-/// (HIPF-2071 S4).
+/// (HIPF-2071 S4). The request travels by reference so the call site cannot
+/// pass a flipped `spec` flag (HIPF-2231 S1).
 fn lane_row_exact_choice(
     arch_id: u32,
-    spec: bool,
+    req: &VmmStagingRequest,
     exact: hipfire_config::LaneRowExact,
     window_block: Option<usize>,
 ) -> (hipfire_config::LaneRowExact, Option<usize>) {
-    if arch_id == hipfire_arch_raon::ARCH_ID && spec {
+    if arch_id == hipfire_arch_raon::ARCH_ID && req.spec {
         (exact, window_block)
     } else {
         (hipfire_config::LaneRowExact::Off, None)
@@ -143,7 +144,7 @@ pub fn stage_continuous_batch(
     if let Some(req) = vmm {
         let (exact, window_block) = lane_row_exact_choice(
             m.arch_id,
-            req.spec,
+            &req,
             hipfire_config::qwen4_lane_row_exact(),
             m.speculator.as_ref().map(|spec| spec.block_size()),
         );
@@ -235,12 +236,19 @@ pub fn stage_continuous_batch(
             }
         }
         if m.arch_id == hipfire_arch_raon::ARCH_ID && requested > 1 {
-            // Name the row budget only when it refused the lanes: the legacy
-            // loop, a declined load and a state without lane staging reach
-            // this return too (HIPF-2071 N1).
             if lane_request.is_none() {
+                // The row budget refused the lanes (HIPF-2071 N1).
                 eprintln!(
                     "[daemon] Raon engine lanes refused: requested={requested} row_budget={} exact={exact:?} block={window_block:?} — fallback to sequential",
+                    req.row_budget
+                );
+            } else if hipfire_runtime::config::engine_loop() {
+                // The budget admitted lanes, but the loop did not stage them:
+                // a declined load or a state without lane staging. Under the
+                // legacy loop not staging is the expected default and stays
+                // silent (HIPF-2231 N1).
+                eprintln!(
+                    "[daemon] Raon engine lanes not staged: requested={requested} row_budget={} exact={exact:?} block={window_block:?} (load declined or no lane staging) — fallback to sequential",
                     req.row_budget
                 );
             }
@@ -1348,34 +1356,47 @@ fn stage_qwen_vmm_dflash(m: &mut LoadedModel, gpu: &mut Gpu, row_budget: usize) 
 mod tests {
     use super::{
         d2_single_card_lane_refusal, ds4_engine_lanes_allowed, ep_spec_lane_reservation,
-        lane_row_exact_choice, qwen4_lane_capacity_refusal,
+        lane_row_exact_choice, qwen4_lane_capacity_refusal, VmmStagingRequest,
     };
     use hipfire_runtime::loader_api::SpecLoadCfg;
 
     /// The `(exact, window_block)` choice of the `stage_continuous_batch` call
     /// site (HIPF-2071 S4): Raon passes the row-exact mode and the speculator
     /// block through only under `req.spec`; every other load is the AR
-    /// control `(Off, None)`.
+    /// control `(Off, None)`. The request goes by reference, so a call site
+    /// that flips `spec` (mutant C3 of HIPF-2231 S1) has nothing to flip.
     #[test]
     fn raon_lane_row_choice_passes_mode_and_block_only_under_spec() {
         use hipfire_config::LaneRowExact::{Greedy, GreedySeeded, Off};
         let raon = hipfire_arch_raon::ARCH_ID;
         let other = hipfire_arch_deepseek4::expert_source::DS4_ARCH_ID;
+        let req = |spec: bool| VmmStagingRequest {
+            row_budget: 4096,
+            route: hipfire_arch_qwen35::forward_slots::vmm::VmmRoute::Exact,
+            spec,
+            sampled: false,
+        };
         for mode in [Off, Greedy, GreedySeeded] {
             assert_eq!(
-                lane_row_exact_choice(raon, true, mode, Some(5)),
+                lane_row_exact_choice(raon, &req(true), mode, Some(5)),
                 (mode, Some(5))
             );
-            assert_eq!(lane_row_exact_choice(raon, true, mode, None), (mode, None));
             assert_eq!(
-                lane_row_exact_choice(raon, false, mode, Some(5)),
+                lane_row_exact_choice(raon, &req(true), mode, None),
+                (mode, None)
+            );
+            assert_eq!(
+                lane_row_exact_choice(raon, &req(false), mode, Some(5)),
                 (Off, None)
             );
             assert_eq!(
-                lane_row_exact_choice(other, true, mode, Some(5)),
+                lane_row_exact_choice(other, &req(true), mode, Some(5)),
                 (Off, None)
             );
-            assert_eq!(lane_row_exact_choice(other, false, mode, None), (Off, None));
+            assert_eq!(
+                lane_row_exact_choice(other, &req(false), mode, None),
+                (Off, None)
+            );
         }
     }
 
