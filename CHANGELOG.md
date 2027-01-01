@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.9 — 2027-01-01
+
+0.4.9 is a bug-fix patch release on top of 0.4.8. It backports fixes from beta for bugs that 0.4.8 users can hit; it removes nothing. Greedy output (temperature 0) is unchanged. Sampled output with DFlash or n-gram speculation changes, because that sampling was wrong (see below). Every entry names its beta commit.
+
+### Fixes: sampling
+
+- **Fixed: sampled requests with DFlash or n-gram speculation no longer start with the same token nearly every time (#1599, beta 88453741f1).** The random number that starts each request always landed in the lowest quarter of its range, so the first token after the prompt was always the lowest-id token covering the first quarter of the probability mass, and later tokens were skewed too. On Qwen3.8-27B at temperature 0.8, the first token came out the same in 200 of 200 requests on 0.4.8; on 0.4.9 the first tokens follow the same distribution as plain decoding. Affected by default: Qwen3.8-27B with its DFlash draft installed (`hipfire pull` installs it, and DFlash then turns on by itself) at any temperature above 0. Also affected when turned on: DFlash on Qwen3.5/3.6 models and n-gram speculation. Not affected: temperature 0, native MTP, and decoding without speculation. After updating, a fixed `seed` gives different text than before with DFlash or n-gram speculation at temperatures above 0; it is still reproducible. Speed is unchanged.
+
+### Fixes: serving
+
+- **Fixed: on Qwen3.6/3.8-27B on gfx1201 with `serve.vmm_batch` and `--spec mtp`, two or more requests sharing MTP lanes no longer fail after their first token with `kernel "tape_copy_batched" is outside this load's planned kernel route` (beta f29327713a).** The load's kernel plan was missing three kernels that the shared MTP check uses. They are now part of the MTP plan, so shared MTP lanes run and every request gets the same text it gets alone. Broken since 0.4.2. `serve.vmm_batch` is off by default, so only setups that turned it on were affected.
+
+### Fixes: ROCm 10.2.0 (HIP 7.17)
+
+- **Fixed: Qwen4 models (Flash-Next) on ROCm 10.2.0 no longer load wrong weights or hang (#1409, beta ba0d0f3f91).** In a Qwen4 process on discrete GPUs, hipfire sets `HSA_USERPTR_FOR_PAGED_MEM=0` to keep host memory the GPU reads out of reclaim. ROCm 10.2.0 changed that setting to back such memory with SVM instead of GTT buffers. Small weight uploads (norms, biases) could then silently arrive as zeros, and the first replayed command buffer never started, so generation stopped after a few tokens with "HSA signal did not complete within 5s" and HIP error 700. hipfire now also sets `HSA_SVM_FOR_PAGED_MEM=0` wherever `HSA_USERPTR_FOR_PAGED_MEM=0` is in effect, unless you set it yourself. ROCm 10.1 and earlier ignore the variable, so nothing changes there. Thanks to @HUSRCF for the report and the device readback (#1409).
+
 ## v0.4.8 — 2026-11-25
 
 0.4.8 is a bug-fix patch release on top of 0.4.7. It backports fixes from beta for bugs that 0.4.7 users can hit; it removes nothing and changes no default numerics. Every entry names its beta commit.
