@@ -707,6 +707,14 @@ still hold it after its bench returned.
   id can tie ("The previous response was cut off…" against "I apologize…").
   The request still counts in the bound. All 48 Turn-0 answers of that route
   end at the 64-token cap.
+  Route decision (HIPF-1295): the Inkling-2-Mini routes `inkling2-ar`,
+  `inkling2-dflash2` and `inkling2-dspark` compare engine lanes with
+  `legacy-noslots` at k=1,2,3,4 on one gfx1151. `inkling2-ar` sets
+  `lane_drift_max_frac` 0.60: its off-mode lanes drift 36 to 41 of 72 k>1
+  requests, and the beta control of HIPF-1825 drifts as much (E10 37, E18 36).
+  `inkling2-dspark` sets 1.0: Björn accepted the DSpark lane drift under
+  `serve.batch_exact = off` (HIPF-1825, 2026-12-28). `inkling2-dflash2` keeps
+  the default 0.25 (0 of 72 drifted in HIPF-1825 E5).
   When an `engine-batch` arm uses an `engine-noslots` `ref`, `engine-batch` is
   the lane arm. Lane-drift allowances, lane-count, shared-gain and C1-cache
   checks apply only to that arm; the reference keeps the ordinary C1/ref checks.

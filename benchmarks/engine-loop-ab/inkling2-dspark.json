@@ -1,0 +1,57 @@
+{
+  "name": "inkling2-dspark",
+  "model": "~/.hipfire/models/inkling2-mini.mq4-xts",
+  "load": {
+    "max_seq": 8192,
+    "dflash_mode": "off",
+    "mtp_mode": "off",
+    "dspark_mode": "on"
+  },
+  "env": {
+    "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off",
+    "HIPFIRE_SERVE_BATCH_SPEC": "1"
+  },
+  "max_tokens": 64,
+  "expect_engine": true,
+  "legacy_cold": true,
+  "conc": {
+    "k": "1,2,3,4",
+    "workloads": [
+      "stateless",
+      "multiturn"
+    ],
+    "runs": 3,
+    "arms": [
+      [
+        "legacy",
+        "noslots"
+      ],
+      [
+        "engine",
+        "batch"
+      ]
+    ],
+    "ref": [
+      "legacy",
+      "noslots"
+    ],
+    "target": [
+      "legacy",
+      "noslots"
+    ],
+    "args": [
+      "--num-prompts",
+      "4",
+      "--max-tokens",
+      "128",
+      "--max-seq",
+      "8192",
+      "--spec",
+      "dspark"
+    ],
+    "ack_exact_greedy": false,
+    "require_overlap": true,
+    "lane_drift": true,
+    "lane_drift_max_frac": 1.0
+  }
+}
