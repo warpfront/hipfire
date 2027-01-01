@@ -892,6 +892,56 @@ pub fn batch_messages_are_text_chat(msg: &serde_json::Value) -> bool {
     })
 }
 
+/// Tool-capable VMM batch route message shape: absent/empty `messages`, or
+/// every entry a valid text/tool turn (`system`/`user` with string content and
+/// no non-empty `tool_calls`; `tool` with string content; `assistant` with
+/// optional array-of-objects `tool_calls` and string content, or null/absent
+/// content when `tool_calls` is non-empty). Multipart/image content stays
+/// sequential.
+pub fn batch_messages_are_tool_chat(msg: &serde_json::Value) -> bool {
+    let Some(messages) = msg.get("messages") else {
+        return true;
+    };
+    let Some(arr) = messages.as_array() else {
+        return false;
+    };
+    arr.iter().all(|m| {
+        let Some(obj) = m.as_object() else {
+            return false;
+        };
+        let Some(role) = obj.get("role").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        match role {
+            "system" | "user" => {
+                obj.get("content").is_some_and(|v| v.is_string())
+                    && !obj.get("tool_calls").is_some_and(|tc| {
+                        tc.as_array().is_some_and(|a| !a.is_empty()) || tc.is_object()
+                    })
+            }
+            "tool" => obj.get("content").is_some_and(|v| v.is_string()),
+            "assistant" => {
+                let tc_non_empty = match obj.get("tool_calls") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Array(calls)) => {
+                        if !calls.iter().all(|c| c.is_object()) {
+                            return false;
+                        }
+                        !calls.is_empty()
+                    }
+                    Some(_) => return false,
+                };
+                match obj.get("content") {
+                    Some(serde_json::Value::String(_)) => true,
+                    None | Some(serde_json::Value::Null) => tc_non_empty,
+                    Some(_) => false,
+                }
+            }
+            _ => false,
+        }
+    })
+}
+
 pub fn parse_continuous_batch_size(params: Option<&serde_json::Value>) -> usize {
     params
         .and_then(|v| v.get("continuous_batch_size"))

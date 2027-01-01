@@ -10,9 +10,9 @@
 //! per-arch routing helpers not part of `hipfire-engine`.
 
 use hipfire_engine::scheduler::{
-    is_batch_eligible, parse_continuous_batch_size, parse_serve_continuous_batch, BatchLane,
-    BatchPendingRequest, BatchSampling, BatchSamplingKey, ContinuousBatchScheduler, DaemonInbox,
-    DaemonMsg,
+    batch_messages_are_tool_chat, is_batch_eligible, parse_continuous_batch_size,
+    parse_serve_continuous_batch, BatchLane, BatchPendingRequest, BatchSampling, BatchSamplingKey,
+    ContinuousBatchScheduler, DaemonInbox, DaemonMsg,
 };
 use hipfire_engine::terminal::{
     batch_apply_terminal_control, batch_clear_all_terminals, batch_clear_terminal,
@@ -1444,4 +1444,36 @@ fn adopt_running_refuses_cohort_mismatch_and_full_scheduler() {
             promoted_progress(&kd, sampling(0.0, 1.05))
         )
         .is_none());
+}
+
+#[test]
+fn batch_messages_tool_chat_accepts_tool_cycles_and_rejects_bad_shapes() {
+    assert!(batch_messages_are_tool_chat(&serde_json::json!({})));
+    assert!(batch_messages_are_tool_chat(&serde_json::json!({
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": "done"}
+        ]
+    })));
+    // Multipart image array rejected.
+    assert!(!batch_messages_are_tool_chat(&serde_json::json!({
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    })));
+    // Assistant with null content and no tool_calls rejected.
+    assert!(!batch_messages_are_tool_chat(&serde_json::json!({
+        "messages": [{"role": "assistant", "content": null}]
+    })));
+    // Malformed tool_calls element rejected.
+    assert!(!batch_messages_are_tool_chat(&serde_json::json!({
+        "messages": [{"role": "assistant", "content": null, "tool_calls": ["bad"]}]
+    })));
+    // Unknown role rejected.
+    assert!(!batch_messages_are_tool_chat(&serde_json::json!({
+        "messages": [{"role": "developer", "content": "hi"}]
+    })));
 }

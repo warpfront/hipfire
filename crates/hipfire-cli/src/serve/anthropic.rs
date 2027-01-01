@@ -837,6 +837,7 @@ mod tests {
             Some("qwen3_5"),
             true,
             false,
+            false,
             false
         ));
     }
@@ -895,14 +896,24 @@ mod tests {
             json!({ "city": "Paris" })
         );
         assert_eq!(normalized[2]["tool_call_id"], json!("toolu_1"));
-        // Tools keep the request off the batch route, as on chat.
+        // Tools keep the request off non-tool-capable batch routes, and enter tool-capable ones.
         assert!(!crate::serve::is_batch_eligible_request(
             chat,
             None,
             Some("qwen3_5"),
             true,
             true,
+            false,
             false
+        ));
+        assert!(crate::serve::is_batch_eligible_request(
+            chat,
+            None,
+            Some("qwen4"),
+            true,
+            true,
+            false,
+            true
         ));
     }
 
