@@ -488,7 +488,7 @@ impl AttentionFamily {
         self.resolve(plan.write_key, ctx, Some(&shape))?; // arch-gate check
         if let Some(slots) = io.slots {
             self.resolve(plan.attend_key, ctx, Some(&shape))?;
-            return slot_attend(gpu, plan, io, slots, true);
+            return slot_attend(ctx, gpu, plan, io, slots, true);
         }
         if io.q.dtype == DType::Raw
             && !((plan.attend_key == KernelKey::AttnFp8E4m3KvBatchedMasked
@@ -544,7 +544,7 @@ impl AttentionFamily {
         };
         let attend_var = self.resolve(plan.attend_key, ctx, Some(&shape))?;
         if let Some(slots) = io.slots {
-            return slot_attend(gpu, plan, io, slots, false).map_err(|error| {
+            return slot_attend(ctx, gpu, plan, io, slots, false).map_err(|error| {
                 DispatchError::Hip(format!("slot attention {:?}: {error}", plan.attend_key))
             });
         }
@@ -1012,20 +1012,15 @@ fn slot_kv_write(
     }
 }
 
-/// Whether the HIPF-1793 row-exact Q8 slot route takes this attend. Opt-in
-/// behind `HIPFIRE_Q8_SLOT_ROWS_EXACT=1` (default off: the batched slotted
-/// pair keeps running). Requires the Q8 tier, no tree bias, no output gate,
+/// The row-exact slot pair requires the Q8 tier, no tree bias, no output gate,
 /// F32 Q, per-row positions, flash partials, and a geometry the row-exact
 /// pair admits (gfx1151, head_dim 128/256/512, not the gfx1151 GQA pair
 /// shape). `io.physical_cap` is one slot's capacity, uniform across slots.
-fn rows_exact_slot_route_enabled(
+fn admits_exact_q8_slots(
     gpu: &Gpu,
     plan: &crate::families::kv_tier::KvTierPlan,
     io: &AttnParams,
 ) -> bool {
-    if hipfire_config::developer_var("HIPFIRE_Q8_SLOT_ROWS_EXACT").as_deref() != Ok("1") {
-        return false;
-    }
     if SlotTier::of(plan.attend_key) != Some(SlotTier::Q8) {
         return false;
     }
@@ -1156,18 +1151,24 @@ fn slot_attend_rows_exact(
 /// position and windowed by `plan.window` on every tier: the flash tile of
 /// the tier, for one row or many.
 fn slot_attend(
+    ctx: &DispatchCtx,
     gpu: &mut Gpu,
     plan: &crate::families::kv_tier::KvTierPlan,
     io: &AttnParams,
     slots: AttnSlots,
     write_kv: bool,
 ) -> Result<(), DispatchError> {
-    // HIPF-1793 row-exact Q8 slot route (opt-in, default off): reproduces the
-    // singleton decode tile+reduce arithmetic per row over the row's own slot
-    // slab, including the ring wrap past one slot's capacity on windowed
-    // layers. The batched slotted pair below stays the default.
-    if rows_exact_slot_route_enabled(gpu, plan, io) {
-        return slot_attend_rows_exact(gpu, plan, io, slots, write_kv);
+    if ctx.exact_q8_slots
+        || hipfire_config::developer_var("HIPFIRE_Q8_SLOT_ROWS_EXACT").as_deref() == Ok("1")
+    {
+        if admits_exact_q8_slots(gpu, plan, io) {
+            return slot_attend_rows_exact(gpu, plan, io, slots, write_kv);
+        }
+        if ctx.exact_q8_slots {
+            return Err(DispatchError::Hip(
+                "unsupported row-exact Q8 slot attention".into(),
+            ));
+        }
     }
     let (tier, pos, partials) =
         validate_slot_buffers(plan, io, slots, gpu.attn_tile_size(), write_kv)?;

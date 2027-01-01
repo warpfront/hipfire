@@ -39,11 +39,25 @@ enum Sec {
     Action,
 }
 
-pub struct Cohere2MoeEmit<'a> {
-    tokenizer: &'a Tokenizer,
+/// Check the token's own bytes: a stream fragment can start with the
+/// completion of a preceding split character and hide a structural marker.
+fn is_bracketed_marker_token(tokenizer: &Tokenizer, token: u32) -> bool {
+    let bytes = tokenizer.decode_bytes(&[token]);
+    let Ok(s) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    s.len() > 4
+        && s.starts_with("<|")
+        && s.ends_with("|>")
+        && s[2..s.len() - 2]
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c == '_')
+}
+
+/// Cohere2-MoE's marker and tool-call stream state, shared by engine AR and
+/// speculative emission.
+pub struct Cohere2MoeStream {
     eos: u32,
-    // Structural marker ids (resolved from the tokenizer, with the North fixed
-    // ids as fallback — mirrors the AR loop's `mark(name, fb)`).
     mk_think0: u32,
     mk_think1: u32,
     mk_text0: u32,
@@ -63,52 +77,48 @@ pub struct Cohere2MoeEmit<'a> {
     tool_params: Vec<(String, Vec<String>)>,
     tool_calls_buf: Vec<ToolCall>,
     tool_calls_emitted: bool,
-    /// Tokens the loop must force after the current step (drained by `take_forced`).
     forced: Vec<u32>,
-    /// Incremental token → text decoder. Byte-level BPE and byte-fallback
-    /// spread one character across several tokens, so decoding per token would
-    /// surface a U+FFFD per fragment instead of the character. Holds back only
-    /// the trailing incomplete codepoint; drained in `finish`.
     text_stream: TokenTextStream,
+    eager_eos_recovery: bool,
 }
 
-/// True when a single token decodes to a bare `<|UPPER_SNAKE|>` structural
-/// marker.
-///
-/// Checked on the token's own bytes rather than on a `TokenTextStream`
-/// fragment: a fragment can carry the completion bytes of a preceding split
-/// character, whose leading char would defeat the `<|…|>` shape match. Uses
-/// `decode_bytes`, not the lossy per-token `decode(&[tok])`.
-fn is_bracketed_marker_token(tokenizer: &Tokenizer, token: u32) -> bool {
-    let bytes = tokenizer.decode_bytes(&[token]);
-    let Ok(s) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    s.len() > 4
-        && s.starts_with("<|")
-        && s.ends_with("|>")
-        && s[2..s.len() - 2]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c == '_')
+/// Speculative adapter around the reusable Cohere2-MoE stream state.
+pub struct Cohere2MoeEmit<'a> {
+    tokenizer: &'a Tokenizer,
+    stream: Cohere2MoeStream,
 }
 
-impl<'a> Cohere2MoeEmit<'a> {
-    pub fn from_ctx(ctx: SpecEmitCtx<'a>) -> Box<dyn SpecEmit + 'a> {
-        let tk = ctx.tokenizer;
-        let mark = |s: &str, fb: u32| -> u32 { tk.special_token_id(s).unwrap_or(fb) };
-        // Think-budget: reserve room for an answer; honor an explicit max_think.
-        // Byte-mirrors the AR loop's `think_reserve` / `think_budget`.
-        let max_tokens = ctx.max_tokens;
+impl Cohere2MoeStream {
+    /// Engine AR stream. On an empty-turn EOS, commit the first recovery marker
+    /// immediately and leave only subsequent markers in `take_forced`.
+    pub fn new_engine(
+        tokenizer: &Tokenizer,
+        eos: u32,
+        max_tokens: usize,
+        max_think: usize,
+        tools: Option<&[serde_json::Value]>,
+    ) -> Self {
+        Self::new(tokenizer, eos, max_tokens, max_think, tools, true)
+    }
+
+    fn new(
+        tokenizer: &Tokenizer,
+        eos: u32,
+        max_tokens: usize,
+        max_think: usize,
+        tools: Option<&[serde_json::Value]>,
+        eager_eos_recovery: bool,
+    ) -> Self {
+        let mark = |s: &str, fb: u32| -> u32 { tokenizer.special_token_id(s).unwrap_or(fb) };
         let think_reserve = (max_tokens / 4).clamp(64, 512).min(max_tokens / 2);
-        let think_budget = if ctx.max_think > 1 {
-            ctx.max_think.min(max_tokens.saturating_sub(think_reserve))
+        let think_budget = if max_think > 1 {
+            max_think.min(max_tokens.saturating_sub(think_reserve))
         } else {
             max_tokens.saturating_sub(think_reserve)
         };
-        let (known_tools, tool_params) = extract_tools(ctx.tools);
-        Box::new(Self {
-            tokenizer: tk,
-            eos: ctx.eos,
+        let (known_tools, tool_params) = extract_tools(tools);
+        Self {
+            eos,
             mk_think0: mark("<|START_THINKING|>", 255010),
             mk_think1: mark("<|END_THINKING|>", 255011),
             mk_text0: mark("<|START_TEXT|>", 255012),
@@ -130,55 +140,60 @@ impl<'a> Cohere2MoeEmit<'a> {
             tool_calls_emitted: false,
             forced: Vec::new(),
             text_stream: TokenTextStream::new(),
-        })
-    }
-
-    /// Append a `Committed` event for `token` (token-id tracking; gated to the
-    /// wire by `HIPFIRE_EMIT_TOKEN_IDS` at render). Every surfaced token gets one
-    /// so the loop's `generated` count matches the AR loop (which counts every
-    /// sampled token); the only token that does NOT is a masked EOS.
-    fn committed(&mut self, token: u32, events: &mut Vec<ClientEvent>) {
-        events.push(ClientEvent::Committed {
-            id: token,
-            idx: self.emitted_count,
-        });
-        self.emitted_count += 1;
-    }
-
-    /// Route one decoded text fragment down whichever agentic channel is
-    /// currently open. Shared by `process` and the end-of-stream flush in
-    /// `finish`, so a character that completed only at the flush lands on the
-    /// channel the turn ended on rather than being dropped — dropping it is a
-    /// silent truncation.
-    fn route(&mut self, frag: String, events: &mut Vec<ClientEvent>) {
-        match self.sec {
-            Sec::Action => self.action_buf.push_str(&frag),
-            Sec::Think => {
-                events.push(ClientEvent::Reasoning(frag));
-                self.think_count += 1;
-            }
-            Sec::Text | Sec::Pre => {
-                self.vis_buf.push_str(&frag);
-                events.push(ClientEvent::Token(frag));
-                self.emitted_visible = true;
-            }
+            eager_eos_recovery,
         }
     }
 
-    /// The shared begin/observe body: run one committed token through the marker
-    /// state machine, returning the events + any stop/forced request.
-    fn process(&mut self, token: u32) -> EmitOutcome {
-        // ── EOS, with the empty-turn guard ──
+    pub fn begin(&mut self, tokenizer: &Tokenizer, first_token: u32) -> EmitOutcome {
+        self.process(tokenizer, first_token)
+    }
+
+    pub fn observe(&mut self, tokenizer: &Tokenizer, token: u32) -> EmitOutcome {
+        self.process(tokenizer, token)
+    }
+
+    pub fn take_forced(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.forced)
+    }
+
+    pub fn finish(mut self) -> FinishSummary {
+        let mut events = Vec::new();
+        let tail = self.text_stream.flush();
+        if !tail.is_empty() {
+            self.route(tail, &mut events);
+        }
+        if !self.tool_calls_emitted {
+            let mut recovered = parse_cohere_action(&self.vis_buf);
+            snap_call_names(&mut recovered, &self.known_tools, &self.tool_params);
+            let converted = to_tool_calls(&recovered);
+            if !converted.is_empty() {
+                self.tool_calls_buf.extend(converted.iter().cloned());
+                events.push(ClientEvent::ToolCalls(converted));
+            }
+        }
+        let tool_calls = self.tool_calls_buf.len();
+        FinishSummary {
+            events,
+            finish_reason: if tool_calls > 0 { "tool_calls" } else { "stop" },
+            tool_calls,
+            visible_text: String::new(),
+            decoded_eot: false,
+            open_think: false,
+        }
+    }
+
+    fn process(&mut self, tokenizer: &Tokenizer, token: u32) -> EmitOutcome {
         if token == self.eos {
             if !self.emitted_visible && self.eos_suppressions < MAX_EOS_SUPPRESS {
-                // Reasoning-only turn ending with nothing visible: suppress the
-                // EOS and force a `<|START_TEXT|>` continuation (closing thinking
-                // first if still open). The masked EOS is NOT surfaced/counted.
                 self.eos_suppressions += 1;
                 if self.sec == Sec::Think {
                     self.forced.push(self.mk_think1);
                 }
                 self.forced.push(self.mk_text0);
+                if self.eager_eos_recovery {
+                    let replacement = self.forced.remove(0);
+                    return self.process_committed(tokenizer, replacement);
+                }
                 return EmitOutcome::held();
             }
             return EmitOutcome {
@@ -186,9 +201,11 @@ impl<'a> Cohere2MoeEmit<'a> {
                 stop: Some(StopReason::Eos),
             };
         }
+        self.process_committed(tokenizer, token)
+    }
 
+    fn process_committed(&mut self, tokenizer: &Tokenizer, token: u32) -> EmitOutcome {
         let mut events = Vec::new();
-        // ── Marker-id transitions (markers are never surfaced) ──
         if token == self.mk_think0 {
             self.sec = Sec::Think;
             self.committed(token, &mut events);
@@ -203,7 +220,6 @@ impl<'a> Cohere2MoeEmit<'a> {
             self.sec = Sec::Pre;
             self.committed(token, &mut events);
         } else if token == self.mk_act1 {
-            // End of an action block → parse + snap into tool_calls.
             let mut calls = parse_cohere_action(&self.action_buf);
             snap_call_names(&mut calls, &self.known_tools, &self.tool_params);
             let converted = to_tool_calls(&calls);
@@ -216,29 +232,16 @@ impl<'a> Cohere2MoeEmit<'a> {
             self.sec = Sec::Pre;
             self.committed(token, &mut events);
         } else {
-            // Defense-in-depth: never surface a Cohere structural marker the id
-            // state machine missed (START_OF_TURN_TOKEN, CHATBOT_TOKEN, …). The
-            // token is still committed (target advanced over it); only its emit
-            // is dropped, so a state-machine miss can never leak a marker.
-            //
-            // Tested on the token's OWN bytes, not on the stream fragment: a
-            // fragment can carry the completion bytes of a preceding split
-            // character, whose leading char would defeat the `<|…|>` match.
-            let frag = if is_bracketed_marker_token(self.tokenizer, token) {
+            let frag = if is_bracketed_marker_token(tokenizer, token) {
                 String::new()
             } else {
-                // Incremental decode with holdback — never
-                // `self.tokenizer.decode(&[token])`, which is lossy per token
-                // and splits multi-token UTF-8 into FFFD. Empty on a holdback.
-                self.text_stream.push(self.tokenizer, token)
+                self.text_stream.push(tokenizer, token)
             };
             if !frag.is_empty() {
                 self.route(frag, &mut events);
             }
             self.committed(token, &mut events);
         }
-
-        // ── Think-budget force-close (mechanism #2) ──
         if !self.think_force_closed
             && !self.emitted_visible
             && self.sec == Sec::Think
@@ -248,55 +251,65 @@ impl<'a> Cohere2MoeEmit<'a> {
             self.forced.push(self.mk_text0);
             self.think_force_closed = true;
         }
-
         EmitOutcome { events, stop: None }
+    }
+
+    fn committed(&mut self, token: u32, events: &mut Vec<ClientEvent>) {
+        events.push(ClientEvent::Committed {
+            id: token,
+            idx: self.emitted_count,
+        });
+        self.emitted_count += 1;
+    }
+
+    fn route(&mut self, frag: String, events: &mut Vec<ClientEvent>) {
+        match self.sec {
+            Sec::Action => self.action_buf.push_str(&frag),
+            Sec::Think => {
+                events.push(ClientEvent::Reasoning(frag));
+                self.think_count += 1;
+            }
+            Sec::Text | Sec::Pre => {
+                self.vis_buf.push_str(&frag);
+                events.push(ClientEvent::Token(frag));
+                self.emitted_visible = true;
+            }
+        }
+    }
+}
+
+impl<'a> Cohere2MoeEmit<'a> {
+    pub fn from_ctx(ctx: SpecEmitCtx<'a>) -> Box<dyn SpecEmit + 'a> {
+        let stream = Cohere2MoeStream::new(
+            ctx.tokenizer,
+            ctx.eos,
+            ctx.max_tokens,
+            ctx.max_think,
+            ctx.tools,
+            false,
+        );
+        Box::new(Self {
+            tokenizer: ctx.tokenizer,
+            stream,
+        })
     }
 }
 
 impl<'a> SpecEmit for Cohere2MoeEmit<'a> {
     fn begin(&mut self, first_token: u32) -> EmitOutcome {
-        self.process(first_token)
+        self.stream.begin(self.tokenizer, first_token)
     }
 
     fn observe(&mut self, token: u32) -> EmitOutcome {
-        self.process(token)
+        self.stream.observe(self.tokenizer, token)
     }
 
     fn take_forced(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.forced)
+        self.stream.take_forced()
     }
 
-    fn finish(mut self: Box<Self>) -> FinishSummary {
-        let mut events = Vec::new();
-        // Generation can stop mid-character (max_tokens reached between two
-        // byte-fallback tokens). Route the held-back tail down whichever
-        // channel was open when the turn ended, BEFORE the recovery below so
-        // it sees the complete `vis_buf`. Dropping it is a silent truncation.
-        let tail = self.text_stream.flush();
-        if !tail.is_empty() {
-            self.route(tail, &mut events);
-        }
-        // Tool-call-as-text recovery: a non-Cohere harness can prime North to
-        // write a tool-call JSON array as TEXT instead of via <|START_ACTION|>.
-        if !self.tool_calls_emitted {
-            let mut recovered = parse_cohere_action(&self.vis_buf);
-            snap_call_names(&mut recovered, &self.known_tools, &self.tool_params);
-            let converted = to_tool_calls(&recovered);
-            if !converted.is_empty() {
-                self.tool_calls_buf.extend(converted.iter().cloned());
-                events.push(ClientEvent::ToolCalls(converted));
-            }
-        }
-        let tool_calls = self.tool_calls_buf.len();
-        let finish_reason = if tool_calls > 0 { "tool_calls" } else { "stop" };
-        FinishSummary {
-            events,
-            finish_reason,
-            tool_calls,
-            visible_text: String::new(),
-            decoded_eot: false,
-            open_think: false,
-        }
+    fn finish(self: Box<Self>) -> FinishSummary {
+        self.stream.finish()
     }
 }
 
@@ -455,7 +468,49 @@ pub fn snap_call_names(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_cohere_action, snap_call_names, snap_param_name, snap_tool_name};
+    use super::{
+        parse_cohere_action, snap_call_names, snap_param_name, snap_tool_name, Cohere2MoeEmit,
+        Cohere2MoeStream,
+    };
+    use hipfire_runtime::prompt_frame::{AssistantPrefix, ThinkMode};
+    use hipfire_runtime::spec::{ClientEvent, SpecEmitCtx, StopReason};
+    use hipfire_runtime::tokenizer::Tokenizer;
+
+    fn marker_tokenizer() -> Tokenizer {
+        let json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {"<unk>": 0, "x": 1},
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|START_THINKING|>", "special": true},
+                {"id": 11, "content": "<|END_THINKING|>", "special": true},
+                {"id": 12, "content": "<|START_TEXT|>", "special": true},
+                {"id": 13, "content": "<|END_TEXT|>", "special": true},
+                {"id": 14, "content": "<|START_ACTION|>", "special": true},
+                {"id": 15, "content": "<|END_ACTION|>", "special": true}
+            ]
+        });
+        Tokenizer::from_hf_json(&json.to_string()).expect("test tokenizer")
+    }
+
+    fn spec_ctx(tokenizer: &Tokenizer) -> SpecEmitCtx<'_> {
+        SpecEmitCtx {
+            tokenizer,
+            eos: 99,
+            im_end: None,
+            tools: None,
+            enable_grammar: false,
+            stop: Vec::new(),
+            min_tokens: 0,
+            max_think: 0,
+            max_tokens: 128,
+            assistant_prefix: AssistantPrefix::Plain,
+            think_mode: ThinkMode::NonThink,
+            decoded_vocab: None,
+        }
+    }
 
     #[test]
     fn snaps_glitched_param_key() {
@@ -522,5 +577,63 @@ mod tests {
             &[("bash".to_string(), vec!["command".to_string()])],
         );
         assert_eq!(calls[0]["name"], "bash");
+    }
+
+    #[test]
+    fn engine_empty_eos_commits_first_recovery_marker_and_forces_the_rest() {
+        let tokenizer = marker_tokenizer();
+        let mut stream = Cohere2MoeStream::new_engine(&tokenizer, 99, 128, 0, None);
+        assert!(matches!(
+            stream.begin(&tokenizer, 10).events.as_slice(),
+            [ClientEvent::Committed { id: 10, .. }]
+        ));
+        let eos = stream.observe(&tokenizer, 99);
+        assert_eq!(eos.stop, None);
+        assert!(matches!(
+            eos.events.as_slice(),
+            [ClientEvent::Committed { id: 11, .. }]
+        ));
+        assert_eq!(stream.take_forced(), vec![12]);
+    }
+
+    #[test]
+    fn think_budget_closes_reasoning_before_visible_text() {
+        let tokenizer = marker_tokenizer();
+        let mut stream = Cohere2MoeStream::new_engine(&tokenizer, 99, 32, 2, None);
+        stream.begin(&tokenizer, 10);
+        stream.observe(&tokenizer, 1);
+        assert!(stream.take_forced().is_empty());
+        let last = stream.observe(&tokenizer, 1);
+        assert!(matches!(last.events.first(), Some(ClientEvent::Reasoning(s)) if s == "x"));
+        let markers = stream.take_forced();
+        assert_eq!(markers, [11, 12]);
+        for marker in markers {
+            stream.observe(&tokenizer, marker);
+        }
+        let visible = stream.observe(&tokenizer, 1);
+        assert!(matches!(visible.events.first(), Some(ClientEvent::Token(s)) if s == "x"));
+        assert!(stream.take_forced().is_empty());
+    }
+
+    #[test]
+    fn spec_empty_eos_keeps_both_recovery_markers_for_the_loop() {
+        let tokenizer = marker_tokenizer();
+        let mut emit = Cohere2MoeEmit::from_ctx(spec_ctx(&tokenizer));
+        let _ = emit.begin(10);
+        let eos = emit.observe(99);
+        assert!(eos.events.is_empty());
+        assert_eq!(eos.stop, None);
+        assert_eq!(emit.take_forced(), vec![11, 12]);
+    }
+
+    #[test]
+    fn terminal_eos_is_never_committed() {
+        let tokenizer = marker_tokenizer();
+        let mut stream = Cohere2MoeStream::new_engine(&tokenizer, 99, 128, 0, None);
+        let _ = stream.begin(&tokenizer, 12);
+        let _ = stream.observe(&tokenizer, 1);
+        let eos = stream.observe(&tokenizer, 99);
+        assert!(eos.events.is_empty());
+        assert_eq!(eos.stop, Some(StopReason::Eos));
     }
 }

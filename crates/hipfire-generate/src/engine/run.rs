@@ -358,8 +358,9 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
         .is_some_and(|drafter| ar_speculator_declines(m.arch_id, drafter))
     {
         // Inkling's next speculative prefill is cold and resets its drafter body.
-        // AR rollback only resets the target. MiniMax and LFM2's CPU n-gram
-        // drafters have no target state and take no part in a sampled AR request.
+        // AR rollback only resets the target. The MiniMax, LFM2 and Cohere2-MoE
+        // CPU n-gram drafters have no target state and take no part in a sampled
+        // AR request.
         return Err("a speculator is attached".into());
     }
     let (Some(state), Some(_)) = (m.state.as_deref_mut(), m.tokenizer.as_ref()) else {
@@ -377,7 +378,7 @@ fn load_declines(m: &mut LoadedModel, gpus: &Gpus, spec: bool) -> Result<(), Str
 
 fn ar_speculator_declines(arch_id: u32, drafter: &dyn Speculator) -> bool {
     arch_id != hipfire_arch_inkling2::ARCH_ID
-        && (!matches!(arch_id, 10 | 11) || drafter.name() != "ngram")
+        && (!matches!(arch_id, 10..=12) || drafter.name() != "ngram")
 }
 
 /// Run `body` on the daemon's device lent as the load's one-owner mesh, with
@@ -757,6 +758,7 @@ impl Job<'_> {
                         | GenerationRoute::LlamaSpec
                         | GenerationRoute::Qwen2Spec
                         | GenerationRoute::MiniMaxSpec
+                        | GenerationRoute::CohereSpec
                         | GenerationRoute::LfmSpec
                         // `generate_inkling` fitted the budget and declines a
                         // request without room for the trailer row.

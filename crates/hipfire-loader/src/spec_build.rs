@@ -321,9 +321,8 @@ pub fn build_speculator(
         // can actually sample; elsewhere it routes to AR.
         let samples = matches!(arch_id, 5 | 6);
         let mut drafter = NgramDrafter::new(min_count, block_size);
-        // Gemma 4, MiniMax and LFM2 n-gram run on engine lanes: no bigrams from
-        // other requests (Björn, HIPF-1465 D9; MiniMax HIPF-1282; LFM2 HIPF-1281).
-        if matches!(arch_id, 10 | 11 | 13) {
+        // A lane must never propose bigrams learned by another request (HIPF-1465 D9).
+        if matches!(arch_id, 10..=13) {
             drafter = drafter.request_local();
         }
         return Some(Box::new(ChainSpeculator::new(
@@ -351,14 +350,14 @@ mod tests {
     use hipfire_runtime::spec_ngram::{ChainSpeculator, NgramDrafter};
 
     #[test]
-    fn build_speculator_lfm2_minimax_gemma4_are_request_local() {
+    fn engine_lane_ngram_drafters_are_request_local() {
         let cfg = SpecLoadCfg {
             ngram_draft: Some(true),
             ngram_k: Some(12),
             ngram_min_count: Some(2),
             ..SpecLoadCfg::default()
         };
-        for arch_id in [10u32, 11, 13] {
+        for arch_id in 10u32..=13 {
             let mut spec = build_speculator(arch_id, None, None, 4096, cfg.clone())
                 .expect("ngram speculator built");
             let chain = spec

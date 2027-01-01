@@ -20,6 +20,13 @@ pub enum WindowCapture {
     Own,
 }
 
+impl WindowCapture {
+    // The store's head has a 64-row mask. A family-owned head has its own bounds.
+    fn fits_exact_epoch(&self, rows: usize) -> bool {
+        matches!(self, Self::Own) || rows <= 64
+    }
+}
+
 /// One request's draft state. The target owns KV; the store owns positions.
 pub trait LaneDrafter: Send {
     /// Take `from`'s window state: the resident request committed `position`
@@ -45,6 +52,10 @@ pub trait LaneDrafter: Send {
     /// The concrete drafter, for the family hooks of [`WindowCapture::Own`].
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
+    }
+    /// Discard predictions beyond the cursor and install the unrun template token.
+    fn replace_seed(&mut self, _position: usize, _token: u32) -> Result<()> {
+        Err("this drafter cannot resume a corrected window".into())
     }
     /// Return `[seed, drafts..]` without a target forward.
     fn draft(
@@ -177,8 +188,8 @@ impl WindowPool {
                 }
             }
         }
-        if shared && n >= 2 {
-            let first = &pool.drafters[0];
+        if pool.exact || (shared && n >= 2) {
+            let first = pool.drafters.first().ok_or("no window lanes")?;
             let count = n
                 .saturating_mul(first.max_drafts().saturating_add(1))
                 .min(64);
@@ -258,7 +269,11 @@ impl LaneStore {
             blocks.push((lane, k));
             budgets.push(k);
         }
-        let shared = pool.exact || shares_verify(self.shared(), self.exact(), blocks.len(), count);
+        let shared = if pool.exact {
+            pool.drafters[0].capture().fits_exact_epoch(count)
+        } else {
+            shares_verify(self.shared(), self.exact(), blocks.len(), count)
+        };
         let resident = family.resident_position();
         let mut windows = Vec::with_capacity(blocks.len());
         let capacity = if shared { count } else { 0 };
@@ -602,6 +617,14 @@ impl LaneStore {
 mod tests {
     use super::*;
     use crate::lane_store::{Lane, LaneAlloc, LaneBackingPolicy, LaneSlots};
+
+    #[test]
+    fn exact_verify_respects_the_store_head_limit_only() {
+        assert!(WindowCapture::Picks.fits_exact_epoch(64));
+        assert!(!WindowCapture::Picks.fits_exact_epoch(65));
+        assert!(!WindowCapture::Hidden { dim: 128 }.fits_exact_epoch(65));
+        assert!(WindowCapture::Own.fits_exact_epoch(65));
+    }
 
     #[test]
     fn rejection_and_eos_keep_the_last_emission_pending_on_its_own_lane() {

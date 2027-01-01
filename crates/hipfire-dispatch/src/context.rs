@@ -34,6 +34,8 @@ pub struct DispatchCtx {
     /// (recorded with `physical_cap`) produce the same bytes. MTP verify
     /// and every other workload keep the crossover (default `false`).
     pub verify_tile_attend: bool,
+    /// Require singleton Q8 slot arithmetic. Refuse unsupported shapes before KV writes.
+    pub exact_q8_slots: bool,
     /// Token-row count of the current batch (0 = unknown / not a batch).
     /// Lets shape-driven route choices (e.g. MoE grouped vs indexed) see
     /// the batch width without a signature change at every call site.
@@ -64,6 +66,7 @@ impl DispatchCtx {
             resources: ResourceManager::new(gpu),
             workload: DispatchWorkload::Standard,
             verify_tile_attend: false,
+            exact_q8_slots: false,
             batch_size: 0,
             cpu_wide_verify: false,
             device_id: gpu.device_id,
@@ -122,6 +125,7 @@ impl DispatchCtx {
             resources: crate::resource::ResourceManager::for_test(),
             workload: DispatchWorkload::Standard,
             verify_tile_attend: false,
+            exact_q8_slots: false,
             batch_size: 0,
             cpu_wide_verify: false,
             device_id,
