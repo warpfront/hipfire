@@ -123,6 +123,11 @@ pub fn is_exact_gfx1151(arch: &str) -> bool {
     arch == "gfx1151"
 }
 
+/// gfx1036 read back stale residuals after device sync (HIPF-2082).
+pub fn lfm3_lane_residuals_supported(arch: &str) -> bool {
+    arch != "gfx1036"
+}
+
 impl ArchCaps {
     pub fn new(arch: &str, flags: std::sync::Arc<FeatureFlags>) -> Self {
         // Atoms

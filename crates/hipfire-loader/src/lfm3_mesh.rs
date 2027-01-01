@@ -2,13 +2,15 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Text-only LFM3's singleton engine-loop family.
+//! Text-only LFM3's engine-loop family.
+mod lanes;
+pub(crate) use lanes::supports_engine_lanes;
 
 use crate::Lfm3Bundle;
 use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
-use hipfire_runtime::mesh_family::{EpochHead, EpochInput, MeshFamily};
+use hipfire_runtime::mesh_family::{EpochHead, EpochInput, LaneRows, MeshFamily, MeshLanes};
 use hipfire_runtime::mesh_split::PlannedCollective;
 use hipfire_runtime::multi_gpu::executor::{
     BoundaryIo, ForwardEpoch, MeshCheckpointId, MeshCheckpointKey, MeshRoute, MeshStepBindings,
@@ -24,7 +26,7 @@ use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{Gpu, GpuTensor};
 
 const SESSION_STRIDE: usize = 256;
-const NO_MESH: &str = "the LFM3 one-owner mesh has no band boundary or lane state";
+const NO_MESH: &str = "the LFM3 one-owner mesh has no band boundary";
 
 fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
     match gpus.devices.as_mut_slice() {
@@ -330,6 +332,11 @@ impl MeshFamily for Lfm3Bundle {
         self.state.n_tokens
     }
 
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        self.lane_state.as_ref()?;
+        Some(self)
+    }
+
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
         if prompt.is_empty() || reused >= prompt.len() {
             return Err(format!(
@@ -360,7 +367,26 @@ impl MeshFamily for Lfm3Bundle {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize> {
-        Ok(usize::from(self.state.n_tokens < prompt.len()).min(limit))
+        let position = self.state.n_tokens;
+        if position >= prompt.len() {
+            return Ok(0);
+        }
+        // Exact modes and a compacted KV keep the singleton cadence: a
+        // chunked forward is not bitwise-equal to the singleton rows, and
+        // its RoPE and KV write use absolute positions.
+        if hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off
+            || self.state.kv.compact_offset != 0
+        {
+            return Ok(1.min(limit));
+        }
+        let stop = self
+            .session()
+            .and_then(SessionDriver::next_boundary)
+            .unwrap_or(prompt.len())
+            .min(prompt.len());
+        Ok(crate::lfm3::prefill::PREFILL_CHUNK
+            .min(limit)
+            .min(stop.saturating_sub(position)))
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
@@ -386,10 +412,15 @@ impl MeshFamily for Lfm3Bundle {
     }
 
     fn prepare_epoch(&mut self, _gpus: &mut Gpus, route: MeshRoute, rows: usize) -> Result<usize> {
-        if rows != 1 || route == MeshRoute::Verify {
-            return Err("LFM3 engine epochs are singleton prefill/decode rows".into());
+        match route {
+            MeshRoute::Verify => Err("LFM3 engine epochs do not run verify rows".into()),
+            MeshRoute::Decode if rows != 1 => Err("LFM3 decode epochs are singleton rows".into()),
+            _ if rows == 0 || rows > crate::lfm3::prefill::PREFILL_CHUNK => Err(format!(
+                "LFM3 engine epoch rows {rows} outside 1..={}",
+                crate::lfm3::prefill::PREFILL_CHUNK
+            )),
+            _ => Ok(rows),
         }
-        Ok(1)
     }
 
     fn with_bindings(
@@ -397,8 +428,10 @@ impl MeshFamily for Lfm3Bundle {
         input: EpochInput<'_>,
         run: &mut dyn FnMut(&mut dyn MeshStepBindings) -> Result<()>,
     ) -> Result<()> {
-        if input.lanes.is_some() {
-            return Err("LFM3 does not support engine lanes".into());
+        if input.lanes.is_some()
+            && (input.route != MeshRoute::Decode || input.device_token.is_some())
+        {
+            return Err("LFM3 lane epochs require host-token decode rows".into());
         }
         if input.device_token.is_some() && input.route != MeshRoute::Decode {
             return Err("LFM3 device tokens are only valid on decode epochs".into());
@@ -409,6 +442,7 @@ impl MeshFamily for Lfm3Bundle {
             tokens: input.tokens,
             device_token: input.device_token,
             head: input.head,
+            lanes: input.lanes,
             prepared: None,
             ran: false,
         })
@@ -420,6 +454,7 @@ struct Lfm3MeshBindings<'a> {
     tokens: &'a [u32],
     device_token: Option<&'a GpuTensor>,
     head: Option<EpochHead<'a>>,
+    lanes: Option<LaneRows<'a>>,
     prepared: Option<ForwardEpoch>,
     ran: bool,
 }
@@ -436,15 +471,39 @@ impl Lfm3MeshBindings<'_> {
 impl MeshStepBindings for Lfm3MeshBindings<'_> {
     fn prepare_epoch(&mut self, epoch: &ForwardEpoch) -> Result<()> {
         self.prepared = None;
-        let valid = epoch.actual_rows == 1
-            && epoch.route_rows == 1
-            && self.tokens.len() == 1
-            && epoch.start_position == self.bundle.state.n_tokens
-            && epoch.start_position < self.bundle.state.max_seq
-            && epoch.route != MeshRoute::Verify
-            && (self.device_token.is_none() || epoch.route == MeshRoute::Decode)
-            && (self.device_token.is_some()
-                || (self.tokens[0] as usize) < self.bundle.config.vocab_size);
+        let valid = if let Some(lanes) = self.lanes {
+            epoch.route == MeshRoute::Decode
+                && epoch.actual_rows == self.tokens.len()
+                && epoch.route_rows == self.tokens.len()
+                && !self.tokens.is_empty()
+                && self.device_token.is_none()
+                && lanes.positions.len() == self.tokens.len()
+                && lanes
+                    .row_slot
+                    .is_some_and(|slots| slots.len() == self.tokens.len())
+                && lanes.slots.lane_capacity == self.bundle.state.max_seq
+                && lanes
+                    .positions
+                    .iter()
+                    .all(|&position| position < lanes.slots.lane_capacity)
+                && self.bundle.lane_state.is_some()
+        } else {
+            let rows = self.tokens.len();
+            epoch.actual_rows == rows
+                && epoch.route_rows == rows
+                && rows >= 1
+                && rows <= crate::lfm3::prefill::PREFILL_CHUNK
+                && epoch.start_position == self.bundle.state.n_tokens
+                && epoch.start_position + rows <= self.bundle.state.max_seq
+                && epoch.route != MeshRoute::Verify
+                && (epoch.route != MeshRoute::Decode || rows == 1)
+                && (self.device_token.is_none() || epoch.route == MeshRoute::Decode)
+                && (self.device_token.is_some()
+                    || self
+                        .tokens
+                        .iter()
+                        .all(|&t| (t as usize) < self.bundle.config.vocab_size))
+        };
         if !valid {
             return Err(format!(
                 "invalid LFM3 mesh epoch: {:?} of {} rows at {} (state at {}, capacity {})",
@@ -473,6 +532,66 @@ impl MeshStepBindings for Lfm3MeshBindings<'_> {
             return Err("the LFM3 trunk runs once, on owner 0".into());
         }
         self.ran = true;
+        if let Some(rows) = self.lanes {
+            let lane_state = self
+                .bundle
+                .lane_state
+                .as_mut()
+                .ok_or("LFM3 lane state is not staged")?;
+            return crate::lfm3::lanes::run_lane_epoch(
+                &self.bundle.config,
+                &self.bundle.weights,
+                &mut self.bundle.state,
+                lane_state,
+                gpu,
+                self.tokens,
+                &rows,
+            );
+        }
+
+        // A multi-row prompt epoch runs the chunked prefill forward. Exact
+        // modes never reach this branch: next_prompt_rows keeps their
+        // singleton cadence.
+        if epoch.route == MeshRoute::Prefill && self.tokens.len() > 1 {
+            let bundle = &mut *self.bundle;
+            if bundle.prefill_scratch.is_none() {
+                bundle.prefill_scratch = Some(crate::lfm3::prefill::PrefillScratch::new(
+                    gpu,
+                    &bundle.config,
+                    bundle.state.max_seq,
+                )?);
+            }
+            let scratch = bundle
+                .prefill_scratch
+                .as_ref()
+                .expect("prefill scratch initialized");
+            crate::lfm3::prefill::prefill_resident_chunk(
+                &bundle.config,
+                &bundle.weights,
+                &mut bundle.state,
+                scratch,
+                gpu,
+                self.tokens,
+                epoch.start_position,
+                self.head.map(|head| head.logits),
+            )?;
+            if let Some(head) = self.head {
+                if let Some(top1) = head.top1 {
+                    argmax_f32(
+                        gpu,
+                        &ArgmaxF32 {
+                            logits: head.logits,
+                            indices: top1,
+                            rows: 1,
+                            vocab: bundle.config.vocab_size,
+                        },
+                    )
+                    .map_err(|e| format!("lfm3 mesh head argmax: {e:?}"))?;
+                }
+            }
+            return Ok(());
+        }
+
         let position = epoch.start_position as u32;
         let mut readback = None;
         if let Some(previous) = self.device_token {

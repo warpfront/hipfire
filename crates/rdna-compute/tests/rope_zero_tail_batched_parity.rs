@@ -229,6 +229,36 @@ fn check_batch(gpu: &mut Gpu, g: Geometry, batch: usize, pos_offset: i32, tag: &
     let q_got = download(gpu, &q_b);
     let k_got = download(gpu, &k_b);
 
+    if batch == 4 && pos_offset != 0 {
+        // The tape fixes the offset, not the positions behind its device pointer.
+        let previous = std::mem::replace(
+            &mut gpu.replay,
+            rdna_compute::replay::ReplayController::new_manual_pm4(),
+        );
+        gpu.replay.set_forward_eligible(true);
+        write(gpu, &pos_t, &[0.0; 4]);
+        gpu.replay.begin_capture().unwrap();
+        gpu.rope_zero_tail_f32_batched(
+            &q_b, &k_b, &pos_t, g.nhq, g.nhk, g.hd, g.ra, THETA, batch, pos_offset,
+        )
+        .unwrap();
+        gpu.replay.finish_capture().unwrap();
+        gpu.hip.device_synchronize().unwrap();
+        assert_eq!(gpu.replay.recorded_launches().len(), 1);
+        write(gpu, &q_b, &q0);
+        write(gpu, &k_b, &k0);
+        gpu.hip.memcpy_htod(&pos_t.buf, &pos_bytes).unwrap();
+        gpu.replay_recorded_hip_prefix(1).unwrap();
+        gpu.hip.device_synchronize().unwrap();
+        gpu.replay = previous;
+        for (tensor, expected) in [(&q_b, &q_got), (&k_b, &k_got)] {
+            assert!(download(gpu, tensor)
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
     // Zero-tail pass-through is exact: the kernel never writes the dims
     // [ra, half) and [half + ra, hd) of each head, so the output bits there
     // must equal the input bits.

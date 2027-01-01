@@ -157,6 +157,19 @@ pub fn stage_continuous_batch(
                 && !m.engine_lanes_declined
                 && ds4_lanes_allowed
             {
+                // Each LFM3 epoch needs one row per active lane.
+                let requested = if m.arch_id == hipfire_arch_lfm3::ARCH_ID {
+                    if req.row_budget < 2 {
+                        eprintln!(
+                            "[daemon] lfm3 engine lanes refused: row_budget={} is below 2 — fallback to sequential",
+                            req.row_budget
+                        );
+                        return Ok(out);
+                    }
+                    requested.min(req.row_budget)
+                } else {
+                    requested
+                };
                 let max_seq = m.max_seq;
                 let arch_key = m.state.as_deref().map_or("unknown", |s| s.arch_key());
                 let mut speculator = m.speculator.take();

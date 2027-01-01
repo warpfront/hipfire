@@ -3321,6 +3321,109 @@ impl SessionCache {
         self.turn = None;
     }
 
+    /// Capture one prompt-boundary snapshot of state that lives outside the
+    /// resident owners — an engine lane's prompt-end state (HIPF-2257) — keyed
+    /// exactly like a resident turn's capture, so [`Self::plan_capped`] finds
+    /// it for a follow-up whose re-render diverges from the committed answer.
+    /// Lane-run turns never touch the resident owners, so the turn-driven
+    /// [`Self::capture_boundary`] never sees them. The boundary is final (the
+    /// prefill completed), so the snapshot publishes immediately instead of
+    /// waiting in `pending` for a turn commit; a refused capture (budget,
+    /// memory guard, duplicate key) is skipped like any other capture.
+    /// `parts` must describe the external state at `prompt.len()`;
+    /// `cold_exact` marks a prefill byte-equal to the singleton's (the
+    /// `MeshFamily::prefill_joint` contract).
+    pub fn capture_lane_boundary(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        parts: SnapshotParts<'_>,
+        cold_exact: bool,
+    ) -> Result<(), String> {
+        if prompt.len() < 2 {
+            return Ok(());
+        }
+        let Some(scope) = state.snapshot_scope(route) else {
+            return Ok(());
+        };
+        // The same domain `begin_started` computes for the follow-up, so the
+        // plan and the restore look the capture up under an identical key.
+        let deferred = state.deferred_prefill_marker(route, prompt.len()).is_some();
+        let domain = capture_domain(&self.prefill_domain(&scope, deferred), cold_exact);
+        let p = prompt.len();
+        let fp = prefix_fingerprint(prompt);
+        if self.present(&domain, p as u64, fp) {
+            return Ok(());
+        }
+        let SnapshotParts { meta, layout: live } = parts;
+        let fixed_bytes: Vec<usize> = live.fixed.iter().map(|part| part.bytes).collect();
+        let rows: Vec<(usize, usize)> = live
+            .rows
+            .iter()
+            .map(|stream| (stream.row_bytes, stream.rows))
+            .collect();
+        // No ancestors: a lane's rows are rewritten by the next prompt that
+        // takes the lane, so nothing below the boundary can be shared with a
+        // parent snapshot — the capture copies every row.
+        let (parent, plan) = self.plan_capture(Vec::new(), fixed_bytes, &rows);
+        debug_assert!(parent.is_none());
+        let bytes = plan.total as u64;
+        if self.pressure.is_none() && bytes > self.pool.max_bytes() {
+            return Ok(());
+        }
+        let placed = match self.pressure {
+            None => self.make_room(gpu, bytes, 0).map(|()| Tier::Device),
+            Some(_) => self.place(gpu, bytes, 0, true),
+        };
+        let dst = placed.and_then(|tier| {
+            alloc_store(gpu, tier, plan.total, self.quarantine.as_ref()).map_err(|_| "allocation")
+        });
+        let dst = match dst {
+            Ok(dst) => dst,
+            Err(_) => return Ok(()),
+        };
+        let fixed_offsets: Vec<usize> = live.fixed.iter().map(|part| part.offset).collect();
+        let copied = save_to_store(gpu, &dst, &plan.copies(&fixed_offsets), &live);
+        let host = dst.is_host();
+        let snapshot = StoredSnapshot {
+            location: dst.into(),
+            parent,
+            fixed_bytes: plan.fixed_bytes,
+            segments: plan.segments,
+            meta,
+            bytes,
+        };
+        if let Err(error) = copied {
+            self.drop_snapshot(gpu, snapshot);
+            return Err(format!("session cache: snapshot copy failed: {error}"));
+        }
+        // Publish just this key (publish_captures would drain other turns'
+        // pending captures early): mirror its insert for one entry.
+        let key = (domain, p as u64, fp);
+        let (id, displaced) = if host {
+            self.host_pool
+                .insert_unaligned(key.0.clone(), key.1, key.2, snapshot)
+        } else {
+            self.pool
+                .insert_unaligned(key.0.clone(), key.1, key.2, snapshot)
+        };
+        if id == CheckpointId::NONE {
+            return Ok(());
+        }
+        if host && !self.host_index.contains(&key) {
+            self.host_index.push(key.clone());
+        }
+        if self.children.contains_key(&key) {
+            self.pin_key(&key);
+        }
+        for snapshot in displaced {
+            self.retire(snapshot);
+        }
+        Ok(())
+    }
+
     /// Publish this turn's pool snapshots (parents before children) and
     /// nothing else: each holds its own copy of the state at a prompt
     /// boundary the prefill completed, so a client cancel after it (during
@@ -4117,6 +4220,23 @@ impl SessionDriver {
         reused > 0
             && (self.live_hit(state, prompt, route) == Some(reused)
                 || self.parked_hit(state, prompt, route) == Some(reused))
+    }
+
+    /// [`SessionCache::capture_lane_boundary`]: publish one prompt-boundary
+    /// snapshot of a turn that prefilled into an engine lane, whose state
+    /// never touched the resident owners (HIPF-2257). `parts` describes the
+    /// lane's state at `prompt.len()`; see the cache method for the contract.
+    pub fn capture_lane_boundary(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        parts: SnapshotParts<'_>,
+        cold_exact: bool,
+    ) -> Result<(), String> {
+        self.cache
+            .capture_lane_boundary(gpu, state, prompt, route, parts, cold_exact)
     }
 
     /// Start a prefill of `prompt` on `route` that skips the `reused` tokens
@@ -6245,6 +6365,83 @@ mod tests {
         driver.clear(gpu);
         gpu.free_tensor(toy.fixed).unwrap();
         gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    /// GPU: a boundary captured from state outside the resident owners (an
+    /// engine lane's prompt end, HIPF-2257) is planned and restored for a
+    /// follow-up whose re-render diverges above that boundary, byte-exact.
+    #[test]
+    fn lane_boundary_capture_serves_a_diverging_follow_up() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: session cache tests require a GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        let alloc = |gpu: &mut Gpu| {
+            (
+                gpu.alloc_tensor(&[FIXED_BYTES], DType::Raw).unwrap(),
+                gpu.alloc_tensor(&[ROW_CAPACITY * ROW_BYTES], DType::Raw)
+                    .unwrap(),
+            )
+        };
+        let (fixed, rows) = alloc(gpu);
+        let mut lane = Toy {
+            fixed,
+            rows,
+            position: 0,
+            tail_snapshot: false,
+        };
+        let (fixed, rows) = alloc(gpu);
+        let mut resident = Toy {
+            fixed,
+            rows,
+            position: 0,
+            tail_snapshot: false,
+        };
+        let one = layout([FIXED_BYTES, STRIDE * ROW_BYTES]).1 as u64;
+        let mut driver = SessionDriver::new(SessionCache::new(domain(), 16 * one));
+        // A cold prompt prefills into the lane; its prompt-end boundary is
+        // captured from the lane buffers while the resident stays untouched.
+        let turn0 = prompt(1, 2 * STRIDE);
+        lane.advance(gpu, &turn0);
+        let parts = SnapshotParts {
+            meta: (turn0.len() as u64).to_le_bytes().to_vec(),
+            layout: lane.layout(turn0.len()),
+        };
+        driver
+            .capture_lane_boundary(gpu, &lane, &turn0, AR, parts, true)
+            .unwrap();
+        assert_eq!(resident.position, 0);
+        // A follow-up extending the prompt plans the captured boundary.
+        let mut follow = turn0.clone();
+        follow.extend(prompt(2, 40));
+        assert_eq!(
+            driver.plan_capped(&resident, &follow, AR, usize::MAX),
+            turn0.len()
+        );
+        // A re-render that diverges above the boundary still plans it.
+        let mut divergent = follow.clone();
+        divergent[turn0.len()] ^= 1;
+        assert_eq!(
+            driver.plan_capped(&resident, &divergent, AR, usize::MAX),
+            turn0.len()
+        );
+        // A re-render diverging below the boundary cannot use it.
+        let mut early = follow.clone();
+        early[STRIDE / 2] ^= 1;
+        assert_eq!(driver.plan_capped(&resident, &early, AR, usize::MAX), 0);
+        // The restore is byte-exact and lands on the resident owners.
+        let reused = driver.plan(&resident, &follow, AR);
+        assert_eq!(reused, turn0.len());
+        assert!(!driver
+            .begin(gpu, &mut resident, &follow, AR, reused, false)
+            .unwrap());
+        assert_eq!(resident.position, turn0.len());
+        assert_eq!(resident.bytes(gpu), lane.bytes(gpu));
+        gpu.free_tensor(lane.fixed).unwrap();
+        gpu.free_tensor(lane.rows).unwrap();
+        gpu.free_tensor(resident.fixed).unwrap();
+        gpu.free_tensor(resident.rows).unwrap();
     }
 
     /// GPU: real captures distinguish a resident from pooled/live reuse.

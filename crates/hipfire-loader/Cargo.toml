@@ -61,6 +61,7 @@ serde_json.workspace = true
 # fn_ep_oracle (lab example) only: the MoE dump context hook, SHA-256 and the
 # Qwen4 lab head-state digest (`lab_resident_head_items`).
 [dev-dependencies]
+hip-bridge = { path = "../hip-bridge", features = ["lab"] }
 hipfire-arch-qwen4 = { path = "../hipfire-arch-qwen4", features = ["lab"] }
 sha2.workspace = true
 tempfile = "3"

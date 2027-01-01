@@ -16,6 +16,7 @@ use crate::context::DispatchCtx;
 use crate::families::fused_qkv::FusedQkvFamily;
 use crate::families::gemm::GemmFamily;
 use crate::families::gemv::WeightRef;
+use crate::pipeline::{execute_steps, ProjectLadder, ProjectOp, Step};
 use crate::types::DispatchError;
 use hip_bridge::{HipError, HipResult};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -2889,6 +2890,185 @@ pub(crate) fn execute_swiglu_ffn_batched(
     )?;
 
     Ok(())
+}
+
+/// One architecture-bound dense layer. `Mixer` stays opaque to shared dispatch.
+#[derive(Clone, Copy)]
+pub struct DenseLayerBatch<'a, Mixer> {
+    pub operator_norm: &'a GpuTensor,
+    pub post_operator_norm: Option<&'a GpuTensor>,
+    pub mixer: Mixer,
+    pub ffn_norm: &'a GpuTensor,
+    pub post_ffn_norm: Option<&'a GpuTensor>,
+    pub w1: WeightRef<'a>,
+    pub w3: WeightRef<'a>,
+    pub w2: WeightRef<'a>,
+}
+
+/// Reusable scratch for one N-row dense layer sequence.
+#[derive(Clone, Copy)]
+pub struct DenseLayerBatchScratch<'a> {
+    pub rows: usize,
+    pub hidden: usize,
+    pub eps: f32,
+    pub sandwich_norm: bool,
+    pub x: &'a GpuTensor,
+    pub mixer_input: &'a GpuTensor,
+    pub ffn_input: &'a GpuTensor,
+    pub gate: &'a GpuTensor,
+    pub up: &'a GpuTensor,
+    pub act: &'a GpuTensor,
+    pub output: &'a GpuTensor,
+    pub sandwich: &'a GpuTensor,
+    pub rotation: &'a GpuTensor,
+}
+
+/// Run the shared dense layer order around an architecture-bound mixer.
+pub fn execute_dense_layer_sequence<'a, Mixer>(
+    gpu: &mut Gpu,
+    ctx: &DispatchCtx,
+    layers: impl IntoIterator<Item = DenseLayerBatch<'a, Mixer>>,
+    scratch: DenseLayerBatchScratch<'_>,
+    mut run_mixer: impl FnMut(
+        &mut Gpu,
+        &DispatchCtx,
+        usize,
+        Mixer,
+        &GpuTensor,
+        &GpuTensor,
+    ) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError> {
+    for (layer_idx, layer) in layers.into_iter().enumerate() {
+        gpu.rmsnorm_batched(
+            scratch.x,
+            layer.operator_norm,
+            scratch.mixer_input,
+            scratch.rows,
+            scratch.hidden,
+            scratch.eps,
+        )
+        .map_err(|e| {
+            DispatchError::Hip(format!("dense layer L{layer_idx} operator norm: {e:?}"))
+        })?;
+        run_mixer(
+            gpu,
+            ctx,
+            layer_idx,
+            layer.mixer,
+            scratch.mixer_input,
+            scratch.output,
+        )?;
+        apply_dense_layer_residual(
+            gpu,
+            scratch,
+            layer.post_operator_norm,
+            "operator",
+            layer_idx,
+        )?;
+
+        gpu.rmsnorm_batched(
+            scratch.x,
+            layer.ffn_norm,
+            scratch.ffn_input,
+            scratch.rows,
+            scratch.hidden,
+            scratch.eps,
+        )
+        .map_err(|e| DispatchError::Hip(format!("dense layer L{layer_idx} ffn norm: {e:?}")))?;
+        execute_dense_layer_projection(
+            gpu,
+            ctx,
+            layer.w1,
+            scratch.ffn_input,
+            scratch.gate,
+            scratch,
+            layer_idx,
+            "ffn w1",
+        )?;
+        execute_dense_layer_projection(
+            gpu,
+            ctx,
+            layer.w3,
+            scratch.ffn_input,
+            scratch.up,
+            scratch,
+            layer_idx,
+            "ffn w3",
+        )?;
+        gpu.silu_mul_f32(scratch.gate, scratch.up, scratch.act)
+            .map_err(|e| DispatchError::Hip(format!("dense layer L{layer_idx} silu mul: {e:?}")))?;
+        execute_dense_layer_projection(
+            gpu,
+            ctx,
+            layer.w2,
+            scratch.act,
+            scratch.output,
+            scratch,
+            layer_idx,
+            "ffn w2",
+        )?;
+        apply_dense_layer_residual(gpu, scratch, layer.post_ffn_norm, "ffn", layer_idx)?;
+    }
+    Ok(())
+}
+
+fn execute_dense_layer_projection(
+    gpu: &mut Gpu,
+    ctx: &DispatchCtx,
+    weight: WeightRef<'_>,
+    input: &GpuTensor,
+    output: &GpuTensor,
+    scratch: DenseLayerBatchScratch<'_>,
+    layer: usize,
+    label: &str,
+) -> Result<(), DispatchError> {
+    execute_steps(
+        gpu,
+        ctx,
+        &[Step::Project(ProjectOp {
+            weight,
+            input,
+            output,
+            rows: scratch.rows,
+            rotation: Some(scratch.rotation),
+            ladder: ProjectLadder::Gemm,
+            residual: None,
+            grouped: None,
+        })],
+    )
+    .map_err(|e| DispatchError::Hip(format!("dense layer L{layer} {label}: {e}")))
+}
+
+fn apply_dense_layer_residual(
+    gpu: &mut Gpu,
+    scratch: DenseLayerBatchScratch<'_>,
+    norm: Option<&GpuTensor>,
+    label: &str,
+    layer: usize,
+) -> Result<(), DispatchError> {
+    let update = if scratch.sandwich_norm {
+        let weight = norm.ok_or_else(|| {
+            DispatchError::Hip(format!(
+                "dense layer L{layer} missing {label} sandwich norm"
+            ))
+        })?;
+        gpu.rmsnorm_batched(
+            scratch.output,
+            weight,
+            scratch.sandwich,
+            scratch.rows,
+            scratch.hidden,
+            scratch.eps,
+        )
+        .map_err(|e| {
+            DispatchError::Hip(format!("dense layer L{layer} {label} sandwich norm: {e:?}"))
+        })?;
+        scratch.sandwich
+    } else {
+        scratch.output
+    };
+    gpu.add_inplace_f32(scratch.x, update)
+        .map_err(|e| DispatchError::Hip(format!("dense layer L{layer} {label} residual: {e:?}")))
 }
 
 #[cfg(test)]

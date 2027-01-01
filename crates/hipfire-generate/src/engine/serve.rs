@@ -45,7 +45,7 @@ use hipfire_engine::scheduler::*;
 use hipfire_engine::terminal::*;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
-use hipfire_runtime::batch_exact::RequestClass;
+use hipfire_runtime::batch_exact::{class_row_exact, RequestClass};
 use hipfire_runtime::mesh_family::{
     DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshLanes, MeshRequest, MeshRunner,
 };
@@ -201,6 +201,15 @@ impl Live {
             self.fallback.push((step, reason.to_string()));
         }
     }
+    fn request_class(&self) -> RequestClass {
+        if self.sampler.temperature <= 0.0 {
+            RequestClass::Greedy
+        } else if self.client_seeded {
+            RequestClass::SeededSampled
+        } else {
+            RequestClass::UnseededSampled
+        }
+    }
 
     fn fallback_steps(&self) -> Vec<serde_json::Value> {
         self.fallback
@@ -279,6 +288,11 @@ enum Wire {
     Lfm2 {
         eos: Vec<u32>,
         stream: super::lfm2::Lfm2Stream,
+    },
+    /// LFM3 text AR.
+    Lfm3 {
+        eos: Vec<u32>,
+        stream: super::lfm3::Lfm3Stream,
     },
 }
 
@@ -365,6 +379,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Lfm3 { eos, stream } => {
+                let out = stream.emit(eos, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
             Wire::Maple { spec, stream } => {
                 let out = stream.emit(spec, host, token)?;
                 if out.0 != Verdict::Eos {
@@ -405,7 +426,8 @@ impl Wire {
             | Wire::Deepseek4 { .. }
             | Wire::MiniMax { .. }
             | Wire::Glimmer { .. }
-            | Wire::Lfm2 { .. } => None,
+            | Wire::Lfm2 { .. }
+            | Wire::Lfm3 { .. } => None,
         }
     }
 
@@ -418,6 +440,7 @@ impl Wire {
                 stream.finish(out, id, length)
             }
             Wire::Lfm2 { stream, .. } => stream.finish(out, id, length),
+            Wire::Lfm3 { stream, .. } => stream.finish(out, id, length),
             Wire::Maple { stream, .. } => stream.finish(out, id, length),
             Wire::Deepseek4 { stream } => stream.finish(out, id, length),
             Wire::Glimmer { stream, .. } => Ok(stream.finish(out, id, length)),
@@ -490,7 +513,7 @@ impl Wire {
             Wire::Deepseek4 { .. } => {
                 done["drafter"] = "ar".into();
             }
-            Wire::MiniMax { .. } | Wire::Lfm2 { .. } => {
+            Wire::MiniMax { .. } | Wire::Lfm2 { .. } | Wire::Lfm3 { .. } => {
                 done["tok_s"] = done["decode_tok_s"].clone();
                 done["total_ms"] = ((metrics.total_ms * 10.0).round() / 10.0).into();
             }
@@ -566,6 +589,21 @@ fn drain_forward(runner: &mut MeshRunner, gpus: &mut Gpus, site: &str) -> Result
     gpus.devices[0].quarantine_retained_replay_owners(&reason);
     runner.quarantine(gpus, reason.clone());
     Err(reason)
+}
+
+fn drain_failed_lanes(
+    route: GenerationRoute,
+    arch: &str,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+) {
+    if matches!(
+        route,
+        GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
+    ) || (route == GenerationRoute::LfmAr && arch == "lfm3")
+    {
+        let _ = drain_forward(runner, gpus, "lane");
+    }
 }
 
 /// One tick's view of the model, the devices and the requests.
@@ -863,6 +901,7 @@ impl Driver {
             GenerationRoute::GlimmerAr => {
                 super::glimmer::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::LfmAr if m.arch_id == 26 => super::lfm3::render_request(m, &req),
             GenerationRoute::LfmAr | GenerationRoute::LfmSpec => {
                 super::lfm2::render_lfm2_request(m, &req)
             }
@@ -877,6 +916,7 @@ impl Driver {
             GenerationRoute::Deepseek4Ar => super::deepseek4::render_request(m, &req),
             _ => crate::fn_batch::render_request(m, &req),
         };
+
         let (prompt, started_in_think) = match rendered {
             Ok(rendered) => rendered,
             Err((message, class)) => {
@@ -1003,6 +1043,15 @@ impl Driver {
                 eos: state.eos_ids(),
                 stream: PlainStream::new_minimax(started_in_think),
             }
+        } else if request_route == GenerationRoute::LfmAr && m.arch_id == 26 {
+            let (eos, stream) = match super::lfm3::lane_wire(m, &req) {
+                Ok(wire) => wire,
+                Err((message, class)) => {
+                    refuse(sched, stdout, &message, class);
+                    return Ok(());
+                }
+            };
+            Wire::Lfm3 { eos, stream }
         } else if request_route == GenerationRoute::LfmAr {
             let Some(state) = m.state.as_deref() else {
                 refuse(sched, stdout, "LFM2 bundle missing", "validation");
@@ -1354,6 +1403,7 @@ impl Driver {
                             &live.history,
                             fed,
                             None,
+                            &|record: &LaneRecord| record_needed(&self.lives, record),
                         )
                     }
                     _ => {
@@ -1380,6 +1430,7 @@ impl Driver {
                 }
                 continue;
             }
+            let request_class = live.request_class();
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
             let repeated = m
                 .state
@@ -1419,6 +1470,7 @@ impl Driver {
                                 gpus,
                                 record,
                                 speculator.as_deref_mut().filter(|_| live.spec.is_some()),
+                                &|record: &LaneRecord| record_needed(&self.lives, record),
                             ) {
                                 self.poisoned = true;
                                 let error =
@@ -1430,7 +1482,17 @@ impl Driver {
                     }
                     self.core.release_resident();
                 }
-                _ if keeps_records && !live.invalidated => runner.records.push(record),
+                _ if keeps_records
+                    && !live.invalidated
+                    && (self.route != GenerationRoute::LfmAr
+                        || m.arch_id != 26
+                        || retain_lfm3_record(
+                            hipfire_config::qwen4_lane_row_exact(),
+                            request_class,
+                        )) =>
+                {
+                    runner.records.push(record);
+                }
                 _ => {
                     if let Some(lanes) = lanes_of(m) {
                         lanes.free_lane(live.tag);
@@ -2186,16 +2248,37 @@ fn cancel_lane(
     }
 }
 
-/// Free a lane for a park when none is free: the oldest record gives its
-/// lane up. `false`: none is free and no record holds one.
-fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
+/// Whether an unfinished request's prompt continues `record`: it must
+/// find that record when it begins, so an eviction may not take its lane
+/// ([`make_room`]). A request that already began consumed its record at
+/// the reuse plan, so only queued requests and requests that began on a
+/// longer resident continuation still name one. Finished requests (their
+/// terminal waits for the client) name none.
+fn record_needed(lives: &[Option<Live>], record: &LaneRecord) -> bool {
+    lives.iter().flatten().any(|live| {
+        live.held.is_none()
+            && continued_record(std::slice::from_ref(record), &live.prompt).is_some()
+    })
+}
+
+/// Free a lane for a park when none is free: the oldest record no
+/// unfinished request continues gives its lane up. `needed` names the
+/// records a queued or running request's prompt still continues; such a
+/// request must find its record when it begins, so an eviction may not
+/// take its lane (HIPF-2257). `false`: none is free and every record is
+/// still needed.
+fn make_room(
+    lanes: &mut dyn MeshLanes,
+    records: &mut Vec<LaneRecord>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
+) -> bool {
     if lanes.free_lanes() > 0 {
         return true;
     }
-    if records.is_empty() {
+    let Some(at) = records.iter().position(|record| !needed(record)) else {
         return false;
-    }
-    lanes.free_lane(records.remove(0).tag);
+    };
+    lanes.free_lane(records.remove(at).tag);
     true
 }
 
@@ -2222,15 +2305,22 @@ fn committed_record(
     }
 }
 
+/// LFM3 records can continue only when their request class is row-exact in this mode.
+fn retain_lfm3_record(mode: hipfire_config::LaneRowExact, class: RequestClass) -> bool {
+    mode == hipfire_config::LaneRowExact::Off || class_row_exact(mode, class)
+}
+
 /// Keep the resident conversation that just committed as a
 /// lane record; without room it stays the resident live state alone.
 /// `drafter`: a speculative request's, whose state a window lane takes.
+/// `needed`: records an eviction may not take ([`make_room`]).
 fn keep_record(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
     record: LaneRecord,
     drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<(), String> {
     if park_record(
         lanes,
@@ -2240,6 +2330,7 @@ fn keep_record(
         &record.tokens,
         record.tokens.len(),
         drafter,
+        needed,
     )? {
         runner.records.push(record);
     }
@@ -2249,7 +2340,8 @@ fn keep_record(
 /// Move the drained resident state into a conversation record that keeps
 /// its first `keep` tokens of `ran`. The record never decodes, so its seed is
 /// never run. The caller must quarantine the load after an unattested
-/// transfer or drafter reset.
+/// transfer or drafter reset. `needed`: records an eviction may not take
+/// ([`make_room`]).
 fn park_record(
     lanes: &mut dyn MeshLanes,
     gpus: &mut Gpus,
@@ -2258,8 +2350,10 @@ fn park_record(
     ran: &[u32],
     keep: usize,
     mut drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<bool, String> {
-    if !lanes.can_park_record(ran.len(), keep, drafter.as_deref_mut()) || !make_room(lanes, records)
+    if !lanes.can_park_record(ran.len(), keep, drafter.as_deref_mut())
+        || !make_room(lanes, records, needed)
     {
         return Ok(false);
     }
@@ -2505,6 +2599,7 @@ fn release_cancelled(
     history: &[u32],
     fed: usize,
     mut request: Option<MeshRequest>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<(), String> {
     // Inside its prompt the state holds the prompt rows it ran. Past it, a
     // speculative state sits at its window's seed (`fed`); an AR run counts
@@ -2526,6 +2621,7 @@ fn release_cancelled(
             ran,
             &mut request,
             drafter,
+            needed,
         )
     });
     if let Some(parked) = parked {
@@ -2567,9 +2663,11 @@ fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
 /// ([`cancel_lane`]), so another conversation's turn on the resident state
 /// does not drop it. `None`: the request did not move to a lane. The caller
 /// tries `keep_fed` for speculative requests, then rolls back if it cannot
-/// keep the state. If all lanes were full, a park refused after `make_room`
-/// can still cost the oldest record; a cold prompt without a mark never
-/// costs one (its prefix is worth less than a committed turn).
+/// keep the state. If all lanes were full, `make_room` frees the oldest
+/// record no unfinished request continues; a park that finds none gives
+/// up ([`park_record`] returns `false`) and the state stays resident. A
+/// cold prompt without a mark never costs a record (its prefix is worth
+/// less than a committed turn).
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
@@ -2581,12 +2679,22 @@ fn park_cancelled(
     ran: &[u32],
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Option<Result<(), String>> {
     let keep = cancelled_keep(lanes, ran)?;
     if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
-    match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
+    match park_record(
+        lanes,
+        gpus,
+        &mut runner.records,
+        tag,
+        ran,
+        keep,
+        drafter,
+        needed,
+    ) {
         Ok(true) => {}
         Ok(false) => return None,
         Err(error) => return Some(Err(error)),
@@ -3074,6 +3182,7 @@ impl TickBatch for Ctx<'_> {
                             history,
                             fed,
                             live.request,
+                            &|record: &LaneRecord| record_needed(self.lives, record),
                         )
                     }
                     // A failed speculative request: target and drafter reset.
@@ -3691,14 +3800,19 @@ impl Batch for Ctx<'_> {
         let BatchLane::Running(lane) = &self.sched.lanes[idx] else {
             return Err("a parked request's lane is not running".into());
         };
-        let live = self.lives[idx]
-            .as_mut()
-            .ok_or("park of a missing request")?;
+        if self.lives[idx].is_none() {
+            return Err("park of a missing request".into());
+        }
         let lanes = self
             .state
             .engine_lanes()
             .ok_or("the load staged no engine lanes")?;
-        make_room(lanes, &mut self.runner.records);
+        make_room(lanes, &mut self.runner.records, &|record: &LaneRecord| {
+            record_needed(self.lives, record)
+        });
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
         if let Err(error) = lanes.park(
             self.gpus,
             live.tag,
@@ -3795,8 +3909,21 @@ impl Batch for Ctx<'_> {
         if lanes.free_lanes() + self.runner.records.len() < idxs.len() {
             return Ok(None);
         }
-        while lanes.free_lanes() < idxs.len() && !self.runner.records.is_empty() {
-            lanes.free_lane(self.runner.records.remove(0).tag);
+        // Records an unfinished request's prompt continues keep their lane:
+        // that request must find its record when it begins (HIPF-2257).
+        let needed = |record: &LaneRecord| record_needed(self.lives, record);
+        let evictable = self.runner.records.iter().filter(|r| !needed(r)).count();
+        if lanes.free_lanes() + evictable < idxs.len() {
+            return Ok(None);
+        }
+        while lanes.free_lanes() < idxs.len() {
+            let at = self
+                .runner
+                .records
+                .iter()
+                .position(|record| !needed(record))
+                .expect("the evictable count covers the picked prompts");
+            lanes.free_lane(self.runner.records.remove(at).tag);
         }
         let prompts: Vec<(u64, &[u32], usize)> = idxs
             .iter()
@@ -3892,23 +4019,25 @@ impl Batch for Ctx<'_> {
             return Err("a parked speculative request was not at a window boundary".into());
         }
         let remaining = run.remaining();
-        let live = self.lives[idx]
-            .as_mut()
-            .ok_or("park of a missing request")?;
-        let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
-        let request_class = if live.sampler.temperature <= 0.0 {
-            RequestClass::Greedy
-        } else if live.client_seeded {
-            RequestClass::SeededSampled
-        } else {
-            RequestClass::UnseededSampled
-        };
+        if self.lives[idx].is_none() {
+            return Err("park of a missing request".into());
+        }
+        if run.draft.is_none() {
+            return Err("a window lane needs a drafter".into());
+        }
         let lanes = self
             .state
             .mesh_family()
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
-        make_room(lanes, &mut self.runner.records);
+        make_room(lanes, &mut self.runner.records, &|record: &LaneRecord| {
+            record_needed(self.lives, record)
+        });
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
+        let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
+        let request_class = live.request_class();
         let rearm = !lanes.tapes_follow_states();
         if let Err(error) = lanes.park_window(
             self.gpus,
@@ -3945,12 +4074,12 @@ impl Batch for Ctx<'_> {
                 let live = self.live(idx);
                 let pick = if !logits {
                     LanePick::Top1
-                } else if live.sampler.temperature <= 0.0 {
-                    LanePick::GreedyLogits
-                } else if live.client_seeded {
-                    LanePick::SeededLogits
                 } else {
-                    LanePick::SampledLogits
+                    match live.request_class() {
+                        RequestClass::Greedy => LanePick::GreedyLogits,
+                        RequestClass::SeededSampled => LanePick::SeededLogits,
+                        RequestClass::UnseededSampled => LanePick::SampledLogits,
+                    }
                 };
                 (live.tag, token, pick)
             })
@@ -3965,9 +4094,10 @@ impl Batch for Ctx<'_> {
         let outs = if matches!(
             self.route,
             GenerationRoute::Deepseek4Ar | GenerationRoute::Qwen4Ar
-        ) {
+        ) || (self.route == GenerationRoute::LfmAr && self.state.arch_key() == "lfm3")
+        {
             outs.inspect_err(|_| {
-                let _ = drain_forward(self.runner, gpus, "lane");
+                drain_failed_lanes(self.route, self.state.arch_key(), self.runner, gpus);
             })
         } else {
             drain_raon_partial_submission(self.route, outs, self.runner, gpus, "lane")
@@ -4480,6 +4610,17 @@ mod tests {
             continued_record(&records, &[10, 11, 12, 198, 198, 20]),
             Some((0, 5))
         );
+    }
+    #[test]
+    fn lfm3_lane_record_retention_drops_only_nonexact_sampled_state() {
+        use hipfire_config::LaneRowExact::{Greedy as ExactGreedy, GreedySeeded, Off};
+        use RequestClass::{Greedy, SeededSampled, UnseededSampled};
+
+        assert!(retain_lfm3_record(Off, UnseededSampled));
+        assert!(retain_lfm3_record(ExactGreedy, Greedy));
+        assert!(!retain_lfm3_record(ExactGreedy, SeededSampled));
+        assert!(retain_lfm3_record(GreedySeeded, SeededSampled));
+        assert!(!retain_lfm3_record(GreedySeeded, UnseededSampled));
     }
 
     #[test]
@@ -5135,6 +5276,114 @@ mod tests {
         assert_eq!(keep(1792, Some(16), 1792), Some(1792));
         assert_eq!(keep(1792, Some(1), 1792), Some(1792));
         assert_eq!(keep(1792, Some(512), 2000), Some(1792));
+    }
+
+    /// Lanes that record the tags `free_lane` frees; `free` lanes are free.
+    struct RoomLanes {
+        free: usize,
+        freed: Vec<u64>,
+    }
+    impl MeshLanes for RoomLanes {
+        fn lane_capacity(&self) -> usize {
+            2
+        }
+        fn free_lanes(&self) -> usize {
+            self.free
+        }
+        fn lane_rows(&self) -> usize {
+            2
+        }
+        fn park(
+            &mut self,
+            _: &mut Gpus,
+            _: u64,
+            _: &[u32],
+            _: &[u32],
+            _: u32,
+            _: usize,
+        ) -> Result<(), LaneTransferError> {
+            unreachable!()
+        }
+        fn unpark(
+            &mut self,
+            _: &mut Gpus,
+            _: u64,
+            _: &[u32],
+            _: Option<&mut dyn Speculator>,
+        ) -> Result<(), LaneTransferError> {
+            unreachable!()
+        }
+        fn step_lanes(
+            &mut self,
+            _: &mut Gpus,
+            _: &[(u64, u32, LanePick)],
+        ) -> Result<Vec<DecodeOut>, String> {
+            unreachable!()
+        }
+        fn free_lane(&mut self, tag: u64) {
+            self.freed.push(tag);
+            self.free += 1;
+        }
+    }
+
+    fn record(tag: u64, prompt: &[u32], tokens: &[u32]) -> LaneRecord {
+        LaneRecord {
+            tag,
+            required: prompt.len(),
+            tokens: tokens.to_vec(),
+            prompt_len: prompt.len(),
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
+        }
+    }
+
+    #[test]
+    fn make_room_spares_the_record_a_queued_prompt_continues() {
+        // The oldest record (tag 1) is continued by a queued follow-up
+        // ([1, 2, 3, 7] extends its [1, 2] prompt through the answer token
+        // 3); the newer one (tag 2) is not. HIPF-2257: an eviction that
+        // took tag 1 cost the follow-up every cached token.
+        let continued = record(1, &[1, 2], &[1, 2, 3]);
+        let spare = record(2, &[4, 5], &[4, 5, 6]);
+        let follow_up_continues = |record: &LaneRecord| {
+            continued_record(std::slice::from_ref(record), &[1, 2, 3, 7]).is_some()
+        };
+        assert!(follow_up_continues(&continued));
+        assert!(!follow_up_continues(&spare));
+
+        let mut lanes = RoomLanes {
+            free: 0,
+            freed: Vec::new(),
+        };
+        let mut records = vec![continued, spare];
+        assert!(make_room(&mut lanes, &mut records, &follow_up_continues));
+        assert_eq!(
+            lanes.freed,
+            vec![2],
+            "the unneeded record gives its lane up"
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tag, 1, "the continued record keeps its lane");
+
+        // Every record needed: no eviction, the park gives up instead.
+        let mut lanes = RoomLanes {
+            free: 0,
+            freed: Vec::new(),
+        };
+        let mut records = vec![record(1, &[1, 2], &[1, 2, 3])];
+        let all_needed = |_: &LaneRecord| true;
+        assert!(!make_room(&mut lanes, &mut records, &all_needed));
+        assert!(lanes.freed.is_empty());
+        assert_eq!(records.len(), 1);
+
+        // A free lane needs no eviction at all.
+        let mut lanes = RoomLanes {
+            free: 1,
+            freed: Vec::new(),
+        };
+        let mut records = vec![record(1, &[1, 2], &[1, 2, 3])];
+        assert!(make_room(&mut lanes, &mut records, &all_needed));
+        assert!(lanes.freed.is_empty());
+        assert_eq!(records.len(), 1);
     }
 
     #[test]
@@ -6017,6 +6266,53 @@ mod tests {
         assert_eq!(tick, Some((128, start)));
     }
 
+    #[test]
+    #[ignore = "requires a HIP device; deliberately quarantines it for this process"]
+    fn lfm3_failed_lane_drain_quarantines_after_state_write() {
+        let mut gpus = Gpus::single(rdna_compute::Gpu::init().unwrap(), 1);
+        let mut runner = MeshRunner::new(gpus.mesh.clone()).unwrap();
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let mut model =
+            LoadedModel::skeleton(26, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        model.state = Some(Box::new(lane_admission::StubModel {
+            has_mesh: true,
+            bounds: None,
+            supports_mixed: false,
+            admits_mixed: false,
+            arch: "lfm3",
+        }));
+        let mut sched = ContinuousBatchScheduler::new(1, 128);
+        let mut lives = Vec::new();
+        let mut stdout = std::io::stdout();
+        let mut sep_prefill_tick = None;
+        let mut slices = Slices::default();
+        let error = {
+            let mut ctx = Ctx::of(
+                &mut lives,
+                128,
+                GenerationRoute::LfmAr,
+                &mut sched,
+                &mut model,
+                &mut runner,
+                &mut gpus,
+                &mut stdout,
+                &mut sep_prefill_tick,
+                &mut slices,
+            )
+            .unwrap();
+            ctx.step_lanes(&[]).err().expect("injected lane failure")
+        };
+        assert!(error.contains("injected launch failure"), "{error}");
+        let reason = runner.quarantined().unwrap();
+        assert!(
+            reason.contains("lane drain:") && reason.contains("injected sync failure"),
+            "{reason}"
+        );
+        assert!(gpus.devices[0].quarantined().is_some());
+    }
+
     mod lane_admission {
         use super::*;
         use hipfire_dispatch::pipeline::step_graph::StepGraph;
@@ -6032,6 +6328,7 @@ mod tests {
             pub(super) bounds: Option<(usize, usize)>,
             pub(super) supports_mixed: bool,
             pub(super) admits_mixed: bool,
+            pub(super) arch: &'static str,
         }
 
         impl MeshLanes for StubModel {
@@ -6073,14 +6370,36 @@ mod tests {
             }
             fn step_lanes(
                 &mut self,
-                _: &mut Gpus,
+                gpus: &mut Gpus,
                 _: &[(u64, u32, LanePick)],
             ) -> Result<Vec<DecodeOut>, String> {
-                Err("lane submission".into())
+                if self.arch == "lfm3" {
+                    let gpu = &mut gpus.devices[0];
+                    const WIDTH: usize = 2048;
+                    let state = gpu.zeros(&[WIDTH], rdna_compute::DType::F32).unwrap();
+                    let update = gpu.upload_f32(&[2.0; WIDTH], &[WIDTH]).unwrap();
+                    gpu.memcpy_dtod_at_auto(
+                        &state.buf,
+                        0,
+                        &update.buf,
+                        0,
+                        WIDTH * std::mem::size_of::<f32>(),
+                    )
+                    .unwrap();
+                    hip_bridge::arm_hip_fault("launch", 1);
+                    let error = gpu.add_inplace_f32(&state, &update).unwrap_err();
+                    assert!(format!("{error:?}").contains("injected launch failure"));
+                    hip_bridge::arm_hip_fault("sync", 1);
+                    Err(format!("{error:?}"))
+                } else {
+                    Err("lane forward failed".into())
+                }
             }
+
             fn trim_window(&mut self, _: &mut Gpus, _: u64, _: usize) -> Result<(), String> {
                 Err("trim submission".into())
             }
+
             fn free_lane(&mut self, _: u64) {}
         }
 
@@ -6186,7 +6505,7 @@ mod tests {
                 16
             }
             fn arch_key(&self) -> &'static str {
-                "stub"
+                self.arch
             }
             fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
                 None
@@ -6221,6 +6540,7 @@ mod tests {
                 bounds: None,
                 supports_mixed: false,
                 admits_mixed: false,
+                arch: "stub",
             }));
             model
         }
@@ -6435,6 +6755,7 @@ mod tests {
                 bounds: None,
                 supports_mixed: false,
                 admits_mixed: false,
+                arch: "stub",
             }));
             let mut sched = ContinuousBatchScheduler::new(2, 128);
             let mut stdout = std::io::stdout();
@@ -6633,6 +6954,7 @@ mod tests {
             bounds: Some((64, 256)),
             supports_mixed: true,
             admits_mixed: true,
+            arch: "stub",
         };
         assert!(supports_mixed_for_state(
             GenerationRoute::Gemma4Ar,
@@ -6674,6 +6996,7 @@ mod tests {
             bounds: None,
             supports_mixed: false,
             admits_mixed: true,
+            arch: "stub",
         };
         assert!(!supports_mixed_for_state(
             GenerationRoute::Qwen4Ar,
@@ -6722,6 +7045,7 @@ mod tests {
             bounds: Some((64, 256)),
             supports_mixed: true,
             admits_mixed: false,
+            arch: "stub",
         };
         assert!(!supports_mixed_for_state(
             GenerationRoute::Gemma4Ar,

@@ -780,7 +780,7 @@ impl RequestRun {
         self
     }
 
-    /// MiniMax AR and LFM2 AR sample as their singleton routes: xorshift64* and nucleus.
+    /// MiniMax and LFM AR sample as their singleton engine routes: xorshift64* and nucleus.
     fn with_route(mut self, route: crate::ar::GenerationRoute, seed: u32) -> Self {
         if matches!(
             route,
@@ -2487,22 +2487,30 @@ mod tests {
     }
 
     #[test]
-    fn minimax_preserves_the_legacy_seed_and_nucleus_stream() {
+    fn minimax_and_lfm_ar_preserve_the_request_seed_and_nucleus_stream() {
         use hipfire_arch_deepseek4::sampling::{sample_token, Xorshift};
-        for seed in [0, 37] {
-            let config = SamplerConfig {
-                temperature: 0.8,
-                top_p: 0.9,
-                top_k: Some(1),
-                ..greedy()
-            };
-            let mut run = RequestRun::new(1, 0, 16, config, seed)
-                .with_route(crate::ar::GenerationRoute::MiniMaxAr, seed);
-            let mut legacy = Xorshift::new(seed.into());
-            for _ in 0..16 {
-                let mut row = [0.1, 0.2, 0.3, 0.4];
-                let expected = sample_token(&row, 0.8, 0, 0.9, &mut legacy);
-                assert_eq!(run.sample(&mut row, &[]), expected);
+        for route in [
+            crate::ar::GenerationRoute::MiniMaxAr,
+            crate::ar::GenerationRoute::LfmAr,
+        ] {
+            for seed in [0, 37] {
+                let config = SamplerConfig {
+                    temperature: 0.8,
+                    top_p: 0.9,
+                    top_k: Some(1),
+                    ..greedy()
+                };
+                let mut run = RequestRun::new(1, 0, 16, config, seed).with_route(route, seed);
+                let mut legacy = Xorshift::new(seed.into());
+                for _ in 0..16 {
+                    let mut row = [0.1, 0.2, 0.3, 0.4];
+                    let expected = sample_token(&row, 0.8, 0, 0.9, &mut legacy);
+                    assert_eq!(
+                        run.sample(&mut row, &[]),
+                        expected,
+                        "{route:?}, seed={seed}"
+                    );
+                }
             }
         }
     }

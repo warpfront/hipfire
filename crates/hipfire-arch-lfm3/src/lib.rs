@@ -35,7 +35,9 @@
 pub mod arch;
 pub mod config;
 pub mod forward;
+pub mod lanes;
 pub mod lfm3;
+pub mod prefill;
 pub mod spec_impl;
 
 pub use arch::Lfm3;

@@ -1029,6 +1029,10 @@ pub struct Lfm3Bundle {
     pub(crate) session: Option<hipfire_runtime::session_cache::SessionDriver>,
     pub(crate) token_readback: Option<rdna_compute::sampling::TokenReadback>,
     pub(crate) last_device_token: Option<u32>,
+    pub(crate) lane_store: Option<hipfire_runtime::lane_store::LaneStore>,
+    pub(crate) lane_state: Option<lfm3::lanes::LaneState>,
+    /// Lazy scratch of the chunked prefill forward (engine loop only).
+    pub(crate) prefill_scratch: Option<lfm3::prefill::PrefillScratch>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1076,6 +1080,19 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
             .as_ref()
             .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
     }
+    /// The follow-up render repeats the turn's whole prompt: the chat
+    /// template renders each message on its own, so the re-sent history
+    /// starts with the same tokens. The answer tokens after it can
+    /// re-render differently (prior reasoning dropped, BPE not
+    /// bijective), so a lane record match needs only the prompt and
+    /// extends by the common prefix of what follows
+    /// ([`hipfire_runtime::prefix::continuation`]). Without this a record
+    /// demands the whole committed turn, a diverging re-render matches
+    /// nothing, and the follow-up loses every cached token once another
+    /// request takes the resident state (HIPF-2257).
+    fn record_required(&self, prompt: &[u32]) -> Option<usize> {
+        self.is_text_only().then_some(prompt.len())
+    }
     fn session_commit(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.commit();
@@ -1090,6 +1107,34 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
         Some(self)
     }
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        self.lane_store.as_ref().map(|store| store.sampled())
+    }
+    fn engine_lanes_exact(
+        &self,
+        row_budget: usize,
+    ) -> Option<hipfire_runtime::batch_exact::ExactAck> {
+        self.lane_store
+            .as_ref()
+            .map(|store| store.rows_exact(row_budget.min(store.capacity())))
+    }
+    fn stage_engine_lanes(
+        &mut self,
+        gpu: &mut rdna_compute::Gpu,
+        n: usize,
+        sampled: bool,
+        drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> Option<Result<(), String>> {
+        if !self.is_text_only()
+            || !rdna_compute::arch_caps::lfm3_lane_residuals_supported(&gpu.arch)
+            || !crate::lfm3_mesh::supports_engine_lanes(&self.weights)
+        {
+            return None;
+        }
+        Some(hipfire_runtime::lane_store::stage_lanes(
+            self, gpu, n, sampled, drafter,
+        ))
+    }
     fn free_gpu(self: Box<Self>, gpu: &mut rdna_compute::Gpu) {
         let mut b = *self;
         if let Some(mut session) = b.session.take() {
@@ -1103,6 +1148,13 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
                 std::mem::forget(b);
                 return;
             }
+        }
+        hipfire_runtime::lane_store::LaneStateFamily::free_lane_state(&mut b, gpu);
+        if let Some(store) = b.lane_store {
+            store.free_gpu(gpu);
+        }
+        if let Some(scratch) = b.prefill_scratch.take() {
+            scratch.free_gpu(gpu);
         }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);
