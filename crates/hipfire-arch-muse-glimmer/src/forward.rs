@@ -796,8 +796,8 @@ fn decode_step_capture_impl(
     body
 }
 
-/// True iff a `Some(logits_out)` request can be served (Q8/F32/BF16 lm_head).
-/// Mirrors the exact condition used inside the function below.
+/// True iff the LM head runs one batched GEMM over all rows (Q8/F32/BF16
+/// lm_head); every other head runs the decode head per row.
 pub fn glimmer_batched_logits_available(cfg: &GlimmerConfig, weights: &GlimmerWeights) -> bool {
     let _ = cfg;
     weights.lm_head.gpu_dtype == DType::Q8_0
@@ -814,8 +814,7 @@ pub fn glimmer_batched_logits_available(cfg: &GlimmerConfig, weights: &GlimmerWe
 /// Q8 vs per-row flip that halved tau on the Q8-head artifact).
 ///
 /// `logits_out`: when `Some`, receives `batch * cfg.vocab_size` f32 target
-/// logits in row-major [pos][vocab] order. Q8/F32/BF16 lm_head only; returns Err if
-/// `Some` is passed while the batched path is unavailable.
+/// logits in row-major [pos][vocab] order, from whichever head path ran.
 pub fn glimmer_lm_head_picks(
     gpu: &mut Gpu,
     cfg: &GlimmerConfig,
@@ -878,12 +877,6 @@ pub fn glimmer_lm_head_device(
         ));
     }
     let batched = glimmer_batched_logits_available(cfg, weights);
-    if logits_out.is_some() && !batched {
-        return Err(format!(
-            "glimmer lm_head_device: logits_out requires a Q8/F32/BF16 lm_head (lm_head dtype {:?})",
-            weights.lm_head.gpu_dtype
-        ));
-    }
     let ctx = DispatchCtx::new(gpu);
     let lm_head = weights.lm_head.dispatch_ref();
     let argmax_view = argmax_batch.sub_offset(0, batch);
@@ -928,6 +921,10 @@ pub fn glimmer_lm_head_device(
         // Re-streams lm_head B times. Vocab-width MQ4 batched GEMM stays off:
         // the gfx12 path faults at this output width (same as gemma4). Each
         // row's argmax lands in argmax_batch[i]; one D2H after the loop.
+        if let Some(sink) = logits_out.as_mut() {
+            sink.clear();
+            sink.resize(batch * vocab, 0.0);
+        }
         for i in 0..batch {
             let hidden_row = hidden_batch.sub_offset(i * dim, dim);
             execute_steps(
@@ -938,6 +935,15 @@ pub fn glimmer_lm_head_device(
             .map_err(|e| format!("glimmer lm_head_device row {i}: {e:?}"))?;
             gpu.argmax_f32_batched(logits_scratch, &argmax_batch.sub_offset(i, 1), vocab, 1)
                 .map_err(|e| format!("glimmer lm_head_device argmax row {i}: {e:?}"))?;
+            if let Some(sink) = logits_out.as_mut() {
+                let row = &mut sink[i * vocab..][..vocab];
+                let bytes: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(row.as_mut_ptr() as *mut u8, vocab * 4)
+                };
+                gpu.hip
+                    .memcpy_dtoh(bytes, &logits_scratch.buf)
+                    .map_err(|e| format!("glimmer lm_head_device logits row {i} dtoh: {e:?}"))?;
+            }
         }
     }
     Ok(())
