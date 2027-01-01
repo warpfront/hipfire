@@ -60,7 +60,7 @@ pub fn runs_on_engine_explicit(route: crate::ar::GenerationRoute) -> bool {
     runs_on_engine_explicit_for(hipfire_runtime::config::get().engine_loop, route)
 }
 
-fn runs_on_engine_explicit_for(
+pub(crate) fn runs_on_engine_explicit_for(
     configured: Option<bool>,
     route: crate::ar::GenerationRoute,
 ) -> bool {
