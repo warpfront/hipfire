@@ -166,8 +166,8 @@ impl Slices {
             eprintln!("[engine-prefill-slice] tag={} rows={tile:?} layers={next}..{end} of {layers} ms={ms:.1}", live.tag);
         }
         let units = n * (end - next) as f64;
-        // One evaluation feeds both the side effects and the exit, so one
-        // edit cannot desynchronize them (HIPF-2225 S1).
+        // An edit of the `in_flight` call moves the branch and the exit
+        // together; the call-site wiring stays GPU-only (HIPF-2225 S1).
         let pending = in_flight(end, layers);
         let logits = if pending {
             // The tile stays in flight with its cursor.
@@ -236,8 +236,9 @@ fn decide(layout: bool, next: usize, end: usize, layers: usize, tile_rows: usize
 /// After a slice ran layers up to `end`: the tile stays in flight while
 /// `end < layers` and completes at `end == layers`. `run()` evaluates
 /// this one time and uses the result for both the side effects (the
-/// complete arm releases the cursor there) and the exit, so one edit
-/// cannot desynchronize them (HIPF-2225 S1).
+/// complete arm releases the cursor there) and the exit. An edit of the
+/// `in_flight` call moves the branch and the exit together; the
+/// call-site wiring stays GPU-only (HIPF-2225 S1).
 fn in_flight(end: usize, layers: usize) -> bool {
     end < layers
 }
