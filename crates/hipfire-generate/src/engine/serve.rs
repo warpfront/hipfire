@@ -1580,6 +1580,8 @@ fn admission_sampler(
 }
 
 /// Build the resident request run with the singleton route's sampling rules.
+/// Penalties see the generated tokens only on Raon and, as on the vision
+/// route, for an image request (`media`).
 fn request_run_for_route(
     route: GenerationRoute,
     prompt_len: usize,
@@ -1587,13 +1589,13 @@ fn request_run_for_route(
     budget: usize,
     sampler: SamplerConfig,
     seed: u32,
+    media: bool,
 ) -> RequestRun {
     RequestRun::new(prompt_len, reused, budget, sampler, seed)
         .with_route(route, seed)
-        .with_generated_only_penalties(matches!(
-            route,
-            GenerationRoute::RaonAr | GenerationRoute::RaonSpec
-        ))
+        .with_generated_only_penalties(
+            media || matches!(route, GenerationRoute::RaonAr | GenerationRoute::RaonSpec),
+        )
 }
 
 #[cfg(test)]
@@ -1691,18 +1693,39 @@ mod caller_tests {
     }
 
     #[test]
-    fn resident_raon_run_penalizes_generated_tokens_not_prompt_tokens() {
-        let mut run = request_run_for_route(GenerationRoute::RaonAr, 1, 0, 4, penalty_sampler(), 1);
+    fn resident_raon_and_image_runs_penalize_generated_tokens_not_prompt_tokens() {
+        let mut run = request_run_for_route(
+            GenerationRoute::RaonAr,
+            1,
+            0,
+            4,
+            penalty_sampler(),
+            1,
+            false,
+        );
         run.apply_prefill(1, Some(logits()), &[3]).unwrap();
         assert_eq!(run.next_work(), Work::Decode { token: Some(3) });
 
         run.apply_decode(Next::Logits(logits()), Verdict::Continue, &[], &[3, 3]);
         assert_eq!(run.next_work(), Work::Decode { token: Some(2) });
 
-        let mut other =
-            request_run_for_route(GenerationRoute::Qwen4Ar, 1, 0, 4, penalty_sampler(), 1);
-        other.apply_prefill(1, Some(logits()), &[3]).unwrap();
-        assert_eq!(other.next_work(), Work::Decode { token: Some(2) });
+        // The prompt token 3 is penalized (next 2) unless penalties see the
+        // generated tokens only (next 3): Raon, and every image request.
+        for (route, media, next) in [
+            (GenerationRoute::Qwen4Ar, false, 2),
+            (GenerationRoute::QwenAr, false, 2),
+            (GenerationRoute::QwenAr, true, 3),
+            (GenerationRoute::RaonAr, false, 3),
+            (GenerationRoute::RaonSpec, false, 3),
+        ] {
+            let mut other = request_run_for_route(route, 1, 0, 4, penalty_sampler(), 1, media);
+            other.apply_prefill(1, Some(logits()), &[3]).unwrap();
+            assert_eq!(
+                other.next_work(),
+                Work::Decode { token: Some(next) },
+                "{route:?} media={media}"
+            );
+        }
     }
 }
 
@@ -3343,6 +3366,7 @@ impl Batch for Ctx<'_> {
                 budget,
                 live.sampler.clone(),
                 live.seed,
+                live.media.is_some(),
             )
             .with_drafting(plan.drafting(drafter)));
         }
@@ -3374,19 +3398,15 @@ impl Batch for Ctx<'_> {
             None => family.begin_prompt(self.gpus, &live.prompt, reused)?,
         }
         live.reused = reused;
-        let run = request_run_for_route(
+        Ok(request_run_for_route(
             self.route,
             live.prompt.len(),
             reused,
             budget,
             live.sampler.clone(),
             live.seed,
-        );
-        // Penalties see the generated tokens only, as on the vision route.
-        Ok(match live.media {
-            Some(_) => run.with_generated_only_penalties(true),
-            None => run,
-        })
+            live.media.is_some(),
+        ))
     }
 
     fn prefill_slice(
