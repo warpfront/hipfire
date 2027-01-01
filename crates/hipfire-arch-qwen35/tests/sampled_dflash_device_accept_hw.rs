@@ -503,12 +503,7 @@ fn device_accept_entry_is_twin_exact_and_deterministic() {
 
         // The uniforms the entry pre-draws: n accept ones, then the final one.
         let mut s = seed;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            ((s >> 40) as f32) * (1.0 / 16_777_216.0)
-        };
+        let mut next = || hipfire_runtime::ddtree::xorshift_unit(&mut s);
         let us: Vec<f32> = (0..n).map(|_| next()).collect();
         let u_fin = next();
         let mut payload = Vec::new();

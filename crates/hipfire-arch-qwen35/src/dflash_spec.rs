@@ -4684,3 +4684,43 @@ mod admit_dflash_verify_pm4_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod first_token_law_tests {
+    use super::dflash_first_token;
+    use crate::speculative::DflashSampleCfg;
+    use hipfire_runtime::spec::request_rng_state;
+
+    /// A sampled first token follows the target row for unseeded requests,
+    /// whose request states are 32-bit seeds. The first draw from such a
+    /// state used to land in `[0, 0.25)`, so a token holding the first 72 %
+    /// of the row came out every time.
+    #[test]
+    fn sampled_first_token_follows_the_row_from_32_bit_request_seeds() {
+        let logits = [0.72f32.ln(), 0.18f32.ln(), 0.10f32.ln()];
+        let cfg = DflashSampleCfg {
+            temp: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            cactus_delta: 0.0,
+        };
+        let n = 4000u32;
+        let mut counts = [0u32; 3];
+        let mut scratch = Vec::new();
+        for i in 0..n {
+            // A spread of u32 seeds, as the per-request seed derivation yields.
+            let seed = i.wrapping_mul(0x9E37_79B9) ^ (i >> 3);
+            let mut rng = request_rng_state(u64::from(seed));
+            counts[dflash_first_token(&logits, true, cfg, &mut rng, &mut scratch) as usize] += 1;
+        }
+        // Each count within 5 binomial standard deviations of its share.
+        for (count, p) in counts.iter().zip([0.72f64, 0.18, 0.10]) {
+            let mean = f64::from(n) * p;
+            let sd = (mean * (1.0 - p)).sqrt();
+            assert!(
+                (f64::from(*count) - mean).abs() < 5.0 * sd,
+                "counts {counts:?} vs shares [0.72, 0.18, 0.10] of {n}"
+            );
+        }
+    }
+}

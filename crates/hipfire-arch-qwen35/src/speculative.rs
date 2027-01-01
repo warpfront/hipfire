@@ -5262,18 +5262,9 @@ fn sample_residual_dense_p_sparse_q(p_target: &[f32], qidx: &[u32], qval: &[f32]
 // keep referring to them unqualified.
 pub use hipfire_runtime::spec::{NgramCache, PldMatch, PldMatcher};
 
-/// Small, fast RNG for per-cycle sampling u ∈ [0, 1). Xorshift64*; deterministic
-/// given the seed, cheap enough to inline into the B-rejection loop.
-#[inline]
-pub(crate) fn xorshift_next_unit(state: &mut u64) -> f32 {
-    let mut s = *state;
-    s ^= s << 13;
-    s ^= s >> 7;
-    s ^= s << 17;
-    *state = s;
-    // Top 24 bits for a reasonable float mantissa; divide by 2^24.
-    ((s >> 40) as f32) * (1.0 / 16_777_216.0)
-}
+/// Small, fast RNG for per-cycle sampling u ∈ [0, 1): the runtime's
+/// xorshift64*, shared with the chain accept walk.
+pub(crate) use hipfire_runtime::ddtree::xorshift_unit as xorshift_next_unit;
 
 /// Aggregated metrics for a sequence of speculative decode steps.
 #[derive(Debug, Default, Clone)]
