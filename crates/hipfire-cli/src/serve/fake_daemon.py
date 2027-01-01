@@ -667,7 +667,8 @@ for line in sys.stdin:
         out({"type": "pong"})
     elif ty == "load":
         requested = str(req.get("model") or "")
-        if "needs-armed" in requested and "needs-armed" not in STARTED_FOR:
+        if "needs-armed" in requested and ("needs-armed" not in STARTED_FOR
+                                           or "needs-armed-never" in requested):
             # Refused before any teardown: the resident model stays.
             out({"type": "error", "message": "load refused: fixture needs a restart",
                  "class": "restart_required", "retryable": False, "rolled_back": False,

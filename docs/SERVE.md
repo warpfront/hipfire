@@ -545,8 +545,9 @@ A Qwen4 model (Flash-Next, Qwen4-35B-A3B) on discrete GPUs needs host-memory
 settings that the GPU runtime reads only once, when the daemon starts. A daemon
 started for another model, or for none, refuses such a load before it unloads
 anything, and serve then restarts the daemon for that model and loads it. The
-request waits as for any switch (streams get keepalives), `/health` stays
-`ok` and names the model under `loading_model`, and the restart adds about a
+request waits as for any switch (streams get keepalives), `/health` reports
+`503` `restarting` and names the model under `loading_model` until the load
+finishes, and the restart adds about a
 second on an R9700. A daemon started for a Qwen4 model keeps these settings
 for every later model, so switching back and forth restarts it only once. The
 settings cost nothing measurable for other models (Qwen3.8-27B MQ4R on an

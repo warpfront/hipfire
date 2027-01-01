@@ -18467,8 +18467,13 @@ effort = "high"
         let mut saw_loading = false;
         while !switch.is_finished() {
             let (status, health) = serve_health(port);
-            assert_eq!(status, 200, "{health}");
-            saw_loading |= health["loading_model"] == serde_json::json!(armed);
+            if status == 200 {
+                assert_eq!(health["status"], "ok", "{health}");
+            } else {
+                assert_eq!(status, 503, "{health}");
+                assert_eq!(health["status"], "restarting", "{health}");
+                saw_loading |= health["loading_model"] == serde_json::json!(armed);
+            }
             thread::sleep(Duration::from_millis(50));
         }
         let (status, _, text) = running.join().unwrap();
@@ -18515,6 +18520,32 @@ effort = "high"
             serve_health(h.port()).1["loading_model"],
             serde_json::Value::Null
         );
+    }
+
+    /// A daemon started for the model that still refuses it with
+    /// `restart_required` is not restarted a second time: the request gets
+    /// the refusal and serve stays up for the next request.
+    #[cfg(unix)]
+    #[test]
+    fn serve_restarts_the_daemon_once_when_the_new_one_refuses_again() {
+        let h = Task11HttpHarness::spawn("startup-switch-again");
+        let ok = h.base_body("t11-stop-text", false);
+        assert_eq!(post_status(h.port(), &ok).0, 200);
+        let model = "t11-needs-armed-never.hfq";
+        fs::write(h.paths.models.join(model), b"x").unwrap();
+        let mut body = ok.clone();
+        body["model"] = serde_json::json!(model);
+        let (status, _, text) = post_status(h.port(), &body);
+        assert_ne!(status, 200, "{text}");
+        assert!(text.contains("needs a restart"), "{text}");
+        let log = h.read_requests_log();
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "configure").len(), 2);
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "load").len(), 3);
+        let (status, _, text) = post_status(h.port(), &ok);
+        assert_eq!(status, 200, "{text}");
+        let (status, health) = serve_health(h.port());
+        assert_eq!((status, &health["status"]), (200, &serde_json::json!("ok")));
+        assert_eq!(health["loading_model"], serde_json::Value::Null);
     }
 
     /// A restart for a model needing startup switches that cannot start its

@@ -2739,13 +2739,17 @@ impl ServeRuntime {
                         typed.class == hipfire_client::error_class::RESTART_REQUIRED
                     }) =>
                 {
-                    self.restart_engine_for(model, &path, meta, &error)
-                        .and_then(|()| Ok(self.engine.load(&path, params)?))
-                        .inspect(|_| {
-                            meta.lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .loading_model = None;
-                        })
+                    let reloaded = self
+                        .restart_engine_for(model, &path, meta, &error)
+                        .and_then(|()| Ok(self.engine.load(&path, params)?));
+                    let mut meta = meta.lock().unwrap_or_else(|error| error.into_inner());
+                    meta.loading_model = None;
+                    // A daemon that did not start stays `restarting` until the
+                    // supervisor or the next request has replaced it.
+                    if !self.engine.exited() {
+                        meta.engine_state = EngineState::Up;
+                    }
+                    reloaded
                 }
                 loaded => loaded.map_err(anyhow::Error::from),
             };
@@ -2755,9 +2759,6 @@ impl ServeRuntime {
                     if self.tp.unwrap_or(1) <= 1 {
                         self.clear_resident(meta);
                     }
-                    meta.lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .loading_model = None;
                     return Err(error);
                 }
             };
@@ -2995,9 +2996,11 @@ impl ServeRuntime {
         meta: &Mutex<ServeMeta>,
         refusal: &hipfire_client::ClientError,
     ) -> Result<()> {
-        meta.lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .loading_model = Some(model.to_owned());
+        {
+            let mut meta = meta.lock().unwrap_or_else(|error| error.into_inner());
+            meta.loading_model = Some(model.to_owned());
+            meta.engine_state = EngineState::Restarting;
+        }
         eprintln!("[hipfire] {model}: {refusal}; restarting the daemon for it");
         let started = Instant::now();
         let status = self.engine.terminate();
