@@ -14,7 +14,8 @@
       `.githooks/*`) never invoke a deprecated script;
 (b) Every env var and config key carries a lifecycle status:
     - `docs/CONFIG.md` lifecycle table == schema keys + derived status;
-    - `docs/env-vars.md` generated inventory == `HIPFIRE_*` token scan + status.
+    - `docs/env-vars.md` generated inventory == `HIPFIRE_*` token scan + status,
+      and its `**Count:**` line == the number of scanned variables.
 
 `--write` regenerates both generated tables. Exit 0 = pass, 1 = drift/violation.
 """
@@ -404,6 +405,9 @@ def main() -> int:
                 errors.append(
                     f"(b) docs/env-vars.md inventory: {name}: doc={have_env.get(name)!r} derived={env_statuses.get(name)!r}"
                 )
+        want_count = f"**Count:** {len(env_statuses)}"
+        if want_count not in env_text[eb:ee].splitlines():
+            errors.append(f"(b) docs/env-vars.md inventory: count line is not {want_count!r}")
     for name, status in env_statuses.items():
         if status.split(";")[0] not in STATUSES:
             errors.append(f"(b) {name}: unknown lifecycle status {status!r}")
