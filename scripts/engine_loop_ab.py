@@ -2273,6 +2273,48 @@ def conc_self_test():
     assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0))["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0), c=slow)["ok"]
     assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=950.0), c=slow)["ok"]
+    # D55a (board report HIPF-2263, HIPF-1878): with `p99_self_gate` the target p99 compares
+    # the engine with itself (same-session previous qualified build, +tol) under the absolute
+    # cap, never with legacy-batch; p50 and out tok/s stay against the target arm
+    def p99_arm(p99, tok_s=61.0, ttft=900.0):
+        arm = conc_arm("engine", "noslots", tok_s=tok_s, ttft=ttft)
+        for cell in ("stateless/4", "multiturn/4"):
+            arm["cells"][cell]["ttft_p99_ms"] = p99
+        return arm
+    low_ref = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
+    for cell in ("stateless/4", "multiturn/4"):
+        low_ref["cells"][cell]["ttft_p99_ms"] = 100.0
+    d55a = {"target": ["legacy", "batch"],
+            "p99_self_gate": {"cap_ms": {"4": 537.0},
+                              "prev_engine_p99_ms": {"stateless/4": 460.0, "multiturn/4": 460.0}}}
+    # 465 ms: under the 537 ms cap and within +2 % of the 460 ms same-session baseline, while
+    # the legacy-batch p99 is 100 ms — the old rule fails this cell, D55a passes it
+    verdict = cj(eng=p99_arm(465.0), batch=low_ref, c=d55a)
+    assert verdict["ok"], verdict
+    assert verdict["engine"]["engine-noslots"]["target_p99_self"]["stateless/4"] == {
+        "measured_ms": 465.0, "cap_ms": 537.0, "prev_engine_ms": 460.0}, verdict
+    # over the cap fails on its own (baseline 600 ms: 540 <= 612 but 540 > 537)
+    over_cap = {**d55a, "p99_self_gate": {"cap_ms": {"4": 537.0},
+                                          "prev_engine_p99_ms": {"stateless/4": 600.0, "multiturn/4": 600.0}}}
+    assert not cj(eng=p99_arm(540.0), batch=low_ref, c=over_cap)["ok"]
+    # over the same-session baseline fails on its own (470 > 460 * 1.02, under the cap)
+    assert not cj(eng=p99_arm(470.0), batch=low_ref, c=d55a)["ok"]
+    # a cell with no cap entry or no same-session baseline is unexercised, not failed
+    no_cap = {**d55a, "p99_self_gate": {"cap_ms": {},
+                                        "prev_engine_p99_ms": d55a["p99_self_gate"]["prev_engine_p99_ms"]}}
+    verdict = cj(eng=p99_arm(465.0), batch=low_ref, c=no_cap)
+    assert verdict["ok"] and any("no D55a p99 cap configured for k=4" in u
+                                 for u in verdict["unexercised"]), verdict
+    no_prev = {**d55a, "p99_self_gate": {"cap_ms": {"4": 537.0}, "prev_engine_p99_ms": {"stateless/4": 460.0}}}
+    verdict = cj(eng=p99_arm(465.0), batch=low_ref, c=no_prev)
+    assert verdict["ok"] and any("multiturn/4" in u and "previous-engine" in u
+                                 for u in verdict["unexercised"]), verdict
+    # without the opt-in the p99 clause still compares against the target arm
+    assert not cj(eng=p99_arm(465.0), batch=low_ref)["ok"]
+    # the baseline helper reads the previous build's companion receipt
+    assert prev_engine_p99_baseline({"cells": {"engine-batch": {
+        "stateless/4": {"ttft_p99_ms": 460.0}, "stateless/1": {"ttft_p99_ms": None},
+        "multiturn/4": {}}}}) == {"stateless/4": 460.0}
     c1 = cj(eng=conc_arm("engine", "noslots", k4=req("ax")),
             leg=conc_arm("legacy", "noslots", k4=req("ax", loop="legacy")), c={})
     assert c1["fails"] == ["engine-noslots: C1 != CN 1"], c1["fails"]
@@ -4607,7 +4649,12 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
       per-request check skips it, the bound counts it (HIPF-931 S1)
     - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
       cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
-    - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
+    - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol.
+      With the route opt-in `p99_self_gate` (D55a, board report HIPF-2263,
+      HIPF-1878) the p99 clause instead compares the engine with itself: at most
+      +tol over the previous qualified engine build measured in the same session
+      (`prev_engine_p99_ms`, per cell) and at most the absolute cap `cap_ms`
+      (per k); p50 and out tok/s stay against the target arm
     - count: every finished request's `done.tokens` is its ids minus a terminal EOS
       (`eos_ids`)"""
     tol = c.get("tol_pct", 2.0) / 100
@@ -4977,11 +5024,42 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
                         r["shared_gain"][cell] = raw >= gain
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
-                r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
-                    "out_tok_s", "ttft_p50_ms", "ttft_p99_ms")) and (
-                    m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
-                    and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
-                    and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
+                # D55a (Björn, board report HIPF-2263, 2027-01-01; HIPF-1878): with the
+                # route opt-in `p99_self_gate` the stateless TTFT p99 gate for this route
+                # compares the engine with itself, not with legacy-batch: engine p99 at
+                # most +tol (2 % by default) over the previous qualified engine build
+                # measured in the SAME session (`prev_engine_p99_ms`, per cell, stored
+                # from that session's companion receipt with prev_engine_p99_baseline),
+                # and at most the absolute cap (the legacy-batch middle level):
+                # 361 ms at k=3 and 537 ms at k=4 (`cap_ms`, per k). A cell with no cap
+                # entry or no same-session baseline leaves that clause unexercised, not
+                # failed. Legacy-batch stays the reference for TTFT p50 and out tok/s.
+                p99_self = c.get("p99_self_gate")
+                kk = cell.split("/")[1]
+                clauses = [m[x] is not None and t[x] is not None and ok()
+                           for x, ok in (("out_tok_s", lambda: m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)),
+                                         ("ttft_p50_ms", lambda: m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)))]
+                if p99_self:
+                    cap = (p99_self.get("cap_ms") or {}).get(kk)
+                    prev = (p99_self.get("prev_engine_p99_ms") or {}).get(cell)
+                    if m["ttft_p99_ms"] is None:
+                        clauses.append(False)
+                    else:
+                        if cap is None:
+                            unexercised.append(f"{tag}: target {cell}: no D55a p99 cap configured for k={kk}")
+                        else:
+                            clauses.append(m["ttft_p99_ms"] <= cap)
+                        if prev is None:
+                            unexercised.append(f"{tag}: target {cell}: no same-session previous-engine "
+                                               f"p99 baseline (D55a)")
+                        else:
+                            clauses.append(m["ttft_p99_ms"] <= prev * (1 + tol))
+                    r.setdefault("target_p99_self", {})[cell] = {"measured_ms": m["ttft_p99_ms"],
+                                                                 "cap_ms": cap, "prev_engine_ms": prev}
+                else:
+                    clauses.append(m["ttft_p99_ms"] is not None and t["ttft_p99_ms"] is not None
+                                   and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
+                r["target"][cell] = all(clauses)
         # `lane_drift` counts k>1 drift (r["lane_drift"]) and fails none of it; a lane count
         # below k means the cell never shared a verify
         counted = lambda keys: [] if arm_drift and not exact_greedy else keys
@@ -5011,6 +5089,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=(), legacy_spec_eos=False):
                 fails.append(f"{tag}: {name}" + (f" {len(bad)}" if isinstance(bad, list) else ""))
     return {"ok": not fails, "fails": fails, "unexercised": unexercised, "engine": report,
             "reference_c1_ne_cn": reference, "cells": measured}
+
+
+def prev_engine_p99_baseline(receipt, arm="engine-batch"):
+    """D55a (board report HIPF-2263, HIPF-1878) same-session baseline: the previous
+    qualified engine build's per-cell TTFT p99 from its companion conc receipt of the
+    same session, as the `prev_engine_p99_ms` fragment of the route's `p99_self_gate`
+    config. `receipt` is a judge_conc output JSON (its `cells` map arm tag -> cell ->
+    metrics); one conc run shares one daemon build, so the previous build's numbers
+    come from the companion receipt the chain driver took in the same hold session."""
+    cells = (receipt.get("cells") or {}).get(arm) or {}
+    return {cell: row["ttft_p99_ms"] for cell, row in cells.items()
+            if isinstance(row, dict) and row.get("ttft_p99_ms") is not None}
 
 
 def bench_params(c):
