@@ -3000,7 +3000,7 @@ pub fn is_vmm_batch_request_eligible(
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !lane_request_shape_ok(msg, m, false, false) {
+    if !staged || !lane_request_shape_ok(msg, m, false, false, qwen4_lanes_staged(m)) {
         return false;
     }
     // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
@@ -3053,19 +3053,37 @@ pub(crate) fn request_tools_batchable(msg: &serde_json::Value) -> bool {
     }
 }
 
-/// The request checks every lane route shares: a text chat without tools,
-/// images (unless `images`), logprobs, budget alerts or an invalid stop, on
-/// a load without adaptive KV.
+/// Whether a request's `tools` are valid on a tool-capable lane route:
+/// absent, `null`, or a JSON array of tool definition objects.
+pub(crate) fn request_tools_valid_for_lane(msg: &serde_json::Value) -> bool {
+    match msg.get("tools") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(tools)) => tools.iter().all(|t| t.is_object()),
+        Some(_) => false,
+    }
+}
+
+/// The request checks every lane route shares: a text chat (or tool-call chat
+/// when `tools_capable && jinja`), without images (unless `images`), logprobs,
+/// budget alerts or an invalid stop, on a load without adaptive KV.
 fn lane_request_shape_ok(
     msg: &serde_json::Value,
     m: &LoadedModel,
     multi_turn_without_jinja: bool,
     images: bool,
+    tools_capable: bool,
 ) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg) && !images;
-    let has_tools = !request_tools_batchable(msg);
     let jinja = m.chat_template.is_some();
-    let shape_ok = if jinja || multi_turn_without_jinja {
+    let allow_tools = tools_capable && jinja;
+    let tools_ok = if allow_tools {
+        request_tools_valid_for_lane(msg)
+    } else {
+        request_tools_batchable(msg)
+    };
+    let shape_ok = if allow_tools {
+        batch_messages_are_tool_chat(msg)
+    } else if jinja || multi_turn_without_jinja {
         batch_messages_are_text_chat(msg)
     } else {
         batch_messages_are_single_user(msg)
@@ -3077,7 +3095,7 @@ fn lane_request_shape_ok(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     shape_ok
-        && !has_tools
+        && tools_ok
         && !has_image
         && stop_ok
         && !logprobs
@@ -3112,7 +3130,7 @@ fn engine_lane_request_eligible(
     // an explicit `engine` loop as the singleton vision route; that route
     // refuses `min_tokens`, so such a request stays out of the batch.
     let images = engine_lanes_take_images(m, route) && !request_sets_min_tokens(msg);
-    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
+    if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images, false)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
         return false;
@@ -3332,14 +3350,13 @@ fn qwen4_lane_sampling_admits(
     {
         return false;
     }
-    (sampling.temp <= 0.0 || (sampling.temp.is_finite() && store_sampled))
+    sampling.temp.is_finite()
+        && (sampling.temp <= 0.0 || store_sampled)
         && qwen4_lane_request_supported(msg, sampling)
 }
 
-/// Qwen4 lane request gate beyond the shared text-chat predicate (which owns
-/// the tools rule, `request_tools_batchable`): neutral resolved penalties
-/// (the lane sampler is the singleton's `sample_cpu` with neutral
-/// penalties), no images, no logprobs.
+/// Qwen4 lane request gate beyond the shared chat predicate (which owns the
+/// tools rule): neutral penalties, no images, no logprobs.
 fn qwen4_lane_request_supported(
     msg: &serde_json::Value,
     sampling: &hipfire_engine::scheduler::BatchSampling,
@@ -3347,11 +3364,11 @@ fn qwen4_lane_request_supported(
     use serde_json::Value;
     let images_ok = !hipfire_engine::prompt::wire_has_image(msg);
     let logprobs_ok = matches!(msg.get("logprobs"), None | Some(Value::Bool(false)))
-        && matches!(msg.get("top_logprobs"), None | Some(Value::Null))
-        && sampling.repeat_penalty == 1.0
+        && matches!(msg.get("top_logprobs"), None | Some(Value::Null));
+    let neutral_penalties = sampling.repeat_penalty == 1.0
         && sampling.presence_penalty == 0.0
         && sampling.frequency_penalty == 0.0;
-    images_ok && logprobs_ok
+    images_ok && logprobs_ok && neutral_penalties
 }
 
 /// Qwen4 load-ack fields: `fn-lanes` route, exact lanes (native MTP lanes
@@ -3370,8 +3387,10 @@ fn qwen4_lane_ack_fields(
 ) {
     v["continuous_batch_route"] = serde_json::json!("fn-lanes");
     // Typed capability: exact lanes admit appended (multi-turn) text-chat
-    // histories; the gateway keys admission on this, not on the route name.
+    // histories and OpenAI tool-call cycles; the gateway keys admission on
+    // these flags, not on the route name.
     v["continuous_batch_history_capable"] = serde_json::json!(true);
+    v["continuous_batch_tools_capable"] = serde_json::json!(true);
     v["continuous_batch_slots"] = serde_json::json!(slots);
     v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
     v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
@@ -7447,6 +7466,7 @@ mod tests {
         );
         assert_eq!(v["continuous_batch_route"], "fn-lanes");
         assert_eq!(v["continuous_batch_history_capable"], true);
+        assert_eq!(v["continuous_batch_tools_capable"], true);
         assert_eq!(v["continuous_batch_slots"], 4);
         assert_eq!(v["continuous_batch_row_budget"], 32);
         assert_eq!(v["continuous_batch_row_budget_requested"], 4096);
@@ -7692,6 +7712,7 @@ mod tests {
         for mode in [Off, Greedy] {
             assert!(qwen4_lane_sampling_admits(&seeded, &hot, true, mode));
         }
+        assert!(!qwen4_lane_sampling_admits(&msg, &penalized, false, Off));
         assert!(!qwen4_lane_sampling_admits(&msg, &penalized, true, Off));
         assert!(!qwen4_lane_sampling_admits(&msg, &nan, true, Off));
     }
@@ -9625,11 +9646,53 @@ mod tests {
             let m = msg(tools.clone());
             assert_eq!(request_tools_batchable(&m), batches, "{tools:?}");
             assert_eq!(
-                lane_request_shape_ok(&m, &model, true, false),
+                lane_request_shape_ok(&m, &model, true, false, false),
                 batches,
                 "{tools:?}"
             );
         }
+        // Tool-capable lanes require a Jinja chat template; non-object tools still fail.
+        let mut jinja_model = model;
+        jinja_model.chat_template = Some("{{ messages }}".to_string());
+        let tool_req = serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "run", "parameters": {}}}],
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+            ]
+        });
+        assert!(lane_request_shape_ok(
+            &tool_req,
+            &jinja_model,
+            false,
+            false,
+            true
+        ));
+        assert!(!lane_request_shape_ok(
+            &tool_req,
+            &jinja_model,
+            false,
+            false,
+            false
+        ));
+        let bad_tools = serde_json::json!({"tools": ["not-an-object"]});
+        assert!(!lane_request_shape_ok(
+            &bad_tools,
+            &jinja_model,
+            false,
+            false,
+            true
+        ));
+        // The generic engine loop keeps the tool parser off, so it must refuse tool chats.
+        assert!(!engine_lane_request_eligible(
+            &tool_req,
+            &jinja_model,
+            GenerationRoute::Qwen4Ar,
+        ));
     }
 
     #[test]

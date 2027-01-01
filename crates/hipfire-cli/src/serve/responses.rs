@@ -932,6 +932,7 @@ mod tests {
             Some("qwen3_5"),
             true,
             true,
+            false,
             false
         ));
     }
