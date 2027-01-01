@@ -24,10 +24,11 @@
 //! and 2+ lanes, all blocks run as one window forward
 //! ([`forward_window_lanes`]): each row is bitwise the row of that lane's
 //! singleton window, and since HIPF-2014 (#1567) bitwise the C1 row on gfx1151
-//! too, where the window's dense and head sites take the per-row C1 call (the
-//! `rows_x4` tile is not bitwise C1 there), so a block the singleton walks by
-//! C1 rows (every DSpark learned block, every one-row block) no longer drifts
-//! on that card. Otherwise each lane verifies as its singleton does, exactly.
+//! too — since HIPF-2273 through the hipcc N-column tile (bitwise the C1
+//! singleton there), before it through the per-row C1 call — so a block the
+//! singleton walks by C1 rows (every DSpark learned block, every one-row
+//! block) no longer drifts on that card. Otherwise each lane verifies as its
+//! singleton does, exactly.
 //! Each lane keeps its accepted prefix from its journal or its walk.
 //!
 //! A lane is never a conversation record: decode rows are not prefill rows
@@ -1266,12 +1267,13 @@ mod hw {
         );
     }
 
-    /// HIPF-2014 acceptance: the shared window lanes against the C1 rows.
-    /// The reference is the singleton route's walk (each row the tapped
-    /// one-row decode `forward_decode_gpu_taps`), ported from `339ae20cae`.
-    /// On gfx1151 the window's dense and head sites take the per-row C1
-    /// call (the rows_x4 tile is not bitwise the C1 row there), so every
-    /// lane's picks, taps and published state must be bitwise the C1 rows.
+    /// HIPF-2014 acceptance (kept by HIPF-2273): the shared window lanes
+    /// against the C1 rows. The reference is the singleton route's walk (each
+    /// row the tapped one-row decode `forward_decode_gpu_taps`), ported from
+    /// `339ae20cae`. On gfx1151 the window's dense and head sites run the
+    /// hipcc N-column tile (HIPF-2273; before it the per-row C1 call), bitwise
+    /// the C1 singleton either way, so every lane's picks, taps and published
+    /// state must be bitwise the C1 rows.
     #[test]
     #[ignore = "needs a GPU and INKLING2_MQ4"]
     fn window_lanes_are_bitwise_the_c1_rows() {

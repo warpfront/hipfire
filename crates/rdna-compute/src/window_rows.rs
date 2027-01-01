@@ -3,31 +3,40 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! hipcc few-row MQ4G256V2 GEMV of the Inkling-2 verify window (design slice
-//! 1C), exact gfx1201.
+//! 1C), exact gfx1201 and gfx1151.
 //!
 //! [`Gpu::gemv_mq4g256v2_rows_x4_window`] is the hipcc twin of
 //! [`Gpu::gemv_mq4g256v2_rows_x4`]'s embedded PeaceMaker tile for the
-//! one-launch window case: up to four matrices that read the same rotated
-//! `[rows, k]` F32 `x`, `rows` = 1..=8 columns, each output element bitwise the
-//! singleton `gemv_mq4g256v2_multirow_r2` (the shipped C1 one-row GEMV on
-//! gfx1201) on that activation row. The arithmetic argument is documented in
-//! `kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1201.hip`; the hardware proof
-//! is `hipfire-arch-inkling2/tests/dense_window_hw.rs`. No PeaceMaker object,
-//! and nothing in the default dispatch selects it.
+//! one-launch window case: matrices that read the same rotated `[rows, k]`
+//! F32 `x`, `rows` = 1..=8 columns, each output element bitwise the singleton
+//! one-row C1 GEMV of that activation row (`gemv_mq4g256v2_multirow_r2`, the
+//! shipped C1 one-row GEMV on both cards). On gfx1201 one launch covers up to
+//! four matrices (the `WinParts` struct); on gfx1151 the launcher runs one
+//! single-matrix launch per part (HIPF-2273: the gfx1151 kernel reads each
+//! weight once per launch and applies it to all columns, which is where the
+//! window's weight-traffic win comes from; launch count is not the bottleneck
+//! there). No PeaceMaker object, and nothing in the default dispatch selects
+//! it. The arithmetic argument of each card's kernel is documented in its
+//! source (`kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1201.hip`,
+//! `kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1151.hip`); the hardware
+//! proofs are `hipfire-arch-inkling2/tests/dense_window_hw.rs` (gfx1201) and
+//! `window_gfx1151_is_bit_identical_to_r2_launches` in this crate (gfx1151).
 
-use crate::dispatch::{Gpu, GpuTensor};
+use crate::dispatch::{DType, Gpu, GpuTensor};
 use hip_bridge::{HipError, HipResult};
 use std::ffi::c_void;
 
 /// Most columns of one launch: the verify window's fixed width, one compiled entry per row count.
 // selector-receipt: receipts/selectors/inkling2_window_rows_max.json
 pub const WINDOW_ROWS_MAX: usize = 8;
-/// Module key (an unregistered ordinary hipcc module).
+/// Module key (an unregistered ordinary hipcc module), gfx1201.
 pub const WINDOW_ROWS_MODULE: &str = "gemv_mq4g256v2_rows_x4_window_gfx1201";
+/// Module key, gfx1151 (HIPF-2273).
+pub const WINDOW_ROWS_MODULE_GFX1151: &str = "gemv_mq4g256v2_rows_x4_window_gfx1151";
 /// Waves per workgroup (the kernel is compiled for 16: 32 rows per workgroup, or 16
 /// rows when the columns are split into two halves for N > 4).
 const WAVES: usize = 16;
-/// Device symbols, indexed by `rows - 1`.
+/// Device symbols, indexed by `rows - 1`, gfx1201.
 pub const WINDOW_ROWS_SYMBOLS: [&str; WINDOW_ROWS_MAX] = [
     "gemv_mq4g256v2_rows_x4_window_n1",
     "gemv_mq4g256v2_rows_x4_window_n2",
@@ -38,10 +47,29 @@ pub const WINDOW_ROWS_SYMBOLS: [&str; WINDOW_ROWS_MAX] = [
     "gemv_mq4g256v2_rows_x4_window_n7",
     "gemv_mq4g256v2_rows_x4_window_n8",
 ];
+/// Device symbols, indexed by `rows - 1`, gfx1151 (HIPF-2273).
+pub const WINDOW_ROWS_SYMBOLS_GFX1151: [&str; WINDOW_ROWS_MAX] = [
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n1",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n2",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n3",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n4",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n5",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n6",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n7",
+    "gemv_mq4g256v2_rows_x4_window_gfx1151_n8",
+];
 
-/// Kernel source.
+/// Kernel source, gfx1201.
 pub const WINDOW_ROWS_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1201.hip");
+/// Kernel source, gfx1151 (HIPF-2273): the same runtime prefix as
+/// `GEMV_MQ4G256V2_MULTIROW_SRC` (the weight-cache policy resolves to plain
+/// pointer loads on gfx1151, as in the singleton), then the kernel file.
+pub const WINDOW_ROWS_SRC_GFX1151: &str = concat!(
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1151.hip")
+);
 
 fn err(msg: impl AsRef<str>) -> HipError {
     HipError::new(0, msg.as_ref())
@@ -50,14 +78,18 @@ fn err(msg: impl AsRef<str>) -> HipError {
 impl Gpu {
     /// Whether [`Self::gemv_mq4g256v2_rows_x4_window`] is admitted at `rows`.
     pub fn rows_x4_window_admitted(&self, rows: usize) -> bool {
-        self.arch_caps.is_gfx1201() && (1..=WINDOW_ROWS_MAX).contains(&rows)
+        (self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1151())
+            && (1..=WINDOW_ROWS_MAX).contains(&rows)
     }
 
     /// `y_p[c * m_p + i] = (W_p . x[c])[i]` for the parts `(W_p, y_p, m_p)`
     /// (unused slots `m == 0`), `c < rows`. Operands as
     /// [`Gpu::gemv_mq4g256v2_rows_x4`] (MQ4G256V2 weights `[m_p, k]`, 136 B per
     /// 256-group, F32 `x [rows, k]` already rotated, F32 `y_p [rows, m_p]`),
-    /// 1..=8 rows, exact gfx1201.
+    /// 1..=8 rows, exact gfx1201 and gfx1151. On gfx1201 one launch covers all
+    /// parts; on gfx1151 each part takes its own launch (the kernel is
+    /// single-matrix; every launch still reads its weights once for all
+    /// columns).
     pub fn gemv_mq4g256v2_rows_x4_window(
         &mut self,
         parts: [(&GpuTensor, &GpuTensor, usize); 4],
@@ -68,8 +100,12 @@ impl Gpu {
         const WHAT: &str = "gemv_mq4g256v2_rows_x4_window";
         if !self.rows_x4_window_admitted(rows) {
             return Err(err(format!(
-                "{WHAT}: needs exact gfx1201 and 1..=8 rows, got {rows}"
+                "{WHAT}: needs exact gfx1201 or gfx1151 and 1..=8 rows, got {rows} on {}",
+                self.arch
             )));
+        }
+        if self.arch_caps.is_gfx1151() {
+            return self.gemv_mq4g256v2_rows_x4_window_gfx1151(parts, x, k, rows);
         }
         if k == 0 || !k.is_multiple_of(256) || k > i32::MAX as usize {
             return Err(err(format!(
@@ -174,5 +210,288 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+
+    /// The gfx1151 arm of [`Self::gemv_mq4g256v2_rows_x4_window`] (HIPF-2273):
+    /// one single-matrix launch per part, grid `ceil(m/2)` waves of 32 lanes
+    /// (the singleton r2's grid), each wave applying its output row pair's
+    /// weights to all `rows` columns. Every output element is bitwise the
+    /// singleton `gemv_mq4g256v2_multirow_r2` row on that column.
+    fn gemv_mq4g256v2_rows_x4_window_gfx1151(
+        &mut self,
+        parts: [(&GpuTensor, &GpuTensor, usize); 4],
+        x: &GpuTensor,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "gemv_mq4g256v2_rows_x4_window (gfx1151)";
+        if k == 0 || !k.is_multiple_of(256) || k > i32::MAX as usize {
+            return Err(err(format!(
+                "{WHAT}: K {k} must be a positive multiple of 256"
+            )));
+        }
+        let x_bytes = rows * k * 4;
+        if x.dtype != DType::F32 || x.buf.size() < x_bytes {
+            return Err(err(format!(
+                "{WHAT}: x must be F32 holding {x_bytes} B (has {} B)",
+                x.buf.size()
+            )));
+        }
+        let fits = |n: usize| n <= u32::MAX as usize;
+        if !fits(x_bytes) {
+            return Err(err(format!("{WHAT}: x exceeds 32-bit byte offsets")));
+        }
+        let mut any = false;
+        let mut bytes = x_bytes;
+        for &(w, y, m) in &parts {
+            if m == 0 {
+                continue;
+            }
+            any = true;
+            let w_bytes = m * (k / 256) * 136;
+            let y_bytes = rows * m * 4;
+            if m > i32::MAX as usize
+                || y.dtype != DType::F32
+                || !fits(w_bytes)
+                || !fits(y_bytes)
+                || w.buf.size() < w_bytes
+                || y.buf.size() < y_bytes
+            {
+                return Err(err(format!(
+                    "{WHAT}: part m {m} needs F32 weights {w_bytes} B and y {y_bytes} B within 32-bit offsets"
+                )));
+            }
+            bytes += w_bytes + y_bytes;
+        }
+        if !any {
+            return Err(err(format!("{WHAT}: needs at least one part with m > 0")));
+        }
+        self.bind_thread()?;
+        let symbol = WINDOW_ROWS_SYMBOLS_GFX1151[rows - 1];
+        self.ensure_kernel(WINDOW_ROWS_MODULE_GFX1151, WINDOW_ROWS_SRC_GFX1151, symbol)?;
+        let x_ptr = x.buf.as_ptr();
+        let k_val = k as i32;
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", symbol, bytes);
+        let mut result = Ok(());
+        for &(w, y, m) in &parts {
+            if m == 0 {
+                continue;
+            }
+            let a_ptr = w.buf.as_ptr();
+            let y_ptr = y.buf.as_ptr();
+            let m_val = m as i32;
+            let mut params: Vec<*mut c_void> = vec![
+                &a_ptr as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &y_ptr as *const _ as *mut c_void,
+                &m_val as *const _ as *mut c_void,
+                &k_val as *const _ as *mut c_void,
+            ];
+            result = self.launch_maybe_blob(
+                symbol,
+                [m.div_ceil(2) as u32, 1, 1],
+                [32, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(a_ptr);
+                    b.push_ptr(x_ptr);
+                    b.push_ptr(y_ptr);
+                    b.push_i32(m_val);
+                    b.push_i32(k_val);
+                    b
+                },
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::DType;
+
+    /// Direct launch of the incumbent `gemv_mq4g256v2_multirow_r2` symbol in
+    /// the default MQ4V2 multirow module, bypassing the arch-selected launcher
+    /// (the shipped C1 one-row GEMV on gfx1151). Same helper shape as the
+    /// `mq4v2_multirow_r2_x3_tests` module in gemv.rs.
+    fn launch_r2(gpu: &mut Gpu, a: &GpuTensor, x: &GpuTensor, y: &GpuTensor, m: usize, k: usize) {
+        const SYMBOL: &str = "gemv_mq4g256v2_multirow_r2";
+        gpu.ensure_kernel(
+            "gemv_hfq4g256_multirow_default_mq4v2",
+            crate::kernels::GEMV_MQ4G256V2_MULTIROW_SRC,
+            SYMBOL,
+        )
+        .expect("compile incumbent r2");
+        let (a_ptr, x_ptr, y_ptr) = (a.buf.as_ptr(), x.buf.as_ptr(), y.buf.as_ptr());
+        let (m_val, k_val) = (m as i32, k as i32);
+        let mut params: [*mut c_void; 5] = [
+            &a_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &y_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+        ];
+        gpu.launch_maybe_blob(
+            SYMBOL,
+            [m.div_ceil(2) as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(a_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_i32(m_val);
+                b.push_i32(k_val);
+                b
+            },
+        )
+        .expect("launch incumbent r2");
+    }
+
+    /// Deterministic MQ4G256V2 weights: 136 B/group = four fp16 headers
+    /// (scale/offset pairs) + 128 B of random nibbles; every header finite.
+    /// Same recipe as the x3 hardware test in gemv.rs.
+    fn synth_mq4v2(rows: usize, k: usize, seed: u64) -> Vec<u8> {
+        let groups = k / 256;
+        let mut st = seed;
+        let mut next = move || -> u32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (st >> 32) as u32
+        };
+        let mut bytes = vec![0u8; rows * groups * 136];
+        for group in bytes.chunks_exact_mut(136) {
+            for (i, base) in [0x2c00u16, 0xb000, 0x2a00, 0x3000].into_iter().enumerate() {
+                let bits = base + (next() & 0x3f) as u16;
+                group[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            for word in group[8..].chunks_exact_mut(4) {
+                word.copy_from_slice(&next().to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// Realistic rotated activations: bell-shaped (sum of three uniforms),
+    /// rounded to BF16-representable F32 values, never exactly zero.
+    fn synth_x(k: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed;
+        let mut uniform = move || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((st >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        (0..k)
+            .map(|_| {
+                let v = half::bf16::from_f32((uniform() + uniform() + uniform()) * 0.6).to_f32();
+                if v == 0.0 {
+                    1.0 / 4096.0
+                } else {
+                    v
+                }
+            })
+            .collect()
+    }
+
+    /// HIPF-2273 hardware gate: the gfx1151 window kernel
+    /// (`gemv_mq4g256v2_rows_x4_window`, one part) over (M, K, N) must equal
+    /// N direct launches of the incumbent r2 singleton (one per activation
+    /// column, the per-row C1 fallback of HIPF-2014) bit for bit, at every
+    /// width N = 1..=8 and over K shapes with and without tail groups.
+    ///
+    /// Run on halo gfx1151:
+    /// `cargo test -p rdna-compute --release --lib window_rows::tests -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires a gfx1151 GPU and working HIP toolchain"]
+    fn window_gfx1151_is_bit_identical_to_r2_launches() {
+        let mut gpu = match crate::gpu_test::init() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skip: no usable GPU ({e:?})");
+                return;
+            }
+        };
+        if !gpu.arch_caps.is_gfx1151() {
+            eprintln!("skip: not gfx1151 (arch {})", gpu.arch);
+            return;
+        }
+        // (M, K): K = 2048 no tail, 2304 tail 1, 2560 tail 2, 2816 tail 3;
+        // M odd and even; the head shape M = 201024, K = 2304.
+        let shapes: [(usize, usize); 6] = [
+            (48, 2048),
+            (47, 2304),
+            (2304, 2304),
+            (3072, 2560),
+            (6144, 2816),
+            (201024, 2304),
+        ];
+        for &(m, k) in &shapes {
+            let w_bytes = synth_mq4v2(m, k, 0x5eed_0000 + m as u64 * 7 + k as u64);
+            let w = gpu
+                .upload_raw(&w_bytes, &[w_bytes.len()])
+                .expect("weight upload");
+            for n in 1..=WINDOW_ROWS_MAX {
+                let mut x_host = Vec::with_capacity(n * k);
+                for c in 0..n {
+                    x_host.extend_from_slice(&synth_x(k, 0xa11c_e5ed + c as u64 * 131 + k as u64));
+                }
+                let x = gpu.upload_f32(&x_host, &[n * k]).expect("x upload");
+                let sentinel = |gpu: &mut Gpu| {
+                    let host = vec![f32::from_bits(0x7fc0_1234); n * m];
+                    gpu.upload_f32(&host, &[n * m]).expect("y upload")
+                };
+                let y_ref = sentinel(&mut gpu);
+                let y_win = sentinel(&mut gpu);
+                // Reference: N singleton launches, one per column (row views).
+                for c in 0..n {
+                    let xc = x.sub_offset(c * k, k);
+                    let yc = y_ref.sub_offset(c * m, m);
+                    launch_r2(&mut gpu, &w, &xc, &yc, m, k);
+                }
+                // Candidate: one window launch over all N columns.
+                let null = gpu.alloc_tensor(&[1], DType::Raw).expect("null part");
+                let parts: [(&GpuTensor, &GpuTensor, usize); 4] = [
+                    (&w, &y_win, m),
+                    (&null, &null, 0),
+                    (&null, &null, 0),
+                    (&null, &null, 0),
+                ];
+                gpu.gemv_mq4g256v2_rows_x4_window(parts, &x, k, n)
+                    .expect("window launch");
+                gpu.hip.device_synchronize().expect("sync");
+                let reference = gpu.download_f32(&y_ref).expect("ref download");
+                let got = gpu.download_f32(&y_win).expect("win download");
+                assert!(
+                    reference.iter().all(|v| v.is_finite()) && reference.iter().any(|v| *v != 0.0),
+                    "M {m} K {k} N {n}: incumbent r2 output not finite/nonzero"
+                );
+                let differing = reference
+                    .iter()
+                    .zip(&got)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "M {m} K {k} N {n}: window differs from the r2 rows in {differing} outputs"
+                );
+                for t in [x, y_ref, y_win, null] {
+                    gpu.free_tensor(t).expect("free");
+                }
+            }
+            gpu.free_tensor(w).expect("free weights");
+        }
     }
 }
