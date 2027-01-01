@@ -13,8 +13,10 @@
 //!   GEMV (`weight_gemv_prerotated`; on gfx1201 the fused one-row launch), or,
 //!   with [`WindowSites::dense`], the exact few-row tile that reads each
 //!   weight once for all rows with the singleton's per-row arithmetic
-//!   (`gemv_mq4g256v2_rows_x4` on gfx1151/gfx1201, the x-batched scalar GEMV
-//!   on gfx1100);
+//!   (`gemv_mq4g256v2_rows_x4` on gfx1201, the x-batched scalar GEMV on
+//!   gfx1100). On gfx1151 the tile is not bitwise the singleton (HIPF-2014),
+//!   so the window gates it off there and each row takes the per-row C1 call,
+//!   reading the weights once per row;
 //! * **attention**: `window_attn8`, two ordered dispatches per visit: every
 //!   row's split-KV decode partial reads keys before the window from the
 //!   untouched live ring and the window's own keys from the stage (so a later
@@ -25,7 +27,8 @@
 //!   producer + GEMM over every row's slots (one weight read per union
 //!   expert);
 //! * **head**: each row is the singleton LM-head GEMV, or, with
-//!   [`WindowSites::head`], the few-row tile.
+//!   [`WindowSites::head`], the few-row tile — gated off on gfx1151 as the
+//!   dense site is (HIPF-2014), so each row takes the per-row C1 call there.
 //!
 //! Every other op (mix, norms, controllers, sinks, router, conv, clips,
 //! SiTU, combine) is the batched row-exact kernel. The window's oracle is
@@ -80,7 +83,10 @@ impl WindowSites {
 
 /// Which exact few-row tile the window's dense and head sites run when
 /// [`WindowSites::dense`] / [`WindowSites::head`] select a tile at all. Both are bitwise the
-/// singleton GEMV of each row; they differ in the code object.
+/// singleton GEMV of each row on the cards that run them; on gfx1151 the
+/// window selects no tile (HIPF-2014: the `rows_x4` PeaceMaker tile is not
+/// bitwise the singleton there) and the sites take the per-row C1 call. The
+/// tiles differ in the code object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WindowDense {
     /// The eager window's tile: `gemv_mq4g256v2_rows_x4` (an embedded PeaceMaker image on
@@ -613,9 +619,13 @@ fn mq4_typed(w: &WeightTensor, k: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The exact few-row tile over up to four matrices that read the same rotated
+/// The few-row tile over up to four matrices that read the same rotated
 /// `[rows, k]` F32 `x`: every output element is bitwise the singleton GEMV of
-/// that row on this card. `dense` selects the object: the embedded PeaceMaker
+/// that row on gfx1201 and gfx1100, but not on gfx1151 (HIPF-2014 site probe:
+/// first departure at visit 0, every width N >= 2). The verify window gates
+/// the tile off on gfx1151 and takes the per-row C1 call there; the AR lane
+/// epoch still calls it on that card under `serve.batch_exact = off`
+/// (accepted drift). `dense` selects the object: the embedded PeaceMaker
 /// tile (eager) or the hipcc twin (the recorded recipe, exact gfx1201).
 pub(super) fn mq4_tile(
     gpu: &mut Gpu,
