@@ -51,10 +51,11 @@ check() {
 mkdir -p "$TMP/bin-empty" "$TMP/bin-amdgpu" "$TMP/bin-rocminfo" \
          "$TMP/topology/nodes/0"
 
-# A PATH with the probes we stub, plus the POSIX tools the scripts need.
-# Absolute /opt/rocm probes cannot be shadowed by PATH, so the temporary
-# copies below redirect them into a non-existent $TMP/no-rocm directory.
-BASE_PATH="$TMP/bin-empty:/usr/bin:/bin"
+# Keep the caller's PATH for POSIX tools (NixOS has no /usr/bin:/bin); the
+# stub directories are prepended so they shadow any real probes. Absolute
+# /opt/rocm probes cannot be shadowed by PATH, so the temporary copies below
+# redirect them into a non-existent $TMP/no-rocm directory.
+BASE_PATH="$TMP/bin-empty:$PATH"
 
 cat > "$TMP/bin-empty/amdgpu-arch" <<'EOF'
 #!/usr/bin/env bash
@@ -109,7 +110,7 @@ sed -e "s#/sys/class/kfd/kfd/topology#$TMP/no-such-topology#g" \
 
 run_sg() {
     # $1 = detection script, $2 = PATH
-    PATH="$2" bash -c 'unset HIPFIRE_BASELINE_ARCH; source "$1"; printf "%s" "$BASELINE_ARCH"' _ "$1"
+    PATH="$2" bash -c 'unset HIPFIRE_BASELINE_ARCH HSA_OVERRIDE_GFX_VERSION; source "$1"; printf "%s" "$BASELINE_ARCH"' _ "$1"
 }
 
 echo "== scripts/speed-gate.sh =="
@@ -120,7 +121,7 @@ check "KFD 100102 mapping" "gfx1012" \
 check "rocminfo suffix strip" "gfx1012" \
     "$(run_sg "$TMP/sg-detect-nokfd.sh" "$TMP/bin-rocminfo:$BASE_PATH")"
 check "HSA_OVERRIDE 10.1.2" "gfx1012" \
-    "$(HSA_OVERRIDE_GFX_VERSION=10.1.2 PATH="$TMP/bin-empty:$BASE_PATH" bash -c 'unset HIPFIRE_BASELINE_ARCH; source "$1"; printf "%s" "$BASELINE_ARCH"' _ "$TMP/sg-detect-kfd.sh")"
+    "$(HSA_OVERRIDE_GFX_VERSION=10.1.2 PATH="$TMP/bin-empty:$BASE_PATH" bash -c 'unset HIPFIRE_BASELINE_ARCH; source "$1"; printf "%s" "$BASELINE_ARCH"' _ "$TMP/sg-detect-nokfd.sh")"
 check "HSA_OVERRIDE 10.1.0 unchanged" "gfx1010" \
     "$(HSA_OVERRIDE_GFX_VERSION=10.1.0 PATH="$TMP/bin-empty:$BASE_PATH" bash -c 'unset HIPFIRE_BASELINE_ARCH; source "$1"; printf "%s" "$BASELINE_ARCH"' _ "$TMP/sg-detect-nokfd.sh")"
 check "HSA_OVERRIDE 10.3.0 unchanged" "gfx1030" \
@@ -138,7 +139,7 @@ sed -e "s#/sys/class/kfd/kfd/topology#$TMP/no-such-topology#g" \
 
 run_dg() {
     # $1 = helper script, $2 = PATH
-    PATH="$2" bash -c 'unset HIPFIRE_DETECTED_ARCH; source "$1"; printf "%s" "${HIPFIRE_DETECTED_ARCH:-}"' _ "$1"
+    PATH="$2" bash -c 'unset HIPFIRE_DETECTED_ARCH HSA_OVERRIDE_GFX_VERSION; source "$1"; printf "%s" "${HIPFIRE_DETECTED_ARCH:-}"' _ "$1"
 }
 
 check "amdgpu-arch suffix strip (gfx1012:xnack-)" "gfx1012" \
