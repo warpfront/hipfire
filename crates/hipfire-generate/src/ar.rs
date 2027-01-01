@@ -1862,9 +1862,9 @@ pub struct GenerationRouteInputs {
     /// "dflash2"`), the one non-MTP speculator a Qwen4 load admits.
     pub speculator_is_dflash2: bool,
     /// The loaded speculator reproduces AR under non-neutral penalties
-    /// ([`hipfire_runtime::spec::Speculator::supports_penalties`]). Only the
-    /// Raon route reads it today: a penalized request stays on that arch's
-    /// AR producer unless the speculator penalizes its verify rows.
+    /// ([`hipfire_runtime::spec::Speculator::supports_penalties`]). The Raon
+    /// and Qwen4 DFlash2 routes read it: a penalized request stays on that
+    /// arch's AR producer unless the speculator penalizes its verify rows.
     pub speculator_supports_penalties: bool,
     pub deepseek4_spec_requested: bool,
     pub ngram_can_sample: bool,
@@ -1873,8 +1873,9 @@ pub struct GenerationRouteInputs {
     pub min_p: Option<f32>,
     /// At least one repeat/presence/frequency penalty is non-neutral. Native
     /// MTP verifiers apply them (Qwen4: sampled only; Qwen3.x: sampled and
-    /// greedy); DFlash verifiers (greedy, sampled chain, selector chain) do not
-    /// implement these controls and must use AR.
+    /// greedy); DFlash2 (`speculator_supports_penalties`) applies them on every
+    /// verify row (Raon and Qwen4); older DFlash verifiers (greedy, sampled
+    /// chain, selector chain) do not implement these controls and must use AR.
     pub nonneutral_penalties: bool,
     pub force_ar_chat: bool,
     /// The speculator's `supports_temp_verify()`: its verify is
@@ -1916,8 +1917,11 @@ pub struct GenerationRouteInputs {
 ///
 /// The other Qwen4 speculator is DFlash2 (`--spec dflash`, single card): it
 /// verifies greedy picks, or sampled rows with the AR sampler's law
-/// (temperature, top_k, top_p, min_p), and applies no token penalties, so a
-/// penalized request keeps the AR producer. Any other speculator stays on AR.
+/// (temperature, top_k, top_p, min_p), and penalizes every verify row against
+/// the full prompt + emitted history when the drafter reports
+/// `supports_penalties` (`Dflash2Speculator`). A drafter without penalty
+/// support keeps penalized requests on the AR producer. Any other speculator
+/// stays on AR.
 pub(crate) fn qwen4_spec_declines(i: &GenerationRouteInputs) -> Option<&'static str> {
     if !i.has_speculator {
         return Some("no speculator is attached");
@@ -1945,8 +1949,8 @@ pub(crate) fn qwen4_spec_declines(i: &GenerationRouteInputs) -> Option<&'static 
         if i.pp > 1 {
             return Some("DFlash2 runs on one card");
         }
-        if i.nonneutral_penalties {
-            return Some("DFlash2 applies no token penalties");
+        if i.nonneutral_penalties && !i.speculator_supports_penalties {
+            return Some("DFlash2 drafter applies no token penalties");
         }
         return None;
     }
@@ -7653,7 +7657,7 @@ mod qwen4_pp_route_tests {
     /// it replaced kept a Qwen4 request on AR.
     #[test]
     fn qwen4_spec_declines_matches_the_route_formula() {
-        for bits in 0u32..1 << 9 {
+        for bits in 0u32..1 << 10 {
             let b = |n: u32| bits & (1 << n) != 0;
             let mut i = inputs(16, if b(0) { 2 } else { 1 });
             i.has_speculator = b(1);
@@ -7664,13 +7668,14 @@ mod qwen4_pp_route_tests {
             i.supports_temp_verify = b(6);
             i.force_ar_chat = b(7);
             i.kv_adaptive = b(8);
+            i.speculator_supports_penalties = b(9);
             let mtp_ok = i.speculator_is_mtp
                 && (i.pp <= 1 || !i.nonneutral_penalties)
                 && (i.temp <= 1e-6 || i.supports_temp_verify)
                 && (!i.nonneutral_penalties || (i.temp > 1e-6 && i.supports_temp_verify));
             let dflash2_ok = i.speculator_is_dflash2
                 && i.pp <= 1
-                && !i.nonneutral_penalties
+                && (!i.nonneutral_penalties || i.speculator_supports_penalties)
                 && (i.temp <= 1e-6 || i.supports_temp_verify);
             let spec_ok =
                 i.has_speculator && (mtp_ok || dflash2_ok) && !i.force_ar_chat && !i.kv_adaptive;
