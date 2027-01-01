@@ -1403,6 +1403,7 @@ impl Driver {
                             &live.history,
                             fed,
                             None,
+                            &|record: &LaneRecord| record_needed(&self.lives, record),
                         )
                     }
                     _ => {
@@ -1469,6 +1470,7 @@ impl Driver {
                                 gpus,
                                 record,
                                 speculator.as_deref_mut().filter(|_| live.spec.is_some()),
+                                &|record: &LaneRecord| record_needed(&self.lives, record),
                             ) {
                                 self.poisoned = true;
                                 let error =
@@ -2246,16 +2248,37 @@ fn cancel_lane(
     }
 }
 
-/// Free a lane for a park when none is free: the oldest record gives its
-/// lane up. `false`: none is free and no record holds one.
-fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
+/// Whether an unfinished request's prompt continues `record`: it must
+/// find that record when it begins, so an eviction may not take its lane
+/// ([`make_room`]). A request that already began consumed its record at
+/// the reuse plan, so only queued requests and requests that began on a
+/// longer resident continuation still name one. Finished requests (their
+/// terminal waits for the client) name none.
+fn record_needed(lives: &[Option<Live>], record: &LaneRecord) -> bool {
+    lives.iter().flatten().any(|live| {
+        live.held.is_none()
+            && continued_record(std::slice::from_ref(record), &live.prompt).is_some()
+    })
+}
+
+/// Free a lane for a park when none is free: the oldest record no
+/// unfinished request continues gives its lane up. `needed` names the
+/// records a queued or running request's prompt still continues; such a
+/// request must find its record when it begins, so an eviction may not
+/// take its lane (HIPF-2257). `false`: none is free and every record is
+/// still needed.
+fn make_room(
+    lanes: &mut dyn MeshLanes,
+    records: &mut Vec<LaneRecord>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
+) -> bool {
     if lanes.free_lanes() > 0 {
         return true;
     }
-    if records.is_empty() {
+    let Some(at) = records.iter().position(|record| !needed(record)) else {
         return false;
-    }
-    lanes.free_lane(records.remove(0).tag);
+    };
+    lanes.free_lane(records.remove(at).tag);
     true
 }
 
@@ -2290,12 +2313,14 @@ fn retain_lfm3_record(mode: hipfire_config::LaneRowExact, class: RequestClass) -
 /// Keep the resident conversation that just committed as a
 /// lane record; without room it stays the resident live state alone.
 /// `drafter`: a speculative request's, whose state a window lane takes.
+/// `needed`: records an eviction may not take ([`make_room`]).
 fn keep_record(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
     record: LaneRecord,
     drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<(), String> {
     if park_record(
         lanes,
@@ -2305,6 +2330,7 @@ fn keep_record(
         &record.tokens,
         record.tokens.len(),
         drafter,
+        needed,
     )? {
         runner.records.push(record);
     }
@@ -2314,7 +2340,8 @@ fn keep_record(
 /// Move the drained resident state into a conversation record that keeps
 /// its first `keep` tokens of `ran`. The record never decodes, so its seed is
 /// never run. The caller must quarantine the load after an unattested
-/// transfer or drafter reset.
+/// transfer or drafter reset. `needed`: records an eviction may not take
+/// ([`make_room`]).
 fn park_record(
     lanes: &mut dyn MeshLanes,
     gpus: &mut Gpus,
@@ -2323,8 +2350,10 @@ fn park_record(
     ran: &[u32],
     keep: usize,
     mut drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<bool, String> {
-    if !lanes.can_park_record(ran.len(), keep, drafter.as_deref_mut()) || !make_room(lanes, records)
+    if !lanes.can_park_record(ran.len(), keep, drafter.as_deref_mut())
+        || !make_room(lanes, records, needed)
     {
         return Ok(false);
     }
@@ -2570,6 +2599,7 @@ fn release_cancelled(
     history: &[u32],
     fed: usize,
     mut request: Option<MeshRequest>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Result<(), String> {
     // Inside its prompt the state holds the prompt rows it ran. Past it, a
     // speculative state sits at its window's seed (`fed`); an AR run counts
@@ -2591,6 +2621,7 @@ fn release_cancelled(
             ran,
             &mut request,
             drafter,
+            needed,
         )
     });
     if let Some(parked) = parked {
@@ -2632,9 +2663,11 @@ fn cancelled_keep(lanes: &dyn MeshLanes, ran: &[u32]) -> Option<usize> {
 /// ([`cancel_lane`]), so another conversation's turn on the resident state
 /// does not drop it. `None`: the request did not move to a lane. The caller
 /// tries `keep_fed` for speculative requests, then rolls back if it cannot
-/// keep the state. If all lanes were full, a park refused after `make_room`
-/// can still cost the oldest record; a cold prompt without a mark never
-/// costs one (its prefix is worth less than a committed turn).
+/// keep the state. If all lanes were full, `make_room` frees the oldest
+/// record no unfinished request continues; a park that finds none gives
+/// up ([`park_record`] returns `false`) and the state stays resident. A
+/// cold prompt without a mark never costs a record (its prefix is worth
+/// less than a committed turn).
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
@@ -2646,12 +2679,22 @@ fn park_cancelled(
     ran: &[u32],
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
+    needed: &dyn Fn(&LaneRecord) -> bool,
 ) -> Option<Result<(), String>> {
     let keep = cancelled_keep(lanes, ran)?;
     if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
-    match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
+    match park_record(
+        lanes,
+        gpus,
+        &mut runner.records,
+        tag,
+        ran,
+        keep,
+        drafter,
+        needed,
+    ) {
         Ok(true) => {}
         Ok(false) => return None,
         Err(error) => return Some(Err(error)),
@@ -3139,6 +3182,7 @@ impl TickBatch for Ctx<'_> {
                             history,
                             fed,
                             live.request,
+                            &|record: &LaneRecord| record_needed(self.lives, record),
                         )
                     }
                     // A failed speculative request: target and drafter reset.
@@ -3756,14 +3800,16 @@ impl Batch for Ctx<'_> {
         let BatchLane::Running(lane) = &self.sched.lanes[idx] else {
             return Err("a parked request's lane is not running".into());
         };
-        let live = self.lives[idx]
-            .as_mut()
-            .ok_or("park of a missing request")?;
         let lanes = self
             .state
             .engine_lanes()
             .ok_or("the load staged no engine lanes")?;
-        make_room(lanes, &mut self.runner.records);
+        make_room(lanes, &mut self.runner.records, &|record: &LaneRecord| {
+            record_needed(self.lives, record)
+        });
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
         if let Err(error) = lanes.park(
             self.gpus,
             live.tag,
@@ -3860,8 +3906,21 @@ impl Batch for Ctx<'_> {
         if lanes.free_lanes() + self.runner.records.len() < idxs.len() {
             return Ok(None);
         }
-        while lanes.free_lanes() < idxs.len() && !self.runner.records.is_empty() {
-            lanes.free_lane(self.runner.records.remove(0).tag);
+        // Records an unfinished request's prompt continues keep their lane:
+        // that request must find its record when it begins (HIPF-2257).
+        let needed = |record: &LaneRecord| record_needed(self.lives, record);
+        let evictable = self.runner.records.iter().filter(|r| !needed(r)).count();
+        if lanes.free_lanes() + evictable < idxs.len() {
+            return Ok(None);
+        }
+        while lanes.free_lanes() < idxs.len() {
+            let at = self
+                .runner
+                .records
+                .iter()
+                .position(|record| !needed(record))
+                .expect("the evictable count covers the picked prompts");
+            lanes.free_lane(self.runner.records.remove(at).tag);
         }
         let prompts: Vec<(u64, &[u32], usize)> = idxs
             .iter()
@@ -3957,17 +4016,19 @@ impl Batch for Ctx<'_> {
             return Err("a parked speculative request was not at a window boundary".into());
         }
         let remaining = run.remaining();
-        let live = self.lives[idx]
-            .as_mut()
-            .ok_or("park of a missing request")?;
-        let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
-        let request_class = live.request_class();
         let lanes = self
             .state
             .mesh_family()
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
-        make_room(lanes, &mut self.runner.records);
+        make_room(lanes, &mut self.runner.records, &|record: &LaneRecord| {
+            record_needed(self.lives, record)
+        });
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
+        let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
+        let request_class = live.request_class();
         let rearm = !lanes.tapes_follow_states();
         if let Err(error) = lanes.park_window(
             self.gpus,
@@ -5206,6 +5267,114 @@ mod tests {
         assert_eq!(keep(1792, Some(16), 1792), Some(1792));
         assert_eq!(keep(1792, Some(1), 1792), Some(1792));
         assert_eq!(keep(1792, Some(512), 2000), Some(1792));
+    }
+
+    /// Lanes that record the tags `free_lane` frees; `free` lanes are free.
+    struct RoomLanes {
+        free: usize,
+        freed: Vec<u64>,
+    }
+    impl MeshLanes for RoomLanes {
+        fn lane_capacity(&self) -> usize {
+            2
+        }
+        fn free_lanes(&self) -> usize {
+            self.free
+        }
+        fn lane_rows(&self) -> usize {
+            2
+        }
+        fn park(
+            &mut self,
+            _: &mut Gpus,
+            _: u64,
+            _: &[u32],
+            _: &[u32],
+            _: u32,
+            _: usize,
+        ) -> Result<(), LaneTransferError> {
+            unreachable!()
+        }
+        fn unpark(
+            &mut self,
+            _: &mut Gpus,
+            _: u64,
+            _: &[u32],
+            _: Option<&mut dyn Speculator>,
+        ) -> Result<(), LaneTransferError> {
+            unreachable!()
+        }
+        fn step_lanes(
+            &mut self,
+            _: &mut Gpus,
+            _: &[(u64, u32, LanePick)],
+        ) -> Result<Vec<DecodeOut>, String> {
+            unreachable!()
+        }
+        fn free_lane(&mut self, tag: u64) {
+            self.freed.push(tag);
+            self.free += 1;
+        }
+    }
+
+    fn record(tag: u64, prompt: &[u32], tokens: &[u32]) -> LaneRecord {
+        LaneRecord {
+            tag,
+            required: prompt.len(),
+            tokens: tokens.to_vec(),
+            prompt_len: prompt.len(),
+            media: hipfire_runtime::vision::MediaIdentity::empty(),
+        }
+    }
+
+    #[test]
+    fn make_room_spares_the_record_a_queued_prompt_continues() {
+        // The oldest record (tag 1) is continued by a queued follow-up
+        // ([1, 2, 3, 7] extends its [1, 2] prompt through the answer token
+        // 3); the newer one (tag 2) is not. HIPF-2257: an eviction that
+        // took tag 1 cost the follow-up every cached token.
+        let continued = record(1, &[1, 2], &[1, 2, 3]);
+        let spare = record(2, &[4, 5], &[4, 5, 6]);
+        let follow_up_continues = |record: &LaneRecord| {
+            continued_record(std::slice::from_ref(record), &[1, 2, 3, 7]).is_some()
+        };
+        assert!(follow_up_continues(&continued));
+        assert!(!follow_up_continues(&spare));
+
+        let mut lanes = RoomLanes {
+            free: 0,
+            freed: Vec::new(),
+        };
+        let mut records = vec![continued, spare];
+        assert!(make_room(&mut lanes, &mut records, &follow_up_continues));
+        assert_eq!(
+            lanes.freed,
+            vec![2],
+            "the unneeded record gives its lane up"
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tag, 1, "the continued record keeps its lane");
+
+        // Every record needed: no eviction, the park gives up instead.
+        let mut lanes = RoomLanes {
+            free: 0,
+            freed: Vec::new(),
+        };
+        let mut records = vec![record(1, &[1, 2], &[1, 2, 3])];
+        let all_needed = |_: &LaneRecord| true;
+        assert!(!make_room(&mut lanes, &mut records, &all_needed));
+        assert!(lanes.freed.is_empty());
+        assert_eq!(records.len(), 1);
+
+        // A free lane needs no eviction at all.
+        let mut lanes = RoomLanes {
+            free: 1,
+            freed: Vec::new(),
+        };
+        let mut records = vec![record(1, &[1, 2], &[1, 2, 3])];
+        assert!(make_room(&mut lanes, &mut records, &all_needed));
+        assert!(lanes.freed.is_empty());
+        assert_eq!(records.len(), 1);
     }
 
     #[test]

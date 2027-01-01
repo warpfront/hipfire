@@ -1050,6 +1050,19 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
             .as_ref()
             .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
     }
+    /// The follow-up render repeats the turn's whole prompt: the chat
+    /// template renders each message on its own, so the re-sent history
+    /// starts with the same tokens. The answer tokens after it can
+    /// re-render differently (prior reasoning dropped, BPE not
+    /// bijective), so a lane record match needs only the prompt and
+    /// extends by the common prefix of what follows
+    /// ([`hipfire_runtime::prefix::continuation`]). Without this a record
+    /// demands the whole committed turn, a diverging re-render matches
+    /// nothing, and the follow-up loses every cached token once another
+    /// request takes the resident state (HIPF-2257).
+    fn record_required(&self, prompt: &[u32]) -> Option<usize> {
+        self.is_text_only().then_some(prompt.len())
+    }
     fn session_commit(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.commit();
