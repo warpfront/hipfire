@@ -64,6 +64,9 @@ pub mod error_class {
     pub const DETERMINISTIC_MISMATCH: &str = "deterministic_mismatch";
     /// Multi-slot engine capacity refusal (queue full, budget exhausted).
     pub const OVERLOAD: &str = "overload";
+    /// The daemon cannot load the model without a restart (startup-only
+    /// runtime settings); the resident model is untouched.
+    pub const RESTART_REQUIRED: &str = "restart_required";
 }
 
 #[derive(Debug, Error)]

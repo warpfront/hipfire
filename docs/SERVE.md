@@ -381,6 +381,18 @@ VMM arenas of its own: the target and MTP context arenas and the gathered
 attention workspace. All of them are released when the model unloads, so the
 next load's clean-VMM check starts from zero owners in either swap direction.
 
+A Qwen4 model (Flash-Next, Qwen4-35B-A3B) on discrete GPUs needs host-memory
+settings that the GPU runtime reads only once, when the daemon starts. A daemon
+started for another model, or for none, refuses such a load before it unloads
+anything, and serve then restarts the daemon for that model and loads it. The
+request waits as for any switch (streams get keepalives), `/health` stays
+`ok` and names the model under `loading_model`, and the restart adds about a
+second on an R9700. A daemon started for a Qwen4 model keeps these settings
+for every later model, so switching back and forth restarts it only once. The
+settings cost nothing measurable for other models (Qwen3.8-27B MQ4R on an
+R9700: 54.5 tok/s decode and 3.5-4.5 s load either way). Strix Halo and other
+unified-memory GPUs never need them.
+
 ```bash
 # Loopback example (safe default for local smoke):
 curl -s http://127.0.0.1:11435/health

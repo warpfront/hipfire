@@ -602,27 +602,54 @@ impl Carrier for Qwen2Carrier {
 
 // ─── Qwen4Carrier ────────────────────────────────────────────────────
 
-/// Keep host memory out of reclaim before the HIP runtime loads, in a process
-/// about to load the HFQ model at `model`, when that is a Qwen4 model on
-/// discrete GPUs (`expert_residency::keeps_host_memory_out_of_reclaim`). The
-/// daemon calls it once device visibility is installed and before its first
-/// HIP call: the runtime reads the switches once, when it loads. A file that
-/// is not an HFQ container, or cards the KFD topology cannot name, keep
-/// ROCm's defaults.
-pub fn prepare_host_memory_for(model: &std::path::Path) {
-    let Ok(arch_id) = hipfire_runtime::hfq::HfqFile::probe_arch_id(model) else {
-        return;
-    };
-    let Some(devices) = hipfire_config::devices::startup_devices() else {
-        return;
-    };
+/// Why a process about to load the HFQ model at `model` must keep host memory
+/// out of reclaim before its HIP runtime loads: `Some(reason)` for a Qwen4
+/// model on discrete GPUs (`expert_residency::keeps_host_memory_out_of_reclaim`),
+/// over the cards this process may use. A file that is not an HFQ container,
+/// or cards the KFD topology cannot name, keep ROCm's defaults (`None`).
+fn host_memory_switch_reason(model: &std::path::Path) -> Option<String> {
+    let arch_id = hipfire_runtime::hfq::HfqFile::probe_arch_id(model).ok()?;
+    let devices = hipfire_config::devices::startup_devices()?;
     let archs = devices
         .iter()
         .map(|device| device.arch.as_str())
         .collect::<Vec<_>>();
-    if hipfire_arch_qwen4::expert_residency::keeps_host_memory_out_of_reclaim(arch_id, &archs) {
-        hip_bridge::keep_host_memory_out_of_reclaim(&format!("Qwen4 model on {}", archs.join(",")));
+    hipfire_arch_qwen4::expert_residency::keeps_host_memory_out_of_reclaim(arch_id, &archs)
+        .then(|| format!("Qwen4 model on {}", archs.join(",")))
+}
+
+/// Keep host memory out of reclaim before the HIP runtime loads, in a process
+/// about to load the HFQ model at `model` ([`host_memory_switch_reason`]). The
+/// daemon calls it once device visibility is installed and before its first
+/// HIP call: the runtime reads the switches once, when it loads.
+pub fn prepare_host_memory_for(model: &std::path::Path) {
+    if let Some(reason) = host_memory_switch_reason(model) {
+        hip_bridge::keep_host_memory_out_of_reclaim(&reason);
     }
+}
+
+/// The refusal of a daemon `load` message whose model this process, whose HIP
+/// runtime is already loaded, cannot load: [`prepare_host_memory_for`] would
+/// have armed the host-memory switches for it, and the runtime loaded without
+/// them (a daemon started for another model, or for none). Only a new daemon
+/// started for the model can load it, so the error class is
+/// `restart_required` (`hipfire_client::error_class::RESTART_REQUIRED`), on
+/// which serve restarts its daemon. `None` when the switches the runtime read
+/// fit the model; a runtime loaded armed also fits a model that would not arm
+/// them.
+pub fn host_memory_load_refusal(msg: &serde_json::Value) -> Option<(String, &'static str)> {
+    if hip_bridge::qwen4_host_mapping_permitted() {
+        return None;
+    }
+    let model = msg.get("model")?.as_str()?;
+    let reason = host_memory_switch_reason(std::path::Path::new(model))?;
+    Some((
+        format!(
+            "load refused: this daemon's HIP runtime loaded without the host-memory switches a \
+             {reason} needs (they are read once, at runtime load); start a new daemon for it"
+        ),
+        "restart_required",
+    ))
 }
 
 /// Executable local-path Qwen4 carrier.  Distribution/product admission stays

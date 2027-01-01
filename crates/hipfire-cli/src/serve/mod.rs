@@ -2500,13 +2500,32 @@ impl ServeRuntime {
             // the new one, so after a failed load nothing is resident. At
             // tp>1 it defers that unload until the new model is built, and a
             // failure leaves the old model in place.
-            let loaded = match self.engine.load(&path, params) {
+            let loaded = match self.engine.load(&path, params.clone()) {
+                Err(error)
+                    if error.typed_daemon().is_some_and(|typed| {
+                        typed.class == hipfire_client::error_class::RESTART_REQUIRED
+                    }) =>
+                {
+                    self.restart_engine_for(model, &path, meta, &error)
+                        .and_then(|()| Ok(self.engine.load(&path, params)?))
+                        .inspect(|_| {
+                            meta.lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .loading_model = None;
+                        })
+                }
+                loaded => loaded.map_err(anyhow::Error::from),
+            };
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     if self.tp.unwrap_or(1) <= 1 {
                         self.clear_resident(meta);
                     }
-                    return Err(error.into());
+                    meta.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .loading_model = None;
+                    return Err(error);
                 }
             };
             if !self.multi_slot_enabled && should_prewarm_qwen_mq4r_decode(&path, &loaded, self.tp)
@@ -2697,6 +2716,42 @@ impl ServeRuntime {
         meta.loaded = loaded;
         meta.engine_stats = None;
         meta.spill = None;
+    }
+
+    /// Replace a running daemon with one started for `path`, after it refused
+    /// the load with `refusal` (`restart_required`: its HIP runtime loaded
+    /// without the host-memory switches `path` needs, which it reads once).
+    /// The caller holds the runtime and an admission permit, so no request is
+    /// in the old daemon, as in any model switch. `/health` names `model` as
+    /// loading until the caller's load finishes. One attempt: on failure the
+    /// old daemon is gone, nothing is resident, and the error says so; the
+    /// supervisor (or the next request) starts a plain daemon again.
+    fn restart_engine_for(
+        &mut self,
+        model: &str,
+        path: &Path,
+        meta: &Mutex<ServeMeta>,
+        refusal: &hipfire_client::ClientError,
+    ) -> Result<()> {
+        meta.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .loading_model = Some(model.to_owned());
+        eprintln!("[hipfire] {model}: {refusal}; restarting the daemon for it");
+        let started = Instant::now();
+        let status = self.engine.terminate();
+        self.clear_resident(meta);
+        let engine = self.spawner.spawn(Some(path)).with_context(|| {
+            format!(
+                "{model} needs a daemon started for it (host-memory switches), and starting one \
+                 failed (previous daemon: {status}); serve starts a daemon again for the next request"
+            )
+        })?;
+        self.engine = engine;
+        eprintln!(
+            "[hipfire] daemon restarted for {model} in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     /// Replace a daemon that exited: reap it (freeing its GPU memory), then

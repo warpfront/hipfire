@@ -1316,16 +1316,13 @@ fn main() {
                     }
                 };
                 let msg = resolved_msg;
-                if let Some(refusal) = weight_host_tenant::load_refusal(weight_host.is_some(), &msg)
+                // Both refusals leave the resident model in place.
+                if let Some((refusal, class)) =
+                    weight_host_tenant::load_refusal(weight_host.is_some(), &msg)
+                        .map(|refusal| (refusal, "validation"))
+                        .or_else(|| hipfire_loader::host_memory_load_refusal(&msg))
                 {
-                    emit_uncorrelated_error(
-                        &mut stdout,
-                        None,
-                        &refusal,
-                        "validation",
-                        false,
-                        false,
-                    );
+                    emit_uncorrelated_error(&mut stdout, None, &refusal, class, false, false);
                     let _ = stdout.flush();
                     continue;
                 }
