@@ -171,6 +171,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 # not listed here (bench_q8, probe_wmma, dump_meta, …) build under any
 # feature combination.
 
+# Issue #925 model-free pinned-history / bounded-window storage oracle.
+[[example]]
+name = "tiered_kv_storage_oracle"
+required-features = ["lab"]
+
 # GPU oracle + bench of `lane_draw::lane_draws` (the lane-wide sampled verify):
 # p tables vs the device-law host model, verdicts, chi-square distribution, timing.
 [[example]]

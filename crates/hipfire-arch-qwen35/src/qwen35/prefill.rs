@@ -7066,6 +7066,8 @@ fn forward_prefill_chunk_pair(
     needs_last_token_logits: bool,
     fusion: DflashFusionCtx,
 ) -> HipResult<()> {
+    // Paired forwards use absolute KV rows; the lab adapter issues single chunks.
+    debug_assert_eq!(kv_cache.compact_offset, 0);
     let plain = ordinary_prefill_forward(
         gpu,
         None,
@@ -7798,6 +7800,10 @@ fn forward_prefill_npu_pair(
     needs_last_token_logits: bool,
 ) -> HipResult<()> {
     use hipfire_runtime::coproc::{pair_schedule, PairOp};
+    debug_assert_eq!(
+        kv_cache.compact_offset, 0,
+        "NPU pairs require absolute KV rows"
+    );
     let rows = [tokens[0].len(), tokens[1].len()];
     let starts = [start, start + rows[0]];
     kv_cache.require_mapped_capacity(checked_kv_end(
@@ -8129,7 +8135,14 @@ pub(crate) fn forward_batch_chunk_impl(
         routed_out.is_some(),
         mask_override.is_some(),
     );
-    with_gdn_forward(gpu, dn_state, plain, start_pos, |gpu, dn_state, route| {
+    // A tiered chunk writes packed KV rows, but DeltaNet advances once per
+    // absolute input row. Never restart its stream at a moved window slot.
+    #[cfg(not(feature = "lab"))]
+    debug_assert_eq!(kv_cache.compact_offset, 0);
+    let gdn_start = start_pos
+        .checked_add(kv_cache.compact_offset)
+        .ok_or_else(|| HipError::new(0, "GDN position overflow"))?;
+    with_gdn_forward(gpu, dn_state, plain, gdn_start, |gpu, dn_state, route| {
         forward_batch_chunk_body(
             gpu,
             weights,

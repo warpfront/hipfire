@@ -13,7 +13,7 @@ deltanet = ["hipfire-runtime/deltanet", "rdna-compute/deltanet"]
 flash-attn-ck = ["hipfire-dispatch/flash-attn-ck", "rdna-compute/flash-attn-ck"]
 moe-oracle = []
 # GPU bring-up probes (host-mapped/offloaded weights); build with `--features lab`.
-lab = []
+lab = ["hipfire-runtime/lab"]
 
 [dependencies]
 hipfire-config = { path = "../hipfire-config" }
@@ -47,7 +47,13 @@ hipfire-cpu = { path = "../hipfire-cpu" }
 # `engine::tests`: `DeviceBuffer::metadata_only` for host-only scope tests.
 hip-bridge = { path = "../hip-bridge", features = ["lab"] }
 
+[[example]]
+name = "qwen35_tiered_kv_oracle"
+required-features = ["lab", "deltanet"]
 
+[[example]]
+name = "qwen35_tiered_prefill_oracle"
+required-features = ["lab", "deltanet"]
 
 [[example]]
 # CPU-only: builds/checks the committed MTP draft-vocab subset (src/draft_vocab.rs).
