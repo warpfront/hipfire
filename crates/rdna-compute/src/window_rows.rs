@@ -8,9 +8,10 @@
 //! [`Gpu::gemv_mq4g256v2_rows_x4_window`] is the hipcc twin of
 //! [`Gpu::gemv_mq4g256v2_rows_x4`]'s embedded PeaceMaker tile for the
 //! one-launch window case: matrices that read the same rotated `[rows, k]`
-//! F32 `x`, `rows` = 1..=8 columns, each output element bitwise the singleton
-//! one-row C1 GEMV of that activation row (`gemv_mq4g256v2_multirow_r2`, the
-//! shipped C1 one-row GEMV on both cards). On gfx1201 one launch covers up to
+//! F32 `x`, `rows` = 1..=8 columns per launch (gfx1151 chunks wider windows
+//! into blocks of at most 8 columns, HIPF-2273 round 2), each output element
+//! bitwise the singleton one-row C1 GEMV of that activation row
+//! (`gemv_mq4g256v2_multirow_r2`, the shipped C1 one-row GEMV on both cards). On gfx1201 one launch covers up to
 //! four matrices (the `WinParts` struct); on gfx1151 the launcher runs one
 //! single-matrix launch per part (HIPF-2273: the gfx1151 kernel reads each
 //! weight once per launch and applies it to all columns, which is where the
@@ -77,16 +78,25 @@ fn err(msg: impl AsRef<str>) -> HipError {
 
 impl Gpu {
     /// Whether [`Self::gemv_mq4g256v2_rows_x4_window`] is admitted at `rows`.
+    /// gfx1151 admits any positive width: the launcher chunks the rows into
+    /// blocks of at most [`WINDOW_ROWS_MAX`] columns (HIPF-2273 round 2; the
+    /// lane C1 oracle saw a 22-row window dense site). gfx1201 admits
+    /// 1..=[`WINDOW_ROWS_MAX`].
     pub fn rows_x4_window_admitted(&self, rows: usize) -> bool {
-        (self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1151())
-            && (1..=WINDOW_ROWS_MAX).contains(&rows)
+        if self.arch_caps.is_gfx1151() {
+            rows >= 1
+        } else {
+            self.arch_caps.is_gfx1201() && (1..=WINDOW_ROWS_MAX).contains(&rows)
+        }
     }
 
     /// `y_p[c * m_p + i] = (W_p . x[c])[i]` for the parts `(W_p, y_p, m_p)`
     /// (unused slots `m == 0`), `c < rows`. Operands as
     /// [`Gpu::gemv_mq4g256v2_rows_x4`] (MQ4G256V2 weights `[m_p, k]`, 136 B per
-    /// 256-group, F32 `x [rows, k]` already rotated, F32 `y_p [rows, m_p]`),
-    /// 1..=8 rows, exact gfx1201 and gfx1151. On gfx1201 one launch covers all
+    /// 256-group, F32 `x [rows, k]` already rotated, F32 `y_p [rows, m_p]`).
+    /// Exact gfx1201 (1..=8 rows) and gfx1151 (any positive width; the
+    /// launcher chunks wider windows into blocks of at most 8 columns, each
+    /// chunk bitwise the r2 singleton rows). On gfx1201 one launch covers all
     /// parts; on gfx1151 each part takes its own launch (the kernel is
     /// single-matrix; every launch still reads its weights once for all
     /// columns).
@@ -98,14 +108,20 @@ impl Gpu {
         rows: usize,
     ) -> HipResult<()> {
         const WHAT: &str = "gemv_mq4g256v2_rows_x4_window";
-        if !self.rows_x4_window_admitted(rows) {
+        if rows == 0 {
             return Err(err(format!(
-                "{WHAT}: needs exact gfx1201 or gfx1151 and 1..=8 rows, got {rows} on {}",
+                "{WHAT}: needs at least 1 row, got 0 on {}",
                 self.arch
             )));
         }
         if self.arch_caps.is_gfx1151() {
             return self.gemv_mq4g256v2_rows_x4_window_gfx1151(parts, x, k, rows);
+        }
+        if !self.rows_x4_window_admitted(rows) {
+            return Err(err(format!(
+                "{WHAT}: needs exact gfx1201 and 1..=8 rows, got {rows} on {}",
+                self.arch
+            )));
         }
         if k == 0 || !k.is_multiple_of(256) || k > i32::MAX as usize {
             return Err(err(format!(
@@ -216,7 +232,9 @@ impl Gpu {
     /// one single-matrix launch per part, grid `ceil(m/2)` waves of 32 lanes
     /// (the singleton r2's grid), each wave applying its output row pair's
     /// weights to all `rows` columns. Every output element is bitwise the
-    /// singleton `gemv_mq4g256v2_multirow_r2` row on that column.
+    /// singleton `gemv_mq4g256v2_multirow_r2` row on that column. Widths above
+    /// [`WINDOW_ROWS_MAX`] chunk into blocks of at most that many columns
+    /// (HIPF-2273 round 2); each chunk recurses into this function.
     fn gemv_mq4g256v2_rows_x4_window_gfx1151(
         &mut self,
         parts: [(&GpuTensor, &GpuTensor, usize); 4],
@@ -265,6 +283,38 @@ impl Gpu {
         }
         if !any {
             return Err(err(format!("{WHAT}: needs at least one part with m > 0")));
+        }
+        if rows > WINDOW_ROWS_MAX {
+            // HIPF-2273 round 2: chunk a wide window into blocks of at most
+            // WINDOW_ROWS_MAX columns. The validation above covers the full
+            // width, so every chunk view is in bounds. Each chunk launch is
+            // bitwise the r2 singleton rows of its columns (the hardware gate
+            // proves per-column independence at every width), so a wide
+            // window stays exact. This fixes the lane C1 oracle failure at
+            // 22 rows.
+            for r0 in (0..rows).step_by(WINDOW_ROWS_MAX) {
+                let n = (rows - r0).min(WINDOW_ROWS_MAX);
+                let xc = x
+                    .try_sub_offset(r0 * k, n * k)
+                    .map_err(|e| err(format!("{WHAT}: x chunk at row {r0}: {e}")))?;
+                let mut yv: [Option<GpuTensor>; 4] = [None, None, None, None];
+                for (i, &(_, y, m)) in parts.iter().enumerate() {
+                    if m > 0 {
+                        yv[i] = Some(
+                            y.try_sub_offset(r0 * m, n * m)
+                                .map_err(|e| err(format!("{WHAT}: y chunk at row {r0}: {e}")))?,
+                        );
+                    }
+                }
+                let chunk: [(&GpuTensor, &GpuTensor, usize); 4] = [
+                    (parts[0].0, yv[0].as_ref().unwrap_or(parts[0].1), parts[0].2),
+                    (parts[1].0, yv[1].as_ref().unwrap_or(parts[1].1), parts[1].2),
+                    (parts[2].0, yv[2].as_ref().unwrap_or(parts[2].1), parts[2].2),
+                    (parts[3].0, yv[3].as_ref().unwrap_or(parts[3].1), parts[3].2),
+                ];
+                self.gemv_mq4g256v2_rows_x4_window_gfx1151(chunk, &xc, k, n)?;
+            }
+            return Ok(());
         }
         self.bind_thread()?;
         let symbol = WINDOW_ROWS_SYMBOLS_GFX1151[rows - 1];
@@ -410,7 +460,10 @@ mod tests {
     /// (`gemv_mq4g256v2_rows_x4_window`, one part) over (M, K, N) must equal
     /// N direct launches of the incumbent r2 singleton (one per activation
     /// column, the per-row C1 fallback of HIPF-2014) bit for bit, at every
-    /// width N = 1..=8 and over K shapes with and without tail groups.
+    /// width N = 1..=8, at the wide widths N = 9, 13, 22 (the launcher chunks
+    /// those into blocks of at most 8 columns; regression for the lane C1
+    /// oracle failure at 22 rows), and over K shapes with and without tail
+    /// groups.
     ///
     /// Run on halo gfx1151:
     /// `cargo test -p rdna-compute --release --lib window_rows::tests -- --ignored --nocapture`
@@ -443,7 +496,17 @@ mod tests {
             let w = gpu
                 .upload_raw(&w_bytes, &[w_bytes.len()])
                 .expect("weight upload");
-            for n in 1..=WINDOW_ROWS_MAX {
+            // Widths above WINDOW_ROWS_MAX chunk into blocks of at most
+            // WINDOW_ROWS_MAX columns; each chunk must stay bitwise the r2
+            // rows (regression for the lane C1 oracle failure at 22 rows).
+            // The head shape keeps only n = 9 to bound the reference launches.
+            let mut widths: Vec<usize> = (1..=WINDOW_ROWS_MAX).collect();
+            if m <= 6144 {
+                widths.extend([9, 13, 22]);
+            } else {
+                widths.push(9);
+            }
+            for n in widths {
                 let mut x_host = Vec::with_capacity(n * k);
                 for c in 0..n {
                     x_host.extend_from_slice(&synth_x(k, 0xa11c_e5ed + c as u64 * 131 + k as u64));

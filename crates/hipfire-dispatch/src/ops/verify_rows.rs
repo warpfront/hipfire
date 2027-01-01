@@ -35,7 +35,9 @@ pub fn rows_x4(
 }
 
 /// The hipcc twin of [`rows_x4`] for the window (`Gpu::gemv_mq4g256v2_rows_x4_window`):
-/// same operands, 1..=8 rows on exact gfx1201, no PeaceMaker object. Each
+/// same operands, 1..=8 rows per launch on exact gfx1201, any positive width
+/// on gfx1151 (the launcher chunks wider windows into blocks of at most 8
+/// columns, HIPF-2273 round 2), no PeaceMaker object. Each
 /// output element is bitwise the per-row singleton C1 GEMV. Not selected by
 /// any default route.
 pub fn rows_x4_window_hip(
