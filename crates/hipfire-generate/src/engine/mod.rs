@@ -440,9 +440,12 @@ fn glimmer_auto_ar(
 /// Whether `auto` runs a Raon-1-mini (arch 19) load on the engine: the AR
 /// route without a speculator, or the DFlash2 route with its speculator, on
 /// one device. Each excluded load has its own reason:
-/// - another speculator: the engine AR admission declines an attached
-///   speculator on arch 19 (`ar_speculator_declines` in `engine/run.rs`),
-///   and no lane receipt covers that route;
+/// - another speculator: only the DFlash2 draft can attach to arch 19
+///   (`raon::carrier::dflash_draft` refuses MTP, DSpark and n-gram, and the
+///   loader builds only DFlash2), so this name check guards a case that
+///   cannot occur. `ar_speculator_declines` declines every drafter on arch 19,
+///   DFlash2 included; a speculative load is admitted on the spec path of
+///   `load_declines` instead;
 /// - several devices (`topology.pp` 2..=8): no Raon PP lane receipt (the
 ///   engine session cache is whole-model, single-device state).
 ///
@@ -2247,6 +2250,29 @@ mod tests {
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Raon-1-mini with another speculator must keep legacy under auto"
+        );
+
+        // HIPF-2259 S1: pin the call-site wiring of the Raon facts. A mutant
+        // that maps every speculator name to the trait default (C2) or forces
+        // `single_device` (C3) must fail these rows.
+        let mut raon_dflash2 = make_model(19, false);
+        raon_dflash2.speculator = Some(Box::new(spec::NamedDrafter("dflash2")));
+        select_auto_loop(Some(&raon_dflash2), "gfx1151", 1);
+        assert!(
+            auto_cfg.effective_engine_loop(),
+            "Raon-1-mini with the DFlash2 speculator must select the engine under auto on gfx1151"
+        );
+        select_auto_loop(Some(&raon_dflash2), "gfx1100", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Raon-1-mini with the DFlash2 speculator keeps legacy under auto on gfx1100"
+        );
+        let mut raon_pp2 = make_model(19, false);
+        raon_pp2.pp = 2;
+        select_auto_loop(Some(&raon_pp2), "gfx1151", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "a topology.pp Raon load must keep legacy under auto on gfx1151"
         );
 
         select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
