@@ -1,0 +1,28 @@
+# hipfire speed-gate baseline — gfx1012 (RDNA1.1: RX 5500 XT / Navi 14)
+# Captured 2027-01-01 against commit 86e0354 (PR tip on beta 0ccf85b3;
+#   local changes are scripts/test-only, no runtime Rust diff)
+#   Native Windows 11 + HIP SDK 6.4 (Rust 1.93, MSVC), gfx1012:xnack-,
+#   8 GB GDDR6, kernels JIT-compiled via hipcc.bat.
+# Config: KV=asym3, HIPFIRE_GRAPH=1 for 4B (0.8B has known hipGraph bug)
+# Tolerance: 0.05 (fail if any metric drops below baseline × (1 - tolerance))
+#
+# Measurements: best-of-2 via bench_qwen35_mq4. Two prefill sizes per model:
+#   pp32  — short-context / launch-overhead regression detector
+#   pp128 — realistic prompt / GEMM-efficiency detector
+# Decode numbers are taken from the pp32 run (warmup+50 gen is enough to settle).
+# Note (Windows): WDDM has no sysfs DPM warmup, so HIPFIRE_DPM_WARMUP_SECS is a
+# no-op there and the GPU clock ramps over ~30-40 s of load. These values were
+# captured after warming the card (4B pp128 gen200 loop); cold-clock runs can
+# read lower. A Linux/ROCm capture should replace this floor when available.
+# 9B/27B rows are absent: 9B (5.3 GB) was not measured on the 8 GB card and 27B
+# does not fit; speed-gate skips missing rows (NO BASELINE / SKIP).
+#
+# GROUND FLOOR — no commit may regress below these numbers.
+
+0.8b_mq4_pp32_prefill_tok_s=978.0
+0.8b_mq4_gen_tok_s=185.1
+0.8b_mq4_pp128_prefill_tok_s=2129.9
+
+4b_mq4_pp32_prefill_tok_s=334.2
+4b_mq4_gen_tok_s=53.7
+4b_mq4_pp128_prefill_tok_s=510.5
