@@ -11,6 +11,7 @@
 ### Fixes: serving
 
 - **Fixed: on Qwen3.6/3.8-27B on gfx1201 with `serve.vmm_batch` and `--spec mtp`, two or more requests sharing MTP lanes no longer fail after their first token with `kernel "tape_copy_batched" is outside this load's planned kernel route` (beta f29327713a).** The load's kernel plan was missing three kernels that the shared MTP check uses. They are now part of the MTP plan, so shared MTP lanes run and every request gets the same text it gets alone. Broken since 0.4.2. `serve.vmm_batch` is off by default, so only setups that turned it on were affected.
+- **Fixed: `hipfire serve` can load Flash-Next (and other Qwen4 models) on discrete GPUs after another model, or when it was started without a model (beta 63648d2c47).** Since 0.4.5, such a chat request failed with HTTP 500 (`refusing a ...-byte hipHostMalloc for Qwen4 host-mapped pages`), because the host-memory settings Qwen4 needs are read only once, when the daemon starts. Serve now restarts the daemon once for that model and then loads it; the restart adds about a second, and later switches need no restart. Strix Halo was not affected.
 
 ### Fixes: ROCm 10.2.0 (HIP 7.17)
 
