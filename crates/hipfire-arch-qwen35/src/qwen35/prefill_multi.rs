@@ -1107,12 +1107,19 @@ pub(crate) fn trunk_phases_print() {
 /// [`multi_chunk_wide_admitted`] holds for this target — capacities,
 /// ring/tape bounds, Q8+EF DeltaNet, uncompacted Q8/fp8 KV, no capture or
 /// recording) is checked before any request state is mutated; the request is
-/// refused before the first launch otherwise. A combined count of 64 or more
-/// runs the shared stages with [`DenseBatchMath::SingletonWmma`], as does any
-/// row count under the PM FP8 verify scope (`Gpu::fp8_verify_scope`, see
-/// [`verify_dense_math`]: the `*VerifyExact` keys route to the FP8 verify
-/// GEMMs at every row count); otherwise at most 63 rows keep
-/// [`DenseBatchMath::Product`] exactly as before.
+/// refused before the first launch otherwise.
+///
+/// Arithmetic of the shared stages, chosen once per call:
+/// - inside the DFlash IU4 verify scope (`Gpu::iu4_verify_scope`, the default
+///   at `dflash_block` 8 on exact gfx1201; `HIPFIRE_CB_VERIFY_IU4`):
+///   [`DenseBatchMath::Iu4Verify`] at every row count, the same A4 producers
+///   and IU4 GEMMs as the singleton verify;
+/// - otherwise a combined count of 64 or more: [`DenseBatchMath::SingletonWmma`],
+///   the exact wide verify GEMMs, per output the singleton's F16 WMMA chain;
+/// - otherwise [`verify_dense_math`]: `SingletonWmma` under the PM FP8 verify
+///   scope (`Gpu::fp8_verify_scope`, the `*VerifyExact` keys route to the FP8
+///   verify GEMMs at every row count), else [`DenseBatchMath::Product`].
+///
 /// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
 /// multi-chunk trunk forward — LA input projection, GDN stages, LA output
 /// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
