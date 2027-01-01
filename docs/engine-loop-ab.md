@@ -687,6 +687,14 @@ still hold it after its bench returned.
   `lane_drift_max_frac` 0.30 and `lane_drift_after_length`. Its off-mode lanes
   drift 25 and 26 of 96 k>1 requests (26.0 % and 27.1 %), all on Turn 1. The
   `legacy-noslots` reference drifts 24 of 96 on the same receipt.
+  Route decision (HIPF-2180): the `raon-ar` and `raon-dflash2` routes set
+  `lane_drift_max_frac` 0.55 and 0.45. Their off-mode lanes drift 224 of 432
+  k>1 requests (51.9 %) on AR, on both `44bdd0f0fb` (HIPF-2071) and
+  `e498273aae` (HIPF-2181), and 166 to 168 of 432 (38.4 % to 38.9 %) on
+  DFlash2 across the same two heads. Every drifted request keeps its first
+  id, finish reason and ending, and the exact modes stay byte-equal to the
+  singleton; the bounds sit above the measured fractions with margin for the
+  observed head-to-head movement (HIPF-2231 review).
   `lane_drift_after_length` (default false) exempts a drifted follow-up from
   the first-id and ending check when the k=1 twin of its earlier turn ended
   on `length`. The follow-up then asks about a cut-off answer, and its first
