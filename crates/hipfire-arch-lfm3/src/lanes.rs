@@ -239,6 +239,19 @@ impl LaneState {
         self.lane_capacity
     }
 
+    /// The KV view of one lane; byte 0 of each view buffer is the lane's
+    /// base. Used by the loader's session capture of lane-run turns
+    /// (HIPF-2257).
+    pub fn kv_lane(&self, slot: usize) -> Option<&KvCache> {
+        self.kv_lanes.get(slot)
+    }
+
+    /// The convolution ring views of one lane; byte 0 of each view buffer is
+    /// the lane's base.
+    pub fn conv_lane(&self, slot: usize) -> Option<&[GpuTensor]> {
+        self.conv_lanes.get(slot).map(Vec::as_slice)
+    }
+
     /// The lane-major Q8 KV arena the chunked prefill appends into.
     pub(crate) fn kv_arena(&self) -> &KvCache {
         &self.kv_arena

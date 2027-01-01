@@ -10,7 +10,9 @@ use hipfire_runtime::lane_store::{LaneAlloc, LaneBackingPolicy, LaneStateFamily,
 use hipfire_runtime::llama::EmbeddingFormat;
 use hipfire_runtime::mesh_family::{DecodeOut, LaneRows, LaneSlots, LaneTransferError};
 use hipfire_runtime::multi_gpu::{executor::Result, Gpus};
-use hipfire_runtime::session_cache::SessionRoute;
+use hipfire_runtime::session_cache::{
+    RowStream, SessionRoute, SnapshotParts, StateLayout, StatePart,
+};
 use hipfire_runtime::spec::{SpecTarget, Speculator};
 use rdna_compute::DType;
 use rdna_compute::Gpu;
@@ -273,7 +275,7 @@ impl LaneStateFamily for Lfm3Bundle {
             .as_ref()
             .expect("lfm3 prefill scratch initialized");
         // Every error after the first GPU mutation is a transferred failure.
-        lfm3::prefill::prefill_joint(
+        let outs = lfm3::prefill::prefill_joint(
             &self.config,
             &self.weights,
             lane_state,
@@ -283,7 +285,15 @@ impl LaneStateFamily for Lfm3Bundle {
             lanes,
             top1,
         )
-        .map_err(LaneTransferError::Transferred)
+        .map_err(LaneTransferError::Transferred)?;
+        // HIPF-2257: a turn that prefilled into lanes never touched the
+        // resident session, so no boundary snapshot exists for it and a
+        // follow-up whose re-render diverges from the committed answer finds
+        // nothing to restore at k>1 and loses every cached token. Capture
+        // each prompt's end boundary from the lane state — prefill_joint runs
+        // no decode rows, so every ring sits exactly at its prompt end here.
+        self.capture_lane_prompt_ends(gpu, lanes);
+        Ok(outs)
     }
 
     fn runs_windows(&self) -> bool {
@@ -302,6 +312,72 @@ impl LaneStateFamily for Lfm3Bundle {
         _picks: &mut Vec<u32>,
     ) -> Result<()> {
         Err("lfm3 engine lanes do not support speculative windows".into())
+    }
+}
+
+/// HIPF-2257: capture each joint-prefilled prompt's end boundary from its
+/// lane state, so a follow-up whose re-render diverges from the committed
+/// answer can still restore it at k>1. Runs right after
+/// `lfm3::prefill::prefill_joint`, when every lane's rings sit exactly at
+/// its prompt end (the joint prefill runs no decode rows). A refused capture
+/// skips like any other capture and never fails the prefill.
+impl Lfm3Bundle {
+    fn capture_lane_prompt_ends(&mut self, gpu: &mut Gpu, lanes: &[(usize, &[u32])]) {
+        if !hipfire_config::developer_bool("HIPFIRE_LFM3_LANE_SNAPSHOTS", true) {
+            return;
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let mut failed = None;
+        for &(slot, prompt) in lanes {
+            if prompt.len() < 2 {
+                continue;
+            }
+            let Some(parts) = self.lane_prompt_end_parts(slot, prompt.len()) else {
+                continue;
+            };
+            if let Err(error) =
+                session.capture_lane_boundary(gpu, self, prompt, SessionRoute::Ar, parts, true)
+            {
+                failed = Some(error);
+                break;
+            }
+        }
+        self.session = Some(session);
+        if let Some(error) = failed {
+            eprintln!("[engine] lfm3 lane snapshot capture skipped: {error}");
+        }
+    }
+
+    /// The prompt-end snapshot parts of one lane, over the lane's own view
+    /// buffers (byte 0 of each is the lane's base); mirrors the resident
+    /// layout in `lfm3_mesh`.
+    fn lane_prompt_end_parts(&self, slot: usize, position: usize) -> Option<SnapshotParts<'_>> {
+        let lane_state = self.lane_state.as_ref()?;
+        let kv = lane_state.kv_lane(slot)?;
+        let cap = lane_state.lane_capacity();
+        let mut rows = Vec::with_capacity(kv.k_gpu.len() + kv.v_gpu.len());
+        for tensor in kv.k_gpu.iter().chain(&kv.v_gpu) {
+            rows.push(RowStream {
+                buf: &tensor.buf,
+                row_bytes: tensor.buf.size() / cap,
+                rows: position,
+            });
+        }
+        let fixed = lane_state
+            .conv_lane(slot)?
+            .iter()
+            .map(|tensor| StatePart {
+                buf: &tensor.buf,
+                offset: 0,
+                bytes: tensor.buf.size(),
+            })
+            .collect();
+        Some(SnapshotParts {
+            meta: (position as u64).to_le_bytes().to_vec(),
+            layout: StateLayout { fixed, rows },
+        })
     }
 }
 

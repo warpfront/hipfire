@@ -1254,7 +1254,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1763
+**Count:** 1764
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2074,6 +2074,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LFM2_OFFLOAD_PARITY_RECORD` | crates/hipfire-arch-lfm2moe/tests/offload_parity.rs | harness |
 | `HIPFIRE_LFM2_OFFLOAD_PARITY_STEPS` | crates/hipfire-arch-lfm2moe/tests/offload_parity.rs | harness |
 | `HIPFIRE_LFM2_VL_FIXTURE` | crates/hipfire-generate/tests/vision_lifecycle_tests.rs | harness |
+| `HIPFIRE_LFM3_LANE_SNAPSHOTS` | crates/hipfire-loader/src/lfm3_mesh/lanes.rs | developer |
 | `HIPFIRE_LFM3_MQ4P` | crates/hipfire-daemon/tests/slot_replacement_gpu.rs | harness |
 | `HIPFIRE_LLOYD_F16_GFX11` | crates/hipfire-dispatch/src/pipeline/batched.rs, crates/rdna-compute/src/feature_flags.rs | developer |
 | `HIPFIRE_LLOYD_FORCE_BASELINE` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/test_gemv_mq4g256_lloyd_tail.rs | experimental |
