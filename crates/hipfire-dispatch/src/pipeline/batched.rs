@@ -34,10 +34,12 @@ pub(crate) fn hip_err(e: DispatchError) -> HipError {
 /// path. `ChainVerify` arms the exact-shape fast routes (linear chain verify
 /// only). Computed once in
 /// `verify_dflash_block_inner` (`ChainVerify` for chain verify)
-/// and threaded through the verify forwards; every other caller passes `Off`.
+/// and threaded through the verify forwards.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DflashFusionCtx {
     Off,
+    /// Dense TP verify must use the same GDN arithmetic with or without a tape.
+    TpVerify,
     ChainVerify,
     /// Linear-chain verify whose exact model/KV/context envelope admits the
     /// gfx1100 FA2 split-KV route. This only widens capture-safe auxiliary

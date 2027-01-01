@@ -1402,9 +1402,9 @@ pub fn batch_chunk_delta_net_pre_gdn(
     }
     // Slice-P fused preamble (gfx1201): sigmoid(beta) + alpha gate + conv1d +
     // SiLU + split + Q/K norm + scale + interleave in ONE launch. Admission is
-    // the kernel header's exact list: flag opt-in, exact gfx1201, sequential
-    // semantics, no DFlash tape (tape writes stay on the old
-    // path), the GQA interleave branch with exact head division, HD 128, and
+    // restricted to non-TP-verify calls: the fused conv can round differently
+    // from the tape path on the second row, when the first prior is nonzero.
+    // Require sequential semantics, no tape, exact GQA division, HD 128, and
     // n >= 1 (ragged tails run with a short last group). The MoE sibling
     // (`batched_moe::execute_deltanet_moe_layer_batched`) keeps the 3-launch
     // sequence. q_raw/k_raw stores are kept by the fused kernel (v1).
@@ -1412,6 +1412,7 @@ pub fn batch_chunk_delta_net_pre_gdn(
         let n_key_heads = config.linear_key_heads;
         if gpu.flags.gfx12_gdn_pre_fused
             && gpu.arch_caps.is_gfx1201()
+            && fusion != DflashFusionCtx::TpVerify
             && matches!(batch_semantics, BatchSemantics::Sequential)
             && gdn_tape.is_none()
             && n_key_heads < n_v_heads
