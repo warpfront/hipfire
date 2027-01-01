@@ -3598,6 +3598,18 @@ impl Qwen4State {
                 .map_err(StateError::Hip)?;
             gpu.memset_batched(batch, &layer.conv.buf, 0, layer.conv.buf.size())
                 .map_err(StateError::Hip)?;
+            if let Some(carry) = &layer.carry {
+                for tensor in [
+                    &carry.tile_entry,
+                    &carry.pending_conv,
+                    &carry.pending_params,
+                ] {
+                    if tensor.buf.size() > 0 {
+                        gpu.memset_batched(batch, &tensor.buf, 0, tensor.buf.size())
+                            .map_err(StateError::Hip)?;
+                    }
+                }
+            }
         }
         // VMM context arenas expose only their mapped prefix: nothing past
         // it exists to clear.

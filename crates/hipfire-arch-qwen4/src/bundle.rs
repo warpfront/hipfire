@@ -5715,6 +5715,301 @@ impl Qwen4Bundle {
         self.pp.is_none() && self.ep.is_none() && self.session.is_some()
     }
 
+    /// The session route a lane may restore from / capture into the shared
+    /// single-device session-cache pool, or `None` when disabled or when the
+    /// lane's state format ABI diverges from the resident state.
+    fn lane_session_route(&self, lane: &crate::lane::Qwen4LaneState) -> Option<SessionRoute> {
+        if self.pp.is_some() || self.ep.is_some() || self.session.is_none() {
+            return None;
+        }
+        if lane.state.session_meta_bytes() != self.state.session_meta_bytes()
+            || lane.state.gdn_stream_plan().map(|p| p.recipe_id)
+                != self.state.gdn_stream_plan().map(|p| p.recipe_id)
+        {
+            return None;
+        }
+        match lane.spec.is_some() {
+            false => Some(SessionRoute::Ar),
+            true if self.mtp.is_some() => Some(SessionRoute::Mtp),
+            true => None,
+        }
+    }
+
+    /// Whether `position` is a progressive/turn-end session boundary for
+    /// `prompt` (strictly inside `(0, prompt.len())`).
+    pub fn is_lane_session_boundary(&self, prompt: &[u32], position: usize) -> bool {
+        self.session.is_some()
+            && position > 0
+            && position < prompt.len()
+            && SessionState::snapshot_boundaries(self, &prompt[..position], position - 1, position)
+                .last()
+                == Some(&position)
+    }
+
+    /// Whether this bundle carries a single-device session cache.
+    pub(crate) fn has_single_session_cache(&self) -> bool {
+        self.ep.is_none() && self.pp.is_none() && self.session.is_some()
+    }
+
+    /// Release up to `need` bytes of VRAM session-cache snapshots on a
+    /// single-device load so lane VMM context mappings can proceed.
+    pub fn session_release_for(&mut self, gpu: &mut Gpu, need: u64) -> u64 {
+        if self.ep.is_some() || self.pp.is_some() || need == 0 {
+            return 0;
+        }
+        self.session
+            .as_mut()
+            .map_or(0, |session| session.release_for(gpu, need))
+    }
+
+    /// Restore the deepest matching pool snapshot (device, host or disk) into
+    /// a newly admitted, unprefilled lane. Returns `(reused_tokens, cold_exact)`.
+    /// Single-device only; falls back cleanly to `(0, true)` on miss or error.
+    pub fn restore_lane_session(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+    ) -> Result<(usize, bool), BundleError> {
+        if self.ep.is_some() || self.pp.is_some() || self.session.is_none() {
+            return Ok((0, true));
+        }
+        let route = {
+            let Some(store) = self.lanes.as_ref() else {
+                return Ok((0, true));
+            };
+            let Some(lane) = store.lane(epoch) else {
+                return Ok((0, true));
+            };
+            if lane.host.status != crate::lane::LaneStatus::Prefilling
+                || lane.host.prefilled != 0
+                || lane.state.position != 0
+            {
+                return Ok((0, true));
+            }
+            let Some(route) = self.lane_session_route(lane) else {
+                return Ok((0, true));
+            };
+            route
+        };
+        let Some(mut store) = self.lanes.take() else {
+            return Ok((0, true));
+        };
+        let Some(mut session) = self.session.take() else {
+            self.lanes = Some(store);
+            return Ok((0, true));
+        };
+        // Isolate the outside singleton's MTP head and prompt-end seed when
+        // restoring an AR lane (`finish_restore` resets `self.mtp` on Ar and
+        // unconditionally writes `self.prompt_end_seed`).
+        let saved_mtp = if route == SessionRoute::Ar {
+            self.mtp.take()
+        } else {
+            None
+        };
+        let saved_prompt_end_seed = self.prompt_end_seed;
+        let result = (|| -> Result<(usize, bool), BundleError> {
+            let Some(lane) = store.lane_mut(epoch) else {
+                return Ok((0, true));
+            };
+            let crate::lane::Qwen4LaneState {
+                host, state, spec, ..
+            } = lane;
+            let (head, pending_hidden) = match spec.as_mut() {
+                Some(s) => (
+                    Some((&mut s.head, &mut s.draft)),
+                    Some(&mut s.pending_hidden),
+                ),
+                None => (None, None),
+            };
+            self.with_lane(state, head, |bundle| {
+                let reused = session.plan_pool_only(bundle, &host.prompt, route);
+                if reused == 0 {
+                    return (0, true);
+                }
+                match session.restore_pool_into(gpu, bundle, &host.prompt, route, reused) {
+                    Ok(cold_exact) => {
+                        if bundle.state.position != reused {
+                            eprintln!(
+                                "  qwen4 lane session restore position mismatch: expected {reused}, got {}; resetting",
+                                bundle.state.position
+                            );
+                            let _ = bundle.state.reset(gpu);
+                            if route == SessionRoute::Mtp {
+                                if let Some(mtp) = bundle.mtp.as_mut() {
+                                    let _ = mtp.reset(gpu);
+                                }
+                            }
+                            return (0, true);
+                        }
+                        if route == SessionRoute::Mtp {
+                            let boundary_ok = match (bundle.mtp.as_mut(), pending_hidden) {
+                                (Some(mtp), Some(pending)) => {
+                                    match mtp.restore_boundary_hidden(gpu, pending) {
+                                        Ok(true) => true,
+                                        Ok(false) => {
+                                            eprintln!(
+                                                "  qwen4 lane session restore ({reused} tokens) missing MTP boundary hidden; falling back to cold prefill"
+                                            );
+                                            false
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "  qwen4 lane session restore ({reused} tokens) MTP boundary hidden failed ({error}); falling back to cold prefill"
+                                            );
+                                            false
+                                        }
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if !boundary_ok {
+                                let _ = bundle.state.reset(gpu);
+                                if let Some(mtp) = bundle.mtp.as_mut() {
+                                    let _ = mtp.reset(gpu);
+                                }
+                                return (0, true);
+                            }
+                        }
+                        host.prefilled = reused;
+                        if hipfire_config::developer_bool("HIPFIRE_QWEN_CACHE_TRACE", false) {
+                            eprintln!(
+                                "[qwen4-lane-session] restore epoch={epoch:?} reused={reused}/{} cold_exact={cold_exact}",
+                                host.prompt.len()
+                            );
+                        }
+                        (reused, cold_exact)
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "  qwen4 lane session restore ({reused} tokens) failed ({error}); falling back to cold prefill"
+                        );
+                        let _ = bundle.state.reset(gpu);
+                        if route == SessionRoute::Mtp {
+                            if let Some(mtp) = bundle.mtp.as_mut() {
+                                let _ = mtp.reset(gpu);
+                            }
+                        }
+                        (0, true)
+                    }
+                }
+            })
+        })();
+        if route == SessionRoute::Ar {
+            self.mtp = saved_mtp;
+        }
+        self.prompt_end_seed = saved_prompt_end_seed;
+        self.session = Some(session);
+        self.lanes = Some(store);
+        result
+    }
+
+    /// Capture a live lane's state at `prefix.len()` directly into the shared
+    /// single-device session-cache pool. Best-effort: logs and returns
+    /// `Ok(false)` on refusal or error so active lanes are never aborted.
+    pub fn capture_lane_session(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+        prefix: &[u32],
+        end: usize,
+        cold_exact: bool,
+    ) -> Result<bool, BundleError> {
+        if self.ep.is_some() || self.pp.is_some() || self.session.is_none() || prefix.is_empty() {
+            return Ok(false);
+        }
+        let route = {
+            let Some(store) = self.lanes.as_ref() else {
+                return Ok(false);
+            };
+            let Some(lane) = store.lane(epoch) else {
+                return Ok(false);
+            };
+            if lane.host.status == crate::lane::LaneStatus::Poisoned
+                || lane.state.position != prefix.len()
+            {
+                return Ok(false);
+            }
+            if lane
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.head.position() != prefix.len())
+            {
+                return Ok(false);
+            }
+            let Some(route) = self.lane_session_route(lane) else {
+                return Ok(false);
+            };
+            route
+        };
+        let Some(mut store) = self.lanes.take() else {
+            return Ok(false);
+        };
+        let Some(mut session) = self.session.take() else {
+            self.lanes = Some(store);
+            return Ok(false);
+        };
+        // Isolate the outside singleton's MTP head and prompt-end seed when
+        // capturing an AR lane.
+        let saved_mtp = if route == SessionRoute::Ar {
+            self.mtp.take()
+        } else {
+            None
+        };
+        let saved_prompt_end_seed = self.prompt_end_seed;
+        let result = (|| -> Result<bool, BundleError> {
+            let Some(lane) = store.lane_mut(epoch) else {
+                return Ok(false);
+            };
+            let crate::lane::Qwen4LaneState { state, spec, .. } = lane;
+            let (head, pending_hidden) = match spec.as_mut() {
+                Some(s) => (Some((&mut s.head, &mut s.draft)), Some(&s.pending_hidden)),
+                None => (None, None),
+            };
+            self.with_lane(state, head, |bundle| {
+                if route == SessionRoute::Mtp {
+                    match (bundle.mtp.as_mut(), pending_hidden) {
+                        (Some(mtp), Some(pending)) => {
+                            if let Err(error) = mtp.save_boundary_hidden(gpu, pending) {
+                                eprintln!(
+                                    "  qwen4 lane session capture ({} tokens) MTP boundary hidden failed ({error})",
+                                    prefix.len()
+                                );
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                match session.capture_pool_at(gpu, bundle, route, prefix, end, cold_exact) {
+                    Ok(true) => {
+                        if hipfire_config::developer_bool("HIPFIRE_QWEN_CACHE_TRACE", false) {
+                            eprintln!(
+                                "[qwen4-lane-session] capture epoch={epoch:?} pos={} cold_exact={cold_exact}",
+                                prefix.len()
+                            );
+                        }
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(error) => {
+                        eprintln!(
+                            "  qwen4 lane session capture ({} tokens) failed ({error})",
+                            prefix.len()
+                        );
+                        false
+                    }
+                }
+            })
+        })();
+        if route == SessionRoute::Ar {
+            self.mtp = saved_mtp;
+        }
+        self.prompt_end_seed = saved_prompt_end_seed;
+        self.session = Some(session);
+        self.lanes = Some(store);
+        result
+    }
+
     /// The host-only schedule settings of this bundle (the root's are the
     /// authoritative copy every PP band adopts).
     pub(crate) fn pp_session_policy(&self) -> PpSessionPolicy {
@@ -8787,6 +9082,46 @@ mod tests {
         // A verify row capture in flight never continues.
         assert_eq!(live_position(AR, 3, None, true), None);
         assert_eq!(live_position(MTP, 3, Some(3), true), None);
+    }
+
+    #[test]
+    fn lane_session_ar_isolates_singleton_mtp_and_seed_and_mtp_syncs_boundary_hidden() {
+        let src = include_str!("bundle.rs");
+        for (name, start_marker, end_marker) in [
+            (
+                "restore_lane_session",
+                "    pub fn restore_lane_session(",
+                "\n    /// Capture a live lane's state",
+            ),
+            (
+                "capture_lane_session",
+                "    pub fn capture_lane_session(",
+                "\n    /// The host-only schedule settings",
+            ),
+        ] {
+            let start = src.find(start_marker).expect(name);
+            let rest = &src[start..];
+            let end = rest.find(end_marker).expect(name);
+            let body = &rest[..end];
+            assert!(
+                body.contains("self.mtp.take()"),
+                "{name} must take singleton mtp on Ar"
+            );
+            assert!(
+                body.contains("self.mtp = saved_mtp"),
+                "{name} must restore singleton mtp after with_lane"
+            );
+            assert!(
+                body.contains("let saved_prompt_end_seed = self.prompt_end_seed;")
+                    && body.contains("self.prompt_end_seed = saved_prompt_end_seed;"),
+                "{name} must save and restore singleton prompt_end_seed"
+            );
+            if name == "restore_lane_session" {
+                assert!(body.contains("mtp.restore_boundary_hidden(gpu, pending)"));
+            } else {
+                assert!(body.contains("mtp.save_boundary_hidden(gpu, pending)"));
+            }
+        }
     }
 
     use crate::config::Qwen4FfnConfig;
