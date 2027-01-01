@@ -359,8 +359,8 @@ pub fn load_dflash_state(
 ) -> Result<DflashState, String> {
     // The IU4 and PM FP8 verify opt-ins are two different verify arithmetics;
     // both forced on has no defined route, so the load fails before any
-    // allocation (the final decision below uses the runtime block).
-    Gpu::iu4_verify_load_decision(&gpu.flags, dflash_block)?;
+    // allocation.
+    Gpu::iu4_verify_load_decision(&gpu.flags)?;
     let requested_ctx = ctx_capacity;
     // Open the draft container up-front: its declared SWA window is the
     // DEFAULT window (below), so the artifact must be parsed before the
@@ -465,11 +465,11 @@ pub fn load_dflash_state(
         );
     }
     // IU4 verify (numerics differ from the F16 verify; quality tied on task
-    // evals): on by default when this load's proposal width is 8 (a batching
-    // serve), `HIPFIRE_CB_VERIFY_IU4` forces/kills, FP8 opt-in wins the
-    // default. Batched == singleton stays byte-identical within the config.
-    // Only the both-forced case errs, refused above before any allocation.
-    gpu.iu4_verify_load = Gpu::iu4_verify_load_decision(&gpu.flags, block_size).unwrap_or(false);
+    // evals): opt-in with `HIPFIRE_CB_VERIFY_IU4=1` at any proposal width; the
+    // default is the exact F16 verify. Batched == singleton stays
+    // byte-identical within the config. Only the both-forced case errs,
+    // refused above before any allocation.
+    gpu.iu4_verify_load = Gpu::iu4_verify_load_decision(&gpu.flags).unwrap_or(false);
     eprintln!(
         "  DFlash verify IU4: {} (block {block_size}, HIPFIRE_CB_VERIFY_IU4={})",
         if gpu.iu4_verify_load { "on" } else { "off" },

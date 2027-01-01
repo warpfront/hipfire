@@ -6421,15 +6421,11 @@ impl Gpu {
             && k % 256 == 0
     }
 
-    /// The IU4 verify decision of a DFlash load whose proposal width resolved
-    /// to `dflash_block`: `HIPFIRE_CB_VERIFY_IU4=0` off, `=1` on, unset = on
-    /// iff `dflash_block == 8` (a batching serve) and `HIPFIRE_CB_VERIFY_FP8`
-    /// is off. `Err` when both verify opt-ins are forced on (two different
-    /// verify arithmetics).
-    pub fn iu4_verify_load_decision(
-        flags: &crate::FeatureFlags,
-        dflash_block: usize,
-    ) -> Result<bool, String> {
+    /// The IU4 verify decision of a DFlash load: `HIPFIRE_CB_VERIFY_IU4=1` on
+    /// at any proposal width, unset or `0` off (the exact F16 verify). `Err`
+    /// when both verify opt-ins are forced on (two different verify
+    /// arithmetics).
+    pub fn iu4_verify_load_decision(flags: &crate::FeatureFlags) -> Result<bool, String> {
         // bind_thread: skip — pure flag decision, no HIP call or device state.
         match flags.cb_verify_iu4 {
             Some(true) if flags.cb_verify_fp8 => Err(
@@ -6438,7 +6434,7 @@ impl Gpu {
                     .to_string(),
             ),
             Some(on) => Ok(on),
-            None => Ok(dflash_block == 8 && !flags.cb_verify_fp8),
+            None => Ok(false),
         }
     }
 

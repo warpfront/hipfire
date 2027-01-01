@@ -643,10 +643,9 @@ pub struct FeatureFlags {
     /// forward; the scope entry fails closed otherwise. Not the PM F16
     /// family: `HIPFIRE_CB_VERIFY_PM` does not apply.
     pub cb_verify_fp8: bool,
-    /// `HIPFIRE_CB_VERIFY_IU4` (developer): DFlash IU4 (A4-activation) verify.
-    /// `None` (unset) = the per-load default (on when `speculation.dflash_block`
-    /// resolves to 8, i.e. a batching serve, unless `HIPFIRE_CB_VERIFY_FP8` is
-    /// on); `Some(false)` = the kill switch; `Some(true)` = forced on (with
+    /// `HIPFIRE_CB_VERIFY_IU4`: DFlash IU4 (A4-activation) verify, opt-in.
+    /// `None` (unset) and `Some(false)` = the exact F16 verify (default);
+    /// `Some(true)` = IU4 at any proposal width (with
     /// `HIPFIRE_CB_VERIFY_FP8=1` the DFlash load fails). The decision is taken
     /// in `load_dflash_state` (`Gpu::iu4_verify_load`).
     pub cb_verify_iu4: Option<bool>,
@@ -4469,22 +4468,21 @@ mod tests {
 
     #[test]
     fn cb_verify_iu4_load_decision() {
-        let decide = |iu4: Option<bool>, fp8: bool, block: usize| {
+        let decide = |iu4: Option<bool>, fp8: bool| {
             let mut f = FeatureFlags::for_test("gfx1201");
             f.cb_verify_iu4 = iu4;
             f.cb_verify_fp8 = fp8;
-            crate::Gpu::iu4_verify_load_decision(&f, block)
+            crate::Gpu::iu4_verify_load_decision(&f)
         };
-        // Default: on exactly at the batching width 8, and FP8 wins it.
-        assert_eq!(decide(None, false, 8), Ok(true));
-        assert_eq!(decide(None, false, 16), Ok(false));
-        assert_eq!(decide(None, true, 8), Ok(false));
-        // Kill switch and forced on, any width.
-        assert_eq!(decide(Some(false), false, 8), Ok(false));
-        assert_eq!(decide(Some(true), false, 16), Ok(true));
+        // Default: the F16 verify, with or without FP8.
+        assert_eq!(decide(None, false), Ok(false));
+        assert_eq!(decide(None, true), Ok(false));
+        // Opt-in and explicit off.
+        assert_eq!(decide(Some(true), false), Ok(true));
+        assert_eq!(decide(Some(false), false), Ok(false));
         // Both forced on: refused.
-        assert!(decide(Some(true), true, 8).is_err());
-        assert_eq!(decide(Some(false), true, 8), Ok(false));
+        assert!(decide(Some(true), true).is_err());
+        assert_eq!(decide(Some(false), true), Ok(false));
     }
 
     #[test]
