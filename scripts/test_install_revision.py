@@ -285,6 +285,39 @@ class InstallRevisionTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "branch beta")
             self.assertNotIn("WARNING", result.stderr)
 
+    def test_piped_installer_ignores_unrelated_cargo_workspace(self):
+        # curl | bash from inside an unrelated Cargo workspace: the piped
+        # script is not a file in a checkout, so --branch/--tag must win
+        # over the caller's parent Cargo.toml.
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            other = tmp / "other"
+            (other / "sub").mkdir(parents=True)
+            (other / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            cargo = bin_dir / "cargo"
+            cargo.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = os.pathsep.join([str(bin_dir), env.get("PATH", "")])
+            env["HIPFIRE_HOME"] = str(tmp / "home")
+            for args, expected in (
+                (("--branch", "beta"), "branch beta"),
+                (("--tag", "v0.4.8"), "tag v0.4.8"),
+            ):
+                result = subprocess.run(
+                    ["bash", "-s", "--", *args, "--print-selection"],
+                    cwd=str(other / "sub"),
+                    input=INSTALLER_TEXT,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
     def test_managed_dirty_tree_refused_before_mutation(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)

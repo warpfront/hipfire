@@ -430,14 +430,25 @@ if [ -n "$SELECTOR" ] && [ -n "$SELECTOR_KIND" ]; then
     validate_revision "$SELECTOR" "$SELECTOR_KIND"
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# A local checkout is only a checkout when this script is a real file in
+# it. When piped (curl | bash, bash -s), BASH_SOURCE is unset and /bin/bash is
+# "bash", so dirname resolves to the caller's cwd and the parent of an
+# unrelated Cargo workspace would be mistaken for a hipfire checkout,
+# silently ignoring an explicit --branch/--tag selector.
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+    REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+    SCRIPT_DIR=""
+    REPO_DIR=""
+fi
 FORWARDED_ARGS=("${ORIGINAL_ARGS[@]}")
 if [ "$ENV_REF_APPLIED" -eq 1 ]; then
     FORWARDED_ARGS=("--ref" "$SELECTOR" "${ORIGINAL_ARGS[@]}")
 fi
 
-if [ -f "$REPO_DIR/Cargo.toml" ]; then
+if [ -n "$REPO_DIR" ] && [ -f "$REPO_DIR/Cargo.toml" ]; then
     # Local checkout (including `hipfire update`): use as-is, never fetch/switch.
     if [ "$PRINT_SELECTION" -eq 1 ]; then
         echo "local $REPO_DIR"
