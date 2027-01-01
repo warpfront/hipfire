@@ -724,6 +724,54 @@ mod tests {
         assert_eq!(plan.requests.len(), 2);
     }
 
+    /// Every lane freshly admitted at once (no decode rows yet), one exact
+    /// chunk longer than the row budget beside short ones: stepping the
+    /// planner to completion, every step plans a forced chunk and every
+    /// prompt, the long one included, finishes within one step per lane (a
+    /// burst of four requests with one ~4K-token prompt under a 4096-row
+    /// budget used to leave that lane parked forever).
+    #[test]
+    fn fresh_burst_with_one_chunk_over_budget_completes_every_prompt() {
+        let lens = [8usize, 100, 8, 8];
+        let mut work: Vec<PendingWork> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| pw(i, (0..n as u32).collect(), 0, false, SpecKind::None))
+            .collect();
+        let epochs: Vec<RequestEpoch> = (1..=lens.len() as u64).map(ep).collect();
+        let mut p = planner();
+        for _ in 0..lens.len() {
+            if work.iter().all(|w| w.remaining_prompt.is_empty()) {
+                break;
+            }
+            p.forced_prefill_len = work
+                .iter()
+                .map(|w| (!w.remaining_prompt.is_empty()).then_some(w.remaining_prompt.len()))
+                .collect();
+            let plan = p.plan_step(&work, &epochs, &[true; 4], 32, 8).unwrap();
+            assert!(
+                plan.prefill_rows > 0,
+                "a step with pending prompts planned none"
+            );
+            for r in &plan.requests {
+                if !matches!(r.kind, RequestStepKind::Prefill) {
+                    continue;
+                }
+                let i = epochs.iter().position(|e| *e == r.epoch).unwrap();
+                let w = &mut work[i];
+                w.remaining_prompt.drain(..r.rows.len);
+                w.next_pos += r.rows.len;
+            }
+        }
+        assert!(
+            work.iter().all(|w| w.remaining_prompt.is_empty()),
+            "prompts left unplanned: {:?}",
+            work.iter()
+                .map(|w| w.remaining_prompt.len())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn unadmitted_epochs_contribute_no_rows() {
         let work = vec![pw(0, vec![1], 0, true, SpecKind::None)];
