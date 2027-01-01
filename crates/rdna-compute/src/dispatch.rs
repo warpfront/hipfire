@@ -3786,6 +3786,12 @@ impl Gpu {
                 gpu.ensure_device_wait_block()?;
             }
             gpu.ensure_router_fault_word()?;
+            // 66 KB, sized for every sampler variant up front: a first
+            // min_p/penalty step otherwise grows it mid-request, after the
+            // retained decode route was prepared.
+            gpu.invalidate_for_scratch_growth();
+            gpu.scratch
+                .ensure_sample_partials(&gpu.hip, crate::sampling::SAMPLE_PARTIALS_MAX_BYTES)?;
             Ok(gpu)
         })
     }
@@ -4809,18 +4815,11 @@ impl Gpu {
         let record = self.replay.is_recording();
         let plan = self.hip.plan_active();
         let observe = self.replay.is_g0_observing();
-        // Slice 1: drain a post-scratch-growth binding refresh before the
-        // first launch that follows the growth. Growth always completes
-        // before this point (callers invalidate, then grow, then launch), so
-        // the probe sees post-growth addresses. One branch when idle; the
-        // refresh itself runs at most once per growth event. Failure drops
-        // the retained route (historic path) and the HIP launch below runs.
-        if self.replay.binding_refresh_pending() {
-            if let Err(reason) = self.replay.refresh_bindings_after_growth(&self.hip) {
-                eprintln!("[redline] PM4 binding refresh failed ({reason}); route re-armed");
-                self.replay.rearm_after_layout_growth();
-            }
-        }
+        // Drain a post-scratch-growth binding refresh before the first funnel
+        // launch that follows the growth (callers invalidate, then grow, then
+        // launch). Retained replay entries drain it too: launches that bypass
+        // this funnel can be the only ones between a growth and a replay.
+        self.settle_binding_refresh();
         #[cfg(feature = "lab")]
         self.lab_kernel_fault
             .before_launch()
@@ -11395,7 +11394,8 @@ impl Gpu {
     /// still drop wholesale here. The retained PM4 route is different: its
     /// kernarg segments re-encode from `ReplayBindings`, so the route is kept
     /// and only armed for a post-growth re-resolve (revision bump +
-    /// re-encode, no re-lowering). The next launch drains the refresh; a
+    /// re-encode, no re-lowering). The next funnel launch or retained replay
+    /// entry drains the refresh ([`Self::settle_binding_refresh`]); a
     /// resource that actually moved fails closed back to the historic drop
     /// path (`rearm_after_layout_growth`) and HIP runs.
     ///
@@ -11429,6 +11429,22 @@ impl Gpu {
             self.replay.arm_binding_refresh_for_scratch_growth();
         } else {
             self.replay.rearm_after_layout_growth();
+        }
+    }
+
+    /// Re-resolve the retained PM4 bindings after a completed scratch growth.
+    /// No-op (one branch) unless [`Self::invalidate_for_scratch_growth`]
+    /// armed a refresh. A tape resource that moved or no longer resolves
+    /// drops the retained route (`rearm_after_layout_growth`), so the caller's
+    /// route check then selects HIP. Call before every retained replay: the
+    /// growing allocation (e.g. the sampler's partials) may be followed only
+    /// by direct launches that never reach the launch funnel.
+    pub fn settle_binding_refresh(&mut self) {
+        if self.replay.binding_refresh_pending() {
+            if let Err(reason) = self.replay.refresh_bindings_after_growth(&self.hip) {
+                eprintln!("[redline] PM4 binding refresh failed ({reason}); route re-armed");
+                self.replay.rearm_after_layout_growth();
+            }
         }
     }
 

@@ -621,6 +621,7 @@ impl Gpu {
         &mut self,
         pos: usize,
     ) -> Result<(), crate::replay::RetainedReplayFailure> {
+        self.settle_binding_refresh();
         let Some(mut state) = self.replay.railgun_check.take() else {
             // SAFETY: forwarded.
             return unsafe { self.replay.replay_pm4_checked(pos) }.map(|_| ());

@@ -25373,6 +25373,34 @@ mod tests {
         for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
             assert_eq!(a, b, "retained replay buffer {i} (layer {})", i / 3);
         }
+        // A scratch growth followed only by direct launches (the sampler's partials grow on
+        // the first min_p step; its kernels and the Q8 embedding bypass the launch funnel)
+        // leaves the post-growth refresh armed at the next decode's replay. The routed
+        // replay must re-resolve the bindings and replay bytewise, not refuse the route.
+        // `invalidate_for_scratch_growth` arms the refresh only once a hipGraph was captured in
+        // the process (a global latch this test must not set), so arm it as that branch does.
+        gpu.invalidate_for_scratch_growth();
+        gpu.replay.arm_binding_refresh_for_scratch_growth();
+        let g: &mut Gpu = &mut gpu;
+        let grown = g.scratch.sample_partials_bytes + (1 << 20);
+        g.scratch
+            .ensure_sample_partials(&g.hip, grown)
+            .expect("grow sampler partials");
+        restore(&gpu);
+        poison(&gpu);
+        // SAFETY: as above; the growth allocated a buffer outside the tape.
+        unsafe { gpu.replay_pm4_routed(replay_position) }
+            .expect("routed PM4 replay after a scratch growth");
+        assert!(!gpu.replay.binding_refresh_pending());
+        assert!(
+            gpu.replay.prepared_pm4_route_active(),
+            "the route was dropped, not rebound"
+        );
+        gpu.hip.device_synchronize().expect("sync");
+        let replayed = fetch(&gpu);
+        for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
+            assert_eq!(a, b, "post-growth replay buffer {i} (layer {})", i / 3);
+        }
         gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
         eprintln!("gdn_step_pair: {n} launches recorded, retained PM4 body replayed bytewise");
         for l in layers {

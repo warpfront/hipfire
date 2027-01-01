@@ -720,6 +720,7 @@ impl DflashVerifyPm4 {
             }
             DflashVerifyRoute::Pm4 => {
                 self.swap_controller(gpu)?;
+                gpu.settle_binding_refresh();
                 // SAFETY: upheld by this method's caller contract; `plan_route`
                 // admitted the window against the prepared binding.
                 let replayed = unsafe { gpu.replay.replay_pm4_checked(start_pos) };

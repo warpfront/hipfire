@@ -138,6 +138,11 @@ pub(crate) fn sample_top_p_parallel_fast_src(top_k_width: usize, suffix: &str) -
 /// Workgroup count of the parallel sampler's partial pass (both reducers).
 const SAMPLE_N_BLOCKS: u32 = 128;
 
+/// Largest partials scratch any sampler variant uses: SAMPLE_N_BLOCKS rows of
+/// the widest candidate set (fast-stable 65 > exact 64), value + index words.
+/// `Gpu` init allocates it, so no sampler call grows scratch mid-request.
+pub(crate) const SAMPLE_PARTIALS_MAX_BYTES: usize = SAMPLE_N_BLOCKS as usize * 65 * 4 * 2;
+
 /// Which compiled variant of the exact (legacy parallel) reducer a request
 /// selects. The gather budget is request-selected: `top_k_req <= 20` (incl.
 /// the `None` default) uses the 20-wide / 256-block variant, anything larger

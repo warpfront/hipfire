@@ -2091,6 +2091,10 @@ fn forward_scratch_staged(
         _ => panic!("unsupported embedding format"),
     }
     rdna_compute::gap_timing::add_since(rdna_compute::gap_timing::Slot::Embed, embed_started);
+    // A scratch growth since the last funnel launch (the sampler's partials on
+    // the first min_p step) re-resolves the retained bindings here, before the
+    // route checks: a route it cannot rebind is dropped and HIP runs.
+    gpu.settle_binding_refresh();
     // The retained window opens after the embedding: the token row is a
     // per-replay input staged outside the tape, and a launch inside the window
     // that the tape lacks makes prepare refuse it.

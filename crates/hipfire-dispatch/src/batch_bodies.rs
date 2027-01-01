@@ -95,6 +95,7 @@ unsafe fn window(
     let BatchBodyLog {
         what, tag, dump, ..
     } = *log;
+    gpu.settle_binding_refresh();
     if gpu.replay.should_route_pm4() {
         // The caller uploads every dynamic input with synchronous H2D copies and
         // materializes the proposal before this call, so a host stream sync here

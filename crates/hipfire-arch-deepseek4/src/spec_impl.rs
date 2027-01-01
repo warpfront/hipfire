@@ -313,6 +313,7 @@ impl Deepseek4Bundle {
             position as u32,
         );
         std::mem::swap(&mut gpu.replay, controller);
+        gpu.settle_binding_refresh();
         let replay_result = upload_result.and_then(|()| {
             if !gpu.replay.should_route_pm4() {
                 return Err(format!(

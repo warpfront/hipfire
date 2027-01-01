@@ -1,0 +1,3 @@
+### Fixes
+
+- **Fixed (DFlash singleton, Qwen3.5 family incl. Qwen3.8-27B): the first `min_p` request after a model load no longer fails.** With a DFlash draft loaded and the default settings, the first request that decodes without the draft (for example one that sets `min_p`) returned HTTP 500 with `forward_scratch decode: ... retained PM4 bindings were not re-resolved after scratch growth; route re-armed`. A retry in the same server then worked. The sampler's first `min_p` step allocates a work buffer, and the fast decode route did not pick up that change before its next step. It now does. Output and speed of other requests are unchanged.

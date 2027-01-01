@@ -2254,6 +2254,7 @@ pub fn decode_step_with_graph(
                     .map_err(|e| format!("download logits (retained AQL): {e:?}"));
             }
 
+            gpu.settle_binding_refresh();
             let replay_result = if gpu.replay.should_route_pm4() {
                 Some(unsafe { gpu.replay.replay_pm4(position as usize) })
             } else {

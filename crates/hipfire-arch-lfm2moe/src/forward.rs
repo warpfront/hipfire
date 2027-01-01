@@ -111,6 +111,7 @@ fn decode_device_with_retained_replay(
         return Ok(());
     }
     prepare_retained_decode_inputs(cfg, weights, state, gpu, token_id, position)?;
+    gpu.settle_binding_refresh();
     if !gpu.replay.should_route_aql() && !gpu.replay.should_route_pm4() {
         let _ = gpu.replay.begin_auto_capture_if_armed();
         if gpu.replay.state() == rdna_compute::replay::ReplayState::Armed {

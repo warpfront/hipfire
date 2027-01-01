@@ -9226,9 +9226,10 @@ impl ReplayController {
     }
 
     /// Route half of scratch-growth handling: keep the retained PM4 route and
-    /// defer the binding re-resolve until after the growth completes. The
-    /// next launch drains it via `refresh_bindings_after_growth`; a replay
-    /// that observes it still armed fails closed (route re-armed, HIP runs).
+    /// defer the binding re-resolve until after the growth completes.
+    /// `Gpu::settle_binding_refresh` drains it (funnel launches and retained
+    /// replay entries call it); a replay that still observes it armed fails
+    /// closed (route re-armed, HIP runs).
     pub fn arm_binding_refresh_for_scratch_growth(&mut self) {
         self.binding_refresh_pending = true;
     }
@@ -9605,7 +9606,7 @@ impl ReplayController {
     }
 
     /// Fail-closed guard for the replay entries: a growth whose refresh was
-    /// never drained (no post-growth launch ran) leaves the prepared pointers
+    /// never drained (no `Gpu::settle_binding_refresh` since) leaves the prepared pointers
     /// unverified. Drop the route via the recoverable re-arm and refuse this
     /// replay so HIP runs instead of stale pointers.
     fn fail_if_bindings_stale(&mut self) -> Result<(), String> {
