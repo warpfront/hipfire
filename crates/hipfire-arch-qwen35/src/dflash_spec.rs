@@ -22,13 +22,18 @@ use crate::speculative::{
     DflashLookup, DflashTargetParts, GdnTape, HiddenStateRingBuffer, ModelSlot, RailgunStep,
     SpecStepResult, TurnCheckpoint, VerifyScratch,
 };
+use crate::speculative::{
+    dflash_window_accept_sampled, dflash_window_commit, dflash_window_draft,
+    dflash_window_greedy_picks, dflash_window_verify, DflashWindowArgs, DflashWindowOwners,
+    DflashWindowVerified, DflashWindowWork,
+};
 use hipfire_dispatch::dflash_verify_pm4::{DflashVerifyPm4, DFLASH_VERIFY_PM4_BLOCK};
 use hipfire_runtime::checkpoint_pool::prefix_fingerprint;
 use hipfire_runtime::dflash::{
     draft_seed_backfill_reads_host, DflashConfig, DflashScratch, DflashWeights, DraftCtxMode,
     TargetHiddenLogMark,
 };
-use hipfire_runtime::dflash_adaptive_block::DflashAdaptiveBlock;
+use hipfire_runtime::dflash_window::{DflashWindowPolicy, DflashWindowSteps, EmitCap, WindowPick};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::{
@@ -2509,21 +2514,6 @@ mod lookup {
     }
 }
 
-/// Lower a qwen35 `SpecStepResult` onto the arch-generic `SpecStep`.
-///
-/// The daemon-called `spec_step_*` build `committed = [seed, drafts.., bonus]`,
-/// so `committed[1..]` is exactly the daemon's `committed_tail` (the tokens
-/// emitted this window) and its length is `accepted + 1` — which is why the
-/// unified loop advances `position` by `emit.len()`.
-fn lower_qwen35(r: &SpecStepResult) -> SpecStep {
-    SpecStep::new(
-        r.committed[1..].iter().copied(),
-        r.bonus_token,
-        r.drafted.len(),
-        r.accepted,
-    )
-}
-
 /// Error of every operation that needs the singleton's lane state while a VMM
 /// promotion has moved it out (see [`DflashSpeculator::take_vmm_lane`]).
 const SINGLETON_VACANT: &str = "DFlash singleton lane state is vacant; prefill first";
@@ -2604,13 +2594,12 @@ pub struct DflashSpeculator {
     /// recycling until the next user turn replaces it.
     pinned_boundary: Option<usize>,
     last_window: Option<DflashWindowMark>,
-    /// Adaptive verify-block controller (trailing-τ proposal shrink),
-    /// owned by `hipfire_runtime::dflash_adaptive_block` so the policy is
-    /// family-free. Disabled (fixed full block) when the load knob opted out
-    /// or the retained-PM4 verify route
-    /// was admitted (its replay is shape-frozen at B=16; see
-    /// `build_dflash_speculator`). Reset to full at request start.
-    adaptive: DflashAdaptiveBlock,
+    /// The shared window policy ([`EmitCap::Verify`]) with its adaptive
+    /// verify-block controller (trailing-τ proposal shrink). The controller
+    /// is disabled (fixed full block) when the load knob opted out or the
+    /// retained-PM4 verify route was admitted (its replay is shape-frozen at
+    /// B=16; see `build_dflash_speculator`). Reset to full at request start.
+    window: DflashWindowPolicy,
     /// Resolved adaptive knob passed to `new` (the controller's `enabled` is
     /// private); VMM lanes require it to be false (fixed block).
     adaptive_enabled: bool,
@@ -2658,7 +2647,7 @@ impl DflashSpeculator {
         adaptive_b: bool,
         floor_call_log: bool,
     ) -> Self {
-        let adaptive = DflashAdaptiveBlock::new(df.block_size, adaptive_b);
+        let window = DflashWindowPolicy::new(df.block_size, EmitCap::Verify, adaptive_b);
         let floor = hipfire_runtime::spec::DriverFloor::new(df.block_size, floor_call_log);
         Self {
             df: Some(df),
@@ -2680,7 +2669,7 @@ impl DflashSpeculator {
             ck_interval,
             ck_cap,
             last_window: None,
-            adaptive,
+            window,
             adaptive_enabled: adaptive_b,
             trace_seq: 0,
             trace_cyc: 0,
@@ -2779,6 +2768,316 @@ impl DflashSpeculator {
     }
 }
 
+/// The lane state's owners of one window.
+fn window_owners<'s>(df: &'s mut DflashState, host: &'s mut Vec<f32>) -> DflashWindowOwners<'s> {
+    DflashWindowOwners {
+        draft_weights: &df.draft_weights,
+        draft_cfg: &df.draft_config,
+        draft_scratch: &mut df.draft_scratch,
+        hidden_rb: &mut df.hidden_rb,
+        target_hidden_host: host,
+        target_snap: &mut df.target_snap,
+        verify_scratch: &df.verify_scratch,
+        gdn_tape: Some(&mut df.gdn_tape),
+        verify_pm4: Some(&mut df.verify_pm4),
+    }
+}
+
+/// The singleton's window steps for one `step` on the shared window policy:
+/// the draft (with the lookup plan and splice and the railgun segment), the
+/// verify, the `q`-rejection accept and the commit of
+/// `spec_step_dflash_with_railgun_parts`. Each step stages its result for
+/// the next; the commit also feeds the online tuner and the lookup
+/// controller, and keeps the window's result for the cycle trace.
+struct SingletonWindowSteps<'a> {
+    df: &'a mut DflashState,
+    rng_state: &'a mut u64,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    cactus: f32,
+    emitted: &'a [u32],
+    max_emit: usize,
+    /// The armed lookup of a window that may run it (not CACTUS).
+    lookup: Option<&'a mut lookup::LookupState>,
+    railgun: Option<&'a mut crate::dflash_railgun::RailgunWindowOwner>,
+    /// The CPU shadow of a `ctx_slice` window; this route never has one.
+    host_hidden: Vec<f32>,
+    /// The lookup planned this window as a price probe.
+    probe: bool,
+    /// The lookup window this step ran (`None`: lookup inactive) and the
+    /// wall time from the draft to the commit.
+    ran: Option<lookup::Ran>,
+    call_t0: Option<std::time::Instant>,
+    args: Option<DflashWindowArgs<'a>>,
+    work: Option<DflashWindowWork>,
+    verified: Option<DflashWindowVerified>,
+    /// The verify's greedy picks, or the sampled accept's decision.
+    picks: Vec<u32>,
+    decision: Option<(usize, u32)>,
+    feed_adaptive: bool,
+    lk_trace: Option<(&'static str, usize, usize)>,
+    result: Option<SpecStepResult>,
+}
+
+impl SingletonWindowSteps<'_> {
+    fn staged<T>(stage: Option<T>, what: &str) -> Result<T, String> {
+        stage.ok_or_else(|| format!("DflashSpeculator: window {what} out of order"))
+    }
+}
+
+impl DflashWindowSteps for SingletonWindowSteps<'_> {
+    fn draft(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        seed: u32,
+        position: usize,
+        block: usize,
+    ) -> Result<Vec<u32>, String> {
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
+        let (block_size, ctx_capacity) = (self.df.block_size, self.df.ctx_capacity);
+        // Lookup planning (armed only). The unarmed path and any window
+        // with no lookup proposal and no Tail offer draft at the planned
+        // width with `lookup = None`: the incumbent window.
+        let plan = match self.lookup.as_deref_mut() {
+            Some(l) => l.plan_window(
+                self.emitted,
+                seed,
+                position,
+                block,
+                self.max_emit,
+                block_size,
+                ctx_capacity,
+            ),
+            None => lookup::WindowPlan::Off,
+        };
+        // Copy runs at `1 + take` rows (the learned draft forward runs at
+        // that width and its candidates are discarded); a price probe is
+        // ONE native window at the wider row count that prices the Copy
+        // it would need (its acceptance feeds the lookup shadow only).
+        let (call_block, mut ran) = match plan {
+            lookup::WindowPlan::Copy { take } => (1 + take, Some(lookup::Ran::Copy { take })),
+            lookup::WindowPlan::Probe { rows } => {
+                self.probe = true;
+                (rows, Some(lookup::Ran::Native))
+            }
+            lookup::WindowPlan::Native { .. } => (block, Some(lookup::Ran::Native)),
+            lookup::WindowPlan::Off => (block, None),
+        };
+        let mut tail_src: Option<lookup::TailSource<'_>> = None;
+        let lookup_arg: Option<DflashLookup<'_>> = match (plan, self.lookup.as_deref_mut()) {
+            (lookup::WindowPlan::Copy { take }, Some(l)) => {
+                Some(DflashLookup::Copy(&l.proposal[..take]))
+            }
+            (lookup::WindowPlan::Native { tail: true }, Some(l)) => {
+                let mut base =
+                    lookup::lookup_budget(block, block_size, self.max_emit, position, ctx_capacity);
+                base.max_rows = base.max_rows.min(l.max_rows);
+                tail_src = Some(lookup::TailSource {
+                    ctx: &mut l.ctx,
+                    ctl: &l.ctl,
+                    emitted: self.emitted,
+                    base,
+                    position,
+                    cand: &mut l.cand,
+                    spliced: None,
+                });
+                tail_src.as_mut().map(|s| DflashLookup::Tail(s))
+            }
+            _ => None,
+        };
+        // Sampling threaded from the request via `configure_request`: temp 0
+        // ⇒ greedy/argmax; temp>0 ⇒ lossless rejection sampling with the
+        // IDENTICAL (top_k,top_p) nucleus truncation on draft + target. The
+        // grammar is ignored — qwen35 enforces tool-call grammar post-hoc in
+        // the daemon. `ctx_slice = None`: no persistent host shadow exists
+        // or is read after prompt backfill.
+        let a = DflashWindowArgs {
+            position,
+            seed_token: seed,
+            ctx_slice: None,
+            temp: self.temp,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            block_size_override: Some(call_block),
+            ngram_cache: None,
+            prev_committed: self.emitted,
+            cactus_delta: self.cactus,
+            pld_spine: None,
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+        };
+        self.call_t0 = ran.is_some().then(std::time::Instant::now);
+        let probe = self.probe;
+        let mut railgun = self
+            .railgun
+            .as_deref_mut()
+            .map(|owner| RailgunStep { owner, probe });
+        let work = dflash_window_draft(
+            gpu,
+            &mut slot,
+            &mut window_owners(self.df, &mut self.host_hidden),
+            &a,
+            self.rng_state,
+            lookup_arg,
+            railgun.as_mut(),
+        );
+        // A Tail offer that spliced ran a Tail window; one that declined
+        // ran the incumbent window unchanged (Native, with a shadow).
+        if let Some((k, l)) = tail_src.as_ref().and_then(|s| s.spliced) {
+            ran = Some(lookup::Ran::Tail { k, l });
+        }
+        self.ran = ran;
+        let work = work.map_err(|e| e.to_string())?;
+        let drafts = work.block[1..].to_vec();
+        self.args = Some(a);
+        self.work = Some(work);
+        Ok(drafts)
+    }
+
+    fn verify(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        block: &[u32],
+        position: usize,
+        _logits: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<u32>, String> {
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
+        let a = Self::staged(self.args, "verify")?;
+        let work = Self::staged(self.work.as_mut(), "verify")?;
+        debug_assert_eq!(block, &work.block[..]);
+        let verified = dflash_window_verify(
+            gpu,
+            &mut slot,
+            &mut window_owners(self.df, &mut self.host_hidden),
+            position,
+            work,
+        )
+        .map_err(|e| e.to_string())?;
+        self.picks = if work.use_temp_sampling {
+            Vec::new()
+        } else {
+            dflash_window_greedy_picks(work, &verified, &a).into_owned()
+        };
+        self.verified = Some(verified);
+        Ok(self.picks.clone())
+    }
+
+    /// The DFlash2 selector chain's sparse-`q` rejection sampling (device or
+    /// host accept), capped at the policy's `max_accept` drafts.
+    fn accept_sampled(
+        &mut self,
+        gpu: &mut Gpu,
+        _target: &mut dyn SpecTarget,
+        _block: &[u32],
+        max_accept: usize,
+    ) -> Result<(usize, u32), String> {
+        let a = Self::staged(self.args, "accept")?;
+        let work = Self::staged(self.work.as_mut(), "accept")?;
+        let verified = Self::staged(self.verified.as_ref(), "accept")?;
+        let decision = dflash_window_accept_sampled(
+            gpu,
+            &self.df.verify_scratch,
+            &a,
+            max_accept,
+            self.rng_state,
+            work,
+            verified,
+        )
+        .map_err(|e| e.to_string())?;
+        self.decision = Some(decision);
+        Ok(decision)
+    }
+
+    /// The window keeps its accepted drafts and the bonus (`keep = accept +
+    /// 1`: the emit cap never cuts an accepted row): scatter their hidden
+    /// rows, restore the DeltaNet state and replay the GDN tape.
+    fn commit_capture(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        keep: usize,
+    ) -> Result<(), String> {
+        let mut slot = DflashTargetParts::from_spec_target(target)?;
+        let a = Self::staged(self.args, "commit")?;
+        let work = Self::staged(self.work.take(), "commit")?;
+        let verified = Self::staged(self.verified.take(), "commit")?;
+        let accept = keep - 1;
+        let bonus = match self.decision.take() {
+            Some((accepted, bonus)) if accepted == accept => bonus,
+            Some(_) => return Err("DflashSpeculator: the emit cap cut an accepted row".into()),
+            None => self.picks[accept],
+        };
+        let probe = self.probe;
+        let mut railgun = self
+            .railgun
+            .as_deref_mut()
+            .map(|owner| RailgunStep { owner, probe });
+        let r = dflash_window_commit(
+            gpu,
+            &mut slot,
+            &mut window_owners(self.df, &mut self.host_hidden),
+            &a,
+            work,
+            verified,
+            accept,
+            bonus,
+            railgun.as_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+        let lk_wall_us = self
+            .call_t0
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
+        // `online` (`HIPFIRE_DFLASH_ONLINE_TUNE`) labels its pending proposal
+        // rows with the tokens the TARGET committed after the seed. Those are
+        // the true labels for any window kind (a Copy / Tail window verifies
+        // lookup rows, but what it commits is still the target's own stream),
+        // and skipping a window would leave its pending cycle unlabelled
+        // forever (the tuner finalizes strictly in order), so it is fed
+        // every chain window.
+        if let Some(t) = self.df.draft_scratch.online.as_mut() {
+            t.observe(a.position, &r.committed[1..], r.accepted);
+        }
+        // Armed lookup: the controller learns from the window it actually ran
+        // (`LookupController::observe` owns the censoring / source-separated
+        // rules), and only Native windows feed the adaptive-B controller: a
+        // Copy / Tail window's accepted count measures the lookup rows, not
+        // the learned chain the controller sizes the block for, and a price
+        // probe runs at a width the controller did not choose.
+        if let (Some(ran), Some(lk)) = (self.ran, self.lookup.as_deref_mut()) {
+            let o = lookup::window_outcome(
+                ran,
+                r.drafted.len(),
+                r.accepted,
+                &lk.proposal,
+                r.committed.get(1..).unwrap_or(&[]),
+                a.position,
+                lk_wall_us,
+            );
+            lk.ctl.observe(&o);
+            // A price probe is a Native window run wider than the incumbent
+            // would have: tag it so receipts never count it as incumbent.
+            self.lk_trace = Some(lookup::trace_tag(&o, lk.proposal.len()))
+                .map(|(kind, k, l)| (if probe { "probe" } else { kind }, k, l));
+            self.feed_adaptive = matches!(ran, lookup::Ran::Native) && !probe;
+        }
+        self.result = Some(r);
+        Ok(())
+    }
+
+    /// The commit already restored the DeltaNet state and replayed the kept
+    /// rows; KV rows past the cursor are dead and the next verify writes them.
+    fn rewind(&mut self, _target: &mut dyn SpecTarget, _position: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn feeds_adaptive_block(&self) -> bool {
+        self.feed_adaptive
+    }
+}
+
 impl Speculator for DflashSpeculator {
     fn name(&self) -> &'static str {
         "dflash"
@@ -2815,7 +3114,7 @@ impl Speculator for DflashSpeculator {
                 self.prompt_end.invalidate();
             }
         }
-        self.adaptive.reset();
+        self.window.adaptive_mut().reset();
         if let Some(lk) = self.lookup.as_mut() {
             lk.end_request();
         }
@@ -3074,7 +3373,7 @@ impl Speculator for DflashSpeculator {
     /// A floor re-arm (think-close) reopens the adaptive window at the full
     /// block, so a width shrunk on the earlier text is not judged on the new.
     fn rearm_spec_epoch(&mut self) {
-        self.adaptive.reset();
+        self.window.adaptive_mut().reset();
     }
 
     /// AR's single-token decode forward on the load's own executor (PM4 where
@@ -3160,6 +3459,13 @@ impl Speculator for DflashSpeculator {
         }
     }
 
+    /// One chain window on the shared window policy
+    /// ([`DflashWindowPolicy`], [`EmitCap::Verify`]): the verify width
+    /// follows the adaptive block and the remaining budget (at least 2
+    /// rows), and at most `max_emit - 1` drafts are accepted, so
+    /// `max_emit == 1` is a true one-token path (accept 0 + bonus). The
+    /// selector chain accepts sampled windows with its own sparse-`q`
+    /// rejection ([`WindowPick::Family`]).
     fn step(
         &mut self,
         gpu: &mut Gpu,
@@ -3168,302 +3474,104 @@ impl Speculator for DflashSpeculator {
         seed: u32,
         emitted: &[u32],
         _grammar: Option<&mut dyn SpecGrammar>,
-        temp: f32,
+        _temp: f32,
         max_emit: usize,
     ) -> Result<SpecStep, String> {
         enter_non_ar_target_work(&mut gpu.replay);
         self.prompt_end.note_write(position);
         let t0 = cycle_trace::enabled().then(std::time::Instant::now);
-        let mut slot = DflashTargetParts::from_spec_target(target)?;
+        DflashTargetParts::from_spec_target(target)?;
         let df = self
             .df
             .as_mut()
             .ok_or_else(|| SINGLETON_VACANT.to_string())?;
-
         if max_emit == 0 {
             return Err("DflashSpeculator: max_emit=0 (no remaining output budget)".into());
         }
-        // Chain DFlash: emit ≤ b (accepted drafts + bonus). Cap block size so the
-        // verify window cannot commit past remaining client budget. b >= 2.
-        // emit = accept + 1 ≤ b when seed is excluded. Prefer b = max_emit
-        // (uniform for max_emit >= 1); max_accept clamps accept before commit
-        // so max_emit == 1 is a true one-token path (accept 0 + bonus).
-        let block_override = {
-            // Adaptive proposal width at this absolute position: the
-            // trailing-τ controller's effective block, gated on context
-            // length (full below ADAPTIVE_CTX_GATE where the B×L scan is
-            // trivial; full until 8 cycles observed / when opted out),
-            // further bounded by the remaining client budget below.
-            // Proposing fewer rows only shortens the accepted run —
-            // rows 1..=k are the causal prefix rows, never a different
-            // prefix (bound documented on DflashAdaptiveBlock).
-            let cfg_b = self
-                .adaptive
-                .effective_at(position)
-                .max(2)
-                .min(df.block_size.max(2));
-            let want = max_emit.max(2);
-            let b = cfg_b.min(want);
-            if b < cfg_b || b != df.draft_config.block_size {
-                Some(b)
-            } else {
-                None
-            }
-        };
-        // accepted drafts + bonus = emit; max accepted drafts = max_emit - 1.
-        let max_accept = Some(max_emit.saturating_sub(1));
-
         let window_mark = DflashWindowMark {
             position,
             seed,
             target_hidden: df.draft_scratch.thlog.mark(),
         };
-
-        // Chain-mode DFlash. Selector chain uses sparse-q rejection at temp>0.
-        // The grammar arg is ignored — qwen35 enforces tool-call grammar post-hoc
-        // in the daemon.
-        // The production chain call below uses ctx_slice=None, so no
-        // persistent host shadow exists or is read after prompt backfill.
-        let mut host_hidden = Vec::new();
-        // Armed-lookup bookkeeping of this window. `lk_ran` is `None` when
-        // lookup is inactive for it (unarmed, CACTUS, or the pending
-        // seed is not `emitted.last()`): the incumbent call, nothing observed.
-        let mut lk_ran: Option<lookup::Ran> = None;
-        let mut lk_probe = false;
         if let Some(owner) = self.railgun.as_mut() {
             owner.clear_route();
         }
-        let mut lk_wall_us = 0.0f64;
-        let result = {
-            // Selector chain must error on invalid rewrites rather than silently
-            // substituting 0/None — keep the CACTUS guard here (the other
-            // rewrites are hard-wired to off/None in this path, but the direct
-            // `spec_step_dflash` caller covers them).
-            if df.draft_weights.has_candidate_selector() && self.sample_cactus != 0.0 {
-                return Err(
-                    "selector mode: CACTUS is not supported with DFlash2 candidate selector".into(),
-                );
-            }
-            // Lookup planning (armed only). The unarmed path and any window
-            // with no lookup proposal and no Tail offer reach the call below
-            // with `block_override` and `lookup = None`: the incumbent call.
-            let native_b = block_override.unwrap_or(df.draft_config.block_size);
-            let mut lk: Option<&mut lookup::LookupState> = if self.sample_cactus == 0.0 {
+        // Selector chain must error on invalid rewrites rather than silently
+        // substituting 0/None — keep the CACTUS guard here (the other
+        // rewrites are hard-wired to off/None in this path, but the direct
+        // `spec_step_dflash` caller covers them).
+        if df.draft_weights.has_candidate_selector() && self.sample_cactus != 0.0 {
+            return Err(
+                "selector mode: CACTUS is not supported with DFlash2 candidate selector".into(),
+            );
+        }
+        let pick = if self.sample_temp > 0.0 {
+            WindowPick::Family
+        } else {
+            WindowPick::Greedy
+        };
+        let mut steps = SingletonWindowSteps {
+            df,
+            rng_state: &mut self.rng_state,
+            temp: self.sample_temp,
+            top_p: self.sample_top_p,
+            top_k: self.sample_top_k,
+            cactus: self.sample_cactus,
+            emitted,
+            max_emit,
+            lookup: if self.sample_cactus == 0.0 {
                 self.lookup.as_mut()
             } else {
                 None
-            };
-            let plan = match lk.as_deref_mut() {
-                Some(l) => l.plan_window(
-                    emitted,
-                    seed,
-                    position,
-                    native_b,
-                    max_emit,
-                    df.block_size,
-                    df.ctx_capacity,
-                ),
-                None => lookup::WindowPlan::Off,
-            };
-            // Copy runs at `1 + take` rows (the learned draft forward runs at
-            // that width and its candidates are discarded); a price probe is
-            // ONE native window at the wider row count that prices the Copy
-            // it would need (its acceptance feeds the lookup shadow only).
-            let (call_block, mut ran) = match plan {
-                lookup::WindowPlan::Copy { take } => {
-                    (Some(1 + take), Some(lookup::Ran::Copy { take }))
-                }
-                lookup::WindowPlan::Probe { rows } => {
-                    lk_probe = true;
-                    (Some(rows), Some(lookup::Ran::Native))
-                }
-                lookup::WindowPlan::Native { .. } => (block_override, Some(lookup::Ran::Native)),
-                lookup::WindowPlan::Off => (block_override, None),
-            };
-            let mut tail_src: Option<lookup::TailSource<'_>> = None;
-            let lookup_arg: Option<DflashLookup<'_>> = match (plan, lk.as_deref_mut()) {
-                (lookup::WindowPlan::Copy { take }, Some(l)) => {
-                    Some(DflashLookup::Copy(&l.proposal[..take]))
-                }
-                (lookup::WindowPlan::Native { tail: true }, Some(l)) => {
-                    let mut base = lookup::lookup_budget(
-                        native_b,
-                        df.block_size,
-                        max_emit,
-                        position,
-                        df.ctx_capacity,
-                    );
-                    base.max_rows = base.max_rows.min(l.max_rows);
-                    tail_src = Some(lookup::TailSource {
-                        ctx: &mut l.ctx,
-                        ctl: &l.ctl,
-                        emitted,
-                        base,
-                        position,
-                        cand: &mut l.cand,
-                        spliced: None,
-                    });
-                    tail_src.as_mut().map(|s| DflashLookup::Tail(s))
-                }
-                _ => None,
-            };
-            let call_t0 = ran.is_some().then(std::time::Instant::now);
-            let res = crate::speculative::spec_step_dflash_with_railgun_parts(
-                gpu,
-                &mut slot,
-                &df.draft_weights,
-                &df.draft_config,
-                &mut df.draft_scratch,
-                &mut df.hidden_rb,
-                &mut host_hidden,
-                &mut df.target_snap,
-                &df.verify_scratch,
-                position,
-                seed,
-                None, // ctx_slice = full history
-                Some(&mut df.gdn_tape),
-                // Sampling threaded from the request via `set_sampling` (#477
-                // merge re-wire). These four positions reproduce spec-graph's old
-                // inline `generate_dflash` call verbatim: temp 0 ⇒ greedy/argmax;
-                // temp>0 ⇒ lossless rejection sampling with the IDENTICAL
-                // (top_k,top_p) nucleus truncation on draft + target.
-                self.sample_temp,
-                self.sample_top_p, // top_p (1.0 = no truncation)
-                self.sample_top_k, // top_k (0 = top_p-only)
-                &mut self.rng_state,
-                call_block, // remaining-output budget (Copy / probe: the lookup width)
-                None,       // ngram_cache
-                emitted,
-                self.sample_cactus, // selector already checked — safe to pass through
-                None,               // pld_spine
-                1.0_f32,            // repeat_penalty (off)
-                0,                  // repeat_window
-                max_accept,
-                Some(&mut df.verify_pm4),
-                lookup_arg,
-                self.railgun.as_mut().map(|owner| RailgunStep {
-                    owner,
-                    probe: lk_probe,
-                }),
-            );
-            if let Some(t) = call_t0 {
-                lk_wall_us = t.elapsed().as_secs_f64() * 1e6;
-            }
-            // A Tail offer that spliced ran a Tail window; one that declined
-            // ran the incumbent window unchanged (Native, with a shadow).
-            if let Some((k, l)) = tail_src.as_ref().and_then(|s| s.spliced) {
-                ran = Some(lookup::Ran::Tail { k, l });
-            }
-            lk_ran = ran;
-            res
+            },
+            railgun: self.railgun.as_mut(),
+            host_hidden: Vec::new(),
+            probe: false,
+            ran: None,
+            call_t0: None,
+            args: None,
+            work: None,
+            verified: None,
+            picks: Vec::new(),
+            decision: None,
+            feed_adaptive: true,
+            lk_trace: None,
+            result: None,
         };
-        // `online` (`HIPFIRE_DFLASH_ONLINE_TUNE`) labels its pending proposal
-        // rows with the tokens the TARGET committed after the seed. Those are
-        // the true labels for any window kind (a Copy / Tail window verifies
-        // lookup rows, but what it commits is still the target's own stream),
-        // and skipping a window would leave its pending cycle unlabelled
-        // forever (the tuner finalizes strictly in order), so it is fed
-        // every chain window exactly as before.
-        if let (Ok(r), Some(t)) = (&result, df.draft_scratch.online.as_mut()) {
-            t.observe(position, &r.committed[1..], r.accepted);
-        }
-        // Armed lookup: the controller learns from the window it actually ran
-        // (`LookupController::observe` owns the censoring / source-separated
-        // rules), and only Native windows feed the adaptive-B controller: a
-        // Copy / Tail window's accepted count measures the lookup rows, not
-        // the learned chain the controller sizes the block for, and a price
-        // probe runs at a width the controller did not choose.
-        let mut lk_trace: Option<(&'static str, usize, usize)> = None;
-        let mut feed_adaptive = true;
-        if let (Some(ran), Ok(r), Some(lk)) = (lk_ran, &result, self.lookup.as_mut()) {
-            let o = lookup::window_outcome(
-                ran,
-                r.drafted.len(),
-                r.accepted,
-                &lk.proposal,
-                r.committed.get(1..).unwrap_or(&[]),
-                position,
-                lk_wall_us,
-            );
-            lk.ctl.observe(&o);
-            // A price probe is a Native window run wider than the incumbent
-            // would have: tag it so receipts never count it as incumbent.
-            lk_trace = Some(lookup::trace_tag(&o, lk.proposal.len()))
-                .map(|(kind, k, l)| (if lk_probe { "probe" } else { kind }, k, l));
-            feed_adaptive = matches!(ran, lookup::Ran::Native) && !lk_probe;
-        }
-
-        let lowered = result
-            .as_ref()
-            .map(lower_qwen35)
-            // Defense only — accept stage already committed ≤ max_emit.
-            .map(|s| s.cap_emit(max_emit))
-            .map_err(|e| e.to_string());
-        // Feed the committed accept count into the trailing-τ controller for
-        // the NEXT cycle's proposal width (cap_emit already reconciled
-        // `accepted` with the truncated emit, so this is what really
-        // committed).
-        if let (Ok(s), true) = (&lowered, feed_adaptive) {
-            let prev = self.adaptive.effective();
-            let next = self.adaptive.observe(s.accepted);
-            if next != prev {
-                // Log with the gate state: below ADAPTIVE_CTX_GATE the internal
-                // width follows τ̂ while effective_at() keeps returning the full
-                // block, so a serve.log reader must not mistake a logged
-                // "shrink" for an applied proposal width (this run's verify
-                // width is the `applied` column).
-                let applied = self.adaptive.effective_at(position);
-                eprintln!(
-                    "[dflash] adaptive_b {}: internal {} -> {} (tau_hat {:.2} over last 8, full {}; applied {}, ctx {position}){}",
-                    if next < prev { "shrink" } else { "recover" },
-                    prev,
-                    next,
-                    self.adaptive.tau_hat().unwrap_or(0.0),
-                    self.adaptive.full(),
-                    applied,
-                    if applied != next {
-                        " — gated below 2k ctx: internal follow only, verify holds full"
-                    } else {
-                        ""
-                    },
-                );
-            }
-        }
-        if let Some(t0) = t0 {
+        let step = self
+            .window
+            .window(&mut steps, gpu, target, position, seed, max_emit, pick);
+        if let (Some(t0), Ok(s), Some(r)) = (t0, &step, steps.result.as_ref()) {
             let step_us = t0.elapsed().as_micros() as u64;
-            if let (Ok(r), Ok(s)) = (&result, &lowered) {
-                let cyc = self.trace_cyc;
-                self.trace_cyc += 1;
-                cycle_trace::emit(
-                    &cycle_trace::Cycle {
-                        pid: std::process::id(),
-                        seq: self.trace_seq,
-                        cyc,
-                        pos: position,
-                        seed,
-                        // `SpecStepResult.drafted` is `[seed, d1..d(b-1)]`:
-                        // its length is the verify rows, the candidates
-                        // follow the seed.
-                        b: r.drafted.len(),
-                        max_emit,
-                        temp: self.sample_temp,
-                        drafted: r.drafted.get(1..).unwrap_or(&[]),
-                        accepted: r.accepted,
-                        committed: &s.emit,
-                        step_us,
-                        lookup: lk_trace.map(|(kind, k, lookup)| cycle_trace::LookupTag {
-                            kind,
-                            k,
-                            lookup,
-                        }),
-                        railgun: self.railgun.as_ref().and_then(|o| o.last_route()),
-                    }
-                    .line(),
-                );
-            }
+            let cyc = self.trace_cyc;
+            self.trace_cyc += 1;
+            cycle_trace::emit(
+                &cycle_trace::Cycle {
+                    pid: std::process::id(),
+                    seq: self.trace_seq,
+                    cyc,
+                    pos: position,
+                    seed,
+                    // `SpecStepResult.drafted` is `[seed, d1..d(b-1)]`:
+                    // its length is the verify rows, the candidates
+                    // follow the seed.
+                    b: r.drafted.len(),
+                    max_emit,
+                    temp: self.sample_temp,
+                    drafted: r.drafted.get(1..).unwrap_or(&[]),
+                    accepted: r.accepted,
+                    committed: &s.emit,
+                    step_us,
+                    lookup: steps
+                        .lk_trace
+                        .map(|(kind, k, lookup)| cycle_trace::LookupTag { kind, k, lookup }),
+                    railgun: steps.railgun.as_deref().and_then(|o| o.last_route()),
+                }
+                .line(),
+            );
         }
-        self.last_window = lowered.as_ref().ok().map(|_| window_mark);
-        lowered
+        self.last_window = step.as_ref().ok().map(|_| window_mark);
+        step
     }
 
     fn reset(&mut self, gpu: &mut Gpu) -> Result<(), String> {
@@ -3484,7 +3592,7 @@ impl Speculator for DflashSpeculator {
         if let Some(owner) = self.railgun.as_mut() {
             owner.invalidate();
         }
-        self.adaptive.reset();
+        self.window.adaptive_mut().reset();
         if let Some(lk) = self.lookup.as_mut() {
             lk.end_request();
         }
@@ -3580,7 +3688,7 @@ impl Speculator for DflashSpeculator {
         // Effective proposal width (adaptive shrink); full when opted out or
         // seeding. The generate loop's capacity checks + overflow guard read
         // this per cycle, and `step` truncates the draft block to match.
-        self.adaptive.effective()
+        self.window.adaptive().effective()
     }
 
     fn ctx_capacity(&self) -> usize {
@@ -3657,7 +3765,7 @@ impl Speculator for DflashSpeculator {
         // Per-request reseed of the adaptive window: a new request opens at
         // the full block; the controller re-shrinks only after a fresh
         // 8-cycle window (no cross-request stale-history shrink).
-        self.adaptive.reset();
+        self.window.adaptive_mut().reset();
         if let Some(t) = self
             .df
             .as_mut()

@@ -9202,6 +9202,86 @@ pub fn spec_step_dflash_with_railgun(
     )
 }
 
+/// Owners of one singleton DFlash window: the lane state's draft weights,
+/// scratch, hidden ring, DeltaNet snapshot, verify scratch, GDN tape and
+/// retained-PM4 verify route.
+pub(crate) struct DflashWindowOwners<'a> {
+    pub draft_weights: &'a DflashWeights,
+    pub draft_cfg: &'a DflashConfig,
+    pub draft_scratch: &'a mut DflashScratch,
+    pub hidden_rb: &'a mut HiddenStateRingBuffer,
+    pub target_hidden_host: &'a mut Vec<f32>,
+    pub target_snap: &'a mut DeltaNetSnapshot,
+    pub verify_scratch: &'a VerifyScratch,
+    pub gdn_tape: Option<&'a mut GdnTape>,
+    pub verify_pm4: Option<&'a mut DflashVerifyPm4>,
+}
+
+/// The inputs of one singleton DFlash window (see
+/// [`spec_step_dflash_with_railgun_parts`]).
+#[derive(Clone, Copy)]
+pub(crate) struct DflashWindowArgs<'a> {
+    pub position: usize,
+    pub seed_token: u32,
+    pub ctx_slice: Option<usize>,
+    pub temp: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub block_size_override: Option<usize>,
+    pub ngram_cache: Option<&'a NgramCache>,
+    pub prev_committed: &'a [u32],
+    pub cactus_delta: f32,
+    pub pld_spine: Option<&'a [u32]>,
+    pub repeat_penalty: f32,
+    pub repeat_window: usize,
+}
+
+/// What the draft of a singleton DFlash window stages for its verify,
+/// accept and commit: the verify block, the draft `q` receipt and the C8
+/// device tensors of the sampled path, the snapshot and railgun state, and
+/// the phase clock.
+pub(crate) struct DflashWindowWork {
+    b: usize,
+    vocab: usize,
+    selector_mode: bool,
+    pub(crate) use_temp_sampling: bool,
+    rp_active: bool,
+    ngram_block_active: bool,
+    logit_dump_active: bool,
+    host_path_active: bool,
+    phase_on: bool,
+    /// The verify block: the seed at `[0]`, then the drafts.
+    pub(crate) block: Vec<u32>,
+    drafted: Vec<u32>,
+    draft_probs_at_drafted: Vec<f32>,
+    draft_softmaxes: Vec<Vec<f32>>,
+    q_receipt: Option<DflashSampledDraft>,
+    snapshot_ready: bool,
+    c8_draft_probs_dev: Option<GpuTensor>,
+    c8_draft_tau_dev: Option<GpuTensor>,
+    c8_draft_z_dev: Option<GpuTensor>,
+    c8_draft_tokens_dev: Option<GpuTensor>,
+    c8_draft_p_at_token_dev: Option<GpuTensor>,
+    railgun_verify: Option<crate::dflash_railgun::RailgunVerify>,
+    railgun_shape: Option<railgun::window::WindowShape>,
+    railgun_ran: bool,
+    t_spec_start: std::time::Instant,
+    t_draft_end: std::time::Instant,
+}
+
+/// What the verify of a singleton DFlash window leaves for its accept and
+/// commit.
+pub(crate) struct DflashWindowVerified {
+    pub(crate) verify_out: DflashVerifyOutput,
+    same_as_hip_graph: bool,
+    use_tape_replay: bool,
+    t_verify_start: std::time::Instant,
+    t_verify_end: std::time::Instant,
+}
+
+/// One singleton DFlash window: draft, verify, accept and commit
+/// ([`dflash_window_draft`], [`dflash_window_verify`], the greedy or
+/// sampled accept, [`dflash_window_commit`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spec_step_dflash_with_railgun_parts(
     gpu: &mut Gpu,
@@ -9216,7 +9296,7 @@ pub fn spec_step_dflash_with_railgun_parts(
     position: usize,
     seed_token: u32,
     ctx_slice: Option<usize>,
-    mut gdn_tape: Option<&mut GdnTape>,
+    gdn_tape: Option<&mut GdnTape>,
     temp: f32,
     top_p: f32,
     top_k: usize,
@@ -9233,6 +9313,90 @@ pub fn spec_step_dflash_with_railgun_parts(
     lookup: Option<DflashLookup<'_>>,
     mut railgun: Option<RailgunStep<'_>>,
 ) -> HipResult<SpecStepResult> {
+    let mut o = DflashWindowOwners {
+        draft_weights,
+        draft_cfg,
+        draft_scratch,
+        hidden_rb,
+        target_hidden_host,
+        target_snap,
+        verify_scratch,
+        gdn_tape,
+        verify_pm4,
+    };
+    let a = DflashWindowArgs {
+        position,
+        seed_token,
+        ctx_slice,
+        temp,
+        top_p,
+        top_k,
+        block_size_override,
+        ngram_cache,
+        prev_committed,
+        cactus_delta,
+        pld_spine,
+        repeat_penalty,
+        repeat_window,
+    };
+    let mut w = dflash_window_draft(gpu, target, &mut o, &a, rng_state, lookup, railgun.as_mut())?;
+    let v = dflash_window_verify(gpu, target, &mut o, position, &mut w)?;
+    // `usize::MAX`: no remaining-budget cap.
+    let max_accept = max_accept.unwrap_or(usize::MAX);
+    let (accept, bonus) = if w.use_temp_sampling {
+        dflash_window_accept_sampled(gpu, o.verify_scratch, &a, max_accept, rng_state, &mut w, &v)?
+    } else {
+        let picks = dflash_window_greedy_picks(&w, &v, &a);
+        hipfire_runtime::dflash_window::accept_greedy_capped(&w.block[1..], &picks, max_accept)
+    };
+    dflash_window_commit(
+        gpu,
+        target,
+        &mut o,
+        &a,
+        w,
+        v,
+        accept,
+        bonus,
+        railgun.as_mut(),
+    )
+}
+
+/// The draft of a singleton DFlash window: the railgun segment, the PLD
+/// spine or the DFlash draft forward, then the lookup splice and the n-gram
+/// override, which fix the verify block.
+pub(crate) fn dflash_window_draft(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    o: &mut DflashWindowOwners<'_>,
+    a: &DflashWindowArgs<'_>,
+    rng_state: &mut u64,
+    lookup: Option<DflashLookup<'_>>,
+    mut railgun: Option<&mut RailgunStep<'_>>,
+) -> HipResult<DflashWindowWork> {
+    let (draft_weights, draft_cfg, verify_scratch) =
+        (o.draft_weights, o.draft_cfg, o.verify_scratch);
+    let draft_scratch = &mut *o.draft_scratch;
+    let hidden_rb = &mut *o.hidden_rb;
+    let target_hidden_host = &mut *o.target_hidden_host;
+    let target_snap = &mut *o.target_snap;
+    let (gdn_tape, verify_pm4) = (&mut o.gdn_tape, &mut o.verify_pm4);
+    let DflashWindowArgs {
+        position,
+        seed_token,
+        ctx_slice,
+        temp,
+        top_p,
+        top_k,
+        block_size_override,
+        ngram_cache,
+        prev_committed,
+        cactus_delta,
+        pld_spine,
+        repeat_penalty,
+        repeat_window,
+        ..
+    } = *a;
     let selector_mode = draft_weights.has_candidate_selector();
     if selector_mode {
         if pld_spine.is_some() {
@@ -9328,7 +9492,6 @@ pub fn spec_step_dflash_with_railgun_parts(
         gpu.hip.device_synchronize()?;
     }
     let t_spec_start = std::time::Instant::now();
-    let mut t_phase = t_spec_start;
 
     // ── 1. block_output_ids seeded with prev bonus at [0], masks at [1..B] ──
     let mut block: Vec<u32> = vec![mask_token; b];
@@ -10123,6 +10286,60 @@ pub fn spec_step_dflash_with_railgun_parts(
             }
         }
     }
+    // The verify block is `drafted` (the proposed rows of the window).
+    debug_assert_eq!(drafted.len(), block.len());
+    Ok(DflashWindowWork {
+        b,
+        vocab,
+        selector_mode,
+        use_temp_sampling,
+        rp_active,
+        ngram_block_active,
+        logit_dump_active,
+        host_path_active,
+        phase_on,
+        block,
+        drafted,
+        draft_probs_at_drafted,
+        draft_softmaxes,
+        q_receipt,
+        snapshot_ready,
+        c8_draft_probs_dev,
+        c8_draft_tau_dev,
+        c8_draft_z_dev,
+        c8_draft_tokens_dev,
+        c8_draft_p_at_token_dev,
+        railgun_verify,
+        railgun_shape,
+        railgun_ran,
+        t_spec_start,
+        t_draft_end,
+    })
+}
+
+/// The verify of a singleton DFlash window: the DeltaNet snapshot, then the
+/// railgun result, the retained-PM4 verify (with its safe HIP retry) or the
+/// HIP verify, which records the GDN tape when the commit replays it.
+pub(crate) fn dflash_window_verify(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    o: &mut DflashWindowOwners<'_>,
+    position: usize,
+    w: &mut DflashWindowWork,
+) -> HipResult<DflashWindowVerified> {
+    let DflashWindowOwners {
+        hidden_rb,
+        target_snap,
+        verify_scratch,
+        gdn_tape,
+        verify_pm4,
+        ..
+    } = o;
+    let verify_scratch = *verify_scratch;
+    let (b, phase_on, host_path_active, snapshot_ready) =
+        (w.b, w.phase_on, w.host_path_active, w.snapshot_ready);
+    let block = &w.block;
+    let mut railgun_verify = w.railgun_verify.take();
 
     // ── 6. Snapshot DeltaNet pre-verify, run verify (advances state by B) ─
     //
@@ -10151,7 +10368,11 @@ pub fn spec_step_dflash_with_railgun_parts(
         Some(rv) => rv.tape_populated,
         None => dflash_use_gdn_tape_replay(gdn_tape.is_some(), verify_populates_tape),
     };
-    let mut gdn_tape_opt = if use_tape_replay { gdn_tape } else { None };
+    let mut gdn_tape_opt = if use_tape_replay {
+        gdn_tape.as_deref_mut()
+    } else {
+        None
+    };
 
     if phase_on {
         gpu.hip.device_synchronize()?;
@@ -10175,7 +10396,7 @@ pub fn spec_step_dflash_with_railgun_parts(
             logits_per_pos: Vec::new(),
         }
     } else {
-        match verify_pm4 {
+        match verify_pm4.as_deref_mut() {
             Some(route) => {
                 let replay_failures_before = route.counters().replay_failures;
                 let hip_windows =
@@ -10246,24 +10467,57 @@ pub fn spec_step_dflash_with_railgun_parts(
         gpu.hip.device_synchronize()?;
     }
     let t_verify_end = std::time::Instant::now();
+    Ok(DflashWindowVerified {
+        verify_out,
+        same_as_hip_graph,
+        use_tape_replay,
+        t_verify_start,
+        t_verify_end,
+    })
+}
 
-    // ── 7. Acceptance ──────────────────────────────────────────────────
-    //
-    // Greedy path: longest prefix where block[i+1] == argmax_per_pos[i].
-    //   bonus = argmax_per_pos[accept_len].
-    //
-    // Rejection-sampling path (temp > 0):
-    //   For each i in 0..B-1:
-    //     t = block[i+1] (draft sampled this at position start+i+1)
-    //     p_d = draft_softmax[i][t]
-    //     p_t = target_softmax[i][t]  (softmax of verify logits row i, same temp)
-    //     u = rng
-    //     accept if u * p_d < p_t
-    //     else: rejected → bonus = sample from (p_target - p_draft)+
-    //   If all accepted → bonus = sample from target_softmax[B-1].
-    let mut accept_len = 0usize;
-    let mut bonus_token;
-    if use_temp_sampling {
+/// The sampled accept of a singleton DFlash window: the accepted drafts (at
+/// most `max_accept`; `usize::MAX` = no remaining-budget cap) and the bonus.
+///
+/// Rejection sampling (temp > 0):
+///   For each i in 0..B-1:
+///     t = block[i+1] (draft sampled this at position start+i+1)
+///     p_d = draft_softmax[i][t]
+///     p_t = target_softmax[i][t]  (softmax of verify logits row i, same temp)
+///     u = rng
+///     accept if u * p_d < p_t
+///     else: rejected → bonus = sample from (p_target - p_draft)+
+///   If all accepted → bonus = sample from target_softmax[B-1].
+pub(crate) fn dflash_window_accept_sampled(
+    gpu: &mut Gpu,
+    verify_scratch: &VerifyScratch,
+    a: &DflashWindowArgs<'_>,
+    max_accept: usize,
+    rng_state: &mut u64,
+    w: &mut DflashWindowWork,
+    v: &DflashWindowVerified,
+) -> HipResult<(usize, u32)> {
+    let DflashWindowArgs {
+        temp,
+        top_p,
+        top_k,
+        cactus_delta,
+        ..
+    } = *a;
+    let (b, vocab, selector_mode) = (w.b, w.vocab, w.selector_mode);
+    let draft_probs_at_drafted = std::mem::take(&mut w.draft_probs_at_drafted);
+    let draft_softmaxes = std::mem::take(&mut w.draft_softmaxes);
+    let block = &w.block;
+    let q_receipt = &mut w.q_receipt;
+    let c8_draft_probs_dev = &w.c8_draft_probs_dev;
+    let c8_draft_tau_dev = &w.c8_draft_tau_dev;
+    let c8_draft_z_dev = &w.c8_draft_z_dev;
+    let c8_draft_tokens_dev = &w.c8_draft_tokens_dev;
+    let c8_draft_p_at_token_dev = &w.c8_draft_p_at_token_dev;
+    let verify_out = &v.verify_out;
+    let accept_len;
+    let bonus_token;
+    {
         // When the GPU sampling path ran on the draft side AND we have the
         // required device tensors, run chain_accept_spec_f32 for the full
         // accept loop (C8b: eliminates the ~9 MB target probs D2H + host loop).
@@ -10271,7 +10525,7 @@ pub fn spec_step_dflash_with_railgun_parts(
         // GPU chain_accept only returns the final boundary draw — when the
         // remaining budget can bind mid-window, force the host path so we can
         // clamp accept_len and re-draw the boundary sample from the target row.
-        let budget_binds = matches!(max_accept, Some(m) if m < b - 1);
+        let budget_binds = max_accept < b - 1;
         let gpu_accept = !selector_mode
             && !budget_binds
             && c8_draft_probs_dev.is_some()
@@ -10308,7 +10562,7 @@ pub fn spec_step_dflash_with_railgun_parts(
                         top_k,
                         cactus_delta,
                     },
-                    max_accept.unwrap_or(usize::MAX),
+                    max_accept,
                     rng_state,
                     &mut *verify_scratch
                         .device_accept
@@ -10436,95 +10690,154 @@ pub fn spec_step_dflash_with_railgun_parts(
                     top_k,
                     cactus_delta,
                 },
-                max_accept.unwrap_or(usize::MAX),
+                max_accept,
                 rng_state,
                 &mut target_probs,
             );
             accept_len = decision.accepted_drafts;
             bonus_token = decision.bonus_token;
         }
-    } else {
-        // Greedy path. If RP or n-gram-block is active, re-derive argmax per
-        // row after applying penalties to the full target logits (requires
-        // want_full_logits). `prev_committed` carries the emitted history
-        // used as the penalty / block window.
-        let argmax_per_pos: std::borrow::Cow<'_, [u32]> = if host_path_active {
-            let tgt_logits = &verify_out.logits_per_pos;
-            debug_assert_eq!(tgt_logits.len(), b * vocab);
-            let mut out: Vec<u32> = Vec::with_capacity(b);
-            let mut row = vec![0f32; vocab];
-            for i in 0..b {
-                row.copy_from_slice(&tgt_logits[i * vocab..(i + 1) * vocab]);
-                if rp_active {
-                    llama::apply_repeat_penalty(
-                        &mut row,
-                        prev_committed,
-                        repeat_window,
-                        repeat_penalty,
-                    );
-                }
-                if ngram_block_active {
-                    llama::apply_ngram_block(&mut row, prev_committed);
-                }
-                out.push(argmax_u32(&row));
-            }
-            std::borrow::Cow::Owned(out)
-        } else {
-            std::borrow::Cow::Borrowed(verify_out.argmax_per_pos.as_slice())
-        };
-        // Shared greedy accept-prefix (eos=None: DFlash never early-stops on EOS
-        // here — the daemon handles EOS downstream). drafts = block[1..b],
-        // target_pick = the (repeat-penalty / n-gram-adjusted) argmax;
-        // bonus = target_pick[accept_len].
-        let acc = hipfire_runtime::spec::accept_greedy_prefix(&block[1..b], &argmax_per_pos, None);
-        accept_len = acc.accepted;
-        bonus_token = *acc.committed.last().expect("eos=None yields a bonus");
-        // Pre-commit budget: clamp drafts so emit (= accept + 1) ≤ max_emit,
-        // then re-pick bonus = argmax at the clamped boundary (temp-0 correct).
-        if let Some(m) = max_accept {
-            if accept_len > m {
-                accept_len = m;
-                bonus_token = argmax_per_pos[accept_len];
-            }
-        }
+    }
+    Ok((accept_len, bonus_token))
+}
 
-        if logit_dump_active {
-            // Inspect the acceptance boundary. If accept_len < b-1 the block
-            // was rejected at position accept_len (drafted loser = block[accept_len+1]);
-            // otherwise the whole block accepted and we report the bonus slot.
-            let tgt = &verify_out.logits_per_pos;
-            let rej_i = accept_len.min(b - 1);
-            let row = &tgt[rej_i * vocab..(rej_i + 1) * vocab];
-            let (mut top1_idx, mut top1, mut top2) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for (j, &v) in row.iter().enumerate() {
-                if v > top1 {
-                    top2 = top1;
-                    top1 = v;
-                    top1_idx = j;
-                } else if v > top2 {
-                    top2 = v;
-                }
-            }
-            let rejected = accept_len < b - 1;
-            let rej_tok: i64 = if rejected {
-                block[accept_len + 1] as i64
-            } else {
-                -1
-            };
-            let (rej_logit, gap, rej_rank) = if rejected {
-                let rv = row[rej_tok as usize];
-                let rank = row.iter().filter(|&&v| v > rv).count() + 1;
-                (rv, top1 - rv, rank as i64)
-            } else {
-                (f32::NAN, f32::NAN, -1)
-            };
-            eprintln!(
-                "DFLDUMP pos={} b={} accept={} rejected={} top1_tok={} top1={:.5} top2={:.5} margin={:.5} rej_tok={} rej_logit={:.5} gap={:.5} rej_rank={} bonus={}",
-                position, b, accept_len, rejected as u8, top1_idx, top1, top2,
-                top1 - top2, rej_tok, rej_logit, gap, rej_rank, bonus_token
+/// The target's greedy pick of each verify row: the verify argmax, or with a
+/// host path (repeat penalty, n-gram block, logit dump) the argmax of each
+/// row after the penalties over the emitted history (`prev_committed`).
+pub(crate) fn dflash_window_greedy_picks<'v>(
+    w: &DflashWindowWork,
+    v: &'v DflashWindowVerified,
+    a: &DflashWindowArgs<'_>,
+) -> std::borrow::Cow<'v, [u32]> {
+    if !w.host_path_active {
+        return std::borrow::Cow::Borrowed(v.verify_out.argmax_per_pos.as_slice());
+    }
+    let (b, vocab) = (w.b, w.vocab);
+    let tgt_logits = &v.verify_out.logits_per_pos;
+    debug_assert_eq!(tgt_logits.len(), b * vocab);
+    let mut out: Vec<u32> = Vec::with_capacity(b);
+    let mut row = vec![0f32; vocab];
+    for i in 0..b {
+        row.copy_from_slice(&tgt_logits[i * vocab..(i + 1) * vocab]);
+        if w.rp_active {
+            llama::apply_repeat_penalty(
+                &mut row,
+                a.prev_committed,
+                a.repeat_window,
+                a.repeat_penalty,
             );
         }
+        if w.ngram_block_active {
+            llama::apply_ngram_block(&mut row, a.prev_committed);
+        }
+        out.push(argmax_u32(&row));
     }
+    std::borrow::Cow::Owned(out)
+}
+
+/// `HIPFIRE_DFLASH_LOGIT_DUMP=1`: the acceptance boundary of a greedy window.
+/// If accept_len < b-1 the block was rejected at position accept_len
+/// (drafted loser = block[accept_len+1]); otherwise the whole block accepted
+/// and the line reports the bonus slot.
+fn dflash_window_logit_dump(
+    w: &DflashWindowWork,
+    v: &DflashWindowVerified,
+    position: usize,
+    accept_len: usize,
+    bonus_token: u32,
+) {
+    let (b, vocab, block) = (w.b, w.vocab, &w.block);
+    let tgt = &v.verify_out.logits_per_pos;
+    let rej_i = accept_len.min(b - 1);
+    let row = &tgt[rej_i * vocab..(rej_i + 1) * vocab];
+    let (mut top1_idx, mut top1, mut top2) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (j, &v) in row.iter().enumerate() {
+        if v > top1 {
+            top2 = top1;
+            top1 = v;
+            top1_idx = j;
+        } else if v > top2 {
+            top2 = v;
+        }
+    }
+    let rejected = accept_len < b - 1;
+    let rej_tok: i64 = if rejected {
+        block[accept_len + 1] as i64
+    } else {
+        -1
+    };
+    let (rej_logit, gap, rej_rank) = if rejected {
+        let rv = row[rej_tok as usize];
+        let rank = row.iter().filter(|&&v| v > rv).count() + 1;
+        (rv, top1 - rv, rank as i64)
+    } else {
+        (f32::NAN, f32::NAN, -1)
+    };
+    eprintln!(
+        "DFLDUMP pos={} b={} accept={} rejected={} top1_tok={} top1={:.5} top2={:.5} margin={:.5} rej_tok={} rej_logit={:.5} gap={:.5} rej_rank={} bonus={}",
+        position, b, accept_len, rejected as u8, top1_idx, top1, top2,
+        top1 - top2, rej_tok, rej_logit, gap, rej_rank, bonus_token
+    );
+}
+
+/// The commit of a singleton DFlash window with its accepted drafts and
+/// bonus (already capped by the accept): the seed-prediction oracle, the
+/// hidden scatter (or the CPU shadow), the DeltaNet restore and the GDN
+/// replay of `accept_len + 1` rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dflash_window_commit(
+    gpu: &mut Gpu,
+    target: &mut DflashTargetParts<'_>,
+    o: &mut DflashWindowOwners<'_>,
+    a: &DflashWindowArgs<'_>,
+    w: DflashWindowWork,
+    v: DflashWindowVerified,
+    accept_len: usize,
+    bonus_token: u32,
+    mut railgun: Option<&mut RailgunStep<'_>>,
+) -> HipResult<SpecStepResult> {
+    if w.logit_dump_active {
+        dflash_window_logit_dump(&w, &v, a.position, accept_len, bonus_token);
+    }
+    let DflashWindowOwners {
+        draft_cfg,
+        draft_scratch,
+        hidden_rb,
+        target_hidden_host,
+        target_snap,
+        gdn_tape,
+        ..
+    } = o;
+    let (h, ne) = (draft_cfg.hidden, draft_cfg.num_extract());
+    let DflashWindowArgs {
+        position,
+        seed_token,
+        ctx_slice,
+        ..
+    } = *a;
+    let DflashWindowWork {
+        b,
+        phase_on,
+        block,
+        drafted,
+        c8_draft_probs_dev,
+        c8_draft_tau_dev,
+        c8_draft_z_dev,
+        c8_draft_tokens_dev,
+        c8_draft_p_at_token_dev,
+        railgun_shape,
+        railgun_ran,
+        t_spec_start,
+        t_draft_end,
+        ..
+    } = w;
+    let DflashWindowVerified {
+        same_as_hip_graph,
+        use_tape_replay,
+        t_verify_start,
+        t_verify_end,
+        ..
+    } = v;
 
     // Free C8 device tensors now that accept is resolved.
     if let Some(t) = c8_draft_probs_dev {
@@ -10614,7 +10927,11 @@ pub fn spec_step_dflash_with_railgun_parts(
                 hidden_rb: &*hidden_rb,
                 draft_scratch: &mut *draft_scratch,
                 target_snap: &*target_snap,
-                gdn_tape: gdn_tape_opt.as_deref(),
+                gdn_tape: if use_tape_replay {
+                    gdn_tape.as_deref()
+                } else {
+                    None
+                },
                 cpu_shadow: if ctx_slice.is_some() {
                     Some(DflashCpuShadow {
                         host: &mut *target_hidden_host,
@@ -10675,7 +10992,6 @@ pub fn spec_step_dflash_with_railgun_parts(
             us_total,
         );
     }
-    let _ = (t_phase, t_draft_end, t_verify_start, t_verify_end);
     // A chain window that ran on the ordinary HIP route has materialized the
     // lazy scratch/JIT of its shape family: later windows of the family may
     // be planned (never before: planning refuses a `hipModuleLoad`/`hipMalloc`).

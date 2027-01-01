@@ -71,7 +71,7 @@ pub struct SpecStep {
 impl SpecStep {
     /// Build a step from an `emit` iterator, hiding the `SmallVec` backing from
     /// caller crates that don't depend on `smallvec` (the per-arch lowering
-    /// adapters `lower_qwen35` / `lower_mtp` live in the loader / arch crates).
+    /// adapters, for example `lower_mtp`, live in the loader / arch crates).
     pub fn new(
         emit: impl IntoIterator<Item = u32>,
         next_seed: u32,
