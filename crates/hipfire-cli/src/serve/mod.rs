@@ -4596,7 +4596,7 @@ mod tests {
         ] {
             let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
             assert!(
-                is_batch_eligible_request(&body, Some(1), Some(arch), true, false),
+                is_batch_eligible_request(&body, Some(1), Some(arch), true, false, false),
                 "lane family {arch} must be batch-eligible"
             );
         }
@@ -4615,7 +4615,7 @@ mod tests {
         ] {
             let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
             assert!(
-                !is_batch_eligible_request(&body, Some(1), Some(arch), true, false),
+                !is_batch_eligible_request(&body, Some(1), Some(arch), true, false, false),
                 "non-batch family {arch} must stay ineligible"
             );
         }
@@ -4626,6 +4626,7 @@ mod tests {
             Some(2),
             Some("raon1_mini"),
             true,
+            false,
             false
         ));
         // Strings that are not arch labels never admit, with or without a
@@ -4636,6 +4637,7 @@ mod tests {
             Some(1),
             Some("qwen35"),
             true,
+            false,
             false
         ));
     }
@@ -4650,6 +4652,7 @@ mod tests {
             Some(4),
             Some("qwen3_5"),
             true,
+            false,
             false
         ));
         let q =
@@ -4659,6 +4662,7 @@ mod tests {
             Some(4),
             Some("gemma4"),
             true,
+            false,
             false
         ));
         let stop = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["END"]});
@@ -4667,7 +4671,8 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
-            true
+            true,
+            false
         ));
         let empty_stop = serde_json::json!({"model":"deepseek4:671b","messages":[{"role":"user","content":"hi"}],"stop":[]});
         assert!(is_batch_eligible_request(
@@ -4675,6 +4680,7 @@ mod tests {
             Some(1),
             Some("deepseek4"),
             true,
+            false,
             false
         ));
         assert!(!is_batch_eligible_request(
@@ -4682,12 +4688,27 @@ mod tests {
             Some(1),
             Some("raon1_mini"),
             true,
+            false,
             false
         ));
         // Without a loaded arch, the model-name fallback keeps its substring
         // match: Qwen/LFM/DeepSeek4 names admit, anything else does not.
-        assert!(is_batch_eligible_request(&q, Some(1), None, true, false));
-        assert!(!is_batch_eligible_request(&m, Some(1), None, true, false));
+        assert!(is_batch_eligible_request(
+            &q,
+            Some(1),
+            None,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_batch_eligible_request(
+            &m,
+            Some(1),
+            None,
+            true,
+            false,
+            false
+        ));
         let raon =
             serde_json::json!({"model":"raon-1-mini","messages":[{"role":"user","content":"hi"}]});
         assert!(!is_batch_eligible_request(
@@ -4695,6 +4716,7 @@ mod tests {
             Some(1),
             None,
             true,
+            false,
             false
         ));
     }
