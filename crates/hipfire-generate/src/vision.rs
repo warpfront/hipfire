@@ -5021,5 +5021,15 @@ mod vl_history_tests {
             error,
             "invalid images_base64 field: expected an array of base64 strings"
         );
+        // `null` defers to `image_base64`, as the daemon reads it: the render
+        // passes the image fields and stops at the missing encoder.
+        let msg =
+            serde_json::json!({"prompt": "hi", "images_base64": null, "image_base64": "aGk="});
+        assert_eq!(
+            super::qwen_vl_lane_prompt(&mut model, &msg, 0)
+                .err()
+                .as_deref(),
+            Some("the model declares no vision encoder")
+        );
     }
 }

@@ -259,6 +259,8 @@ const IMAGE: u64 = 1;
 const TEXT: u64 = 2;
 /// Most a lane logit may differ from the resident decode of the same row
 /// (the shared lane forward is not row-exact; a wrong phase is far off).
+/// Calibrated on gfx1151 with qwen3.5-0.8b.mq4 (HIPF-2139): the largest
+/// correct row differs by 0.137; the killed phase and pos3 mutants by 0.94+.
 const LOGIT_TOLERANCE: f32 = 0.5;
 
 /// Teacher-forced decode tokens of a conversation.
