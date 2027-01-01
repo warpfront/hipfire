@@ -710,11 +710,15 @@ still hold it after its bench returned.
   Route decision (HIPF-1295): the Inkling-2-Mini routes `inkling2-ar`,
   `inkling2-dflash2` and `inkling2-dspark` compare engine lanes with
   `legacy-noslots` at k=1,2,3,4 on one gfx1151. `inkling2-ar` sets
-  `lane_drift_max_frac` 0.60: its off-mode lanes drift 36 to 41 of 72 k>1
-  requests, and the beta control of HIPF-1825 drifts as much (E10 37, E18 36).
-  `inkling2-dspark` sets 1.0: Björn accepted the DSpark lane drift under
-  `serve.batch_exact = off` (HIPF-1825, 2026-12-28). `inkling2-dflash2` keeps
-  the default 0.25 (0 of 72 drifted in HIPF-1825 E5).
+  `lane_drift_max_frac` 0.70. Its off-mode turn-0 requests drift 42 of 72
+  (58 %), as in the HIPF-1825 receipts and their beta control (36 to 41 of
+  72). The multi-turn follow-ups of drifted turns add 26 of 36, so 68 of 108
+  k>1 requests drift in all (63 %, receipt of head `50627b262a`).
+  `inkling2-dflash2` and `inkling2-dspark` keep the default 0.25: both drift
+  0 of 108 after #1567 (HIPF-2014). On `inkling2-dspark`, the k=2 cells can
+  fail `target` and the shared gain (stateless/2 36.2 vs legacy 37.3 tok/s).
+  Björn accepted DSpark speed regressions, because DSpark is experimental
+  (HIPF-1825, 2026-12-28).
   When an `engine-batch` arm uses an `engine-noslots` `ref`, `engine-batch` is
   the lane arm. Lane-drift allowances, lane-count, shared-gain and C1-cache
   checks apply only to that arm; the reference keeps the ordinary C1/ref checks.

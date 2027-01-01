@@ -51,6 +51,6 @@
     "ack_exact_greedy": false,
     "require_overlap": true,
     "lane_drift": true,
-    "lane_drift_max_frac": 0.6
+    "lane_drift_max_frac": 0.7
   }
 }
