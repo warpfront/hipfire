@@ -336,15 +336,27 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         kernels::BF16_ROUND_TRIP_SRC,
         ["bf16_round_trip_f32"]
     );
-    // Lane-table conv of the lane-batched CB DFlash verify (`Gpu::
-    // conv1d_silu_split_f32_lanes`, lane_gdn.rs). The kernel has no arch
-    // guard; its only caller is admitted by `lane_gdn_batch_admitted`, which
-    // requires exact gfx1201, so only that inventory carries it.
+    // Lane-table conv and variable-row GDN recurrences of the lane-batched CB
+    // verify (`Gpu::conv1d_silu_split_f32_lanes`,
+    // `Gpu::gated_delta_net_q8_fast_lanes_varrows{,_from}`, lane_gdn.rs). The
+    // kernels have no arch guard; their only caller is admitted by
+    // `lane_gdn_batch_admitted`, which requires exact gfx1201, so only that
+    // inventory carries them.
     if arch == "gfx1201" {
         add!(
             "conv1d_silu_split_f32_lanes",
             crate::lane_gdn::CONV1D_SILU_SPLIT_LANES_SRC,
             ["conv1d_silu_split_f32_lanes"]
+        );
+        add!(
+            "gated_delta_net_q8_fast_lanes_varrows",
+            crate::lane_gdn::GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_SRC,
+            ["gated_delta_net_q8_fast_lanes_varrows"]
+        );
+        add!(
+            "gated_delta_net_q8_fast_lanes_varrows_from",
+            crate::lane_gdn::GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_FROM_SRC,
+            ["gated_delta_net_q8_fast_lanes_varrows_from"]
         );
     }
     // Lane-batched PLE tail of the AR lane step (`Gpu::ple_lanes_tail_f32`,
@@ -7915,6 +7927,22 @@ const QWEN36_27B_GFX1201_SPEC_CB_HIP: &[RouteHip] = &[(
     &["attention_fp8_e4m3_kv_batched_segs"],
 )];
 
+/// Lane-batched DeltaNet of the cross-request MTP verify
+/// (`forward_prefill_batch_multi`, lane_gdn.rs; module name = entry name):
+/// the variable-row lane recurrence, its snapshot-source (save-free) twin,
+/// and the batched copy that stages the save-free conv rings.
+const QWEN36_27B_GFX1201_LANE_VERIFY_HIP: &[RouteHip] = &[
+    (
+        "gated_delta_net_q8_fast_lanes_varrows",
+        &["gated_delta_net_q8_fast_lanes_varrows"],
+    ),
+    (
+        "gated_delta_net_q8_fast_lanes_varrows_from",
+        &["gated_delta_net_q8_fast_lanes_varrows_from"],
+    ),
+    ("tape_copy_batched", &["tape_copy_batched"]),
+];
+
 /// Every kernel a gfx1201 twin module's generated source defines, for the
 /// packaged index only. The route tables above stay the measured required
 /// symbols (route binding is unchanged); the shared TUs also define these.
@@ -8113,6 +8141,7 @@ pub fn route_entries_sealed(
             if mtp {
                 hip.push(QWEN36_27B_GFX1201_MTP_HIP);
                 hip.push(QWEN36_27B_GFX1201_SPEC_CB_HIP);
+                hip.push(QWEN36_27B_GFX1201_LANE_VERIFY_HIP);
             }
             let b1s = PlannedKernel::Embedded {
                 module: "gemm_mq4g256v2_residual_mmq_iu4_gfx12_b1s",
@@ -12288,6 +12317,23 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Lane-batched CB verify recurrences planned by the 27B native-MTP route.
+        const LANE_VERIFY_ADDED_MODULES: [&str; 2] = [
+            "gated_delta_net_q8_fast_lanes_varrows",
+            "gated_delta_net_q8_fast_lanes_varrows_from",
+        ];
+        for module in LANE_VERIFY_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing lane verify module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12335,7 +12381,8 @@ mod tests {
                 + ARGMAX_PAIR_MERGE_ADDED_MODULES.len()
                 + TRUNK_REDUCTION_PARTITION_ADDED_MODULES.len()
                 + TOPK8_ROWS_ADDED_MODULES.len()
-                + PACK_FIX_ADDED_MODULES.len(),
+                + PACK_FIX_ADDED_MODULES.len()
+                + LANE_VERIFY_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
@@ -15058,6 +15105,56 @@ extern "C" __global__ void NAMED(int* p) {}
                     "{spec:?} {arch} must not resolve to a sealed 27B route"
                 );
             }
+        }
+    }
+
+    /// Regression: MTP spec lanes with two or more requests on the sealed 27B
+    /// native-MTP route failed their first verify with "tape_copy_batched is
+    /// outside this load's planned kernel route": the lane-batched save-free
+    /// DeltaNet verify (`forward_prefill_batch_multi`, gfx1201) launches the
+    /// variable-row lane recurrences and the batched ring copy, which the plan
+    /// omitted. Every launcher of that verify must find its exact module,
+    /// symbol and source planned; the AR route (no spec lanes) plans none.
+    #[test]
+    fn closed_27b_native_mtp_plan_covers_the_lane_batched_verify() {
+        use crate::lane_gdn::{
+            GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_FROM_SRC,
+            GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_FROM_SYMBOL,
+            GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_SRC,
+            GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_SYMBOL,
+        };
+        use crate::tape_copy::{TAPE_COPY_BATCHED_SRC, TAPE_COPY_BATCHED_SYMBOL};
+        let launchers = [
+            (
+                GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_SYMBOL,
+                GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_SRC,
+            ),
+            (
+                GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_FROM_SYMBOL,
+                GATED_DELTA_NET_Q8_FAST_LANES_VARROWS_FROM_SRC,
+            ),
+            (TAPE_COPY_BATCHED_SYMBOL, TAPE_COPY_BATCHED_SRC),
+        ];
+        let mtp = route_27b("gfx1201", KernelSpecRoute::NativeMtp, ("fp8", "fp8"))
+            .expect("closed 27B native-MTP route");
+        for (symbol, source) in launchers {
+            let Some(PlannedKernel::Hip(entry)) = mtp.entries.iter().find(|e| e.module() == symbol)
+            else {
+                panic!("lane verify launcher {symbol} is not planned as a HIP module");
+            };
+            assert_eq!(entry.symbols, [symbol]);
+            assert_eq!(
+                entry.source(),
+                source,
+                "{symbol}: planned source != launcher source"
+            );
+        }
+        let ar = route_27b("gfx1201", KernelSpecRoute::Ar, ("fp8", "fp8")).expect("closed 27B AR");
+        for (symbol, _) in launchers[..2].iter() {
+            assert!(
+                !ar.entries.iter().any(|e| e.module() == *symbol),
+                "{symbol} on AR"
+            );
         }
     }
 

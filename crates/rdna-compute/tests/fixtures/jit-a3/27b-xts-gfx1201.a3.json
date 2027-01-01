@@ -1646,6 +1646,60 @@
      ]
     },
     {
+     "module": "gated_delta_net_q8_fast_lanes_varrows",
+     "kind": "hip",
+     "sha256": "f72a28e0473b0cbf85a24ccef9ebebd6e1f63dcbdb83a999706f37bda82bfa37",
+     "flags": [
+      "--genco",
+      "--offload-arch=gfx1201",
+      "-O3",
+      "--no-offload-compress",
+      "-fuse-cuid=none",
+      "-mcode-object-version=6",
+      "-DIU4_A4_CANDIDATES=2"
+     ],
+     "scheduler_profile": "default",
+     "symbols": [
+      "gated_delta_net_q8_fast_lanes_varrows"
+     ]
+    },
+    {
+     "module": "gated_delta_net_q8_fast_lanes_varrows_from",
+     "kind": "hip",
+     "sha256": "e80e842cd9d77b720e74e16b8351709d3f378be49fa3e9004a2f1ef4978f683c",
+     "flags": [
+      "--genco",
+      "--offload-arch=gfx1201",
+      "-O3",
+      "--no-offload-compress",
+      "-fuse-cuid=none",
+      "-mcode-object-version=6",
+      "-DIU4_A4_CANDIDATES=2"
+     ],
+     "scheduler_profile": "default",
+     "symbols": [
+      "gated_delta_net_q8_fast_lanes_varrows_from"
+     ]
+    },
+    {
+     "module": "tape_copy_batched",
+     "kind": "hip",
+     "sha256": "1689dd75a19712f19160d86815ef939786f5a3f5642a45ee0452f2c2373e2339",
+     "flags": [
+      "--genco",
+      "--offload-arch=gfx1201",
+      "-O3",
+      "--no-offload-compress",
+      "-fuse-cuid=none",
+      "-mcode-object-version=6",
+      "-DIU4_A4_CANDIDATES=2"
+     ],
+     "scheduler_profile": "default",
+     "symbols": [
+      "tape_copy_batched"
+     ]
+    },
+    {
      "module": "attention_verify_gqa_gfx1201",
      "kind": "hip",
      "sha256": "8b3cfa276db5dcf0ccdc87bf8825a4fa9b7f688dfa31889dd1fbd8a261b9a06a",
@@ -3246,7 +3300,7 @@
      ]
     }
    ],
-   "symbol_count": 154,
+   "symbol_count": 157,
    "mtp_only_modules": [
     "add_inplace",
     "argmax_f32_batched_regrid_pm_gfx1201",
@@ -3263,6 +3317,8 @@
     "fused_rmsnorm_mq_rotate",
     "fused_silu_mul_mq_rotate",
     "fused_qk_l2_norm_scale_interleave_f32_batched",
+    "gated_delta_net_q8_fast_lanes_varrows",
+    "gated_delta_net_q8_fast_lanes_varrows_from",
     "gated_delta_net_q8_fast_ml",
     "gemm_hfq4g256",
     "gemm_hfq4g256_rows_pm",
@@ -3277,7 +3333,8 @@
     "rope_partial_halfsplit_f32_headgrid",
     "select_regrid",
     "silu_mul",
-    "softmax_temp_topp_batched"
+    "softmax_temp_topp_batched",
+    "tape_copy_batched"
    ]
   }
  },
