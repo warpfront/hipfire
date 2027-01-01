@@ -18,13 +18,21 @@
 //! poisoned KV with only the position reset (the engine's cold
 //! `begin_prompt`) and after the clear (`generate_maple`): same bits.
 //! `--control` poisons the committed rows too and must fail. Exit 1 on any
-//! differing word.
+//! differing word. `--base N` puts N more prompt rows in front of each lane
+//! prompt (with `--max-seq` above N + 512, the sliding layers then clip to the
+//! window). `--expect-batched` fails when the batched trunk does not run at
+//! 2..=MAPLE_LANE_MAX_ROWS rows, or runs above them; the trunk is admitted
+//! only on gfx1151 (the arch with the bitwise receipt), so the flag also
+//! proves the arch gate.
 //!
 //! cargo run --release -p hipfire-arch-maple --features lab --example maple_lane_parity -- \
-//!     --model maple-preview.mq2lloydu [--steps 32] [--rows 2,3,4,5,6,7,8] [--kv q8] [--control]
+//!     --model maple-preview.mq2lloydu [--steps 32] [--rows 2,3,4,5,6,7,8] [--kv q8] [--control] \
+//!     [--max-seq 512] [--base 0] [--expect-batched]
 
 use hipfire_arch_maple::bundle::load_maple_from_hfq;
-use hipfire_arch_maple::forward::{decode_step_device, forward_batch_device, forward_lane_rows};
+use hipfire_arch_maple::forward::{
+    decode_step_device, forward_batch_device, forward_lane_rows, lane_batched_admitted,
+};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::KvCache;
 use rdna_compute::{DType, Gpu};
@@ -87,7 +95,10 @@ fn main() {
             gpu.hip.memset(&t.buf, 0xFF, t.buf.size()).expect("poison");
         }
     };
-    let mut b = load_maple_from_hfq(&mut hfq, &mut gpu, 512, &kv_mode).expect("load maple");
+    let max_seq: usize = arg("--max-seq").map_or(512, |s| s.parse().expect("--max-seq"));
+    let base: usize = arg("--base").map_or(0, |s| s.parse().expect("--base"));
+    let expect_batched = argv.iter().any(|a| a == "--expect-batched");
+    let mut b = load_maple_from_hfq(&mut hfq, &mut gpu, max_seq, &kv_mode).expect("load maple");
     println!("control {control} kv_mode {kv_mode:?}");
     let vocab = b.config.vocab_size;
     println!(
@@ -98,7 +109,20 @@ fn main() {
     );
 
     let mut differ = 0usize;
+    let gfx1151 = gpu.arch_caps.is_gfx1151();
     for &rows in &row_sets {
+        let batched = lane_batched_admitted(&b.weights, rows, gfx1151);
+        println!(
+            "rows {rows}: trunk {}",
+            if batched { "batched" } else { "per-row" }
+        );
+        if expect_batched {
+            // The batched trunk is admitted only on gfx1151 (the arch with the
+            // bitwise receipt); --expect-batched therefore also proves the arch.
+            let want =
+                gfx1151 && (2..=hipfire_arch_maple::batch::MAPLE_LANE_MAX_ROWS).contains(&rows);
+            assert_eq!(batched, want, "rows {rows}: batched trunk admission");
+        }
         let mut a: Vec<KvCache> = (0..rows).map(|_| lane_kv(&mut gpu, &b.state.kv)).collect();
         let mut s: Vec<KvCache> = (0..rows).map(|_| lane_kv(&mut gpu, &b.state.kv)).collect();
         let mut at = vec![0usize; rows];
@@ -119,7 +143,7 @@ fn main() {
         }
         for r in 0..rows {
             let mut x = 0x9E37_79B9u32.wrapping_mul(r as u32 + 1);
-            let prompt: Vec<u32> = (0..7 + 5 * r)
+            let prompt: Vec<u32> = (0..base + 7 + 5 * r)
                 .map(|_| {
                     x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     1000 + x % 50_000

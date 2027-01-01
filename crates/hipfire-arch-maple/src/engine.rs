@@ -15,9 +15,14 @@
 //! ([`hipfire_runtime::lane_store`], [`LaneStateFamily`]): a decoding request
 //! moves into a lane of its own (a KV of the resident's shape, swapped with
 //! the resident one). A shared lane epoch of two or more rows runs one
-//! [`forward_lane_rows`](crate::forward::forward_lane_rows): each row runs
-//! the decode trunk on its own lane, and one LM head projection reads the
-//! head (the largest weight of a token) once for all rows. A row-exact epoch
+//! [`forward_lane_rows`](crate::forward::forward_lane_rows): where the
+//! batched admission gate accepts the load (2..=`MAPLE_LANE_MAX_ROWS` rows
+//! on gfx1151, uniform MQ2G256LloydU projections and experts, a BF16 router),
+//! every projection and the routed decode MoE run over ALL rows in one launch
+//! per stage and only RoPE and the attention stay per row (HIPF-1297);
+//! otherwise each row runs the one-row decode trunk on its own lane. Either
+//! way one LM head projection reads the head (the largest weight of a token)
+//! once for all rows. A row-exact epoch
 //! (`serve.batch_exact`) runs the same forward when it is row-exact (at most
 //! [`FEW_ROW_ROUTE_ROWS`] rows on gfx1151 with a Q8_0 head); otherwise, and
 //! for a lone row, each row runs the one-row [`decode_step_device`] on its
@@ -146,8 +151,12 @@ impl MapleBundle {
 }
 
 /// Rows up to which a shared lane step gives each row the singleton's bits on
-/// this load. Each row runs the one-row decode kernels on its lane; the head
-/// takes the few-row projection. `maple_lane_parity` proved rows 2 to 8
+/// this load. The shared step runs `forward_lane_rows`, whose batched trunk
+/// (HIPF-1297) runs every projection and the routed decode MoE over all rows
+/// in one launch per stage — bitwise the one-row decode stage's per row, so
+/// each row still gets the singleton's bits; only RoPE and the attention stay
+/// per row. The head takes the few-row projection. `maple_lane_parity` proved
+/// rows 2 to 8
 /// bitwise on gfx1151 with a Q8_0 head (bf16 and q8 KV). No other arch or head
 /// has a receipt (the Q8 rows-exact GEMV exists only on gfx1100, gfx1151 and
 /// gfx1201; the BF16 one is unproven for Maple), so there no shared step

@@ -7,6 +7,6 @@
   "card": "halo gfx1151 (maple_lane_parity + maple_lane_bench, HIPF-1297 GPU script, 2026-12-30)",
   "summary": "maple_lane_parity proves the batched engine-lane trunk bitwise-equal to the one-row reference route per row at 2..=8 rows (q8 KV) and 2..4 rows (bf16 KV), with a must-fail control run that differs on every logit word (rc=1), so the parity check has teeth. maple_lane_bench (full forward_lane_rows lane step incl. the shared head, median of 24 timed steps after 4 warmups, fresh process per arm, same lock hold) shows the batched trunk ahead of the per-row trunk at every row count 2..=8 (6.68/9.07/10.26/12.13/13.78/15.62/17.72 ms vs 7.87/10.79/14.46/16.73/19.78/22.91/26.60 ms) and ahead of the issue's per-row table at 2/3/4 rows (9.59/13.62/17.64 ms per-row trunk+head; 10.47/12.36/14.16 ms per-row attn+batched MoE+head). One few-row launch per projection serves up to 8 rows with each weight read once per lane epoch; rows never interact (per-row accumulators, verbatim one-row expression order), so lane epochs above 8 rows keep the per-row path. Evidence: receipts/selectors/evidence/maple_lane_max_rows.txt (excerpts of workdir/hipf-1297-gpu-log.txt).",
   "records": [
-    {"path": "receipts/selectors/evidence/maple_lane_max_rows.txt", "sha256": "a50001462e2fdfd89c92cbc86bc97eaa7118a82d6c0e203b7ca7358d2e7ae2bc"}
+    {"path": "receipts/selectors/evidence/maple_lane_max_rows.txt", "sha256": "b559a05ba4bd8d7a49b25a73f2d24b2938828fc58533e5172a7f67c24cedc4ba"}
   ]
 }
