@@ -18873,6 +18873,7 @@ mod qwen4_backing_tests {
                 carveout_total: Some(96 * GIB),
                 host_available: Some(21 * GIB),
                 ttm_pool_counted_used: 0,
+                gtt_used: None,
             }),
             Some(95 * GIB)
         );
@@ -18927,6 +18928,7 @@ mod qwen4_backing_tests {
                     carveout_total: carveout,
                     host_available: Some(21 * GIB),
                     ttm_pool_counted_used: 0,
+                    gtt_used: None,
                 }),
                 Some(21 * GIB)
             );

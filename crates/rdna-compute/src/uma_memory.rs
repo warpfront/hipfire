@@ -2,24 +2,35 @@
 //!
 //! On a discrete GPU `hipMemGetInfo` reports private VRAM. On an APU it
 //! reports the pool the HSA agent allocates from: the BIOS carve-out, or,
-//! when GTT is larger than the carve-out (Strix Halo with a 1 GiB carve-out
-//! and a 120 GiB TTM `pages_limit`), TTM's cap minus the GTT in use. That GTT
-//! figure ignores everything else on the host (anonymous memory, page cache),
-//! so it can report 118 GiB free while `MemAvailable` is 13.5 GiB, and sizing
-//! from it reaches the global OOM killer. TTM's page pool hides the other
-//! way: freed GTT pages parked there are outside `MemAvailable`, but a new
-//! GTT allocation takes them first.
+//! when GTT is larger than the carve-out (Strix Halo with a 512 MiB
+//! carve-out and a 122 GiB TTM `pages_limit`), the GTT pool. Two kernel
+//! behaviours exist for the free figure of such a pool:
+//!
+//! - Kernels with the KFD patch that bounds APU available memory by host
+//!   available memory (Nov 2026, backported to 6.18 stable; halo runs
+//!   7.4.0-cachyos) report `min(KFD room, MemAvailable)`. KFD room is
+//!   `pages_limit` minus live GTT; a freed BO leaves the live figure at
+//!   once, so pages parked in TTM's page pool are already inside KFD room.
+//!   `MemAvailable` excludes the parked pages.
+//! - Kernels before that patch report KFD room alone, which ignores host
+//!   RAM pressure (anonymous memory, page cache): it can report 118 GiB
+//!   free while `MemAvailable` is 13.5 GiB, and sizing from it reaches the
+//!   global OOM killer.
 //!
 //! [`device_free_from`] is the one rule every free-memory sizing site uses
 //! (through `Gpu::device_mem_info`): a discrete GPU, or an APU whose device
 //! pool is its carve-out, keeps `hipMemGetInfo`'s figure; a GTT-backed APU
-//! takes `min(hipMemGetInfo free + TTM pool estimate, MemAvailable - CMA +
-//! TTM pool estimate)`, where CMA is the larger of `CmaFree` and the CMA
-//! pageblocks (`CmaTotal` or `/proc/zoneinfo` `cma`, which includes KHO
-//! scratch). `hipMemGetInfo` counts the freed GTT pages parked in TTM's
-//! pool as used, so the hip side credits back the same pool estimate the
-//! host side already adds: a new GTT allocation takes those parked pages
-//! first.
+//! takes `min(hipMemGetInfo free + pool credit, device total - live GTT,
+//! MemAvailable - CMA + pool estimate)`, where CMA is the larger of
+//! `CmaFree` and the CMA pageblocks (`CmaTotal` or `/proc/zoneinfo` `cma`,
+//! which includes KHO scratch). The pool credit restores the parked pages
+//! that the `MemAvailable` term excludes; on halo that term binds, so the
+//! guard there is effectively `MemAvailable - CMA + pool estimate`. The cap
+//! (device total minus the live GTT the census read) keeps the credit from
+//! counting parked pages twice on hosts where the KFD room term binds, and
+//! on pre-patch kernels. The credit fails closed: it is 0 unless the
+//! backing is known to be GTT and the GTT census was fully read, and the
+//! pool estimate is 0 when the census is unreadable.
 
 use std::path::Path;
 
@@ -174,8 +185,15 @@ pub fn read_sysfs_u64(path: &Path) -> Option<u64> {
 /// count against another device than the one the process runs on (on a
 /// 5-card gfx1201 host, a card-2 process's host-mapped experts show in card
 /// 0's `mem_info_gtt_used`).
+///
+/// The census is all-or-nothing: `None` when the directory is unreadable,
+/// when no card is present, or when any card's counter is unreadable. A
+/// partial census understates the live GTT, and the pool estimate would
+/// count the missing live GTT as parked pool and over-admit (HIPF-2271 B1).
+/// Callers that credit the pool must fail closed on `None`.
 pub fn amdgpu_gtt_used_bytes() -> Option<u64> {
     let mut used_bytes = 0u64;
+    let mut cards = 0usize;
     for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
         let name = card.file_name();
         let is_card = name
@@ -183,11 +201,11 @@ pub fn amdgpu_gtt_used_bytes() -> Option<u64> {
             .and_then(|name| name.strip_prefix("card"))
             .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
         if is_card {
-            used_bytes +=
-                read_sysfs_u64(&card.path().join("device/mem_info_gtt_used")).unwrap_or(0);
+            cards += 1;
+            used_bytes += read_sysfs_u64(&card.path().join("device/mem_info_gtt_used"))?;
         }
     }
-    Some(used_bytes)
+    (cards > 0).then_some(used_bytes)
 }
 
 /// Estimate of the freed GTT pages TTM keeps in its page pool, from
@@ -243,26 +261,53 @@ pub fn host_available_from(
     Some(available.saturating_add(pool))
 }
 
-/// Live [`host_available_from`]: `None` when `MemAvailable` is unreadable;
-/// an unreadable TTM pool counts as empty, unreadable zoneinfo as no extra
-/// CMA region.
-pub fn host_available_bytes() -> Option<u64> {
-    host_available_and_pool_bytes().map(|(available, _)| available)
+/// Host RAM a GTT allocation can still take, and the pool estimate behind
+/// it, from one set of inputs: `(host available, pool bytes)`. Pure; the
+/// live wrapper is [`host_available_and_pool_bytes`].
+///
+/// `gtt_used` is the GTT census ([`amdgpu_gtt_used_bytes`]). `None` means
+/// the census was not fully read: the pool estimate is 0 then (fail closed
+/// — a partial census would count live GTT as parked pool and over-admit),
+/// and the host side is `MemAvailable - CMA` alone. `None` when
+/// `/proc/meminfo` has no `MemAvailable`.
+pub fn host_available_and_pool_from(
+    meminfo: &str,
+    zoneinfo: Option<&str>,
+    gtt_used: Option<u64>,
+    pool_size_pages: u64,
+) -> Option<(u64, u64)> {
+    let available = meminfo_available_bytes(meminfo, zoneinfo)?;
+    let pool = match gtt_used {
+        Some(used) => ttm_pool_estimate_from(meminfo, used, pool_size_pages).unwrap_or(0),
+        None => 0,
+    };
+    Some((available.saturating_add(pool), pool))
 }
 
-/// Live [`host_available_from`] and the TTM pool estimate of the same
-/// `/proc/meminfo` read: `(host available, pool bytes)`. `None` when
-/// `MemAvailable` is unreadable; an unreadable TTM pool counts as empty,
-/// unreadable zoneinfo as no extra CMA region. One read keeps the two
-/// figures consistent for [`device_free_from`], which credits the pool on
-/// both sides of its `min`.
-pub fn host_available_and_pool_bytes() -> Option<(u64, u64)> {
+/// Live [`host_available_and_pool_from`] plus the GTT census itself:
+/// `(host available, pool bytes, census)`. `None` when `MemAvailable` is
+/// unreadable; an unreadable TTM pool cap counts as empty, unreadable
+/// zoneinfo as no extra CMA region. One read keeps the figures consistent
+/// for [`device_free_from`], which credits the pool on both sides of its
+/// `min` and caps the hip side at the device total minus the census.
+pub fn host_available_and_pool_bytes() -> Option<(u64, u64, Option<u64>)> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let pool_size_pages = read_sysfs_u64(TTM_PAGE_POOL_SIZE.as_ref()).unwrap_or(0);
-    let gtt_used = amdgpu_gtt_used_bytes().unwrap_or(0);
-    let available = meminfo_available_bytes(&meminfo, read_zoneinfo().as_deref())?;
-    let pool = ttm_pool_estimate_from(&meminfo, gtt_used, pool_size_pages).unwrap_or(0);
-    Some((available.saturating_add(pool), pool))
+    let gtt_used = amdgpu_gtt_used_bytes();
+    let (available, pool) = host_available_and_pool_from(
+        &meminfo,
+        read_zoneinfo().as_deref(),
+        gtt_used,
+        pool_size_pages,
+    )?;
+    Some((available, pool, gtt_used))
+}
+
+/// Live [`host_available_from`]: `None` when `MemAvailable` is unreadable;
+/// an unreadable TTM pool or GTT census counts as empty (fail closed),
+/// unreadable zoneinfo as no extra CMA region.
+pub fn host_available_bytes() -> Option<u64> {
+    host_available_and_pool_bytes().map(|(available, _, _)| available)
 }
 
 /// The amdgpu carve-out (`mem_info_vram_total`) of the PCI device
@@ -288,42 +333,144 @@ pub struct DeviceMemory {
     pub uma: bool,
     /// The carve-out (`mem_info_vram_total`), when sysfs exposes it.
     pub carveout_total: Option<u64>,
-    /// `MemAvailable - CMA` plus TTM's pool estimate ([`host_available_from`]).
+    /// `MemAvailable - CMA` plus TTM's pool estimate ([`host_available_and_pool_from`]).
     pub host_available: Option<u64>,
-    /// Freed GTT pages parked in TTM's page pool that `device_free` still
-    /// counts as used. `hipMemGetInfo` counts the parked pages as used, so
-    /// `Gpu::device_mem_info` passes the live pool estimate here; amdgpu's
-    /// `mem_info_gtt_used` drops them when their buffer frees, so a sysfs
-    /// rebuild of the hip figure passes 0. On a GTT-backed APU a new GTT
-    /// allocation takes the parked pages first, so [`device_free_from`]
-    /// credits them back on the hip side.
+    /// The pool estimate of the same read as `host_available`. On kernels
+    /// with the KFD host-available patch the `MemAvailable` term of
+    /// `hipMemGetInfo` excludes the parked pages, so [`device_free_from`]
+    /// credits this back on the hip side of a GTT-backed APU. On pre-patch
+    /// kernels and on hosts where the KFD room term binds, the parked pages
+    /// are already inside the hip figure, and the cap in
+    /// [`device_free_from`] keeps the credit from counting them twice.
+    /// Always 0 from [`DeviceMemory::from_sysfs_query`]: amdgpu's
+    /// `mem_info_gtt_used` drops the parked pages when their buffer frees,
+    /// so a sysfs rebuild of the hip figure already excludes them.
     pub ttm_pool_counted_used: u64,
+    /// The live GTT census of the same read ([`amdgpu_gtt_used_bytes`]).
+    /// `None` when the census was not fully read: [`device_free_from`]
+    /// then credits no pool and cannot subtract the live GTT from its cap
+    /// (fail closed). `None` from [`DeviceMemory::from_sysfs_query`].
+    pub gtt_used: Option<u64>,
+}
+
+impl DeviceMemory {
+    /// The construction every `hipMemGetInfo` query site shares:
+    /// `Gpu::device_mem_info`, `Gpu::device_mem_info_for` and the HIP path
+    /// of `hipfire fit`. Reads the host side, the pool estimate and the GTT
+    /// census from one `/proc/meminfo` read, and only for a unified-memory
+    /// device whose pool is larger than its carve-out (the host clamp of
+    /// [`gtt_backed`]); anything else gets no host figures.
+    pub fn from_hip_query(
+        device_free: u64,
+        device_total: u64,
+        uma: bool,
+        carveout_total: Option<u64>,
+    ) -> Self {
+        let host = (uma && gtt_backed(device_total, carveout_total))
+            .then(host_available_and_pool_bytes)
+            .flatten();
+        Self::from_hip_query_with(device_free, device_total, uma, carveout_total, host)
+    }
+
+    /// The pure core of [`DeviceMemory::from_hip_query`], tested once.
+    /// `host` is the live read ([`host_available_and_pool_bytes`]):
+    /// `(host available, pool estimate, GTT census)`, or `None` when
+    /// unreadable or not taken.
+    fn from_hip_query_with(
+        device_free: u64,
+        device_total: u64,
+        uma: bool,
+        carveout_total: Option<u64>,
+        host: Option<(u64, u64, Option<u64>)>,
+    ) -> Self {
+        let (host_available, pool, gtt_used) = match host {
+            Some((available, pool, census)) => (Some(available), pool, census),
+            None => (None, 0, None),
+        };
+        DeviceMemory {
+            device_free,
+            device_total,
+            uma,
+            carveout_total,
+            host_available,
+            ttm_pool_counted_used: pool,
+            gtt_used,
+        }
+    }
+
+    /// The construction of a hip figure rebuilt from amdgpu's sysfs
+    /// counters (the sysfs path of `hipfire fit`). The rebuilt figure
+    /// (`mem_info_gtt_total - mem_info_gtt_used`) already excludes the
+    /// parked pool pages, so the pool credit is 0 and no census is passed:
+    /// passing a nonzero credit here would count the parked pages twice
+    /// (HIPF-2271 mutant F2). `host_available` is the caller's host read.
+    pub fn from_sysfs_query(
+        device_free: u64,
+        device_total: u64,
+        uma: bool,
+        carveout_total: Option<u64>,
+        host_available: Option<u64>,
+    ) -> Self {
+        DeviceMemory {
+            device_free,
+            device_total,
+            uma,
+            carveout_total,
+            host_available,
+            ttm_pool_counted_used: 0,
+            gtt_used: None,
+        }
+    }
 }
 
 /// Whether a unified-memory device allocates from GTT (system RAM shared
 /// with the host) rather than its carve-out: the device pool is larger than
-/// the carve-out. An unknown carve-out counts as GTT (the safe answer).
+/// the carve-out. An unknown carve-out counts as GTT for the host clamp (the
+/// safe answer there: the clamp only ever lowers the figure).
 pub fn gtt_backed(device_total: u64, carveout_total: Option<u64>) -> bool {
     carveout_total.is_none_or(|carveout| device_total > carveout)
 }
 
+/// Whether the backing is known to be GTT: the carve-out was read and the
+/// device pool is larger than it. Unlike [`gtt_backed`], an unknown
+/// carve-out is not GTT here. The pool credit of [`device_free_from`]
+/// requires this: with an unknown backing the credit could exceed the real
+/// free memory of a carve-out-backed APU (HIPF-2271 B1), so the credit
+/// fails closed and only the host clamp applies.
+pub fn known_gtt_backed(device_total: u64, carveout_total: Option<u64>) -> bool {
+    carveout_total.is_some_and(|carveout| device_total > carveout)
+}
+
 /// Free bytes a device allocation can take. Discrete GPUs and carve-out
 /// APUs: `hipMemGetInfo`'s free figure. GTT-backed APUs:
-/// `min(hipMemGetInfo free + TTM pool, MemAvailable - CMA + TTM pool)`;
-/// `None` when the host side is unreadable there (callers refuse rather than
-/// size blind). `hipMemGetInfo` counts the freed GTT pages parked in TTM's
-/// pool as used, so the hip side credits back the pool bytes
-/// [`DeviceMemory::ttm_pool_counted_used`] declares, never above the device
-/// total; the host side already counts the same pool in `host_available`,
-/// and the `min` keeps both bounds.
+/// `min(hipMemGetInfo free + pool credit, device total - live GTT,
+/// MemAvailable - CMA + pool estimate)`; `None` when the host side is
+/// unreadable there (callers refuse rather than size blind).
+///
+/// The pool credit fails closed (HIPF-2271 B1): it applies only when the
+/// backing is known GTT ([`known_gtt_backed`]) and the GTT census was fully
+/// read; otherwise the hip side keeps the raw `hipMemGetInfo` figure, as
+/// before the credit existed. The cap is the device total minus the live
+/// GTT the census read (HIPF-2271 S1): parked pool pages are already absent
+/// from the live figure, so an uncapped credit would count them twice on
+/// hosts where the KFD room term of `hipMemGetInfo` binds, and on kernels
+/// before the KFD host-available patch. Without a census the cap cannot
+/// subtract, but the credit is 0 then, so the hip side is the raw figure.
 pub fn device_free_from(memory: DeviceMemory) -> Option<u64> {
     if !memory.uma || !gtt_backed(memory.device_total, memory.carveout_total) {
         return Some(memory.device_free);
     }
-    let hip_free = memory
-        .device_free
-        .saturating_add(memory.ttm_pool_counted_used)
-        .min(memory.device_total);
+    let credit = if known_gtt_backed(memory.device_total, memory.carveout_total)
+        && memory.gtt_used.is_some()
+    {
+        memory.ttm_pool_counted_used
+    } else {
+        0
+    };
+    let cap = memory.gtt_used.map_or(memory.device_total, |used| {
+        memory.device_total.saturating_sub(used)
+    });
+    let hip_free = memory.device_free.saturating_add(credit).min(cap);
     Some(hip_free.min(memory.host_available?))
 }
 
@@ -552,14 +699,15 @@ Node 0, zone   Device
         ])
     }
 
-    /// hipx (Strix Halo, MemTotal 128134124 kB, `page_pool_size` 31457280
-    /// pages): `live_gtt_mib` of GTT in use, `pool_mib` parked in TTM's pool,
-    /// `anon_mib` of host processes, and `available_mib` of `MemAvailable`.
+    /// halo's `/proc/meminfo` shape (MemTotal 131003480 kB, `page_pool_size`
+    /// 32000000 pages): `live_gtt_mib` of GTT in use, `pool_mib` parked in
+    /// TTM's pool, `anon_mib` of host processes, and `available_mib` of
+    /// `MemAvailable`. The fixture puts exactly [`UNTRACKED_KERNEL_BYTES`]
+    /// outside every counter beside the pool and the live GTT, so the pool
+    /// estimate equals `pool_mib` exactly.
     fn halo_host(available_mib: u64, anon_mib: u64, pool_mib: u64, live_gtt_mib: u64) -> String {
-        let total = 128_134_124 >> 10;
+        let total = 131_003_480 >> 10;
         let (slab, sreclaim, free) = (2 << 10, 1 << 10, 1024);
-        // UNTRACKED_KERNEL_BYTES' worth of pages sit outside every counter
-        // beside the pool and live GTT.
         let cached = total - anon_mib - slab - free - pool_mib - live_gtt_mib - 4096;
         meminfo(&[
             ("MemTotal", total),
@@ -573,21 +721,30 @@ Node 0, zone   Device
         ])
     }
 
-    const HALO_POOL_PAGES: u64 = 31_457_280;
-    const HALO_DEVICE_TOTAL: u64 = 120 * GIB;
-    const HALO_CARVEOUT: u64 = GIB;
+    const HALO_POOL_PAGES: u64 = 32_000_000;
+    /// The real `hipMemGetInfo` total on halo: 124398 MiB (the arm logs show
+    /// `GPU dev 0: gfx1151 (130.4 GB VRAM, HIP 7.2)`).
+    const HALO_DEVICE_TOTAL: u64 = 124_398 << 20;
+    /// The real carve-out on halo: `mem_info_vram_total` 536870912 B.
+    const HALO_CARVEOUT: u64 = 512 << 20;
+    /// The live GTT census at the HIPF-2209 arm-2 start: 30703616 B
+    /// measured, modeled as 29 MiB.
+    const HALO_CENSUS_AT_ARM2: u64 = 29 << 20;
 
+    /// The fixture-world equivalent of [`DeviceMemory::from_hip_query`]: the
+    /// host read of `meminfo` with `live_gtt` as the census, then the pure
+    /// core. With a post-patch kernel model, `device_free` equals
+    /// `min(KFD room, MemAvailable)` of the fixture.
     fn halo(device_free: u64, meminfo: &str, live_gtt: u64) -> DeviceMemory {
-        DeviceMemory {
+        let host = host_available_and_pool_from(meminfo, None, Some(live_gtt), HALO_POOL_PAGES)
+            .map(|(available, pool)| (available, pool, Some(live_gtt)));
+        DeviceMemory::from_hip_query_with(
             device_free,
-            device_total: HALO_DEVICE_TOTAL,
-            uma: true,
-            carveout_total: Some(HALO_CARVEOUT),
-            host_available: host_available_from(meminfo, None, live_gtt, HALO_POOL_PAGES),
-            // hipMemGetInfo counts the parked pool pages as used.
-            ttm_pool_counted_used: ttm_pool_estimate_from(meminfo, live_gtt, HALO_POOL_PAGES)
-                .unwrap_or(0),
-        }
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            host,
+        )
     }
 
     #[test]
@@ -617,14 +774,13 @@ Node 0, zone   Device
         // A full host (MemAvailable 1 GiB, nothing pooled) changes nothing on
         // a discrete card: its VRAM is private.
         let host = halo_host(1024, 100 << 10, 0, 0);
-        let memory = DeviceMemory {
-            device_free: 30 * GIB,
-            device_total: 32 * GIB,
-            uma: false,
-            carveout_total: Some(32 * GIB),
-            host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
-            ttm_pool_counted_used: 0,
-        };
+        let memory = DeviceMemory::from_sysfs_query(
+            30 * GIB,
+            32 * GIB,
+            false,
+            Some(32 * GIB),
+            host_available_from(&host, None, 0, HALO_POOL_PAGES),
+        );
         assert_eq!(device_free_from(memory), Some(30 * GIB));
         // Unreadable host memory does not matter there either.
         let blind = DeviceMemory {
@@ -640,21 +796,21 @@ Node 0, zone   Device
         // The old 96 GiB carve-out layout: hipMemGetInfo is the carve-out,
         // private memory MemAvailable does not include.
         let host = halo_host(20 << 10, 8 << 10, 0, 0);
-        let memory = DeviceMemory {
-            device_free: 90 * GIB,
-            device_total: 96 * GIB,
-            uma: true,
-            carveout_total: Some(96 * GIB),
-            host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
-            ttm_pool_counted_used: 0,
-        };
+        let memory = DeviceMemory::from_sysfs_query(
+            90 * GIB,
+            96 * GIB,
+            true,
+            Some(96 * GIB),
+            host_available_from(&host, None, 0, HALO_POOL_PAGES),
+        );
         assert_eq!(device_free_from(memory), Some(90 * GIB));
     }
 
     #[test]
     fn gtt_apu_clamps_to_host_memory_under_pressure() {
-        // HaloUma's pressure probe: a 20 GiB host process resident,
-        // MemAvailable 13.5 GiB, nothing pooled; hipMemGetInfo still 118 GiB.
+        // A kernel WITHOUT the KFD host-available patch: hipMemGetInfo
+        // reports KFD room alone (118 GiB) while MemAvailable is 13.5 GiB
+        // and a 20 GiB host process is resident. The host clamp binds.
         let host = halo_host(13_824, 20 << 10, 0, 0);
         let free = device_free_from(halo(118 * GIB, &host, 0)).unwrap();
         assert_eq!(free, 13_824 << 20);
@@ -662,41 +818,85 @@ Node 0, zone   Device
 
     #[test]
     fn gtt_apu_counts_freed_gtt_parked_in_the_ttm_pool() {
-        // After a Flash-Next process exits: MemAvailable 28 GiB, ~79 GiB of
-        // its GTT parked in TTM's pool. The pool is room a GTT allocation
-        // takes first, so both sides of the min credit it.
+        // A kernel WITH the KFD patch (halo's): after a Flash-Next process
+        // exits, MemAvailable is 28 GiB and ~79 GiB of its GTT is parked in
+        // TTM's pool. hipMemGetInfo free is min(KFD room, MemAvailable) =
+        // 28 GiB, because the MemAvailable term excludes the parked pages.
+        // The credit restores them on the hip side; the host side already
+        // counts them. Both sides give 107 GiB.
         let pool_mib = 79 << 10;
         let host = halo_host(28 << 10, 2 << 10, pool_mib, 0);
-        // hipMemGetInfo counts the parked pages as used: the 120 GiB cap
-        // minus the pool minus ~13 GiB of driver state.
         let free = device_free_from(halo(28 * GIB, &host, 0)).unwrap();
-        // Hip side: 28 + 79 = 107 GiB. Host side: 28 + 79 = 107 GiB.
         assert_eq!(free, (28 << 30) + (pool_mib << 20));
-        // The credited hip side never exceeds the device total, even when
-        // the host side would allow more.
-        let roomy = halo_host(50 << 10, 2 << 10, pool_mib, 0);
-        let capped = device_free_from(halo(118 * GIB, &roomy, 0)).unwrap();
-        assert_eq!(capped, HALO_DEVICE_TOTAL);
+    }
+
+    #[test]
+    fn gtt_apu_host_side_binds_when_cma_holds_part_of_the_credit() {
+        // Post-patch kernel, KHO scratch in the CMA region: the host side
+        // subtracts the CMA region and binds below the credited hip side.
+        // Kills the mutant that adds the pool after the min (it would
+        // overstate by the whole pool).
+        let host = halo_host(35 << 10, 2 << 10, 78 << 10, 0);
+        let host_read =
+            host_available_and_pool_from(&host, Some(HIPX_ZONEINFO), Some(0), HALO_POOL_PAGES)
+                .map(|(available, pool)| (available, pool, Some(0)));
+        let memory = DeviceMemory::from_hip_query_with(
+            35 * GIB,
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            host_read,
+        );
+        let free = device_free_from(memory).unwrap();
+        // Hip side: 35 + 78 = 113 GiB. Host side: 35 - KHO + 78 GiB.
+        assert_eq!(free, (35 << 30) + (78 << 30) - HIPX_KHO_BYTES);
+    }
+
+    #[test]
+    fn gtt_apu_kfd_room_caps_the_pool_credit() {
+        // HIPF-2271 S1: a host where the KFD room term binds (default
+        // pages_limit of RAM/2), modeled pre-patch: hipMemGetInfo reports
+        // KFD room alone. Device total 62 GiB, 40 GiB live GTT, 20 GiB
+        // parked, MemAvailable 58 GiB. The raw hip figure (22 GiB) already
+        // contains the parked pages; the cap (device total - live GTT =
+        // 22 GiB) keeps the credit from counting them twice. Without the
+        // cap the guard would report 42 GiB and the load would fail partway
+        // through hipMalloc instead of refusing cleanly.
+        let host = halo_host(58 << 10, 2 << 10, 20 << 10, 40 << 10);
+        let host_read = host_available_and_pool_from(&host, None, Some(40 * GIB), HALO_POOL_PAGES)
+            .map(|(available, pool)| (available, pool, Some(40 * GIB)));
+        let memory = DeviceMemory::from_hip_query_with(
+            22 * GIB,
+            62 * GIB,
+            true,
+            Some(HALO_CARVEOUT),
+            host_read,
+        );
+        assert_eq!(device_free_from(memory), Some(22 * GIB));
     }
 
     #[test]
     fn gtt_apu_second_load_fits_once_the_first_arm_parks_its_gtt() {
-        // HIPF-2209 on halo (gfx1151): arm 1's 80+ GB load exits and ~78 GiB
-        // of its GTT parks in TTM's pool. Arm 2 needs 83848 MiB. Measured at
-        // the refusal: hipMemGetInfo 37017 MB free of 124398 MB total (the
-        // parked pages count as used), MemAvailable ~35 GiB, host side
-        // ~114 GiB. The uncredited min took the hip side and refused.
-        let host = halo_host(35 << 10, 2 << 10, 78 << 10, 0);
-        let memory = DeviceMemory {
-            device_free: 35 * GIB,
-            device_total: HALO_DEVICE_TOTAL,
-            uma: true,
-            carveout_total: Some(HALO_CARVEOUT),
-            host_available: host_available_from(&host, None, 0, HALO_POOL_PAGES),
-            ttm_pool_counted_used: ttm_pool_estimate_from(&host, 0, HALO_POOL_PAGES).unwrap_or(0),
-        };
+        // HIPF-2209 on halo (gfx1151), post-patch kernel: arm 1's 80+ GB
+        // load exits and ~78 GiB of its GTT parks in TTM's pool. Arm 2
+        // needs 83848 MiB. Measured at the refusal: hipMemGetInfo 37017 MB
+        // free of 124398 MB total (the MemAvailable term excludes the
+        // parked pages), MemAvailable ~35 GiB, live GTT 30703616 B. The
+        // uncredited min took the hip side and refused.
+        let host = halo_host(35 << 10, 2 << 10, 78 << 10, 29);
+        let host_read =
+            host_available_and_pool_from(&host, None, Some(HALO_CENSUS_AT_ARM2), HALO_POOL_PAGES)
+                .map(|(available, pool)| (available, pool, Some(HALO_CENSUS_AT_ARM2)));
+        let memory = DeviceMemory::from_hip_query_with(
+            35 * GIB,
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            host_read,
+        );
         let free = device_free_from(memory).unwrap();
-        // Both sides credit the pool: min(35 + 78, 120) against 35 + 78.
+        // Hip side: min(35 + 78, 124398 MiB - 29 MiB) = 113 GiB. Host side:
+        // 35 + 78 = 113 GiB.
         assert_eq!(free, 113 * GIB);
         // The raw hip figure alone refuses the second arm; the credited
         // guard admits it.
@@ -706,8 +906,11 @@ Node 0, zone   Device
 
     #[test]
     fn gtt_apu_live_gtt_is_not_pool() {
-        // A resident Flash-Next (79 GiB live GTT) is not free: only
-        // MemAvailable remains, and hipMemGetInfo already counts it used.
+        // A resident Flash-Next (79 GiB live GTT) is not free: the pool
+        // estimate subtracts the live GTT and the cap subtracts it too.
+        // The hip figure here models KFD room alone (pre-patch shape); on a
+        // post-patch kernel it would be min(KFD room, MemAvailable) =
+        // 25 GiB, and the same bound results.
         let live_mib = 79 << 10;
         let host = halo_host(25 << 10, 2 << 10, 0, live_mib);
         let free = device_free_from(halo(40 * GIB, &host, live_mib << 20)).unwrap();
@@ -715,23 +918,211 @@ Node 0, zone   Device
     }
 
     #[test]
-    fn gtt_apu_without_host_figures_refuses_and_unknown_carveout_clamps() {
-        // MemAvailable unreadable: no figure rather than the 118 GiB.
+    fn gtt_apu_fails_closed_without_a_census_or_known_backing() {
+        // HIPF-2271 B1: an unreadable GTT census must not turn live GTT
+        // into pool credit, and an unknown backing must get no credit.
+        // Both keep the raw hip figure, as before the credit existed.
+        let host = halo_host(35 << 10, 2 << 10, 78 << 10, 0);
+        // Census unreadable: the host read reports pool 0, and the rule
+        // credits nothing.
+        let host_read = host_available_and_pool_from(&host, None, None, HALO_POOL_PAGES)
+            .map(|(available, pool)| (available, pool, None));
+        let no_census = DeviceMemory::from_hip_query_with(
+            35 * GIB,
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            host_read,
+        );
+        assert_eq!(device_free_from(no_census), Some(35 * GIB));
+        // A forged credit field still credits nothing without a census.
+        let forged = DeviceMemory {
+            ttm_pool_counted_used: 78 * GIB,
+            ..no_census
+        };
+        assert_eq!(device_free_from(forged), Some(35 * GIB));
+        // Unknown backing (carve-out unreadable): the host clamp applies,
+        // the credit does not.
+        let host_read = host_available_and_pool_from(&host, None, Some(0), HALO_POOL_PAGES)
+            .map(|(available, pool)| (available, pool, Some(0)));
+        let unknown =
+            DeviceMemory::from_hip_query_with(35 * GIB, HALO_DEVICE_TOTAL, true, None, host_read);
+        assert_eq!(device_free_from(unknown), Some(35 * GIB));
+    }
+
+    #[test]
+    fn gtt_apu_without_host_figures_refuses() {
+        // MemAvailable unreadable: no figure rather than the raw hip figure.
         let blind = DeviceMemory {
             host_available: None,
             ..halo(118 * GIB, "", 0)
         };
         assert_eq!(device_free_from(blind), None);
-        // No sysfs carve-out: treated as GTT-backed.
+        // An unreadable TTM pool cap counts as empty.
         let host = halo_host(13_824, 20 << 10, 0, 0);
-        let unknown = DeviceMemory {
-            carveout_total: None,
-            ..halo(118 * GIB, &host, 0)
-        };
-        assert_eq!(device_free_from(unknown), Some(13_824 << 20));
-        // An unreadable TTM pool counts as empty.
-        let no_pool = host_available_from(&host, None, 0, 0);
-        assert_eq!(no_pool, Some(13_824 << 20));
+        let no_pool = host_available_and_pool_from(&host, None, Some(0), 0);
+        assert_eq!(no_pool, Some((13_824 << 20, 0)));
+    }
+
+    #[test]
+    fn host_available_and_pool_from_credits_the_pool_only_with_a_census() {
+        // HIPF-2271 S3 (mutants H1, H2): with parked pages and a census,
+        // the host side includes the pool and the pool figure is positive.
+        let host = halo_host(28 << 10, 2 << 10, 79 << 10, 0);
+        let (available, pool) =
+            host_available_and_pool_from(&host, None, Some(0), HALO_POOL_PAGES).unwrap();
+        assert_eq!(pool, 79 * GIB);
+        assert_eq!(available, 107 * GIB);
+        // Without a census the pool estimate is 0 and the host side is
+        // MemAvailable - CMA alone (fail closed, HIPF-2271 B1).
+        let (available, pool) =
+            host_available_and_pool_from(&host, None, None, HALO_POOL_PAGES).unwrap();
+        assert_eq!(pool, 0);
+        assert_eq!(available, 28 * GIB);
+        // No MemAvailable: no figure.
+        assert_eq!(
+            host_available_and_pool_from("", None, Some(0), HALO_POOL_PAGES),
+            None
+        );
+    }
+
+    #[test]
+    fn from_hip_query_with_wires_the_host_read_once() {
+        // HIPF-2271 S3: the shared construction, tested once (kills the
+        // call-site wiring mutants D1, D2, E1, F1).
+        let host = halo_host(28 << 10, 2 << 10, 79 << 10, 0);
+        let read = host_available_and_pool_from(&host, None, Some(0), HALO_POOL_PAGES)
+            .map(|(available, pool)| (available, pool, Some(0)));
+        let m = DeviceMemory::from_hip_query_with(
+            28 * GIB,
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            read,
+        );
+        assert_eq!(m.host_available, Some(107 * GIB));
+        assert_eq!(m.ttm_pool_counted_used, 79 * GIB);
+        assert_eq!(m.gtt_used, Some(0));
+        // No host read taken (not UMA, or not GTT-backed): no host figures.
+        let discrete =
+            DeviceMemory::from_hip_query_with(30 * GIB, 32 * GIB, false, Some(32 * GIB), None);
+        assert_eq!(
+            (
+                discrete.host_available,
+                discrete.ttm_pool_counted_used,
+                discrete.gtt_used
+            ),
+            (None, 0, None)
+        );
+        let carveout =
+            DeviceMemory::from_hip_query_with(90 * GIB, 96 * GIB, true, Some(96 * GIB), None);
+        assert_eq!(
+            (
+                carveout.host_available,
+                carveout.ttm_pool_counted_used,
+                carveout.gtt_used
+            ),
+            (None, 0, None)
+        );
+        // Unreadable host read: no host side, no credit, no census, and the
+        // rule refuses rather than sizing blind.
+        let blind = DeviceMemory::from_hip_query_with(
+            28 * GIB,
+            HALO_DEVICE_TOTAL,
+            true,
+            Some(HALO_CARVEOUT),
+            None,
+        );
+        assert_eq!(
+            (
+                blind.host_available,
+                blind.ttm_pool_counted_used,
+                blind.gtt_used
+            ),
+            (None, 0, None)
+        );
+        assert_eq!(device_free_from(blind), None);
+    }
+
+    #[test]
+    fn from_sysfs_query_never_credits_the_pool() {
+        // HIPF-2271 S3 (mutant F2): the sysfs rebuild already excludes the
+        // parked pages, so its construction carries no credit and no census.
+        let m = DeviceMemory::from_sysfs_query(
+            22 * GIB,
+            62 * GIB,
+            true,
+            Some(HALO_CARVEOUT),
+            Some(78 * GIB),
+        );
+        assert_eq!(m.ttm_pool_counted_used, 0);
+        assert_eq!(m.gtt_used, None);
+        // The rule then takes min(rebuilt figure, host side): no double count.
+        assert_eq!(device_free_from(m), Some(22 * GIB));
+        let tight =
+            DeviceMemory::from_sysfs_query(95 * GIB, 96 * GIB, true, Some(4 * GIB), Some(21 * GIB));
+        assert_eq!(device_free_from(tight), Some(21 * GIB));
+    }
+
+    #[test]
+    fn gtt_apu_never_admits_more_than_the_real_room() {
+        // HIPF-2271 N2: the pin that replaces the deleted "never exceeds
+        // hipMemGetInfo" assertion. In every scenario the guard admits at
+        // most the real room, computed independently as min(device total -
+        // live GTT, MemAvailable - CMA + parked pool). The fixtures make the
+        // pool estimate exact, so the pin holds with equality allowed; in
+        // production an estimate error passes through (documented in
+        // docs/CONFIG.md). The KFD-room row kills a mutant that caps at the
+        // device total instead of the device total minus the live GTT.
+        let rows: [(u64, String, u64, u64); 4] = [
+            // (device_free, meminfo, live GTT census, device total)
+            (
+                28 * GIB,
+                halo_host(28 << 10, 2 << 10, 79 << 10, 0),
+                0,
+                HALO_DEVICE_TOTAL,
+            ),
+            (
+                35 * GIB,
+                halo_host(35 << 10, 2 << 10, 78 << 10, 29),
+                HALO_CENSUS_AT_ARM2,
+                HALO_DEVICE_TOTAL,
+            ),
+            (
+                40 * GIB,
+                halo_host(25 << 10, 2 << 10, 0, 79 << 10),
+                79 * GIB,
+                HALO_DEVICE_TOTAL,
+            ),
+            // The KFD-room row: device total 62 GiB, 40 GiB live, 20 GiB parked.
+            (
+                22 * GIB,
+                halo_host(58 << 10, 2 << 10, 20 << 10, 40 << 10),
+                40 * GIB,
+                62 * GIB,
+            ),
+        ];
+        for (device_free, meminfo, census, device_total) in rows {
+            let host_read =
+                host_available_and_pool_from(&meminfo, None, Some(census), HALO_POOL_PAGES)
+                    .map(|(available, pool)| (available, pool, Some(census)));
+            let memory = DeviceMemory::from_hip_query_with(
+                device_free,
+                device_total,
+                true,
+                Some(HALO_CARVEOUT),
+                host_read,
+            );
+            let free = device_free_from(memory).unwrap();
+            let (host_available, _) =
+                host_available_and_pool_from(&meminfo, None, Some(census), HALO_POOL_PAGES)
+                    .unwrap();
+            let real_room = device_total.saturating_sub(census).min(host_available);
+            assert!(
+                free <= real_room,
+                "free {free} exceeds the real room {real_room} (device_free {device_free}, census {census}, total {device_total})"
+            );
+        }
     }
 
     mod emu_cap {

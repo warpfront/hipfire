@@ -32,7 +32,7 @@ use hipfire_config::calibration::{self, Calibration, DeviceIdentity, HostFacts, 
 use hipfire_config::devices::{
     enumerate_gpus, override_arch, resolve_device_selectors, Claim, GpuDevice, KFD_TOPOLOGY_NODES,
 };
-use rdna_compute::uma_memory::{self, DeviceMemory};
+use rdna_compute::uma_memory;
 
 use super::types::{FitDevice, FitHost, LinkFacts};
 
@@ -190,23 +190,16 @@ fn detect_hip(
                     .pci_bus_id
                     .as_deref()
                     .and_then(uma_memory::carveout_total_bytes);
-                // hipMemGetInfo counts TTM's parked pool pages as used; read
-                // the host side and the pool credit from one meminfo read.
-                let gtt_backed = unified_memory && uma_memory::gtt_backed(total, carveout_total);
-                let (host_available, pool) = if gtt_backed {
-                    uma_memory::host_available_and_pool_bytes()
-                        .map_or((None, 0), |(available, pool)| (Some(available), pool))
-                } else {
-                    (None, 0)
-                };
-                uma_memory::device_free_from(DeviceMemory {
-                    device_free: free,
-                    device_total: total,
-                    uma: unified_memory,
+                // The shared HIP-query construction: the host side, the
+                // pool credit and the GTT census from one meminfo read
+                // (uma_memory.rs). On Windows the read fails and a
+                // GTT-backed device gets no figure, as before.
+                uma_memory::device_free_from(uma_memory::DeviceMemory::from_hip_query(
+                    free,
+                    total,
+                    unified_memory,
                     carveout_total,
-                    host_available,
-                    ttm_pool_counted_used: pool,
-                })
+                ))
             });
             match (gpu.mem_info, free) {
                 (None, _) => notes.push(format!(
@@ -624,10 +617,12 @@ fn fit_device(
 /// (`gtt_total - gtt_used`; docs/CONFIG.md:824-830). Those two numbers go
 /// through `uma_memory::device_free_from`, the clamp `device_mem_info` applies:
 /// a GTT-backed APU takes `min(that, MemAvailable - CMA + TTM pool)`. This
-/// sysfs figure already counts the parked pool pages as free (`mem_info_gtt_used`
-/// drops them when their buffer frees), unlike `hipMemGetInfo`, so it passes no
-/// pool credit. HIP's own figure is slightly lower once a process has opened
-/// the GPU (its context allocations).
+/// sysfs figure already excludes the parked pool pages (`mem_info_gtt_used`
+/// drops them when their buffer frees), unlike the `MemAvailable` term of
+/// `hipMemGetInfo` on patched kernels, so the construction carries no pool
+/// credit ([`uma_memory::DeviceMemory::from_sysfs_query`]). HIP's own figure
+/// is slightly lower once a process has opened the GPU (its context
+/// allocations).
 #[cfg_attr(windows, allow(dead_code))]
 fn device_free(
     sysfs: &Path,
@@ -654,19 +649,15 @@ fn device_free(
             None => return (vram_total, None),
         },
     };
-    // amdgpu's `mem_info_gtt_used` already excludes the pages parked in
-    // TTM's pool, so this rebuilt hip figure credits them; there is no pool
-    // bytes left for `device_free_from` to add back.
-    let free = uma_memory::device_free_from(DeviceMemory {
+    let free = uma_memory::device_free_from(uma_memory::DeviceMemory::from_sysfs_query(
         device_free,
         device_total,
-        uma: unified,
-        carveout_total: vram_total,
-        host_available: uma_memory::gtt_backed(device_total, vram_total)
+        unified,
+        vram_total,
+        uma_memory::gtt_backed(device_total, vram_total)
             .then_some(apu_available)
             .flatten(),
-        ttm_pool_counted_used: 0,
-    });
+    ));
     (vram_total, free)
 }
 
