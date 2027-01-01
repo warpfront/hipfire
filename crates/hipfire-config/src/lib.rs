@@ -2002,7 +2002,7 @@ pub static FIELDS: &[ConfigField] = &[
         "memory.prompt_cache_capacity",
         "prompt_cache_capacity",
         Memory,
-        DefaultValue::Integer(32),
+        DefaultValue::Integer(2048),
         ValueRule::Integer {
             min: 0,
             max: 1048576
@@ -11124,7 +11124,7 @@ fn config_profile_bundle(name: &str) -> Option<Vec<(&'static str, ConfigValue)>>
         "default" => vec![
             ("generation.loop_guard_threshold", ConfigValue::Integer(0)),
             ("generation.loop_guard_window", ConfigValue::Integer(256)),
-            ("memory.prompt_cache_capacity", ConfigValue::Integer(32)),
+            ("memory.prompt_cache_capacity", ConfigValue::Integer(2048)),
             ("memory.prompt_cache_unbounded", ConfigValue::Bool(false)),
             ("serve.host", ConfigValue::String("127.0.0.1".to_owned())),
             ("serve.port", ConfigValue::Integer(11435)),

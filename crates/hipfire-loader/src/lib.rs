@@ -846,7 +846,7 @@ impl AsstTurnCache {
                 hipfire_config::developer_var("HIPFIRE_PROMPT_CACHE_CAP")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(32),
+                    .unwrap_or(2048),
             )
         };
         Self::with_cap(cap)
