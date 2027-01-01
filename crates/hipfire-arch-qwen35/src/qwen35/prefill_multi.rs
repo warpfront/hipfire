@@ -195,6 +195,18 @@ pub fn multi_chunk_pack_cap(
     pack_cap_for(multi_chunk_wide_admitted(gpu, weights, config), cap)
 }
 
+/// Whether a multi-request trunk runs its projection/FFN input stages per
+/// request view: only when some request is on the ChainVerify F16 projection
+/// route at its own row count, and on gfx1201 only for a lone request. Two or
+/// more gfx1201 lanes run them once over the combined rows (the vt / wide
+/// exact route, byte-equal to every lane's singleton window in
+/// `cb_vmm_state_oracle` Gate 0, as the S4 arm in [`any_lane_s4`]), so the
+/// trunk reads the weights once per chunk instead of once per lane. gfx1100
+/// keeps the per-request split.
+fn split_lane_projections(is_gfx1201: bool, lanes: usize, any_lane_fast_route: bool) -> bool {
+    any_lane_fast_route && (lanes == 1 || !is_gfx1201)
+}
+
 fn pack_cap_for(wide_admitted: bool, cap: usize) -> usize {
     cap.min(if wide_admitted {
         MULTI_CHUNK_MAX_ROWS
@@ -1280,11 +1292,12 @@ pub fn forward_prefill_batch_multi(
         .zip(&offs)
         .map(|(r, &o)| rows_view(pbs, config, o, r.tokens.len()))
         .collect();
-    // Any request on the ChainVerify gfx1100 F16 projection route at its own
-    // row count: the projection/FFN input stages run per request view.
-    let split_proj = reqs
-        .iter()
-        .any(|r| mq_f16_projection_fast_route(gpu, r.fusion, r.tokens.len(), dim));
+    let split_proj = split_lane_projections(
+        gpu.arch_caps.is_gfx1201(),
+        reqs.len(),
+        reqs.iter()
+            .any(|r| mq_f16_projection_fast_route(gpu, r.fusion, r.tokens.len(), dim)),
+    );
 
     let tokens: Vec<u32> = reqs.iter().flat_map(|r| r.tokens.iter().copied()).collect();
     batch_chunk_embed_tokens(
@@ -1996,8 +2009,8 @@ pub fn forward_prefill_batch_multi(
 #[cfg(test)]
 mod pack_tests {
     use super::{
-        multi_chunk_wide_route, pack_whole_lanes, scratch_rows_for, MULTI_CHUNK_MAX_ROWS,
-        MULTI_CHUNK_PRODUCT_MAX_ROWS,
+        multi_chunk_wide_route, pack_whole_lanes, scratch_rows_for, split_lane_projections,
+        MULTI_CHUNK_MAX_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS,
     };
     use rdna_compute::FeatureFlags;
 
@@ -2020,6 +2033,23 @@ mod pack_tests {
         }),
         ("HIPFIRE_WMMA_BATCH_TILES=0", |f| f.wmma_batch_tiles = false),
     ];
+
+    #[test]
+    fn gfx1201_lanes_share_projections_lone_request_and_gfx1100_split() {
+        // Two or more gfx1201 lanes on the F16 projection route share the
+        // chunk's projections (one weight pass per chunk, not per lane).
+        for lanes in [2, 4, 8, 16] {
+            assert!(!split_lane_projections(true, lanes, true), "{lanes} lanes");
+        }
+        // A lone request keeps its singleton's per-request route.
+        assert!(split_lane_projections(true, 1, true));
+        // gfx1100 keeps the per-request split at any lane count.
+        assert!(split_lane_projections(false, 1, true));
+        assert!(split_lane_projections(false, 8, true));
+        // No request on the fast route: never split.
+        assert!(!split_lane_projections(true, 1, false));
+        assert!(!split_lane_projections(false, 8, false));
+    }
 
     #[test]
     fn wide_route_admitted_by_default_refused_under_each_singleton_switch() {
