@@ -190,6 +190,25 @@ pub fn smart_resize(
     orig_w: usize,
     params: &SmartResizeParams,
 ) -> Result<(usize, usize), String> {
+    smart_resize_impl(orig_h, orig_w, params, true)
+}
+
+/// LFM3-VL resize order: keep rounded dimensions after the minimum-pixel step,
+/// even when that rounding puts the result above the maximum-pixel target.
+pub fn smart_resize_lfm3_vl(
+    orig_h: usize,
+    orig_w: usize,
+    params: &SmartResizeParams,
+) -> Result<(usize, usize), String> {
+    smart_resize_impl(orig_h, orig_w, params, false)
+}
+
+fn smart_resize_impl(
+    orig_h: usize,
+    orig_w: usize,
+    params: &SmartResizeParams,
+    rescale_min_overshoot: bool,
+) -> Result<(usize, usize), String> {
     if params.factor == 0 {
         return Err("smart_resize: factor must be positive".to_string());
     }
@@ -228,7 +247,7 @@ pub fn smart_resize(
         let h_scaled = factor.max(((h * beta / factor_f).ceil() as usize) * factor);
         let w_scaled = factor.max(((w * beta / factor_f).ceil() as usize) * factor);
         let hs_ws = (h_scaled as u64) * (w_scaled as u64);
-        if hs_ws > params.max_pixels as u64 {
+        if hs_ws > params.max_pixels as u64 && rescale_min_overshoot {
             let beta = (hs_ws as f64 / params.max_pixels as f64).sqrt();
             let h_re = factor.max(((h_scaled as f64 / beta / factor_f).floor() as usize) * factor);
             let w_re = factor.max(((w_scaled as f64 / beta / factor_f).floor() as usize) * factor);
@@ -1359,6 +1378,30 @@ mod tests {
         let patches_t2 = extract_spatial_merge_patches(&chw, ph, pw, 2, 2, 2);
         assert_eq!(patches_t2.len(), 8 * 3 * 2 * 2 * 2);
         assert_eq!(patches_t2[0], patches_t2[4]);
+    }
+
+    #[test]
+    fn lfm3_vl_smart_resize_keeps_hf_minimum_rounding() {
+        let minimum_cap = SmartResizeParams {
+            factor: 32,
+            min_pixels: 65_536,
+            max_pixels: 65_536,
+            max_aspect_ratio: None,
+        };
+        assert_eq!(smart_resize(100, 200, &minimum_cap).unwrap(), (160, 352));
+        assert_eq!(
+            smart_resize_lfm3_vl(100, 200, &minimum_cap).unwrap(),
+            (192, 384)
+        );
+
+        let default_cap = SmartResizeParams {
+            max_pixels: 1_048_576,
+            ..minimum_cap
+        };
+        assert_eq!(
+            smart_resize_lfm3_vl(1, 20_000, &default_cap).unwrap(),
+            (32, 36_224)
+        );
     }
 
     #[test]

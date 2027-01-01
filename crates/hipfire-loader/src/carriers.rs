@@ -21318,9 +21318,11 @@ impl Carrier for Lfm3Carrier {
             session: None,
             token_readback: None,
             last_device_token: None,
+            prompt_media: hipfire_runtime::vision::MediaIdentity::empty(),
+            pending_media: None,
         };
         let session_budget = hipfire_config::memory::session_cache_bytes();
-        if session_budget > 0 && bundle.is_text_only() && bundle.state.kv.quant_q8 {
+        if session_budget > 0 && bundle.supports_engine() && bundle.state.kv.quant_q8 {
             if let Some(domain) = session_domain {
                 bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
                     domain,

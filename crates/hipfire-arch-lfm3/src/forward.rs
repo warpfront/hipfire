@@ -80,12 +80,36 @@ pub fn decode_step_device(
     )
 }
 
+/// Run a mesh step whose input embedding is already in `state.h`.
+///
+/// The LFM3-VL mesh splices projected rows into this buffer on-device before
+/// calling this function.
+pub fn decode_step_device_preembedded(
+    cfg: &Lfm3Config,
+    weights: &Lfm3Weights,
+    state: &mut Lfm3State,
+    gpu: &mut Gpu,
+    position: u32,
+    logits: Option<&rdna_compute::GpuTensor>,
+) -> Result<(), String> {
+    decode_step_inner(
+        cfg,
+        weights,
+        state,
+        gpu,
+        Input::PreEmbedded,
+        position,
+        None,
+        Head::Mesh(logits),
+    )
+}
+
 enum Input<'a> {
     Token(u32),
     Device,
+    PreEmbedded,
     Embedding(&'a [f32]),
 }
-
 enum Head<'a> {
     Legacy,
     Mesh(Option<&'a rdna_compute::GpuTensor>),
@@ -190,6 +214,7 @@ fn decode_step_inner(
             )
             .map_err(|e| format!("lfm3: device embed lookup: {e:?}"))?;
         }
+        Input::PreEmbedded => {}
         Input::Token(token_id) => {
             // Dispatch on the table's storage format: HFQ ships Q8_0, a safetensors
             // Dir source is F16/BF16 → widened to an F32 gather table at load.

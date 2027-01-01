@@ -14,6 +14,7 @@ use crate::context::DispatchCtx;
 use crate::families::attention::{AttentionFamily, FullAttnParams};
 use crate::types::{KernelKey, ShapeInfo};
 use hip_bridge::{HipError, HipResult};
+use rdna_compute::vision_scratch::Scratch;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::sync::OnceLock;
 
@@ -185,6 +186,31 @@ pub fn vit_linear_f16(
         }
     }
     Ok(y)
+}
+
+/// F16 ViT linear with the scalar GEMM and transpose path on every GPU.
+///
+/// LFM3 owns its caller scratch and can unwind a failed transpose release.
+/// The dots.ocr caller of `vit_linear_f16` cannot yet do that.
+pub fn vit_linear_f16_scalar(
+    gpu: &mut Gpu,
+    w: &GpuTensor,
+    x: &GpuTensor,
+    bias: Option<&GpuTensor>,
+    out_dim: usize,
+    in_dim: usize,
+    n: usize,
+) -> HipResult<GpuTensor> {
+    let mut scratch = Scratch::new(gpu);
+    let y = scratch.alloc_tensor(&[n, out_dim], DType::F32)?;
+    let yt = scratch.alloc_tensor(&[out_dim * n], DType::F32)?;
+    scratch.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
+    scratch.transpose_f32(&yt, &y, out_dim, n)?;
+    scratch.free_tensor(yt)?;
+    if let Some(b) = bias {
+        scratch.bias_add_f32(&y, b, n, out_dim)?;
+    }
+    Ok(scratch.take(y))
 }
 
 /// F16 ViT linear writing transposed `[out_dim, n]` output into caller-provided `y_t`.

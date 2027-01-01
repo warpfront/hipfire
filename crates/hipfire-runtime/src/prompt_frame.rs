@@ -1348,6 +1348,11 @@ impl<'a> JinjaChatFrame<'a> {
     /// dump the rendered prompt for byte-level comparison against
     /// transformers' output.
     pub fn render(&self) -> Result<String, String> {
+        self.render_with_tools(None)
+    }
+
+    /// Render a single turn with the same tool definitions as a message history.
+    pub fn render_with_tools(&self, tools: Option<&[serde_json::Value]>) -> Result<String, String> {
         let mut messages: Vec<Message> = Vec::new();
         if let Some(sys) = self.system {
             messages.push(Message {
@@ -1379,7 +1384,7 @@ impl<'a> JinjaChatFrame<'a> {
             tool_call_id: None,
             tool_plan: String::new(),
         });
-        self.render_messages(&messages, None, None)
+        self.render_messages(&messages, tools, None)
     }
 
     /// Render the template against a full multi-turn message history.

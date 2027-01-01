@@ -33,6 +33,10 @@
 use hip_bridge::{HipError, HipResult};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::{f16_to_f32, f32_to_f16};
+use hipfire_runtime::vision::{
+    ImagePayload, SmartResizeParams, VisionEncodeError, VisionGeometry, VisionPlaceholderSpec,
+};
+use rdna_compute::vision_scratch::Scratch as VisionScratch;
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -584,70 +588,253 @@ pub fn build_axial_rope_tables(
 // gemm_f16 produces Y[out_dim, n]; we transpose to [n, out_dim] (row-major).
 
 fn linear_f16_no_bias(
-    gpu: &mut Gpu,
+    scratch: &mut VisionScratch<'_>,
     w: &GpuTensor,
     x: &GpuTensor,
     out_dim: usize,
     in_dim: usize,
     n: usize,
 ) -> HipResult<GpuTensor> {
-    let yt = gpu.alloc_tensor(&[out_dim * n], DType::F32)?;
-    gpu.gemm_f16(w, x, &yt, out_dim, in_dim, n)?;
-    let y = gpu.alloc_tensor(&[n * out_dim], DType::F32)?;
-    gpu.transpose_f32(&yt, &y, out_dim, n)?;
-    gpu.free_tensor(yt)?;
-    Ok(y)
+    let output =
+        hipfire_dispatch::vision::vit_linear_f16_scalar(scratch, w, x, None, out_dim, in_dim, n)?;
+    Ok(scratch.adopt(output))
 }
 
-fn linear_f16_bias(
+pub const LFM3_VL_MIN_PIXELS: usize = 65_536;
+pub const LFM3_VL_MAX_PIXELS: usize = 16_777_216;
+/// Limit the quadratic attention work to 4,096 patches by default.
+pub const LFM3_VL_DEFAULT_MAX_PIXELS: usize = 1_048_576;
+
+pub fn lfm3_vl_max_pixels() -> usize {
+    hipfire_config::developer_var("HIPFIRE_VL_MAX_PIXELS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(LFM3_VL_DEFAULT_MAX_PIXELS)
+        .clamp(LFM3_VL_MIN_PIXELS, LFM3_VL_MAX_PIXELS)
+}
+
+pub fn vision_placeholder_spec(config: &VisionConfig) -> VisionPlaceholderSpec {
+    VisionPlaceholderSpec::Framed {
+        start_token: Some(config.vision_start_token_id),
+        pad_token: config.image_token_id,
+        end_token: Some(config.vision_end_token_id),
+    }
+}
+
+pub fn vision_probe(
+    config: &VisionConfig,
+    payload: &ImagePayload,
+) -> Result<VisionGeometry, String> {
+    vision_probe_with_max_pixels(config, payload, lfm3_vl_max_pixels())
+}
+
+fn vision_probe_with_max_pixels(
+    config: &VisionConfig,
+    payload: &ImagePayload,
+    max_pixels: usize,
+) -> Result<VisionGeometry, String> {
+    if config.in_channels != 3
+        || config.patch_size == 0
+        || config.temporal_patch_size == 0
+        || config.spatial_merge_size == 0
+    {
+        return Err("lfm3-vl: invalid vision image geometry".into());
+    }
+    let orig_h = payload.height as usize;
+    let orig_w = payload.width as usize;
+    let pixels = orig_h
+        .checked_mul(orig_w)
+        .ok_or("lfm3-vl: image dimensions overflow")?;
+    let max_input_pixels = max_pixels.saturating_mul(2).max(LFM3_VL_MAX_PIXELS);
+    if pixels > max_input_pixels {
+        return Err(format!(
+            "lfm3-vl: image dimensions ({orig_w}x{orig_h}) exceed maximum ({max_input_pixels} pixels)"
+        ));
+    }
+    let factor = config
+        .patch_size
+        .checked_mul(config.spatial_merge_size)
+        .ok_or("lfm3-vl: patch/merge factor overflow")?;
+    let (height, width) = hipfire_runtime::vision::smart_resize_lfm3_vl(
+        orig_h,
+        orig_w,
+        &SmartResizeParams {
+            factor,
+            min_pixels: LFM3_VL_MIN_PIXELS,
+            max_pixels,
+            max_aspect_ratio: None,
+        },
+    )?;
+    let grid_h = height / config.patch_size;
+    let grid_w = width / config.patch_size;
+    let n_visual_tokens = (grid_h / config.spatial_merge_size)
+        .checked_mul(grid_w / config.spatial_merge_size)
+        .ok_or("lfm3-vl: visual token count overflow")?;
+    Ok(VisionGeometry {
+        n_visual_tokens,
+        grid_h,
+        grid_w,
+        tiles: None,
+    })
+}
+
+fn preprocess_payload(
+    config: &VisionConfig,
+    payload: &ImagePayload,
+    geometry: VisionGeometry,
+) -> Result<Vec<f32>, String> {
+    let image = hipfire_runtime::imagedec::decode_dynamic(&payload.bytes)?;
+    if image.width() != payload.width || image.height() != payload.height {
+        return Err("lfm3-vl: decoded image dimensions differ from the probed header".into());
+    }
+    let height = geometry.grid_h * config.patch_size;
+    let width = geometry.grid_w * config.patch_size;
+    let resized = image
+        .resize_exact(
+            width as u32,
+            height as u32,
+            image::imageops::FilterType::CatmullRom,
+        )
+        .to_rgb8();
+    let plane = height * width;
+    let mut chw = vec![0.0f32; 3 * plane];
+    for (i, pixel) in resized.as_raw().chunks_exact(3).enumerate() {
+        // Keep the legacy operation order for exact LFM3-VL input values.
+        chw[i] = pixel[0] as f32 / 127.5 - 1.0;
+        chw[plane + i] = pixel[1] as f32 / 127.5 - 1.0;
+        chw[2 * plane + i] = pixel[2] as f32 / 127.5 - 1.0;
+    }
+    Ok(hipfire_runtime::vision::extract_spatial_merge_patches(
+        &chw,
+        height,
+        width,
+        config.patch_size,
+        config.spatial_merge_size,
+        config.temporal_patch_size,
+    ))
+}
+
+pub fn vision_encode_payload(
     gpu: &mut Gpu,
-    w: &GpuTensor,
-    x: &GpuTensor,
-    bias: &GpuTensor,
-    out_dim: usize,
-    in_dim: usize,
-    n: usize,
-) -> HipResult<GpuTensor> {
-    let y = linear_f16_no_bias(gpu, w, x, out_dim, in_dim, n)?;
-    gpu.bias_add_f32(&y, bias, n, out_dim)?;
-    Ok(y)
+    config: &VisionConfig,
+    weights: &VisionWeights,
+    payload: &ImagePayload,
+    abort: &dyn Fn() -> bool,
+) -> Result<Option<GpuTensor>, VisionEncodeError> {
+    if abort() {
+        return Ok(None);
+    }
+    let geometry = vision_probe(config, payload).map_err(VisionEncodeError::Validation)?;
+    let patches =
+        preprocess_payload(config, payload, geometry).map_err(VisionEncodeError::Validation)?;
+    if abort() {
+        return Ok(None);
+    }
+    vision_forward_gpu(
+        gpu,
+        weights,
+        config,
+        &patches,
+        geometry.grid_h,
+        geometry.grid_w,
+        abort,
+    )
+    .map_err(|e| VisionEncodeError::Device(format!("lfm3-vl vision forward failed: {e:?}")))
+}
+
+fn required_tensor<'a>(
+    tensor: Option<&'a GpuTensor>,
+    name: &str,
+    layer: usize,
+) -> HipResult<&'a GpuTensor> {
+    tensor.ok_or_else(|| {
+        HipError::new(
+            999,
+            &format!("lfm3-vl: vision layer {layer} missing required tensor {name}"),
+        )
+    })
 }
 
 // ─── GPU vision forward ──────────────────────────────────────────────────────
 
-/// Run the LFM3-VL vision tower + projector over one image's patches.
+/// Run the LFM3-VL vision tower + projector over merge-grouped patch rows.
 ///
-/// `patches`: `[n, patch_dim]` row-major F32 (n = grid_h*grid_w,
-/// patch_dim = in_channels * temporal_patch_size * patch_size² = 1536), in the
-/// `(gy, gx, sy, sx)` merge-grouped order produced by `extract_patches`.
+/// `patches` is `[n, patch_dim]` row-major F32, with patches ordered as
+/// `(gy, gx, sy, sx)`.
 ///
-/// Returns `[n_merged, text_hidden_size]` row-major F32 — one projected visual
-/// token per 2×2 merge block, ready to splice into the LM context at
-/// `image_token_id` positions.
-pub fn vision_forward(
+/// Returns a device-resident `[n_merged, text_hidden_size]` tensor.
+fn vision_forward_gpu(
     gpu: &mut Gpu,
     weights: &VisionWeights,
     config: &VisionConfig,
     patches: &[f32],
     grid_h: usize,
     grid_w: usize,
-) -> HipResult<Vec<f32>> {
+    abort: &dyn Fn() -> bool,
+) -> HipResult<Option<GpuTensor>> {
     let h = config.hidden_size;
-    let n = grid_h * grid_w;
+    let n = grid_h
+        .checked_mul(grid_w)
+        .ok_or_else(|| HipError::new(999, "lfm3-vl: patch grid size overflow"))?;
     let head_dim = config.head_dim;
     let n_heads = config.num_attention_heads;
     let n_kv = config.num_key_value_heads;
     let sms = config.spatial_merge_size;
     let eps = config.norm_eps;
-    let patch_dim =
-        config.in_channels * config.temporal_patch_size * config.patch_size * config.patch_size;
+    if config.in_channels != 3
+        || config.patch_size == 0
+        || config.temporal_patch_size == 0
+        || sms == 0
+        || grid_h == 0
+        || grid_w == 0
+        || grid_h % sms != 0
+        || grid_w % sms != 0
+        || head_dim % 4 != 0
+        || config.layer_types.len() != config.num_hidden_layers
+        || weights.layers.len() != config.num_hidden_layers
+    {
+        return Err(HipError::new(
+            999,
+            "lfm3-vl: invalid vision config or tensor layers",
+        ));
+    }
+    let patch_dim = config
+        .in_channels
+        .checked_mul(config.temporal_patch_size)
+        .and_then(|d| d.checked_mul(config.patch_size))
+        .and_then(|d| d.checked_mul(config.patch_size))
+        .ok_or_else(|| HipError::new(999, "lfm3-vl: patch dimension overflow"))?;
+    let patch_values = n
+        .checked_mul(patch_dim)
+        .ok_or_else(|| HipError::new(999, "lfm3-vl: patch buffer size overflow"))?;
+    if patches.len() != patch_values {
+        return Err(HipError::new(999, "lfm3-vl: patch buffer size mismatch"));
+    }
+    for (li, lw) in weights.layers.iter().enumerate() {
+        if config.is_attention(li) {
+            required_tensor(lw.q_proj.as_ref(), "q_proj", li)?;
+            required_tensor(lw.k_proj.as_ref(), "k_proj", li)?;
+            required_tensor(lw.v_proj.as_ref(), "v_proj", li)?;
+            required_tensor(lw.out_proj.as_ref(), "out_proj", li)?;
+            required_tensor(lw.q_layernorm.as_ref(), "q_layernorm", li)?;
+            required_tensor(lw.k_layernorm.as_ref(), "k_layernorm", li)?;
+        } else {
+            required_tensor(lw.conv_in_proj.as_ref(), "conv_in_proj", li)?;
+            required_tensor(lw.conv_out_proj.as_ref(), "conv_out_proj", li)?;
+            required_tensor(lw.conv_spatial.as_ref(), "conv_spatial", li)?;
+        }
+    }
     let t0 = std::time::Instant::now();
 
     eprintln!("  LFM3-VL vision forward (GPU): {n} patches, {grid_h}x{grid_w} grid");
-
+    if abort() {
+        return Ok(None);
+    }
+    let mut gpu = VisionScratch::new(gpu);
     // Patchifier: Linear(patch_dim -> h, no bias) → [n, h].
     let x_patches = gpu.upload_f32(patches, &[n * patch_dim])?;
-    let mut x = linear_f16_no_bias(gpu, &weights.patchifier, &x_patches, h, patch_dim, n)?;
+    let mut x = linear_f16_no_bias(&mut gpu, &weights.patchifier, &x_patches, h, patch_dim, n)?;
     gpu.free_tensor(x_patches)?;
 
     // embedding_norm (RMSNorm over [n, h]).
@@ -662,7 +849,16 @@ pub fn vision_forward(
     let sin_gpu = gpu.upload_f32(&sin, &[n * head_dim])?;
 
     for li in 0..config.num_hidden_layers {
-        let lw = &weights.layers[li];
+        if abort() {
+            gpu.free_tensor(x)?;
+            gpu.free_tensor(cos_gpu)?;
+            gpu.free_tensor(sin_gpu)?;
+            return Ok(None);
+        }
+        let lw = weights
+            .layers
+            .get(li)
+            .ok_or_else(|| HipError::new(999, "lfm3-vl: missing vision layer tensors"))?;
 
         // operator_norm (RMSNorm) → tmp
         let tmp = gpu.alloc_tensor(&[n * h], DType::F32)?;
@@ -670,19 +866,25 @@ pub fn vision_forward(
 
         let proj_out = if config.is_attention(li) {
             // q/k/v proj (no bias).
-            let q =
-                linear_f16_no_bias(gpu, lw.q_proj.as_ref().unwrap(), &tmp, config.q_dim(), h, n)?;
+            let q = linear_f16_no_bias(
+                &mut gpu,
+                required_tensor(lw.q_proj.as_ref(), "q_proj", li)?,
+                &tmp,
+                config.q_dim(),
+                h,
+                n,
+            )?;
             let k = linear_f16_no_bias(
-                gpu,
-                lw.k_proj.as_ref().unwrap(),
+                &mut gpu,
+                required_tensor(lw.k_proj.as_ref(), "k_proj", li)?,
                 &tmp,
                 config.kv_dim(),
                 h,
                 n,
             )?;
             let v = linear_f16_no_bias(
-                gpu,
-                lw.v_proj.as_ref().unwrap(),
+                &mut gpu,
+                required_tensor(lw.v_proj.as_ref(), "v_proj", li)?,
                 &tmp,
                 config.kv_dim(),
                 h,
@@ -693,7 +895,7 @@ pub fn vision_forward(
             // Per-head QK RMSNorm (head_dim slices).
             gpu.rmsnorm_batched(
                 &q,
-                lw.q_layernorm.as_ref().unwrap(),
+                required_tensor(lw.q_layernorm.as_ref(), "q_layernorm", li)?,
                 &q,
                 n * n_heads,
                 head_dim,
@@ -701,7 +903,7 @@ pub fn vision_forward(
             )?;
             gpu.rmsnorm_batched(
                 &k,
-                lw.k_layernorm.as_ref().unwrap(),
+                required_tensor(lw.k_layernorm.as_ref(), "k_layernorm", li)?,
                 &k,
                 n * n_kv,
                 head_dim,
@@ -719,19 +921,32 @@ pub fn vision_forward(
             gpu.free_tensor(v)?;
 
             // out_proj (no bias).
-            let po = linear_f16_no_bias(gpu, lw.out_proj.as_ref().unwrap(), &attn_out, h, h, n)?;
+            let po = linear_f16_no_bias(
+                &mut gpu,
+                required_tensor(lw.out_proj.as_ref(), "out_proj", li)?,
+                &attn_out,
+                h,
+                h,
+                n,
+            )?;
             gpu.free_tensor(attn_out)?;
             po
         } else {
             // in_proj → bcx [n, 3h] (B|C|x).
-            let bcx =
-                linear_f16_no_bias(gpu, lw.conv_in_proj.as_ref().unwrap(), &tmp, 3 * h, h, n)?;
+            let bcx = linear_f16_no_bias(
+                &mut gpu,
+                required_tensor(lw.conv_in_proj.as_ref(), "conv_in_proj", li)?,
+                &tmp,
+                3 * h,
+                h,
+                n,
+            )?;
             gpu.free_tensor(tmp)?;
             // Gated depthwise 2D conv → proj_in [n, h].
             let proj_in = gpu.alloc_tensor(&[n * h], DType::F32)?;
             gpu.conv2d_gated_f32(
                 &bcx,
-                lw.conv_spatial.as_ref().unwrap(),
+                required_tensor(lw.conv_spatial.as_ref(), "conv_spatial", li)?,
                 &proj_in,
                 n,
                 h,
@@ -741,8 +956,14 @@ pub fn vision_forward(
             )?;
             gpu.free_tensor(bcx)?;
             // out_proj (no bias).
-            let po =
-                linear_f16_no_bias(gpu, lw.conv_out_proj.as_ref().unwrap(), &proj_in, h, h, n)?;
+            let po = linear_f16_no_bias(
+                &mut gpu,
+                required_tensor(lw.conv_out_proj.as_ref(), "conv_out_proj", li)?,
+                &proj_in,
+                h,
+                h,
+                n,
+            )?;
             gpu.free_tensor(proj_in)?;
             po
         };
@@ -755,7 +976,7 @@ pub fn vision_forward(
         let tmp = gpu.alloc_tensor(&[n * h], DType::F32)?;
         gpu.rmsnorm_batched(&x, &lw.ffn_norm, &tmp, n, h, eps)?;
         let gate = linear_f16_no_bias(
-            gpu,
+            &mut gpu,
             &lw.feed_forward_w1,
             &tmp,
             config.intermediate_size,
@@ -763,7 +984,7 @@ pub fn vision_forward(
             n,
         )?;
         let up = linear_f16_no_bias(
-            gpu,
+            &mut gpu,
             &lw.feed_forward_w3,
             &tmp,
             config.intermediate_size,
@@ -776,7 +997,7 @@ pub fn vision_forward(
         gpu.free_tensor(gate)?;
         gpu.free_tensor(up)?;
         let po = linear_f16_no_bias(
-            gpu,
+            &mut gpu,
             &lw.feed_forward_w2,
             &act,
             h,
@@ -788,8 +1009,13 @@ pub fn vision_forward(
         gpu.add_inplace_f32(&x, &po)?;
         gpu.free_tensor(po)?;
     }
+    if abort() {
+        gpu.free_tensor(x)?;
+        gpu.free_tensor(cos_gpu)?;
+        gpu.free_tensor(sin_gpu)?;
+        return Ok(None);
+    }
 
-    gpu.hip.device_synchronize()?;
     gpu.free_tensor(cos_gpu)?;
     gpu.free_tensor(sin_gpu)?;
     eprintln!(
@@ -827,35 +1053,54 @@ pub fn vision_forward(
     // gemm directly.
     debug_assert_eq!(n, n_merged * sms * sms);
     debug_assert_eq!(merge_dim, h * sms * sms);
-    let m1 = linear_f16_bias(
-        gpu,
+    let m1 = hipfire_dispatch::vision::vit_linear_f16_scalar(
+        &mut gpu,
         &pw.linear_1_w,
         &normed,
-        &pw.linear_1_b,
+        Some(&pw.linear_1_b),
         pcfg.hidden_size,
         merge_dim,
         n_merged,
     )?;
+    let m1 = gpu.adopt(m1);
     gpu.free_tensor(normed)?;
     gpu.gelu_erf_f32(&m1, &m1, n_merged * pcfg.hidden_size)?;
 
-    let m2 = linear_f16_bias(
-        gpu,
+    let m2 = hipfire_dispatch::vision::vit_linear_f16_scalar(
+        &mut gpu,
         &pw.linear_2_w,
         &m1,
-        &pw.linear_2_b,
+        Some(&pw.linear_2_b),
         pcfg.text_hidden_size,
         pcfg.hidden_size,
         n_merged,
     )?;
+    let m2 = gpu.adopt(m2);
     gpu.free_tensor(m1)?;
 
-    let result = gpu.download_f32(&m2)?;
-    gpu.free_tensor(m2)?;
+    Ok(Some(gpu.take(m2)))
+}
 
+/// Run the legacy host-returning LFM3-VL vision API.
+pub fn vision_forward(
+    gpu: &mut Gpu,
+    weights: &VisionWeights,
+    config: &VisionConfig,
+    patches: &[f32],
+    grid_h: usize,
+    grid_w: usize,
+) -> HipResult<Vec<f32>> {
+    let t0 = std::time::Instant::now();
+    let output = vision_forward_gpu(gpu, weights, config, patches, grid_h, grid_w, &|| false)?
+        .ok_or_else(|| HipError::new(999, "lfm3-vl: legacy vision forward aborted"))?;
+    let result = gpu.download_f32(&output);
+    let free = gpu.free_tensor(output);
+    let result = result?;
+    free?;
+    let n_merged = (grid_h / config.spatial_merge_size) * (grid_w / config.spatial_merge_size);
     eprintln!(
         "  LFM3-VL vision done: {n_merged} tokens x {} dims ({:.2}s)",
-        pcfg.text_hidden_size,
+        config.projector.text_hidden_size,
         t0.elapsed().as_secs_f32()
     );
     Ok(result)
@@ -940,5 +1185,81 @@ mod tests {
         // feeds linear_1(4096→4096)). VL-RESIZE-1 / GRID-1 depend on this.
         assert_eq!(merge_dim, 4096);
         assert_eq!(merge_dim, vc.projector.hidden_size);
+    }
+
+    #[test]
+    fn lfm3_vl_probe_keeps_hf_rounding_at_minimum_and_default_caps() {
+        let config = lfm3_vl_vision_config();
+        let at_minimum = ImagePayload {
+            bytes: Vec::new(),
+            width: 200,
+            height: 100,
+            fingerprint: hipfire_runtime::vision::ImageFingerprint([0; 32]),
+        };
+        let minimum_geometry =
+            vision_probe_with_max_pixels(&config, &at_minimum, LFM3_VL_MIN_PIXELS).unwrap();
+        assert_eq!(minimum_geometry.n_visual_tokens, 72);
+        assert_eq!((minimum_geometry.grid_h, minimum_geometry.grid_w), (12, 24));
+
+        let long_image = ImagePayload {
+            bytes: Vec::new(),
+            width: 20_000,
+            height: 1,
+            fingerprint: hipfire_runtime::vision::ImageFingerprint([0; 32]),
+        };
+        let default_geometry =
+            vision_probe_with_max_pixels(&config, &long_image, LFM3_VL_DEFAULT_MAX_PIXELS).unwrap();
+        assert_eq!(default_geometry.n_visual_tokens, 1132);
+        assert_eq!(
+            (default_geometry.grid_h, default_geometry.grid_w),
+            (2, 2264)
+        );
+    }
+
+    #[test]
+    fn shared_vision_probe_and_placeholder_match_lfm3() {
+        let config = lfm3_vl_vision_config();
+        let image = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([x as u8, y as u8, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let payload = ImagePayload {
+            bytes: bytes.into_inner(),
+            width: 256,
+            height: 256,
+            fingerprint: hipfire_runtime::vision::ImageFingerprint([0; 32]),
+        };
+        let geometry = vision_probe(&config, &payload).unwrap();
+        let patches = preprocess_payload(&config, &payload, geometry).unwrap();
+        // The first four patches form one 2x2 block, each in C,T,H,W order.
+        let plane = 16 * 16;
+        let patch = 3 * 2 * plane;
+        assert_eq!(patches.len(), 256 * patch);
+        for (i, (x, y)) in [(0, 0), (16, 0), (0, 16), (16, 16), (32, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let row = &patches[i * patch..];
+            assert_eq!(row[0], x as f32 / 127.5 - 1.0);
+            assert_eq!(row[plane], row[0]);
+            assert_eq!(row[2 * plane], y as f32 / 127.5 - 1.0);
+            assert_eq!(row[4 * plane], 1.0);
+        }
+        assert_eq!(
+            geometry,
+            VisionGeometry {
+                n_visual_tokens: 64,
+                grid_h: 16,
+                grid_w: 16,
+                tiles: None,
+            }
+        );
+        assert_eq!(
+            vision_placeholder_spec(&config),
+            VisionPlaceholderSpec::Framed {
+                start_token: Some(config.vision_start_token_id),
+                pad_token: config.image_token_id,
+                end_token: Some(config.vision_end_token_id),
+            }
+        );
     }
 }

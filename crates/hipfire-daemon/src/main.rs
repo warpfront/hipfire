@@ -3833,14 +3833,17 @@ fn main() {
                     // otherwise. dots-OCR, Qwen4 and LFM2-VL render one
                     // self-contained turn per request, so a live conversation is
                     // always dropped first (the Qwen4 image handler also performs
-                    // its canonical cold reset). On the engine loop, dots-OCR and
-                    // LFM2-VL plan media-aware reuse themselves. Must mirror the
-                    // "reset" command handler.
+                    // its canonical cold reset). On the engine loop, dots-OCR,
+                    // LFM2-VL and opt-in LFM3-VL plan media-aware reuse themselves.
+                    // Must mirror the "reset" command handler.
                     let engine_vision = match vision_route {
                         hipfire_loader::VisionRoute::DotsOcr => {
                             hipfire_generate::engine::runs_on_engine_explicit(
                                 hipfire_generate::ar::GenerationRoute::DotsOcr,
                             )
+                        }
+                        hipfire_loader::VisionRoute::Lfm3Vl => {
+                            hipfire_generate::lfm3::lfm3_vl_on_engine(m)
                         }
                         hipfire_loader::VisionRoute::Lfm2Vl => {
                             hipfire_generate::engine::runs_on_engine_explicit(
@@ -3990,6 +3993,8 @@ fn main() {
                                 &params,
                             )
                         }
+                        // Legacy is the default; `generate_lfm3_vl` opts into
+                        // the shared vision engine only when explicitly configured.
                         hipfire_loader::VisionRoute::Lfm3Vl => {
                             hipfire_generate::lfm3::generate_lfm3_vl(
                                 m,

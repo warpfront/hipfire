@@ -7,11 +7,11 @@
 //! Kernels only receive borrowed views. Success keeps the existing single-
 //! stream pool reuse; an early return fences before returning live owners.
 
+use crate::{DType, Gpu, GpuTensor};
 use hip_bridge::{HipError, HipResult};
-use rdna_compute::{DType, Gpu, GpuTensor};
 use std::ops::{Deref, DerefMut};
 
-pub(super) trait Backend {
+pub trait Backend {
     type Tensor;
     type View;
     fn alloc(&mut self, shape: &[usize], dtype: DType) -> HipResult<Self::Tensor>;
@@ -57,27 +57,27 @@ impl Backend for Gpu {
     }
 }
 
-pub(super) struct Scratch<'a, B: Backend = Gpu> {
+pub struct Scratch<'a, B: Backend = Gpu> {
     backend: &'a mut B,
     owners: Vec<B::Tensor>,
 }
 
 impl<'a, B: Backend> Scratch<'a, B> {
-    pub(super) fn new(backend: &'a mut B) -> Self {
+    pub fn new(backend: &'a mut B) -> Self {
         Self {
             backend,
             owners: Vec::new(),
         }
     }
 
-    pub(super) fn adopt(&mut self, owner: B::Tensor) -> B::View {
+    pub fn adopt(&mut self, owner: B::Tensor) -> B::View {
         let view = B::view(&owner);
         debug_assert!(!self.owners.iter().any(|t| B::matches(t, &view)));
         self.owners.push(owner);
         view
     }
 
-    pub(super) fn alloc_tensor(&mut self, shape: &[usize], dtype: DType) -> HipResult<B::View> {
+    pub fn alloc_tensor(&mut self, shape: &[usize], dtype: DType) -> HipResult<B::View> {
         shape
             .iter()
             .try_fold(dtype.size(), |bytes, &n| bytes.checked_mul(n))
@@ -86,7 +86,7 @@ impl<'a, B: Backend> Scratch<'a, B> {
         Ok(self.adopt(owner))
     }
 
-    pub(super) fn upload_f32(&mut self, data: &[f32], shape: &[usize]) -> HipResult<B::View> {
+    pub fn upload_f32(&mut self, data: &[f32], shape: &[usize]) -> HipResult<B::View> {
         let len = shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
         if len != Some(data.len()) {
             return Err(HipError::new(1, "vision upload shape differs from payload"));
@@ -98,7 +98,7 @@ impl<'a, B: Backend> Scratch<'a, B> {
 
     /// Transfer a successful prologue's real owner into the resumable job.
     /// The view is consumed so the caller cannot accidentally free it again.
-    pub(super) fn take(&mut self, view: B::View) -> B::Tensor {
+    pub fn take(&mut self, view: B::View) -> B::Tensor {
         let index = self
             .owners
             .iter()
@@ -109,12 +109,12 @@ impl<'a, B: Backend> Scratch<'a, B> {
 
     /// Only call after the last use was successfully submitted on the same
     /// stream. Failure paths use rollback instead of this immediate release.
-    pub(super) fn free_tensor(&mut self, view: B::View) -> HipResult<()> {
+    pub fn free_tensor(&mut self, view: B::View) -> HipResult<()> {
         let owner = self.take(view);
         self.backend.release(owner)
     }
 
-    pub(super) fn rollback(&mut self) -> HipResult<()> {
+    pub fn rollback(&mut self) -> HipResult<()> {
         if self.owners.is_empty() {
             return Ok(());
         }
@@ -172,7 +172,7 @@ mod tests {
         operations: usize,
         fail_at: usize,
         live: BTreeSet<usize>,
-        released: Vec<usize>,
+        release_attempts: Vec<usize>,
         syncs: usize,
         fail_sync: bool,
         fail_release: Option<usize>,
@@ -205,11 +205,11 @@ mod tests {
             self.operation()
         }
         fn release(&mut self, owner: usize) -> HipResult<()> {
-            assert!(self.live.remove(&owner), "double release {owner}");
-            self.released.push(owner);
+            self.release_attempts.push(owner);
             if self.fail_release == Some(owner) {
                 Err(HipError::new(1, "free failed"))
             } else {
+                assert!(self.live.remove(&owner), "double release {owner}");
                 Ok(())
             }
         }
@@ -278,7 +278,7 @@ mod tests {
         };
         assert!(pipeline(&mut fake).is_err());
         assert_eq!(fake.syncs, 1);
-        assert!(fake.released.is_empty());
+        assert!(fake.release_attempts.is_empty());
         assert_eq!(fake.live.len(), 2);
     }
     #[test]
@@ -291,7 +291,24 @@ mod tests {
         scratch.alloc_tensor(&[4], DType::F32).unwrap();
         scratch.alloc_tensor(&[4], DType::F32).unwrap();
         assert!(scratch.rollback().is_err());
-        assert!(scratch.backend.live.is_empty());
-        assert_eq!(scratch.backend.released, [2, 1]);
+        assert_eq!(scratch.backend.live, BTreeSet::from([2]));
+        assert_eq!(scratch.backend.release_attempts, [2, 1]);
+    }
+
+    #[test]
+    fn failed_temporary_release_rolls_back_the_output() {
+        let mut fake = Fake {
+            fail_release: Some(2),
+            ..Fake::default()
+        };
+        {
+            let mut scratch = Scratch::new(&mut fake);
+            let _output = scratch.alloc_tensor(&[4], DType::F32).unwrap();
+            let tmp = scratch.alloc_tensor(&[4], DType::F32).unwrap();
+            assert!(scratch.free_tensor(tmp).is_err());
+        }
+        assert_eq!(fake.release_attempts, [2, 1]);
+        assert_eq!(fake.syncs, 1);
+        assert_eq!(fake.live, BTreeSet::from([2]));
     }
 }
