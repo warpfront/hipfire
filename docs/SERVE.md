@@ -656,7 +656,7 @@ through to per-model / registry / daemon defaults when omitted):
 | `messages[].content[].image_url` | Base64 PNG/JPEG data URIs for VL models; remote URLs are rejected. Any number of images, in any message: each is rendered at its message position through the model's chat template, so an image conversation keeps its full history, and a client that resends earlier images every turn is not charged for them again (the resident conversation is continued in place; only images that are new to it are encoded). dots-OCR and LFM2-VL render one image per request. The experimental multi-slot route accepts one image and renders a single-turn prompt. |
 | `stream`, `stream_options.include_usage` | Streaming + optional usage on stream end |
 | `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty` | Sampling; explicit request values win, otherwise per-model TOML / registry-card values are applied. On the Qwen AR samplers (GPU kernel and the CPU sampler used by Flash-Next AR, grammar-constrained Qwen turns and the multi-slot VL first token) `top_k` keeps at most k candidates from a 64-wide gather (absent = 20; `0` or > 64 = 64) and `min_p` drops candidates below `min_p` × the top candidate's probability, both before `top_p`. At `temperature: 0` all three are no-ops. Other routes do not apply every field yet: Gemma4 eager, LFM2, Cohere2, MiniMax, DeepSeek V4 AR, LLaMA AR and single-slot Qwen3.5-VL image turns ignore the request `top_k`; those plus Muse Glimmer, DeepSeek V4 speculative and n-gram speculative decoding ignore `min_p`; Qwen2, Maple and dots.ocr text decode greedily. |
-| `seed` | OpenAI-compatible sampling seed: non-negative integer (≤ u64::MAX). Same seed is reproducible only when prompt, sampling parameters, and execution shape match. Cold vs prefix-resumed and solo vs co-batched shapes may differ until `serve.batch_invariant` is implemented; `null`/omitted = fresh entropy. Negative/fractional/non-integer values are rejected. |
+| `seed` | OpenAI-compatible sampling seed: non-negative integer (≤ u64::MAX). Same seed is reproducible only when prompt, sampling parameters, and execution shape match. Cold vs prefix-resumed and solo vs co-batched shapes may differ until `serve.batch_invariant` is implemented; on Flash-Next (qwen4) native-MTP lanes the same co-batched requests can also give a different text from run to run unless `serve.batch_exact = seeded` (see [Flash-Next exact lane batching](#flash-next-exact-lane-batching-qwen4-arch-16)); `null`/omitted = fresh entropy. Negative/fractional/non-integer values are rejected. |
 | `presence_penalty`, `frequency_penalty` | Forwarded natively to the daemon (≥ 0); `presence_penalty` also inherits per-model / registry defaults |
 | `max_tokens` | Generation cap, shared by the `<think>` span and the answer (see the note under the example above) |
 | `stop` | A string or an array of up to 4 strings, each ≤ 64 characters; any other value is a 400. Matched on the answer only (never inside reasoning), across token boundaries; streaming holds back a possible partial match, the stop text and everything after it are not returned, and `finish_reason` is `stop` (or `tool_calls` when a call completed before the match). Honoured on the Qwen3.5-family routes (`qwen_ar`, `qwen_dflash`, which covers MTP), Flash-Next (`qwen4_ar`, `qwen4_spec` = native MTP) and Raon-1-mini (`raon_ar`, `raon_spec` = DFlash2); every other route answers 400 instead of ignoring it |
@@ -1298,6 +1298,15 @@ is `false` / `false` at `serve.batch_exact = off`, `false` / `true` at `greedy`
 with sampled lanes enabled, and `true` / `true` at `greedy` with sampled lanes
 disabled or at `seeded`. In `seeded` mode, sampled requests with a client seed
 run on the singleton route. Unseeded samples have no deterministic reference.
+At `off` and `greedy`, a seeded sampled request in native-MTP lanes can give a
+different text each time the same requests run together: outside the
+count-priced Strix Halo steps, a lane chooses each window's draft depth from
+the measured time of its earlier steps, and the depth decides which draws of
+the request's seeded stream land on which tokens. Each token is still drawn
+from the target distribution. Use `seeded` to get one text per seed. Measured
+on one R9700 (Qwen4-35B-A3B, T0.8, 5 runs per arm): two seeded requests
+sharing two MTP lanes gave 3 different texts each at `greedy`; the same two
+beside two penalized seeded requests gave 1 text each at `seeded`.
 `continuous_batch_nonexact` is the inverse of `continuous_batch_exact`.
 
 **Qwen4-35B-A3B on one R9700 (gfx1201).** Lanes are on with `serve.vmm_batch =
