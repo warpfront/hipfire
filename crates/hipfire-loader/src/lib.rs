@@ -543,34 +543,43 @@ pub fn arch_label(arch_id: u32) -> &'static str {
     }
 }
 
-/// Arch labels with a servable continuous-batch route, exactly as
-/// [`arch_label`] reports them. The daemon stages the lanes and advertises
-/// `continuous_batch_capable` in the load ack; this table only says which
-/// families have a batch route at all, so `hipfire serve` admits their
-/// concurrent requests (`is_batch_eligible_request` in hipfire-cli).
-/// Exact labels, no substring matching: a new lane family adds its label
-/// here in the same change that adds its route (HIPF-2097). `"qwen3"` is
-/// the default label of [`arch_label`] and covers the LLaMA-family ids
-/// (0, 1) and Maple (15), which stage engine lanes. `"lfm3"` (26) is
-/// deliberately absent: hipfire-arch-lfm3 has no lane code on beta;
-/// HIPF-1926 (LFM3 lanes) adds it here when it lands.
+/// Arch-id space [`arch_label_batch_servable`] scans when resolving a load
+/// ack label to its carrier. Every registered carrier claims at least one id
+/// below this bound in some namespace (pinned by
+/// `serve_batch_declaration_covers_every_registry_carrier`); a family that
+/// takes ids beyond it raises the bound in the same change.
+const ARCH_LABEL_SCAN_END: u32 = 64;
+
+/// Whether the family behind a load-ack arch label has a servable batch
+/// route, so `hipfire serve` admits its concurrent requests
+/// (`is_batch_eligible_request` in hipfire-cli). The daemon stages the lanes
+/// and advertises `continuous_batch_capable` in the load ack; this query
+/// says which families have a batch route at all.
+///
+/// Declarative since HIPF-2204: no label table. The label resolves through
+/// [`arch_label`] and the registry to the claiming carrier, and the answer
+/// is that carrier's declared [`saddle_core::caps::ArchCaps::supports_serve_batch`]
+/// — the same declaration that covers fixed-lane routes and engine lanes
+/// staged through `ArchModel::stage_engine_lanes`. A new lane family declares
+/// the cap on its carrier in the same change that adds its route; the
+/// registry test pins every carrier's declaration so the row cannot be
+/// forgotten silently (the HIPF-2097 bug in the refuse direction).
+///
+/// Exact labels, no substring matching. A label shared by several ids (the
+/// `"qwen3"` default covers the LLaMA-family ids 0/1, Maple 15 and any
+/// unlisted id) admits when ANY claiming carrier declares the cap; a family
+/// that needs distinct treatment takes its own [`arch_label`] arm, as every
+/// named family today does. `"lfm3"` (26) resolves to `Lfm3Carrier`, which
+/// declares `false`: hipfire-arch-lfm3 has no lane code on beta; HIPF-1926
+/// (LFM3 lanes) flips the carrier's declaration when it lands.
 pub fn arch_label_batch_servable(label: &str) -> bool {
-    matches!(
-        label,
-        "qwen3"
-            | "qwen3_5"
-            | "qwen3_5_moe"
-            | "qwen2"
-            | "qwen4"
-            | "dots-ocr"
-            | "deepseek4"
-            | "minimax_m2"
-            | "lfm2moe"
-            | "gemma4"
-            | "muse_glimmer"
-            | "raon1_mini"
-            | "inkling2"
-    )
+    registry_carriers().any(|carrier| {
+        carrier.caps().supports_serve_batch
+            && (0..ARCH_LABEL_SCAN_END).any(|id| {
+                arch_label(id) == label
+                    && (carrier.claims_arch_id(id, false) || carrier.claims_arch_id(id, true))
+            })
+    })
 }
 
 /// Vision route. `None` = no vision encoder (text-only). The daemon still
@@ -7417,6 +7426,27 @@ mod ep_admission_tests {
 
 #[cfg(test)]
 mod arch_label_batch_servable_tests {
+    /// The serve-batch declaration each registered carrier must make, keyed
+    /// by carrier name. `panic!` on an unlisted name: a carrier that joins
+    /// the registry without being classified here fails this test loudly,
+    /// so a new lane family cannot forget its declaration (HIPF-2204).
+    fn expected_serve_batch(carrier_name: &str) -> bool {
+        match carrier_name {
+            // Families that stage engine lanes or have a fixed-lane batch
+            // route (the HIPF-2097 servable set).
+            "qwen35" | "qwen2" | "llama" | "dots_ocr" | "deepseek4" | "minimax" | "lfm2moe"
+            | "maple" | "gemma4" | "muse_glimmer" | "qwen4" | "raon1_mini" | "inkling2" => true,
+            // No batch route: embedders, the diffusion component, cohere2moe,
+            // and lfm3 (no lane code on beta; HIPF-1926 flips it to true in
+            // the same change that adds the LFM3 lanes).
+            "qwen35-embed" | "embeddinggemma2" | "flux" | "cohere2moe" | "lfm3" => false,
+            other => panic!(
+                "unclassified carrier {other}: declare supports_serve_batch on its \
+                 caps() and classify it in expected_serve_batch (HIPF-2204)"
+            ),
+        }
+    }
+
     #[test]
     fn lane_family_labels_are_servable_and_others_are_not() {
         use super::{arch_label, arch_label_batch_servable};
@@ -7439,7 +7469,7 @@ mod arch_label_batch_servable_tests {
             assert!(arch_label_batch_servable(label), "label {label}");
         }
         // Families with no batch route, and strings that are not labels:
-        // substring matches must not leak into the table (HIPF-2097).
+        // substring matches must not leak into the resolution (HIPF-2097).
         for label in [
             "north_mini_code",
             "qwen3_5_embed",
@@ -7461,6 +7491,80 @@ mod arch_label_batch_servable_tests {
         assert!(arch_label_batch_servable(arch_label(15)));
         assert_eq!(arch_label(12), "north_mini_code");
         assert!(!arch_label_batch_servable(arch_label(12)));
+    }
+
+    #[test]
+    fn serve_batch_declaration_covers_every_registry_carrier() {
+        use super::{carrier_for, continuous_batch_route, registry_carriers, ARCH_LABEL_SCAN_END};
+        let mut declaring = Vec::new();
+        for carrier in registry_carriers() {
+            let declared = carrier.caps().supports_serve_batch;
+            assert_eq!(
+                declared,
+                expected_serve_batch(carrier.name()),
+                "carrier {} serve-batch declaration",
+                carrier.name()
+            );
+            // The label resolution must be able to see this carrier: it
+            // claims at least one id inside the scanned arch-id space.
+            assert!(
+                (0..ARCH_LABEL_SCAN_END).any(|id| {
+                    carrier.claims_arch_id(id, false) || carrier.claims_arch_id(id, true)
+                }),
+                "carrier {} claims no arch id below {ARCH_LABEL_SCAN_END}; \
+                 raise ARCH_LABEL_SCAN_END with its registration",
+                carrier.name()
+            );
+            if declared {
+                declaring.push(carrier.name());
+            }
+        }
+        declaring.sort_unstable();
+        assert_eq!(
+            declaring,
+            [
+                "deepseek4",
+                "dots_ocr",
+                "gemma4",
+                "inkling2",
+                "lfm2moe",
+                "llama",
+                "maple",
+                "minimax",
+                "muse_glimmer",
+                "qwen2",
+                "qwen35",
+                "qwen4",
+                "raon1_mini",
+            ]
+        );
+        // Independent cross-check against the fixed-lane route table: every
+        // id with a continuous-batch route resolves to a carrier that
+        // declares the serve-batch cap (a fixed-lane route is servable by
+        // construction).
+        for id in 0..ARCH_LABEL_SCAN_END {
+            if continuous_batch_route(id).is_some() {
+                let carrier = carrier_for(id).expect("routed id has a carrier");
+                assert!(
+                    carrier.caps().supports_serve_batch,
+                    "arch {id} has a fixed-lane batch route but carrier {} \
+                     does not declare supports_serve_batch",
+                    carrier.name()
+                );
+            }
+        }
+        // And the caps-level twin: a carrier that declares the fixed-lane
+        // cap must declare the serve cap too.
+        for carrier in registry_carriers() {
+            if carrier.caps().supports_continuous_batch {
+                assert!(
+                    carrier.caps().supports_serve_batch,
+                    "carrier {} declares supports_continuous_batch without \
+                     supports_serve_batch",
+                    carrier.name()
+                );
+            }
+        }
     }
 }
 
@@ -8169,13 +8273,20 @@ mod registry_tests {
 
         // ── Per-carrier declared capabilities (12 architectures) ──
         let text_only = ArchCaps::default();
-        assert_eq!(caps_of("qwen2"), text_only);
+        assert_eq!(
+            caps_of("qwen2"),
+            ArchCaps {
+                supports_serve_batch: true,
+                ..text_only
+            }
+        );
         assert_eq!(
             caps_of("qwen35"),
             ArchCaps {
                 reasoning_contract: ReasoningContract::QwenJinja,
                 supports_continuous_batch: true,
                 supports_ep_batch: true,
+                supports_serve_batch: true,
                 dflash: Some(DflashKind::Qwen),
                 supports_mtp: true,
                 spec_excludes_adaptive: true,
@@ -8188,6 +8299,7 @@ mod registry_tests {
             caps_of("llama"),
             ArchCaps {
                 dflash: Some(DflashKind::Llama),
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8195,6 +8307,7 @@ mod registry_tests {
             caps_of("dots_ocr"),
             ArchCaps {
                 supports_images: true,
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8202,17 +8315,27 @@ mod registry_tests {
             caps_of("deepseek4"),
             ArchCaps {
                 reasoning_contract: ReasoningContract::DeepSeek4,
+                supports_serve_batch: true,
                 ..text_only
             }
         );
-        assert_eq!(caps_of("minimax"), text_only);
+        assert_eq!(
+            caps_of("minimax"),
+            ArchCaps {
+                supports_serve_batch: true,
+                ..text_only
+            }
+        );
         // lfm2moe declares supports_continuous_batch: false — the batch state
         // was allocated and never driven (eligibility always false), so the
         // capability is truthful only when false. Single-stream LFM unaffected.
+        // It still serves batch over its engine lanes, so supports_serve_batch
+        // is true (HIPF-2204).
         assert_eq!(
             caps_of("lfm2moe"),
             ArchCaps {
                 supports_images: true,
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8222,6 +8345,7 @@ mod registry_tests {
             ArchCaps {
                 reasoning_contract: ReasoningContract::QwenJinja,
                 semantic_contract_version: Some(2),
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8229,6 +8353,7 @@ mod registry_tests {
             caps_of("gemma4"),
             ArchCaps {
                 reasoning_contract: ReasoningContract::GemmaBoolean,
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8238,6 +8363,7 @@ mod registry_tests {
                 reasoning_contract: ReasoningContract::MuseGlimmer,
                 semantic_contract_version: Some(2),
                 supports_continuous_batch: true,
+                supports_serve_batch: true,
                 ..text_only
             }
         );
@@ -8246,6 +8372,7 @@ mod registry_tests {
             ArchCaps {
                 reasoning_contract: ReasoningContract::MessageFrames,
                 semantic_contract_version: Some(2),
+                supports_serve_batch: true,
                 ..text_only
             }
         );

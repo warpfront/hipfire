@@ -129,6 +129,25 @@ pub struct ArchCaps {
     /// (`is_qwen_ep_batch_request_eligible`).
     pub supports_ep_batch: bool,
 
+    /// Whether this arch has a servable batch route over `hipfire serve`:
+    /// concurrent requests may ride the staged lanes instead of serial
+    /// service. Covers both batch mechanisms — the fixed-lane route
+    /// (`supports_continuous_batch` / the loader's `continuous_batch_route`)
+    /// and engine lanes staged through `ArchModel::stage_engine_lanes`,
+    /// which has no other declarative cap (LFM2-MoE declares
+    /// `supports_continuous_batch == false` yet serves batch over its
+    /// engine lanes).
+    ///
+    /// The serve CLI gates concurrent-request admission on this declaration
+    /// through `hipfire_loader::arch_label_batch_servable`, which resolves
+    /// the load ack's arch label to the claiming carrier and reads this
+    /// field. A family that stages lanes must declare `true` in the same
+    /// change that adds its route — the loader's registry test pins every
+    /// carrier's declaration, so the row cannot be forgotten silently
+    /// (HIPF-2204, replacing the HIPF-2097 arch-label table). Default
+    /// `false`: a carrier that does not declare stays on serial service.
+    pub supports_serve_batch: bool,
+
     /// DFlash diffusion-drafter family. `Some(Qwen)` for 5/6, `Some(Llama)`
     /// for 0/1, `None` otherwise. Covers `daemon.rs:23874,23876,23883,24874`.
     pub dflash: Option<DflashKind>,
@@ -197,6 +216,7 @@ impl Default for ArchCaps {
         Self {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -263,6 +283,7 @@ mod tests {
         // All other caps also false/None for text-only baseline.
         assert!(!caps.supports_continuous_batch);
         assert!(!caps.supports_ep_batch);
+        assert!(!caps.supports_serve_batch);
         assert!(caps.dflash.is_none());
         assert!(!caps.supports_mtp);
         assert!(!caps.spec_excludes_adaptive);
@@ -277,6 +298,7 @@ mod tests {
             reasoning_contract: ReasoningContract::QwenJinja,
             supports_continuous_batch: true,
             supports_ep_batch: true,
+            supports_serve_batch: true,
             dflash: Some(DflashKind::Qwen),
             supports_mtp: true,
             spec_excludes_adaptive: true,
