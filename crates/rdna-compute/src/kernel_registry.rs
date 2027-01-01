@@ -10333,6 +10333,7 @@ const WALKED_ROUTE_PLAN_FILES: &[&str] = &[
     include_str!("route_plans/qwen3.5-4b.mq4.gfx1030.tsv"),
     include_str!("route_plans/qwen3.5-9b.mq4.gfx1030.tsv"),
     include_str!("route_plans/qwen3.8-27b.mq4-xts.gfx1100.tsv"),
+    include_str!("route_plans/qwen4-35b-a3b.mq4-xts-rtn-sym.gfx1151.tsv"),
 ];
 
 /// One parsed `route_plans/*.tsv`.
@@ -10580,6 +10581,7 @@ fn walked_arch_images(arch: &str) -> &'static [&'static [u8]] {
             kernels::E8P_I4_MOE_GEMV_PM_GFX1151,
             kernels::GEMM_MQ4G256V2_RESIDUAL_IU4_PM_V2B_GFX1151,
             kernels::GEMM_MQ4G256V2_GATE_UP_SILU_A4_IU4_PM_V2B_GFX1151,
+            kernels::MOE_SLOT_OPS_PM_GFX1151,
         ],
         "gfx1201" => &[
             kernels::QWEN4_MOE_IU4_SYM_PM_GFX1201,
@@ -11355,6 +11357,9 @@ mod tests {
         }
     }
 
+    /// An unwalked gfx1151 header (here the empty one) keeps lazy loading for
+    /// both specs: with the walked qwen4-35b-a3b plan checked in, the refusal
+    /// names the unmatched layout instead of the missing plan.
     #[test]
     fn native_qwen4_gfx1151_route_entries_refuses_partial_closed_plan() {
         let flags = default_feature_flags("gfx1151").unwrap();
@@ -11381,7 +11386,10 @@ mod tests {
             };
             match route_entries(&input) {
                 Err(RegistryError::UnsupportedRoute(reason)) => {
-                    assert_eq!(reason, "model arch 16 on gfx1151 has no closed route",)
+                    assert!(
+                        reason.contains("has no walked route on gfx1151"),
+                        "an unwalked gfx1151 header must keep lazy loading, not a partial plan: {reason}"
+                    )
                 }
                 other => panic!("gfx1151 must keep lazy loading, not a partial plan: {other:?}"),
             }
