@@ -1207,6 +1207,19 @@ fn provision_inner(
         plan_and_draft(bundle, gpu, store, &requests, &[], &[])?;
     }
     check_sealed(plan, store.proto_mut()?)?;
+    // On single-device loads with a session cache, yield VRAM snapshots before
+    // mapping lane context pages past what is currently mapped.
+    if bundle.has_single_session_cache() {
+        let mut growth = 0u64;
+        for (r, &end) in plan.requests.iter().zip(ends) {
+            if let Some(lane) = store.lane(&r.epoch) {
+                growth = growth.saturating_add(lane.state.context_growth_bytes(end));
+            }
+        }
+        if growth > 0 {
+            bundle.session_release_for(gpu, growth);
+        }
+    }
     // `HIPFIRE_QWEN4_LANE_PAGE_TRACE`: free bytes before/after every lane map and what the budget planned.
     let trace = crate::lane::pages::page_trace().then(|| store.map_trace_inputs(bundle, gpu));
     for (r, &end) in plan.requests.iter().zip(ends) {

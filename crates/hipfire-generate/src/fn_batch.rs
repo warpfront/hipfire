@@ -30,10 +30,13 @@
 //! A running singleton is promoted into a lane when a second request arrives
 //! (`generate_spec` hands a `Qwen4PromotedRequest`, adopted before the loop
 //! under the same AttemptKey; its already-streamed pending seed is not
-//! emitted again). No lane session cache or parking is performed here.
+//! emitted again). On single-device loads with a session cache, newly
+//! admitted lanes restore from and capture into the shared session-cache pool
+//! (device, host and disk tiers) without touching singleton turn or resident
+//! state; `cached_tokens` reports the restored prefix length and
+//! `prefill_tokens` reports the computed suffix (`prompt_len - cached_tokens`).
 //! Timing fields measure this execution and are not byte-identical wall-clock
-//! values. `cached_tokens` is zero: S3 uses cold lane state, not singleton
-//! session restore. Content/reasoning bytes and semantic finish classification
+//! values. Content/reasoning bytes and semantic finish classification
 //! use the singleton code; compute-ID identity is the lane executor's oracle.
 //! One scheduler loop serves every topology through `Owner`/`LaneExec`: single
 //! and expert-parallel models run the bundle's executor on the rank-0 device;
@@ -168,6 +171,8 @@ struct LaneCtl {
     /// The lane's decode map-ahead ran (once per request, at its first
     /// planned decode step).
     mapped_ahead: bool,
+    /// Prompt tokens restored from the shared session-cache pool on admission.
+    cached_tokens: usize,
     /// Whole-request PLE serving guard: owned by the lane's control for its
     /// full lifespan (admission or promotion until commit, cancel or error
     /// drops the control), so the PLE prewarm readers stay paused for the
@@ -310,6 +315,43 @@ impl<'a> Owner<'a> {
         self.bundle
             .set_lane_ignore_eos(epoch)
             .map_err(|e| e.to_string())
+    }
+
+    /// Restore the deepest matching pool snapshot into a newly admitted lane
+    /// (single-device only; PP returns `(0, true)`).
+    fn restore_lane_session(&mut self, epoch: &RequestEpoch) -> Result<(usize, bool), String> {
+        if self.gpus.is_some() {
+            return Ok((0, true));
+        }
+        self.bundle
+            .restore_lane_session(&mut *self.gpu, epoch)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Capture a live lane's state at `prefix.len()` into the shared pool
+    /// (single-device only; PP returns `false`).
+    fn capture_lane_session(
+        &mut self,
+        epoch: &RequestEpoch,
+        prefix: &[u32],
+        end: usize,
+        cold_exact: bool,
+    ) -> Result<bool, String> {
+        if self.gpus.is_some() {
+            return Ok(false);
+        }
+        self.bundle
+            .capture_lane_session(&mut *self.gpu, epoch, prefix, end, cold_exact)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Release up to `need` bytes of VRAM session-cache snapshots on a
+    /// single-device load (PP returns `0`).
+    fn session_release_for(&mut self, need: u64) -> u64 {
+        if self.gpus.is_some() {
+            return 0;
+        }
+        self.bundle.session_release_for(&mut *self.gpu, need)
     }
 
     fn force_seed(&mut self, epoch: &RequestEpoch, token: u32) -> Result<(), String> {
@@ -590,6 +632,7 @@ fn adopt_promoted(
         progress_done: None,
         skip_first_forward: seed_emitted,
         mapped_ahead: false,
+        cached_tokens: 0,
         _serving: model.ple_serving_guard(),
     });
 }
@@ -971,6 +1014,19 @@ fn page_budget_gate(
             return Ok(PageGate::proceed(Some(rendered), None, None));
         };
         decision = again;
+    }
+    // Single-device VRAM session-cache snapshots yield to lane context growth.
+    if !matches!(decision.verdict, PageVerdict::Fit) {
+        let need = match decision.verdict {
+            PageVerdict::Wait(s) | PageVerdict::Never(s) => s.shortfall_bytes(),
+            PageVerdict::Fit => 0,
+        };
+        if need > 0 && Owner::of(m, gpu)?.session_release_for(need) > 0 {
+            let Some(again) = gate_page_decision(m, gpu, rows, &key.id)? else {
+                return Ok(PageGate::proceed(Some(rendered), None, None));
+            };
+            decision = again;
+        }
     }
     let slot = decision.slot;
     match gate_decision(decision.verdict, sched.active_count()) {
@@ -1481,9 +1537,15 @@ fn emit_forwarded(
     Ok((lane.streamed_tokens.len() >= ctl.max_tokens || adv_length).then_some(true))
 }
 
+fn lane_prefill_usage(prompt_len: usize, cached_tokens: usize) -> (usize, usize) {
+    let cached = cached_tokens.min(prompt_len);
+    (prompt_len.saturating_sub(cached), cached)
+}
+
 fn finish_lane(
     sched: &mut ContinuousBatchScheduler,
     model: &mut LoadedModel,
+    gpu: &mut Gpu,
     controls: &mut [Option<LaneCtl>],
     idx: usize,
     stdout: &mut Stdout,
@@ -1508,18 +1570,19 @@ fn finish_lane(
     let decode = ctl
         .decode_start
         .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+    let (computed_prefill, cached_tokens) = lane_prefill_usage(lane.prompt_len, ctl.cached_tokens);
     let mut done = qwen_ar_done_value(
         &key.id,
         finish.finish_reason,
         generated,
         batch_finite_rate(generated, total),
-        lane.prompt_len,
+        computed_prefill,
         ctl.prefill_ms,
-        batch_finite_rate(lane.prompt_len, ctl.prefill_ms / 1000.0),
+        batch_finite_rate(computed_prefill, ctl.prefill_ms / 1000.0),
         batch_finite_rate(generated, decode),
         decode * 1000.0,
         ctl.prefill_ms,
-        0,
+        cached_tokens,
     );
     stage_terminal_tool_calls(&mut done, finish.finish_reason, &finish.wire_tool_calls);
     attach_continuous_batch_route_evidence(
@@ -1552,6 +1615,37 @@ fn finish_lane(
             action,
             crate::qwen::qwen_dflash_cache_seq(&lane.streamed_tokens, im_end, &nl),
         ));
+    }
+    // Capture the lane's state into the shared session-cache pool before
+    // `release` drops the epoch binding. Best-effort: never fails the finish.
+    let capture_plan = model
+        .qwen4()
+        .and_then(|b| b.lanes())
+        .and_then(|s| s.lane(&ctl.epoch))
+        .and_then(|cell| {
+            let pos = cell.state.position;
+            if cell.host.status == LaneStatus::Poisoned || pos <= ctl.cached_tokens || pos < 64 {
+                return None;
+            }
+            if pos == lane.conversation_tokens.len() {
+                Some((pos, false))
+            } else if pos == lane.prompt_len && lane.prompt_len <= lane.conversation_tokens.len() {
+                Some((lane.prompt_len, false))
+            } else {
+                None
+            }
+        });
+    if let Some((end, cold_exact)) = capture_plan {
+        if let Ok(mut owner) = Owner::of(model, gpu) {
+            if let Err(error) = owner.capture_lane_session(
+                &ctl.epoch,
+                &lane.conversation_tokens[..end],
+                end,
+                cold_exact,
+            ) {
+                eprintln!("  qwen4 lane session end-of-turn capture failed ({error})");
+            }
+        }
     }
     release(model, ctl)?;
     let ready = commit_ready_envelope(&done).ok_or("qwen4 staged done is not an object")?;
@@ -1628,9 +1722,63 @@ fn emit_tick(
                 if let Some(ctl) = controls[idx].as_mut() {
                     ctl.progress_done = Some(done);
                 }
+                if advance.committed_ids.is_empty() && done < total {
+                    let cached = controls[idx].as_ref().map_or(0, |c| c.cached_tokens);
+                    if done > cached && total <= lane.conversation_tokens.len() {
+                        if let Ok(mut owner) = Owner::of(m, gpu) {
+                            if owner
+                                .bundle
+                                .is_lane_session_boundary(&lane.conversation_tokens[..total], done)
+                            {
+                                // Lane captures always land in the session-exact
+                                // domain (`cold_exact = false`).
+                                if let Err(error) = owner.capture_lane_session(
+                                    &advance.epoch,
+                                    &lane.conversation_tokens[..done],
+                                    total,
+                                    false,
+                                ) {
+                                    eprintln!(
+                                        "  qwen4 lane session boundary capture ({done}) failed ({error})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if !advance.committed_ids.is_empty() {
+            // Capture prompt-end state right before decode starts: on MTP lanes
+            // the trunk, MTP head, and `pending_hidden` are guaranteed in lockstep
+            // here.
+            if let BatchLane::Running(lane) | BatchLane::Seeding(lane) = &sched.lanes[idx] {
+                let cached = controls[idx].as_ref().map_or(0, |c| c.cached_tokens);
+                let prompt_end = Owner::of(m, gpu).ok().and_then(|owner| {
+                    let cell = owner.bundle.lanes()?.lane(&advance.epoch)?;
+                    let pos = cell.state.position;
+                    (cell.host.status != LaneStatus::Poisoned
+                        && pos == lane.prompt_len
+                        && pos > cached
+                        && pos >= 64
+                        && pos <= lane.conversation_tokens.len())
+                    .then_some(pos)
+                });
+                if let Some(pos) = prompt_end {
+                    if let Ok(mut owner) = Owner::of(m, gpu) {
+                        if let Err(error) = owner.capture_lane_session(
+                            &advance.epoch,
+                            &lane.conversation_tokens[..pos],
+                            pos,
+                            false,
+                        ) {
+                            eprintln!(
+                                "  qwen4 lane session prompt-end capture ({pos}) failed ({error})"
+                            );
+                        }
+                    }
+                }
+            }
             let ctl = controls[idx].as_mut().ok_or("lane control missing")?;
             ctl.prefill_ms = ctl.start.elapsed().as_secs_f64() * 1000.0;
             ctl.decode_start = Some(Instant::now());
@@ -1674,7 +1822,8 @@ fn emit_tick(
                 length_finish,
             );
             return match emitted {
-                Ok(Some(length)) => match finish_lane(sched, m, controls, idx, stdout, length) {
+                Ok(Some(length)) => match finish_lane(sched, m, gpu, controls, idx, stdout, length)
+                {
                     Ok(()) => Ok(()),
                     Err(error) => lane_error(sched, m, controls, idx, stdout, &error, "validation"),
                 },
@@ -1683,7 +1832,7 @@ fn emit_tick(
             };
         }
         if length_finish {
-            finish_lane(sched, m, controls, idx, stdout, true)?;
+            finish_lane(sched, m, gpu, controls, idx, stdout, true)?;
         }
         return Ok(());
     }
@@ -1711,7 +1860,7 @@ fn emit_tick(
     };
     if forwarded.is_empty() && length_finish {
         // The already-streamed promoted seed was the only forwarded token.
-        return match finish_lane(sched, m, controls, idx, stdout, true) {
+        return match finish_lane(sched, m, gpu, controls, idx, stdout, true) {
             Ok(()) => Ok(()),
             Err(error) => lane_error(sched, m, controls, idx, stdout, &error, "validation"),
         };
@@ -1732,7 +1881,7 @@ fn emit_tick(
         );
         match emitted {
             Ok(Some(length)) => {
-                if let Err(error) = finish_lane(sched, m, controls, idx, stdout, length) {
+                if let Err(error) = finish_lane(sched, m, gpu, controls, idx, stdout, length) {
                     lane_error(sched, m, controls, idx, stdout, &error, "validation")?;
                 }
                 break;
@@ -2197,6 +2346,15 @@ pub fn drive_qwen4_lane_batch(
                         continue;
                     }
                 }
+                // Restore from the shared session-cache pool AFTER `set_sampling`
+                // and `set_ignore_eos`, both of which refuse lanes with `prefilled > 0`.
+                let (cached_tokens, _) = match Owner::of(m, gpu)?.restore_lane_session(&epoch) {
+                    Ok(restored) => restored,
+                    Err(error) => {
+                        eprintln!("  qwen4 lane session restore failed ({error}); cold prefill");
+                        (0, true)
+                    }
+                };
                 // A request put back in line after a mapping refusal already announced its start.
                 if !requeue.take_started(&key) {
                     emit_generation_start(ROUTE, stdout, &key.id, started);
@@ -2214,9 +2372,10 @@ pub fn drive_qwen4_lane_batch(
                     decode_start: None,
                     prefill_ms: 0.0,
                     cache: None,
-                    progress_done: None,
+                    progress_done: (cached_tokens > 0).then_some(cached_tokens),
                     skip_first_forward: false,
                     mapped_ahead: false,
+                    cached_tokens,
                     _serving: m.ple_serving_guard(),
                 });
                 let BatchLane::Running(lane) = &mut sched.lanes[ticket.lane] else {
@@ -2726,6 +2885,7 @@ mod tests {
             progress_done: None,
             skip_first_forward: false,
             mapped_ahead: false,
+            cached_tokens: 0,
             _serving: serving,
         }
     }
@@ -3609,5 +3769,13 @@ mod tests {
                 "{topology} speculator={speculator}"
             );
         }
+    }
+
+    #[test]
+    fn lane_prefill_usage_subtracts_cached_tokens_and_clamps() {
+        assert_eq!(super::lane_prefill_usage(1024, 0), (1024, 0));
+        assert_eq!(super::lane_prefill_usage(1024, 900), (124, 900));
+        assert_eq!(super::lane_prefill_usage(1024, 1024), (0, 1024));
+        assert_eq!(super::lane_prefill_usage(512, 600), (0, 512));
     }
 }

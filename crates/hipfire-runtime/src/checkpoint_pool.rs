@@ -207,6 +207,15 @@ impl<B: CheckpointBlob> CheckpointPool<B> {
         self.entries.is_empty()
     }
 
+    /// Distinct token positions currently stored for `domain` strictly below `limit`.
+    pub fn positions_below(&self, domain: &CacheDomain, limit: u64) -> Vec<u64> {
+        self.entries
+            .keys()
+            .filter(|(d, p, _)| *d == *domain && *p > 0 && *p < limit)
+            .map(|(_, p, _)| *p)
+            .collect()
+    }
+
     /// Whether a blob of `bytes` could be inserted without exceeding the
     /// ceiling — accounting for the entry it would replace at `key` and for
     /// evicting every unpinned entry. Lets `capture_checkpoint` refuse

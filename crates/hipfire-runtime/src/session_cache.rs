@@ -1676,29 +1676,13 @@ impl SessionCache {
             .max()
             .unwrap_or(0);
         // Only a strictly deeper pool snapshot beats the resident one (no row
-        // copy, see `begin`). A snapshot of an earlier, shorter prompt sits
-        // at a boundary of that prompt, which need not be a boundary of this
-        // one (Gemma 4 grid end), so probe every p that is a boundary of the
-        // prompt cut at p. One hash pass covers every probe.
-        let exact = session_exact_domain(&domain);
-        let probes: Vec<usize> = (resident + 1..prompt.len())
-            .filter(|&p| {
-                if let Some(marker) = marker {
-                    prompt[p - 1] == marker
-                } else {
-                    state.snapshot_boundaries(&prompt[..p], p - 1, p).last() == Some(&p)
-                }
-            })
-            .collect();
-        let planned = probes
-            .iter()
-            .zip(prefix_fingerprints(prompt, &probes))
-            .rev()
-            .find(|&(&p, fp)| {
-                self.usable(state, route, &domain, p as u64, fp)
-                    || self.usable(state, route, &exact, p as u64, fp)
-            })
-            .map_or(resident, |(&p, _)| p);
+        // copy, see `begin`). Cold-exact pool snapshots stay strictly on
+        // prefill boundaries (HIPF-628), while session-exact pool snapshots
+        // (e.g. arbitrary turn-end captures from concurrent lanes) may match
+        // at any stored position below `prompt.len()`.
+        let planned = self
+            .plan_pool_above(state, prompt, route, &domain, marker, resident)
+            .unwrap_or(resident);
         if planned > 0
             && hipfire_config::developer_bool("HIPFIRE_QWEN_CACHE_TRACE", false)
             && self.tail.as_ref().is_some_and(|tail| {
@@ -1710,6 +1694,271 @@ impl SessionCache {
             eprintln!("  session cache: using tail resident at {planned}");
         }
         planned
+    }
+
+    /// Sorted, deduplicated token positions stored in device, host or disk
+    /// pools for `domain` strictly inside `(min_exclusive, limit)`.
+    fn pool_positions_below(
+        &self,
+        domain: &CacheDomain,
+        min_exclusive: usize,
+        limit: usize,
+    ) -> Vec<usize> {
+        let cap = limit as u64;
+        let floor = min_exclusive as u64;
+        let mut positions: Vec<usize> = Vec::new();
+        for p in self.pool.positions_below(domain, cap) {
+            if p > floor {
+                if let Ok(p) = usize::try_from(p) {
+                    positions.push(p);
+                }
+            }
+        }
+        for p in self.host_pool.positions_below(domain, cap) {
+            if p > floor {
+                if let Ok(p) = usize::try_from(p) {
+                    positions.push(p);
+                }
+            }
+        }
+        if let Some(disk) = &self.disk {
+            for p in disk.pool.positions_below(domain, cap) {
+                if p > floor {
+                    if let Ok(p) = usize::try_from(p) {
+                        positions.push(p);
+                    }
+                }
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// Deepest restorable pool snapshot strictly inside `(min_exclusive, prompt.len())`:
+    /// cold-exact snapshots in `domain` must sit on a prefill boundary
+    /// (`snapshot_boundaries` / `deferred_prefill_marker`, HIPF-628), while
+    /// session-exact snapshots in `session_exact_domain(domain)` may sit at any
+    /// stored position. One hash pass covers all candidate probes.
+    fn plan_pool_above(
+        &self,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        domain: &CacheDomain,
+        marker: Option<u32>,
+        min_exclusive: usize,
+    ) -> Option<usize> {
+        let exact = session_exact_domain(domain);
+        let domain_probes: Vec<usize> = self
+            .pool_positions_below(domain, min_exclusive, prompt.len())
+            .into_iter()
+            .filter(|&p| {
+                if let Some(marker) = marker {
+                    prompt[p - 1] == marker
+                } else {
+                    state.snapshot_boundaries(&prompt[..p], p - 1, p).last() == Some(&p)
+                }
+            })
+            .collect();
+        let exact_probes = self.pool_positions_below(&exact, min_exclusive, prompt.len());
+        let mut probes = domain_probes.clone();
+        probes.extend_from_slice(&exact_probes);
+        probes.sort_unstable();
+        probes.dedup();
+        if probes.is_empty() {
+            return None;
+        }
+        probes
+            .iter()
+            .zip(prefix_fingerprints(prompt, &probes))
+            .rev()
+            .find(|&(&p, fp)| {
+                (domain_probes.binary_search(&p).is_ok()
+                    && self.usable(state, route, domain, p as u64, fp))
+                    || self.usable(state, route, &exact, p as u64, fp)
+            })
+            .map(|(&p, _)| p)
+    }
+
+    /// Deepest restorable pool snapshot (device, host or disk) strictly
+    /// shorter than `prompt`; 0 on a miss. Never reads `resident`, `tail` or
+    /// `end`, which hold fixed parts only and depend on the singleton's live
+    /// rows, so concurrent lanes can query it without touching singleton state.
+    pub fn plan_pool_only(
+        &self,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+    ) -> usize {
+        if prompt.len() < 2 {
+            return 0;
+        }
+        let Some(scope) = state.snapshot_scope(route) else {
+            return 0;
+        };
+        let marker = state.deferred_prefill_marker(route, prompt.len());
+        let domain = self.prefill_domain(&scope, marker.is_some());
+        self.plan_pool_above(state, prompt, route, &domain, marker, 0)
+            .unwrap_or(0)
+    }
+
+    /// Restore the `reused`-token pool snapshot planned by
+    /// [`Self::plan_pool_only`] directly into `state` without touching any
+    /// singleton turn, pending or resident state. Returns whether the restored
+    /// snapshot came from the cold-exact domain.
+    pub fn restore_pool_into(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        reused: usize,
+    ) -> Result<bool, String> {
+        self.retry_quarantine(gpu);
+        if reused == 0 || reused >= prompt.len() {
+            return Err(format!(
+                "session cache: invalid pool restore length {reused} for prompt of {}",
+                prompt.len()
+            ));
+        }
+        let scope = state
+            .snapshot_scope(route)
+            .ok_or_else(|| format!("session cache: route {route:?} has no snapshot scope"))?;
+        let deferred = state.deferred_prefill_marker(route, prompt.len()).is_some();
+        let domain = self.prefill_domain(&scope, deferred);
+        let fp = prefix_fingerprint(&prompt[..reused]);
+        let (from, exact) = self.restore_domain(state, route, &domain, reused as u64, fp);
+        self.restore(gpu, state, route, &from, &prompt[..reused], prompt.len())?;
+        Ok(exact)
+    }
+
+    /// Capture the live `state` at `prefix.len()` and publish it directly into
+    /// the shared pool (device or pinned host) without touching singleton turn,
+    /// pending or resident state. Displaced snapshots are freed immediately
+    /// because callers outside the singleton turn loop never call `start_turn`.
+    /// Returns whether a new snapshot was published.
+    pub fn capture_pool_at(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        prefix: &[u32],
+        end: usize,
+        cold_exact: bool,
+    ) -> Result<bool, String> {
+        self.retry_quarantine(gpu);
+        if prefix.is_empty() {
+            return Ok(false);
+        }
+        let Some(scope) = state.snapshot_scope(route) else {
+            return Ok(false);
+        };
+        let deferred = state.deferred_prefill_marker(route, end).is_some();
+        let domain = self.prefill_domain(&scope, deferred);
+        let capture_domain = capture_domain(&domain, cold_exact);
+        let p = prefix.len();
+        let fp = prefix_fingerprint(prefix);
+        if self.present(&capture_domain, p as u64, fp)
+            || (!cold_exact && self.present(&domain, p as u64, fp))
+        {
+            return Ok(false);
+        }
+        let ancestors: Vec<Key> = state
+            .snapshot_boundaries(prefix, 0, p - 1)
+            .into_iter()
+            .rev()
+            .map(|b| {
+                (
+                    capture_domain.clone(),
+                    b as u64,
+                    prefix_fingerprint(&prefix[..b]),
+                )
+            })
+            .collect();
+        let growth = state.growth_reserve_bytes(gpu, end);
+        let SnapshotParts { meta, layout: live } = state.snapshot_parts(route, p)?;
+        let fixed_bytes: Vec<usize> = live.fixed.iter().map(|part| part.bytes).collect();
+        let rows: Vec<(usize, usize)> = live
+            .rows
+            .iter()
+            .map(|stream| (stream.row_bytes, stream.rows))
+            .collect();
+        let (parent, plan) = self.plan_capture(ancestors, fixed_bytes, &rows);
+        let bytes = plan.total as u64;
+        let skip =
+            |reason: &str| eprintln!("  session cache: skipped {p}-token snapshot ({reason})");
+        if self.pressure.is_none() && bytes > self.pool.max_bytes() {
+            skip("exceeds budget");
+            return Ok(false);
+        }
+        if let Some(parent) = &parent {
+            self.link(parent);
+        }
+        let placed = match self.pressure {
+            None => self.make_room(gpu, bytes, growth).map(|()| Tier::Device),
+            Some(_) => self.place(gpu, bytes, growth, true),
+        };
+        let dst = placed.and_then(|tier| {
+            alloc_store(gpu, tier, plan.total, self.quarantine.as_ref()).map_err(|_| "allocation")
+        });
+        let dst = match dst {
+            Ok(dst) => dst,
+            Err(reason) => {
+                if let Some(parent) = &parent {
+                    self.unlink(parent);
+                }
+                if self.pressure.is_some() {
+                    self.host_skips_total = self.host_skips_total.saturating_add(1);
+                }
+                skip(reason);
+                return Ok(false);
+            }
+        };
+        let fixed_offsets: Vec<usize> = live.fixed.iter().map(|part| part.offset).collect();
+        let copied = save_to_store(gpu, &dst, &plan.copies(&fixed_offsets), &live);
+        let host = dst.is_host();
+        let snapshot = StoredSnapshot {
+            location: dst.into(),
+            parent: parent.clone(),
+            fixed_bytes: plan.fixed_bytes,
+            segments: plan.segments,
+            meta,
+            bytes,
+        };
+        if let Err(error) = copied {
+            self.drop_snapshot(gpu, snapshot);
+            return Err(format!("session cache: snapshot copy failed: {error}"));
+        }
+        if host {
+            self.host_captures_total = self.host_captures_total.saturating_add(1);
+        }
+        let key = (capture_domain, p as u64, fp);
+        let (domain, pos, fp) = key.clone();
+        let (id, displaced) = if host {
+            self.host_pool.insert_unaligned(domain, pos, fp, snapshot)
+        } else {
+            self.pool.insert_unaligned(domain, pos, fp, snapshot)
+        };
+        if id == CheckpointId::NONE {
+            if let Some(parent) = &parent {
+                self.unlink(parent);
+            }
+            for s in displaced {
+                free_buffer(gpu, s);
+            }
+            return Ok(false);
+        }
+        if host && !self.host_index.contains(&key) {
+            self.host_index.push(key.clone());
+        }
+        if self.children.contains_key(&key) {
+            self.pin_key(&key);
+        }
+        for s in displaced {
+            self.drop_snapshot(gpu, s);
+        }
+        Ok(true)
     }
 
     fn prefill_domain(&self, scope: &str, deferred: bool) -> CacheDomain {
@@ -4102,6 +4351,47 @@ impl SessionDriver {
             self.parked_hit(state, prompt, route)
                 .filter(|&parked| parked <= cap),
         )
+    }
+
+    /// [`SessionCache::plan_pool_only`]: deepest restorable pool snapshot
+    /// strictly shorter than `prompt`, ignoring live/parked/resident state.
+    pub fn plan_pool_only(
+        &self,
+        state: &dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+    ) -> usize {
+        self.cache.plan_pool_only(state, prompt, route)
+    }
+
+    /// [`SessionCache::restore_pool_into`]: restore a pool snapshot into
+    /// `state` without disturbing singleton turn, pending or resident state.
+    pub fn restore_pool_into(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        prompt: &[u32],
+        route: SessionRoute,
+        reused: usize,
+    ) -> Result<bool, String> {
+        self.cache
+            .restore_pool_into(gpu, state, prompt, route, reused)
+    }
+
+    /// [`SessionCache::capture_pool_at`]: capture and immediately publish a
+    /// pool snapshot at `prefix.len()` without disturbing singleton turn,
+    /// pending or resident state.
+    pub fn capture_pool_at(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        prefix: &[u32],
+        end: usize,
+        cold_exact: bool,
+    ) -> Result<bool, String> {
+        self.cache
+            .capture_pool_at(gpu, state, route, prefix, end, cold_exact)
     }
 
     /// Whether a prefill that skips `reused` tokens continues state kept in
@@ -9582,5 +9872,82 @@ mod tests {
         driver.clear(gpu);
         gpu.free_tensor(toy.fixed).unwrap();
         gpu.free_tensor(toy.rows).unwrap();
+    }
+
+    #[test]
+    fn plan_pool_only_ignores_residents_and_finds_arbitrary_pool_positions() {
+        let drops = counter();
+        let mut cache = SessionCache::new(domain(), 1 << 20);
+        let prompt: Vec<u32> = (0..120).collect();
+        let state = ScopeOnly("test");
+        let domain = cache.domain.scoped("test");
+        let exact = session_exact_domain(&domain);
+        let fake_res = |pos: usize| Resident {
+            key: (
+                domain.clone(),
+                pos as u64,
+                prefix_fingerprint(&prompt[..pos]),
+            ),
+            buf: host_store(8, &drops),
+            fixed_bytes: Vec::new(),
+            rows: Vec::new(),
+            meta: Vec::new(),
+            cold_exact: true,
+        };
+        // Insert a resident at 100, tail at 90, and end at 120: `plan_pool_only` must ignore all.
+        cache.resident = Some(fake_res(100));
+        cache.tail = Some(fake_res(90));
+        cache.end = Some(fake_res(120));
+        assert_eq!(cache.plan_pool_only(&state, &prompt, SessionRoute::Ar), 0);
+
+        // Insert a non-boundary pool snapshot in session-exact domain at 53.
+        let (_, disp) = cache.host_pool.insert_unaligned(
+            exact.clone(),
+            53,
+            prefix_fingerprint(&prompt[..53]),
+            host_snapshot(16, None, &drops),
+        );
+        assert!(disp.is_empty());
+        assert_eq!(cache.plan_pool_only(&state, &prompt, SessionRoute::Ar), 53);
+        // Must stay strictly shorter than prompt length.
+        assert_eq!(
+            cache.plan_pool_only(&state, &prompt[..53], SessionRoute::Ar),
+            0
+        );
+        // Singleton `plan_capped` also discovers the arbitrary-length pool entry when deeper than resident.
+        cache.resident = Some(fake_res(40));
+        cache.tail = None;
+        cache.end = None;
+        assert_eq!(
+            cache.plan_capped(&state, &prompt, SessionRoute::Ar, prompt.len()),
+            53
+        );
+        // Off-grid cold-exact entry at 77 must be ignored (`ScopeOnly` has no boundaries).
+        let (_, disp) = cache.pool.insert_unaligned(
+            domain.clone(),
+            77,
+            prefix_fingerprint(&prompt[..77]),
+            fake_snapshot(77),
+        );
+        assert!(disp.is_empty());
+        assert_eq!(cache.plan_pool_only(&state, &prompt, SessionRoute::Ar), 53);
+        assert_eq!(
+            cache.plan_capped(&state, &prompt, SessionRoute::Ar, prompt.len()),
+            53
+        );
+        // Deeper session-exact entry at 77 wins in both `plan_pool_only` and `plan_capped`.
+        let (_, disp) = cache.pool.insert_unaligned(
+            exact.clone(),
+            77,
+            prefix_fingerprint(&prompt[..77]),
+            fake_snapshot(77),
+        );
+        assert!(disp.is_empty());
+        assert_eq!(cache.plan_pool_only(&state, &prompt, SessionRoute::Ar), 77);
+        assert_eq!(
+            cache.plan_capped(&state, &prompt, SessionRoute::Ar, prompt.len()),
+            77
+        );
+        drop(cache.take_all_stores());
     }
 }

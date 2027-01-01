@@ -313,6 +313,13 @@ pub struct PageShortfall {
     pub margin: u64,
 }
 
+impl PageShortfall {
+    /// Bytes this shortfall needs freed beyond the current free pool.
+    pub fn shortfall_bytes(&self) -> u64 {
+        self.pages.shortfall(self.margin)
+    }
+}
+
 impl std::fmt::Display for PageShortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const MIB: u64 = 1 << 20;
