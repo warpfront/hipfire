@@ -707,6 +707,26 @@ still hold it after its bench returned.
   id can tie ("The previous response was cut off…" against "I apologize…").
   The request still counts in the bound. All 48 Turn-0 answers of that route
   end at the 64-token cap.
+  Route decision (HIPF-1295): the Inkling-2-Mini routes `inkling2-ar`,
+  `inkling2-dflash2` and `inkling2-dspark` compare engine lanes with
+  `legacy-noslots` at k=1,2,3,4 on one gfx1151. `inkling2-ar` sets
+  `lane_drift_max_frac` 0.70 (receipt of head `50627b262a`: 68 of 108 k>1
+  requests drift, 63 %). Turn-0 requests drift 42 of 72 (58 %), a little above
+  the HIPF-1825 receipts and their beta control (36 to 41 of 72). Of the 36
+  multi-turn follow-ups, 26 drift. 24 of these 26 reuse a different prefix
+  than their k=1 request: at k>1 the engine reuses 64 tokens of the c0, c1 and
+  c2 follow-ups, at k=1 it prefills them cold. A cold prefill is not
+  token-exact with a reused prefix, but `c1_ne_cn_exempt` exempts only a
+  follow-up whose earlier turn reused more. Without the 27 requests whose
+  reuse differs from k=1, 44 of 81 drift (54 %). Thus the step above 0.60
+  absorbs this reuse difference, not lane drift. Legacy is cold on every
+  follow-up, so the k=1 reuse gap is no regression against legacy.
+  `inkling2-dflash2` and `inkling2-dspark` keep the default 0.25: both drift
+  0 of 108 after #1567 (HIPF-2014). On `inkling2-dspark`, the k=2 cells can
+  fail `target` (stateless/2 36.2 vs legacy 37.3 tok/s) and the shared gain
+  (stateless/2 0.974, multiturn/2 1.041, below 1.05). HIPF-1295 extends
+  Björn's acceptance of DSpark speed regressions (HIPF-1825, 2026-12-28:
+  DSpark is experimental) to these k=2 cells.
   When an `engine-batch` arm uses an `engine-noslots` `ref`, `engine-batch` is
   the lane arm. Lane-drift allowances, lane-count, shared-gain and C1-cache
   checks apply only to that arm; the reference keeps the ordinary C1/ref checks.
