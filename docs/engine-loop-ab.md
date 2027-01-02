@@ -491,7 +491,11 @@ still hold it after its bench returned.
   Raon. For the seeded check, omit top-k, top-p, min-p and penalty controls
   so that the request uses the model defaults. An accepted EOS ends the
   window. The target and the drafter keep the input rows before EOS.
-  The `auto` policy still selects legacy for Raon.
+  Under `auto`, a single-device Raon load on gfx1151 (no speculator, or the
+  DFlash2 speculator) selects the engine loop (HIPF-1293); the harness arms
+  set the loop explicitly, so the gate below is unchanged. Another arch, a
+  `topology.pp` load and another speculator keep the legacy loop under
+  `auto`.
 
   A route with no lanes serializes its k>1 requests on both
   loops, so the aggregate out tok/s of one sample varies by more than the 2 %

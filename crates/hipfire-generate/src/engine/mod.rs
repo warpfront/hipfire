@@ -252,6 +252,8 @@ struct AutoLoopLoad<'a> {
     qwen35_text: bool,
     /// `Some((bundle drafter, single device))` for a Muse Glimmer load.
     glimmer: Option<(bool, bool)>,
+    /// `Some((speculator name, single device))` for a Raon-1-mini load.
+    raon: Option<(Option<&'a str>, bool)>,
 }
 
 /// Pure carrier- and route-selection wiring for [`select_auto_loop`].
@@ -273,6 +275,9 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
         let glimmer_ar = load.glimmer.is_some_and(|(drafter, single_device)| {
             glimmer_auto_ar(Some(drafter), load.has_speculator, single_device)
         });
+        let raon_routes = load
+            .raon
+            .is_some_and(|(drafter, single_device)| raon_auto_routes(drafter, single_device));
         auto_runs_engine(
             load.is_gemma4,
             load.is_maple,
@@ -284,6 +289,7 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
             load.lfm2_text,
             load.qwen35_text,
             glimmer_ar,
+            raon_routes,
         )
     })
 }
@@ -327,6 +333,12 @@ fn auto_loop_for_model(
             glimmer: m
                 .muse_glimmer()
                 .map(|b| (b.drafter.is_some(), m.pp <= 1 && m.ep.is_none())),
+            raon: (m.arch_id == hipfire_arch_raon::ARCH_ID).then(|| {
+                (
+                    m.speculator.as_ref().map(|s| s.name()),
+                    m.pp <= 1 && m.ep.is_none(),
+                )
+            }),
             qwen35_text: qwen35_auto_text(
                 m.qwen35().is_some(),
                 m.pp <= 1 && m.ep.is_none(),
@@ -425,6 +437,24 @@ fn glimmer_auto_ar(
     glimmer_drafter == Some(false) && !has_speculator && single_device
 }
 
+/// Whether `auto` runs a Raon-1-mini (arch 19) load on the engine: the AR
+/// route without a speculator, or the DFlash2 route with its speculator, on
+/// one device. Each excluded load has its own reason:
+/// - another speculator: only the DFlash2 draft can attach to arch 19
+///   (`raon::carrier::dflash_draft` refuses MTP, DSpark and n-gram, and the
+///   loader builds only DFlash2), so this name check guards a case that
+///   cannot occur. `ar_speculator_declines` declines every drafter on arch 19,
+///   DFlash2 included; a speculative load is admitted on the spec path of
+///   `load_declines` instead;
+/// - several devices (`topology.pp` 2..=8): no Raon PP lane receipt (the
+///   engine session cache is whole-model, single-device state).
+///
+/// Another GPU arch has no Raon lane receipt ([`auto_runs_engine`]); the
+/// lane gate ran on gfx1151 (HIPF-973).
+fn raon_auto_routes(drafter: Option<&str>, single_device: bool) -> bool {
+    single_device && drafter.is_none_or(|name| name == "dflash2")
+}
+
 /// Whether `auto` runs a load on the engine loop: Gemma 4 (AR, EAGLE;
 /// HIPF-545/HIPF-700/HIPF-911), Qwen4 Flash-Next (AR, native MTP, DFlash2;
 /// HIPF-522/HIPF-865), Maple-Preview on gfx1151 (AR; HIPF-1284), and LFM2.5 text
@@ -441,6 +471,9 @@ fn glimmer_auto_ar(
 /// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
 /// Muse Glimmer AR joins on gfx1151 only (HIPF-1287, lanes HIPF-1395); a
 /// DFlash load does not ([`glimmer_auto_ar`]).
+/// Raon-1-mini AR and DFlash2 join on gfx1151 only (HIPF-1293, lanes
+/// HIPF-973); another speculator or several devices keep the legacy loop
+/// ([`raon_auto_routes`]).
 #[allow(clippy::too_many_arguments)]
 fn auto_runs_engine(
     gemma4: bool,
@@ -453,13 +486,14 @@ fn auto_runs_engine(
     lfm2_text: bool,
     qwen35_text: bool,
     glimmer_ar: bool,
+    raon_routes: bool,
 ) -> bool {
     let gfx1151 = gpu_arch == "gfx1151";
     gemma4
         || deepseek4_ar
         || qwen2_ar
         || dots_ocr_text_ar
-        || ((maple || lfm2_text || qwen35_text || glimmer_ar) && gfx1151)
+        || ((maple || lfm2_text || qwen35_text || glimmer_ar || raon_routes) && gfx1151)
         || qwen4.is_some_and(|p| p.is_flash_next() || (gfx1151 && p.is_moe_35b()))
 }
 
@@ -1720,6 +1754,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         false
                     ),
                     "{p:?} {arch}"
@@ -1741,6 +1776,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         false
                     ),
                     matches!(p, P::Moe35bA3b) && arch == "gfx1151",
@@ -1748,46 +1784,69 @@ mod tests {
                 );
             }
             assert!(
-                auto_runs_engine(true, false, None, arch, false, false, false, false, false, false),
+                auto_runs_engine(
+                    true, false, None, arch, false, false, false, false, false, false, false
+                ),
                 "Gemma 4 {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, true, None, arch, false, false, false, false, false, false),
+                auto_runs_engine(
+                    false, true, None, arch, false, false, false, false, false, false, false
+                ),
                 arch == "gfx1151",
                 "Maple-Preview {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, true, false, false),
+                auto_runs_engine(
+                    false, false, None, arch, false, false, false, true, false, false, false
+                ),
                 arch == "gfx1151",
                 "LFM2 text {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, true, false, false, false, false, false),
+                auto_runs_engine(
+                    false, false, None, arch, true, false, false, false, false, false, false
+                ),
                 "DeepSeek V4 Flash AR {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, true, false, false, false, false),
+                auto_runs_engine(
+                    false, false, None, arch, false, true, false, false, false, false, false
+                ),
                 "Qwen2 {arch}"
             );
             assert!(
-                auto_runs_engine(false, false, None, arch, false, false, true, false, false, false),
+                auto_runs_engine(
+                    false, false, None, arch, false, false, true, false, false, false, false
+                ),
                 "dots-ocr {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, false, true, false),
+                auto_runs_engine(
+                    false, false, None, arch, false, false, false, false, true, false, false
+                ),
                 arch == "gfx1151",
                 "Qwen3.5 text {arch}"
             );
             assert_eq!(
-                auto_runs_engine(false, false, None, arch, false, false, false, false, false, true),
+                auto_runs_engine(
+                    false, false, None, arch, false, false, false, false, false, true, false
+                ),
                 arch == "gfx1151",
                 "Muse Glimmer AR {arch}"
             );
+            assert_eq!(
+                auto_runs_engine(
+                    false, false, None, arch, false, false, false, false, false, false, true
+                ),
+                arch == "gfx1151",
+                "Raon-1-mini AR and DFlash2 {arch}"
+            );
             assert!(
                 !auto_runs_engine(
-                    false, false, None, arch, false, false, false, false, false, false
+                    false, false, None, arch, false, false, false, false, false, false, false
                 ),
-                "LLaMA, Raon, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
+                "LLaMA, Inkling-2-Mini, ungated DeepSeek V4 and every other family"
             );
         }
     }
@@ -1808,6 +1867,22 @@ mod tests {
         );
         assert!(!glimmer_auto_ar(Some(false), false, false), "pp or ep load");
         assert!(!glimmer_auto_ar(None, false, true), "not a Glimmer load");
+    }
+
+    /// Only a single-device Raon-1-mini load without a speculator or with
+    /// the DFlash2 speculator selects the engine under `auto`: another
+    /// speculator and a multi-device load keep the legacy loop.
+    #[test]
+    fn raon_auto_admits_only_single_device_ar_and_dflash2() {
+        assert!(raon_auto_routes(None, true));
+        assert!(raon_auto_routes(Some("dflash2"), true));
+        assert!(
+            !raon_auto_routes(Some("dflash"), true),
+            "another speculator"
+        );
+        assert!(!raon_auto_routes(Some("mtp"), true), "another speculator");
+        assert!(!raon_auto_routes(None, false), "pp or ep load");
+        assert!(!raon_auto_routes(Some("dflash2"), false), "pp or ep load");
     }
 
     #[test]
@@ -1856,6 +1931,7 @@ mod tests {
             deepseek4: None,
             qwen35_text: false,
             glimmer: None,
+            raon: None,
         };
 
         for gpu_arch in ["gfx1151", "gfx1100", "gfx1201", "gfx906"] {
@@ -1965,6 +2041,52 @@ mod tests {
                 assert!(
                     !auto_loop_for_load(Some(load), gpu_arch),
                     "Muse Glimmer {what} {gpu_arch}"
+                );
+            }
+
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        raon: Some((None, true)),
+                        ..plain(19)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151",
+                "Raon-1-mini AR {gpu_arch}"
+            );
+            assert_eq!(
+                auto_loop_for_load(
+                    Some(AutoLoopLoad {
+                        raon: Some((Some("dflash2"), true)),
+                        has_speculator: true,
+                        ..plain(19)
+                    }),
+                    gpu_arch
+                ),
+                gpu_arch == "gfx1151",
+                "Raon-1-mini DFlash2 {gpu_arch}"
+            );
+            for (load, what) in [
+                (
+                    AutoLoopLoad {
+                        raon: Some((Some("dflash"), true)),
+                        has_speculator: true,
+                        ..plain(19)
+                    },
+                    "another speculator",
+                ),
+                (
+                    AutoLoopLoad {
+                        raon: Some((None, false)),
+                        ..plain(19)
+                    },
+                    "multi-device",
+                ),
+            ] {
+                assert!(
+                    !auto_loop_for_load(Some(load), gpu_arch),
+                    "Raon-1-mini {what} {gpu_arch}"
                 );
             }
 
@@ -2081,6 +2203,8 @@ mod tests {
         let qwen2_spec = make_model(7, true);
         let mistral_or_llama = make_model(0, false);
         let dense_qwen3 = make_model(1, false);
+        let raon_ar = make_model(19, false);
+        let raon_other_spec = make_model(19, true);
 
         select_auto_loop(Some(&qwen2_ar), "gfx1151", 4);
         assert!(
@@ -2108,6 +2232,47 @@ mod tests {
         assert!(
             !auto_cfg.effective_engine_loop(),
             "dense Qwen3 (arch 1) must keep legacy under auto"
+        );
+
+        // Raon-1-mini (arch 19): AR on gfx1151 selects the engine; another
+        // arch and another speculator keep the legacy loop.
+        select_auto_loop(Some(&raon_ar), "gfx1151", 1);
+        assert!(
+            auto_cfg.effective_engine_loop(),
+            "Raon-1-mini AR must set engine_loop auto to true on gfx1151"
+        );
+        select_auto_loop(Some(&raon_ar), "gfx1100", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Raon-1-mini AR must keep legacy under auto on gfx1100"
+        );
+        select_auto_loop(Some(&raon_other_spec), "gfx1151", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Raon-1-mini with another speculator must keep legacy under auto"
+        );
+
+        // HIPF-2259 S1: pin the call-site wiring of the Raon facts. A mutant
+        // that maps every speculator name to the trait default (C2) or forces
+        // `single_device` (C3) must fail these rows.
+        let mut raon_dflash2 = make_model(19, false);
+        raon_dflash2.speculator = Some(Box::new(spec::NamedDrafter("dflash2")));
+        select_auto_loop(Some(&raon_dflash2), "gfx1151", 1);
+        assert!(
+            auto_cfg.effective_engine_loop(),
+            "Raon-1-mini with the DFlash2 speculator must select the engine under auto on gfx1151"
+        );
+        select_auto_loop(Some(&raon_dflash2), "gfx1100", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "Raon-1-mini with the DFlash2 speculator keeps legacy under auto on gfx1100"
+        );
+        let mut raon_pp2 = make_model(19, false);
+        raon_pp2.pp = 2;
+        select_auto_loop(Some(&raon_pp2), "gfx1151", 1);
+        assert!(
+            !auto_cfg.effective_engine_loop(),
+            "a topology.pp Raon load must keep legacy under auto on gfx1151"
         );
 
         select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);

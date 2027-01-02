@@ -642,7 +642,7 @@ impl std::fmt::Debug for Drafting {
 }
 
 #[cfg(test)]
-pub(crate) use test_drafter::NoDrafter;
+pub(crate) use test_drafter::{NamedDrafter, NoDrafter};
 
 #[cfg(test)]
 mod test_drafter {
@@ -654,6 +654,54 @@ mod test_drafter {
     pub(crate) struct NoDrafter;
 
     impl Speculator for NoDrafter {
+        fn prefill(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: &[u32],
+            _: &[u32],
+            _: usize,
+            _: bool,
+            _: Option<usize>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<PrefillOutcome, String> {
+            unreachable!()
+        }
+        fn step(
+            &mut self,
+            _: &mut Gpu,
+            _: &mut dyn SpecTarget,
+            _: usize,
+            _: u32,
+            _: &[u32],
+            _: Option<&mut dyn hipfire_runtime::spec::SpecGrammar>,
+            _: f32,
+            _: usize,
+        ) -> Result<SpecStep, String> {
+            unreachable!()
+        }
+        fn reset(&mut self, _: &mut Gpu) -> Result<(), String> {
+            unreachable!()
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn ctx_capacity(&self) -> usize {
+            1 << 20
+        }
+        fn free(self: Box<Self>, _: &mut Gpu) {}
+    }
+
+    /// A `NoDrafter` whose `name()` returns a chosen name. Pins the call-site
+    /// wiring of the `auto` predicate: a mutant that maps every speculator
+    /// name to the trait default must fail a row that loads this drafter
+    /// (HIPF-2259 S1, mutant C2).
+    pub(crate) struct NamedDrafter(pub(crate) &'static str);
+
+    impl Speculator for NamedDrafter {
+        fn name(&self) -> &'static str {
+            self.0
+        }
         fn prefill(
             &mut self,
             _: &mut Gpu,
