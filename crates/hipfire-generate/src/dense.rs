@@ -2307,6 +2307,8 @@ pub fn generate_gemma4(
     // `Some(k)` emits OpenAI logprobs with k candidates per token. `None` is the
     // default and produces exactly the envelope this path emitted before.
     logprobs_top_k: Option<usize>,
+    // The request's CACTUS delta; the engine's `admit_cactus` refuses it for EAGLE.
+    cactus_delta: f32,
 ) {
     // Gemma4 thinking is explicit boolean (default off); max_think_tokens is orthogonal cap.
 
@@ -2432,7 +2434,7 @@ pub fn generate_gemma4(
             // A speculative request fits one window past its budget already.
             context_fit: !spec,
             spec: spec.then(|| crate::engine::spec::SpecRequest {
-                config: gemma4_spec_config(&sampler_cfg, request_seed, false),
+                config: gemma4_spec_config(&sampler_cfg, request_seed, false, cactus_delta),
                 stamp: gemma4_spec_engine_done,
             }),
             generated_only_penalties: false,
@@ -3021,6 +3023,8 @@ fn generate_gemma4_spec(
             sampler_cfg,
             request_seed,
             logprobs_top_k.is_some(),
+            // The legacy EAGLE loop applies no CACTUS.
+            0.0,
         ));
     }
     // Host mirrors match the reused prefix; the bundle owns device state.
@@ -3097,11 +3101,12 @@ fn generate_gemma4_spec(
 }
 
 /// The EAGLE drafter's request configuration: the request's sampler
-/// (temperature, top-p/k, min-p, penalties, seed) and logprobs.
+/// (temperature, top-p/k, min-p, penalties, seed), logprobs and CACTUS delta.
 pub(crate) fn gemma4_spec_config(
     sampler_cfg: &hipfire_runtime::sampler::SamplerConfig,
     request_seed: u32,
     logprobs: bool,
+    cactus_delta: f32,
 ) -> SpecRequestConfig {
     SpecRequestConfig {
         temp: sampler_cfg.temperature,
@@ -3116,6 +3121,7 @@ pub(crate) fn gemma4_spec_config(
         logprobs,
         ..SpecRequestConfig::default()
     }
+    .with_cactus_delta(cactus_delta)
 }
 
 /// The speculative `done` fields for an engine-loop request, as
@@ -4456,6 +4462,9 @@ pub fn generate_muse_glimmer(
     tools: Option<&[serde_json::Value]>,
     messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
     request_seed: u32,
+    // The request's CACTUS delta; the engine's `admit_cactus` keeps it for the
+    // DFlash2 drafter and refuses it for the chain drafter.
+    cactus_delta: f32,
 ) {
     let _ = think_mode;
     // max_think_tokens semantics: 1=no-think (ignored for Glimmer; strength from effort), 0=uncapped, N=cap N reasoning tokens then force-close.
@@ -4594,13 +4603,7 @@ pub fn generate_muse_glimmer(
             Some(top_k as u32),
         );
         let spec = (spec_mode != GlimmerSpecMode::Off).then(|| crate::engine::spec::SpecRequest {
-            config: hipfire_runtime::spec::SpecRequestConfig {
-                temp: sampler.temperature,
-                top_p,
-                top_k: sampler.top_k,
-                rng_seed: request_seed as u64,
-                ..Default::default()
-            },
+            config: crate::engine::glimmer::spec_config(&sampler, request_seed, cactus_delta),
             stamp: match (has_dflash2, greedy) {
                 (true, true) => crate::engine::glimmer_spec::stamp_dflash2_greedy,
                 (true, false) => crate::engine::glimmer_spec::stamp_dflash2_sampled,
@@ -7005,6 +7008,9 @@ pub fn generate_inkling(
     tools: Option<&[serde_json::Value]>,
     messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
     request_seed: u32,
+    // The request's CACTUS delta: `admit_cactus` keeps it for DFlash 2 and
+    // refuses it for DSpark on the engine; legacy DFlash 2 applies it too.
+    cactus_delta: f32,
 ) {
     if m.tokenizer.is_none() {
         emit_active_attempt_error(
@@ -7102,19 +7108,20 @@ pub fn generate_inkling(
         presence_penalty,
         frequency_penalty,
     );
-    // The request contract of the speculative routes (DFlash 2, DSpark, the
-    // copy lane), the same on both loops.
-    let spec_request = inkling_spec_request(
-        temp,
+    let sampler = hipfire_runtime::sampler::SamplerConfig {
+        temperature: temp,
         top_p,
-        top_k,
-        min_p,
-        request_seed,
         repeat_penalty,
         repeat_window,
         presence_penalty,
         frequency_penalty,
-    );
+        blocked_tokens: Vec::new(),
+        top_k,
+        min_p,
+    };
+    // The request contract of the speculative routes (DFlash 2, DSpark, the
+    // copy lane), the same on both loops.
+    let spec_request = inkling_spec_request(&sampler, request_seed, cactus_delta);
     // G12: AR and speculative turns run on the engine loop when the flag is
     // set and the load admits them; a decline (nothing emitted) keeps the
     // loops below. Dispatch before `emit_generation_start` (`opened: false`)
@@ -7137,17 +7144,7 @@ pub fn generate_inkling(
             eos: eos_tok,
         };
         let request = crate::engine::run::Request {
-            sampler: hipfire_runtime::sampler::SamplerConfig {
-                temperature: temp,
-                top_p,
-                repeat_penalty,
-                repeat_window,
-                presence_penalty,
-                frequency_penalty,
-                blocked_tokens: Vec::new(),
-                top_k,
-                min_p,
-            },
+            sampler,
             max_tokens,
             seed: request_seed,
             opened: false,
@@ -7552,32 +7549,15 @@ pub(crate) fn inkling_spec_ar_reason(
     )
 }
 
-/// Build the Inkling engine request shared by its singleton and batch routes.
-#[allow(clippy::too_many_arguments)]
+/// Build the Inkling engine request shared by its singleton and batch routes
+/// ([`inkling_spec_config`]).
 pub(crate) fn inkling_spec_request(
-    temp: f32,
-    top_p: f32,
-    top_k: Option<u32>,
-    min_p: Option<f32>,
+    sampler: &hipfire_runtime::sampler::SamplerConfig,
     seed: u32,
-    repeat_penalty: f32,
-    repeat_window: usize,
-    presence_penalty: f32,
-    frequency_penalty: f32,
+    cactus_delta: f32,
 ) -> crate::engine::spec::SpecRequest {
     crate::engine::spec::SpecRequest {
-        config: SpecRequestConfig {
-            temp,
-            top_p,
-            top_k,
-            min_p: min_p.unwrap_or(0.0),
-            rng_seed: u64::from(seed),
-            repeat_penalty,
-            repeat_window,
-            presence_penalty,
-            frequency_penalty,
-            ..SpecRequestConfig::default()
-        },
+        config: inkling_spec_config(sampler, seed, cactus_delta),
         stamp: inkling_spec_engine_done,
     }
 }
@@ -7721,6 +7701,29 @@ impl InklingSpecReport {
         done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
         self.retire.write_done(done);
     }
+}
+
+/// The request contract of the Inkling speculative routes (DFlash 2, DSpark,
+/// the copy lane), the same on both loops: the request's sampler, seed and
+/// normalized CACTUS delta.
+pub(crate) fn inkling_spec_config(
+    sampler: &hipfire_runtime::sampler::SamplerConfig,
+    request_seed: u32,
+    cactus_delta: f32,
+) -> SpecRequestConfig {
+    SpecRequestConfig {
+        temp: sampler.temperature,
+        top_p: sampler.top_p,
+        top_k: sampler.top_k,
+        min_p: sampler.min_p.unwrap_or(0.0),
+        rng_seed: u64::from(request_seed),
+        repeat_penalty: sampler.repeat_penalty,
+        repeat_window: sampler.repeat_window,
+        presence_penalty: sampler.presence_penalty,
+        frequency_penalty: sampler.frequency_penalty,
+        ..SpecRequestConfig::default()
+    }
+    .with_cactus_delta(cactus_delta)
 }
 
 /// [`InklingSpecReport`] of a speculative Inkling request on the engine loop.

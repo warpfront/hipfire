@@ -1073,6 +1073,14 @@ pub trait Speculator {
         false
     }
 
+    /// Whether a sampled verify applies [`SpecRequestConfig::cactus_delta`]
+    /// through the shared CACTUS rule ([`crate::spec_sampling::verify_cactus_draft`]
+    /// or its dense twin). The engine loop does not speculate a request with
+    /// a delta on a drafter that returns `false`. Default `false`.
+    fn supports_cactus(&self) -> bool {
+        false
+    }
+
     /// Short, human-readable drafter identity for per-request debug output
     /// (e.g. "dspark", "mtp", "dflash", "ngram"). The daemon logs this at
     /// request end so it's unambiguous which drafter actually ran (several
@@ -1717,6 +1725,18 @@ impl Default for SpecRequestConfig {
 }
 
 impl SpecRequestConfig {
+    /// This config with the request's CACTUS delta, normalized once for every
+    /// builder (engine and legacy): it acts only on a sampled request
+    /// (`temp > 1e-6`) with a finite positive delta; any other delta is `0`.
+    pub fn with_cactus_delta(mut self, delta: f32) -> Self {
+        self.cactus_delta = if self.temp > 1e-6 && delta > 0.0 && delta.is_finite() {
+            delta
+        } else {
+            0.0
+        };
+        self
+    }
+
     /// Top-k truncation for verifiers where `0` disables it: absent and
     /// `Some(0)` both disable.
     pub fn top_k_cut(&self) -> usize {
@@ -2011,6 +2031,11 @@ pub trait MtpDrafter {
     /// Whether this drafter's verify is distribution-correct at temp>0 (so the
     /// daemon may route temp>0 requests through it). Default `false`.
     fn supports_temp_verify(&self) -> bool {
+        false
+    }
+
+    /// [`Speculator::supports_cactus`] for an MTP drafter. Default `false`.
+    fn supports_cactus(&self) -> bool {
         false
     }
 
@@ -2329,6 +2354,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     fn supports_temp_verify(&self) -> bool {
         self.arch.supports_temp_verify()
+    }
+
+    fn supports_cactus(&self) -> bool {
+        self.arch.supports_cactus()
     }
 
     fn configure_request(&mut self, cfg: SpecRequestConfig) {
@@ -3130,6 +3159,11 @@ mod tests {
             fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
                 self.line
             }
+
+            // HIPF-1724: the CACTUS capability is forwarded like the AR step.
+            fn supports_cactus(&self) -> bool {
+                self.sampled_ar
+            }
         }
 
         // A drafter without an AR step keeps the producer-owned floor: the
@@ -3141,6 +3175,7 @@ mod tests {
         });
         assert!(!plain.supports_ar_step());
         assert!(!plain.supports_sampled_ar_step());
+        assert!(!plain.supports_cactus());
         assert_eq!(plain.retire_break_even(), None);
         assert!(matches!(plain.floor_control(), FloorControl::Producer));
 
@@ -3158,6 +3193,7 @@ mod tests {
         });
         assert!(retiring.supports_ar_step());
         assert!(retiring.supports_sampled_ar_step());
+        assert!(retiring.supports_cactus());
         assert_eq!(retiring.retire_break_even(), Some(line));
         assert!(matches!(
             retiring.floor_control(),

@@ -1151,6 +1151,11 @@ impl Speculator for Dflash2Speculator {
         false
     }
 
+    /// Every sampled window verifies through [`accept_sampled_prefix`].
+    fn supports_cactus(&self) -> bool {
+        true
+    }
+
     fn configure_request(&mut self, cfg: SpecRequestConfig) {
         self.rng = SpecRng::new(cfg.rng_seed);
         // AR's own seeding of the host sampler stream (`sampler_rng_reset`):
@@ -1473,6 +1478,7 @@ impl Dflash2Speculator {
             drafts,
             &q,
             None,
+            self.request.cactus_delta,
             &mut self.rng,
             &mut SparseDist::default(),
             |row, out| {
@@ -2451,7 +2457,7 @@ mod tests {
         for _ in 0..n {
             let x = q[0].sample(rng.next_f32());
             let verdict =
-                accept_sampled_prefix(&[x], &q, None, &mut rng, &mut target, |row, out| {
+                accept_sampled_prefix(&[x], &q, None, 0.0, &mut rng, &mut target, |row, out| {
                     match row {
                         0 => out.set_entries(p),
                         _ => out.set_point_mass(7),
@@ -2520,7 +2526,7 @@ mod tests {
         let (mut first_a, mut ac, mut ad) = (0u64, 0u64, 0u64);
         for _ in 0..n {
             let verdict =
-                accept_sampled_prefix(&drafts, &q, None, &mut rng, &mut target, |row, out| {
+                accept_sampled_prefix(&drafts, &q, None, 0.0, &mut rng, &mut target, |row, out| {
                     match row {
                         0 => out.set_entries(p1),
                         _ => out.set_entries(p2(drafts[0])),
@@ -2843,15 +2849,22 @@ mod tests {
                 let depth = verify_depth(&confidence);
                 let drafts = &[x1, x2][..depth];
                 let q: Vec<SparseDist> = [dist(&q1), dist(&q2(x1))][..depth].to_vec();
-                let verdict =
-                    accept_sampled_prefix(drafts, &q, None, &mut rng, &mut target, |row, out| {
+                let verdict = accept_sampled_prefix(
+                    drafts,
+                    &q,
+                    None,
+                    0.0,
+                    &mut rng,
+                    &mut target,
+                    |row, out| {
                         match row {
                             0 => out.set_entries(p1),
                             _ => out.set_entries(p2(drafts[0])),
                         }
                         Ok(())
-                    })
-                    .unwrap();
+                    },
+                )
+                .unwrap();
                 let t1 = verdict.committed[0];
                 let t2 = match verdict.committed.get(1) {
                     Some(&t) => t,
@@ -3077,15 +3090,22 @@ mod tests {
                         apply_logit_policy_cpu(row, history.row(0), &cfg);
                     }
                 }
-                let verdict =
-                    accept_sampled_prefix(drafts, &q, None, &mut rng, &mut target, |row, out| {
+                let verdict = accept_sampled_prefix(
+                    drafts,
+                    &q,
+                    None,
+                    0.0,
+                    &mut rng,
+                    &mut target,
+                    |row, out| {
                         out.build_from_logits(
                             &logits[row * vocab..(row + 1) * vocab],
                             spec,
                             &mut scratch,
                         )
-                    })
-                    .unwrap();
+                    },
+                )
+                .unwrap();
                 let t1 = verdict.committed[0];
                 let t2 = match verdict.committed.get(1) {
                     Some(&t) => t,

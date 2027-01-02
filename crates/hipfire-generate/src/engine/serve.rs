@@ -1827,8 +1827,10 @@ fn speculative(
         ) {
             return Err(Some(reason.to_string()));
         }
+        let mut config = crate::dense::gemma4_spec_config(sampler, seed, false, cactus_delta);
+        super::spec::admit_cactus(&mut config, drafter).map_err(Some)?;
         return Ok(SpecRequest {
-            config: crate::dense::gemma4_spec_config(sampler, seed, false),
+            config,
             stamp: crate::dense::gemma4_spec_engine_done,
         });
     }
@@ -1848,17 +1850,9 @@ fn speculative(
                 "the speculative request may reach the last context row".into(),
             ));
         }
-        return Ok(crate::dense::inkling_spec_request(
-            sampler.temperature,
-            sampler.top_p,
-            sampler.top_k,
-            sampler.min_p,
-            seed,
-            sampler.repeat_penalty,
-            sampler.repeat_window,
-            sampler.presence_penalty,
-            sampler.frequency_penalty,
-        ));
+        let mut spec = crate::dense::inkling_spec_request(sampler, seed, cactus_delta);
+        super::spec::admit_cactus(&mut spec.config, drafter).map_err(Some)?;
+        return Ok(spec);
     }
 
     match route {
@@ -1871,7 +1865,7 @@ fn speculative(
                 return Err(Some(reason));
             }
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
-            let config = crate::qwen::qwen_spec_config(
+            let mut config = crate::qwen::qwen_spec_config(
                 m.arch_id,
                 false,
                 route == GenerationRoute::RaonSpec,
@@ -1880,14 +1874,9 @@ fn speculative(
                 sampler,
                 u64::from(seed),
                 stops,
-                // The Qwen3.5 DFlash request's CACTUS delta, as legacy
-                // `generate_spec` passes it (the selector refuses a nonzero one).
-                if route == GenerationRoute::QwenDflash {
-                    cactus_delta
-                } else {
-                    0.0
-                },
+                cactus_delta,
             );
+            super::spec::admit_cactus(&mut config, drafter).map_err(Some)?;
             if !crate::common::spec_ctx_request_fits(
                 prompt_len,
                 budget,
@@ -2401,6 +2390,8 @@ struct LaneFit {
     spec: bool,
     sampled: bool,
     seeded: bool,
+    /// The request keeps a CACTUS delta ([`super::spec::admit_cactus`]).
+    cactus: bool,
     penalties: bool,
     stops: WindowStops,
 }
@@ -2419,6 +2410,7 @@ impl LaneFit {
             spec: spec.is_some(),
             sampled: sampler.temperature > 0.0,
             seeded,
+            cactus: spec.is_some_and(|config| config.cactus_delta > 0.0),
             penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
             stops,
             ..LaneFit::default()
@@ -2444,6 +2436,9 @@ impl LaneFit {
             Some("the lanes do not continue a sampled window stream")
         } else if self.sampled && self.seeded && !self.seeded_sampled_windows {
             Some("the lanes do not continue a seeded sampled window stream")
+        } else if self.cactus {
+            // Lane windows run the greedy or the naive sampled accept: no draft law.
+            Some("lane windows apply no CACTUS acceptance")
         } else if self.penalties {
             Some("lane windows apply no penalties")
         } else if self.stops == WindowStops::Resident {
@@ -4985,8 +4980,8 @@ mod tests {
     }
 
     /// HIPF-1597: each rule alone keeps a speculative request resident; an
-    /// n-gram or CACTUS request the lane drafter declines never reaches its
-    /// park (where it would fail the request).
+    /// n-gram request the lane drafter declines or a CACTUS request (HIPF-1724)
+    /// never reaches its park (where it would fail the request).
     #[test]
     fn a_speculative_request_parks_only_when_every_rule_holds() {
         let parks = LaneFit {
@@ -5033,6 +5028,14 @@ mod tests {
                     sampled_windows: true,
                     seeded_sampled_windows: false,
                     seeded: true,
+                    ..sampled
+                },
+            ),
+            (
+                "cactus on sampled windows",
+                LaneFit {
+                    sampled_windows: true,
+                    cactus: true,
                     ..sampled
                 },
             ),
@@ -5408,6 +5411,44 @@ mod tests {
         }
     });
 
+    /// HIPF-1724: `LaneFit::of` reads the admitted delta: a sampled request
+    /// that otherwise parks on sampled lanes stays resident with a delta.
+    #[test]
+    fn lane_fit_keeps_a_cactus_request_resident() {
+        let sampled = SamplerConfig {
+            temperature: 0.7,
+            repeat_window: 0,
+            ..SamplerConfig::default()
+        };
+        let plain = hipfire_runtime::spec::SpecRequestConfig {
+            temp: 0.7,
+            ..Default::default()
+        };
+        let fit = LaneFit::of(
+            Some(&FullSampledLanes),
+            Some(&plain),
+            &sampled,
+            false,
+            WindowStops::Lane,
+        );
+        assert_eq!(fit.declined(), None);
+        let cactus = hipfire_runtime::spec::SpecRequestConfig {
+            cactus_delta: 0.5,
+            ..plain
+        };
+        let fit = LaneFit::of(
+            Some(&FullSampledLanes),
+            Some(&cactus),
+            &sampled,
+            false,
+            WindowStops::Lane,
+        );
+        assert_eq!(
+            fit.declined(),
+            Some("lane windows apply no CACTUS acceptance")
+        );
+    }
+
     #[test]
     fn lane_fit_asks_the_staged_lanes_for_the_request() {
         let greedy = SamplerConfig {
@@ -5571,10 +5612,12 @@ mod tests {
         }
     }
 
-    /// Legacy `generate_spec` passes the request's CACTUS delta to Qwen3.5
-    /// DFlash only.
+    /// HIPF-1724: every scheduler route passes the request's CACTUS delta to
+    /// `admit_cactus`: a greedy request clears it, a sampled one keeps it on a
+    /// drafter with the shared rule and does not speculate (`spec_to_ar`) on
+    /// one without it.
     #[test]
-    fn only_the_qwen35_dflash_route_passes_its_cactus_delta() {
+    fn every_scheduler_route_passes_its_cactus_delta_to_admit_cactus() {
         let model = LoadedModel::skeleton(
             5,
             Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
@@ -5585,32 +5628,59 @@ mod tests {
             None,
             None,
         );
-        let greedy = SamplerConfig {
-            temperature: 0.0,
+        let sampler = |temperature: f32| SamplerConfig {
+            temperature,
             repeat_window: 0,
             ..SamplerConfig::default()
         };
-        for (route, cactus) in [
-            (GenerationRoute::QwenDflash, 0.1),
-            (GenerationRoute::Qwen4Spec, 0.0),
-        ] {
-            let drafter = crate::engine::spec::NoDrafter;
-            let spec = speculative(
+        let run = |route, temperature, drafter: &dyn Speculator| {
+            speculative(
                 &model,
                 route,
                 None,
-                &greedy,
+                &sampler(temperature),
                 7,
                 8,
                 16,
                 false,
                 false,
                 "gfx1151",
-                Some(&drafter),
+                Some(drafter),
                 0.1,
             )
-            .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
-            assert_eq!(spec.config.cactus_delta, cactus, "{route:?}");
+        };
+        use crate::engine::spec::{CactusDrafter, NoDrafter, SampledNgram, SampledNgramCactus};
+        // Gemma 4 admits a sampled request only on a sampled `ngram` drafter
+        // without `HIPFIRE_GEMMA4_EAGLE` (`gemma4_spec_declines`).
+        // Inkling-2 admits a sampled request only on a draft that verifies sampled turns.
+        let cases: [(GenerationRoute, &dyn Speculator, &dyn Speculator); 4] = [
+            (GenerationRoute::QwenDflash, &NoDrafter, &CactusDrafter),
+            (GenerationRoute::Qwen4Spec, &NoDrafter, &CactusDrafter),
+            (
+                GenerationRoute::Gemma4Ar,
+                &SampledNgram,
+                &SampledNgramCactus,
+            ),
+            (
+                GenerationRoute::InklingAr,
+                &SampledNgram,
+                &SampledNgramCactus,
+            ),
+        ];
+        for (route, plain, cactus) in cases {
+            let greedy = run(route, 0.0, plain)
+                .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
+            assert_eq!(greedy.config.cactus_delta, 0.0, "{route:?}");
+            let kept = run(route, 0.7, cactus)
+                .unwrap_or_else(|declined| panic!("{route:?} declined: {declined:?}"));
+            assert_eq!(kept.config.cactus_delta, 0.1, "{route:?}");
+            let refused = run(route, 0.7, plain).err().flatten();
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|r| r.contains("does not apply CACTUS")),
+                "{route:?}: {refused:?}"
+            );
         }
     }
 

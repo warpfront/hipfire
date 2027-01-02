@@ -36,6 +36,23 @@ pub fn sampler(temp: f32, top_p: f32, top_k: Option<u32>) -> SamplerConfig {
     }
 }
 
+/// The speculative request config of a Glimmer engine request: [`sampler`]'s
+/// temperature, top-p and top-k, the seed and the request's CACTUS delta.
+pub fn spec_config(
+    sampler: &SamplerConfig,
+    request_seed: u32,
+    cactus_delta: f32,
+) -> hipfire_runtime::spec::SpecRequestConfig {
+    hipfire_runtime::spec::SpecRequestConfig {
+        temp: sampler.temperature,
+        top_p: sampler.top_p,
+        top_k: sampler.top_k,
+        rng_seed: request_seed as u64,
+        ..Default::default()
+    }
+    .with_cactus_delta(cactus_delta)
+}
+
 /// Muse Glimmer as `generate_muse_glimmer` speaks it, for one request.
 pub struct GlimmerWire {
     /// `glimmer_stop_set`: these ids end the turn uncommitted.

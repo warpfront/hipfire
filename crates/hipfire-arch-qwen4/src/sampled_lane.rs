@@ -607,11 +607,19 @@ impl LaneSampler {
         let policy = &params.policy;
         let history = &*history;
         let key = lane.key;
-        accept_sampled_prefix(drafts, qs, lane.eos, &mut rng.spec, target, |row, out| {
-            rows.row_logits(&key, row, host)?;
-            apply_logit_policy_cpu(host, history.row(row), policy);
-            out.build_from_logits(host, spec, scratch)
-        })
+        accept_sampled_prefix(
+            drafts,
+            qs,
+            lane.eos,
+            0.0,
+            &mut rng.spec,
+            target,
+            |row, out| {
+                rows.row_logits(&key, row, host)?;
+                apply_logit_policy_cpu(host, history.row(row), policy);
+                out.build_from_logits(host, spec, scratch)
+            },
+        )
     }
 
     /// Naive (SpecInfer) acceptance of one lane window on the lane's AR
@@ -1617,6 +1625,7 @@ mod tests {
                 &ref_drafts,
                 &qs,
                 eos,
+                0.0,
                 &mut ref_rng,
                 &mut target,
                 |row, out| {
