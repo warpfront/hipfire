@@ -3096,6 +3096,17 @@ fn engine_lane_request_eligible(
     m: &LoadedModel,
     route: GenerationRoute,
 ) -> bool {
+    engine_lane_request_eligible_with(msg, m, route, crate::engine::runs_on_engine_explicit(route))
+}
+
+/// [`engine_lane_request_eligible`]; `explicit`: the route runs on an
+/// explicit `engine` loop ([`crate::engine::runs_on_engine_explicit`]).
+fn engine_lane_request_eligible_with(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    route: GenerationRoute,
+    explicit: bool,
+) -> bool {
     let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
         return false;
     };
@@ -3111,7 +3122,12 @@ fn engine_lane_request_eligible(
     // Image requests take the scheduler only on a family that opts in, under
     // an explicit `engine` loop as the singleton vision route; that route
     // refuses `min_tokens`, so such a request stays out of the batch.
-    let images = engine_lanes_take_images(m, route) && !request_sets_min_tokens(msg);
+    let images = m
+        .state
+        .as_deref()
+        .is_some_and(|s| s.engine_lanes_take_images())
+        && explicit
+        && !request_sets_min_tokens(msg);
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
@@ -10016,5 +10032,91 @@ mod tests {
             (Some(11), 0.25, 96)
         );
         assert!(explicit_sampling(&serde_json::json!({"top_k": 11})));
+    }
+
+    // HIPF-2139: an image request takes a lane only on a family that opts in,
+    // under an explicit `engine` loop, without `min_tokens`; `null` and `[]`
+    // images are a text request.
+    #[test]
+    fn engine_lanes_admit_images_only_on_opt_in_explicit_engine() {
+        struct ImageLanesModel(bool);
+        impl hipfire_runtime::arch_model::ArchModel for ImageLanesModel {
+            fn dim(&self) -> usize {
+                64
+            }
+            fn n_layers(&self) -> usize {
+                1
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn arch_key(&self) -> &'static str {
+                "qwen3_5"
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![1]
+            }
+            fn engine_lanes_sampled(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn engine_lanes_take_images(&self) -> bool {
+                self.0
+            }
+            fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
+                None
+            }
+            fn free_gpu(self: Box<Self>, _gpu: &mut rdna_compute::Gpu) {}
+        }
+
+        let model = |opt_in| {
+            let mut model = LoadedModel::skeleton(
+                5,
+                hipfire_runtime::tokenizer::Tokenizer::from_hf_json(
+                    r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#,
+                )
+                .expect("test tokenizer"),
+                4096,
+                4096,
+                String::new(),
+                None,
+                None,
+            );
+            model.state = Some(Box::new(ImageLanesModel(opt_in)));
+            model
+        };
+        let text = serde_json::json!({"prompt": "hi", "temperature": 0.0});
+        let with = |fields: serde_json::Value| {
+            let mut request = text.clone();
+            for (key, value) in fields.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            request
+        };
+        let image = with(serde_json::json!({"images_base64": ["aGk="]}));
+        let image_min = with(serde_json::json!({"images_base64": ["aGk="], "min_tokens": 1}));
+        let no_images = [
+            with(serde_json::json!({"images_base64": null})),
+            with(serde_json::json!({"images_base64": []})),
+        ];
+        for opt_in in [false, true] {
+            for explicit in [false, true] {
+                let model = model(opt_in);
+                let eligible = |request: &serde_json::Value| {
+                    engine_lane_request_eligible_with(
+                        request,
+                        &model,
+                        GenerationRoute::QwenAr,
+                        explicit,
+                    )
+                };
+                let case = format!("opt_in={opt_in} explicit={explicit}");
+                assert!(eligible(&text), "{case}");
+                for request in &no_images {
+                    assert!(eligible(request), "{case} {request}");
+                }
+                assert_eq!(eligible(&image), opt_in && explicit, "{case}");
+                assert!(!eligible(&image_min), "{case}");
+            }
+        }
     }
 }

@@ -92,14 +92,22 @@ pub fn parse_generate_messages(
     Ok(Some(messages))
 }
 
-/// Whether a generate request carries an image on the wire: a file `image`, the
-/// legacy single `image_base64`, or the `images_base64` list. Every image
-/// request leaves the batch/lane routes for the singleton vision path, so each
-/// route that must refuse images asks this one question.
+/// Whether a generate request carries an image on the wire, by value as the
+/// daemon reads it: a string `image` (file) or `image_base64`, or an
+/// `images_base64` list that is not empty. `null` and `[]` carry none. A
+/// malformed `images_base64` counts as an image, so the image route refuses
+/// it as the daemon does. Each batch/lane route that must refuse images, or
+/// renders a family's image prompt, asks this one question.
 pub fn wire_has_image(msg: &serde_json::Value) -> bool {
-    msg.get("image").is_some()
-        || msg.get("image_base64").is_some()
-        || msg.get("images_base64").is_some()
+    use serde_json::Value;
+    let string = |key| msg.get(key).is_some_and(Value::is_string);
+    string("image")
+        || string("image_base64")
+        || match msg.get("images_base64") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(list)) => !list.is_empty(),
+            Some(_) => true,
+        }
 }
 
 /// Stateless prompt rendering for a batch lane, reusing the production
@@ -194,5 +202,24 @@ mod tests {
         assert_eq!(message_frames_effort(on, effort.as_deref()), None);
         let (on, effort) = qwen_jinja_reasoning(Some(false), Some("low"), 0);
         assert_eq!(message_frames_effort(on, effort.as_deref()), Some("none"));
+    }
+
+    // HIPF-2139 item 1: by value, as the daemon's `has_image`.
+    #[test]
+    fn wire_has_image_reads_values_not_fields() {
+        use serde_json::json;
+        for (msg, image) in [
+            (json!({}), false),
+            (json!({"images_base64": null}), false),
+            (json!({"images_base64": []}), false),
+            (json!({"image": null, "image_base64": null}), false),
+            (json!({"image": 5}), false),
+            (json!({"images_base64": ["aGk="]}), true),
+            (json!({"images_base64": [], "image_base64": "aGk="}), true),
+            (json!({"image": "/a.png"}), true),
+            (json!({"images_base64": "aGk="}), true),
+        ] {
+            assert_eq!(wire_has_image(&msg), image, "{msg}");
+        }
     }
 }

@@ -170,21 +170,16 @@ struct Live {
     fallback: Vec<(Fallback, String)>,
     /// An image request: its prompt's images, encoded at its begin.
     media: Option<LiveMedia>,
-    /// The image encode at its begin was cancelled or found an invalid
-    /// image: its terminal needs no rollback ([`Ctx::settle`]).
-    media_end: Option<MediaEnd>,
+    /// The image encode at its begin was cancelled ([`End::Aborted`]) or
+    /// found an invalid image (a `"validation"` [`End::Failed`]): its
+    /// terminal needs no rollback ([`Ctx::settle`]).
+    media_end: Option<End>,
 }
 
 /// An image request's expanded prompt and decoded images.
 struct LiveMedia {
     expanded: ExpandedPrompt,
     payloads: Vec<ImagePayload>,
-}
-
-/// How an image encode ended a request before its prompt ran.
-enum MediaEnd {
-    Cancelled,
-    Invalid(String),
 }
 
 impl Live {
@@ -1585,6 +1580,8 @@ fn admission_sampler(
 }
 
 /// Build the resident request run with the singleton route's sampling rules.
+/// Penalties see the generated tokens only on Raon and, as on the vision
+/// route, for an image request (`media`).
 fn request_run_for_route(
     route: GenerationRoute,
     prompt_len: usize,
@@ -1592,13 +1589,13 @@ fn request_run_for_route(
     budget: usize,
     sampler: SamplerConfig,
     seed: u32,
+    media: bool,
 ) -> RequestRun {
     RequestRun::new(prompt_len, reused, budget, sampler, seed)
         .with_route(route, seed)
-        .with_generated_only_penalties(matches!(
-            route,
-            GenerationRoute::RaonAr | GenerationRoute::RaonSpec
-        ))
+        .with_generated_only_penalties(
+            media || matches!(route, GenerationRoute::RaonAr | GenerationRoute::RaonSpec),
+        )
 }
 
 #[cfg(test)]
@@ -1696,18 +1693,39 @@ mod caller_tests {
     }
 
     #[test]
-    fn resident_raon_run_penalizes_generated_tokens_not_prompt_tokens() {
-        let mut run = request_run_for_route(GenerationRoute::RaonAr, 1, 0, 4, penalty_sampler(), 1);
+    fn resident_raon_and_image_runs_penalize_generated_tokens_not_prompt_tokens() {
+        let mut run = request_run_for_route(
+            GenerationRoute::RaonAr,
+            1,
+            0,
+            4,
+            penalty_sampler(),
+            1,
+            false,
+        );
         run.apply_prefill(1, Some(logits()), &[3]).unwrap();
         assert_eq!(run.next_work(), Work::Decode { token: Some(3) });
 
         run.apply_decode(Next::Logits(logits()), Verdict::Continue, &[], &[3, 3]);
         assert_eq!(run.next_work(), Work::Decode { token: Some(2) });
 
-        let mut other =
-            request_run_for_route(GenerationRoute::Qwen4Ar, 1, 0, 4, penalty_sampler(), 1);
-        other.apply_prefill(1, Some(logits()), &[3]).unwrap();
-        assert_eq!(other.next_work(), Work::Decode { token: Some(2) });
+        // The prompt token 3 is penalized (next 2) unless penalties see the
+        // generated tokens only (next 3): Raon, and every image request.
+        for (route, media, next) in [
+            (GenerationRoute::Qwen4Ar, false, 2),
+            (GenerationRoute::QwenAr, false, 2),
+            (GenerationRoute::QwenAr, true, 3),
+            (GenerationRoute::RaonAr, false, 3),
+            (GenerationRoute::RaonSpec, false, 3),
+        ] {
+            let mut other = request_run_for_route(route, 1, 0, 4, penalty_sampler(), 1, media);
+            other.apply_prefill(1, Some(logits()), &[3]).unwrap();
+            assert_eq!(
+                other.next_work(),
+                Work::Decode { token: Some(next) },
+                "{route:?} media={media}"
+            );
+        }
     }
 }
 
@@ -2108,58 +2126,53 @@ fn plan_resident_reuse(
 /// An image prompt's reuse and the encode of the images it leaves, before
 /// its state changes, as the singleton (`engine::run`) plans it: the estimate
 /// picks the images to encode, then a record may move onto the resident
-/// state; a move that changed the reuse encodes again. A cancel or an invalid
-/// image sets `media_end` (its terminal needs no rollback); `transfer_failed`
-/// holds a move that left state unattested.
+/// state; a move that changed the reuse encodes again. `encode` is the
+/// encode step at a reuse length ([`prepare_prefill_media`] on the lead
+/// device). A cancel or an invalid image sets `media_end` (its terminal needs
+/// no rollback); `transfer_failed` holds a move that left state unattested.
 #[allow(clippy::too_many_arguments)]
-fn plan_media(
+fn plan_media<G: ReuseGpus>(
     state: &mut dyn ArchModel,
     records: &mut Vec<LaneRecord>,
-    gpus: &mut Gpus,
-    stdout: &mut Stdout,
+    gpus: &mut G,
     prompt: &[u32],
-    mm: &LiveMedia,
-    id: &str,
-    aborted: &dyn Fn() -> bool,
-    media_end: &mut Option<MediaEnd>,
+    identity: &MediaIdentity,
+    media_end: &mut Option<End>,
     transfer_failed: &mut Option<String>,
+    mut encode: impl FnMut(&dyn ArchModel, &mut G, usize) -> MediaPrep,
 ) -> Result<(usize, PrefillMedia), String> {
-    let identity = &mm.expanded.media;
-    let mut encode =
-        |state: &dyn ArchModel, gpu: &mut rdna_compute::Gpu, reused| match prepare_prefill_media(
-            state,
-            gpu,
-            stdout,
-            &mm.expanded,
-            &mm.payloads,
-            reused,
-            id,
-            aborted,
-        ) {
-            MediaPrep::Ready(media) => Ok(*media),
-            MediaPrep::Aborted => {
-                *media_end = Some(MediaEnd::Cancelled);
-                Err("image encode cancelled".to_string())
-            }
-            MediaPrep::Validation(error) => {
-                *media_end = Some(MediaEnd::Invalid(error.clone()));
-                Err(error)
-            }
-            MediaPrep::DeviceError(error) => Err(error),
-        };
+    let mut encode = |state: &dyn ArchModel, gpus: &mut G, reused| match encode(state, gpus, reused)
+    {
+        MediaPrep::Ready(media) => Ok(*media),
+        MediaPrep::Aborted => {
+            *media_end = Some(End::Aborted);
+            Err("image encode cancelled".to_string())
+        }
+        MediaPrep::Validation(error) => {
+            *media_end = Some(End::Failed(error.clone(), "validation"));
+            Err(error)
+        }
+        MediaPrep::DeviceError(error) => Err(error),
+    };
+    // Only device embeddings need the device.
+    let free = |gpus: &mut G, media: PrefillMedia| {
+        if media.visual_embeds.is_some() {
+            media.free_gpu(gpus.lead());
+        }
+    };
     let estimate = peek_reuse_media(&*state, records, prompt, Some(identity), None);
-    let mut media = encode(&*state, &mut gpus.devices[0], estimate)?;
+    let mut media = encode(&*state, gpus, estimate)?;
     let reused =
         match plan_reuse_media_with_resume(state, records, gpus, prompt, Some(identity), None) {
             Ok((reused, _)) => reused,
             Err(error) => {
-                media.free_gpu(&mut gpus.devices[0]);
+                free(gpus, media);
                 return Err(transfer_failure(transfer_failed, error));
             }
         };
     if reused != estimate {
-        media.free_gpu(&mut gpus.devices[0]);
-        media = encode(&*state, &mut gpus.devices[0], reused)?;
+        free(gpus, media);
+        media = encode(&*state, gpus, reused)?;
     }
     Ok((reused, media))
 }
@@ -2175,14 +2188,22 @@ fn cancel_lane(
     media: &MediaIdentity,
 ) {
     match lanes.rewind_point(tag) {
-        Some(at) if lanes.keeps_records() && at < prompt.len() => records.push(LaneRecord {
-            tag,
-            required: at,
-            tokens: prompt[..at].to_vec(),
-            prompt_len: 0,
-            media: media.truncate_to(at),
-        }),
+        Some(at) if lanes.keeps_records() && at < prompt.len() => {
+            records.push(cancelled_record(tag, &prompt[..at], media))
+        }
         _ => lanes.free_lane(tag),
+    }
+}
+
+/// The record a cancelled request's lane keeps: the rows `kept` and the
+/// images among them.
+fn cancelled_record(tag: u64, kept: &[u32], media: &MediaIdentity) -> LaneRecord {
+    LaneRecord {
+        tag,
+        required: kept.len(),
+        tokens: kept.to_vec(),
+        prompt_len: 0,
+        media: media.truncate_to(kept.len()),
     }
 }
 
@@ -2599,13 +2620,7 @@ fn park_cancelled(
     }
     if lanes.rewind_point(tag).is_none() && ran.len() < prompt.len() {
         // Without a mark, keep only the prompt prefix that the park attested.
-        runner.records.push(LaneRecord {
-            tag,
-            required: ran.len(),
-            tokens: ran.to_vec(),
-            prompt_len: 0,
-            media: media.truncate_to(ran.len()),
-        });
+        runner.records.push(cancelled_record(tag, ran, media));
     } else {
         cancel_lane(lanes, &mut runner.records, tag, prompt, media);
     }
@@ -3028,23 +3043,7 @@ impl TickBatch for Ctx<'_> {
                 core.release_resident();
             }
             let retire = || self.sched.abort_lane(idx, &key, admission);
-            return match end {
-                MediaEnd::Cancelled => cancel(self.route, self.stdout, &key.id, 0, Ok(()), retire),
-                MediaEnd::Invalid(message) => {
-                    publish_terminal(self.stdout, retire, |out| {
-                        emit_generation_error(
-                            self.route,
-                            out,
-                            Some(&key.id),
-                            &message,
-                            "validation",
-                            false,
-                            true,
-                        );
-                    });
-                    Ok(())
-                }
-            };
+            return end.publish(self.route, self.stdout, &key.id, 0, Ok(()), retire);
         }
         let released = match place {
             Place::Resident => {
@@ -3298,13 +3297,22 @@ impl Batch for Ctx<'_> {
                     &mut *self.state,
                     &mut self.runner.records,
                     self.gpus,
-                    self.stdout,
                     prompt,
-                    mm,
-                    &key.id,
-                    &|| batch_check_abort(&key.id, key.attempt_id, admission),
+                    &mm.expanded.media,
                     &mut live.media_end,
                     &mut self.transfer_failure,
+                    |state, gpus, reused| {
+                        prepare_prefill_media(
+                            state,
+                            gpus.lead(),
+                            self.stdout,
+                            &mm.expanded,
+                            &mm.payloads,
+                            reused,
+                            &key.id,
+                            &|| batch_check_abort(&key.id, key.attempt_id, admission),
+                        )
+                    },
                 )?;
                 (reused, Some(media))
             }
@@ -3358,6 +3366,7 @@ impl Batch for Ctx<'_> {
                 budget,
                 live.sampler.clone(),
                 live.seed,
+                live.media.is_some(),
             )
             .with_drafting(plan.drafting(drafter)));
         }
@@ -3389,19 +3398,15 @@ impl Batch for Ctx<'_> {
             None => family.begin_prompt(self.gpus, &live.prompt, reused)?,
         }
         live.reused = reused;
-        let run = request_run_for_route(
+        Ok(request_run_for_route(
             self.route,
             live.prompt.len(),
             reused,
             budget,
             live.sampler.clone(),
             live.seed,
-        );
-        // Penalties see the generated tokens only, as on the vision route.
-        Ok(match live.media {
-            Some(_) => run.with_generated_only_penalties(true),
-            None => run,
-        })
+            live.media.is_some(),
+        ))
     }
 
     fn prefill_slice(
@@ -5123,6 +5128,192 @@ mod tests {
             self.1
         }
     });
+
+    /// Its cancelled requests' lanes rewind to `.0`.
+    struct RewindLanes(Option<usize>);
+    window_lanes!(RewindLanes {
+        fn rewind_point(&self, _: u64) -> Option<usize> {
+            self.0
+        }
+    });
+
+    /// One image row at each slot of `slots`.
+    fn image_rows(slots: &[usize]) -> MediaIdentity {
+        use hipfire_runtime::vision::{ImageFingerprint, MediaSlot};
+        MediaIdentity::new(
+            slots
+                .iter()
+                .map(|&slot_start| MediaSlot {
+                    fingerprint: ImageFingerprint::from_bytes(&[slot_start as u8]),
+                    slot_start,
+                    len: 1,
+                })
+                .collect(),
+        )
+    }
+
+    // HIPF-2139 item 2: a cancelled lane keeps only the images of its rows.
+    #[test]
+    fn cancelled_lane_record_keeps_the_images_of_its_rows() {
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let media = image_rows(&[1, 4]);
+        let mut records = Vec::new();
+        cancel_lane(&mut RewindLanes(Some(3)), &mut records, 7, &prompt, &media);
+        let [record] = &records[..] else {
+            panic!("one record, not {}", records.len());
+        };
+        assert_eq!((record.tag, record.required), (7, 3));
+        assert_eq!(record.tokens, [1, 2, 3]);
+        assert_eq!(record.media, image_rows(&[1]));
+        // `park_cancelled` keeps the attested prefix it ran.
+        let record = cancelled_record(8, &prompt[..4], &media);
+        assert_eq!((record.required, record.prompt_len), (4, 0));
+        assert_eq!(record.media, image_rows(&[1]));
+        for rewind in [None, Some(6)] {
+            let mut records = Vec::new();
+            cancel_lane(&mut RewindLanes(rewind), &mut records, 7, &prompt, &media);
+            assert!(records.is_empty(), "{rewind:?}");
+        }
+    }
+
+    /// The planner's device steps; each unpark fails: refused (the record
+    /// stays where it was) or transferred (state left unattested).
+    struct UnparkGpus {
+        refuse: bool,
+        unparks: usize,
+    }
+
+    impl ReuseGpus for UnparkGpus {
+        fn lead(&mut self) -> &mut rdna_compute::Gpu {
+            unreachable!("no CPU test frees device embeddings")
+        }
+        fn resume_eager(&mut self) -> Result<(), LaneTransferError> {
+            Ok(())
+        }
+        fn unpark(
+            &mut self,
+            _: &mut dyn MeshLanes,
+            _: u64,
+            _: &[u32],
+            _: Option<&mut dyn Speculator>,
+        ) -> Result<(), LaneTransferError> {
+            self.unparks += 1;
+            Err(match self.refuse {
+                true => LaneTransferError::Refused("no free lane".into()),
+                false => LaneTransferError::Transferred("unpark".into()),
+            })
+        }
+    }
+
+    struct PlannedImage {
+        result: Result<usize, String>,
+        /// The reuse length of each encode.
+        encodes: Vec<usize>,
+        media_end: Option<End>,
+        transfer_failed: Option<String>,
+        unparks: usize,
+        records: usize,
+    }
+
+    /// Plan `[1, 2, 3, 4]` (an image row at slot 2) on a resident state that
+    /// reuses 2 rows, beside a record of the image turn that continues 3 rows;
+    /// the encodes return `preps` in order.
+    fn plan_image(refuse: bool, preps: Vec<MediaPrep>) -> PlannedImage {
+        use crate::engine::spec::tests::UnparkFailsLanes;
+        let media = image_rows(&[2]);
+        let mut model = ReuseModel::new(None, 2);
+        model.lanes = Some(UnparkFailsLanes);
+        let mut records = vec![LaneRecord {
+            tag: 9,
+            required: 3,
+            tokens: vec![1, 2, 3],
+            prompt_len: 2,
+            media: media.clone(),
+        }];
+        let mut gpus = UnparkGpus { refuse, unparks: 0 };
+        let (mut media_end, mut transfer_failed) = (None, None);
+        let mut preps = preps.into_iter();
+        let mut encodes = Vec::new();
+        let result = plan_media(
+            &mut model,
+            &mut records,
+            &mut gpus,
+            &[1, 2, 3, 4],
+            &media,
+            &mut media_end,
+            &mut transfer_failed,
+            |_, _, reused| {
+                encodes.push(reused);
+                preps.next().expect("an encode per prep")
+            },
+        );
+        PlannedImage {
+            result: result.map(|(reused, prepared)| {
+                assert_eq!(prepared.identity, media);
+                reused
+            }),
+            encodes,
+            media_end,
+            transfer_failed,
+            unparks: gpus.unparks,
+            records: records.len(),
+        }
+    }
+
+    /// A ready encode of the image prompt.
+    fn ready() -> MediaPrep {
+        MediaPrep::Ready(Box::new(PrefillMedia {
+            plan: hipfire_runtime::vision::EmbedSplicePlan::new(Vec::new(), 0, 4, None).unwrap(),
+            visual_embeds: None,
+            identity: image_rows(&[2]),
+        }))
+    }
+
+    // HIPF-2139 item 2: the estimate takes the record's 3 rows; a refused move
+    // leaves the resident 2, so the images encode again at 2.
+    #[test]
+    fn refused_record_move_encodes_again_at_the_new_reuse() {
+        let planned = plan_image(true, vec![ready(), ready()]);
+        assert_eq!(planned.result, Ok(2));
+        assert_eq!(planned.encodes, [3, 2]);
+        assert_eq!((planned.unparks, planned.records), (1, 0));
+        assert!(planned.media_end.is_none() && planned.transfer_failed.is_none());
+    }
+
+    // A cancel or an invalid image sets the terminal that needs no rollback
+    // (`Ctx::settle`); a device error and an unattested move do not.
+    #[test]
+    fn image_encode_ends_set_media_end() {
+        let planned = plan_image(true, vec![MediaPrep::Aborted]);
+        assert_eq!(planned.result, Err("image encode cancelled".into()));
+        assert_eq!(planned.media_end, Some(End::Aborted));
+        assert_eq!(
+            (planned.encodes.len(), planned.unparks, planned.records),
+            (1, 0, 1),
+            "no record moves before the encode"
+        );
+        let planned = plan_image(true, vec![MediaPrep::Validation("bad image".into())]);
+        assert_eq!(planned.result, Err("bad image".into()));
+        assert_eq!(
+            planned.media_end,
+            Some(End::Failed("bad image".into(), "validation"))
+        );
+        assert_eq!((planned.unparks, planned.records), (0, 1));
+        // The encode again after a refused move.
+        let planned = plan_image(true, vec![ready(), MediaPrep::Aborted]);
+        assert_eq!(planned.encodes, [3, 2]);
+        assert_eq!(planned.media_end, Some(End::Aborted));
+        let planned = plan_image(true, vec![MediaPrep::DeviceError("oom".into())]);
+        assert_eq!(planned.result, Err("oom".into()));
+        assert!(planned.media_end.is_none());
+        let planned = plan_image(false, vec![ready()]);
+        assert_eq!(
+            planned.result,
+            Err("lane transfer left state unattested".into())
+        );
+        assert_eq!(planned.transfer_failed.as_deref(), Some("unpark"));
+        assert!(planned.media_end.is_none());
+    }
 
     #[test]
     fn equal_mark_needs_the_seal_grid() {
