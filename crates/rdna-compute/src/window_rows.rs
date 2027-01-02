@@ -12,11 +12,9 @@
 //! into blocks of at most 8 columns, HIPF-2273 round 2), each output element
 //! bitwise the singleton one-row C1 GEMV of that activation row
 //! (`gemv_mq4g256v2_multirow_r2`, the shipped C1 one-row GEMV on both cards). On gfx1201 one launch covers up to
-//! four matrices (the `WinParts` struct); on gfx1151 the launcher runs one
-//! single-matrix launch per part (HIPF-2273: the gfx1151 kernel reads each
-//! weight once per launch and applies it to all columns, which is where the
-//! window's weight-traffic win comes from; launch count is not the bottleneck
-//! there). No PeaceMaker object, and nothing in the default dispatch selects
+//! four matrices (the `WinParts` struct); on gfx1151 one launch covers all
+//! four parts too (HIPF-2273 round 3; rounds 1-2 launched once per part).
+//! No PeaceMaker object, and nothing in the default dispatch selects
 //! it. The arithmetic argument of each card's kernel is documented in its
 //! source (`kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1201.hip`,
 //! `kernels/src/gemv_mq4g256v2_rows_x4_window.gfx1151.hip`); the hardware
@@ -96,10 +94,9 @@ impl Gpu {
     /// 256-group, F32 `x [rows, k]` already rotated, F32 `y_p [rows, m_p]`).
     /// Exact gfx1201 (1..=8 rows) and gfx1151 (any positive width; the
     /// launcher chunks wider windows into blocks of at most 8 columns, each
-    /// chunk bitwise the r2 singleton rows). On gfx1201 one launch covers all
-    /// parts; on gfx1151 each part takes its own launch (the kernel is
-    /// single-matrix; every launch still reads its weights once for all
-    /// columns).
+    /// chunk bitwise the r2 singleton rows). On gfx1201 one launch covers
+    /// all parts; on gfx1151 one launch covers all parts too (HIPF-2273
+    /// round 3; rounds 1-2 launched once per part).
     pub fn gemv_mq4g256v2_rows_x4_window(
         &mut self,
         parts: [(&GpuTensor, &GpuTensor, usize); 4],
@@ -229,12 +226,19 @@ impl Gpu {
     }
 
     /// The gfx1151 arm of [`Self::gemv_mq4g256v2_rows_x4_window`] (HIPF-2273):
-    /// one single-matrix launch per part, grid `ceil(m/2)` waves of 32 lanes
-    /// (the singleton r2's grid), each wave applying its output row pair's
+    /// ONE launch covers all four parts, grid `sum_p ceil(m_p/2)` waves of
+    /// 32 lanes (one wave per output row pair of one part, the singleton
+    /// r2's grid summed over the parts), each wave applying its row pair's
     /// weights to all `rows` columns. Every output element is bitwise the
-    /// singleton `gemv_mq4g256v2_multirow_r2` row on that column. Widths above
-    /// [`WINDOW_ROWS_MAX`] chunk into blocks of at most that many columns
-    /// (HIPF-2273 round 2); each chunk recurses into this function.
+    /// singleton `gemv_mq4g256v2_multirow_r2` row on that column. Widths
+    /// above [`WINDOW_ROWS_MAX`] chunk into blocks of at most that many
+    /// columns (HIPF-2273 round 2); each chunk recurses into this
+    /// function. Round 3 (HIPF-2273): the launch covers all parts at once
+    /// and the kernel double-buffers the x tiles of the columns in a
+    /// register ring — the tile-efficiency levers of the PeaceMaker
+    /// `rows_x4` tile taken without its arithmetic (the round 1
+    /// attribution showed the sites are bound by per-column work, not by
+    /// weight loads).
     fn gemv_mq4g256v2_rows_x4_window_gfx1151(
         &mut self,
         parts: [(&GpuTensor, &GpuTensor, usize); 4],
@@ -319,44 +323,63 @@ impl Gpu {
         self.bind_thread()?;
         let symbol = WINDOW_ROWS_SYMBOLS_GFX1151[rows - 1];
         self.ensure_kernel(WINDOW_ROWS_MODULE_GFX1151, WINDOW_ROWS_SRC_GFX1151, symbol)?;
+        // One launch for all four parts (HIPF-2273 round 3): the kernel
+        // takes `WinParts { a[4], y[4], m[4] }` by value (80 B), then x and
+        // K, and routes each workgroup to its part from the cumulative
+        // row-pair counts. Grid.x sums the row pairs of all parts.
+        let a = parts.map(|(w, _, m)| {
+            if m == 0 {
+                std::ptr::null_mut()
+            } else {
+                w.buf.as_ptr()
+            }
+        });
+        let y = parts.map(|(_, y, m)| {
+            if m == 0 {
+                std::ptr::null_mut()
+            } else {
+                y.buf.as_ptr()
+            }
+        });
+        let m = parts.map(|(_, _, m)| m as i32);
+        #[repr(C)]
+        struct WinParts {
+            a: [*mut c_void; 4],
+            y: [*mut c_void; 4],
+            m: [i32; 4],
+        }
+        let wp = WinParts { a, y, m };
         let x_ptr = x.buf.as_ptr();
         let k_val = k as i32;
+        let blocks: usize = parts.iter().map(|&(_, _, m)| m.div_ceil(2)).sum();
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &k_val as *const _ as *mut c_void,
+        ];
         let timer = crate::profile::begin_timer(&self.hip, "gemv", symbol, bytes);
-        let mut result = Ok(());
-        for &(w, y, m) in &parts {
-            if m == 0 {
-                continue;
-            }
-            let a_ptr = w.buf.as_ptr();
-            let y_ptr = y.buf.as_ptr();
-            let m_val = m as i32;
-            let mut params: Vec<*mut c_void> = vec![
-                &a_ptr as *const _ as *mut c_void,
-                &x_ptr as *const _ as *mut c_void,
-                &y_ptr as *const _ as *mut c_void,
-                &m_val as *const _ as *mut c_void,
-                &k_val as *const _ as *mut c_void,
-            ];
-            result = self.launch_maybe_blob(
-                symbol,
-                [m.div_ceil(2) as u32, 1, 1],
-                [32, 1, 1],
-                0,
-                &mut params,
-                || {
-                    let mut b = hip_bridge::KernargBlob::new();
-                    b.push_ptr(a_ptr);
-                    b.push_ptr(x_ptr);
-                    b.push_ptr(y_ptr);
-                    b.push_i32(m_val);
-                    b.push_i32(k_val);
-                    b
-                },
-            );
-            if result.is_err() {
-                break;
-            }
-        }
+        let result = self.launch_maybe_blob(
+            symbol,
+            [blocks as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                for p in a {
+                    b.push_ptr(p);
+                }
+                for p in y {
+                    b.push_ptr(p);
+                }
+                for v in m {
+                    b.push_i32(v);
+                }
+                b.push_ptr(x_ptr);
+                b.push_i32(k_val);
+                b
+            },
+        );
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -555,6 +578,132 @@ mod tests {
                 }
             }
             gpu.free_tensor(w).expect("free weights");
+        }
+    }
+
+    /// HIPF-2273 round 3 hardware gate: ONE multi-part window launch (all
+    /// four parts at once, HIPF-2273 round 3) must equal, bit for bit, the
+    /// per-part per-column r2 singleton launches, at the widths N = 1, 5, 8
+    /// and the chunked width 13 (the launcher splits it into blocks of at
+    /// most 8 columns), over parts with different M (an unused m = 0 slot,
+    /// odd and even M, K with and without tail groups).
+    ///
+    /// Run on halo gfx1151:
+    /// `cargo test -p rdna-compute --release --lib window_rows::tests -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires a gfx1151 GPU and working HIP toolchain"]
+    fn window_gfx1151_multipart_is_bit_identical_to_r2_launches() {
+        let mut gpu = match crate::gpu_test::init() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skip: no usable GPU ({e:?})");
+                return;
+            }
+        };
+        if !gpu.arch_caps.is_gfx1151() {
+            eprintln!("skip: not gfx1151 (arch {})", gpu.arch);
+            return;
+        }
+        // (K, [m0, m1, m2, m3]): K = 2048 no tail, 2560 tail 2; odd and
+        // even M; an unused m = 0 slot in the middle and at the end.
+        let cases: [(usize, [usize; 4]); 2] =
+            [(2048, [48, 47, 0, 2304]), (2560, [3072, 0, 0, 6144])];
+        for &(k, ms) in &cases {
+            let mut ws: Vec<Option<GpuTensor>> = Vec::new();
+            for (i, &m) in ms.iter().enumerate() {
+                if m == 0 {
+                    ws.push(None);
+                    continue;
+                }
+                let w_bytes = synth_mq4v2(m, k, 0x5eed_1000 + i as u64 * 7 + k as u64);
+                let w = gpu
+                    .upload_raw(&w_bytes, &[w_bytes.len()])
+                    .expect("weight upload");
+                ws.push(Some(w));
+            }
+            for n in [1usize, 5, 8, 13] {
+                let mut x_host = Vec::with_capacity(n * k);
+                for c in 0..n {
+                    x_host.extend_from_slice(&synth_x(k, 0xa11c_e5ed + c as u64 * 131 + k as u64));
+                }
+                let x = gpu.upload_f32(&x_host, &[n * k]).expect("x upload");
+                let mut y_refs: Vec<Option<GpuTensor>> = Vec::new();
+                let mut y_wins: Vec<Option<GpuTensor>> = Vec::new();
+                for &m in ms.iter() {
+                    if m == 0 {
+                        y_refs.push(None);
+                        y_wins.push(None);
+                        continue;
+                    }
+                    let sentinel = |gpu: &mut Gpu| {
+                        let host = vec![f32::from_bits(0x7fc0_1234); n * m];
+                        gpu.upload_f32(&host, &[n * m]).expect("y upload")
+                    };
+                    y_refs.push(Some(sentinel(&mut gpu)));
+                    y_wins.push(Some(sentinel(&mut gpu)));
+                }
+                // Reference: per part, per column, one r2 singleton launch.
+                for (i, &m) in ms.iter().enumerate() {
+                    if m == 0 {
+                        continue;
+                    }
+                    let w = ws[i].as_ref().unwrap();
+                    for c in 0..n {
+                        let xc = x.sub_offset(c * k, k);
+                        let yc = y_refs[i].as_ref().unwrap().sub_offset(c * m, m);
+                        launch_r2(&mut gpu, w, &xc, &yc, m, k);
+                    }
+                }
+                // Candidate: ONE window launch over all four parts.
+                let null = gpu.alloc_tensor(&[1], DType::Raw).expect("null part");
+                let mut parts: [(&GpuTensor, &GpuTensor, usize); 4] = [(&null, &null, 0); 4];
+                for (i, &m) in ms.iter().enumerate() {
+                    if m == 0 {
+                        continue;
+                    }
+                    parts[i] = (ws[i].as_ref().unwrap(), y_wins[i].as_ref().unwrap(), m);
+                }
+                gpu.gemv_mq4g256v2_rows_x4_window(parts, &x, k, n)
+                    .expect("window launch");
+                gpu.hip.device_synchronize().expect("sync");
+                for (i, &m) in ms.iter().enumerate() {
+                    if m == 0 {
+                        continue;
+                    }
+                    let reference = gpu
+                        .download_f32(y_refs[i].as_ref().unwrap())
+                        .expect("ref download");
+                    let got = gpu
+                        .download_f32(y_wins[i].as_ref().unwrap())
+                        .expect("win download");
+                    assert!(
+                        reference.iter().all(|v| v.is_finite())
+                            && reference.iter().any(|v| *v != 0.0),
+                        "K {k} part {i} m {m} N {n}: incumbent r2 output not finite/nonzero"
+                    );
+                    let differing = reference
+                        .iter()
+                        .zip(&got)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        differing, 0,
+                        "K {k} part {i} m {m} N {n}: window differs from the r2 rows in {differing} outputs"
+                    );
+                }
+                gpu.free_tensor(x).expect("free");
+                gpu.free_tensor(null).expect("free");
+                for i in 0..4 {
+                    if ms[i] == 0 {
+                        continue;
+                    }
+                    gpu.free_tensor(y_refs[i].take().unwrap()).expect("free");
+                    gpu.free_tensor(y_wins[i].take().unwrap()).expect("free");
+                }
+            }
+            for w in ws.into_iter().flatten() {
+                gpu.free_tensor(w).expect("free weights");
+            }
         }
     }
 }
