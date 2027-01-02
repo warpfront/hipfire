@@ -375,6 +375,10 @@ def doc_rows(text: str, cols: int) -> dict[str, str]:
     return rows
 
 
+def count_line(block_text: str) -> str | None:
+    return next((l for l in block_text.splitlines() if l.startswith("**Count:**")), None)
+
+
 def main() -> int:
     write = "--write" in sys.argv[1:]
     fields = schema_fields()
@@ -408,6 +412,8 @@ def main() -> int:
         want_count = f"**Count:** {len(env_statuses)}"
         if want_count not in env_text[eb:ee].splitlines():
             errors.append(f"(b) docs/env-vars.md inventory: count line is not {want_count!r}")
+        if count_line(cfg_text[cb:ce]) != count_line(cfg_new):
+            errors.append(f"(b) docs/CONFIG.md Count: doc={count_line(cfg_text[cb:ce])!r} derived={count_line(cfg_new)!r}")
     for name, status in env_statuses.items():
         if status.split(";")[0] not in STATUSES:
             errors.append(f"(b) {name}: unknown lifecycle status {status!r}")
