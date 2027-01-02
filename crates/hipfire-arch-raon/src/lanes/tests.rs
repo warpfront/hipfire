@@ -185,13 +185,16 @@ fn singleton_window(
     let all_logits = bundle
         .verify_block_logits(gpu, block, position, scratch, Some(&mut features))
         .expect("singleton verify");
-    // Singleton restore invalidates the whole suffix. Packed rollback retains
-    // the verified prefix, so take its expected bytes before the restore.
+    // Singleton restore invalidates the whole suffix. Packed Recurrence
+    // rollback retains the verified prefix, so save its expected bytes before
+    // the restore. Replay restores the pre-window snapshot and replays the
+    // kept rows, so its expected mirror is the post-Replay planes, not the
+    // verify bytes (HIPF-2071 S1).
     let mode = bundle
         .dflash_rollback_mode(gpu)
         .expect("singleton rollback mode");
     let valid = bundle.state.mirror_valid_rows().min(position + keep);
-    let mirror = mirror_prefix(gpu, &bundle.state, valid);
+    let saved = mirror_prefix(gpu, &bundle.state, valid);
     bundle
         .commit_prefix(gpu, block, keep - 1, position, scratch)
         .expect("singleton verify rollback");
@@ -205,10 +208,15 @@ fn singleton_window(
         restored,
         "singleton watermark"
     );
+    let mirror = if mode == RollbackMode::Recurrence {
+        Some(saved)
+    } else {
+        None
+    };
     OracleWindow {
         all_logits,
         features,
-        state: state_with_mirror(gpu, &bundle.state, Some(mirror)),
+        state: state_with_mirror(gpu, &bundle.state, mirror),
     }
 }
 

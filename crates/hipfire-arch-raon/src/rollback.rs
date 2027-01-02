@@ -513,5 +513,9 @@ mod tests {
         assert!(validate_lane_rollbacks(&[(0, 5, 2, 1)], &spans).is_err());
         assert!(validate_lane_rollbacks(&[(0, 2, 3, 4)], &spans).is_err());
         assert!(validate_lane_rollbacks(&[kept[0], kept[0]], &spans).is_err());
+        // A kept row whose (lane, row0, block_len) matches no span is refused
+        // even when the lane and the length each appear in some span
+        // (HIPF-2071 S2).
+        assert!(validate_lane_rollbacks(&[(1, 0, 2, 1)], &[(0, 0, 3), (1, 3, 2)]).is_err());
     }
 }

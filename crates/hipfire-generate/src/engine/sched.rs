@@ -2474,8 +2474,18 @@ mod tests {
             (4, [2, 2], None),
             (6, [3, 3], Some([2, 2])),
             (8, [4, 4], None),
+            // Row-budget boundaries for two window lanes. At 10 each lane's
+            // share reaches five rows (one seed + four drafts), killing a
+            // draft cap at three (HIPF-2071 S3). At 32 the share reaches
+            // sixteen rows per lane — the Raon DFlash2 block width, one seed
+            // plus fifteen drafts — pinning it (HIPF-2231 S2, HIPF-2242 N2;
+            // the HIPF-2071 text said five, which was wrong). The fake has no
+            // block; the case pins the row share.
+            (10, [5, 5], None),
+            (32, [16, 16], None),
         ] {
             let mut b = fake(&[vec![1, 2], vec![3, 4]], 2, 2);
+            b.budget = b.budget.max(budget);
             b.row_budget = budget;
             b.sampled.clear();
             b.spec = vec![0, 1];
