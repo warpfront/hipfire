@@ -959,6 +959,20 @@ pub struct DflashCbVerifyLane<'a> {
     pub draft: &'a DflashCbDraft,
 }
 
+/// Row cap of one packed lane verify chunk of [`dflash_cb_verify`] on a
+/// BT2-admitted target (every projection MQ4G256V2, which excludes MoE, and
+/// [`rdna_compute::gemm::mq4v2_bt2_window`] for `arch`): the BT2 window end,
+/// so no chunk lands in the 33..=95 one-tile window (HIPF-1670). `None`
+/// elsewhere: chunks fill the full pack cap. These are the targets whose
+/// lanes beat serial windows, so `generation.engine_loop = auto` admits a
+/// Qwen3.5 DFlash load only where this is `Some`.
+pub fn dflash_lane_chunk_cap(arch: &str, weights: &Qwen35Weights) -> Option<usize> {
+    if !multi_chunk_all_mq4g256v2(weights) {
+        return None;
+    }
+    rdna_compute::gemm::mq4v2_bt2_window(arch, 4).map(|window| *window.end())
+}
+
 /// Verify phase over drafted lanes: the pre-verify DeltaNet state of each
 /// lane is preserved (right after its draft, as the singleton) either by a
 /// SAVE copy into its `target_snap` or, on an admitted chunk, by the
@@ -1004,17 +1018,10 @@ pub fn dflash_cb_verify(
     // Effective packing cap: the scratch capacity, held to the product cap
     // unless the wide exact route is admitted for this target.
     let pack_cap = multi_chunk_pack_cap(gpu, weights, config, cb.max_rows);
-    // HIPF-1670: on a BT2-admitted target cap each chunk's row SUM at the BT2
-    // window end (32 rows) so no chunk lands in the 33..=95 one-tile window.
-    // The dtype guard establishes MQ4V2 (bits = 4); the arch/flag/window
-    // condition itself is the shared rdna-compute predicate. The lane bound
-    // above keeps the full pack_cap, and wide caps (64..=128) never see the
-    // window (not exact gfx1151), so they keep first-fit at the full cap.
-    let chunk_cap = if multi_chunk_all_mq4g256v2(weights) {
-        rdna_compute::gemm::mq4v2_bt2_window(gpu, 4).map_or(pack_cap, |w| pack_cap.min(*w.end()))
-    } else {
-        pack_cap
-    };
+    // HIPF-1670: a BT2-admitted target caps each chunk's row SUM at the BT2
+    // window end; the lane bound above keeps the full pack_cap.
+    let chunk_cap =
+        dflash_lane_chunk_cap(&gpu.arch, weights).map_or(pack_cap, |rows| pack_cap.min(rows));
     cb.rows.clear();
     for (i, lane) in lanes.iter().enumerate() {
         let b = lane.draft.verify_tokens.len();

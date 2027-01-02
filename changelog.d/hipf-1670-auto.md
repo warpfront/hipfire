@@ -1,0 +1,3 @@
+### Engine loop: Qwen3.5 DFlash lanes under auto
+
+- **Changed: `generation.engine_loop = "auto"` runs a Qwen3.5 DFlash load with continuous-batching speculative lanes on the engine loop on gfx1151 (HIPF-1670).** The load must stage the lanes (`serve.vmm_batch` with `continuous_batch_size` of 2 or more and `serve.batch_spec`), and every target projection must be MQ4G256V2, for example `qwen3.8-27b.mq4-xts`. These lanes take the 32-row BT2 chunk cap and are faster than legacy at k=2..4 with tau equal to legacy. A DFlash load without lanes (the default `hipfire serve` and `hipfire run`), over another target format, with `HIPFIRE_MQ4V2_GFX1151_BT2=0`, on another arch or on a MoE target keeps the legacy loop under `auto`.

@@ -288,10 +288,13 @@ fn auto_loop_for_load(load: Option<AutoLoopLoad<'_>>, gpu_arch: &str) -> bool {
     })
 }
 
+/// `dflash_lanes`: the load stages continuous-batching speculative window
+/// lanes, the only DFlash route whose gate passed ([`qwen35_auto_text`]).
 fn auto_loop_for_model(
     model: Option<&hipfire_loader::LoadedModel>,
     gpu_arch: &str,
     continuous_batch_size: usize,
+    dflash_lanes: bool,
 ) -> bool {
     auto_loop_for_load(
         model.map(|m| AutoLoopLoad {
@@ -332,6 +335,11 @@ fn auto_loop_for_model(
                 m.pp <= 1 && m.ep.is_none(),
                 m.vision_weights().is_some(),
                 m.speculator.as_ref().map(|s| s.name()),
+                dflash_lanes
+                    && m.qwen35().is_some_and(|b| {
+                        hipfire_arch_qwen35::dflash_cb::dflash_lane_chunk_cap(gpu_arch, &b.weights)
+                            .is_some()
+                    }),
             ),
         }),
         gpu_arch,
@@ -344,11 +352,13 @@ fn select_auto_loop(
     model: Option<&hipfire_loader::LoadedModel>,
     gpu_arch: &str,
     continuous_batch_size: usize,
+    dflash_lanes: bool,
 ) {
     hipfire_runtime::config::set_engine_loop_auto(auto_loop_for_model(
         model,
         gpu_arch,
         continuous_batch_size,
+        dflash_lanes,
     ));
 }
 
@@ -390,18 +400,30 @@ fn lfm2_auto_text(
         && hipfire_arch_lfm2moe::engine_auto_formats_supported(cfg, weights).is_ok()
 }
 
-/// Whether `auto` runs a Qwen3.5 load's text routes (AR, MTP) on the engine:
-/// single device, no vision tower, no drafter or the MTP drafter. A DFlash
-/// load stays on legacy: its window lanes verify slower than serial windows
-/// on gfx1151 (HIPF-1597). Image turns of a VL load stay on legacy until
-/// their own gate passes (HIPF-1288).
+/// Whether `auto` runs a Qwen3.5 load's text routes on the engine: single
+/// device, no vision tower, and no drafter, the MTP drafter, or a DFlash
+/// drafter whose continuous-batching window lanes beat serial windows
+/// (`dflash_lanes_win`: the load stages lanes and the BT2 chunk cap of
+/// `dflash_cb::dflash_lane_chunk_cap` applies, HIPF-1670). Every other DFlash
+/// load stays on legacy: without lanes the engine singleton gains nothing, and
+/// lanes over other targets verify slower than serial windows (HIPF-1597).
+/// Image turns of a VL load stay on legacy until their own gate passes
+/// (HIPF-1288).
 fn qwen35_auto_text(
     is_qwen35: bool,
     single_device: bool,
     vision: bool,
     drafter: Option<&str>,
+    dflash_lanes_win: bool,
 ) -> bool {
-    is_qwen35 && single_device && !vision && drafter.is_none_or(|name| name == "mtp")
+    is_qwen35
+        && single_device
+        && !vision
+        && match drafter {
+            None | Some("mtp") => true,
+            Some("dflash") => dflash_lanes_win,
+            Some(_) => false,
+        }
 }
 
 /// Whether `auto` runs a Muse Glimmer (arch 14) load on the engine: the AR
@@ -437,8 +459,8 @@ fn glimmer_auto_ar(
 /// route on gfx1151 (HIPF-1285; `deepseek4_ar`). Qwen4-35B-A3B joins only
 /// on gfx1151 after the single-device route check. Qwen2 AR (carrier opt-in, no
 /// speculator) and dots-ocr text AR join in HIPF-1047. Images require explicit `engine`.
-/// Qwen3.5 text AR and MTP join on gfx1151 only, where their gates ran; a DFlash
-/// load keeps its own loop, its lanes slower than legacy there (HIPF-1597).
+/// Qwen3.5 text AR, MTP and DFlash on all-MQ4G256V2 dense targets join on gfx1151
+/// only, where their gates ran; other DFlash loads keep their own loop (HIPF-1670).
 /// Muse Glimmer AR joins on gfx1151 only (HIPF-1287, lanes HIPF-1395); a
 /// DFlash load does not ([`glimmer_auto_ar`]).
 #[allow(clippy::too_many_arguments)]
@@ -474,9 +496,10 @@ fn qwen4_35b_auto_route(
     pp == 1 && !ep && continuous_batch_size == 1 && matches!(drafter, None | Some("dflash2"))
 }
 
-/// Decide the newly loaded model's loop ([`select_auto_loop`]), configure
-/// `gpu.replay` for it and record whether the load's engine lanes must be
-/// declined to the legacy batch driver. A retained
+/// Decide the newly loaded model's loop ([`select_auto_loop`];
+/// `batched_spec_lanes`: the load stages continuous-batching speculative
+/// lanes), configure `gpu.replay` for it and record whether the load's
+/// engine lanes must be declined to the legacy batch driver. A retained
 /// default (automatic or explicit) stays armed on the engine loop: a Single
 /// Qwen4 decode records and replays it as on the legacy loop, and lanes and
 /// verify windows run HIP beside it.
@@ -487,10 +510,16 @@ pub fn configure_load_replay_and_lanes(
     drafter_label: &str,
     redline_default: bool,
     continuous_batch_size: usize,
+    batched_spec_lanes: bool,
 ) {
     // A Glimmer drafter lives on its bundle; the engine drives it as a speculator.
     glimmer_spec::attach(m, gpu);
-    select_auto_loop(Some(m), &gpu.arch, continuous_batch_size);
+    select_auto_loop(
+        Some(m),
+        &gpu.arch,
+        continuous_batch_size,
+        batched_spec_lanes,
+    );
     if gpu.replay.configure_model_default(redline_default) && redline_default {
         eprintln!(
             "[redline] enabling fail-closed retained default on {} \
@@ -2082,37 +2111,37 @@ mod tests {
         let mistral_or_llama = make_model(0, false);
         let dense_qwen3 = make_model(1, false);
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151", 4);
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 4, false);
         assert!(
             auto_cfg.effective_engine_loop(),
             "Qwen2 AR must set engine_loop auto to true"
         );
 
-        select_auto_loop(Some(&qwen2_spec), "gfx1151", 4);
+        select_auto_loop(Some(&qwen2_spec), "gfx1151", 4, false);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Qwen2 with speculator must set engine_loop auto to false"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1, false);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&mistral_or_llama), "gfx1151", 1);
+        select_auto_loop(Some(&mistral_or_llama), "gfx1151", 1, false);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "Mistral/LLaMA (arch 0) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1, false);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(Some(&dense_qwen3), "gfx1151", 1);
+        select_auto_loop(Some(&dense_qwen3), "gfx1151", 1, false);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "dense Qwen3 (arch 1) must keep legacy under auto"
         );
 
-        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1);
+        select_auto_loop(Some(&qwen2_ar), "gfx1151", 1, false);
         assert!(auto_cfg.effective_engine_loop());
-        select_auto_loop(None, "gfx1151", 1);
+        select_auto_loop(None, "gfx1151", 1, false);
         assert!(
             !auto_cfg.effective_engine_loop(),
             "None model must clear engine_loop auto to false"
@@ -2788,22 +2817,36 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_auto_takes_single_device_ar_and_mtp_text_loads_only() {
+    fn qwen35_auto_takes_single_device_ar_mtp_and_winning_dflash_text_loads_only() {
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenAr));
         assert!(ENGINE_ROUTES.contains(&crate::ar::GenerationRoute::QwenDflash));
-        assert!(qwen35_auto_text(true, true, false, None), "AR");
-        assert!(qwen35_auto_text(true, true, false, Some("mtp")), "MTP");
+        assert!(qwen35_auto_text(true, true, false, None, false), "AR");
         assert!(
-            !qwen35_auto_text(true, true, false, Some("dflash")),
-            "DFlash"
+            qwen35_auto_text(true, true, false, Some("mtp"), false),
+            "MTP"
         );
         assert!(
-            !qwen35_auto_text(true, false, false, None),
+            qwen35_auto_text(true, true, false, Some("dflash"), true),
+            "DFlash on a BT2-capped target"
+        );
+        assert!(
+            !qwen35_auto_text(true, true, false, Some("dflash"), false),
+            "DFlash on any other target"
+        );
+        assert!(
+            !qwen35_auto_text(true, true, false, Some("ngram"), true),
+            "another drafter"
+        );
+        assert!(
+            !qwen35_auto_text(true, false, false, Some("dflash"), true),
             "PP or dense TP"
         );
-        assert!(!qwen35_auto_text(true, true, true, None), "vision tower");
         assert!(
-            !qwen35_auto_text(false, true, false, None),
+            !qwen35_auto_text(true, true, true, Some("dflash"), true),
+            "vision tower"
+        );
+        assert!(
+            !qwen35_auto_text(false, true, false, None, true),
             "another family"
         );
     }
