@@ -156,28 +156,38 @@ pub fn dflash_iu4_verify_admitted(
 
 /// The target half of [`multi_chunk_wide_admitted`] (also the dense-target
 /// half of the PM FP8 verify admission, `prefill::fp8_verify_target`).
+/// Every trunk projection of this target is uniform MQ4G256V2 — the dtype
+/// the HIPF-1670 BT2 tiles serve (4-bit). Used to scope the 32-row chunk cap
+/// to targets whose projections actually take the BT2 route; the BT2
+/// arch/flag/window condition itself lives in
+/// [`rdna_compute::gemm::mq4v2_bt2_window`].
+pub(crate) fn multi_chunk_all_mq4g256v2(weights: &Qwen35Weights) -> bool {
+    use rdna_compute::DType::MQ4G256V2;
+    weights.output.gpu_dtype == MQ4G256V2
+        && weights.layers.iter().all(|l| match l {
+            LayerWeights::DeltaNet(d) => [
+                &d.wqkv, &d.wz, &d.w_alpha, &d.w_beta, &d.wo, &d.w_gate, &d.w_up, &d.w_down,
+            ]
+            .iter()
+            .all(|w| w.gpu_dtype == MQ4G256V2),
+            LayerWeights::FullAttn(f) => {
+                [&f.wq, &f.wk, &f.wv, &f.wo, &f.w_gate, &f.w_up, &f.w_down]
+                    .iter()
+                    .all(|w| w.gpu_dtype == MQ4G256V2)
+            }
+            _ => false,
+        })
+}
+
 pub(crate) fn multi_chunk_dense_mq4v2_target(
     weights: &Qwen35Weights,
     config: &Qwen35Config,
 ) -> bool {
-    use rdna_compute::DType::MQ4G256V2;
     config.num_experts == 0
-        && weights.output.gpu_dtype == MQ4G256V2
+        && multi_chunk_all_mq4g256v2(weights)
         && weights.layers.iter().all(|l| match l {
-            LayerWeights::DeltaNet(d) => {
-                d.w_down.k == config.hidden_dim
-                    && [
-                        &d.wqkv, &d.wz, &d.w_alpha, &d.w_beta, &d.wo, &d.w_gate, &d.w_up, &d.w_down,
-                    ]
-                    .iter()
-                    .all(|w| w.gpu_dtype == MQ4G256V2)
-            }
-            LayerWeights::FullAttn(f) => {
-                f.w_down.k == config.hidden_dim
-                    && [&f.wq, &f.wk, &f.wv, &f.wo, &f.w_gate, &f.w_up, &f.w_down]
-                        .iter()
-                        .all(|w| w.gpu_dtype == MQ4G256V2)
-            }
+            LayerWeights::DeltaNet(d) => d.w_down.k == config.hidden_dim,
+            LayerWeights::FullAttn(f) => f.w_down.k == config.hidden_dim,
             _ => false,
         })
 }
@@ -243,14 +253,36 @@ fn scratch_rows_for(wide_admitted: bool, requested: usize) -> usize {
 /// (64 + 64) at cap 64 and `[0..8]` (one 128-row chunk) at cap 128. Errors
 /// (leaving `out` empty) when a lane has fewer than [`MIN_BATCH`] rows or more
 /// rows than one chunk or one request can hold.
+///
+/// This is first-fit at the caller's cap; callers that need a smaller chunk
+/// sum cap than the lane bound (the HIPF-1670 32-row cap on BT2-admitted
+/// targets) use [`pack_whole_lanes_with_cap`].
 pub fn pack_whole_lanes(
     rows: &[usize],
     max_rows: usize,
     out: &mut Vec<std::ops::Range<usize>>,
 ) -> Result<(), String> {
+    pack_whole_lanes_with_cap(rows, max_rows, max_rows.min(MULTI_CHUNK_MAX_ROWS), out)
+}
+
+/// First-fit whole-lane packing with independent lane and chunk bounds:
+/// `max_rows` bounds each LANE (clamped to [`MULTI_CHUNK_MAX_LANE_ROWS`]) and
+/// `chunk_rows` bounds each chunk's row SUM (clamped to
+/// [`MULTI_CHUNK_MAX_ROWS`]). `chunk_rows` may be smaller than the lane
+/// bound — a lane larger than `chunk_rows` gets its own chunk rather than
+/// being refused or split (HIPF-1670: on BT2-admitted targets the chunk sum
+/// is capped at the BT2 window end, 32 rows, while lanes keep the 63-row
+/// bound). With `chunk_rows >= min(max_rows, MULTI_CHUNK_MAX_LANE_ROWS)` this
+/// is exactly [`pack_whole_lanes`].
+pub fn pack_whole_lanes_with_cap(
+    rows: &[usize],
+    max_rows: usize,
+    chunk_rows: usize,
+    out: &mut Vec<std::ops::Range<usize>>,
+) -> Result<(), String> {
     out.clear();
-    let cap = max_rows.min(MULTI_CHUNK_MAX_ROWS);
-    let lane_cap = cap.min(MULTI_CHUNK_MAX_LANE_ROWS);
+    let lane_cap = max_rows.min(MULTI_CHUNK_MAX_LANE_ROWS);
+    let cap = chunk_rows.min(MULTI_CHUNK_MAX_ROWS);
     let mut start = 0usize;
     let mut acc = 0usize;
     for (i, &n) in rows.iter().enumerate() {
@@ -259,6 +291,16 @@ pub fn pack_whole_lanes(
             return Err(format!(
                 "pack_whole_lanes: lane {i} has {n} rows, outside {MIN_BATCH}..={lane_cap}"
             ));
+        }
+        if n > cap {
+            // Lane larger than the chunk cap: it gets its own chunk.
+            if acc > 0 {
+                out.push(start..i);
+            }
+            out.push(i..i + 1);
+            start = i + 1;
+            acc = 0;
+            continue;
         }
         if acc + n > cap {
             out.push(start..i);
@@ -2015,8 +2057,8 @@ pub fn forward_prefill_batch_multi(
 #[cfg(test)]
 mod pack_tests {
     use super::{
-        multi_chunk_wide_route, pack_whole_lanes, scratch_rows_for, split_lane_projections,
-        MULTI_CHUNK_MAX_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS,
+        multi_chunk_wide_route, pack_whole_lanes, pack_whole_lanes_with_cap, scratch_rows_for,
+        split_lane_projections, MULTI_CHUNK_MAX_ROWS, MULTI_CHUNK_PRODUCT_MAX_ROWS,
     };
     use rdna_compute::FeatureFlags;
 
@@ -2108,6 +2150,43 @@ mod pack_tests {
         let mut out = Vec::new();
         pack_whole_lanes(rows, cap, &mut out).expect("packs");
         out
+    }
+
+    fn pack_capped(
+        rows: &[usize],
+        max_rows: usize,
+        chunk_rows: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        pack_whole_lanes_with_cap(rows, max_rows, chunk_rows, &mut out).expect("packs");
+        out
+    }
+
+    #[test]
+    fn bt2_chunk_cap_keeps_chunks_out_of_the_one_tile_window() {
+        // C3 block 16 at the 32-row chunk cap: [48] -> [32,16].
+        assert_eq!(pack_capped(&[16; 3], 63, 32), vec![0..2, 2..3]);
+        // C4 block 16: first-fit at 32 already gives [32,32].
+        assert_eq!(pack_capped(&[16; 4], 63, 32), vec![0..2, 2..4]);
+        // C8 block 8: [56,8] at cap 63 -> [32,32] at the 32-row cap.
+        assert_eq!(pack_capped(&[8; 8], 63, 32), vec![0..4, 4..8]);
+        // Ragged k=4 windows (58 rows in all): two chunks, none over 32 rows.
+        let r = pack_capped(&[16, 16, 16, 10], 63, 32);
+        let sums: Vec<usize> = r
+            .iter()
+            .map(|w| (w.clone()).map(|i| [16, 16, 16, 10][i]).sum())
+            .collect();
+        assert_eq!(sums, vec![32, 26]);
+        // A lane larger than the chunk cap gets its own chunk, lane bound 63.
+        assert_eq!(pack_capped(&[40, 16, 16], 63, 32), vec![0..1, 1..3]);
+        // A target without BT2 keeps the 63 cap and first-fit packing.
+        assert_eq!(pack_capped(&[16; 4], 63, 63), vec![0..3, 3..4]);
+        assert_eq!(pack_capped(&[16; 3], 63, 63), vec![0..3]);
+        // The 3-arg packer delegates exactly (chunk cap = lane cap).
+        assert_eq!(pack(&[16; 4], 63), pack_capped(&[16; 4], 63, 63));
+        assert_eq!(pack(&[16; 8], 64), pack_capped(&[16; 8], 64, 64));
+        // Wide caps are untouched by the cap (caller passes the full cap).
+        assert_eq!(pack_capped(&[16; 8], 128, 128), vec![0..8]);
     }
 
     #[test]

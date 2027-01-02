@@ -2202,9 +2202,9 @@ fn mq4v2_bt2_tile(window: &std::ops::RangeInclusive<usize>, rows: usize) -> Opti
 /// is not admitted (any other architecture, any other width, or the
 /// `HIPFIRE_MQ4V2_GFX1151_BT2=0` developer opt-out). This is the single
 /// source of truth for the BT2 condition: `Gpu::mqv2_prefill_tile` (the BT2
-/// route itself) reads the window here, and pack-cap callers in the arch
-/// crates (the HIPF-1670 32-row chunk cap, arriving with #1570) will too,
-/// instead of restating the arch/flag condition.
+/// route itself) and pack-cap callers in the arch crates (the HIPF-1670
+/// 32-row chunk cap) both read the window here instead of restating the
+/// arch/flag condition.
 pub fn mq4v2_bt2_window(gpu: &Gpu, bits: u8) -> Option<std::ops::RangeInclusive<usize>> {
     mq4v2_bt2_window_rows(gpu.arch_caps.is_gfx1151(), bits, *MQ4V2_GFX1151_BT2)
 }
