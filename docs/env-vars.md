@@ -637,11 +637,13 @@ switch (AR from 5 lanes up).
 an MTP lane and stops the step-level switch from forcing AR windows by lane count
 (`lane_switch::max_active` becomes unbounded, `HIPFIRE_EP_MTP_LANE_MAX_ACTIVE` is
 then ignored); the per-lane floor (`LaneCostModel`-priced, AR-row units) decides per
-window whether native beats an AR row. With it on and `HIPFIRE_EP_MTP_LANE_K` unset the
-lane draft-depth cap is 5 instead of 2 (each lane's `batched_depth` picks its own depth
-from its measured per-position acceptance, so code lanes run deep and story lanes stop at
-2-3). It reserves MTP state for every lane (fewer resident experts) and is not a default:
-the 8-lane sampled oracle flags slot 7 when slot 7 carries MTP state.
+window whether native beats an AR row. This flag reserves MTP state for every lane
+and can reduce the number of resident experts.
+The eight-lane sampled oracle flags slot 7 when that slot carries MTP state.
+
+EP lanes use the singleton's native MTP draft limit, up to seven drafts plus one
+seed per window. Each lane can choose a shorter window. Set `HIPFIRE_EP_MTP_LANE_K=5`
+to restore the previous limit. A lower limit can reduce the memory reservation.
 
 Flash-Next/Qwen4 PP native MTP serves greedy requests and sampled requests with
 the default Leviathan verify (`HIPFIRE_MTP_SAMPLED_MODE` unset or `leviathan`)
@@ -691,8 +693,8 @@ verdict) when no request ran both a native and an AR window or when mesh steps
 never had occupancy <= 3 and >= 5; it is judged against `lane_ar` like
 `lane_batched` (pooled, per lane, merge route `cross`). The native arms
 (`lane_batched`, `lane_adaptive`, `lane_cross`) draft at the lane depth chosen
-with `HIPFIRE_SAMPLED_MTP_LANE_K` (test harness variable: `2`, the shipped
-`HIPFIRE_EP_MTP_LANE_K` default, or `3`, the sensitivity run; anything else is
+with `HIPFIRE_SAMPLED_MTP_LANE_K` (test harness variable: `2`, the harness
+default, or `3`, the sensitivity run; anything else is
 refused) and pin `HIPFIRE_EP_MTP_LANE_K` to it; `lane_ar` pins nothing. The
 depth is part of every shard's merge key and identity (a K=2 set never merges
 with a K=3 set) and of the evidence (`lane_k`, `max_offered`,

@@ -2708,19 +2708,20 @@ fn main() {
                         }
 
                         // ── Continuous batch staging (must be before `loaded` ack) ──
-                        // Moved verbatim to `hipfire_loader::batch_staging`: it
-                        // constructed Qwen35/Lfm2/EP batch state, which is why the
-                        // daemon named arch types here. `LoadedModel` already owned
-                        // the typed fields it writes; only the construction leaked.
-                        // The scheduler is built here because it lives in
-                        // `hipfire-engine`, above the loader.
+                        // The scheduler lives above the loader. Publish the final
+                        // capacity only after the engine has claimed its EP pool.
                         let staging = match hipfire_loader::batch_staging::stage_continuous_batch(
                             &mut m,
                             &mut gpu,
                             parsed_continuous_batch_size,
                             hipfire_generate::batch::vmm_staging_request(parsed_vmm_batch),
                         ) {
-                            Ok(staging) => staging,
+                            Ok(staging) => hipfire_generate::engine::stage_ep_lanes(
+                                &mut m,
+                                staging,
+                                parsed_continuous_batch_size,
+                                parsed_vmm_batch,
+                            ),
                             Err(stage_err) => {
                                 // Staging left no usable pool (batch unpublished,
                                 // sequential drained or untrusted): roll back the

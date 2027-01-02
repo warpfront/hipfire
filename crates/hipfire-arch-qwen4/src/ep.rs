@@ -3047,16 +3047,13 @@ pub fn ep_lane_commit_rows(chunk_rows: usize) -> usize {
     )
 }
 
-/// Draft depth of EP native-MTP lanes: the load's resolved K capped at
-/// `HIPFIRE_EP_MTP_LANE_K` (default 5, `lane_switch::DEFAULT_LANE_K`: served
-/// A/B on symtrunk, one-lane code decode 49.9 -> 129.8 tok/s with K=5 and the
-/// lane cost profile; K=2 kept 24 resident expert layers at 8 lanes where K=3
-/// x 4 lanes kept 23, K=5 with 3 MTP lanes keeps 6433 of 6559 units).
+/// EP lanes inherit the singleton's draft depth unless an explicit cap or
+/// the lane ring leaves fewer rows after the seed.
 pub fn ep_lane_spec_k(resolved_k: usize) -> usize {
     let cap = hipfire_config::developer_var("HIPFIRE_EP_MTP_LANE_K")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(crate::lane_switch::default_lane_k);
+        .unwrap_or(resolved_k);
     resolved_k
         .min(cap)
         .min(crate::gpu_forward_lanes::LANE_MAX_ROWS - 1)
@@ -3576,6 +3573,28 @@ impl Qwen4Bundle {
             &|bundle, _, _| bundle.release_lane(epoch).map_err(bundle_text),
         )
         .map_err(BundleError::Forward)
+    }
+    /// [`Self::ep_release_lane`] that tolerates lanes already freed on all or
+    /// some ranks, as can happen when queued work fails during admission.
+    /// Cleanup uses the forced path so a prior failed step cannot strand
+    /// lane state on a peer; ranks with no matching epoch are no-ops.
+    pub(crate) fn ep_free_lane(&mut self, epoch: &RequestEpoch) -> Result<(), BundleError> {
+        let mesh = self.ep_mesh_release(epoch);
+        let release = |bundle: &mut Self| {
+            if bundle
+                .lanes
+                .as_ref()
+                .is_some_and(|s| s.lane(epoch).is_some())
+            {
+                bundle.release_lane(epoch).map_err(bundle_text)
+            } else {
+                Ok(())
+            }
+        };
+        let lanes = self
+            .ep_run_ranks(true, |b| Ok(release(b)), &|b, _, _| Ok(release(b)))
+            .and_then(|results| results.into_iter().collect::<Result<(), _>>());
+        mesh.and(lanes).map_err(BundleError::Forward)
     }
 
     /// `poison_lane` returns nothing: a mesh failure or disagreement is

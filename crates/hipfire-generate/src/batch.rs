@@ -3107,9 +3107,7 @@ fn engine_lane_request_eligible_with(
     route: GenerationRoute,
     explicit: bool,
 ) -> bool {
-    let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
-        return false;
-    };
+    let direct = direct_engine_lanes(m);
     let qwen4 = route == GenerationRoute::Qwen4Ar;
     let multi_turn_no_jinja = matches!(
         route,
@@ -3122,18 +3120,29 @@ fn engine_lane_request_eligible_with(
     // Image requests take the scheduler only on a family that opts in, under
     // an explicit `engine` loop as the singleton vision route; that route
     // refuses `min_tokens`, so such a request stays out of the batch.
-    let images = m
-        .state
-        .as_deref()
-        .is_some_and(|s| s.engine_lanes_take_images())
+    let images = !direct
+        && m.state
+            .as_deref()
+            .is_some_and(|s| s.engine_lanes_take_images())
         && explicit
         && !request_sets_min_tokens(msg);
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
-        || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
+        || !lane_batch_topology_supported(qwen4 || direct, m.pp, m.ep.is_some())
     {
         return false;
     }
     let sampling = resolve_batch_sampling(msg, m);
+    if direct {
+        let windows = m.qwen4().is_some_and(|b| b.ep_mesh_lanes_armed());
+        return sampling.temp <= 0.0
+            && (m.ep_lanes.is_none() || !request_has_stop(msg))
+            && (!windows || (!request_has_stop(msg) && !request_think_budgeted(msg)))
+            && !request_sets_min_tokens(msg)
+            && qwen4_lane_request_supported(msg, &sampling);
+    }
+    let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
+        return false;
+    };
     if route == GenerationRoute::RaonAr
         && batch_generation_route(msg, m, m.speculator.as_deref()) == GenerationRoute::RaonSpec
     {
@@ -3148,6 +3157,12 @@ fn engine_lane_request_eligible_with(
         );
     }
     engine_lane_policy_admits(route, msg, sampling.temp, sampled)
+}
+
+/// Whether the load serves its EP or PP band on direct engine lanes. These
+/// lanes take no images.
+fn direct_engine_lanes(m: &LoadedModel) -> bool {
+    m.ep_lanes.is_some() || m.pp > 1 || m.qwen4().is_some_and(|b| b.lane_topology() != "single")
 }
 
 /// Only greedy neutral DFlash2 requests can park on a lane. The generic lane
@@ -3173,9 +3188,10 @@ fn engine_lanes_take_images_for(
     route: GenerationRoute,
     engine_loop: Option<bool>,
 ) -> bool {
-    m.state
-        .as_deref()
-        .is_some_and(|s| s.engine_lanes_take_images())
+    !direct_engine_lanes(m)
+        && m.state
+            .as_deref()
+            .is_some_and(|s| s.engine_lanes_take_images())
         && crate::engine::runs_on_engine_explicit_for(engine_loop, route)
 }
 
@@ -3207,10 +3223,11 @@ fn engine_lane_policy_admits(
 /// Daemon: the VMM route serves this model (params parsed at load and
 /// `vmm_store` or engine lanes staged).
 pub fn vmm_route_active(vmm_batch: Option<VmmBatchParams>, m: &LoadedModel) -> bool {
-    vmm_batch.is_some()
-        && (m.qwen35().is_some_and(|b| b.vmm_store.is_some())
-            || qwen4_lanes_staged(m)
-            || engine_lanes_staged(m))
+    m.ep_lanes.is_some()
+        || vmm_batch.is_some()
+            && (m.qwen35().is_some_and(|b| b.vmm_store.is_some())
+                || qwen4_lanes_staged(m)
+                || engine_lanes_staged(m))
 }
 
 /// Any model whose engine lanes are staged via `ArchModel` (engine loop only).
@@ -3334,7 +3351,31 @@ fn engine_lanes_route_with(
     if m.engine_lanes_declined {
         return None;
     }
+    if m.ep_lanes.is_some() {
+        let mut inputs = batch_route_inputs(&serde_json::Value::Null, m, None);
+        // The EP pool already owns rank dispatch, not the singleton EP route.
+        inputs.ep = false;
+        let route = select_generation_route(&inputs);
+        return runs_on_engine(route).then_some(route);
+    }
     m.state.as_deref()?.engine_lanes_sampled()?;
+    if let Some(bundle) = m.qwen4().filter(|b| b.lane_topology() != "single") {
+        // The EP store owns its native MTP windows, even without a resident drafter.
+        let windows = bundle.lanes()?.spec().is_some();
+        if !crate::engine::runs_on_engine_explicit(GenerationRoute::Qwen4Ar)
+            || (windows && !bundle.ep_mesh_lanes_armed())
+            || m.speculator
+                .as_ref()
+                .is_some_and(|s| !windows || s.name() != "mtp")
+        {
+            return None;
+        }
+        return runs_on_engine(GenerationRoute::Qwen4Ar).then_some(GenerationRoute::Qwen4Ar);
+    }
+    if m.pp > 1 && m.qwen35().is_some() {
+        // The singleton keeps PipelineParallel. Only the staged pool uses QwenAr.
+        return runs_on_engine(GenerationRoute::QwenAr).then_some(GenerationRoute::QwenAr);
+    }
     let route = batch_generation_route(&serde_json::Value::Null, m, None);
     runs_on_engine(route).then_some(route)
 }
@@ -3457,7 +3498,10 @@ fn vmm_exact_ack(exact_route: bool) -> hipfire_runtime::batch_exact::ExactAck {
 
 /// `continuous_batch_exact`, `continuous_batch_exact_greedy` and
 /// `continuous_batch_nonexact` of a lane load ack.
-fn put_exact_ack(v: &mut serde_json::Value, ack: hipfire_runtime::batch_exact::ExactAck) {
+pub(crate) fn put_exact_ack(
+    v: &mut serde_json::Value,
+    ack: hipfire_runtime::batch_exact::ExactAck,
+) {
     v["continuous_batch_exact"] = serde_json::json!(ack.exact);
     v["continuous_batch_exact_greedy"] = serde_json::json!(ack.exact_greedy);
     v["continuous_batch_nonexact"] = serde_json::json!(!ack.exact);
@@ -3610,6 +3654,9 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
+    if m.ep_lanes.is_some() {
+        return ack;
+    }
     if let Some(ack) = vmm_engine_lane_ack(
         &ack,
         m,
@@ -3648,13 +3695,17 @@ pub fn vmm_loaded_ack(
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
             return ack;
         };
-        let sampled = m
-            .qwen4()
-            .and_then(|b| b.lanes())
-            .is_some_and(|s| s.sampled());
+        let direct = topology != "single" && engine_lanes_route(m).is_some();
+        let sampled = !direct
+            && m.qwen4()
+                .and_then(|b| b.lanes())
+                .is_some_and(|s| s.sampled());
         qwen4_lane_ack_fields(
             &mut v, receipt, topology, &receipts, slots, row_budget, p, sampled,
         );
+        if direct {
+            v["continuous_batch_route"] = "engine-lanes".into();
+        }
         let mode = m
             .qwen4()
             .map_or_else(hipfire_config::qwen4_lane_row_exact, |b| b.lane_row_exact());
@@ -3803,8 +3854,8 @@ pub fn drive_staged_continuous_batch(
     stdout: &mut std::io::Stdout,
     inbox: &mut DaemonInbox,
 ) -> Result<(), BatchDriveError> {
-    if let (Some(params), Some(route)) = (vmm_batch, engine_lanes_route(m)) {
-        return crate::engine::serve::drive(sched, gpu, m, params, route, stdout, inbox);
+    if let Some(route) = engine_lanes_route(m) {
+        return crate::engine::serve::drive(sched, gpu, m, vmm_batch, route, stdout, inbox);
     }
     if m.qwen4().is_some() {
         return match vmm_batch {
@@ -5990,7 +6041,8 @@ pub fn is_qwen_ep_batch_request_eligible(
     if !serve_continuous_batch || continuous_batch_size <= 1 {
         return false;
     }
-    if m.pp != 1 {
+    // A staged engine EP lane pool owns the ranks, not the legacy EP batch.
+    if m.pp != 1 || m.ep_lanes.is_some() {
         return false;
     }
     let Some(ep) = m.ep.as_ref() else {
@@ -6022,11 +6074,6 @@ pub fn is_qwen_ep_batch_request_eligible(
     if m.speculator.is_some() || m.kv_adaptive.is_some() {
         return false;
     }
-    if batch.is_none() {
-        return false;
-    }
-    // Ensure sampling controls are resolvable (mirrors sequential ladder)
-    let _ = resolve_batch_sampling(msg, m);
     // Must be QwenAr route (non-spec)
     let sampling = resolve_batch_sampling(msg, m);
     let user_explicit = [
@@ -7443,6 +7490,7 @@ mod tests {
                     max_batch_tokens: 128,
                     prefill_min_tokens: 1,
                     lane_prefill_step_ms: 0,
+                    minimax_ep_prompt_rows: 0,
                 },
                 4,
                 64,
@@ -7483,6 +7531,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            minimax_ep_prompt_rows: 0,
             lane_prefill_step_ms: 0,
             sampled: false,
         };
@@ -7644,6 +7693,7 @@ mod tests {
             nonexact: false,
             max_batch_tokens: 4096,
             prefill_min_tokens: 1,
+            minimax_ep_prompt_rows: 0,
             lane_prefill_step_ms: 0,
             sampled: true,
         };
@@ -9848,6 +9898,7 @@ mod tests {
                 sampled: false,
                 max_batch_tokens: 32,
                 prefill_min_tokens: 1,
+                minimax_ep_prompt_rows: 0,
                 lane_prefill_step_ms: 0,
             }),
             &model

@@ -177,7 +177,7 @@ developer_callsite	*	HIPFIRE_EP_LAB_UNIT_HITS#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_EP_LANE_COMMIT_TOKENS#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_EP_LANE_PREFILL_STAGE_MIN_ROWS#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_EP_LANE_PREFILL_WAVE_MIN_ROWS#developer_var=ok.as_deref
-developer_callsite	*	HIPFIRE_EP_MTP_LANE_K#developer_var=ok.and_then.unwrap_or_else
+developer_callsite	*	HIPFIRE_EP_MTP_LANE_K#developer_var=ok.and_then.unwrap_or(resolved_k)
 developer_callsite	*	HIPFIRE_EP_MTP_LANE_MAX_ACTIVE#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_EP_MTP_LANE_NATIVE_ALL#developer_bool=false
 developer_callsite	*	HIPFIRE_EP_PREFILL_TILE_MIN_ROWS#developer_var=ok.as_deref

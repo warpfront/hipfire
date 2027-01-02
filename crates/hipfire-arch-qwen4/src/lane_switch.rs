@@ -40,19 +40,6 @@ pub const NATIVE_ALL_ENV: &str = "HIPFIRE_EP_MTP_LANE_NATIVE_ALL";
 /// can have, and small enough that `max_active + 2` cannot overflow.
 pub const NATIVE_ALL_MAX_ACTIVE: usize = 1 << 16;
 
-/// Lane draft-depth cap when [`NATIVE_ALL_ENV`] is on and `HIPFIRE_EP_MTP_LANE_K`
-/// is unset: the per-lane depth chooser (`batched_depth` over each lane's
-/// measured per-depth agreement and priced windows) picks the depth up to this,
-/// so a code lane (per-position acceptance 1.00/.955/.914) runs deep and a
-/// story lane (.67/.57/.62) stops at 2-3 inside the same cap.
-pub const NATIVE_ALL_LANE_K: usize = 5;
-
-/// The shipped lane draft-depth cap (`HIPFIRE_EP_MTP_LANE_K` unset, flag off).
-/// 5 with the lane cost profile of `mtp_lanes` (gfx1201: per-request fit, even
-/// split of one 8-row group over the step's lanes, so deeper K never spills at
-/// C2..C4); `HIPFIRE_EP_MTP_LANE_K=2` restores the previous cap.
-pub const DEFAULT_LANE_K: usize = 5;
-
 /// [`NATIVE_ALL_ENV`] on.
 pub fn native_all() -> bool {
     hipfire_config::developer_bool(NATIVE_ALL_ENV, false)
@@ -66,21 +53,6 @@ pub fn max_active_for(native_all: bool, explicit: Option<usize>) -> usize {
         return NATIVE_ALL_MAX_ACTIVE;
     }
     explicit.unwrap_or(DEFAULT_MAX_ACTIVE).max(1)
-}
-
-/// The lane draft-depth cap for a flag state: [`NATIVE_ALL_LANE_K`] on,
-/// [`DEFAULT_LANE_K`] off.
-pub fn default_lane_k_for(native_all: bool) -> usize {
-    if native_all {
-        NATIVE_ALL_LANE_K
-    } else {
-        DEFAULT_LANE_K
-    }
-}
-
-/// [`default_lane_k_for`] under the process environment.
-pub fn default_lane_k() -> usize {
-    default_lane_k_for(native_all())
 }
 
 /// `HIPFIRE_EP_MTP_LANE_MAX_ACTIVE` (developer; the name predates PP), else
@@ -215,15 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn native_all_lifts_max_active_and_raises_the_depth_cap() {
+    fn native_all_lifts_max_active() {
         assert_eq!(max_active_for(false, None), DEFAULT_MAX_ACTIVE);
         assert_eq!(max_active_for(false, Some(0)), 1);
         assert_eq!(max_active_for(false, Some(6)), 6);
         // The flag wins over an explicit cap.
         assert_eq!(max_active_for(true, Some(2)), NATIVE_ALL_MAX_ACTIVE);
-        assert_eq!(default_lane_k_for(false), DEFAULT_LANE_K);
-        assert_eq!(default_lane_k_for(true), NATIVE_ALL_LANE_K);
-        assert_eq!(DEFAULT_LANE_K, 5, "the shipped default");
     }
 
     /// Native C8 is the default: a step of up to 8 lanes runs native windows whatever the previous

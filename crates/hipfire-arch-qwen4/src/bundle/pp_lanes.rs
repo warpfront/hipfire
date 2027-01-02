@@ -1237,6 +1237,45 @@ impl Qwen4Bundle {
         }
         self.pp_host_each_band(|band| band.release_lane(epoch))
     }
+    /// Host-only counterpart to [`Self::pp_release_lane`] for engine cleanup.
+    /// Missing entries are harmless: an admission may have failed before any
+    /// band took the lane, or a queued failure may release it twice.
+    pub(crate) fn pp_free_lane_host(
+        &mut self,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+    ) -> Result<(), BundleError> {
+        let mut mesh = self
+            .pp
+            .take()
+            .ok_or_else(|| pp_error("no pipeline mesh is attached"))?;
+        let mut first = None;
+        // Continue after a band error so every rank gets a release attempt.
+        for band in mesh.bands.iter_mut() {
+            let result = if band
+                .lanes
+                .as_ref()
+                .is_some_and(|store| store.lane(epoch).is_some())
+            {
+                band.release_lane(epoch)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                first.get_or_insert(error);
+            }
+        }
+        if self
+            .lanes
+            .as_ref()
+            .is_some_and(|store| store.lane(epoch).is_some())
+        {
+            if let Err(error) = self.release_lane(epoch) {
+                first.get_or_insert(error);
+            }
+        }
+        self.pp = Some(mesh);
+        first.map_or(Ok(()), Err)
+    }
 
     /// Run a host-only lane operation on every band in order (no device
     /// binding, nothing allocated). The mesh is detached for the loop and

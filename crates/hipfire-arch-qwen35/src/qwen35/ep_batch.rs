@@ -983,6 +983,8 @@ pub struct Qwen35DecodeBatchEpState {
     seed_pbs: Vec<PrefillBatchScratch>,
     seed_partials: Vec<GpuTensor>,
     scratches: Vec<Qwen35Scratch>,
+    // Keep the sealed prefill views. Both decode paths update the same rank storage.
+    lane_views: Vec<(Vec<llama::KvCache>, Vec<DeltaNetState>)>,
     lane_states: Vec<LaneState>,
     poison_mask: u64,
     epoch: u64,
@@ -1613,6 +1615,9 @@ impl Qwen35DecodeBatchEpState {
             seed_partials,
             scratches,
             lane_states,
+            lane_views: (0..load_cfg.max_batch)
+                .map(|_| Default::default())
+                .collect(),
             poison_mask: 0,
             epoch: 0,
             max_batch: load_cfg.max_batch,
@@ -2137,6 +2142,7 @@ impl Qwen35DecodeBatchEpState {
                 gpus.devices[rank].bind_thread()?;
                 gpus.devices[rank].hip.device_synchronize()?;
             }
+            self.lane_views[lane] = (kv_lanes, dn_lanes);
             Ok(observed)
         })();
         match inner {
@@ -2158,15 +2164,15 @@ impl Qwen35DecodeBatchEpState {
             }
         }
     }
-    pub fn forward_tick(
-        &mut self,
-        gpus: &mut Gpus,
+    fn validate_tick(
+        &self,
+        gpus: &Gpus,
         weights_per_rank: &[Qwen35Weights],
         config: &Qwen35Config,
         active_mask: u64,
         tokens: &[u32],
         positions: &[usize],
-    ) -> HipResult<Qwen35EpBatchReceipt> {
+    ) -> HipResult<u64> {
         let n = gpus.devices.len();
         if n != 4 || weights_per_rank.len() != 4 || self.ranks.len() != 4 {
             return Err(HipError::new(0, "forward_tick: rank count mismatch"));
@@ -2235,6 +2241,78 @@ impl Qwen35DecodeBatchEpState {
         if config.norm_eps.to_bits() != self.norm_eps.to_bits() {
             return Err(HipError::new(0, "forward_tick: config norm_eps mismatch"));
         }
+        Ok(valid_mask)
+    }
+
+    /// One forward per engine epoch. A lone row needs the singleton arithmetic,
+    /// not a full independent batch with the other slots masked.
+    pub fn forward_engine_tick(
+        &mut self,
+        gpus: &mut Gpus,
+        weights: &[Qwen35Weights],
+        config: &Qwen35Config,
+        active_mask: u64,
+        tokens: &[u32],
+        positions: &[usize],
+    ) -> HipResult<()> {
+        if !active_mask.is_power_of_two() {
+            return self
+                .forward_tick(gpus, weights, config, active_mask, tokens, positions)
+                .map(|_| ());
+        }
+        self.validate_tick(gpus, weights, config, active_mask, tokens, positions)?;
+        let epoch = self.reserve_next_epoch()?;
+        let lane = active_mask.trailing_zeros() as usize;
+        let pos = positions[lane];
+        let (kv, dn) = &mut self.lane_views[lane];
+        let result = (|| {
+            forward_ep(
+                gpus,
+                weights,
+                config,
+                tokens[lane],
+                pos,
+                kv,
+                dn,
+                &self.scratches,
+                &self.seed_partials,
+                self.peer_lease.as_ref(),
+            )?;
+            gpus.devices[0].bind_thread()?;
+            let bytes = config.vocab_size * 4;
+            gpus.devices[0].memcpy_dtod_at_auto(
+                &self.ranks[0].logits.buf,
+                lane * bytes,
+                &self.scratches[0].logits.buf,
+                0,
+                bytes,
+            )
+        })();
+        self.commit_or_poison(active_mask, epoch, result)?;
+        self.lane_states[lane] = LaneState::Ready {
+            next_position: pos + 1,
+        };
+        Ok(())
+    }
+
+    pub fn forward_tick(
+        &mut self,
+        gpus: &mut Gpus,
+        weights_per_rank: &[Qwen35Weights],
+        config: &Qwen35Config,
+        active_mask: u64,
+        tokens: &[u32],
+        positions: &[usize],
+    ) -> HipResult<Qwen35EpBatchReceipt> {
+        let valid_mask = self.validate_tick(
+            gpus,
+            weights_per_rank,
+            config,
+            active_mask,
+            tokens,
+            positions,
+        )?;
+        let n = gpus.devices.len();
         // Pure preflight of conversions and checked arithmetic before any device operation.
         let reserved_epoch = self.reserve_next_epoch()?;
         let rows_u32 = Qwen35EpBatchReceipt::rows_from_usize(active_mask.count_ones() as usize)?;
@@ -5026,6 +5104,7 @@ mod tests {
             seed_pbs: Vec::new(),
             seed_partials: Vec::new(),
             scratches: Vec::new(),
+            lane_views: Vec::new(),
             lane_states: vec![LaneState::Vacant; max_batch],
             poison_mask: 0,
             epoch: 0,
