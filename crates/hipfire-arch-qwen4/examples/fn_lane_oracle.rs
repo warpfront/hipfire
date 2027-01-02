@@ -3898,14 +3898,22 @@ fn load(
             ),
         },
     }
+    // Resolve an adjacent `.hc8` sidecar while the base mapping is still open, matching
+    // the product loader (`resolve_hc8_sidecar` is silent when absent or off exact gfx1201).
+    let hc8_sidecar = hipfire_arch_qwen4::hc8_sidecar::resolve_hc8_sidecar(
+        &hfq,
+        path,
+        gpu.flags.qwen4_hc8_enabled(),
+        &receipt.config,
+    )?;
     // The loader's forward scratch plan, decided from the actual payload
     // while the mapping is readable: the packed Q8G256 trunk where the loader admits it
-    // (gfx1100 35B; the oracle loads no HC8 sidecar or trunk overlay), else the source plan.
+    // (gfx1100 35B; the oracle loads no trunk overlay), else the source plan.
     let scratch_mode = if hipfire_arch_qwen4::artifact::admits_trunk_q8g_phase(
         &gpu,
         &receipt.config,
         &receipt.manifest,
-        None,
+        hc8_sidecar.as_ref(),
         None,
     ) {
         eprintln!(
@@ -4017,6 +4025,9 @@ fn load(
         None,
     )
     .map_err(e)?;
+    if let Some(sidecar) = hc8_sidecar {
+        bundle.attach_hc8_sidecar(sidecar).map_err(e)?;
+    }
     bundle
         .attach_forward(&mut gpu, max_seq, scratch_mode)
         .map_err(e)?;

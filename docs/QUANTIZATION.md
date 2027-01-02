@@ -417,6 +417,10 @@ Source of truth: [`quant-formats/qt-register.txt`](quant-formats/qt-register.txt
 | 52 | MQ4G256V2L | **MQ4 V2 + per-tensor Lloyd codebook** — 136 B group + `lloyd_levels` F32[16] sidecar; product tiers `mq4l-xt` / `mq4l` / `mq4l-pro` |
 | 53 | MQ4G128V2 | Row-local MQ4 V2, per-128 groups of 68 B (4.25 bpw) — passthrough; Qwen4 routed-expert `down_proj` |
 | 54 | QwenI64 | **Reserved in the register; not a quantized weight and no `QuantType` variant.** Raw signed-I64 metadata record (the three PLE hash arrays: multipliers, vocab sizes, prefix offsets) written by the Qwen4 producer |
+| 60 / 61 | W3G256 / W3G128 | Qwen4 routed-expert 3.125 bpw symmetric planar W3 (`gate_up` R256 / `down` R128 FWHT) — arch-loaded; **exact gfx1201, all 40 expert layers VRAM-resident only (no host-mapped offload; 16 GB cards refuse 35B-A3B files at load)** |
+| 62 / 63 | W6G256 / W6G128 | Qwen4 routed-expert 6.125 bpw symmetric planar W6 (`gate_up` R256 / `down` R128 FWHT) — arch-loaded; **exact gfx1201 VRAM-resident only (no host-mapped offload)** |
+| 64 / 65 | W5G256 / W5G128 | Qwen4 routed-expert 5.125 bpw symmetric planar W5 (`gate_up` R256 / `down` R128 FWHT) — arch-loaded; **exact gfx1201 VRAM-resident only (no host-mapped offload)** |
+| 66 / 67 | W2G256 / W2G128 | Qwen4 routed-expert 2.125 bpw symmetric planar W2 (`gate_up` R256 / `down` R128 FWHT) — arch-loaded; **exact gfx1201, all 40 expert layers VRAM-resident only (no host-mapped offload; 16 GB cards refuse 35B-A3B files at load)** |
 | 131 | MQ3I4G128R256 | MQ3-I4 gate/up — planar `[M·K·3/8 B codes][M·K/128 f16 scales]`, R256 FWHT (seeds 42/1042); **typed-qwen4 expert-slab only, gfx1151/gfx1201** |
 | 132 | MQ3I4G128R128 | MQ3-I4 down — same planar W3 layout, R128 FWHT (seeds 43/1043); **typed-qwen4 expert-slab only, gfx1151/gfx1201** |
 | 133 | MQ2I4G128R256 | MQ2-I4 gate/up — planar `[M·K/4 B codes][M·K/128 f16 scales]`, R256 FWHT; **typed-qwen4 expert-slab only, serving refused on every arch** |
