@@ -1250,8 +1250,8 @@ impl Drop for AdmissionGuard {
 ///
 /// Message shape follows the load ack. Routes without history capability admit
 /// one plain user turn. Routes with `continuous_batch_history_capable` admit
-/// multi-turn text chats, and with `continuous_batch_images` also image parts
-/// and `image_base64`. DeepSeek4 still refuses stop sequences because its
+/// multi-turn text chats, and with `continuous_batch_images` also `image_url`
+/// parts. DeepSeek4 still refuses stop sequences because its
 /// engine lanes do not run the singleton stop matcher.
 pub(crate) fn is_batch_eligible_request(
     body: &serde_json::Value,
@@ -1312,8 +1312,9 @@ pub(crate) fn is_batch_eligible_request(
     if body.get("tool_choice").is_some() {
         return false;
     }
-    // Images via explicit image_base64.
-    if body.get("image_base64").is_some() && !images_capable {
+    // Top-level image_base64 stays sequential: the batch projection forwards
+    // only `image_url` parts (`request_images_base64` reads `messages`).
+    if body.get("image_base64").is_some() {
         return false;
     }
     // Message history shape depends on the batch route.
@@ -4897,24 +4898,21 @@ mod tests {
             {"role": "assistant", "content": "A square."},
             {"role": "user", "content": "Which colour?"}
         ]});
+        // The batch projection does not forward a top-level `image_base64`.
         let base64 = serde_json::json!({"model": "qwen3.8:27b", "image_base64": "AAAA",
             "messages": [{"role": "user", "content": "What is this?"}]});
-        for body in [&parts, &base64] {
-            assert!(is_batch_eligible_request(
-                body,
-                None,
-                Some("qwen3_5"),
-                true,
-                true,
-                true
-            ));
+        for images in [true, false] {
+            assert_eq!(
+                is_batch_eligible_request(&parts, None, Some("qwen3_5"), true, true, images),
+                images
+            );
             assert!(!is_batch_eligible_request(
-                body,
+                &base64,
                 None,
                 Some("qwen3_5"),
                 true,
                 true,
-                false
+                images
             ));
         }
         // Without history capability the image flag admits nothing.
@@ -4947,8 +4945,12 @@ mod tests {
             true,
             true
         ));
+        // A mixed array stays sequential: every part must be text or image_url.
         let audio = serde_json::json!({"model": "qwen3.8:27b", "messages": [
-            {"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "input_audio", "input_audio": {}}
+            ]}
         ]});
         assert!(!is_batch_eligible_request(
             &audio,

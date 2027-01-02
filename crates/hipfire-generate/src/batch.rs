@@ -3164,10 +3164,19 @@ fn raon_dflash_lane_admits(sampling: &hipfire_engine::scheduler::BatchSampling) 
 /// `engine`, as for the singleton vision route. The load ack reports it as
 /// `continuous_batch_images`, so the gateway batches image chats.
 fn engine_lanes_take_images(m: &LoadedModel, route: GenerationRoute) -> bool {
+    engine_lanes_take_images_for(m, route, hipfire_runtime::config::get().engine_loop)
+}
+
+/// [`engine_lanes_take_images`] under the configured `generation.engine_loop`.
+fn engine_lanes_take_images_for(
+    m: &LoadedModel,
+    route: GenerationRoute,
+    engine_loop: Option<bool>,
+) -> bool {
     m.state
         .as_deref()
         .is_some_and(|s| s.engine_lanes_take_images())
-        && crate::engine::runs_on_engine_explicit(route)
+        && crate::engine::runs_on_engine_explicit_for(engine_loop, route)
 }
 
 /// Route-specific `min_tokens`, `stop`, and `sampled` admission gate for
@@ -3535,12 +3544,15 @@ fn qwen4_ep_ack(ack: String, m: &LoadedModel) -> String {
     v.to_string()
 }
 
+/// `engine_loop` is the configured `generation.engine_loop`: the image flag
+/// needs an explicit `engine`, so the ack does not read the `auto` decision.
 fn vmm_engine_lane_ack(
     ack: &str,
     m: &mut LoadedModel,
     p: VmmBatchParams,
     slots: usize,
     row_budget: usize,
+    engine_loop: Option<bool>,
 ) -> Option<String> {
     let exact = m
         .state
@@ -3563,9 +3575,10 @@ fn vmm_engine_lane_ack(
         row_budget,
         p.max_batch_tokens,
     );
-    v["continuous_batch_images"] = serde_json::json!(
-        engine_lanes_route(m).is_some_and(|route| engine_lanes_take_images(m, route))
-    );
+    // The explicit `engine` loop implies the engine runs the route, so
+    // `engine_lanes_take_images_for` is the only loop gate here.
+    v["continuous_batch_images"] = serde_json::json!(engine_lanes_route_with(m, |_| true)
+        .is_some_and(|route| engine_lanes_take_images_for(m, route, engine_loop)));
     if m.arch_id == hipfire_arch_raon::ARCH_ID {
         let sampled = m.state.as_deref().and_then(|s| s.engine_lanes_sampled());
         v["continuous_batch_spec_requested"] = serde_json::json!(p.spec);
@@ -3597,7 +3610,14 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    if let Some(ack) = vmm_engine_lane_ack(&ack, m, p, slots, row_budget) {
+    if let Some(ack) = vmm_engine_lane_ack(
+        &ack,
+        m,
+        p,
+        slots,
+        row_budget,
+        hipfire_runtime::config::get().engine_loop,
+    ) {
         return ack;
     }
     if m.qwen4().is_some() {
@@ -7250,6 +7270,7 @@ mod tests {
 
         struct StubLaneModel {
             windows: bool,
+            images: bool,
         }
 
         struct Dflash2Stub;
@@ -7364,6 +7385,9 @@ mod tests {
             fn engine_lanes_sampled(&self) -> Option<bool> {
                 Some(false)
             }
+            fn engine_lanes_take_images(&self) -> bool {
+                self.images
+            }
             fn engine_lanes_exact(
                 &self,
                 _: usize,
@@ -7398,8 +7422,17 @@ mod tests {
             None,
         );
         model.speculator = Some(Box::new(Dflash2Stub));
-        for (windows, mode) in [(false, "off"), (true, "dflash2")] {
-            model.state = Some(Box::new(StubLaneModel { windows }));
+        // `continuous_batch_images` needs the family opt-in and an explicit
+        // `engine` loop; `auto` (None) and `legacy` keep image chats singleton.
+        for (windows, images, engine_loop, takes_images) in [
+            (false, false, Some(true), false),
+            (true, false, Some(true), false),
+            (false, true, Some(true), true),
+            (false, true, None, false),
+            (false, true, Some(false), false),
+        ] {
+            let mode = if windows { "dflash2" } else { "off" };
+            model.state = Some(Box::new(StubLaneModel { windows, images }));
             let ack = vmm_engine_lane_ack(
                 &serde_json::json!({"type": "loaded"}).to_string(),
                 &mut model,
@@ -7413,6 +7446,7 @@ mod tests {
                 },
                 4,
                 64,
+                engine_loop,
             )
             .expect("staged engine lanes must report an ack");
             let ack: serde_json::Value = serde_json::from_str(&ack).expect("loaded ack");
@@ -7424,6 +7458,7 @@ mod tests {
             assert_eq!(ack["continuous_batch_exact_greedy"], true);
             assert_eq!(ack["continuous_batch_row_budget"], 64);
             assert_eq!(ack["continuous_batch_row_budget_requested"], 128);
+            assert_eq!(ack["continuous_batch_images"], takes_images);
         }
     }
 
