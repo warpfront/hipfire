@@ -13,7 +13,8 @@
 //     (mutant M6);
 //   - the key rows are planned: the captured stall module
 //     (logit_penalty_table_rows) and the long-prompt modules the first walk
-//     missed (review blocker B1 of HIPF-2253).
+//     missed (review blocker B1 of HIPF-2253) and the long-context modules the
+//     full route_plan_walk.py axis set found (HIPF-2258).
 use rdna_compute::kernel_registry::{
     route_entries_sealed, route_layout_sha256, walked_route_plans, KernelSpecRoute,
     KernelTensorMeta, RegistryError, RouteKernelInput, RouteSeal, WalkedRoutePlan,
@@ -29,8 +30,8 @@ const FIXTURE: &str = concat!(
 const LAYOUT: &str = "231ea3e38cfb39618c2a9741cd37ba94c2fb6983107e3c3818f09b1201effc15";
 /// Pinned entry counts of the plan (HIP + embedded rows per spec route).
 /// Update these when the plan is re-walked; a row drop must fail here.
-const AR_ENTRIES: usize = 52;
-const NATIVE_MTP_ENTRIES: usize = 55;
+const AR_ENTRIES: usize = 53;
+const NATIVE_MTP_ENTRIES: usize = 56;
 /// Every context the walks ran at (`#! walked_max_seq`). The plan must
 /// apply at each of them.
 const WALKED_CONTEXTS: &[usize] = &[16384, 1048576];
@@ -267,6 +268,27 @@ fn key_rows_are_planned() {
             "native_mtp row {module}/{symbol} missing"
         );
     }
+    // The long-context QSA filter trio: first bound by the 101k-token prompt of the
+    // full axis walk (HIPF-2258), both spec routes.
+    for native_mtp in [false, true] {
+        for symbol in [
+            "qsa_filter_threshold",
+            "qsa_filter_compact",
+            "qsa_filter_finish",
+        ] {
+            assert!(
+                has("qsa_filter_select", symbol, native_mtp),
+                "native_mtp={native_mtp} row qsa_filter_select/{symbol} missing"
+            );
+        }
+    }
+    // The 8-row select scorer the MTP verify binds past the filter trio's block limit
+    // (945k-token prompt of the deep walk, HIPF-2258).
+    assert!(has(
+        "tensor_ops",
+        "indexed_attention_select_scores_rows8_f32",
+        true
+    ));
     // The embedded down-combine twins (v1 walked first, v2 added by the re-walk).
     assert!(has(
         "moe_down_combine_grouped_bf16in_pm_gfx1151",

@@ -2,10 +2,10 @@
 # (any audit-instrumented driver; each receipt below names its walk). Do not edit.
 # Columns: route kind module symbols sha256
 # (HIP: effective source; embedded: image). native_mtp rows include every ar row.
-# HIPF-2237 / HIPF-2253 walks (all HIPFIRE_MODULE_LOAD_AUDIT=1, HIPFIRE_ROUTE_PLAN=0
-# to observe the lazy closure, engine arm; walk dirs under diag/walks/, drivers named
-# per receipt below). Contexts walked: max_seq 16384 and the full 1048576 automatic
-# context (the card admits min(model 1048576, card 1048576)); --union-max-seq.
+# HIPF-2237 / HIPF-2253 / HIPF-2258 walks (all HIPFIRE_MODULE_LOAD_AUDIT=1, HIPFIRE_ROUTE_PLAN=0
+# to observe the lazy closure, engine arm; drivers named per receipt below). Contexts
+# walked: max_seq 16384 and the full 1048576 automatic context (the card admits
+# min(model 1048576, card 1048576)); --union-max-seq.
 # - native_mtp: Pele's full 13-group minlanes --reuse-ref ml/ref.json (rewalkE;
 #   partial: the fallback group's fb-penalty request stalled inside the lazy
 #   logit_penalty_table hipModuleLoad - HIPF-2237 itself, 52 requests done
@@ -16,10 +16,20 @@
 #   concurrent k=2/k=4, combined min_tokens+repeat_penalty trigger, sampling) and
 #   at 1048576 (rewalkF, 72 requests, adding 17k/27k/87k-token prompts), plus the
 #   earlier 6-group minlanes engine-arm runs (mtp-audit1..3, 28 requests each,
-#   baseline daemon 4c43e020d7c4).
+#   baseline daemon 4c43e020d7c4). HIPF-2258 (daemon 405448ce, head 4eda1f845b):
+#   the full scripts/route_plan_walk.py axis set (route mtp, 225 requests at 16384
+#   = walk-mtp-16k, 230 requests at the automatic context = walk-mtp-auto, the
+#   latter with the 101k- and 127k-token prompts) and a deep-context walk
+#   (deep-mtp-auto: 252k-, 504k- and 945k-token prompts).
 # - ar: mtp_mode=off walks at 16384 (ar-ref 49 + ar-eng 28 requests, baseline
 #   daemon 4c43e020d7c4) and at 1048576 (rewalkG, 68 requests, adding
-#   17k/27k/87k-token prompts).
+#   17k/27k/87k-token prompts). HIPF-2258: the full route_plan_walk.py axis set
+#   (route ar, 622 requests at 16384 = walk-ar-16k, 637 at the automatic context =
+#   walk-ar-auto: every row count to 300, a stride to 1100, every 128-multiple +-2
+#   to 4224, the chunk and context tails up to 131000 rows; bench_decode at 1..131000
+#   tokens of context) and the deep-context walks (deep-ar-auto, partial: the
+#   1,048,544-row bench_prefill hit the walker's request timeout; deep-ar-dec-a and
+#   deep-ar-dec-b: bench_decode at 262144, 524288 and 1000000 tokens of context).
 #! family qwen3.8-flash-next
 #! model_arch 16
 #! arch gfx1151
@@ -40,6 +50,14 @@
 # walk native_mtp rewalkE daemon_sha256=a72ce4e4471ec0b5 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=52 env={"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-19", "HIPFIRE_EMIT_TOKEN_IDS": "1", "HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_QWEN4_LANE_COST_TRACE": "1", "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off", "HIPFIRE_QWEN4_LANE_STEP_TRACE": "1", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
 # walk native_mtp rewalkF daemon_sha256=a72ce4e4471ec0b5 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=72 env={"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-19", "HIPFIRE_EMIT_TOKEN_IDS": "1", "HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_QWEN4_LANE_COST_TRACE": "1", "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off", "HIPFIRE_QWEN4_LANE_STEP_TRACE": "1", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
 # walk ar rewalkG daemon_sha256=a72ce4e4471ec0b5 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=68 env={"HIPFIRE_CHAT_CURRENT_DATE": "2026-12-19", "HIPFIRE_EMIT_TOKEN_IDS": "1", "HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_QWEN4_LANE_COST_TRACE": "1", "HIPFIRE_QWEN4_LANE_ROW_EXACT": "off", "HIPFIRE_QWEN4_LANE_STEP_TRACE": "1", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk native_mtp walk-mtp-16k daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=225 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk ar walk-ar-16k daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=622 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk native_mtp walk-mtp-auto daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=230 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk ar walk-ar-auto daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=637 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk native_mtp deep-mtp-auto daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=4 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk ar deep-ar-auto daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=4 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk ar deep-ar-dec-a daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=2 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
+# walk ar deep-ar-dec-b daemon_sha256=d19d2911761bf5f8 model=/home/bjoern/mesh-validation/HIPF-1292/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym requests=1 env={"HIPFIRE_ENGINE_LOOP": "engine", "HIPFIRE_HIPCC": "/home/bjoern/.hipfire/rocm-merged/bin/hipcc", "HIPFIRE_ROCM_PATH": "/home/bjoern/.hipfire/rocm-merged", "HIPFIRE_ROUTE_PLAN": "0"} direct_loads=0
 # max_seq union of walks at [16384, 1048576]
 ar	hip	add	add_f32	b0561ebf265bfbf523e63f43f4d1544d1ceaf593f476438009635f15662121dd
 ar	hip	bf16_round_trip	bf16_round_trip_f32	b1d52caa7160b7c07e65b8141e6ab1b7eaf808526f4d557437c504f766311964
@@ -73,6 +91,7 @@ ar	hip	moe_topk_renorm_k8_batched	moe_topk_renorm_k8_batched	baf04c3c761c0a07bb7
 ar	hip	mq_rotate_x	mq_rotate_x	0f4efbebb43c5d7b630c6383e9048549b18a338699b39411c8151dbb6061b51b
 ar	hip	qsa_decode_splitk	qsa_decode_splitk_combine_lds_f32	7aa520ddc0c973d8bca0cff4d75151643c6d38cc88d7163ac3ae0f3fe122418d
 ar	hip	qsa_decode_splitk_q8_g8	qsa_decode_splitk_partial_q8_g8	b34397a7ff78029efc0207f8550a51742870d830b5ac22e2b41d1dac58520c36
+ar	hip	qsa_filter_select	qsa_filter_compact,qsa_filter_finish,qsa_filter_threshold	99f0cdb2aa0313fef50a62a63175647b3eae559018abd254249e33f401a0bc4d
 ar	hip	qwen4_gemv_bf16_xf32	gemv_bf16_xf32_k4,gemv_bf16_xf32_k4_rows_r2,gemv_bf16_xf32_k4_rows_r3,gemv_bf16_xf32_k4_rows_r4,gemv_bf16_xf32_x4_rows_r2,gemv_bf16_xf32_x4_rows_r3,gemv_bf16_xf32_x4_rows_r4	b3a0a08b28001d9b42f7335f6ed56e426a4c2080f20eb109e726fb1b261ab07e
 ar	hip	qwen4_gemv_mq4g256	hyper_read_projected_rotate_f32,mq_rotate_x_f16	1fbb17ecfab27b67e9cec914af95dbf09993b5f096b69b8dc0e08912dd149e2e
 ar	hip	qwen4_gemv_q8_0	gemv_q8_0_rows	e574ed164cbfef62eae056a0298c62866f9fcf8c1d5cfc928540130225c7959d
@@ -126,6 +145,7 @@ native_mtp	hip	moe_topk_renorm_k8_batched	moe_topk_renorm_k8_batched	baf04c3c761
 native_mtp	hip	mq_rotate_x	mq_rotate_x	0f4efbebb43c5d7b630c6383e9048549b18a338699b39411c8151dbb6061b51b
 native_mtp	hip	qsa_decode_splitk	qsa_decode_splitk_combine_lds_f32	7aa520ddc0c973d8bca0cff4d75151643c6d38cc88d7163ac3ae0f3fe122418d
 native_mtp	hip	qsa_decode_splitk_q8_g8	qsa_decode_splitk_partial_q8_g8	b34397a7ff78029efc0207f8550a51742870d830b5ac22e2b41d1dac58520c36
+native_mtp	hip	qsa_filter_select	qsa_filter_compact,qsa_filter_finish,qsa_filter_threshold	99f0cdb2aa0313fef50a62a63175647b3eae559018abd254249e33f401a0bc4d
 native_mtp	hip	qwen4_gemv_bf16_xf32	gemv_bf16_xf32_k4,gemv_bf16_xf32_k4_rows_r2,gemv_bf16_xf32_k4_rows_r3,gemv_bf16_xf32_k4_rows_r4,gemv_bf16_xf32_k4_rows_r5,gemv_bf16_xf32_k4_rows_r6,gemv_bf16_xf32_k4_rows_r7,gemv_bf16_xf32_k4_rows_r8,gemv_bf16_xf32_x4_rows_r2,gemv_bf16_xf32_x4_rows_r3,gemv_bf16_xf32_x4_rows_r4,gemv_bf16_xf32_x4_rows_r5,gemv_bf16_xf32_x4_rows_r6,gemv_bf16_xf32_x4_rows_r7,gemv_bf16_xf32_x4_rows_r8	b3a0a08b28001d9b42f7335f6ed56e426a4c2080f20eb109e726fb1b261ab07e
 native_mtp	hip	qwen4_gemv_mq4g256	hyper_read_projected_rotate_f32,mq_rotate_x_f16	1fbb17ecfab27b67e9cec914af95dbf09993b5f096b69b8dc0e08912dd149e2e
 native_mtp	hip	qwen4_gemv_q8_0	gemv_q8_0_rows,topk8_partial_f32	e574ed164cbfef62eae056a0298c62866f9fcf8c1d5cfc928540130225c7959d
@@ -137,7 +157,7 @@ native_mtp	hip	qwen4_moe_iu4_sym_gfx1151	qwen4_moe_sym_check_gfx1151	5a4b7af7e10
 native_mtp	hip	qwen4_silu_mul	shared_expert_activation_bf16_f32	e1b664949b353cd477df298475be66bdeed881e075986486312e45821f598f51
 native_mtp	hip	requant_g256	requant_mqg256v2_to_f32,requant_pack_mqg256v2	630ea330756b91863c05c2c9930c921844a698e21af2ef69b9feb63d362c4854
 native_mtp	hip	softmax	softmax_f32	ff1f14295434672c489f453a26c174b4916f836552024a506a45fc211b65303e
-native_mtp	hip	tensor_ops	argmax_f32,bf16_scaled_add_batched_f32,copy_regions_bf16_f32,copy_regions_u32,gated_delta_conv_bf16_f32_batched_k4,gated_delta_conv_params_bf16_f32,gated_delta_gate_bf16_f32_batched,gated_delta_qk_norm_bf16_batched,gated_delta_rollback_layers_f32,gated_delta_step_gate_norm128_gfx1151,gated_delta_step_halves_state128_persistent256_capture_f32,hc_activation_fused_f32,hc_state_bf16_to_f32,hyper_norm_f32,hyper_norm_gate_k4_outputs_h2048_f32,hyper_norm_gate_outputs,hyper_read_projected_f32,hyper_write_bf16x2,hyper_write_f32,indexed_attention_attention_f32,indexed_attention_attention_f32_batched,indexed_attention_attention_q8_batched,indexed_attention_cache_append_q8_batched,indexed_attention_decode_prologue_f32,indexed_attention_decode_prologue_q8,indexed_attention_index_key_append_bf16_batched,indexed_attention_norm_rope_f32_batched,indexed_attention_pool_rope_bf16,indexed_attention_pool_rope_f32,indexed_attention_reuse_selection,indexed_attention_select_bf16_batched	12420d735e00888089715c9c26dbc980a5ef5eb16611a23ebd53a6c58de36178
+native_mtp	hip	tensor_ops	argmax_f32,bf16_scaled_add_batched_f32,copy_regions_bf16_f32,copy_regions_u32,gated_delta_conv_bf16_f32_batched_k4,gated_delta_conv_params_bf16_f32,gated_delta_gate_bf16_f32_batched,gated_delta_qk_norm_bf16_batched,gated_delta_rollback_layers_f32,gated_delta_step_gate_norm128_gfx1151,gated_delta_step_halves_state128_persistent256_capture_f32,hc_activation_fused_f32,hc_state_bf16_to_f32,hyper_norm_f32,hyper_norm_gate_k4_outputs_h2048_f32,hyper_norm_gate_outputs,hyper_read_projected_f32,hyper_write_bf16x2,hyper_write_f32,indexed_attention_attention_f32,indexed_attention_attention_f32_batched,indexed_attention_attention_q8_batched,indexed_attention_cache_append_q8_batched,indexed_attention_decode_prologue_f32,indexed_attention_decode_prologue_q8,indexed_attention_index_key_append_bf16_batched,indexed_attention_norm_rope_f32_batched,indexed_attention_pool_rope_bf16,indexed_attention_pool_rope_f32,indexed_attention_reuse_selection,indexed_attention_select_bf16_batched,indexed_attention_select_scores_rows8_f32	12420d735e00888089715c9c26dbc980a5ef5eb16611a23ebd53a6c58de36178
 native_mtp	hip	topk8_rescore_mq6g256v2_k2048	topk8_rescore_mq6g256v2_k2048	aac746dea9b09fb722b49dd807854cdfc02b0c4a7cb3125ad79f1a63b4d0079f
 native_mtp	hip	zero_f32	zero_f32	4baff33a459998d1a2dfd25a04818bd87e70c6496a5f4b20762ea2046e827b32
 native_mtp	embedded	gated_delta_chunk_pm_gfx1151	gated_delta_chunk_gate_wmma_pm_gfx1151	48f7094ec223113c6b5bc66434034f6b5cf664f555c8f6d5f5dd87c8f818ba4f
