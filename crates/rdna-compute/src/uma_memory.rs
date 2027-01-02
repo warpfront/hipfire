@@ -181,31 +181,52 @@ pub fn read_sysfs_u64(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// `mem_info_gtt_used` summed over every amdgpu device. Host allocations may
-/// count against another device than the one the process runs on (on a
-/// 5-card gfx1201 host, a card-2 process's host-mapped experts show in card
-/// 0's `mem_info_gtt_used`).
+/// `mem_info_gtt_used` summed over every amdgpu device, read from the drm
+/// directory `drm_dir` (`/sys/class/drm` on the live system; injectable for
+/// tests). Host allocations may count against another device than the one
+/// the process runs on (on a 5-card gfx1201 host, a card-2 process's
+/// host-mapped experts show in card 0's `mem_info_gtt_used`).
 ///
-/// The census is all-or-nothing: `None` when the directory is unreadable,
-/// when no card is present, or when any card's counter is unreadable. A
-/// partial census understates the live GTT, and the pool estimate would
-/// count the missing live GTT as parked pool and over-admit (HIPF-2271 B1).
-/// Callers that credit the pool must fail closed on `None`.
-pub fn amdgpu_gtt_used_bytes() -> Option<u64> {
+/// A card without the counter is not an amdgpu device (i915, xe, nouveau,
+/// nvidia-drm, evdi): skip it, so one such card beside an amdgpu card does
+/// not switch the census off (HIPF-2297 S1). The census fails closed
+/// (`None`) when the directory is unreadable, when no amdgpu card is
+/// present, or when an existing counter does not read or parse. A partial
+/// census understates the live GTT, and the pool estimate would count the
+/// missing live GTT as parked pool and over-admit (HIPF-2271 B1). Callers
+/// that credit the pool must fail closed on `None`.
+pub fn amdgpu_gtt_used_bytes_at(drm_dir: &Path) -> Option<u64> {
     let mut used_bytes = 0u64;
-    let mut cards = 0usize;
-    for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+    let mut counters = 0usize;
+    for card in std::fs::read_dir(drm_dir).ok()?.flatten() {
         let name = card.file_name();
         let is_card = name
             .to_str()
             .and_then(|name| name.strip_prefix("card"))
             .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
-        if is_card {
-            cards += 1;
-            used_bytes += read_sysfs_u64(&card.path().join("device/mem_info_gtt_used"))?;
+        if !is_card {
+            continue;
         }
+        let counter = card.path().join("device/mem_info_gtt_used");
+        let text = match std::fs::read_to_string(&counter) {
+            Ok(text) => text,
+            // No counter file: not an amdgpu card. Skip it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // The counter exists but does not read: fail closed.
+            Err(_) => return None,
+        };
+        let Ok(value) = text.trim().parse::<u64>() else {
+            return None;
+        };
+        counters += 1;
+        used_bytes += value;
     }
-    (cards > 0).then_some(used_bytes)
+    (counters > 0).then_some(used_bytes)
+}
+
+/// Live [`amdgpu_gtt_used_bytes_at`] over `/sys/class/drm`.
+pub fn amdgpu_gtt_used_bytes() -> Option<u64> {
+    amdgpu_gtt_used_bytes_at(Path::new("/sys/class/drm"))
 }
 
 /// Estimate of the freed GTT pages TTM keeps in its page pool, from
@@ -936,8 +957,11 @@ Node 0, zone   Device
         );
         assert_eq!(device_free_from(no_census), Some(35 * GIB));
         // A forged credit field still credits nothing without a census.
+        // The host side here is high (113 GiB), so the assertion checks the
+        // hip-side gate itself and not the host clamp (HIPF-2297 N1).
         let forged = DeviceMemory {
             ttm_pool_counted_used: 78 * GIB,
+            host_available: Some(113 * GIB),
             ..no_census
         };
         assert_eq!(device_free_from(forged), Some(35 * GIB));
@@ -984,6 +1008,51 @@ Node 0, zone   Device
             host_available_and_pool_from("", None, Some(0), HALO_POOL_PAGES),
             None
         );
+    }
+
+    /// A fake drm directory for the census tests, with one `card<N>/device`
+    /// directory per card and an optional counter text.
+    fn drm_card(root: &std::path::Path, card: u32, counter: Option<&str>) {
+        let device = root.join(format!("card{card}/device"));
+        std::fs::create_dir_all(&device).unwrap();
+        if let Some(text) = counter {
+            std::fs::write(device.join("mem_info_gtt_used"), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn gtt_census_skips_counterless_cards_and_fails_closed_on_a_bad_counter() {
+        // HIPF-2297 S1: a card without `mem_info_gtt_used` (i915, xe,
+        // nouveau, nvidia-drm, evdi) is not an amdgpu device. Skip it
+        // instead of failing the whole census.
+        let root = std::env::temp_dir().join(format!("uma-census-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        drm_card(&root, 0, Some("1073741824\n")); // 1 GiB, amdgpu
+        drm_card(&root, 1, None); // i915-like: no counter
+        assert_eq!(amdgpu_gtt_used_bytes_at(&root), Some(1 << 30));
+        // Two amdgpu cards sum.
+        drm_card(&root, 2, Some("2147483648\n")); // 2 GiB
+        assert_eq!(amdgpu_gtt_used_bytes_at(&root), Some(3 << 30));
+        // An existing counter that does not parse fails closed (HIPF-2271 B1).
+        std::fs::write(root.join("card2/device/mem_info_gtt_used"), "garbage\n").unwrap();
+        assert_eq!(amdgpu_gtt_used_bytes_at(&root), None);
+        // An existing counter that does not read (a directory here) fails
+        // closed too.
+        std::fs::remove_file(root.join("card2/device/mem_info_gtt_used")).unwrap();
+        std::fs::create_dir(root.join("card2/device/mem_info_gtt_used")).unwrap();
+        assert_eq!(amdgpu_gtt_used_bytes_at(&root), None);
+        // No amdgpu card: no census, not Some(0).
+        let intel_only =
+            std::env::temp_dir().join(format!("uma-census-intel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&intel_only);
+        std::fs::create_dir_all(&intel_only).unwrap();
+        drm_card(&intel_only, 0, None);
+        assert_eq!(amdgpu_gtt_used_bytes_at(&intel_only), None);
+        // An unreadable directory: no census.
+        assert_eq!(amdgpu_gtt_used_bytes_at(&root.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&intel_only);
     }
 
     #[test]
