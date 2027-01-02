@@ -2316,7 +2316,7 @@ mod mqv2_prefill_batch_tile_tests {
 
 #[cfg(test)]
 mod mq4v2_bt2_window_tests {
-    use super::{bt2_policy_on, mq4v2_bt2_tile, mq4v2_bt2_window_rows};
+    use super::{bt2_policy_on, mq4v2_bt2_tile, mq4v2_bt2_window_rows, MQ4V2_GFX1151_BT2};
     use crate::arch_caps::ArchCaps;
     use crate::feature_flags::FeatureFlags;
     use std::sync::Arc;
@@ -2373,8 +2373,10 @@ mod mq4v2_bt2_window_tests {
     /// HIPF-2232 S1 / HIPF-2175 G4 (env-parse form): the parse of
     /// `HIPFIRE_MQ4V2_GFX1151_BT2` itself is pinned, not only the bool it
     /// feeds. The policy is default-on unless the trimmed value is exactly
-    /// `0`; a polarity flip of the parse (`== "0"` -> `== "1"`) or a dropped
-    /// negation turns this test red.
+    /// `0`; a polarity flip of the parse (`== "0"` -> `== "1"`), a dropped
+    /// negation, or a loosened match (`== "0"` -> `starts_with('0')`, the
+    /// HIPF-2248 N1/P5 mutant, which would also opt out `"01"` and `"00"`)
+    /// turns this test red.
     #[test]
     fn bt2_policy_parse_is_default_on_and_opts_out_only_on_zero() {
         assert!(bt2_policy_on(None));
@@ -2382,6 +2384,21 @@ mod mq4v2_bt2_window_tests {
         assert!(!bt2_policy_on(Some(" 0 ")));
         assert!(bt2_policy_on(Some("1")));
         assert!(bt2_policy_on(Some("")));
+        assert!(bt2_policy_on(Some("01")));
+    }
+
+    /// HIPF-2248 S1: the static itself is pinned, not only the pure parse.
+    /// Mutating the static body to `!bt2_policy_on(...)` (call-site
+    /// negation, mutant S5) leaves the call chain unchanged, so the flags
+    /// golden and check-lifecycle still pass while the default-on BT2 route
+    /// silently turns off (perf/A-B only; arithmetic stays byte-identical).
+    /// CI does not set `HIPFIRE_MQ4V2_GFX1151_BT2`, so the assert reads the
+    /// default-on value; a developer with the variable set skips it.
+    #[test]
+    fn bt2_static_is_default_on_when_the_developer_var_is_unset() {
+        if hipfire_config::developer_var("HIPFIRE_MQ4V2_GFX1151_BT2").is_err() {
+            assert!(*MQ4V2_GFX1151_BT2);
+        }
     }
 }
 
