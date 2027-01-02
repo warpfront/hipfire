@@ -1020,11 +1020,35 @@ provisioning, prefill rungs, the session cache) reads `Gpu::device_mem_info`
 (or `Gpu::device_mem_info_for` for another device; both apply the same clamp).
 A discrete GPU, or an APU whose device pool is its BIOS carve-out, gets
 `hipMemGetInfo` unchanged. An APU that allocates from GTT (device pool larger
-than `mem_info_vram_total`, e.g. Strix Halo with a 1 GiB carve-out and a
-120 GiB `ttm.pages_limit`) gets `min(hipMemGetInfo free, MemAvailable - CMA
-+ TTM page-pool estimate)`: `hipMemGetInfo` there is TTM's cap minus live GTT
-and ignores host RAM pressure, while freed GTT pages parked in TTM's pool are
-outside `MemAvailable` but are what the next GTT allocation takes first.
+than `mem_info_vram_total`, e.g. Strix Halo with a 512 MiB carve-out and a
+122 GiB `ttm.pages_limit`) gets `min(hipMemGetInfo free + pool credit,
+device total - live GTT, MemAvailable - CMA + TTM page-pool estimate)`.
+Two kernel behaviours exist for the hip figure. Kernels with the KFD patch
+that bounds APU available memory by host available memory (Nov 2026,
+backported to 6.18 stable; halo runs 7.4.0-cachyos) report
+`min(KFD room, MemAvailable)`. KFD room is `pages_limit` minus live GTT, and
+a freed BO leaves the live figure at once, so pages parked in TTM's pool are
+already inside KFD room, while `MemAvailable` excludes them. Kernels before
+that patch report KFD room alone. The pool credit restores the parked pages
+that the `MemAvailable` term excludes. On halo that term binds (HIPF-2209
+measured 37017 MB free with MemAvailable ~35 GiB and ~78 GiB parked), so the
+guard there is effectively `MemAvailable - CMA + pool estimate`, and the host
+side adds no second bound against an error of the pool estimate. The cap
+(device total minus the live GTT the census read) keeps the credit from
+counting parked pages twice on hosts where the KFD room term binds and on
+pre-patch kernels. The credit fails closed (HIPF-2271): it is 0 unless the
+backing is known GTT (a readable carve-out below the device total) and the
+GTT census was fully read, and the pool estimate is 0 when the census is
+unreadable. The pool estimate subtracts a 4 GiB allowance for untracked
+kernel memory, measured once on a 5-card gfx1201 host (2.76 GiB). On halo
+the allowance holds in every recorded sample: whenever the parked pool was
+absorbed by a live load (2027-01-01 05:27:53Z to 05:41:31Z, arm 1 of the
+HIPF-2226 replay resident) the raw untracked residual was at most 4 GiB, so
+the kernel baseline is at most 4 GiB and a smaller baseline makes the
+estimate conservative. An unrecorded spike above 4 GiB would over-credit by
+the excess; that residual risk is accepted here (HIPF-2271 S2). `hipfire fit`
+rebuilds the hip figure from amdgpu's counters, where `mem_info_gtt_used`
+already excludes the parked pages, so it passes no pool credit.
 The CMA region (the larger of `CmaFree` and the CMA pageblocks, `CmaTotal` or
 the sum of `/proc/zoneinfo` `cma` lines; `MemAvailable` counts both free pages
 and page cache in them, but they serve only movable allocations, never pinned

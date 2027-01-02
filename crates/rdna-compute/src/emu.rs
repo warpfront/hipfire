@@ -396,15 +396,15 @@ impl Gpu {
                 .device_pci_bus_id(device_id)
                 .ok()
                 .and_then(|bdf| crate::uma_memory::carveout_total_bytes(&bdf));
-            let memory = crate::uma_memory::DeviceMemory {
-                device_free: free as u64,
-                device_total: total as u64,
-                uma: true,
+            // The shared construction, as `Gpu::device_mem_info` uses it:
+            // the host side, the pool credit and the GTT census from one
+            // /proc/meminfo read (uma_memory.rs).
+            let memory = crate::uma_memory::DeviceMemory::from_hip_query(
+                free as u64,
+                total as u64,
+                true,
                 carveout_total,
-                host_available: crate::uma_memory::gtt_backed(total as u64, carveout_total)
-                    .then(crate::uma_memory::host_available_bytes)
-                    .flatten(),
-            };
+            );
             let free = crate::uma_memory::device_free_from(memory).ok_or_else(|| {
                 HipError::new(
                     0,

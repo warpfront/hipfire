@@ -2648,9 +2648,13 @@ impl Gpu {
     /// `(free, total)` device bytes for sizing allocations: `hipMemGetInfo`,
     /// with the free figure of a GTT-backed unified-memory APU clamped to
     /// the host RAM a GTT allocation can take (`MemAvailable - CMA` plus
-    /// TTM's page pool estimate); see [`crate::uma_memory::device_free_from`].
-    /// Discrete GPUs and carve-out APUs get `hipMemGetInfo` unchanged. Every
-    /// free-memory sizing site uses this, not `hip.get_vram_info` directly.
+    /// TTM's page pool estimate), the hip side crediting back the pool
+    /// estimate the `MemAvailable` term of `hipMemGetInfo` excludes (on
+    /// kernels with the KFD host-available patch; see
+    /// [`crate::uma_memory::device_free_from`] for both kernel behaviours
+    /// and the fail-closed conditions). Discrete GPUs and carve-out APUs
+    /// get `hipMemGetInfo` unchanged. Every free-memory sizing site uses
+    /// this, not `hip.get_vram_info` directly.
     ///
     /// Under a `HIPFIRE_EMU` profile the UMA-safe figure is then capped by the
     /// profile ([`crate::uma_memory::emu_capped_mem_info`]): the same
@@ -2668,15 +2672,14 @@ impl Gpu {
             .device_pci_bus_id(self.device_id)
             .ok()
             .and_then(|bdf| uma_memory::carveout_total_bytes(&bdf));
-        let memory = uma_memory::DeviceMemory {
-            device_free: free as u64,
-            device_total: total as u64,
-            uma: true,
+        // The shared construction: the host side, the pool credit and the
+        // GTT census from one /proc/meminfo read (uma_memory.rs).
+        let memory = uma_memory::DeviceMemory::from_hip_query(
+            free as u64,
+            total as u64,
+            true,
             carveout_total,
-            host_available: uma_memory::gtt_backed(total as u64, carveout_total)
-                .then(uma_memory::host_available_bytes)
-                .flatten(),
-        };
+        );
         let free = uma_memory::device_free_from(memory).ok_or_else(|| {
             HipError::new(
                 0,

@@ -8306,6 +8306,8 @@ mod tests {
                 uma: true,
                 carveout_total: Some(1 << 30),
                 host_available: Some(FREE),
+                ttm_pool_counted_used: 0,
+                gtt_used: None,
             };
             assert_eq!(device_free_from(halo), Some(FREE));
             // The host side unreadable: refuse to size blind.

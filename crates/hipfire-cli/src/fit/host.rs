@@ -32,7 +32,7 @@ use hipfire_config::calibration::{self, Calibration, DeviceIdentity, HostFacts, 
 use hipfire_config::devices::{
     enumerate_gpus, override_arch, resolve_device_selectors, Claim, GpuDevice, KFD_TOPOLOGY_NODES,
 };
-use rdna_compute::uma_memory::{self, DeviceMemory};
+use rdna_compute::uma_memory;
 
 use super::types::{FitDevice, FitHost, LinkFacts};
 
@@ -190,16 +190,16 @@ fn detect_hip(
                     .pci_bus_id
                     .as_deref()
                     .and_then(uma_memory::carveout_total_bytes);
-                uma_memory::device_free_from(DeviceMemory {
-                    device_free: free,
-                    device_total: total,
-                    uma: unified_memory,
+                // The shared HIP-query construction: the host side, the
+                // pool credit and the GTT census from one meminfo read
+                // (uma_memory.rs). On Windows the read fails and a
+                // GTT-backed device gets no figure, as before.
+                uma_memory::device_free_from(uma_memory::DeviceMemory::from_hip_query(
+                    free,
+                    total,
+                    unified_memory,
                     carveout_total,
-                    host_available: (unified_memory
-                        && uma_memory::gtt_backed(total, carveout_total))
-                    .then(uma_memory::host_available_bytes)
-                    .flatten(),
-                })
+                ))
             });
             match (gpu.mem_info, free) {
                 (None, _) => notes.push(format!(
@@ -487,31 +487,9 @@ struct Memory {
     gtt_limit: Option<u64>,
     gtt_used: Option<u64>,
     /// `MemAvailable - CMA` plus the TTM pool, the host side of the
-    /// unified-memory free clamp (`uma_memory::host_available_from`).
+    /// unified-memory free clamp (`uma_memory::host_available_and_pool_from`,
+    /// fail closed without a census).
     apu_available: Option<u64>,
-}
-
-/// `mem_info_gtt_used` summed over every `/sys/class/drm/card<N>` amdgpu
-/// device; mirrors `uma_memory::amdgpu_gtt_used_bytes` (uma_memory.rs:173) with
-/// an injectable root. `None` when `/sys/class/drm` cannot be listed.
-#[cfg_attr(windows, allow(dead_code))]
-fn amdgpu_gtt_used_at(root: &Path) -> Option<u64> {
-    let mut used_bytes = 0u64;
-    for card in std::fs::read_dir(root.join("sys/class/drm"))
-        .ok()?
-        .flatten()
-    {
-        let is_card = card
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("card"))
-            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
-        if is_card {
-            used_bytes += uma_memory::read_sysfs_u64(&card.path().join("device/mem_info_gtt_used"))
-                .unwrap_or(0);
-        }
-    }
-    Some(used_bytes)
 }
 
 /// Host RAM, TTM pool and GTT cap.
@@ -531,7 +509,10 @@ fn read_memory(root: &Path, inputs: &HostInputs) -> Memory {
     let zoneinfo = std::fs::read_to_string(root.join("proc/zoneinfo")).ok();
     let read_pages = |absolute: &str| uma_memory::read_sysfs_u64(&rooted(root, absolute));
     let pool_pages = read_pages(uma_memory::TTM_PAGE_POOL_SIZE);
-    let gtt_used = amdgpu_gtt_used_at(root);
+    // The shared census of `uma_memory` (HIPF-2297 S1/S2): a card without
+    // the counter is skipped, and an existing counter that does not read or
+    // parse fails the census closed, as the runtime does.
+    let gtt_used = uma_memory::amdgpu_gtt_used_bytes_at(&rooted(root, "/sys/class/drm"));
     let gtt_backed = inputs
         .userptr_for_paged_mem
         .as_deref()
@@ -564,13 +545,17 @@ fn read_memory(root: &Path, inputs: &HostInputs) -> Memory {
         ttm_pool: host_ram.ttm_pool,
         gtt_limit,
         gtt_used: gtt_used_reported,
+        // Fail closed like the runtime (`host_available_and_pool_bytes`):
+        // without a census the pool estimate is 0, so live GTT is never
+        // counted as parked pool (HIPF-2297 S2).
         apu_available: meminfo.as_deref().and_then(|text| {
-            uma_memory::host_available_from(
+            uma_memory::host_available_and_pool_from(
                 text,
                 zoneinfo.as_deref(),
-                gtt_used.unwrap_or(0),
+                gtt_used,
                 pool_pages.unwrap_or(0),
             )
+            .map(|(available, _)| available)
         }),
     }
 }
@@ -615,10 +600,14 @@ fn fit_device(
 /// whose pool is its carve-out, reports `vram_total - vram_used`; an APU whose
 /// GTT is larger than the carve-out reports TTM's cap minus live GTT
 /// (`gtt_total - gtt_used`; docs/CONFIG.md:824-830). Those two numbers go
-/// through `uma_memory::device_free_from`, the clamp `device_mem_info` applies
-/// (dispatch.rs:1763-1777): a GTT-backed APU takes
-/// `min(that, MemAvailable - CMA + TTM pool)`. HIP's own figure is slightly
-/// lower once a process has opened the GPU (its context allocations).
+/// through `uma_memory::device_free_from`, the clamp `device_mem_info` applies:
+/// a GTT-backed APU takes `min(that, MemAvailable - CMA + TTM pool)`. This
+/// sysfs figure already excludes the parked pool pages (`mem_info_gtt_used`
+/// drops them when their buffer frees), unlike the `MemAvailable` term of
+/// `hipMemGetInfo` on patched kernels, so the construction carries no pool
+/// credit ([`uma_memory::DeviceMemory::from_sysfs_query`]). HIP's own figure
+/// is slightly lower once a process has opened the GPU (its context
+/// allocations).
 #[cfg_attr(windows, allow(dead_code))]
 fn device_free(
     sysfs: &Path,
@@ -645,15 +634,15 @@ fn device_free(
             None => return (vram_total, None),
         },
     };
-    let free = uma_memory::device_free_from(DeviceMemory {
+    let free = uma_memory::device_free_from(uma_memory::DeviceMemory::from_sysfs_query(
         device_free,
         device_total,
-        uma: unified,
-        carveout_total: vram_total,
-        host_available: uma_memory::gtt_backed(device_total, vram_total)
+        unified,
+        vram_total,
+        uma_memory::gtt_backed(device_total, vram_total)
             .then_some(apu_available)
             .flatten(),
-    });
+    ));
     (vram_total, free)
 }
 
@@ -916,6 +905,22 @@ mod tests {
             "unified memory: no host link"
         );
         assert!(!apu.link.as_ref().unwrap().calibrated);
+    }
+
+    #[test]
+    fn unreadable_gtt_census_fails_closed_in_the_fit_mirror() {
+        // HIPF-2297 S2: an existing counter that does not parse fails the
+        // shared census closed. The mirror then shows no pool and no GTT
+        // terms, like the runtime, instead of counting the counter as zero
+        // used and crediting live GTT as parked pool.
+        let root = mixed_root("badcensus");
+        root.write("sys/class/drm/card0/device/mem_info_gtt_used", "garbage\n");
+        let (host, _) = detect_at(&root.0, &HostInputs::default());
+        assert_eq!(host.gtt_used, None);
+        assert_eq!(host.gtt_limit, None);
+        assert_eq!(host.ttm_pool, 0);
+        // The clamp is MemAvailable - CMA alone (58 GiB), not plus the pool.
+        assert_eq!(host.devices[0].free, Some(58 * GIB));
     }
 
     #[test]
