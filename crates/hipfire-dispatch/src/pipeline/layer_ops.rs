@@ -1221,21 +1221,28 @@ fn project_rotated(
         }
         return Ok(());
     }
-    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201 / gfx1151): one launch for the
-    // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
-    // each output row bitwise the rows == 1 launch on that activation row.
+    // Q8G256 (the Qwen4-35B-A3B HC mixer decode copies on gfx1201 / gfx1151, and its trunk
+    // projections regrouped in place on gfx1201): one launch for the `1..=few_row_limit` route rows
+    // of a decode or verify forward (groups of eight past eight), each output row bitwise the
+    // rows == 1 launch on that activation row. Wider, on a geometry that declared the Q8 F16 prefill,
+    // the gfx12 Q8G256 WMMA GEMM: bitwise the `gemm_q8_0_wmma` the Q8_0 source takes there.
     if weight.dtype == DType::Q8G256 {
-        if !(1..=gpu.few_row_limit()).contains(&route)
-            || !Gpu::gemv_q8g_rows_admits(weight.m, weight.k, rows)
+        if (1..=gpu.few_row_limit()).contains(&route)
+            && Gpu::gemv_q8g_rows_admits(weight.m, weight.k, rows)
         {
-            return Err(DispatchError::UnsupportedVariant {
-                family: "layer-operations",
-                variant: "q8g256-projection-shape",
-                arch: "",
-                quant: "Q8G256",
-            });
+            return hip(gpu.gemv_q8g_rows(weight.buf, x, output, weight.m, weight.k, rows));
         }
-        return hip(gpu.gemv_q8g_rows(weight.buf, x, output, weight.m, weight.k, rows));
+        if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit())
+            && gpu.arch_caps.is_rdna4()
+        {
+            return hip(gpu.gemm_q8g256_wmma(weight.buf, x, output, weight.m, weight.k, rows));
+        }
+        return Err(DispatchError::UnsupportedVariant {
+            family: "layer-operations",
+            variant: "q8g256-projection-shape",
+            arch: "",
+            quant: "Q8G256",
+        });
     }
     // Few-row Q8F16 (2..=`few_row_limit` route rows) where the multi-row hipcc kernels exist
     // (gfx1100 / gfx1201, and gfx1151 at K > 1536 with its `gemv_q8_0_rows` tile):

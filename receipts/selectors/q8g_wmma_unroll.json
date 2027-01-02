@@ -1,0 +1,12 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "Q8G_WMMA_U4_MIN_M",
+  "value": 8192,
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700 (standalone cold-cache hipModule sweep, >= 320 MiB rotating copies; hipGraph per-launch times)",
+  "summary": "Q8G256 prefill GEMM (bitwise gemm_q8_0_wmma_gfx12) at N = 2048 on the three Qwen4-35B-A3B trunk shapes, cold weights: [8192, 2048] unroll 4 2600-2611 us vs the Q8_0 kernel's 2498-2512 (1.04x), unroll 1 3463-3533 (1.38-1.42x); [4096, 2048] unroll 1 1146-1152 vs 1101-1108 (1.04x), unroll 4 1236-1248; [2048, 4096] unroll 1 1099-1110 vs 1063 (1.03-1.04x), unroll 4 1253. So m >= 8192 takes the 4-pair unroll and shorter weights the one-pair body.",
+  "records": [
+    {"path": "receipts/selectors/evidence/q8g_wmma_unroll.txt", "sha256": "137d2fdf6a73610f97bffff4f889413cee9d454a04e52c958a4a96ad040af9a1"}
+  ]
+}
