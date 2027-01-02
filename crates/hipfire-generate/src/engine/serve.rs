@@ -3314,14 +3314,19 @@ impl Batch for Ctx<'_> {
     /// The lanes minus those finished requests hold until their terminal
     /// settles (records give their lane up on demand).
     fn lane_capacity(&mut self) -> usize {
-        let held = self
-            .lives
+        let held = self.settling_lanes();
+        self.lanes()
+            .map_or(0, |lanes| lanes.lane_capacity().saturating_sub(held))
+    }
+
+    /// Lanes that finished requests hold until the serve loop polls their
+    /// terminal decision ([`Driver::settle_terminals`], once per iteration).
+    fn settling_lanes(&mut self) -> usize {
+        self.lives
             .iter()
             .flatten()
             .filter(|live| live.held == Some(Place::Lane))
-            .count();
-        self.lanes()
-            .map_or(0, |lanes| lanes.lane_capacity().saturating_sub(held))
+            .count()
     }
 
     fn lane_rows(&mut self) -> usize {

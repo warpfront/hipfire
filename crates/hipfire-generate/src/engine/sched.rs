@@ -96,6 +96,15 @@ pub enum PromptSlice {
 pub trait Batch {
     /// Requests the model's lanes hold at once (0: no lanes).
     fn lane_capacity(&mut self) -> usize;
+    /// Lanes that finished requests hold until their terminal decision
+    /// settles. The serve loop polls those decisions once per iteration,
+    /// so these lanes free up on the next one: a joint pick they cap
+    /// waits that iteration instead of splitting the wave
+    /// ([`Scheduler::joint`]). Backends without terminal holds keep the
+    /// default.
+    fn settling_lanes(&mut self) -> usize {
+        0
+    }
     /// Lanes one lane epoch runs at most.
     fn lane_rows(&mut self) -> usize;
     /// Rows one tick runs at most (`serve.max_batch_tokens`): first tokens
@@ -267,7 +276,18 @@ pub struct Scheduler {
     stream_seed_pairs: bool,
     /// Whether this tick's lane epoch already ran inside a mixed prefill+lanes forward.
     lanes_ran_this_tick: bool,
+    /// Consecutive joint picks that waited one serve iteration for held
+    /// terminals to settle ([`Scheduler::joint`]); [`PROMPT_DEFER_LIMIT`]
+    /// bounds the wait when a client never decides.
+    prompt_defer_streak: u32,
 }
+
+/// Most serve iterations a joint pick waits for lanes that finished
+/// requests hold until their terminal decision settles, before it splits
+/// the wave ([`Scheduler::joint`]). The serve loop polls the decisions
+/// once per iteration, so one wait almost always suffices; the limit
+/// bounds the stall when a client never decides.
+const PROMPT_DEFER_LIMIT: u32 = 8;
 
 impl Scheduler {
     pub(super) fn new(stream_seed_pairs: bool) -> Self {
@@ -400,7 +420,12 @@ impl Scheduler {
                 ended.push(self.end(idx, Exit::Aborted));
             }
         }
-        self.joint(b, &mut ended);
+        if self.joint(b, &mut ended) {
+            // The pick waits one serve iteration for held terminals to
+            // settle; the resident start waits with it, so the queue
+            // front is not taken alone while the wave can still form.
+            return ended;
+        }
         while self.start(b, &mut ended) && self.resident_epoch(b, &mut ended) {}
         ended
     }
@@ -410,7 +435,15 @@ impl Scheduler {
     /// budget, prefill together, each into a lane of its own, when there are
     /// two or more (one alone takes the resident state). Each one's first
     /// token streams with the tick's burst.
-    fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
+    ///
+    /// Returns true when the pick waits one serve iteration: lanes that
+    /// finished requests hold until their terminal decision settles
+    /// ([`Batch::settling_lanes`]) capped it, and the serve loop polls
+    /// those decisions before the next tick. The wave then prefills in one
+    /// joint forward instead of splitting across the resident state
+    /// (HIPF-2294). Every other exit clears the wait streak.
+    fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) -> bool {
+        let streak = std::mem::take(&mut self.prompt_defer_streak);
         let lane_count = self.lanes().count();
         let held = lane_count + usize::from(self.resident.is_some());
         let free = b.lane_capacity().saturating_sub(held);
@@ -424,8 +457,21 @@ impl Scheduler {
                 .front()
                 .is_some_and(|&idx| b.joins_with_peers(idx));
         let min_pick = if allow_lone_peer { 1 } else { 2 };
+        let settling = b.settling_lanes();
         if self.queue.len() < min_pick || free < min_pick {
-            return;
+            // The free-lane cap alone keeps a queued wave from forming:
+            // wait for the held terminals instead of starting the queue
+            // front alone on the resident state.
+            if free < min_pick
+                && self.queue.len() >= min_pick
+                && settling > 0
+                && free + settling >= min_pick
+                && streak < PROMPT_DEFER_LIMIT
+            {
+                self.prompt_defer_streak = streak + 1;
+                return true;
+            }
+            return false;
         }
         let has_window_lanes = self
             .lanes()
@@ -443,9 +489,11 @@ impl Scheduler {
             .min(dynamic_budget)
             .saturating_sub(self.prompt_rows);
         let (mut picked, mut rows) = (Vec::new(), 0);
+        let mut capped_by_free = false;
         let queue: Vec<usize> = self.queue.iter().copied().collect();
         for idx in queue {
             if picked.len() == free {
+                capped_by_free = true;
                 break;
             }
             let Some(n) = b.joins(idx) else {
@@ -457,12 +505,18 @@ impl Scheduler {
             rows += n;
             picked.push(idx);
         }
+        // The free-lane cap split a wave that the settling lanes would
+        // complete: wait one iteration and pick it whole.
+        if capped_by_free && settling > 0 && streak < PROMPT_DEFER_LIMIT {
+            self.prompt_defer_streak = streak + 1;
+            return true;
+        }
         if picked.len() < min_pick {
-            return;
+            return false;
         }
         let runs = match b.prefill_joint(&picked) {
             Ok(Some(runs)) if runs.len() == picked.len() => runs,
-            Ok(None) => return,
+            Ok(None) => return false,
             failed => {
                 let error = failed.err().unwrap_or_else(|| {
                     format!(
@@ -473,7 +527,7 @@ impl Scheduler {
                 for idx in picked {
                     ended.push(self.end(idx, Exit::Failed(error.clone())));
                 }
-                return;
+                return false;
             }
         };
         self.prompt_rows = self.prompt_rows.saturating_add(rows);
@@ -496,6 +550,7 @@ impl Scheduler {
                 ended.push(self.end(idx, Exit::Failed(error)));
             }
         }
+        false
     }
 
     /// Whether a request admitted now still begins in this tick: the
@@ -1261,6 +1316,10 @@ mod tests {
         lanes_fail: bool,
         quarantine: Option<&'static str>,
         capacity: usize,
+        /// [`Batch::settling_lanes`]: lanes held by finished requests whose
+        /// terminal decision has not settled; `capacity` is already net of
+        /// them, as [`Ctx::lane_capacity`] reports it.
+        settling: usize,
         rows: usize,
         /// [`Batch::row_budget`].
         row_budget: usize,
@@ -1450,6 +1509,10 @@ mod tests {
 
         fn lane_capacity(&mut self) -> usize {
             self.capacity
+        }
+
+        fn settling_lanes(&mut self) -> usize {
+            self.settling
         }
 
         fn lane_rows(&mut self) -> usize {
@@ -2359,6 +2422,111 @@ mod tests {
         for idx in [0, 1, 3] {
             assert_eq!(b.emitted[&idx], reference[idx], "request {idx}");
         }
+    }
+
+    #[test]
+    fn a_wave_capped_by_settling_lanes_waits_one_tick_and_picks_whole() {
+        let reference = alone();
+        let prompts = prompts();
+        let mut b = fake(&prompts, 3, 4);
+        b.joint = true;
+        b.settling = 1;
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        // The free lanes cap the pick at 3 of the 4 queued prompts: the pick
+        // waits one tick, and the resident start waits with it.
+        assert!(s.tick(&mut b).is_empty());
+        assert!(joints(&b).is_empty());
+        assert!(
+            b.calls.iter().all(|c| !matches!(c, Call::Prefill(_))),
+            "no lone resident start while the wave can still form"
+        );
+        assert!(s.busy(), "the wave stays queued");
+        // The terminal decision settles: its lane frees up.
+        b.settling = 0;
+        b.capacity = 4;
+        let mut ended = s.tick(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1, 2, 3]]);
+        ended.extend(run_all(&mut s, &mut b));
+        assert_eq!(ended.len(), prompts.len());
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn a_wave_capped_by_settling_lanes_splits_after_the_defer_limit() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 3, 4);
+        b.joint = true;
+        b.settling = 1;
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        // Every tick waits while the terminal decision stays pending...
+        for _ in 0..PROMPT_DEFER_LIMIT {
+            assert!(s.tick(&mut b).is_empty());
+            assert!(joints(&b).is_empty());
+        }
+        // ...and the next tick splits the wave, as before the wait existed.
+        s.tick(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1, 2]]);
+        run_all(&mut s, &mut b);
+    }
+
+    #[test]
+    fn a_wave_that_cannot_form_waits_for_settling_lanes() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 1, 4);
+        b.joint = true;
+        b.settling = 3;
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        // One free lane forms no joint pick of two: the wave waits.
+        assert!(s.tick(&mut b).is_empty());
+        assert!(joints(&b).is_empty());
+        assert!(b.calls.iter().all(|c| !matches!(c, Call::Prefill(_))));
+        b.settling = 0;
+        b.capacity = 4;
+        s.tick(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1, 2, 3]]);
+        run_all(&mut s, &mut b);
+    }
+
+    #[test]
+    fn a_pick_capped_by_decoding_lanes_does_not_wait() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 2, 4);
+        b.joint = true;
+        let mut s = Scheduler::default();
+        for idx in 0..prompts.len() {
+            s.admit(idx);
+        }
+        s.tick(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]], "no settling lanes: no wait");
+        run_all(&mut s, &mut b);
+    }
+
+    #[test]
+    fn a_lone_prompt_does_not_wait_for_settling_lanes() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 0, 4);
+        b.joint = true;
+        b.settling = 4;
+        let mut s = Scheduler::default();
+        s.admit(2);
+        s.tick(&mut b);
+        assert!(joints(&b).is_empty());
+        assert!(
+            b.calls.contains(&Call::Prefill(2)),
+            "a lone prompt starts on the resident state at once"
+        );
+        run_all(&mut s, &mut b);
     }
 
     #[test]
