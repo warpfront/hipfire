@@ -190,7 +190,7 @@ pub const STEADY_DEFAULT_MAX_TOKENS: u64 = 256;
 pub const WARMUP_TOKENS: u64 = 64;
 /// BetterBench 0.6.0 sends 48 requests per concurrency level.
 pub const BETTERBENCH_DEFAULT_REQUESTS: usize = 48;
-/// Second user turn of the multi-turn arm.
+/// Default second user turn of the multi-turn arm (`--followup-prompt`).
 pub const FOLLOWUP_PROMPT: &str = "Explain that again in one sentence.";
 
 /// One request of a workload: its chat turn and output budget.
@@ -243,6 +243,8 @@ pub struct Workload {
     /// joined by `\n` (`steady`) or of the corpus files' bytes in sorted
     /// order (`betterbench`) — the same digests `conc_steady.py` records.
     pub source_md5: String,
+    /// Second user turn of the multi-turn arm.
+    pub followup: String,
 }
 
 impl Workload {
@@ -309,6 +311,7 @@ pub fn steady_workload(n: Option<usize>, max_tokens: u64) -> Result<Workload> {
         warmup: steady_warmup(&warm),
         sampling: Sampling::GREEDY,
         source_md5: format!("{:x}", md5::compute(texts.join("\n").as_bytes())),
+        followup: FOLLOWUP_PROMPT.to_owned(),
     })
 }
 
@@ -374,6 +377,7 @@ pub fn betterbench_workload(dir: &Path, n: Option<usize>) -> Result<Workload> {
         warmup: steady_warmup(&warm),
         sampling: Sampling::BETTERBENCH,
         source_md5: format!("{:x}", md5::compute(&raw)),
+        followup: FOLLOWUP_PROMPT.to_owned(),
     })
 }
 
@@ -694,19 +698,21 @@ struct Inflight {
 
 /// Run `items` through `k` closed-loop lanes and collect every request.
 ///
-/// Each item is one conversation of `turns` turns; turn 2 is sent on the
-/// same lane the moment turn 1 completes. Every first message carries
-/// `<nonce>-<i>.`; request ids carry the unique `sample` number.
+/// Each item is one conversation of `turns` turns; turn 2 (user text
+/// `followup`) is sent on the same lane the moment turn 1 completes. Every
+/// first message carries `<nonce>-<i>.`; request ids carry the unique
+/// `sample` number.
 pub fn closed_loop(
     d: &Driver,
     items: &[Item],
     k: usize,
     sampling: &Sampling,
     turns: usize,
+    followup: &str,
     nonce: &str,
     sample: usize,
 ) -> Result<Sample> {
-    closed_loop_inner(d, items, k, sampling, turns, nonce, sample, None)
+    closed_loop_inner(d, items, k, sampling, turns, followup, nonce, sample, None)
 }
 
 fn closed_loop_inner(
@@ -715,6 +721,7 @@ fn closed_loop_inner(
     k: usize,
     sampling: &Sampling,
     turns: usize,
+    followup: &str,
     nonce: &str,
     sample: usize,
     mut tap_warmup_keys: Option<&mut Vec<(String, u64)>>,
@@ -896,7 +903,7 @@ fn closed_loop_inner(
             let mut msgs = convs[conv].clone();
             if let Some(a) = msgs.as_array_mut() {
                 a.push(serde_json::json!({ "role": "assistant", "content": records[r].text }));
-                a.push(serde_json::json!({ "role": "user", "content": FOLLOWUP_PROMPT }));
+                a.push(serde_json::json!({ "role": "user", "content": followup }));
             }
             convs[conv] = msgs.clone();
             push(
@@ -1783,6 +1790,7 @@ pub fn sweep_backend(
                 k,
                 &workload.sampling,
                 1,
+                &workload.followup,
                 &format!("W{round}"),
                 sample,
                 request_keys,
@@ -1799,6 +1807,7 @@ pub fn sweep_backend(
                 k,
                 &workload.sampling,
                 arm.turns(),
+                &workload.followup,
                 &format!("Q{round}"),
                 sample,
             )?;

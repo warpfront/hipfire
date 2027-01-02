@@ -842,6 +842,10 @@ pub(crate) struct BenchArgs {
     /// follow-up sent on the same lane), or both.
     #[arg(long, value_parser = ["stateless", "multiturn", "both"], default_value = "both")]
     workload: String,
+    /// `--concurrency` second user turn of the multiturn arm (default
+    /// "Explain that again in one sentence.").
+    #[arg(long, value_name = "TEXT")]
+    followup_prompt: Option<String>,
     /// `--concurrency` request population: `steady` (64 long-answer code
     /// prompts, fixed --max-tokens, greedy) or `betterbench` (BetterBench
     /// 0.6.0's concurrency workload over --bb-corpus).
@@ -7526,6 +7530,9 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         workload.sampling.seed = args.seed;
     }
     workload.sampling.min_tokens = args.min_tokens.map_or(0, |n| n as u64);
+    if let Some(text) = &args.followup_prompt {
+        workload.followup = text.clone();
+    }
     // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)
@@ -7552,6 +7559,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         eprintln!("  max_tokens:  {}", workload.measure[0].max_tokens);
     }
     eprintln!("  sampling:    {:?}", workload.sampling);
+    eprintln!("  followup:    {:?}", workload.followup);
 
     let mut out: Vec<Point> = Vec::new();
     let mut tap_report = None;
@@ -8855,6 +8863,7 @@ fn profile_command(paths: &Paths, args: ProfileArgs) -> Result<()> {
             concurrency: None,
             backend: "both".to_owned(),
             workload: "both".to_owned(),
+            followup_prompt: None,
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,
@@ -20775,6 +20784,7 @@ effort = "high"
             concurrency: None,
             backend: "both".to_owned(),
             workload: "both".to_owned(),
+            followup_prompt: None,
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,

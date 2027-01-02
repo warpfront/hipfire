@@ -33,7 +33,7 @@
     "lane_drift": true,
     "tol_pct": 0.0,
     "tok_tol_pct": 0.0,
-    "args": ["--num-prompts", "8", "--max-tokens", "256", "--max-seq", "4096", "--spec", "off"]
+    "args": ["--num-prompts", "8", "--max-tokens", "256", "--max-seq", "4096", "--spec", "off", "--followup-prompt", "Now explain it again step by step, in much more detail, with a full code example."]
   },
   "require_exercised": [
     "multi_turn",
