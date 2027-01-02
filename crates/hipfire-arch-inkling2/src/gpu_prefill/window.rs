@@ -14,9 +14,9 @@
 //!   with [`WindowSites::dense`], the exact few-row tile that reads each
 //!   weight once for all rows with the singleton's per-row arithmetic
 //!   (`gemv_mq4g256v2_rows_x4` on gfx1201, the x-batched scalar GEMV on
-//!   gfx1100). On gfx1151 the tile is not bitwise the singleton (HIPF-2014),
-//!   so the window gates it off there and each row takes the per-row C1 call,
-//!   reading the weights once per row;
+//!   gfx1100, the hipcc N-column twin `gemv_mq4g256v2_rows_x4_window_gfx1151_*`
+//!   on gfx1151, HIPF-2273 — bitwise the C1 singleton there, where the
+//!   PeaceMaker tile is not, HIPF-2014);
 //! * **attention**: `window_attn8`, two ordered dispatches per visit: every
 //!   row's split-KV decode partial reads keys before the window from the
 //!   untouched live ring and the window's own keys from the stage (so a later
@@ -27,8 +27,8 @@
 //!   producer + GEMM over every row's slots (one weight read per union
 //!   expert);
 //! * **head**: each row is the singleton LM-head GEMV, or, with
-//!   [`WindowSites::head`], the few-row tile — gated off on gfx1151 as the
-//!   dense site is (HIPF-2014), so each row takes the per-row C1 call there.
+//!   [`WindowSites::head`], the few-row tile — on gfx1151 the hipcc N-column
+//!   twin, as the dense site is (HIPF-2273).
 //!
 //! Every other op (mix, norms, controllers, sinks, router, conv, clips,
 //! SiTU, combine) is the batched row-exact kernel. The window's oracle is
@@ -84,8 +84,9 @@ impl WindowSites {
 /// Which exact few-row tile the window's dense and head sites run when
 /// [`WindowSites::dense`] / [`WindowSites::head`] select a tile at all. Both are bitwise the
 /// singleton GEMV of each row on the cards that run them; on gfx1151 the
-/// window selects no tile (HIPF-2014: the `rows_x4` PeaceMaker tile is not
-/// bitwise the singleton there) and the sites take the per-row C1 call. The
+/// window runs the hipcc N-column twin whatever this names (HIPF-2273: the
+/// `rows_x4` PeaceMaker tile is not bitwise the singleton there, HIPF-2014,
+/// and the twin is), so this field matters on gfx1201 and gfx1100 only. The
 /// tiles differ in the code object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WindowDense {
@@ -93,8 +94,8 @@ pub enum WindowDense {
     /// gfx1201 and gfx1151; the hipcc x-batched GEMV on gfx1100).
     #[default]
     PmTile,
-    /// The recorded recipe's tile: the hipcc `rows_x4_window_hip` (exact gfx1201; no
-    /// PeaceMaker object in a retained tape).
+    /// The recorded recipe's tile: the hipcc `rows_x4_window_hip` (exact gfx1201 and
+    /// gfx1151; no PeaceMaker object in a retained tape).
     Hipcc,
 }
 
@@ -493,6 +494,24 @@ pub(super) struct WindowCtx<'a> {
     pub(super) frozen: Option<FrozenWin<'a>>,
 }
 
+/// The tile a window site (dense or head) runs on this card, and whether the
+/// site takes a tile at all (`false` = the per-row C1 call). gfx1201 and
+/// gfx1100 run the window's own `w.dense`; gfx1151 runs the hipcc N-column
+/// twin (HIPF-2273: it is bitwise the C1 singleton there, while the
+/// PeaceMaker `rows_x4` tile is not, HIPF-2014), whatever `w.dense` names;
+/// every other card runs no tile (the window itself is admitted on the three
+/// cards above only). The AR lane epoch does not come through here: it calls
+/// the tiles directly with its own (accepted-drift) choice.
+pub(super) fn site_tile(gpu: &Gpu, w: &WindowCtx<'_>) -> (WindowDense, bool) {
+    if gpu.arch_caps.is_gfx1151() {
+        (WindowDense::Hipcc, true)
+    } else if gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100() {
+        (w.dense, true)
+    } else {
+        (w.dense, false)
+    }
+}
+
 const WIN_MODULE: &str = "inkling2_window";
 const WIN_SRC: &str = r#"
 #include <hip/hip_runtime.h>
@@ -621,12 +640,14 @@ fn mq4_typed(w: &WeightTensor, k: usize) -> Result<(), String> {
 
 /// The few-row tile over up to four matrices that read the same rotated
 /// `[rows, k]` F32 `x`: every output element is bitwise the singleton GEMV of
-/// that row on gfx1201 and gfx1100, but not on gfx1151 (HIPF-2014 site probe:
-/// first departure at visit 0, every width N >= 2). The verify window gates
-/// the tile off on gfx1151 and takes the per-row C1 call there; the AR lane
-/// epoch still calls it on that card under `serve.batch_exact = off`
-/// (accepted drift). `dense` selects the object: the embedded PeaceMaker
-/// tile (eager) or the hipcc twin (the recorded recipe, exact gfx1201).
+/// that row on gfx1201, gfx1100 and (with the hipcc twin, HIPF-2273) gfx1151.
+/// On gfx1151 the embedded PeaceMaker `rows_x4` tile is not bitwise the
+/// singleton (HIPF-2014 site probe: first departure at visit 0, every width
+/// N >= 2), so the window selects no PeaceMaker tile there and runs the hipcc
+/// N-column twin instead; the AR lane epoch still calls the PeaceMaker tile on
+/// that card under `serve.batch_exact = off` (accepted drift). `dense` selects
+/// the object: the embedded PeaceMaker tile (eager) or the hipcc twin (the
+/// recorded recipe, exact gfx1201 and gfx1151).
 pub(super) fn mq4_tile(
     gpu: &mut Gpu,
     dense: WindowDense,
@@ -638,9 +659,9 @@ pub(super) fn mq4_tile(
     for &(w, _) in parts {
         mq4_typed(w, k)?;
     }
-    if dense == WindowDense::Hipcc && !gpu.arch_caps.is_gfx1201() {
+    if dense == WindowDense::Hipcc && !gpu.arch_caps.is_gfx1201() && !gpu.arch_caps.is_gfx1151() {
         return Err(format!(
-            "inkling2 window: the hipcc window tile is exact gfx1201 only, not {}",
+            "inkling2 window: the hipcc window tile is exact gfx1201 and gfx1151 only, not {}",
             gpu.arch
         ));
     }
@@ -965,10 +986,11 @@ pub(super) fn head_rows(
             }
         };
         let wt = &gw.unembed;
-        // HIPF-2014: the rows_x4 PeaceMaker tile is not bitwise the C1
-        // singleton on gfx1151 (site probe: logits off by 1 ULP at every
-        // width N >= 2). The head site takes the per-row C1 call there.
-        if w.sites.head && rows > 1 && !gpu.arch_caps.is_gfx1151() {
+        // HIPF-2273: on gfx1151 the head site runs the hipcc N-column twin
+        // (bitwise the C1 singleton there); the HIPF-2014 per-row fallback is
+        // gone. Other cards keep their own tile choice.
+        let (head_tile, head_tile_ok) = site_tile(gpu, w);
+        if w.sites.head && rows > 1 && head_tile_ok {
             hip(gpu.ensure_mq_signs(), "mq signs")?;
             let x_rot = ar.f32(gpu, rows * wt.k, "head_rot")?;
             hip(
@@ -984,7 +1006,7 @@ pub(super) fn head_rows(
             )?;
             gpu.scratch
                 .invalidate_x_caches_for(ar.get(x_rot).buf.as_ptr());
-            mq4_tile(gpu, w.dense, &[(wt, &lg)], ar.get(x_rot), wt.k, rows)?;
+            mq4_tile(gpu, head_tile, &[(wt, &lg)], ar.get(x_rot), wt.k, rows)?;
         } else {
             for i in 0..rows {
                 let hv = view(ar.get(hidden), i * e, &[e])?;

@@ -2756,12 +2756,13 @@ fn visit_body(
             .iter()
             .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
             .collect();
-        // HIPF-2014: the rows_x4 PeaceMaker tile is not bitwise the C1
-        // singleton on gfx1151 (site probe: first departure at visit 0,
-        // every width N >= 2). The window's dense site takes the per-row C1
-        // call on that card until the tile is repaired.
-        let dense_tile = w.sites.dense && !gpu.arch_caps.is_gfx1151();
-        window::dense_group(gpu, w.dense, dense_tile, &ps, n)?;
+        // HIPF-2273: the window's dense site runs the exact few-row tile on
+        // every admitted card, gfx1151 included (the hipcc N-column twin
+        // there, bitwise the C1 singleton; HIPF-2014's per-row fallback is
+        // gone). The tile choice per card is `window::site_tile`.
+        let (dense_tile_kind, dense_tile_ok) = window::site_tile(gpu, w);
+        let dense_tile = w.sites.dense && dense_tile_ok;
+        window::dense_group(gpu, dense_tile_kind, dense_tile, &ps, n)?;
     } else if c.lanes.is_some() {
         let ps: Vec<_> = projs
             .iter()
@@ -3153,11 +3154,13 @@ fn visit_body(
     if q8 {
         linear_q8(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n)?;
     } else if let Some(w) = c.win {
-        // HIPF-2014: same gfx1151 tile gate as the q/k/v/rel/gate group above.
-        let dense_tile = w.sites.dense && !gpu.arch_caps.is_gfx1151();
+        // HIPF-2273: same per-card tile choice as the q/k/v/rel/gate group
+        // above (`window::site_tile`); gfx1151 runs the hipcc twin.
+        let (dense_tile_kind, dense_tile_ok) = window::site_tile(gpu, w);
+        let dense_tile = w.sites.dense && dense_tile_ok;
         window::dense_single(
             gpu,
-            w.dense,
+            dense_tile_kind,
             dense_tile,
             &layer.wo,
             ar.get(rot_o),
