@@ -3096,16 +3096,16 @@ fn engine_lane_request_eligible(
     m: &LoadedModel,
     route: GenerationRoute,
 ) -> bool {
-    engine_lane_request_eligible_with(msg, m, route, crate::engine::runs_on_engine_explicit(route))
+    engine_lane_request_eligible_with(msg, m, route, hipfire_runtime::config::get().engine_loop)
 }
 
-/// [`engine_lane_request_eligible`]; `explicit`: the route runs on an
-/// explicit `engine` loop ([`crate::engine::runs_on_engine_explicit`]).
+/// [`engine_lane_request_eligible`] under the configured
+/// `generation.engine_loop` `engine_loop`.
 fn engine_lane_request_eligible_with(
     msg: &serde_json::Value,
     m: &LoadedModel,
     route: GenerationRoute,
-    explicit: bool,
+    engine_loop: Option<bool>,
 ) -> bool {
     let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
         return false;
@@ -3119,15 +3119,11 @@ fn engine_lane_request_eligible_with(
             | GenerationRoute::Qwen2Ar
             | GenerationRoute::MapleAr
     );
-    // Image requests take the scheduler only on a family that opts in, under
-    // an explicit `engine` loop as the singleton vision route; that route
-    // refuses `min_tokens`, so such a request stays out of the batch.
-    let images = m
-        .state
-        .as_deref()
-        .is_some_and(|s| s.engine_lanes_take_images())
-        && explicit
-        && !request_sets_min_tokens(msg);
+    // Image requests take the scheduler only as the load ack reports
+    // ([`engine_lanes_take_images_for`]); the singleton vision route refuses
+    // `min_tokens`, so such a request stays out of the batch.
+    let images =
+        engine_lanes_take_images_for(m, route, engine_loop) && !request_sets_min_tokens(msg);
     if !lane_request_shape_ok(msg, m, multi_turn_no_jinja, images)
         || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
     {
@@ -3159,15 +3155,11 @@ fn raon_dflash_lane_admits(sampling: &hipfire_engine::scheduler::BatchSampling) 
         && sampling.frequency_penalty == 0.0
 }
 
-/// Whether the engine lanes of `route` take image requests: the family opts in
+/// Whether the engine lanes of `route` take image requests under the
+/// configured `generation.engine_loop` `engine_loop`: the family opts in
 /// (`ArchModel::engine_lanes_take_images`) and the loop is an explicit
 /// `engine`, as for the singleton vision route. The load ack reports it as
 /// `continuous_batch_images`, so the gateway batches image chats.
-fn engine_lanes_take_images(m: &LoadedModel, route: GenerationRoute) -> bool {
-    engine_lanes_take_images_for(m, route, hipfire_runtime::config::get().engine_loop)
-}
-
-/// [`engine_lanes_take_images`] under the configured `generation.engine_loop`.
 fn engine_lanes_take_images_for(
     m: &LoadedModel,
     route: GenerationRoute,
@@ -10134,22 +10126,26 @@ mod tests {
             with(serde_json::json!({"images_base64": []})),
         ];
         for opt_in in [false, true] {
-            for explicit in [false, true] {
+            for engine_loop in [Some(true), None, Some(false)] {
                 let model = model(opt_in);
                 let eligible = |request: &serde_json::Value| {
                     engine_lane_request_eligible_with(
                         request,
                         &model,
                         GenerationRoute::QwenAr,
-                        explicit,
+                        engine_loop,
                     )
                 };
-                let case = format!("opt_in={opt_in} explicit={explicit}");
+                let case = format!("opt_in={opt_in} engine_loop={engine_loop:?}");
                 assert!(eligible(&text), "{case}");
                 for request in &no_images {
                     assert!(eligible(request), "{case} {request}");
                 }
-                assert_eq!(eligible(&image), opt_in && explicit, "{case}");
+                assert_eq!(
+                    eligible(&image),
+                    opt_in && engine_loop == Some(true),
+                    "{case}"
+                );
                 assert!(!eligible(&image_min), "{case}");
             }
         }
