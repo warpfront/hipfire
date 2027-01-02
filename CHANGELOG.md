@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.4.9 — 2027-01-01
+## v0.4.9 — 2027-01-02
 
 0.4.9 is a bug-fix patch release on top of 0.4.8. It backports fixes from beta for bugs that 0.4.8 users can hit; it removes nothing. Greedy output (temperature 0) is unchanged. Sampled output with DFlash or n-gram speculation changes, because that sampling was wrong (see below). Every entry names its beta commit.
 
