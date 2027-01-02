@@ -413,7 +413,7 @@ developer_callsite	*	HIPFIRE_MOE_TIER_MAP#developer_var=-
 developer_callsite	*	HIPFIRE_MQ2_DOWN_ROWS#developer_var=as_deref
 developer_callsite	*	HIPFIRE_MQ3_DOWN_ROWS#developer_var=as_deref
 developer_callsite	*	HIPFIRE_MQ4V2_DOWN_TIGHT_GRID#developer_var=as_deref.==Ok("1")
-developer_callsite	*	HIPFIRE_MQ4V2_GFX1151_BT2#developer_var=is_ok_and
+developer_callsite	*	HIPFIRE_MQ4V2_GFX1151_BT2#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_MQ4V2_RESIDUAL_R1#developer_var=map.unwrap_or(true)
 developer_callsite	*	HIPFIRE_MQ6V2_DOWN_TIGHT_GRID#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_MQ6V2_GATE_UP_TIGHT_GRID#developer_var=as_deref
@@ -462,7 +462,7 @@ developer_callsite	*	HIPFIRE_PREFILL_MAX_BATCH#developer_var=ok.and_then.filter.
 developer_callsite	*	HIPFIRE_PREFILL_PM_INVARIANT#developer_bool=false
 developer_callsite	*	HIPFIRE_PREFILL_REUSE_PBS#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_PROFILE#developer_var_os=is_some
-developer_callsite	*	HIPFIRE_PROMPT_CACHE_CAP#developer_var=ok.and_then.unwrap_or(32)
+developer_callsite	*	HIPFIRE_PROMPT_CACHE_CAP#developer_var=ok.and_then.unwrap_or(2048)
 developer_callsite	*	HIPFIRE_PROMPT_CACHE_UNBOUNDED#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_Q8_CLASSES#developer_var=-
 developer_callsite	*	HIPFIRE_Q8_CLASSES#developer_var=is_err

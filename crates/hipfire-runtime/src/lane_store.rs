@@ -1876,6 +1876,11 @@ mod tests {
     /// 1. When `transfer_to_lane` refuses and `NgramLane::unpark` succeeds,
     ///    `park_window` returns `Refused`, the lane stays free, and the
     ///    resident `NgramDrafter` gets its state back (kills W2c).
+    ///    1b. When the committed rows plus `remaining` exceed the lane
+    ///    capacity, `park` and `park_window` refuse before the transfer
+    ///    (kills P4 and P5).
+    ///    1c. When the committed rows plus `remaining` fill the lane exactly,
+    ///    both parks reach the transfer (kills P10, P11 and P13).
     /// 2. When the rollback `unpark` fails, `park_window` returns
     ///    `Transferred` with both messages (kills C3 and W2c).
     ///
@@ -2109,6 +2114,33 @@ mod tests {
         assert!(
             matches!(&over, LaneTransferError::Refused(m) if m.contains("lane capacity 64")),
             "expected the capacity refusal, got {over:?}"
+        );
+        assert_eq!(family.free_lanes(), 1);
+        assert_eq!(spec.drafter_mut().propose(&emitted, 12, 3), [13, 14, 15]);
+
+        // Case 1c: 8 + 56 rows fill the lane exactly, so both parks pass the
+        // seam and reach the stub transfer (its "no room").
+        let fits = family
+            .park_window(
+                &mut gpus,
+                7,
+                &prompt,
+                &emitted,
+                &mut spec,
+                56,
+                RequestClass::Greedy,
+            )
+            .expect_err("transfer refuses");
+        assert!(
+            matches!(&fits, LaneTransferError::Refused(m) if m == "no room"),
+            "a window park that fills the lane must reach the transfer, got {fits:?}"
+        );
+        let fits = family
+            .park(&mut gpus, 7, &prompt, &emitted[..2], emitted[2], 56)
+            .expect_err("transfer refuses");
+        assert!(
+            matches!(&fits, LaneTransferError::Refused(m) if m == "no room"),
+            "an AR park that fills the lane must reach the transfer, got {fits:?}"
         );
         assert_eq!(family.free_lanes(), 1);
         assert_eq!(spec.drafter_mut().propose(&emitted, 12, 3), [13, 14, 15]);

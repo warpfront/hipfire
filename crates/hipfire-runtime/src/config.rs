@@ -723,7 +723,7 @@ impl RuntimeConfig {
                 .filter(|value| !value.is_empty()),
             prompt_cache_capacity: value("HIPFIRE_PROMPT_CACHE_CAP")
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(32),
+                .unwrap_or(2048),
             prompt_cache_unbounded: value("HIPFIRE_PROMPT_CACHE_UNBOUNDED").as_deref() == Some("1"),
             experimental_budget_alert: value("HIPFIRE_EXPERIMENTAL_BUDGET_ALERT").as_deref()
                 == Some("1"),

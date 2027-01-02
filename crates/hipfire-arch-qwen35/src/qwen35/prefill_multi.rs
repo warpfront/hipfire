@@ -1022,6 +1022,12 @@ fn capture_layer_rows(
     Ok(())
 }
 
+/// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
+/// multi-chunk trunk forward — LA input projection, GDN stages, LA output
+/// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
+/// copy timed in `dflash_cb_verify`. Same host-side sync-timer style as the
+/// =1 draft/verify/accept split (which =2 also enables); instrumentation only,
+/// it adds device syncs. Printed from `dflash_cb_verify` every 16 calls.
 pub(crate) static TRUNK_PHASES_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     hipfire_config::developer_var("HIPFIRE_CB_PHASES").is_ok_and(|v| v.trim() == "2")
 });
@@ -1119,13 +1125,6 @@ pub(crate) fn trunk_phases_print() {
 /// - otherwise [`verify_dense_math`]: `SingletonWmma` under the PM FP8 verify
 ///   scope (`Gpu::fp8_verify_scope`, the `*VerifyExact` keys route to the FP8
 ///   verify GEMMs at every row count), else [`DenseBatchMath::Product`].
-///
-/// `HIPFIRE_CB_PHASES=2` (developer diagnostic): per-component wall time of the
-/// multi-chunk trunk forward — LA input projection, GDN stages, LA output
-/// projection + FFN, FA layers, final logits — plus the DeltaNet state SAVE
-/// copy timed in `dflash_cb_verify`. Same host-side sync-timer style as the
-/// =1 draft/verify/accept split (which =2 also enables); instrumentation only,
-/// it adds device syncs. Printed from `dflash_cb_verify` every 16 calls.
 pub fn forward_prefill_batch_multi(
     gpu: &mut Gpu,
     weights: &Qwen35Weights,

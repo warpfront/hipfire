@@ -29,7 +29,7 @@ if [ -z "${HIPFIRE_DETECTED_ARCH:-}" ]; then
                  /opt/rocm/bin/amdgpu-arch /opt/rocm/bin/offload-arch \
                  /opt/rocm/llvm/bin/amdgpu-arch; do
         if command -v "$probe" >/dev/null 2>&1 || [ -x "$probe" ]; then
-            HIPFIRE_DETECTED_ARCH="$("$probe" 2>/dev/null | head -1)"
+            HIPFIRE_DETECTED_ARCH="$("$probe" 2>/dev/null | head -1 | sed 's/:.*$//')"
             [ -n "$HIPFIRE_DETECTED_ARCH" ] && break
         fi
     done
@@ -41,6 +41,7 @@ if [ -z "${HIPFIRE_DETECTED_ARCH:-}" ]; then
                 90006)          HIPFIRE_DETECTED_ARCH="gfx906";  break ;;
                 90008)          HIPFIRE_DETECTED_ARCH="gfx908";  break ;;
                 100100)         HIPFIRE_DETECTED_ARCH="gfx1010"; break ;;
+                100102)         HIPFIRE_DETECTED_ARCH="gfx1012"; break ;;
                 100300|100302)  HIPFIRE_DETECTED_ARCH="gfx1030"; break ;;
                 100303)         HIPFIRE_DETECTED_ARCH="gfx1033"; break ;;
                 100304)         HIPFIRE_DETECTED_ARCH="gfx1034"; break ;;
@@ -54,11 +55,12 @@ if [ -z "${HIPFIRE_DETECTED_ARCH:-}" ]; then
         done
     fi
     if [ -z "${HIPFIRE_DETECTED_ARCH:-}" ] && command -v rocminfo >/dev/null 2>&1; then
-        HIPFIRE_DETECTED_ARCH="$({ rocminfo 2>/dev/null | awk '/^  Name:/ && $2 ~ /^gfx/ {print $2; exit}'; } || true)"
+        HIPFIRE_DETECTED_ARCH="$({ rocminfo 2>/dev/null | awk '/^  Name:/ && $2 ~ /^gfx/ {sub(/:.*$/, "", $2); print $2; exit}'; } || true)"
     fi
     case "${HSA_OVERRIDE_GFX_VERSION:-}" in
         9.0.6|9.0) HIPFIRE_DETECTED_ARCH="gfx906" ;;
         10.1.0|10.1) HIPFIRE_DETECTED_ARCH="gfx1010" ;;
+        10.1.2) HIPFIRE_DETECTED_ARCH="gfx1012" ;;
         10.3.0|10.3) HIPFIRE_DETECTED_ARCH="gfx1030" ;;
         11.0.0|11.0) HIPFIRE_DETECTED_ARCH="gfx1100" ;;
     esac

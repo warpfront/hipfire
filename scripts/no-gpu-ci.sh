@@ -71,6 +71,7 @@ python3 scripts/test_install_revision.py
 python3 scripts/test_client_build_stamp.py
 python3 scripts/test_uninstall.py
 bash scripts/test-gpu-lock.sh
+bash scripts/tests/test-speed-gate-arch-detection.sh
 bash scripts/test-fmt-sweep-rebase.sh
 python3 scripts/test-no-cargo-fmt-guard.py
 

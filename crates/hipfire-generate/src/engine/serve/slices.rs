@@ -42,6 +42,16 @@ impl Slices {
         Ok((rows.start..rows.start + count, 0))
     }
 
+    /// Hold the resident tile of a running slice at its fitted end and
+    /// return the layer end to run, before the GPU call (HIPF-2212 R2).
+    /// Only the `Run` arm reaches this: `run` returns the `Exit` arms
+    /// first, so they never strand a partial tile. Pure so the CPU tests
+    /// pin the update.
+    fn hold_tile(&mut self, tile: Range<usize>, end: usize) -> usize {
+        self.tile = Some((tile, end));
+        end
+    }
+
     pub fn release(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         self.tile = None;
         if let Some(stash) = self.stash.take() {
@@ -103,20 +113,16 @@ impl Slices {
         }
         let n = tile.len() as f64;
         let layout = bundle.slice_layout(tile.len());
-        let end = match &layout {
+        let fitted = match &layout {
             Some((min_cut, _)) => self.layer_end(peers, n, next, layers, *min_cut),
             // No plan means no fitted end; decide() ignores it without one.
             None => layers,
         };
-        let decision = decide(layout.is_some(), next, end, layers);
-        match decision.variant {
-            SliceVariant::Whole => return Ok(PromptSlice::Whole),
-            SliceVariant::LostLayout => {
-                return Err("resident slice lost its tile layout".into());
-            }
-            SliceVariant::Fits => return Ok(PromptSlice::Fits(tile.len())),
-            SliceVariant::Slice => {}
-        }
+        let end = match decide(layout.is_some(), next, fitted, layers, tile.len()) {
+            SlicePlan::Exit(Ok(slice)) => return Ok(slice),
+            SlicePlan::Exit(Err(reason)) => return Err(reason),
+            SlicePlan::Run { end } => end,
+        };
         let (_, bytes) = layout.expect("decide() runs a slice only with a layout");
         runner.settle(gpus)?;
         let gpu = &mut gpus.devices[0];
@@ -137,7 +143,7 @@ impl Slices {
             hipfire_runtime::prefill_progress::scope(&live.key.id, Some(live.key.attempt_id));
         let last = end == layers && tile.end == live.prompt.len();
         let start = Instant::now();
-        self.tile = decision.cursor.map(|end| (tile.clone(), end));
+        let end = self.hold_tile(tile.clone(), end);
         let result = bundle.resident_prefill_slice(
             gpu,
             &live.prompt[tile.clone()],
@@ -160,84 +166,95 @@ impl Slices {
             eprintln!("[engine-prefill-slice] tag={} rows={tile:?} layers={next}..{end} of {layers} ms={ms:.1}", live.tag);
         }
         let units = n * (end - next) as f64;
-        if in_flight(end, layers) {
+        // An edit of the `in_flight` call moves the branch and the exit
+        // together; the call-site wiring stays GPU-only (HIPF-2225 S1).
+        let pending = in_flight(end, layers);
+        let logits = if pending {
+            // The tile stays in flight with its cursor.
             self.row_layer_ms = Some(ms / units);
-            return Ok(PromptSlice::Pending);
-        }
-        if let Some(rate) = self.row_layer_ms {
-            self.tail_row_ms = (ms - rate * units).max(0.0) / n;
-        }
-        bundle.prompt_rows_done(gpus, &live.prompt, tile.end)?;
-        self.release(&mut gpus.devices[0])?;
-        hipfire_runtime::prefill_progress::report(
-            tile.end - live.reused,
-            live.prompt.len() - live.reused,
-        );
-        let logits = if last {
-            let logits = request.read_logits(gpus)?;
-            live.prompt_done = Some(Instant::now());
-            bundle.reserve_decode(gpus, live.budget);
-            Some(logits)
-        } else {
             None
+        } else {
+            if let Some(rate) = self.row_layer_ms {
+                self.tail_row_ms = (ms - rate * units).max(0.0) / n;
+            }
+            bundle.prompt_rows_done(gpus, &live.prompt, tile.end)?;
+            self.release(&mut gpus.devices[0])?;
+            hipfire_runtime::prefill_progress::report(
+                tile.end - live.reused,
+                live.prompt.len() - live.reused,
+            );
+            if last {
+                let logits = request.read_logits(gpus)?;
+                live.prompt_done = Some(Instant::now());
+                bundle.reserve_decode(gpus, live.budget);
+                Some(logits)
+            } else {
+                None
+            }
         };
-        Ok(PromptSlice::Complete(tile.end, logits))
+        Ok(slice_exit(pending, tile.end, logits))
     }
 }
 
-/// The return-variant decision of [`Slices::run`] before any GPU work, and
-/// the tile cursor the call sets. Pure so the CPU tests pin every arm.
+/// The decision of one [`Slices::run`] call before any GPU work. Pure so
+/// the CPU tests pin every arm (HIPF-2150, HIPF-2212 R1 to R3).
+///
+/// `Exit` is the exact return of `run` for the arms that leave before any
+/// GPU work. The resident tile and its cursor stay untouched, so these
+/// arms carry no cursor: an earlier test pinned a cursor value that no
+/// code reads (HIPF-2212). `Run` runs the layers up to `end` on the GPU.
+/// The call holds the tile cursor at `end` before the GPU work
+/// ([`Slices::hold_tile`]) and exits after it with [`slice_exit`].
+#[derive(Debug, PartialEq)]
+enum SlicePlan {
+    Exit(Result<PromptSlice, String>),
+    Run { end: usize },
+}
+
 /// `layout` reports whether `slice_layout` planned the tile, `next` the
 /// first unrun layer, `end` the fitted end of the call (unused without a
-/// plan) and `layers` the layer total.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SlicePlan {
-    variant: SliceVariant,
-    /// The cursor layer this call sets before running a slice. `None` for
-    /// the arms that return before any GPU work, so they never strand a
-    /// partial tile; a lost layout keeps the cursor an earlier call set.
-    cursor: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum SliceVariant {
-    /// Leave the prompt epoch to the standard request step.
-    Whole,
-    /// The whole tile fits one step and no layer ran yet: cap the epoch to
-    /// the tile instead of slicing it.
-    Fits,
-    /// Run layers `next..end` on the resident state.
-    Slice,
-    /// A tile in flight lost its layout; only rollback may discard it.
-    LostLayout,
-}
-
-fn decide(layout: bool, next: usize, end: usize, layers: usize) -> SlicePlan {
-    let variant = if !layout {
+/// plan), `layers` the layer total and `tile_rows` the rows of the tile,
+/// which build the `Fits` exit.
+fn decide(layout: bool, next: usize, end: usize, layers: usize, tile_rows: usize) -> SlicePlan {
+    if !layout {
         // No plan, no fitted end: a fresh tile runs whole and a tile in
         // flight has lost its layout.
-        if next == 0 {
-            SliceVariant::Whole
+        return if next == 0 {
+            SlicePlan::Exit(Ok(PromptSlice::Whole))
         } else {
-            SliceVariant::LostLayout
-        }
-    } else if next == 0 && end == layers {
-        SliceVariant::Fits
-    } else {
-        SliceVariant::Slice
-    };
-    let cursor = match variant {
-        SliceVariant::Slice => Some(end),
-        _ => None,
-    };
-    SlicePlan { variant, cursor }
+            SlicePlan::Exit(Err("resident slice lost its tile layout".into()))
+        };
+    }
+    if next == 0 && end == layers {
+        // The whole tile fits one step before any layer ran: cap the
+        // epoch to the tile instead of slicing it.
+        return SlicePlan::Exit(Ok(PromptSlice::Fits(tile_rows)));
+    }
+    SlicePlan::Run { end }
 }
 
-/// After a slice ran layers up to `end`: the tile stays in flight
-/// ([`PromptSlice::Pending`], cursor kept) while `end < layers` and
-/// completes ([`PromptSlice::Complete`], cursor released) at `end == layers`.
+/// After a slice ran layers up to `end`: the tile stays in flight while
+/// `end < layers` and completes at `end == layers`. `run()` evaluates
+/// this one time and uses the result for both the side effects (the
+/// complete arm releases the cursor there) and the exit. An edit of the
+/// `in_flight` call moves the branch and the exit together; the
+/// call-site wiring stays GPU-only (HIPF-2225 S1).
 fn in_flight(end: usize, layers: usize) -> bool {
     end < layers
+}
+
+/// The exit of a slice, from the disposition `run()` evaluated one time
+/// (HIPF-2212 R4, HIPF-2225 S1): [`PromptSlice::Pending`] while the tile
+/// stays in flight, and [`PromptSlice::Complete`] at the last layer.
+/// `tile_end` and `logits` build the complete exit. The cursor release
+/// happens in the complete arm of `run()`, not here. Pure so the CPU
+/// tests pin both arms.
+fn slice_exit(pending: bool, tile_end: usize, logits: Option<Vec<f32>>) -> PromptSlice {
+    if pending {
+        PromptSlice::Pending
+    } else {
+        PromptSlice::Complete(tile_end, logits)
+    }
 }
 
 #[cfg(test)]
@@ -290,19 +307,20 @@ mod tests {
     #[test]
     fn return_variant_decision_pins_every_arm() {
         // No plan: a fresh tile runs whole; a tile in flight lost its
-        // layout, and the Err return leaves the earlier cursor untouched.
-        let fresh = decide(false, 0, 40, 40);
-        assert_eq!(fresh.variant, SliceVariant::Whole);
-        assert_eq!(fresh.cursor, None);
-        let lost = decide(false, 6, 40, 40);
-        assert_eq!(lost.variant, SliceVariant::LostLayout);
-        assert_eq!(lost.cursor, None);
+        // layout. Both exits return before any GPU work and leave the
+        // resident tile and its cursor untouched.
+        assert_eq!(
+            decide(false, 0, 40, 40, 100),
+            SlicePlan::Exit(Ok(PromptSlice::Whole))
+        );
+        assert_eq!(
+            decide(false, 6, 40, 40, 100),
+            SlicePlan::Exit(Err("resident slice lost its tile layout".into()))
+        );
         // A partial first slice runs and holds the cursor at its fitted end.
-        let first = decide(true, 0, 12, 40);
-        assert_eq!(first.variant, SliceVariant::Slice);
-        assert_eq!(first.cursor, Some(12));
-        assert!(in_flight(12, 40));
-        // The last slice completes and releases the cursor.
+        assert_eq!(decide(true, 0, 12, 40, 100), SlicePlan::Run { end: 12 });
+        // The last slice runs to the last layer and completes.
+        assert_eq!(decide(true, 6, 40, 40, 100), SlicePlan::Run { end: 40 });
         assert!(!in_flight(40, 40));
     }
 
@@ -312,17 +330,50 @@ mod tests {
         slices.row_layer_ms = Some(242. / (6. * 4096.));
         slices.decode_ms = 74.;
         // The 401-row tail fits all 40 layers in one step before any layer
-        // ran: Fits, never Whole, and no cursor (nothing is in flight).
+        // ran: Fits, never Whole. The exit carries the tile rows; an early
+        // exit has no cursor to pin (HIPF-2212).
         let end = slices.layer_end(true, 401., 0, 40, 2);
         assert_eq!(end, 40);
-        let tail = decide(true, 0, end, 40);
-        assert_eq!(tail.variant, SliceVariant::Fits);
-        assert_eq!(tail.cursor, None);
+        assert_eq!(
+            decide(true, 0, end, 40, 401),
+            SlicePlan::Exit(Ok(PromptSlice::Fits(401)))
+        );
         // A final slice with layers already run must run, never Fits:
         // without the next == 0 guard the standard epoch would rerun tile
         // rows on state that already holds those layers, cursor still set.
-        let last = decide(true, 6, 40, 40);
-        assert_eq!(last.variant, SliceVariant::Slice);
-        assert_eq!(last.cursor, Some(40));
+        assert_eq!(decide(true, 6, 40, 40, 401), SlicePlan::Run { end: 40 });
+    }
+
+    #[test]
+    fn a_running_slice_holds_its_tile_at_the_fitted_end() {
+        // HIPF-2212 R2: run() sets the tile cursor through this update,
+        // pinned here on CPU.
+        let mut slices = Slices::new(350);
+        assert_eq!(slices.tile, None);
+        assert_eq!(slices.hold_tile(0..100, 12), 12);
+        assert_eq!(slices.tile, Some((0..100, 12)));
+        // The next slice of the same tile moves the cursor to its own end.
+        assert_eq!(slices.hold_tile(0..100, 40), 40);
+        assert_eq!(slices.tile, Some((0..100, 40)));
+    }
+
+    #[test]
+    fn a_slice_exit_pends_in_flight_and_completes_at_the_last_layer() {
+        // HIPF-2212 R4: the final slice must complete, never pend.
+        // HIPF-2225 S1: run() evaluates in_flight one time and passes the
+        // result to slice_exit, so the branch and the exit share one value.
+        assert!(in_flight(12, 40));
+        assert!(!in_flight(40, 40));
+        assert_eq!(slice_exit(true, 100, None), PromptSlice::Pending);
+        assert_eq!(
+            slice_exit(false, 100, None),
+            PromptSlice::Complete(100, None)
+        );
+        assert_eq!(
+            slice_exit(false, 100, Some(vec![1.0, 2.0])),
+            PromptSlice::Complete(100, Some(vec![1.0, 2.0]))
+        );
+        // A pending exit ignores the complete payload.
+        assert_eq!(slice_exit(true, 100, Some(vec![1.0])), PromptSlice::Pending);
     }
 }

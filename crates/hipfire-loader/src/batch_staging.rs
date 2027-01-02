@@ -599,8 +599,11 @@ fn ds4_engine_lanes_allowed(
     !ds4 || (single_gpu_bundle && !has_speculator && pp == 1 && !has_ep && row_budget >= requested)
 }
 
-/// Return `gpu` from a finished planned kernel route to lazy loading: the
-/// fn-lanes route is outside Flash-Next's walked kernel plan.
+/// Return `gpu` from a finished planned kernel route to lazy loading before
+/// the fn-lanes staging dispatches anything. A walked plan covers only the
+/// header layouts and request shapes its walks drove, so the lane route of a
+/// load whose plan did not walk the lanes would hit unplanned kernels.
+/// Modules the plan already bound stay cached across the abort;
 /// `abort_route_kernel_load` is CPU-only (joins compile workers), so no
 /// device bind is needed.
 fn leave_planned_route(gpu: &mut Gpu, label: &str) -> Result<(), String> {
@@ -899,8 +902,9 @@ fn stage_qwen4_lanes(
             ));
         }
     }
-    // The fn-lanes route is outside Flash-Next's walked kernel plan: return the
-    // load to lazy kernel loading before staging dispatches anything.
+    // Return to lazy kernel loading before staging dispatches anything: the
+    // load's walked plan may not cover the fn-lanes route (see
+    // `leave_planned_route`). Modules the plan already bound stay cached.
     if let Err(e) = leave_planned_route(gpu, "daemon device") {
         return refuse(&e);
     }

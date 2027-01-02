@@ -715,6 +715,43 @@ impl MeshFamily for Qwen4Bundle {
     }
 }
 
+/// Lane sampler for a promoted DFlash2 request: greedy requests and dormant
+/// conversation records (`remaining == 0`) carry no sampler; unseeded
+/// penalty-free sampled requests verify through the exact lane sampler;
+/// client-seeded or penalized sampled requests are refused so they stay
+/// resident.
+fn dflash_promoted_sampling(
+    sampled: bool,
+    config: &hipfire_runtime::spec::SpecRequestConfig,
+    remaining: usize,
+    request_class: RequestClass,
+    ar_rng_state: u32,
+) -> std::result::Result<Option<crate::lane::LaneSampling>, LaneTransferError> {
+    if !sampled || remaining == 0 {
+        return Ok(None);
+    }
+    if request_class == RequestClass::SeededSampled {
+        return Err(LaneTransferError::Refused(
+            "a seeded sampled DFlash2 request stays resident to preserve its RNG stream".into(),
+        ));
+    }
+    if request_class != RequestClass::UnseededSampled {
+        return Err(LaneTransferError::Refused(
+            "a sampled DFlash2 lane requires an unseeded sampled request class".into(),
+        ));
+    }
+    if config.penalties_active() {
+        return Err(LaneTransferError::Refused(
+            "a penalized sampled DFlash2 request stays resident".into(),
+        ));
+    }
+    let mut sampling = crate::mtp_spec::naive_promoted_sampling(config, request_class);
+    // DFlash2 keeps its per-request AR RNG in `drafter.ar_state` instead of
+    // reseeding the global `sampler_rng_snapshot()` read by `naive_promoted_sampling`.
+    sampling.seed = ar_rng_state.max(1);
+    Ok(Some(sampling))
+}
+
 /// The lane of an engine request: its tag, admitted once.
 fn lane_epoch(tag: u64) -> RequestEpoch {
     RequestEpoch {
@@ -910,11 +947,21 @@ impl MeshLanes for Qwen4Bundle {
         let gpu = device(gpus)?;
         if self.dflash_windows() {
             // The request's draft context moves into the lane; its trunk
-            // state promotes like an AR lane's.
+            // state promotes like an AR lane's. Unseeded sampled requests
+            // verify through the exact lane sampler (`LaneSampling`), while
+            // client-seeded sampled requests stay resident so their Leviathan
+            // RNG stream is never altered.
             let drafter = drafter
                 .drafter_any_mut()
                 .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
                 .ok_or("a DFlash2 lane takes the DFlash2 drafter")?;
+            let sampling = dflash_promoted_sampling(
+                drafter.sampled(),
+                drafter.request_config(),
+                remaining,
+                request_class,
+                drafter.ar_rng_state(),
+            )?;
             self.settle_dflash_lanes();
             let position = (prompt.len() + emitted.len())
                 .checked_sub(1)
@@ -927,7 +974,7 @@ impl MeshLanes for Qwen4Bundle {
                 emitted.to_vec(),
                 remaining,
                 None,
-                None,
+                sampling,
                 request_class,
             );
             match &promoted {
@@ -964,9 +1011,11 @@ impl MeshLanes for Qwen4Bundle {
     }
 
     fn sampled_windows(&self) -> bool {
-        self.windows()
-            && !self.dflash_windows()
-            && self.lanes().is_some_and(|store| store.promotes_sampled())
+        self.windows() && self.lanes().is_some_and(|store| store.promotes_sampled())
+    }
+
+    fn seeded_sampled_windows(&self) -> bool {
+        self.sampled_windows() && !self.dflash_windows()
     }
 
     /// The legacy fn-lanes window ([`crate::lane_exec::Qwen4LaneExecutor`]):
@@ -1470,12 +1519,141 @@ fn joint_prompt_rows_for(
 #[cfg(test)]
 mod tests {
     use super::{
-        dflash_lane_max_drafts, engine_profile, joint_prompt_rows_for, unrun_seed, EngineRoute,
+        dflash_lane_max_drafts, dflash_promoted_sampling, engine_profile, joint_prompt_rows_for,
+        unrun_seed, EngineRoute,
     };
     use crate::config::{
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
     use crate::lane_exec::JOINT_PROMPT_MAX_ROWS;
+    use hipfire_runtime::batch_exact::RequestClass;
+    use hipfire_runtime::mesh_family::LaneTransferError;
+    use hipfire_runtime::spec::SpecRequestConfig;
+
+    #[test]
+    fn dflash_promoted_sampling_admits_unseeded_neutral_and_refuses_seeded_or_penalized() {
+        let greedy = SpecRequestConfig::default();
+        assert!(
+            dflash_promoted_sampling(false, &greedy, 16, RequestClass::Greedy, 11)
+                .expect("greedy")
+                .is_none()
+        );
+
+        let sampled = SpecRequestConfig {
+            temp: 0.7,
+            top_p: 0.9,
+            top_k: Some(40),
+            min_p: 0.05,
+            ..SpecRequestConfig::default()
+        };
+        // Dormant conversation records (`remaining == 0`) carry no lane sampler.
+        assert!(
+            dflash_promoted_sampling(true, &sampled, 0, RequestClass::Greedy, 11)
+                .expect("dormant record")
+                .is_none()
+        );
+        // Unseeded penalty-free sampled requests promote with exact lane sampling
+        // seeded from the drafter's `ar_state` (not the global sampler snapshot).
+        let lane = dflash_promoted_sampling(true, &sampled, 16, RequestClass::UnseededSampled, 42)
+            .expect("unseeded neutral sampled")
+            .expect("lane sampler");
+        assert!(!lane.seeded);
+        assert_eq!(lane.seed, 42);
+        assert_eq!(lane.request_class(), RequestClass::UnseededSampled);
+        assert!((lane.temperature - 0.7).abs() < 1e-6);
+        assert!((lane.top_p - 0.9).abs() < 1e-6);
+        assert_eq!(lane.top_k, Some(40));
+        assert_eq!(lane.min_p, Some(0.05));
+
+        // Four unseeded clients with distinct drafter AR states receive distinct
+        // lane seeds and draw distinct token sequences from identical logits
+        // even when the global host sampler RNG is held constant.
+        let global_before = hipfire_runtime::llama::sampler_rng_snapshot();
+        let logits = vec![0.0f32; 64];
+        let mut sequences = std::collections::HashSet::new();
+        let mut seeds = std::collections::HashSet::new();
+        let draw_cfg = SpecRequestConfig {
+            temp: 0.8,
+            top_p: 1.0,
+            top_k: Some(64),
+            min_p: 0.0,
+            ..SpecRequestConfig::default()
+        };
+        for state in [0x1111_2222u32, 0x3333_4444, 0x5555_6666, 0x7777_8888] {
+            let promoted =
+                dflash_promoted_sampling(true, &draw_cfg, 16, RequestClass::UnseededSampled, state)
+                    .expect("unseeded")
+                    .expect("sampler");
+            assert_eq!(promoted.seed, state);
+            assert!(seeds.insert(promoted.seed));
+            let mut host = crate::lane::LaneHost {
+                epoch: hipfire_runtime::slot_batch::RequestEpoch {
+                    request_tag: 1,
+                    owner_generation: 1,
+                },
+                slot: 0,
+                prompt: vec![1],
+                prefilled: 1,
+                generated: Vec::new(),
+                pending_seed: Some(1),
+                status: crate::lane::LaneStatus::Decoding,
+                stamp: 0,
+                sampling: None,
+                request_class: RequestClass::Greedy,
+                rng: 0,
+                ignore_eos: false,
+            };
+            host.sample_with(promoted);
+            let mut scratch = crate::lane::SampleScratch::default();
+            let seq: Vec<u32> = (0..12)
+                .map(|_| {
+                    let mut pick = [0u32];
+                    crate::lane::lane_sample_step(
+                        &mut host,
+                        None,
+                        &mut pick,
+                        0,
+                        logits.len(),
+                        &mut scratch,
+                        |buf| {
+                            buf.fill(&logits);
+                            Ok(())
+                        },
+                    )
+                    .expect("sample");
+                    pick[0]
+                })
+                .collect();
+            sequences.insert(seq);
+        }
+        assert_eq!(
+            hipfire_runtime::llama::sampler_rng_snapshot(),
+            global_before
+        );
+        assert_eq!(seeds.len(), 4);
+        assert_eq!(sequences.len(), 4);
+
+        // Client-seeded sampled requests are refused so they stay resident.
+        assert!(matches!(
+            dflash_promoted_sampling(true, &sampled, 16, RequestClass::SeededSampled, 42),
+            Err(LaneTransferError::Refused(msg)) if msg.contains("seeded sampled DFlash2")
+        ));
+        // Mismatched greedy class on a sampled drafter is also refused.
+        assert!(matches!(
+            dflash_promoted_sampling(true, &sampled, 16, RequestClass::Greedy, 42),
+            Err(LaneTransferError::Refused(_))
+        ));
+        // Penalized sampled requests are refused even when unseeded.
+        let penalized = SpecRequestConfig {
+            repeat_penalty: 1.1,
+            repeat_window: 64,
+            ..sampled
+        };
+        assert!(matches!(
+            dflash_promoted_sampling(true, &penalized, 16, RequestClass::UnseededSampled, 42),
+            Err(LaneTransferError::Refused(_))
+        ));
+    }
 
     #[test]
     fn cancelled_grid_follows_the_stream_seal() {

@@ -2527,10 +2527,10 @@ impl MeshRoot {
     }
 
     /// [`Self::plan_window`] with `external`: per request epoch, the point-mass
-    /// drafts of an AR-store lane (greedy, no policy, no forced rows), planned
-    /// as one copy window whose proposals are exactly these; empty is one AR
-    /// row. An epoch absent from `external` plans as usual. Over-long drafts
-    /// are refused, never clamped.
+    /// drafts of an AR-store lane (greedy or unseeded naive-sampled, no policy,
+    /// no forced rows), planned as one copy window whose proposals are exactly
+    /// these; empty is one AR row. An epoch absent from `external` plans as
+    /// usual. Over-long drafts are refused, never clamped.
     pub fn plan_window_external(
         &mut self,
         prior_evidence: Option<&MergedCostEvidence>,
@@ -2616,10 +2616,12 @@ impl MeshRoot {
                 )));
             }
             if let Some(ext) = ext_of(r.epoch) {
-                if lane.policy.is_some() || r.forced.is_some() || r.sampling != SamplingMode::Greedy
-                {
+                let sampling_ok = r.sampling == SamplingMode::Greedy
+                    || (r.sampling == SamplingMode::NaiveSampled
+                        && r.request_class == RequestClass::UnseededSampled);
+                if lane.policy.is_some() || r.forced.is_some() || !sampling_ok {
                     return Err(ProtocolError::Config(format!(
-                        "{:?}: external drafts need a greedy lane with no policy and no forced rows",
+                        "{:?}: external drafts need a greedy or unseeded naive-sampled lane with no policy and no forced rows",
                         r.epoch
                     )));
                 }
@@ -6102,7 +6104,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_lane_protocol_external_rejects_policy_forced_and_sampled_requests() {
+    fn mesh_lane_protocol_external_rejects_policy_forced_seeded_and_leviathan_requests() {
         let b = budgets(LabRoutes::Batched, 3);
         let mut policy_mesh = Mesh::new(MeshKind::Ep, false);
         let policy_epoch = policy_mesh.admit(1, 100, 7, None, Some(2));
@@ -6133,17 +6135,101 @@ mod tests {
         ));
         assert_eq!(m.root.phase(), StepPhase::Idle);
 
-        let mut sampled = req(2, 99);
-        sampled.sampling = SamplingMode::NaiveSampled;
-        assert!(matches!(
-            m.s_plan_external(None, &[sampled], &[(e, vec![10])], &b),
-            Err(ProtocolError::Config(_))
-        ));
-        assert_eq!(m.root.phase(), StepPhase::Idle);
+        for (case, sampling, request_class) in [
+            (
+                "naive sampled with greedy class",
+                SamplingMode::NaiveSampled,
+                RequestClass::Greedy,
+            ),
+            (
+                "seeded naive sampled",
+                SamplingMode::NaiveSampled,
+                RequestClass::SeededSampled,
+            ),
+            (
+                "unseeded leviathan",
+                SamplingMode::Leviathan,
+                RequestClass::UnseededSampled,
+            ),
+            (
+                "seeded leviathan",
+                SamplingMode::Leviathan,
+                RequestClass::SeededSampled,
+            ),
+        ] {
+            let mut sampled = req(2, 99);
+            sampled.sampling = sampling;
+            sampled.request_class = request_class;
+            assert!(
+                matches!(
+                    m.s_plan_external(None, &[sampled], &[(e, vec![10])], &b),
+                    Err(ProtocolError::Config(_))
+                ),
+                "{case} must be rejected"
+            );
+            assert_eq!(m.root.phase(), StepPhase::Idle, "{case}");
+        }
+
         let start = m
             .s_plan_external(None, &[req(2, 99)], &[(e, vec![10])], &b)
             .unwrap();
         assert_eq!(start.key.step_seq, 1);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_admits_unseeded_naive_sampled_windows() {
+        let mut m = Mesh::new(MeshKind::Single, false);
+        let e1 = m.admit(1, 100, 7, Some(999), None);
+        let e2 = m.admit(2, 50, 3, Some(999), None);
+        let b = budgets(LabRoutes::Batched, 4);
+
+        let mut r1 = req(1, 99);
+        r1.sampling = SamplingMode::NaiveSampled;
+        r1.request_class = RequestClass::UnseededSampled;
+        let mut r2 = req(2, 99);
+        r2.sampling = SamplingMode::NaiveSampled;
+        r2.request_class = RequestClass::UnseededSampled;
+
+        // First lane accepts 2 of 3 drafts then draws bonus 42; second lane rejects draft 0 and draws 19.
+        m.script_window(1, 0, &[], &[10, 11, 42, 88]);
+        m.script_window(2, 0, &[], &[19, 21, 22]);
+        let external = [(e1, vec![10, 11, 12]), (e2, vec![20, 21])];
+
+        let start = m.s_plan_external(None, &[r1, r2], &external, &b).unwrap();
+        assert_eq!(start.lanes[0].source, ProposalSource::Copy);
+        assert_eq!(start.lanes[0].sampling, SamplingMode::NaiveSampled);
+        assert_eq!(start.lanes[0].request_class, RequestClass::UnseededSampled);
+        assert_eq!(start.lanes[0].copy_drafts, [10, 11, 12]);
+        assert_eq!(start.lanes[1].source, ProposalSource::Copy);
+        assert_eq!(start.lanes[1].sampling, SamplingMode::NaiveSampled);
+        assert_eq!(start.lanes[1].request_class, RequestClass::UnseededSampled);
+        assert_eq!(start.lanes[1].copy_drafts, [20, 21]);
+
+        m.s_ready().unwrap();
+        m.s_draft().unwrap();
+        let verify = m.s_verify().unwrap();
+        assert_eq!(verify.lanes[0].rows, [7, 10, 11, 12]);
+        assert_eq!(verify.lanes[1].rows, [3, 20, 21]);
+        assert!(!verify.lanes[0].exact);
+        assert!(!verify.lanes[1].exact);
+
+        let decision = m.s_decide(&mut GreedyRule).unwrap();
+        assert_eq!(decision.lanes[0].emitted, [10, 11, 42]);
+        assert_eq!(decision.lanes[0].accepted, 2);
+        assert_eq!(decision.lanes[0].consumed_rows, 3);
+        assert_eq!(decision.lanes[0].next_seed, 42);
+        assert_eq!(decision.lanes[1].emitted, [19]);
+        assert_eq!(decision.lanes[1].accepted, 0);
+        assert_eq!(decision.lanes[1].consumed_rows, 1);
+        assert_eq!(decision.lanes[1].next_seed, 19);
+
+        m.s_prepare().unwrap();
+        let out = m.s_publish();
+        assert_eq!(lane_out(&out, 1).emitted, [10, 11, 42]);
+        assert_eq!(lane_out(&out, 2).emitted, [19]);
+        assert_eq!(m.root.lane_position(e1), Some((103, 42)));
+        assert_eq!(m.root.lane_position(e2), Some((51, 19)));
+        assert_eq!(m.root.counters().observations_applied, 0);
     }
 
     #[test]
