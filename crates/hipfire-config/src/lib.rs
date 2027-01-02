@@ -2025,6 +2025,19 @@ pub static FIELDS: &[ConfigField] = &[
         "Byte budget for reusable prefill snapshots (session cache; Flash-Next). 0 disables the cache."
     ),
     process_field!(
+        "memory.session_cache_host_bytes",
+        "session_cache_host_bytes",
+        Memory,
+        DefaultValue::Integer(17179869184),
+        ValueRule::Integer {
+            min: 0,
+            max: 1099511627776
+        },
+        false,
+        "HIPFIRE_SESSION_CACHE_HOST_BYTES",
+        "Pinned host-RAM spillover budget (bytes) for single-card Qwen4 session-cache snapshots when VRAM hits the memory guard or device budget. 0 disables host spillover."
+    ),
+    process_field!(
         "memory.ple_hot_store_bytes",
         "ple_hot_store_bytes",
         Memory,
@@ -15517,6 +15530,23 @@ pub mod memory {
             .unwrap_or(8589934592)
     }
 
+    /// Default pinned host-RAM spillover budget for single-card Qwen4 session
+    /// snapshots (`16 GiB`).
+    pub const SESSION_CACHE_HOST_BYTES_DEFAULT: u64 = 17_179_869_184;
+
+    /// Pure parser behind [`session_cache_host_bytes`].
+    pub fn parse_session_cache_host_bytes(raw: Option<&str>) -> u64 {
+        raw.and_then(|value| value.trim().parse().ok())
+            .unwrap_or(SESSION_CACHE_HOST_BYTES_DEFAULT)
+    }
+
+    /// Pinned host-RAM spillover budget of the session cache on single-card
+    /// Qwen4 loads (`memory.session_cache_host_bytes`, compat env
+    /// `HIPFIRE_SESSION_CACHE_HOST_BYTES`); 0 disables host spillover.
+    pub fn session_cache_host_bytes() -> u64 {
+        parse_session_cache_host_bytes(process_value("HIPFIRE_SESSION_CACHE_HOST_BYTES").as_deref())
+    }
+
     /// Prewarm budget request of the PLE hot-row store
     /// (`memory.ple_hot_store_bytes`, compat env `HIPFIRE_PLE_HOT_STORE_BYTES`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17956,6 +17986,28 @@ mod target_itl_tests {
         assert_eq!(
             parse_serve_target_itl_ms(Some("abc")),
             SERVE_TARGET_ITL_MS_DEFAULT
+        );
+    }
+
+    #[test]
+    fn session_cache_host_bytes_schema_and_parser() {
+        use super::memory::{parse_session_cache_host_bytes, SESSION_CACHE_HOST_BYTES_DEFAULT};
+        let field = super::field("memory.session_cache_host_bytes")
+            .expect("memory.session_cache_host_bytes schema field");
+        assert_eq!(field.legacy_key, "session_cache_host_bytes");
+        assert_eq!(field.env_compat, Some("HIPFIRE_SESSION_CACHE_HOST_BYTES"));
+        assert_eq!(
+            parse_session_cache_host_bytes(None),
+            SESSION_CACHE_HOST_BYTES_DEFAULT
+        );
+        assert_eq!(parse_session_cache_host_bytes(Some("0")), 0);
+        assert_eq!(
+            parse_session_cache_host_bytes(Some(" 4294967296 ")),
+            4 << 30
+        );
+        assert_eq!(
+            parse_session_cache_host_bytes(Some("invalid")),
+            SESSION_CACHE_HOST_BYTES_DEFAULT
         );
     }
 }

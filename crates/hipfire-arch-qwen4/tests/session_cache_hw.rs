@@ -335,13 +335,14 @@ fn stored_bytes(bundle: &Qwen4Bundle) -> u64 {
         .stored_bytes()
 }
 
-/// Four snapshots (A's three links and B's one) of one chunk each: a full
-/// copy of B's two chunks would exceed four chunk-sized snapshots.
-fn assert_four_deltas(route: &str, stored: u64, one: u64) {
-    println!("{route}: {stored} bytes stored, {one} per one-chunk snapshot");
-    assert!(
-        stored > 3 * one && stored <= 4 * one,
-        "{route}: expected four one-chunk snapshots ({stored} bytes, {one} each)"
+/// Four standalone Qwen4 snapshots: A at `1*chunk`, `2*chunk`, `3*chunk` and
+/// B at `2*chunk` (all stored standalone with full rows `[0, p)` and zero
+/// parent pins).
+fn assert_four_standalone(route: &str, stored: u64, expected: u64) {
+    println!("{route}: {stored} bytes stored, expected {expected} bytes");
+    assert_eq!(
+        stored, expected,
+        "{route}: expected four standalone snapshots ({stored} bytes, expected {expected})"
     );
 }
 
@@ -665,14 +666,17 @@ fn restored_prefill_matches_cold_on_flash_next() {
         backend.name()
     );
 
-    let one = |mtp| {
-        session_snapshot_bytes(&bundle.config, state_format, mtp, chunk).expect("snapshot bytes")
+    let expected_four = |mtp| {
+        let snap = |rows| {
+            session_snapshot_bytes(&bundle.config, state_format, mtp, rows).expect("snapshot bytes")
+        };
+        snap(chunk) + 2 * snap(2 * chunk) + snap(3 * chunk)
     };
-    let (one_ar, one_mtp) = (one(false), one(true));
+    let (four_ar, four_mtp) = (expected_four(false), expected_four(true));
 
     let cold_a = run(&mut bundle, &mut gpu, &logits, &a, 0);
     let cold_b = run(&mut bundle, &mut gpu, &logits, &b, 0);
-    assert_four_deltas("AR", stored_bytes(&bundle), one_ar);
+    assert_four_standalone("AR", stored_bytes(&bundle), four_ar);
     for (name, tokens, cold, links) in [("A", &a, &cold_a, 3), ("B", &b, &cold_b, 2)] {
         let reused = bundle.session_plan(tokens, SessionRoute::Ar);
         assert_eq!(
@@ -698,7 +702,7 @@ fn restored_prefill_matches_cold_on_flash_next() {
     let before = stored_bytes(&bundle);
     let cold_a = run_mtp(&mut bundle, &mut gpu, &mut drafter, &a, 0);
     let cold_b = run_mtp(&mut bundle, &mut gpu, &mut drafter, &b, 0);
-    assert_four_deltas("MTP", stored_bytes(&bundle) - before, one_mtp);
+    assert_four_standalone("MTP", stored_bytes(&bundle) - before, four_mtp);
     for (name, tokens, cold, links) in [("A", &a, &cold_a, 3), ("B", &b, &cold_b, 2)] {
         let reused = bundle.session_plan(tokens, SessionRoute::Mtp);
         assert_eq!(
@@ -729,7 +733,7 @@ fn resident_restore_matches_cold_on_flash_next() {
         mut gpu,
         vocab,
         ..
-    } = load(false, 1, None);
+    } = load(false, 0, None);
     let chunk = bundle.spec_chunk_rows().expect("chunk rows");
     let logits = gpu.zeros(&[vocab], DType::F32).expect("logits");
     let a = prompt(0xa, 3 * chunk + 300);

@@ -545,6 +545,36 @@ pub(crate) fn pressure_host_snapshot_policy(
     })
 }
 
+/// Pressure-selected pinned-host snapshot policy for a Qwen4 bundle:
+/// - With an admitted slow-link profile (`slowlink_device_budget = Some(d)`):
+///   uses the profile's exact discretionary device slack `d` and `cache_budget`
+///   as the host cap (the unchanged S1 slow-link contract).
+/// - On a single-card GPU load (`slowlink_device_budget = None`,
+///   `single_card = true`) when both `cache_budget > 0` and
+///   `host_spill_budget() > 0`: uses `device_budget_bytes = cache_budget` and
+///   `host_budget_bytes = host_spill_budget()`, so snapshots stay in VRAM while
+///   VRAM fits and spill directly into pinned host RAM under VRAM pressure.
+/// - Otherwise (`!single_card`, `cache_budget == 0`, or
+///   `host_spill_budget() == 0`): `None` (device-only).
+pub(crate) fn session_host_snapshot_policy(
+    slowlink_device_budget: Option<u64>,
+    single_card: bool,
+    cache_budget: u64,
+    host_spill_budget: impl FnOnce() -> u64,
+) -> Option<hipfire_runtime::session_cache::PressureHostSnapshotPolicy> {
+    if let Some(policy) = pressure_host_snapshot_policy(slowlink_device_budget, || cache_budget) {
+        return Some(policy);
+    }
+    if !single_card || cache_budget == 0 {
+        return None;
+    }
+    let host_budget_bytes = host_spill_budget();
+    (host_budget_bytes > 0).then_some(hipfire_runtime::session_cache::PressureHostSnapshotPolicy {
+        host_budget_bytes,
+        device_budget_bytes: cache_budget,
+    })
+}
+
 /// Identity suffix of a slow-link load's session scope: its mixer tile AND
 /// its checkpoint cadence. Empty for every other load, so their scopes are
 /// byte-for-byte unchanged and a slow-link scope can never alias an explicit
@@ -2883,6 +2913,40 @@ mod slowlink_txn_tests {
         let policy = pressure_host_snapshot_policy(Some(0), || 2 << 30).unwrap();
         assert_eq!(policy.device_budget_bytes, 0);
         assert_eq!(policy.host_budget_bytes, 2 << 30);
+    }
+
+    #[test]
+    fn session_pair_single_card_host_snapshot_policy_enables_spillover_without_altering_slowlink() {
+        let cache_budget = 8u64 << 30;
+        let host_budget = 16u64 << 30;
+        // Single-card Qwen4 load with non-zero cache and host budgets arms
+        // pressure-selected pinned host spillover using cache_budget as device cap.
+        let single =
+            session_host_snapshot_policy(None, true, cache_budget, || host_budget).unwrap();
+        assert_eq!(single.device_budget_bytes, cache_budget);
+        assert_eq!(single.host_budget_bytes, host_budget);
+
+        // Zero host budget disables spillover on single-card loads.
+        assert!(session_host_snapshot_policy(None, true, cache_budget, || 0).is_none());
+        // Zero cache budget disables spillover without even querying host budget.
+        assert!(session_host_snapshot_policy(None, true, 0, || {
+            panic!("zero cache budget must not arm host spillover")
+        })
+        .is_none());
+        // Non-single-card (PP/EP) loads stay device-only when no S1 profile is present.
+        assert!(session_host_snapshot_policy(None, false, cache_budget, || {
+            panic!("non-single-card load must not query single-card host budget")
+        })
+        .is_none());
+
+        // Slow-link profile keeps its exact existing device_snapshot_budget_bytes
+        // and uses cache_budget (not host_spill_budget) as the host cap.
+        let s1 = session_host_snapshot_policy(Some(156_567_700), true, 2 << 30, || {
+            panic!("slow-link profile must ignore single-card host spill budget")
+        })
+        .unwrap();
+        assert_eq!(s1.device_budget_bytes, 156_567_700);
+        assert_eq!(s1.host_budget_bytes, 2 << 30);
     }
 
     #[test]
