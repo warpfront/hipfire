@@ -426,6 +426,10 @@ impl LocalLaneRank<'_> {
                 rows.push(LaneRows {
                     state: &mut lane.state,
                     tokens: &vl.rows,
+                    // A lane that carries an image turn rotates its rows with
+                    // that turn's mRoPE state (kv_pos + rope_delta, and the
+                    // three-axis pooled-key positions of its QSA indexer).
+                    mrope: lane.image.as_ref().map(|image| image.mrope()),
                     wide: vl.wide,
                     exact: vl.exact,
                     kind: if vl.rows.len() == 1 {

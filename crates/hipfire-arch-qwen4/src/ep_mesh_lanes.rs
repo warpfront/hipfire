@@ -1304,6 +1304,9 @@ impl RankLane<'_> {
                     rows.push(LaneRows {
                         state: &mut lane.state,
                         tokens: &v.rows,
+                        // An EP load refuses image requests at admission, so
+                        // no EP lane carries mRoPE state.
+                        mrope: None,
                         wide: v.wide,
                         exact: v.exact,
                         kind: if v.rows.len() == 1 {

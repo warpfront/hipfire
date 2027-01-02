@@ -160,7 +160,9 @@ impl ImageContext {
 }
 
 impl Qwen4Bundle {
-    /// Image state cannot be promoted to text-only lanes or prefix snapshots.
+    /// Image state cannot enter prefix snapshots. A promotion moves it into
+    /// the lane cell whole (positions, visual rows and delta), so the lane
+    /// decodes with the same mRoPE the resident state used.
     pub fn image_context_active(&self) -> bool {
         self.image_context.is_some()
     }

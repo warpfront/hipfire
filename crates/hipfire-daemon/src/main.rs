@@ -3974,13 +3974,50 @@ fn main() {
                                 enable_thinking: enable_thinking_jinja,
                                 reasoning_effort: reasoning_effort_jinja.as_deref(),
                             };
+                            // Grant the promotion permit before the singleton generate: a
+                            // running image turn may promote into a fn-lane carrying its
+                            // mRoPE state (HIPF-1625). This vision branch never reached the
+                            // text branch's arm_promotion call.
+                            let serve_continuous_batch = parse_serve_continuous_batch(&msg);
+                            hipfire_generate::batch::arm_promotion(
+                                hipfire_generate::batch::vmm_route_active(vmm_batch, m)
+                                    && batch_scheduler.is_some(),
+                                &msg,
+                                m,
+                                continuous_batch_size,
+                                serve_continuous_batch,
+                                max_tokens,
+                                max_think_tokens,
+                                client_seed,
+                                assistant_prefix,
+                            );
                             hipfire_generate::qwen4_vision::generate_qwen4_vl(
                                 m,
                                 &mut gpu,
                                 &mut stdout,
                                 &params,
                                 &controls,
-                            )
+                            );
+                            // Drive a promoted image turn in the fn-lane batch; no-op when
+                            // the turn did not promote (Qwen4 only clears the permit).
+                            if let Some(drive_res) = hipfire_generate::batch::drive_promoted(
+                                batch_scheduler.as_mut(),
+                                &mut gpu,
+                                m,
+                                vmm_batch,
+                                &mut stdout,
+                                &mut inbox,
+                            ) {
+                                request_guards::apply_batch_drive_result(
+                                    drive_res,
+                                    "[batch]",
+                                    hipfire_generate::ar::GenerationRoute::Qwen4Ar,
+                                    &mut stdout,
+                                    &mut batch_scheduler,
+                                    &mut continuous_batch_size,
+                                    &mut batch_poisoned,
+                                );
+                            }
                         }
                         hipfire_loader::VisionRoute::Lfm2Vl => {
                             hipfire_generate::vision::generate_lfm2_vl(

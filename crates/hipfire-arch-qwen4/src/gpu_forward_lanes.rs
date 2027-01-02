@@ -2155,6 +2155,13 @@ pub struct LaneRows<'a> {
     pub state: &'a mut Qwen4State,
     pub tokens: &'a [u32],
     pub kind: LaneRowKind,
+    /// The lane's mRoPE state, `Some` only on a lane that carries an image
+    /// turn (parked in with its image context): its rows rotate at
+    /// `kv_pos + rope_delta` and its QSA indexer rotates each pooled block
+    /// with the three-axis position of the block's first token, while KV
+    /// addressing keeps reading `state.position`. `None` on every text lane
+    /// and on every prefill wave lane.
+    pub mrope: Option<rdna_compute::qsa_mrope::QsaMrope<'a>>,
     /// The lane verifies in the wide pass (see [`lane_is_wide`]); `false` for AR-only
     /// steps' exact rows and every prefill lane.
     pub wide: bool,
@@ -3637,6 +3644,15 @@ fn forward_lanes_with(
     out: &StepOutputs<'_>,
     policy: &LaneStagePolicy,
 ) -> Result<(), Qwen4GpuForwardError> {
+    // A step that carries an image lane runs eager HIP: the mRoPE launches
+    // read a per-lane positions tensor and delta that no captured graph or
+    // replay tape can name. Refuse here, before any launch, so a capture
+    // active on the GPU fails the step with this reason instead of poisoning
+    // every lane of the plan mid-step.
+    if lanes.iter().any(|lane| lane.mrope.is_some()) {
+        rdna_compute::qsa_mrope::ensure_eager(gpu)
+            .map_err(|e| invalid(format!("lane image mRoPE: {e:?}")))?;
+    }
     let mut forward = bundle
         .execution
         .take()
@@ -3744,6 +3760,9 @@ fn forward_wave_with(
             state: &mut *lane.state,
             tokens: lane.tokens,
             kind: LaneRowKind::Prefill,
+            // An image turn never prefills in a wave: its prompt runs cold on
+            // the resident state, and only its decode rows park into a lane.
+            mrope: None,
             wide: false,
             // A prefill wave never takes the all-rows segment.
             exact: false,
@@ -4702,6 +4721,11 @@ fn forward_lanes_scoped(
                 .ok_or_else(|| invalid("a lane head stage needs the output band"))
         };
         let states: Vec<&Qwen4State> = lanes.iter().map(|lane| &*lane.state).collect();
+        // Per-lane mRoPE state: `Some` exactly on the lanes that carry an
+        // image turn, so each lane's QSA op rotates with its own positions
+        // and delta while KV addressing keeps the lane's own positions.
+        let mropes: Vec<Option<rdna_compute::qsa_mrope::QsaMrope<'_>>> =
+            lanes.iter().map(|lane| lane.mrope).collect();
 
         // Preflight the head of every segment before any launch.
         let final_preflight: Vec<usize> = match hc_seg {
@@ -5472,7 +5496,10 @@ fn forward_lanes_scoped(
                                 head_dim: dims.head_dim,
                                 rotary_dim: config.rotary_dim(),
                                 rope: config.rope(),
-                                mrope: None,
+                                // The lane's own mRoPE state: an image lane
+                                // rotates at kv_pos + rope_delta and pools its
+                                // indexer keys with its three-axis positions.
+                                mrope: mropes[seg.first_lane],
                                 input_width: dims.hidden,
                                 trunk_a4: fwd.trunk_a4.get(layer).copied().unwrap_or(0),
                                 phase,

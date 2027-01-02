@@ -1021,6 +1021,9 @@ fn decode_run_overlap(
                     state: &mut lane.state,
                     tokens: &call.plan.batch.tokens[r.rows.begin..r.rows.end()],
                     kind: LaneRowKind::Ar,
+                    // A PP load refuses image requests at admission, so no PP
+                    // lane carries mRoPE state.
+                    mrope: None,
                     wide: false,
                     // PP AR steps carry at most `LANE_MAX_ROWS` rows, so no all-rows segment.
                     exact: false,
@@ -1051,6 +1054,9 @@ fn decode_run_overlap(
                     state: &mut lane.state,
                     tokens: &call.plan.batch.tokens[r.rows.begin..r.rows.end()],
                     kind: LaneRowKind::Ar,
+                    // A PP load refuses image requests at admission, so no PP
+                    // lane carries mRoPE state.
+                    mrope: None,
                     wide: false,
                     // PP AR steps carry at most `LANE_MAX_ROWS` rows, so no all-rows segment.
                     exact: false,
