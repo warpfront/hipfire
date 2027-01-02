@@ -343,6 +343,22 @@ pub trait ArchModel: Send + std::any::Any {
         self.session_commit_live(consumed)
     }
 
+    /// Roll back one uncommitted terminal row a device-token decode ran
+    /// before the host could classify it (HIPF-2266): the resident state
+    /// then sits one row past the committed wire history, which refuses the
+    /// record park and drops the session live record at commit. `position`
+    /// is the committed token count. `Ok(true)` when the family rewound its
+    /// state to `position` byte-exact; `Ok(false)` when it does not support
+    /// the rewind or the state is not exactly one row ahead. Default:
+    /// unsupported.
+    fn rewind_uncommitted_terminal_row(
+        &mut self,
+        _gpus: &mut Gpus,
+        _position: usize,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// [`Self::map_ahead_for_decode`] for a model that owns a mesh lifecycle:
     /// grow every rank's context-sized state. Default is the single-device
     /// map-ahead on the daemon `gpu`.

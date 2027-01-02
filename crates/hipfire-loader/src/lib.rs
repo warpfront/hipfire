@@ -1003,6 +1003,10 @@ pub struct Lfm3Bundle {
     pub(crate) lane_state: Option<lfm3::lanes::LaneState>,
     /// Lazy scratch of the chunked prefill forward (engine loop only).
     pub(crate) prefill_scratch: Option<lfm3::prefill::PrefillScratch>,
+    /// Byte-exact backup of the conv rings taken before a device-token feed
+    /// (HIPF-2266); the commit rewind restores it when the fed row turns out
+    /// to be an uncommitted terminal.
+    pub(crate) conv_ring_backup: Option<rdna_compute::GpuTensor>,
 }
 
 impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
@@ -1074,6 +1078,13 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
             self.session = Some(session);
         }
     }
+    fn rewind_uncommitted_terminal_row(
+        &mut self,
+        gpus: &mut Gpus,
+        position: usize,
+    ) -> Result<bool, String> {
+        crate::lfm3_mesh::rewind_uncommitted_terminal_row(self, gpus, position)
+    }
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
         Some(self)
     }
@@ -1125,6 +1136,9 @@ impl hipfire_runtime::arch_model::ArchModel for Lfm3Bundle {
         }
         if let Some(scratch) = b.prefill_scratch.take() {
             scratch.free_gpu(gpu);
+        }
+        if let Some(backup) = b.conv_ring_backup.take() {
+            let _ = gpu.hip.free(backup.buf);
         }
         b.state.free_gpu(gpu);
         b.weights.free_gpu(gpu);

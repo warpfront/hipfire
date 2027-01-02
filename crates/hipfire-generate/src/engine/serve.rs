@@ -1461,6 +1461,15 @@ impl Driver {
                         state, speculator, ..
                     } = &mut *m;
                     let state = state.as_deref_mut().ok_or("the model has no state")?;
+                    // A device-token decode feeds the terminal row before the
+                    // host classifies it, leaving the resident state one row
+                    // past the committed wire history; rewind it so the live
+                    // record and the record park see the committed prefix
+                    // exactly (HIPF-2266). Families without the rewind keep
+                    // the status quo.
+                    if !live.invalidated && live.spec.is_none() {
+                        state.rewind_uncommitted_terminal_row(gpus, record.tokens.len())?;
+                    }
                     state.session_commit_live_mesh(gpus, kept);
                     if keeps_records && !live.invalidated {
                         if let Some(lanes) = state.engine_lanes() {
