@@ -4914,27 +4914,45 @@ pub const QWEN4_EP_TRUNK_BALANCED_OWNERS_ENV: &str = "HIPFIRE_EP_TRUNK_BALANCED_
 
 /// Why an EP rank does not run balanced ownership, or `None` when it does. The
 /// per-call owner assignment (`qwen4_ep_owner_assign_pm`) ships for exact
-/// gfx1201 and at most [`rdna_compute::moe::QWEN4_EP_OWNER_ASSIGN_MAX_RANKS`]
-/// ranks only. Elsewhere (gfx1100, or more ranks) balanced ownership is not
-/// admitted: the static `e % N` split is exact, so the rank simply runs without it.
-pub(crate) fn qwen4_ep_balanced_owners_refusal(arch: &str, ranks: usize) -> Option<String> {
+/// gfx1201, at most [`rdna_compute::moe::QWEN4_EP_OWNER_ASSIGN_MAX_RANKS`]
+/// ranks, and exactly [`rdna_compute::moe::QWEN4_EP_OWNER_EXPERTS`] routed
+/// experts only: the certified kernel is one 512-thread workgroup (grid
+/// `[512, 1, 1]`) that rewrites all 512 entries of the rank's live gate/up and
+/// down pointer tables, and the pinned twin's pin planes hold exactly 512
+/// bytes. A model that routes a different count is not admitted either: the
+/// static `e % N` split is exact, so the rank simply runs without balanced
+/// ownership until a builder image for its own count carries its own
+/// certificate. Elsewhere (gfx1100, more ranks, another expert count) the rank
+/// runs the static split.
+pub(crate) fn qwen4_ep_balanced_owners_refusal(
+    arch: &str,
+    ranks: usize,
+    n_experts: usize,
+) -> Option<String> {
     let max_ranks = rdna_compute::moe::QWEN4_EP_OWNER_ASSIGN_MAX_RANKS;
     if !rdna_compute::moe::qwen4_ep_owner_assign_pm_arch(arch) {
         Some("needs gfx1201".to_string())
     } else if ranks > max_ranks {
         Some(format!("needs at most {max_ranks} ranks"))
+    } else if n_experts != rdna_compute::moe::QWEN4_EP_OWNER_EXPERTS {
+        Some(format!(
+            "the certified owner-assign kernel covers {} experts, this model routes {n_experts}",
+            rdna_compute::moe::QWEN4_EP_OWNER_EXPERTS
+        ))
     } else {
         None
     }
 }
 
-/// Whether the unit layers of an EP rank on `arch` with `ranks` ranks run pinned owners
-/// (D1.9): a unit plan's layer that is host on some rank but not on all becomes a balanced
-/// layer under the pinned owner-assign kernel. Needs balanced ownership itself on and admitted
-/// ([`qwen4_ep_balanced_owners_enabled`], [`qwen4_ep_balanced_owners_refusal`]); otherwise those
-/// layers run D1's static owners.
-pub(crate) fn qwen4_ep_unit_pins_admitted(arch: &str, ranks: usize) -> bool {
-    qwen4_ep_balanced_owners_enabled() && qwen4_ep_balanced_owners_refusal(arch, ranks).is_none()
+/// Whether the unit layers of an EP rank on `arch` with `ranks` ranks and
+/// `n_experts` routed experts run pinned owners (D1.9): a unit plan's layer
+/// that is host on some rank but not on all becomes a balanced layer under the
+/// pinned owner-assign kernel. Needs balanced ownership itself on and admitted
+/// ([`qwen4_ep_balanced_owners_enabled`], [`qwen4_ep_balanced_owners_refusal`]);
+/// otherwise those layers run D1's static owners.
+pub(crate) fn qwen4_ep_unit_pins_admitted(arch: &str, ranks: usize, n_experts: usize) -> bool {
+    qwen4_ep_balanced_owners_enabled()
+        && qwen4_ep_balanced_owners_refusal(arch, ranks, n_experts).is_none()
 }
 
 /// Whether an EP rank runs a COMPACT-table chunk route on every layer (and so may build the
@@ -6258,7 +6276,7 @@ impl Qwen4MoeLayerRuntime {
                         plan,
                         placement.rank,
                         layer_label,
-                        qwen4_ep_unit_pins_admitted(&gpu.arch, placement.ranks),
+                        qwen4_ep_unit_pins_admitted(&gpu.arch, placement.ranks, config.num_experts),
                     )
                 }
                 _ => (false, false),
@@ -16133,7 +16151,9 @@ impl Qwen4GpuForward {
         let config = &bundle.config;
         let mut balanced_on = qwen4_ep_balanced_owners_enabled();
         if balanced_on {
-            if let Some(reason) = qwen4_ep_balanced_owners_refusal(&gpu.arch, placement.ranks) {
+            if let Some(reason) =
+                qwen4_ep_balanced_owners_refusal(&gpu.arch, placement.ranks, config.num_experts)
+            {
                 // Nothing is built, allocated or loaded: the static split is exact.
                 eprintln!(
                     "qwen4 EP rank {}/{}: balanced ownership not admitted ({reason}); static split",
@@ -25250,27 +25270,51 @@ mod tests {
 
     #[test]
     fn balanced_owners_are_admitted_on_gfx1201_up_to_four_ranks() {
+        let certified = rdna_compute::moe::QWEN4_EP_OWNER_EXPERTS;
         for ranks in 2..=4 {
             assert_eq!(
-                super::qwen4_ep_balanced_owners_refusal("gfx1201", ranks),
+                super::qwen4_ep_balanced_owners_refusal("gfx1201", ranks, certified),
                 None
             );
         }
         for ranks in 5..=8 {
             assert_eq!(
-                super::qwen4_ep_balanced_owners_refusal("gfx1201", ranks).as_deref(),
+                super::qwen4_ep_balanced_owners_refusal("gfx1201", ranks, certified).as_deref(),
                 Some("needs at most 4 ranks")
             );
         }
         for arch in ["gfx1100", "gfx1151", "gfx1030", "gfx942", ""] {
             for ranks in [2, 6] {
                 assert_eq!(
-                    super::qwen4_ep_balanced_owners_refusal(arch, ranks).as_deref(),
+                    super::qwen4_ep_balanced_owners_refusal(arch, ranks, certified).as_deref(),
                     Some("needs gfx1201"),
                     "{arch:?}"
                 );
             }
         }
+    }
+
+    /// A model that routes another expert count than the certified kernel's
+    /// 512 keeps the exact static split: the 512-thread owner-assign kernel and
+    /// its 512-byte pin planes cannot serve it (HIPF-1919, review S3).
+    #[test]
+    fn balanced_owners_refuse_a_model_with_another_expert_count() {
+        let refusal = super::qwen4_ep_balanced_owners_refusal("gfx1201", 2, 256);
+        assert_eq!(
+            refusal.as_deref(),
+            Some("the certified owner-assign kernel covers 512 experts, this model routes 256")
+        );
+        // The arch and rank gates still name their own reason first.
+        assert_eq!(
+            super::qwen4_ep_balanced_owners_refusal("gfx1151", 2, 256).as_deref(),
+            Some("needs gfx1201")
+        );
+        assert_eq!(
+            super::qwen4_ep_balanced_owners_refusal("gfx1201", 8, 256).as_deref(),
+            Some("needs at most 4 ranks")
+        );
+        // The pinned unit owners follow the same gate.
+        assert!(!super::qwen4_ep_unit_pins_admitted("gfx1201", 2, 256));
     }
 
     use super::{

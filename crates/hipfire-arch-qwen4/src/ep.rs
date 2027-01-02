@@ -41,7 +41,7 @@ use hipfire_runtime::serve_contract::{
     TemplateIdentity, TokenizerIdentity,
 };
 use hipfire_runtime::session_cache::{SessionCache, SessionRoute};
-use rdna_compute::moe::{Qwen4EpOwnerTables, QWEN4_EP_OWNER_EXPERTS};
+use rdna_compute::moe::Qwen4EpOwnerTables;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -528,6 +528,12 @@ fn note_gather(head: bool, bytes: u64) {
 pub(crate) struct Qwen4EpRowGatherHook {
     rank: usize,
     trunk_layers: usize,
+    /// The sealed plan's routed-expert count, the one count every routed-expert
+    /// group of the seal agrees on ([`agreed_expert_count`]). The static gather
+    /// placement, the gather kernel's valid id range and the decode owner mask
+    /// all read this count, never a model-family constant: a model that routes
+    /// fewer experts than Flash-Next's 512 gathers over its own count.
+    n_experts: usize,
     gather: Arc<EpRowGather>,
     /// Device addresses of this rank's gather buffers, to check the expanded
     /// rows the stage hands over are the buffer it exchanges.
@@ -631,10 +637,52 @@ impl BalancedOwners {
     }
 }
 
+/// Every routed-expert group of a seal must agree on the routed-expert count:
+/// the hook carries one count for every layer's gather, so a seal whose groups
+/// disagree (or declare none) cannot serve them all and is refused.
+fn agreed_expert_count(counts: &[usize]) -> Result<usize, String> {
+    let Some(&first) = counts.first() else {
+        return Err("the seal holds no routed-expert group".to_string());
+    };
+    if first == 0 || counts.iter().any(|&count| count != first) {
+        return Err(format!(
+            "routed-expert groups disagree on the expert count (first group {first})"
+        ));
+    }
+    Ok(first)
+}
+
+/// The static gather reads owner `e % ranks` in-kernel (`EpSlotOwners::ExpertModulo`) over
+/// `[0, n_experts)`; the seal's ownership must be exactly that placement over the sealed
+/// plan's own expert count, and `rank` its rank.
+fn check_static_gather_placement(
+    rank: usize,
+    sealed_rank: usize,
+    owners: &[usize],
+    ranks: usize,
+    n_experts: usize,
+) -> Result<(), String> {
+    if rank != sealed_rank
+        || owners.len() != n_experts
+        || owners
+            .iter()
+            .enumerate()
+            .any(|(expert, &owner)| owner != expert % ranks)
+    {
+        return Err(format!(
+            "qwen4 EP row gather: rank {rank} (sealed rank {sealed_rank}) ownership over {} experts is \
+             not the expert-modulo placement the gather kernel reads",
+            owners.len()
+        ));
+    }
+    Ok(())
+}
+
 impl Qwen4EpRowGatherHook {
     /// The static gather reads owner `e % ranks` in-kernel
-    /// (`EpSlotOwners::ExpertModulo`); `seal`'s ownership must be exactly that
-    /// placement over `QWEN4_EP_OWNER_EXPERTS` experts, and `rank` its rank.
+    /// ([`EpSlotOwners::ExpertModulo`]); `seal`'s ownership must be exactly that
+    /// placement over the sealed plan's own routed-expert count (every group
+    /// agreeing, [`agreed_expert_count`]), and `rank` its rank.
     fn new(
         rank: usize,
         seal: &crate::ep_seal::Qwen4EpRankSeal,
@@ -644,23 +692,23 @@ impl Qwen4EpRowGatherHook {
     ) -> Result<Self, String> {
         let owners = seal.seal.owner_ranks();
         let ranks = seal.seal.ranks();
-        if rank != seal.rank
-            || owners.len() != QWEN4_EP_OWNER_EXPERTS
-            || owners
-                .iter()
-                .enumerate()
-                .any(|(expert, &owner)| owner != expert % ranks)
-        {
-            return Err(format!(
-                "qwen4 EP row gather: rank {rank} (sealed rank {}) ownership over {} experts is \
-                 not the expert-modulo placement the gather kernel reads",
-                seal.rank,
-                owners.len()
-            ));
-        }
+        let counts: Vec<usize> = seal
+            .seal
+            .plans()
+            .iter()
+            .map(|plan| plan.n_experts())
+            .collect();
+        let n_experts = agreed_expert_count(&counts).map_err(|why| {
+            format!(
+                "qwen4 EP row gather: rank {rank} (sealed rank {}): {why}",
+                seal.rank
+            )
+        })?;
+        check_static_gather_placement(rank, seal.rank, &owners, ranks, n_experts)?;
         Ok(Self {
             rank,
             trunk_layers,
+            n_experts,
             gather,
             buffer_ptrs,
             last_buffer: AtomicUsize::new(NO_BUFFER),
@@ -939,7 +987,7 @@ impl MoeRowGather for Qwen4EpRowGatherHook {
                 gpu,
                 self.rank,
                 buffer,
-                EpSlotOwners::ExpertModulo(topk_indices, QWEN4_EP_OWNER_EXPERTS),
+                EpSlotOwners::ExpertModulo(topk_indices, self.n_experts),
                 slots,
                 layer,
             ),
@@ -968,10 +1016,11 @@ impl MoeRowGather for Qwen4EpRowGatherHook {
     }
 
     /// The static `e % ranks` ownership of the rank's compact decode table (real owned experts, zero
-    /// dummies for the rest; `Qwen4EpRowGatherHook::new` checks the sealed table is exactly that),
-    /// offered where the gather is a no-op (a trunk layer on the partial FFN route that is not
-    /// balanced): there a call's combine folds only owned slots, so both A8 GEMMs may skip every
-    /// non-owned tile. Never for the MTP head or a balanced / partitioned layer (they gather).
+    /// dummies for the rest; `Qwen4EpRowGatherHook::new` checks the sealed table is exactly that
+    /// over the sealed plan's own expert count), offered where the gather is a no-op (a trunk
+    /// layer on the partial FFN route that is not balanced): there a call's combine folds only
+    /// owned slots, so both A8 GEMMs may skip every non-owned tile. Never for the MTP head or a
+    /// balanced / partitioned layer (they gather).
     fn decode_owner_mask(&self, layer_idx: u16) -> Option<MoeDecodeOwnerMask<'_>> {
         let views = self.decode_mask.get()?;
         self.gather_skipped(layer_idx)
@@ -979,7 +1028,7 @@ impl MoeRowGather for Qwen4EpRowGatherHook {
                 owner_table: &views.owner_table,
                 tile_ids_owned: &views.tile_ids_owned,
                 rank: self.rank,
-                n_experts: QWEN4_EP_OWNER_EXPERTS,
+                n_experts: self.n_experts,
             })
     }
 
@@ -1108,6 +1157,52 @@ impl MoeRowGather for Qwen4EpRowGatherHook {
 #[cfg(test)]
 mod gather_hook_tests {
     use super::*;
+
+    /// The hook carries the sealed plan's own expert count, not Flash-Next's
+    /// 512: a 256-expert seal (the Qwen4-35B-A3B) passes the same placement
+    /// check a 512-expert seal passes, and every refusal of the old constant
+    /// check still refuses.
+    #[test]
+    fn the_static_placement_check_runs_over_the_sealed_expert_count() {
+        let modulo = |n_experts: usize, ranks: usize| -> Vec<usize> {
+            (0..n_experts).map(|expert| expert % ranks).collect()
+        };
+        // The 35B-A3B shape: 256 routed experts over 2 ranks.
+        assert_eq!(
+            check_static_gather_placement(0, 0, &modulo(256, 2), 2, 256),
+            Ok(())
+        );
+        assert_eq!(
+            check_static_gather_placement(1, 1, &modulo(256, 2), 2, 256),
+            Ok(())
+        );
+        // The Flash-Next shape is unchanged.
+        assert_eq!(
+            check_static_gather_placement(0, 0, &modulo(512, 2), 2, 512),
+            Ok(())
+        );
+        // A non-modulo owner still refuses, at any count.
+        let mut wrong = modulo(256, 2);
+        wrong[3] = 0;
+        let error = check_static_gather_placement(0, 0, &wrong, 2, 256).unwrap_err();
+        assert!(
+            error.contains("ownership over 256 experts is not the expert-modulo placement"),
+            "{error}"
+        );
+        // Another rank's seal, and a table whose length is not the sealed count.
+        assert!(check_static_gather_placement(1, 0, &modulo(256, 2), 2, 256).is_err());
+        assert!(check_static_gather_placement(0, 0, &modulo(256, 2), 2, 512).is_err());
+        assert!(check_static_gather_placement(0, 0, &modulo(512, 2), 2, 256).is_err());
+    }
+
+    #[test]
+    fn the_sealed_groups_must_agree_on_one_expert_count() {
+        assert_eq!(agreed_expert_count(&[256, 256, 256]), Ok(256));
+        assert_eq!(agreed_expert_count(&[512]), Ok(512));
+        assert!(agreed_expert_count(&[256, 512]).is_err());
+        assert!(agreed_expert_count(&[0, 0]).is_err());
+        assert!(agreed_expert_count(&[]).is_err());
+    }
 
     #[test]
     fn consecutive_gathers_never_reuse_a_buffer() {
