@@ -1242,8 +1242,9 @@ impl Drop for AdmissionGuard {
 
 /// Conservative batch eligibility for independent continuous-batch decode.
 ///
-/// Eligible for a family with a servable batch route (the loader's exact
-/// arch-label table, `arch_label_batch_servable`) when the daemon reports
+/// Eligible for a family with a servable batch route (the loader's
+/// declarative per-carrier cap, queried by arch label through
+/// `arch_label_batch_servable`) when the daemon reports
 /// batch capability. Qwen admits tp=1 or pure expert-parallel tp=4; the other
 /// routes admit tp=1. Other arch/topology combinations use sequential
 /// service. Check the loaded arch when available, else the model name.
@@ -1271,12 +1272,15 @@ pub(crate) fn is_batch_eligible_request(
             .and_then(|v| v.as_str())
             .map(str::to_ascii_lowercase)
     });
-    // Batch-route allowlist: the loader's exact arch-label table, not a
+    // Batch-route gate: the loader resolves the label to the claiming
+    // carrier and reads its declared serves-batch cap — no label table, no
     // substring match. The old substring gate refused every engine-lane
     // family whose label is not Qwen/LFM/DeepSeek4 (Raon, Gemma 4,
     // Muse/Glimmer, Inkling-2, dots-ocr, MiniMax), so serve held those
-    // requests exclusive and never reached the staged lanes (HIPF-2097).
-    // With no loaded arch, fall back to the model name as before.
+    // requests exclusive and never reached the staged lanes (HIPF-2097);
+    // the cap is declared per carrier so a new lane family cannot forget
+    // its row (HIPF-2204). With no loaded arch, fall back to the model
+    // name as before.
     let servable = match current_arch {
         Some(arch) => hipfire_loader::arch_label_batch_servable(arch),
         None => name_l.as_deref().is_some_and(|model_l| {
@@ -4661,10 +4665,10 @@ mod tests {
         }
         // A family with no batch route stays ineligible even when the daemon
         // reports capability: the CLI must not invent concurrency.
-        // "lfm3" (26) is deliberately absent from the servable table:
-        // hipfire-arch-lfm3 has no lane code on beta; HIPF-1926 (LFM3 lanes)
-        // adds it there when it lands. This list trips if that happens
-        // without updating the table.
+        // "lfm3" (26) resolves to Lfm3Carrier, which declares
+        // supports_serve_batch false: hipfire-arch-lfm3 has no lane code on
+        // beta; HIPF-1926 (LFM3 lanes) flips the carrier's declaration when
+        // it lands. This list trips if that happens without the declaration.
         for arch in [
             "north_mini_code",
             "qwen3_5_embed",

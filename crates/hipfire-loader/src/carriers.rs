@@ -536,6 +536,7 @@ impl Carrier for Qwen2Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -784,6 +785,7 @@ impl Carrier for Qwen4Carrier {
             // there is no fixed-lane qwen4 batch state.
             supports_continuous_batch: true,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: true,
             spec_excludes_adaptive: true,
@@ -12775,6 +12777,7 @@ impl Carrier for Qwen35Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: true,
             supports_ep_batch: true,
+            supports_serve_batch: true,
             dflash: Some(saddle_core::caps::DflashKind::Qwen),
             supports_mtp: true,
             spec_excludes_adaptive: true,
@@ -13268,6 +13271,7 @@ impl Carrier for LlamaCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: Some(saddle_core::caps::DflashKind::Llama),
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -13606,6 +13610,7 @@ impl Carrier for DotsOcrCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -13754,6 +13759,7 @@ impl Carrier for Deepseek4Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -14015,6 +14021,7 @@ impl Carrier for MinimaxCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -14678,6 +14685,7 @@ impl Carrier for Inkling2Carrier {
         saddle_core::caps::ArchCaps {
             reasoning_contract: saddle_core::caps::ReasoningContract::MessageFrames,
             semantic_contract_version: Some(2),
+            supports_serve_batch: true,
             ..saddle_core::caps::ArchCaps::default()
         }
     }
@@ -15125,6 +15133,11 @@ impl Carrier for Lfm2MoeCarrier {
             // state is never allocated. Single-stream LFM is unaffected.
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            // Serve batch IS servable: LFM2-MoE stages engine lanes through
+            // `ArchModel::stage_engine_lanes` (no fixed-lane batch state),
+            // and `hipfire serve` admits its concurrent requests on this
+            // declaration (HIPF-2097/HIPF-2204).
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -15411,6 +15424,7 @@ impl Carrier for RaonCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -15691,6 +15705,7 @@ impl Carrier for Cohere2MoeCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -15801,6 +15816,7 @@ impl Carrier for MapleCarrier {
             reasoning_contract: saddle_core::caps::ReasoningContract::QwenJinja,
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -15915,6 +15931,7 @@ impl Carrier for Gemma4Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -16118,6 +16135,7 @@ impl Carrier for MuseGlimmerCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: true,
             supports_ep_batch: false,
+            supports_serve_batch: true,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -16709,6 +16727,7 @@ impl Carrier for FluxDiffusionCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -16737,6 +16756,7 @@ impl Carrier for Qwen35EmbedCarrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -16816,6 +16836,7 @@ impl Carrier for EmbeddingGemma2Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
@@ -21170,6 +21191,11 @@ impl Carrier for Lfm3Carrier {
         saddle_core::caps::ArchCaps {
             supports_continuous_batch: false,
             supports_ep_batch: false,
+            // No lane code on beta yet: hipfire-arch-lfm3 stages no engine
+            // lanes, so serve keeps LFM3 on serial service. HIPF-1926 (LFM3
+            // lanes) flips this to true in the same change that adds its
+            // route; the registry test pins the declaration (HIPF-2204).
+            supports_serve_batch: false,
             dflash: None,
             supports_mtp: false,
             spec_excludes_adaptive: false,
