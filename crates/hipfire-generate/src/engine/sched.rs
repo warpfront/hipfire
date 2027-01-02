@@ -1308,6 +1308,9 @@ mod tests {
         joint: bool,
         /// Requests the lanes never take cold.
         no_join: Vec<usize>,
+        /// Requests [`Batch::lane_takes`] declines so they stay resident (e.g.
+        /// seeded sampled DFlash2 alongside another client).
+        no_park: Vec<usize>,
         joint_refused: bool,
         /// The client aborts this request while the joint prefill runs.
         abort_during_joint: Option<usize>,
@@ -1696,7 +1699,7 @@ mod tests {
         }
 
         fn lane_takes(&mut self, idx: usize) -> bool {
-            self.spec.contains(&idx) == self.windows
+            !self.no_park.contains(&idx) && (self.spec.contains(&idx) == self.windows)
         }
 
         fn park_window(&mut self, idx: usize, run: &mut RequestRun) -> Result<(), String> {
@@ -3939,5 +3942,62 @@ mod tests {
         );
         b_res.row_budget = 100;
         run_all(&mut s_res, &mut b_res);
+    }
+
+    #[test]
+    fn declined_seeded_spec_request_stays_resident_beside_window_lane_peer_and_matches_solo() {
+        let prompts = prompts();
+        // Solo baseline for each speculative request.
+        let solo = |idx: usize| {
+            let mut b = fake(&prompts, 4, 4);
+            b.windows = true;
+            b.spec = vec![idx];
+            b.sampled.clear();
+            let mut s = Scheduler::default();
+            s.admit(idx);
+            let ended = run_all(&mut s, &mut b);
+            assert_eq!(ended.len(), 1);
+            assert!(matches!(ended[0].exit, Exit::Finished(_)));
+            b.emitted[&idx].clone()
+        };
+        let solo0 = solo(0);
+        let solo1 = solo(1);
+
+        // Both arrival orders: (seeded first, peer second) and (peer first, seeded second).
+        for (order, seeded, peer) in [([0, 1], 0, 1), ([1, 0], 0, 1)] {
+            let mut b = fake(&prompts, 4, 4);
+            b.windows = true;
+            b.spec = vec![0, 1];
+            b.sampled.clear();
+            b.no_park = vec![seeded];
+            let mut s = Scheduler::default();
+            for idx in order {
+                s.admit(idx);
+            }
+            let ended = run_all(&mut s, &mut b);
+            assert_eq!(ended.len(), 2, "order={order:?}");
+            for e in &ended {
+                assert!(
+                    matches!(e.exit, Exit::Finished(_)),
+                    "order={order:?} idx={} exit={:?}",
+                    e.idx,
+                    e.exit
+                );
+            }
+            assert!(
+                !b.calls.contains(&Call::Park(seeded)),
+                "declined seeded request must stay resident, never park: {:?}",
+                b.calls
+            );
+            assert_eq!(b.emitted[&0], solo0, "order={order:?} req 0");
+            assert_eq!(b.emitted[&1], solo1, "order={order:?} req 1");
+            if order[0] == peer {
+                assert!(
+                    b.calls.contains(&Call::Park(peer)),
+                    "peer admitted first must park into a window lane: {:?}",
+                    b.calls
+                );
+            }
+        }
     }
 }

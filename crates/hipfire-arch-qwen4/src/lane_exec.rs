@@ -808,8 +808,9 @@ impl Qwen4LaneExecutor<'_> {
     /// [`Self::draft_step`] on an external-verify store
     /// ([`Qwen4Bundle::stage_lanes_external`]): each `(epoch, drafts)` lane
     /// verifies exactly `drafts`, proposed outside the store (a point-mass
-    /// copy window, greedy accept; empty: one AR row). Drafts past the
-    /// store's verify rows are refused, never clamped. Single card only.
+    /// copy window, greedy or unseeded naive-sampled accept; empty: one AR
+    /// row). Drafts past the store's verify rows are refused, never clamped.
+    /// Single card only.
     pub fn draft_step_external(
         &mut self,
         gpu: &mut Gpu,

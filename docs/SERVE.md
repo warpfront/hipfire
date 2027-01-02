@@ -247,7 +247,9 @@ Config and env owners for bind, idle, queue, and body limits:
    Greedy requests (and sampled ones under `serve.batch_sampled`) batch with
    penalties applied as on the singleton route; `serve.batch_spec`
    (`HIPFIRE_SERVE_BATCH_SPEC=0` disables it) lets lanes decode as
-   cross-request MTP/DFlash speculative verify rows. A request that is alone at
+   cross-request MTP/DFlash speculative verify rows (on R9700 Qwen4-35B-A3B,
+   shared sampled DFlash2 helps at 8 clients, while plain AR lanes remain faster
+   from 4 clients up). A request that is alone at
    dispatch keeps the unchanged singleton
    route (including native MTP/DFlash). When a batched peer arrives, a
    greedy Qwen3.5 singleton promotes into a lane at its next committed

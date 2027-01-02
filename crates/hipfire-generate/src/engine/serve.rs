@@ -2395,26 +2395,30 @@ struct LaneFit {
     ar_lanes: bool,
     windows: bool,
     sampled_windows: bool,
+    seeded_sampled_windows: bool,
     /// [`MeshLanes::windows_take`] of the request's speculative config.
     drafter_takes: bool,
     spec: bool,
     sampled: bool,
+    seeded: bool,
     penalties: bool,
     stops: WindowStops,
 }
 
 impl LaneFit {
-    /// The fit of a request with speculative config `spec`, `sampler` and
-    /// `stops` on `lanes`, the staged lanes if any.
+    /// The fit of a request with speculative config `spec`, `sampler`, client
+    /// seed flag `seeded` and `stops` on `lanes`, the staged lanes if any.
     fn of(
         lanes: Option<&dyn MeshLanes>,
         spec: Option<&hipfire_runtime::spec::SpecRequestConfig>,
         sampler: &SamplerConfig,
+        seeded: bool,
         stops: WindowStops,
     ) -> Self {
         let mut fit = LaneFit {
             spec: spec.is_some(),
             sampled: sampler.temperature > 0.0,
+            seeded,
             penalties: hipfire_runtime::sampler::PenaltyTable::flags_for(sampler) != 0,
             stops,
             ..LaneFit::default()
@@ -2423,6 +2427,7 @@ impl LaneFit {
             fit.ar_lanes = lanes.ar_lanes();
             fit.windows = lanes.windows();
             fit.sampled_windows = lanes.sampled_windows();
+            fit.seeded_sampled_windows = lanes.seeded_sampled_windows();
             fit.drafter_takes = spec.is_some_and(|config| lanes.windows_take(config));
         }
         fit
@@ -2437,6 +2442,8 @@ impl LaneFit {
             Some("the lanes run no speculative windows")
         } else if self.sampled && !self.sampled_windows {
             Some("the lanes do not continue a sampled window stream")
+        } else if self.sampled && self.seeded && !self.seeded_sampled_windows {
+            Some("the lanes do not continue a seeded sampled window stream")
         } else if self.penalties {
             Some("lane windows apply no penalties")
         } else if self.stops == WindowStops::Resident {
@@ -3879,6 +3886,7 @@ impl Batch for Ctx<'_> {
             self.state.engine_lanes().map(|lanes| &*lanes),
             live.spec.as_ref().map(|spec| &spec.config),
             &live.sampler,
+            live.client_seeded,
             live.window_stops,
         );
         let declined = fit.declined();
@@ -5000,6 +5008,16 @@ mod tests {
             .declined(),
             None
         );
+        assert_eq!(
+            LaneFit {
+                sampled_windows: true,
+                seeded_sampled_windows: true,
+                seeded: true,
+                ..sampled
+            }
+            .declined(),
+            None
+        );
         for (case, fit) in [
             (
                 "no windows",
@@ -5009,6 +5027,15 @@ mod tests {
                 },
             ),
             ("sampled", sampled),
+            (
+                "seeded sampled without seeded windows",
+                LaneFit {
+                    sampled_windows: true,
+                    seeded_sampled_windows: false,
+                    seeded: true,
+                    ..sampled
+                },
+            ),
             (
                 "penalties",
                 LaneFit {
@@ -5362,6 +5389,25 @@ mod tests {
         }
     });
 
+    /// Admits unseeded sampled windows, keeps seeded sampled resident (DFlash2).
+    struct UnseededSampledLanes;
+    window_lanes!(UnseededSampledLanes {
+        fn sampled_windows(&self) -> bool {
+            true
+        }
+        fn seeded_sampled_windows(&self) -> bool {
+            false
+        }
+    });
+
+    /// Admits both unseeded and seeded sampled windows (native MTP naive lanes).
+    struct FullSampledLanes;
+    window_lanes!(FullSampledLanes {
+        fn sampled_windows(&self) -> bool {
+            true
+        }
+    });
+
     #[test]
     fn lane_fit_asks_the_staged_lanes_for_the_request() {
         let greedy = SamplerConfig {
@@ -5374,6 +5420,7 @@ mod tests {
             Some(&TakingLanes),
             Some(&config),
             &greedy,
+            false,
             WindowStops::Lane,
         );
         assert!(parks.windows && parks.drafter_takes);
@@ -5382,6 +5429,7 @@ mod tests {
             Some(&DecliningLanes),
             Some(&config),
             &greedy,
+            false,
             WindowStops::Lane,
         );
         assert!(declined.windows && !declined.drafter_takes);
@@ -5389,13 +5437,15 @@ mod tests {
             declined.declined(),
             Some("the lane drafter does not serve this request's speculation")
         );
-        assert!(LaneFit::of(None, Some(&config), &greedy, WindowStops::Lane)
-            .declined()
-            .is_some());
-        let ar = LaneFit::of(Some(&TakingLanes), None, &greedy, WindowStops::Lane);
+        assert!(
+            LaneFit::of(None, Some(&config), &greedy, false, WindowStops::Lane)
+                .declined()
+                .is_some()
+        );
+        let ar = LaneFit::of(Some(&TakingLanes), None, &greedy, false, WindowStops::Lane);
         assert!(!ar.spec && !ar.drafter_takes);
         assert_eq!(ar.declined(), Some("the lanes take no AR requests"));
-        let ar = LaneFit::of(Some(&ArLanes), None, &greedy, WindowStops::Lane);
+        let ar = LaneFit::of(Some(&ArLanes), None, &greedy, false, WindowStops::Lane);
         assert!(ar.ar_lanes);
         assert_eq!(ar.declined(), None);
         // The request's own facts: sampled, penalized or forced requests stay resident.
@@ -5415,6 +5465,7 @@ mod tests {
                     Some(&TakingLanes),
                     Some(&config),
                     &sampled,
+                    false,
                     WindowStops::Lane,
                 ),
             ),
@@ -5424,6 +5475,7 @@ mod tests {
                     Some(&TakingLanes),
                     Some(&config),
                     &penalized,
+                    false,
                     WindowStops::Lane,
                 ),
             ),
@@ -5433,11 +5485,89 @@ mod tests {
                     Some(&TakingLanes),
                     Some(&config),
                     &greedy,
+                    false,
                     WindowStops::Resident,
                 ),
             ),
         ] {
             assert!(fit.declined().is_some(), "{case}");
+        }
+
+        // Unseeded-only sampled window lanes (Qwen4 DFlash2): greedy (seeded or not)
+        // and unseeded penalty-free sampled park; client-seeded sampled, penalized
+        // sampled, and forced requests stay resident.
+        assert_eq!(
+            LaneFit::of(
+                Some(&UnseededSampledLanes),
+                Some(&config),
+                &greedy,
+                true,
+                WindowStops::Lane,
+            )
+            .declined(),
+            None
+        );
+        assert_eq!(
+            LaneFit::of(
+                Some(&UnseededSampledLanes),
+                Some(&config),
+                &sampled,
+                false,
+                WindowStops::Lane,
+            )
+            .declined(),
+            None
+        );
+        assert_eq!(
+            LaneFit::of(
+                Some(&UnseededSampledLanes),
+                Some(&config),
+                &sampled,
+                true,
+                WindowStops::Lane,
+            )
+            .declined(),
+            Some("the lanes do not continue a seeded sampled window stream")
+        );
+        let sampled_penalized = SamplerConfig {
+            temperature: 0.7,
+            ..penalized.clone()
+        };
+        assert_eq!(
+            LaneFit::of(
+                Some(&UnseededSampledLanes),
+                Some(&config),
+                &sampled_penalized,
+                false,
+                WindowStops::Lane,
+            )
+            .declined(),
+            Some("lane windows apply no penalties")
+        );
+        assert!(LaneFit::of(
+            Some(&UnseededSampledLanes),
+            Some(&config),
+            &sampled,
+            false,
+            WindowStops::Resident,
+        )
+        .declined()
+        .is_some());
+
+        // Full sampled window lanes (native MTP): both unseeded and seeded park.
+        for seeded in [false, true] {
+            assert_eq!(
+                LaneFit::of(
+                    Some(&FullSampledLanes),
+                    Some(&config),
+                    &sampled,
+                    seeded,
+                    WindowStops::Lane,
+                )
+                .declined(),
+                None,
+                "seeded={seeded}"
+            );
         }
     }
 
