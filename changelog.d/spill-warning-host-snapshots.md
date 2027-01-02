@@ -1,0 +1,3 @@
+### Fixes: GPU memory spill warning
+
+- **Fixed: conversations kept in host memory no longer trigger `WARNING: GPU memory is spilling to system RAM`.** When the session cache moved long chats to system RAM, `hipfire serve` printed the warning as if the GPU had run out of memory. Memory that hipfire keeps in system RAM on purpose (cached conversations, host-mapped experts and embeddings) is no longer counted, including that of a second hipfire daemon on the same machine. A real overflow still warns, also while cached conversations are in system RAM, and the warning now says how often it repeats: only after another 256 MiB.

@@ -7275,7 +7275,9 @@ fn bench_command(paths: &Paths, args: BenchArgs) -> Result<()> {
     eprintln!("  prompt_chars: {prompt_chars}");
     print_bench_max_seq(&max_seq, &loaded);
     let power = bench_power_probe(devices_spec.as_deref(), &post_diag);
-    let mut spill = power.device().and_then(spill::SpillMonitor::attach);
+    let mut spill = power
+        .device()
+        .and_then(|device| spill::SpillMonitor::attach(device, engine.child_id()));
     if args.matrix || args.redline {
         bench_matrix(
             &mut engine,

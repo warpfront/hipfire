@@ -1445,20 +1445,28 @@ On Linux with amdgpu, `hipfire serve`, `hipfire run` and `hipfire bench`
 the model running but 2-3x slower with no error. The card is the one the
 bench's `power_device` report names (`hardware.devices`, else
 `ROCR_VISIBLE_DEVICES`, else the first ROCr agent of the daemon's arch). A
-baseline of `mem_info_gtt_used` is taken right after the model loads; after
-each finished request (each generation for `run`/`bench`) the monitor warns
-once on stderr when GTT grew by at least 256 MiB over it while
-`mem_info_vram_used` is within 512 MiB of `mem_info_vram_total`:
+baseline is taken right after the model loads; after each finished request
+(each generation for `run`/`bench`) the monitor warns on stderr when
+`mem_info_gtt_used`, minus the memory hipfire keeps in GTT on purpose, grew by
+at least 256 MiB over it while `mem_info_vram_used` is within 512 MiB of
+`mem_info_vram_total`:
 
 ```
-WARNING: GPU memory is spilling to system RAM: GTT +N MiB since load while VRAM is full (U/T MiB). Decode/prefill can be 2-3x slower. Lower memory.max_seq, use a smaller KV mode (kv_cache), a smaller tier, or turn speculation off.
+WARNING: GPU memory is spilling to system RAM: GTT +N MiB since load, not counting memory hipfire keeps there on purpose, while VRAM is full (U/T MiB). Decode/prefill can be 2-3x slower. Close other programs that use this GPU, lower memory.max_seq, use a smaller KV mode (kv_cache), a smaller tier, or turn speculation off. This warning repeats only after another 256 MiB.
 ```
 
-It repeats only after GTT grows another 256 MiB. `hipfire bench --json` adds a
-per-run `spill` array of objects (`baseline_gtt`, `gtt`, `vram_used`,
-`vram_total` in bytes, and `spilled`) when the card is known. Unreadable
-counters (no amdgpu, no permission) disable the monitor silently; it is a
-no-op off Linux.
+Memory kept there on purpose is session-cache snapshots in host memory,
+host-mapped experts and embeddings, and staging buffers, of this daemon and of
+any other hipfire daemon of the same user. It is read from the kernel's
+per-process `amd-requested-gtt` counter; a kernel without that counter reports
+none, and the warning then counts all GTT growth.
+
+The warning prints once, then again only each time the overflow has grown by
+another 256 MiB since the last one; a steady overflow does not repeat it.
+`hipfire bench --json` adds a per-run `spill` array of objects
+(`baseline_gtt`, `gtt`, `vram_used`, `vram_total` in bytes, and `spilled`,
+judged by the same rule) when the card is known. Unreadable counters (no
+amdgpu, no permission) disable the monitor silently; it is a no-op off Linux.
 
 ### Token embedding in host RAM (`memory.embed_host`)
 
