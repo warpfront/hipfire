@@ -641,6 +641,10 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
                 "{name} limit={limit}: expected mixed steps on every multi-row chunk, got {steps} of {}",
                 mixed.chunks.len()
             );
+            assert!(
+                lane_matches.iter().all(|&m| m == steps + 1),
+                "{name} limit={limit}: mixed lane tokens diverge from the standalone decode (match prefix {lane_matches:?}, {steps} steps)"
+            );
         }
     }
 
@@ -688,6 +692,10 @@ fn e1_experimental_mixed_prefill_lanes_exactness() {
         steps >= mix_dyn.chunks.len() - 1,
         "E1_MIX_DYN expected mixed steps on every multi-row chunk, got {steps} of {}",
         mix_dyn.chunks.len()
+    );
+    assert!(
+        lane_matches.iter().all(|&m| m == steps + 1),
+        "E1_MIX_DYN: mixed lane tokens diverge from the standalone decode (match prefix {lane_matches:?}, {steps} steps)"
     );
 
     // Part 4 (N5): Off-grid resume (pos=100 -> 2330) mixed with 4 active AR lanes.
