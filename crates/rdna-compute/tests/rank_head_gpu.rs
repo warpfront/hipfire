@@ -503,3 +503,87 @@ fn pm4_record_replay_equals_eager_for_the_whole_ranked_chain() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs an exact gfx1201 GPU: run through the GPU fabric"]
+fn project_matches_wmma_reference_and_reports_timing() {
+    use std::time::Instant;
+    let mut gpu = Gpu::init().expect("gpu init");
+    require_gfx1201(&gpu);
+    let vocab = 248_320usize;
+    let width = 2048usize;
+    let mut g = Lcg(0x2026_1213);
+    let mut mq2 = vec![0u8; vocab * (width / 256) * 72];
+    for group in mq2.chunks_exact_mut(72) {
+        group[0..2].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[2..4].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        group[4..6].copy_from_slice(&small_half(&mut g).to_le_bytes());
+        group[6..8].copy_from_slice(&(small_half(&mut g) | 0x8000).to_le_bytes());
+        for b in &mut group[8..] {
+            *b = g.next() as u8;
+        }
+    }
+    let head2 = gpu.upload_raw(&mq2, &[mq2.len()]).expect("mq2");
+    for rows in [1usize, 3, 7] {
+        let x: Vec<f32> = (0..rows * width).map(|_| g.unit()).collect();
+        let rot = gpu.upload_f32(&x, &[rows * width]).expect("rot");
+        let got_t = gpu.upload_f32(&vec![f32::NAN; rows * vocab], &[rows * vocab]).expect("got");
+        let ref_t = gpu.zeros(&[rows * vocab], DType::F32).expect("ref");
+
+        gpu.rank_head_project(&head2, &rot, &got_t, vocab, width, rows).expect("new");
+        gpu.zero_f32(&ref_t).expect("zero");
+        gpu.gemm_mq2g256v2_residual_wmma_gfx12(&head2, &rot, &ref_t, vocab, width, rows)
+            .expect("ref wmma");
+        gpu.hip.device_synchronize().expect("sync");
+
+        let got = gpu.download_f32(&got_t).expect("dl got");
+        let refv = gpu.download_f32(&ref_t).expect("dl ref");
+        let mut max_abs = 0.0f32;
+        for (idx, (&a, &b)) in got.iter().zip(&refv).enumerate() {
+            assert!(a.is_finite(), "non-finite output at rows={rows} idx={idx} got={a} ref={b}");
+            max_abs = max_abs.max((a - b).abs());
+        }
+        eprintln!("rows {rows}: max_abs_diff vs wmma = {max_abs:.6e}");
+        assert!(max_abs < 5e-3, "rows {rows}: max_abs_diff {max_abs} too large");
+
+        // Timing on 4 cold weight copies (~572 MB)
+        if rows == 7 {
+            let copies = 4usize;
+            let mut heads = Vec::with_capacity(copies);
+            for _ in 0..copies {
+                heads.push(gpu.upload_raw(&mq2, &[mq2.len()]).expect("mq2 copy"));
+            }
+            let iters = 40usize;
+            for i in 0..8 {
+                gpu.rank_head_project(&heads[i % copies], &rot, &got_t, vocab, width, rows).unwrap();
+            }
+            gpu.hip.device_synchronize().unwrap();
+            let t0 = Instant::now();
+            for i in 0..iters {
+                gpu.rank_head_project(&heads[i % copies], &rot, &got_t, vocab, width, rows).unwrap();
+            }
+            gpu.hip.device_synchronize().unwrap();
+            let new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            for i in 0..8 {
+                gpu.zero_f32(&ref_t).unwrap();
+                gpu.gemm_mq2g256v2_residual_wmma_gfx12(&heads[i % copies], &rot, &ref_t, vocab, width, rows).unwrap();
+            }
+            gpu.hip.device_synchronize().unwrap();
+            let t1 = Instant::now();
+            for i in 0..iters {
+                gpu.zero_f32(&ref_t).unwrap();
+                gpu.gemm_mq2g256v2_residual_wmma_gfx12(&heads[i % copies], &rot, &ref_t, vocab, width, rows).unwrap();
+            }
+            gpu.hip.device_synchronize().unwrap();
+            let old_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let bytes = (mq2.len() + rows * vocab * 4) as f64;
+            eprintln!(
+                "TIMING rows=7 vocab={vocab} width={width}: old_wmma+zero={old_us:.1} us ({:.0} GB/s), new_dot2={new_us:.1} us ({:.0} GB/s), speedup={:.2}x",
+                bytes / (old_us * 1e-6) / 1e9,
+                bytes / (new_us * 1e-6) / 1e9,
+                old_us / new_us,
+            );
+        }
+    }
+}

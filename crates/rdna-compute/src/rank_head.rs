@@ -21,11 +21,12 @@ pub const RANK_HEAD_SRC: &str = include_str!("../../../kernels/src/dflash2_rank_
 /// Compiled-module key of [`RANK_HEAD_SRC`].
 pub const RANK_HEAD_MODULE: &str = "dflash2_rank_head";
 /// The kernels of [`RANK_HEAD_SRC`].
-pub const RANK_HEAD_SYMBOLS: [&str; 4] = [
+pub const RANK_HEAD_SYMBOLS: [&str; 5] = [
     "rank_head_select_pass",
     "rank_head_select_collect",
     "rank_head_rescore_mq6g256v2_k2048",
     "rank_head_topk_merge_f32",
+    "rank_head_project_mq2g256v2_k2048_wmma_gfx12",
 ];
 /// Candidates per row: the size of the approximate top set that is rescored exactly.
 pub const RANK_HEAD_CANDIDATES: usize = 4096;
@@ -45,10 +46,12 @@ impl Gpu {
         self.arch_caps.is_gfx1201() && !self.replay.is_recording()
     }
 
-    /// The ranking projection of the ranked head: `approx` (`[rows, vocab]` F32) is zeroed and
-    /// accumulates the gfx12 WMMA MQ2 projection of the FWHT-rotated `rows` rows of `rotation`
-    /// (`[rows, width]` F32) through the MQ2 copy `rank_copy` of the head. The logits only rank
-    /// the candidates, so the projection's F16 inputs cost nothing.
+    /// The ranking projection of the ranked head: `approx` (`[rows, vocab]` F32) receives the
+    /// MQ2 projection of the FWHT-rotated `rows` rows of `rotation` (`[rows, width]` F32) through
+    /// the MQ2 copy `rank_copy` of the head. For `width == 2048` and `1..=16` rows on gfx1201,
+    /// this runs the coalesced-LDS K-split WMMA kernel directly on F32 `rotation` (overwrite-only:
+    /// no pre-zero pass, no F32->F16 conversion launch); other shapes fall back to the generic
+    /// WMMA residual GEMM.
     pub fn rank_head_project(
         &mut self,
         rank_copy: &GpuTensor,
@@ -58,6 +61,39 @@ impl Gpu {
         width: usize,
         rows: usize,
     ) -> HipResult<()> {
+        if width == RANK_HEAD_HIDDEN && (1..=16).contains(&rows) {
+            const SYM: &str = "rank_head_project_mq2g256v2_k2048_wmma_gfx12";
+            self.bind_thread()?;
+            self.ensure_kernel(RANK_HEAD_MODULE, RANK_HEAD_SRC, SYM)?;
+            let ap = rank_copy.buf.as_ptr();
+            let xp = rotation.buf.as_ptr();
+            let yp = approx.buf.as_ptr();
+            let vm = vocab as i32;
+            let nr = rows as i32;
+            let mut params: Vec<*mut c_void> = vec![
+                &ap as *const _ as *mut c_void,
+                &xp as *const _ as *mut c_void,
+                &yp as *const _ as *mut c_void,
+                &vm as *const _ as *mut c_void,
+                &nr as *const _ as *mut c_void,
+            ];
+            return self.launch_maybe_blob(
+                SYM,
+                [vocab.div_ceil(128) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = KernargBlob::new();
+                    b.push_ptr(ap);
+                    b.push_ptr(xp);
+                    b.push_ptr(yp);
+                    b.push_i32(vm);
+                    b.push_i32(nr);
+                    b
+                },
+            );
+        }
         self.zero_f32(approx)?;
         self.gemm_mq2g256v2_residual_wmma_gfx12(rank_copy, rotation, approx, vocab, width, rows)
     }
